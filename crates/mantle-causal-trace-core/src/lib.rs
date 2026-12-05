@@ -1,18 +1,20 @@
 #![no_std]
 extern crate alloc;
 
-use alloc::collections::BTreeSet;
-use alloc::string::String;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use serde::Deserialize;
 use serde::Serialize;
 
 pub const SCHEMA: &str = "mantle-build-trace-v1";
+pub const CACHE_DIFF_SCHEMA: &str = "mantle-build-trace-cache-diff-v1";
 pub const MAX_ACTIONS: usize = 16_384;
 pub const MAX_RECORD_BYTES: usize = 1_024;
 pub const MAX_TRACE_BYTES: usize = 4_194_304;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 256;
+pub const MAX_CACHE_DIFF_ENTRIES: usize = 256;
 const HASH_HEX_BYTES: usize = 64;
 const DIAGNOSTIC_SECRET_MARKERS: [&[u8]; 14] = [
     b"secret",
@@ -319,6 +321,131 @@ fn has_sensitive_marker(token: &[u8]) -> bool {
         .any(|marker| token.windows(marker.len()).any(|window| window.eq_ignore_ascii_case(marker)))
 }
 
+/// Aggregated cache decision outcome for one logical goal within a trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GoalCacheOutcome {
+    Hit,
+    Miss,
+    NotChecked,
+}
+
+/// One bounded goal-level cache outcome divergence between two validated traces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCacheRegression {
+    pub goal_blake3: String,
+    pub baseline_outcome: GoalCacheOutcome,
+    pub candidate_outcome: GoalCacheOutcome,
+    pub candidate_diagnostic: Option<String>,
+}
+
+/// Bounded causal diff comparing cache outcomes between two validated traces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceCacheDiff {
+    pub schema: String,
+    pub baseline_goal_count: usize,
+    pub candidate_goal_count: usize,
+    pub entries: Vec<GoalCacheRegression>,
+    pub total_diff_count: usize,
+    pub truncated_count: usize,
+}
+
+/// Compares cache hit/miss outcomes per goal across two validated traces.
+/// Fails closed if either trace fails [`validate`].
+pub fn diff_cache_outcomes(baseline: &Trace, candidate: &Trace) -> Result<TraceCacheDiff, InvalidTrace> {
+    validate(baseline)?;
+    validate(candidate)?;
+
+    let baseline_goals = summarize_goal_cache_outcomes(baseline);
+    let candidate_goals = summarize_goal_cache_outcomes(candidate);
+
+    let all_goals: BTreeSet<&str> = baseline_goals
+        .keys()
+        .copied()
+        .chain(candidate_goals.keys().copied())
+        .collect();
+
+    let mut entries = Vec::new();
+    let mut total_diff_count: usize = 0;
+    let mut truncated_count: usize = 0;
+
+    for goal in all_goals {
+        let base_outcome = baseline_goals
+            .get(goal)
+            .map_or(GoalCacheOutcome::NotChecked, |(outcome, _)| *outcome);
+        let (cand_outcome, cand_diag) = candidate_goals
+            .get(goal)
+            .copied()
+            .unwrap_or((GoalCacheOutcome::NotChecked, None));
+
+        if base_outcome != cand_outcome {
+            total_diff_count = total_diff_count.saturating_add(1);
+            if entries.len() < MAX_CACHE_DIFF_ENTRIES {
+                entries.push(GoalCacheRegression {
+                    goal_blake3: goal.to_string(),
+                    baseline_outcome: base_outcome,
+                    candidate_outcome: cand_outcome,
+                    candidate_diagnostic: cand_diag.map(ToString::to_string),
+                });
+            } else {
+                truncated_count = truncated_count.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(TraceCacheDiff {
+        schema: CACHE_DIFF_SCHEMA.to_string(),
+        baseline_goal_count: baseline_goals.len(),
+        candidate_goal_count: candidate_goals.len(),
+        entries,
+        total_diff_count,
+        truncated_count,
+    })
+}
+
+/// Exports the bounded causal cache diff between two validated traces as
+/// canonical JSON (`mantle-build-trace-cache-diff-v1`).
+pub fn export_cache_diff_json(baseline: &Trace, candidate: &Trace) -> Result<String, InvalidTrace> {
+    let diff = diff_cache_outcomes(baseline, candidate)?;
+    serde_json::to_string(&diff).map_err(|_| InvalidTrace::Serialization)
+}
+
+fn summarize_goal_cache_outcomes(trace: &Trace) -> BTreeMap<&str, (GoalCacheOutcome, Option<&str>)> {
+    let mut summary: BTreeMap<&str, (GoalCacheOutcome, Option<&str>)> = BTreeMap::new();
+    for record in &trace.records {
+        let Some(goal) = record.goal_blake3.as_deref() else {
+            continue;
+        };
+        let entry = summary.entry(goal).or_insert((GoalCacheOutcome::NotChecked, None));
+        match record.kind {
+            ActionKind::CacheMiss => {
+                entry.0 = GoalCacheOutcome::Miss;
+                if entry.1.is_none() {
+                    entry.1 = record.diagnostic.as_deref();
+                }
+            }
+            ActionKind::CacheHit => {
+                if entry.0 != GoalCacheOutcome::Miss {
+                    entry.0 = GoalCacheOutcome::Hit;
+                }
+            }
+            ActionKind::ExternalTrigger
+            | ActionKind::RootRequirement
+            | ActionKind::DependencyReady
+            | ActionKind::CacheCheck
+            | ActionKind::Dispatch
+            | ActionKind::Retry
+            | ActionKind::Succeeded
+            | ActionKind::Failed
+            | ActionKind::Cancellation
+            | ActionKind::Cleanup => {}
+        }
+    }
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -570,5 +697,44 @@ mod tests {
         assert_eq!(validate(&trace), Err(InvalidTrace::Unredacted));
         trace.records[7].diagnostic = Some(cleaned);
         assert_eq!(validate(&trace), Ok(()));
+    }
+
+    #[test]
+    fn cache_diff_exports_hit_to_miss_regression_as_json_and_fails_closed() {
+        let mut baseline = chain();
+        baseline.records.truncate(4);
+        baseline.records.extend([
+            for_goal(record(4, ActionKind::CacheHit, Cause::CacheDecision, 3), "b"),
+            for_goal(record(5, ActionKind::Succeeded, Cause::CacheDecision, 4), "b"),
+        ]);
+
+        let mut candidate = chain();
+        candidate.records[4].diagnostic = Some("input-env-changed".to_string());
+
+        let diff = diff_cache_outcomes(&baseline, &candidate).expect("valid traces must diff");
+        assert_eq!(diff.schema, CACHE_DIFF_SCHEMA);
+        assert_eq!(diff.total_diff_count, 1);
+        assert_eq!(diff.truncated_count, 0);
+        assert_eq!(
+            diff.entries,
+            vec![GoalCacheRegression {
+                goal_blake3: "b".repeat(HASH_HEX_BYTES),
+                baseline_outcome: GoalCacheOutcome::Hit,
+                candidate_outcome: GoalCacheOutcome::Miss,
+                candidate_diagnostic: Some("input-env-changed".to_string()),
+            }]
+        );
+
+        let json = export_cache_diff_json(&baseline, &candidate).expect("json export must succeed");
+        let parsed: TraceCacheDiff = serde_json::from_str(&json).expect("exported json must parse");
+        assert_eq!(parsed, diff);
+
+        let same = diff_cache_outcomes(&baseline, &baseline).expect("identical diff must succeed");
+        assert_eq!(same.total_diff_count, 0);
+        assert!(same.entries.is_empty());
+
+        let mut invalid = candidate;
+        invalid.schema = "wrong-schema".to_string();
+        assert_eq!(export_cache_diff_json(&baseline, &invalid), Err(InvalidTrace::Schema));
     }
 }
