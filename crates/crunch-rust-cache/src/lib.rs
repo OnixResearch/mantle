@@ -5,6 +5,7 @@
 //! The shell owns bounded I/O, staging, locking, and atomic publication. The
 //! `crunch-rust-cache-core` crate owns canonical identity and admission logic.
 
+pub mod cas_server;
 pub mod cc;
 
 use std::collections::BTreeMap;
@@ -53,6 +54,7 @@ use thiserror::Error;
 
 pub mod shared;
 
+pub use crunch_rust_cache_core::cas_http;
 pub use crunch_rust_cache_core::fleet_peers;
 
 /// Load and strictly validate a fleet Tailscale CAS peer manifest from disk.
