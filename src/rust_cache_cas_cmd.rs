@@ -1,0 +1,313 @@
+//! Thin imperative CLI shell for `mantle rust-cache cas-serve` and
+//! `mantle rust-cache cas-fetch`.
+//!
+//! All Tailscale bind-address policy, peer manifest validation, deterministic
+//! peer ranking, and BLAKE3 digest verification delegate to `crunch-rust-cache`
+//! and `crunch-rust-cache-core`.
+
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::Path;
+
+use crunch_rust_cache::cas_http::CasObjectId;
+use crunch_rust_cache::cas_http::CasPeerLookupPlan;
+use crunch_rust_cache::cas_http::validate_cas_bind_addr;
+use crunch_rust_cache::cas_server::CasHttpClient;
+use crunch_rust_cache::cas_server::CasHttpServer;
+use crunch_rust_cache::cas_server::CasServerHandle;
+use crunch_rust_cache::load_fleet_cas_peers;
+use serde::Serialize;
+use tempfile::NamedTempFile;
+
+use crate::errors::RunError;
+
+#[derive(Debug, Serialize)]
+struct CasServeReadyLine {
+    status: &'static str,
+    bind: String,
+    store: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CasFetchSummary {
+    pub(crate) status: &'static str,
+    pub(crate) object: String,
+    pub(crate) bytes: usize,
+    pub(crate) out: String,
+}
+
+pub(crate) struct CasFetchInput<'a> {
+    pub(crate) peers: &'a Path,
+    pub(crate) host: &'a str,
+    pub(crate) object: &'a str,
+    pub(crate) out: &'a Path,
+    pub(crate) capability: Option<&'a str>,
+}
+
+/// Validate `--bind`, bind the Tailscale-only HTTP CAS server, emit the ready
+/// JSON line to `stdout`, and serve until `SIGINT` or `SIGTERM`.
+pub(crate) fn run_rust_cache_cas_serve(bind: SocketAddr, store: &Path) -> Result<(), RunError> {
+    let mut stdout = std::io::stdout().lock();
+    let handle = start_cas_server(bind, store, &mut stdout)?;
+    drop(stdout);
+    let wait_result = wait_for_shutdown_signal();
+    handle.shutdown();
+    wait_result
+}
+
+/// Bind and spawn the Tailscale-only HTTP CAS server and emit its ready JSON line.
+pub(crate) fn start_cas_server(
+    bind: SocketAddr,
+    store: &Path,
+    writer: &mut impl Write,
+) -> Result<CasServerHandle, RunError> {
+    let validated_bind = validate_cas_bind_addr(bind).map_err(|error| RunError::Build(error.to_string()))?;
+    let server = CasHttpServer::bind(SocketAddr::V4(validated_bind), store.to_path_buf())
+        .map_err(|error| RunError::Build(error.to_string()))?;
+    let handle = server
+        .spawn()
+        .map_err(|error| RunError::Internal(format!("spawning CAS HTTP server: {error}")))?;
+    let ready = CasServeReadyLine {
+        status: "listening",
+        bind: handle.local_addr().to_string(),
+        store: store.display().to_string(),
+    };
+    let line = serde_json::to_string(&ready)
+        .map_err(|error| RunError::Internal(format!("serializing CAS server ready line: {error}")))?;
+    writeln!(writer, "{line}")
+        .and_then(|()| writer.flush())
+        .map_err(|error| RunError::Internal(format!("writing CAS server ready line: {error}")))?;
+    assert!(!ready.bind.is_empty());
+    assert_eq!(ready.status, "listening");
+    Ok(handle)
+}
+
+/// Load a fleet peer manifest, build an ordered peer lookup plan, fetch and
+/// BLAKE3-verify the requested CAS object, atomically write it to `--out`, and
+/// emit a JSON summary line to `stdout`.
+pub(crate) fn run_rust_cache_cas_fetch(input: CasFetchInput<'_>) -> Result<(), RunError> {
+    let summary = fetch_cas_object_to_path(&input)?;
+    let line = serde_json::to_string(&summary)
+        .map_err(|error| RunError::Internal(format!("serializing CAS fetch summary: {error}")))?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| RunError::Internal(format!("writing CAS fetch summary: {error}")))?;
+    assert_eq!(summary.status, "fetched");
+    Ok(())
+}
+
+/// Execute `cas-fetch` and return its structured summary without writing to stdout.
+pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasFetchSummary, RunError> {
+    let object_id = CasObjectId::parse(input.object).map_err(|error| RunError::Build(error.to_string()))?;
+    let manifest = load_fleet_cas_peers(input.peers).map_err(|error| RunError::Build(error.to_string()))?;
+    let plan = CasPeerLookupPlan::from_manifest(&manifest, input.host, input.capability, object_id);
+    let client = CasHttpClient::default();
+    let bytes = match client
+        .fetch_through_plan(&plan, None)
+        .map_err(|error| RunError::Build(error.to_string()))?
+    {
+        Some(bytes) => bytes,
+        None => return Err(RunError::Build(format!("cas-http-not-found:{}", plan.object_id))),
+    };
+
+    write_file_atomic(input.out, &bytes)?;
+    assert!(input.out.is_file());
+    Ok(CasFetchSummary {
+        status: "fetched",
+        object: plan.object_id.to_string(),
+        bytes: bytes.len(),
+        out: input.out.display().to_string(),
+    })
+}
+
+fn write_file_atomic(out: &Path, bytes: &[u8]) -> Result<(), RunError> {
+    let parent = match out.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            fs::create_dir_all(dir)
+                .map_err(|error| RunError::Internal(format!("creating CAS output directory {}: {error}", dir.display())))?;
+            dir
+        }
+        Some(_) | None => Path::new("."),
+    };
+    let mut temp = NamedTempFile::new_in(parent)
+        .map_err(|error| RunError::Internal(format!("creating temporary CAS output in {}: {error}", parent.display())))?;
+    temp.write_all(bytes)
+        .map_err(|error| RunError::Internal(format!("writing CAS output {}: {error}", out.display())))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| RunError::Internal(format!("syncing CAS output {}: {error}", out.display())))?;
+    temp.persist(out)
+        .map_err(|error| RunError::Internal(format!("persisting CAS output {}: {}", out.display(), error.error)))?;
+    assert!(out.is_file());
+    Ok(())
+}
+
+fn wait_for_shutdown_signal() -> Result<(), RunError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| RunError::Internal(format!("creating CAS server signal runtime: {error}")))?;
+    runtime.block_on(async {
+        let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|error| RunError::Internal(format!("registering CAS server SIGTERM handler: {error}")))?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.map_err(|error| RunError::Internal(format!("waiting for CAS server Ctrl-C: {error}")))?;
+            }
+            _ = termination.recv() => {}
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use std::net::Ipv4Addr;
+
+    use crunch_rust_cache::cas_server::CasDirectoryStore;
+    use crunch_rust_cache::fleet_peers::FLEET_CAS_PEERS_SCHEMA;
+    use crunch_rust_cache::fleet_peers::FLEET_CAS_STORE_PREFIX;
+    use crunch_rust_cache::fleet_peers::FLEET_CAS_TRANSPORT_TAILSCALE_ONLY;
+    use crunch_rust_cache::fleet_peers::FleetCasPeer;
+    use crunch_rust_cache::fleet_peers::FleetCasPeerManifest;
+
+    use super::*;
+
+    #[test]
+    fn cas_serve_rejects_wildcard_and_public_bind_addresses_fail_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_path = temp.path().join("cas-store");
+
+        for rejected in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7780),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 7780),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 7780),
+        ] {
+            let mut ready_buf = Vec::new();
+            let err = start_cas_server(rejected, &store_path, &mut ready_buf)
+                .err()
+                .expect("non-Tailscale bind must fail closed");
+            assert!(
+                err.message().contains("cas-http-non-tailscale-bind"),
+                "unexpected error for {rejected}: {}",
+                err.message()
+            );
+            assert!(ready_buf.is_empty(), "must not emit ready line on rejected bind");
+            assert!(
+                !store_path.exists(),
+                "must not initialize store directory before bind policy passes"
+            );
+        }
+    }
+
+    #[test]
+    fn cas_fetch_rejects_invalid_64_hex_object_id_fail_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let peers_path = temp.path().join("peers.json");
+        let out_path = temp.path().join("out.bin");
+
+        for bad_id in [
+            "",
+            "deadbeef",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let err = fetch_cas_object_to_path(&CasFetchInput {
+                peers: &peers_path,
+                host: "local-box",
+                object: bad_id,
+                out: &out_path,
+                capability: None,
+            })
+            .expect_err("invalid 64-hex object ID must fail closed");
+            assert!(
+                err.message().contains("cas-http-invalid-object-id"),
+                "unexpected error for {bad_id:?}: {}",
+                err.message()
+            );
+            assert!(!out_path.exists());
+        }
+    }
+
+    #[test]
+    fn cas_serve_and_cas_fetch_loopback_roundtrip_verifies_blake3_and_writes_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_path = temp.path().join("cas-store");
+        let payload = b"mantle-p3b-tailscale-cas-roundtrip-payload";
+        let object_id = CasObjectId::from_bytes(payload);
+
+        let store = CasDirectoryStore::open(store_path.clone()).expect("open store");
+        store.put(&object_id, payload).expect("seed object");
+
+        let mut ready_buf = Vec::new();
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let handle = start_cas_server(bind_addr, &store_path, &mut ready_buf).expect("start server");
+
+        let ready_text = String::from_utf8(ready_buf).expect("utf8 ready line");
+        let ready_json: serde_json::Value =
+            serde_json::from_str(ready_text.trim()).expect("valid JSON ready line");
+        assert_eq!(ready_json["status"], "listening");
+        assert_eq!(ready_json["bind"], handle.local_addr().to_string());
+        assert_eq!(ready_json["store"], store_path.display().to_string());
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "local-worker".to_string(),
+                    address: "100.64.0.2".to_string(),
+                    cache_endpoint: "http://100.64.0.2:7780".to_string(),
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                },
+                FleetCasPeer {
+                    host: "seed-peer".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: format!("http://{}", handle.local_addr()),
+                    role: "coordinator".to_string(),
+                    capabilities: vec!["rust-cache".to_string(), "nix-eval".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                },
+            ],
+        };
+        let peers_path = temp.path().join("peers.json");
+        fs::write(&peers_path, serde_json::to_vec(&manifest).expect("manifest json")).expect("write peers");
+
+        let out_path = temp.path().join("nested/output.bin");
+        let summary = fetch_cas_object_to_path(&CasFetchInput {
+            peers: &peers_path,
+            host: "local-worker",
+            object: object_id.as_str(),
+            out: &out_path,
+            capability: Some("rust-cache"),
+        })
+        .expect("cas-fetch roundtrip should succeed");
+
+        assert_eq!(summary.status, "fetched");
+        assert_eq!(summary.object, object_id.as_str());
+        assert_eq!(summary.bytes, payload.len());
+        assert_eq!(summary.out, out_path.display().to_string());
+        assert_eq!(fs::read(&out_path).expect("read fetched file"), payload);
+
+        let missing_id = CasObjectId::from_bytes(b"missing-object");
+        let missing_out = temp.path().join("missing.bin");
+        let missing_err = fetch_cas_object_to_path(&CasFetchInput {
+            peers: &peers_path,
+            host: "local-worker",
+            object: missing_id.as_str(),
+            out: &missing_out,
+            capability: None,
+        })
+        .expect_err("missing object must fail closed");
+        assert!(missing_err.message().contains("cas-http-not-found"));
+        assert!(!missing_out.exists());
+
+        handle.shutdown();
+    }
+}

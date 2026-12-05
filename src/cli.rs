@@ -1,6 +1,7 @@
 // machine-artifact-public: eval.raw-json-output
 use std::ffi::OsString;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -225,6 +226,40 @@ pub(crate) enum RustCacheAction {
         /// Stop after one accepted connection. Intended for tests.
         #[arg(long)]
         once: bool,
+    },
+
+    /// Serve the Tailscale-only HTTP CAS (`:7780`) backed by a content-addressed directory store.
+    CasServe {
+        /// IPv4 Tailscale (`100.64.0.0/10`) or loopback (`127.0.0.1`) bind address (`<ip:port>`).
+        #[arg(long)]
+        bind: SocketAddr,
+
+        /// Directory storing sharded CAS objects (`<dir>/objects/<aa>/<64-hex>`).
+        #[arg(long)]
+        store: PathBuf,
+    },
+
+    /// Fetch and BLAKE3-verify a CAS object from ranked Tailscale fleet peers.
+    CasFetch {
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
+        #[arg(long)]
+        peers: PathBuf,
+
+        /// Local host name (excluded from remote peer lookup).
+        #[arg(long)]
+        host: String,
+
+        /// 64-character lowercase hex BLAKE3 CAS object digest.
+        #[arg(long)]
+        object: String,
+
+        /// Output path to atomically write the verified object bytes.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Optional peer capability preference (e.g. `nix-eval`, `rust-cache`).
+        #[arg(long)]
+        capability: Option<String>,
     },
 }
 
@@ -5018,6 +5053,22 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             receipt_dir,
             once,
         } => run_rust_cache_serve(ctx, policy, receipt_dir, *once),
+        RustCacheAction::CasServe { bind, store } => {
+            crate::rust_cache_cas_cmd::run_rust_cache_cas_serve(*bind, store)
+        }
+        RustCacheAction::CasFetch {
+            peers,
+            host,
+            object,
+            out,
+            capability,
+        } => crate::rust_cache_cas_cmd::run_rust_cache_cas_fetch(crate::rust_cache_cas_cmd::CasFetchInput {
+            peers,
+            host,
+            object,
+            out,
+            capability: capability.as_deref(),
+        }),
     }
 }
 
@@ -11261,6 +11312,84 @@ mod tests {
     fn rust_cache_serve_cli_requires_policy_and_receipt_directory() {
         let error = parse_args_with_cli_test_stack(Vec::from(["mantle", "rust-cache", "serve"]))
             .expect_err("rust-cache serve must reject missing required paths");
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn rust_cache_cas_serve_cli_parses_bind_and_store() {
+        let args = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "rust-cache",
+            "cas-serve",
+            "--bind",
+            "100.64.0.1:7780",
+            "--store",
+            "/tmp/mantle-cas",
+        ]))
+        .expect("rust-cache cas-serve CLI should parse");
+        assert!(matches!(
+            args.command,
+            Command::RustCache {
+                action: RustCacheAction::CasServe { bind, store },
+            } if bind.to_string() == "100.64.0.1:7780"
+                && store.as_path() == Path::new("/tmp/mantle-cas")
+        ));
+    }
+
+    #[test]
+    fn rust_cache_cas_serve_cli_requires_bind_and_store() {
+        let error = parse_args_with_cli_test_stack(Vec::from(["mantle", "rust-cache", "cas-serve"]))
+            .expect_err("rust-cache cas-serve must reject missing required arguments");
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn rust_cache_cas_fetch_cli_parses_all_flags() {
+        const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let args = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "rust-cache",
+            "cas-fetch",
+            "--peers",
+            "/etc/mantle/peers.json",
+            "--host",
+            "aspen3",
+            "--object",
+            DIGEST,
+            "--out",
+            "/tmp/fetched.bin",
+            "--capability",
+            "rust-cache",
+        ]))
+        .expect("rust-cache cas-fetch CLI should parse");
+        assert!(matches!(
+            args.command,
+            Command::RustCache {
+                action: RustCacheAction::CasFetch {
+                    peers,
+                    host,
+                    object,
+                    out,
+                    capability,
+                },
+            } if peers.as_path() == Path::new("/etc/mantle/peers.json")
+                && host == "aspen3"
+                && object == DIGEST
+                && out.as_path() == Path::new("/tmp/fetched.bin")
+                && capability.as_deref() == Some("rust-cache")
+        ));
+    }
+
+    #[test]
+    fn rust_cache_cas_fetch_cli_requires_mandatory_arguments() {
+        let error = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "rust-cache",
+            "cas-fetch",
+            "--peers",
+            "/etc/mantle/peers.json",
+        ]))
+        .expect_err("rust-cache cas-fetch must reject missing required arguments");
         assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 
