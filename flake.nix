@@ -1591,6 +1591,9 @@
         packages = {
           default = crunch;
           crunch = crunch;
+          mantle-bin = crunch.overrideAttrs (_: {
+            doCheck = false;
+          });
           cargo-unit-compiler = cargoUnitCompiler;
           ast-grep-toolchain = astGrepToolchain;
           ast-grep-package-identity = astGrepPackageIdentity;
