@@ -143,6 +143,27 @@ fn unknown_and_cache_shapes_fail_closed() {
     );
 }
 
+#[test]
+fn non_success_outcomes_reject_admitted_products() {
+    let request = request();
+    for (outcome, receipt_identity) in [
+        (BuildOutcome::Failed, Some(identity('1'))),
+        (BuildOutcome::Cancelled, Some(identity('1'))),
+        (BuildOutcome::TimedOut, Some(identity('1'))),
+        (BuildOutcome::Unknown, None),
+    ] {
+        let mut bad = observation();
+        bad.outcome = outcome;
+        bad.receipt_identity = receipt_identity;
+        bad.identity = observation_identity(&bad);
+        assert_eq!(
+            validate_observation(&request, &identity('c'), &bad),
+            Err(ContractError::OutcomeContradiction),
+            "outcome {outcome:?} must reject non-empty products"
+        );
+    }
+}
+
 // r[verify mantle.build_interchange.boundary.scenario.scope]
 // r[verify mantle.build_interchange.conformance.scenario.drift]
 #[test]

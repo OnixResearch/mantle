@@ -69,6 +69,9 @@ pub fn validate_observation(
     if observation.outcome == BuildOutcome::Success && !same_products(request, observation) {
         return Err(ContractError::ProductMismatch);
     }
+    if observation.outcome != BuildOutcome::Success && !observation.products.is_empty() {
+        return Err(ContractError::OutcomeContradiction);
+    }
     match observation.outcome {
         BuildOutcome::Success | BuildOutcome::Failed | BuildOutcome::Cancelled | BuildOutcome::TimedOut
             if observation.receipt_identity.is_some() => {}
