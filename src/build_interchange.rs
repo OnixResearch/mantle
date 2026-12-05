@@ -206,18 +206,24 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
     let builder = identity(ENGINE_DOMAIN, &[facts.engine_revision]);
     let worker = identity(WORKER_DOMAIN, &[facts.platform]);
     let store = identity(STORE_DOMAIN, &[facts.store_dir]);
-    let mut products = facts
-        .products
-        .iter()
-        .map(|product| {
-            Ok(ProductObservation {
-                name: Label::new(product.name.clone())?,
-                artifact_identity: byte_identity(product.bytes),
-                store_identity: store.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    products.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    let products = match facts.outcome {
+        BuildOutcome::Success => {
+            let mut products = facts
+                .products
+                .iter()
+                .map(|product| {
+                    Ok(ProductObservation {
+                        name: Label::new(product.name.clone())?,
+                        artifact_identity: byte_identity(product.bytes),
+                        store_identity: store.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            products.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+            products
+        }
+        BuildOutcome::Failed | BuildOutcome::Cancelled | BuildOutcome::TimedOut | BuildOutcome::Unknown => Vec::new(),
+    };
     let cache_source = match (facts.cache_kind, facts.cache_source_leaf) {
         (CacheKind::None, None) => None,
         (CacheKind::Local | CacheKind::Substitution, Some(leaf)) => {
@@ -229,7 +235,7 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
     };
     let receipt_identity = match facts.outcome {
         BuildOutcome::Unknown => None,
-        _ => {
+        BuildOutcome::Success => {
             let digests = if facts.products.is_empty() {
                 facts
                     .logs
@@ -243,6 +249,15 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
                     .map(|product| blake3::Hash::from_bytes(product.attestation).to_hex().to_string())
                     .collect::<Vec<_>>()
             };
+            let parts = digests.iter().map(String::as_str).collect::<Vec<_>>();
+            Some(identity(RECEIPT_DOMAIN, &parts))
+        }
+        BuildOutcome::Failed | BuildOutcome::Cancelled | BuildOutcome::TimedOut => {
+            let digests = facts
+                .logs
+                .iter()
+                .map(|digest| blake3::Hash::from_bytes(*digest).to_hex().to_string())
+                .collect::<Vec<_>>();
             let parts = digests.iter().map(String::as_str).collect::<Vec<_>>();
             Some(identity(RECEIPT_DOMAIN, &parts))
         }
@@ -518,6 +533,7 @@ mod tests {
         let unknown_request = request(&unknown).expect("request");
         let unknown_observation = observation(&unknown, &unknown_request).expect("observation");
         assert!(unknown_observation.receipt_identity.is_none());
+        assert!(unknown_observation.products.is_empty());
     }
 
     #[test]
@@ -555,6 +571,7 @@ mod tests {
         let named = facts(BuildOutcome::Failed, (CacheKind::None, None));
         let named_request = request(&named).expect("request");
         let named_observation = observation(&named, &named_request).expect("observation");
+        assert!(named_observation.products.is_empty());
         assert_ne!(
             named_observation.receipt_identity, observation_record.receipt_identity,
             "a failed receipt must bind its retained evidence"
