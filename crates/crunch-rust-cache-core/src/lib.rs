@@ -7,6 +7,7 @@
 extern crate alloc;
 pub mod cc;
 pub mod error;
+pub mod fleet_peers;
 pub mod slots;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
