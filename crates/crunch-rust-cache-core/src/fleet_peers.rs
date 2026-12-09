@@ -14,10 +14,14 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::MAX_STRING_BYTES;
+use crate::cas_http::IROH_URI_SCHEME;
+use crate::cas_http::parse_iroh_endpoint_id;
 
 pub const FLEET_CAS_PEERS_SCHEMA: &str = "kiln.mantle-cas-peers.v1";
 pub const FLEET_CAS_STORE_PREFIX: &str = "/mantle/store";
 pub const FLEET_CAS_TRANSPORT_TAILSCALE_ONLY: &str = "tailscale-only";
+pub const FLEET_CAS_TRANSPORT_DUAL_STACK: &str = "dual-stack";
+pub const FLEET_CAS_TRANSPORT_IROH_ONLY: &str = "iroh-only";
 pub const MAX_FLEET_CAS_PEERS: usize = 64;
 pub const MAX_FLEET_CAS_CAPABILITIES: usize = 32;
 pub const MAX_FLEET_CAS_MANIFEST_BYTES: usize = 262_144;
@@ -119,7 +123,7 @@ pub fn validate_fleet_cas_peer_manifest(manifest: &FleetCasPeerManifest) -> Resu
     if manifest.store_prefix != FLEET_CAS_STORE_PREFIX {
         return Err(FleetPeerError::InvalidStorePrefix(manifest.store_prefix.clone()));
     }
-    if manifest.transport != FLEET_CAS_TRANSPORT_TAILSCALE_ONLY {
+    if !is_supported_transport(&manifest.transport) {
         return Err(FleetPeerError::UnsupportedTransport(manifest.transport.clone()));
     }
     if manifest.peers.is_empty() {
@@ -134,7 +138,7 @@ pub fn validate_fleet_cas_peer_manifest(manifest: &FleetCasPeerManifest) -> Resu
 
     let mut seen_hosts = BTreeSet::new();
     for peer in &manifest.peers {
-        validate_peer(peer, &mut seen_hosts)?;
+        validate_peer(peer, &manifest.transport, &mut seen_hosts)?;
     }
 
     assert_eq!(seen_hosts.len(), manifest.peers.len());
@@ -183,8 +187,18 @@ pub fn is_allowed_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     is_tailscale_cgnat || ip == LOOPBACK_IPV4
 }
 
+fn is_supported_transport(transport: &str) -> bool {
+    matches!(
+        transport,
+        FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
+            | FLEET_CAS_TRANSPORT_DUAL_STACK
+            | FLEET_CAS_TRANSPORT_IROH_ONLY
+    )
+}
+
 fn validate_peer<'a>(
     peer: &'a FleetCasPeer,
+    manifest_transport: &str,
     seen_hosts: &mut BTreeSet<&'a str>,
 ) -> Result<(), FleetPeerError> {
     if !is_valid_token(&peer.host) {
@@ -196,7 +210,17 @@ fn validate_peer<'a>(
     if !is_valid_token(&peer.role) {
         return Err(FleetPeerError::InvalidEndpointUrl(format!("invalid-role:{}", peer.role)));
     }
-    if peer.transport != FLEET_CAS_TRANSPORT_TAILSCALE_ONLY {
+    if !is_supported_transport(&peer.transport) {
+        return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
+    }
+    if manifest_transport == FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
+        && peer.transport != FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
+    {
+        return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
+    }
+    if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY
+        && peer.transport != FLEET_CAS_TRANSPORT_IROH_ONLY
+    {
         return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
     }
     if peer.capabilities.len() > MAX_FLEET_CAS_CAPABILITIES {
@@ -211,6 +235,36 @@ fn validate_peer<'a>(
                 "invalid-capability:{capability}"
             )));
         }
+    }
+
+    if peer.cache_endpoint.starts_with(IROH_URI_SCHEME) {
+        if manifest_transport == FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
+            || peer.transport == FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
+        {
+            return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
+        }
+        parse_iroh_endpoint_id(&peer.cache_endpoint)
+            .map_err(|_| FleetPeerError::InvalidEndpointUrl(peer.cache_endpoint.clone()))?;
+        let iroh_hex = peer.cache_endpoint.trim_start_matches(IROH_URI_SCHEME);
+        if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY
+            || peer.transport == FLEET_CAS_TRANSPORT_IROH_ONLY
+        {
+            if peer.address != iroh_hex {
+                return Err(FleetPeerError::InvalidEndpointUrl(format!(
+                    "iroh-only-address-must-match-endpoint-id:{}",
+                    peer.address
+                )));
+            }
+        } else if peer.address != iroh_hex {
+            let _ = parse_tailscale_ipv4(&peer.address)?;
+        }
+        return Ok(());
+    }
+
+    if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY
+        || peer.transport == FLEET_CAS_TRANSPORT_IROH_ONLY
+    {
+        return Err(FleetPeerError::InvalidEndpointUrl(peer.cache_endpoint.clone()));
     }
 
     let peer_ip = parse_tailscale_ipv4(&peer.address)?;
@@ -575,6 +629,34 @@ mod tests {
         assert_eq!(
             err,
             FleetPeerError::UnsupportedTransport("public-internet".to_string())
+        );
+    }
+
+    #[test]
+    fn negative_iroh_only_rejects_tailscale_ipv4_address() {
+        let iroh_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let json = format!(
+            r#"{{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "iroh-only",
+                "peers": [{{
+                    "host": "aspen-iroh",
+                    "address": "100.110.43.11",
+                    "cache_endpoint": "iroh://{iroh_hex}",
+                    "role": "builder",
+                    "capabilities": ["cas-read"],
+                    "transport": "iroh-only"
+                }}]
+            }}"#
+        );
+        let err = parse_fleet_cas_peers_json(json.as_bytes())
+            .expect_err("iroh-only peer must reject Tailscale IPv4 in address");
+        assert_eq!(
+            err,
+            FleetPeerError::InvalidEndpointUrl(
+                "iroh-only-address-must-match-endpoint-id:100.110.43.11".to_string()
+            )
         );
     }
 }
