@@ -1,6 +1,31 @@
-# Autoresearch: Parallel root evaluation
+# Autoresearch: Parallel root evaluation (Superseded)
 
-## Goal
+> **Status: Superseded — legacy POSIX/Python runner retired.**
+>
+> `.autoresearch/autoresearch.sh` (Bash + embedded Python) has been removed per
+> Mantle's **Lattice-First Orchestration Mandate** and zero-Python/POSIX
+> discipline.
+>
+> **Active replacement:**
+> - Iterative performance hillclimbing: `workflows/mantle-hillclimb.ncl`
+>   (typed Lattice Nickel DAG with BLAKE3-pinned trusted tools, disposable
+>   worktrees, narrow Kiln claim fences, and fail-closed `KEPT|REVERTED`
+>   enforcement).
+> - Trusted benchmark cohort & ratchet: `benchmarks/mantle-100x/run.nu`
+>   (validated against `benchmarks/mantle-100x/contract.ncl`, `cohort.ncl`, and
+>   `report-contract.ncl`).
+> - Parallel fail-closed verification gate: `workflows/mantle-100x-verify.ncl`.
+> - Architectural multi-model arena & outer factory loop:
+>   `workflows/mantle-arena.ncl` and `workflows/mantle-factory-loop.ncl`.
+> - Lifecycle specification:
+>   `.cairn/changes/adopt-self-improving-kiln-lattice-loop/`.
+>
+> Historical experiment records remain preserved in
+> `.autoresearch/autoresearch.jsonl` and `.autoresearch/autoresearch.ideas.md`
+> for provenance only. The sections below document the retired lazy-eval
+> benchmark definitions for historical context.
+
+## Goal (Historical)
 
 Optimize `parallel_all_roots_total_wall_ns` — the end-to-end latency from
 opening a lazy evaluation session to materializing all roots from the checked-in
@@ -54,13 +79,12 @@ a fresh run-specific non-default Cargo target directory for the measurement
 window so the printed target path stays distinct from the repo default
 `target/` tree and shared `~/.cargo-target`.
 
-## Entry point
+## Entry point (Retired)
 
-```sh
-./autoresearch.sh
-```
-
-Runs the lazy benchmark bundle, captures results, and prints the primary metric.
+The legacy `./autoresearch.sh` entrypoint has been removed. Run
+`workflows/mantle-hillclimb.ncl` via `lattice` (or
+`nu benchmarks/mantle-100x/run.nu` for a standalone baseline measurement)
+instead.
 
 ## Metric-switch rollover
 
