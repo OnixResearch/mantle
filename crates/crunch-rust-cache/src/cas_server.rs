@@ -49,6 +49,8 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+use crate::cas_iroh::IrohCasTransport;
+
 const OBJECTS_SUBDIR: &str = "objects";
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_WAKE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -71,9 +73,9 @@ pub enum CasServerError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct ErrorBody {
-    error: String,
-    detail: String,
+pub(crate) struct ErrorBody {
+    pub(crate) error: String,
+    pub(crate) detail: String,
 }
 
 /// Lock-free atomic telemetry counters for `mantle-cas-http` server and read-through client.
@@ -150,7 +152,7 @@ pub struct CasHealthStatus {
 
 impl CasHealthStatus {
     #[must_use]
-    fn from_snapshot(snapshot: CasMetricsSnapshot, transport_mode: CasTransportMode) -> Self {
+    pub(crate) fn from_snapshot(snapshot: CasMetricsSnapshot, transport_mode: CasTransportMode) -> Self {
         Self {
             status: "ok".to_string(),
             service: "mantle-cas-http".to_string(),
@@ -166,10 +168,10 @@ impl CasHealthStatus {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct StoredBody {
-    status: &'static str,
-    id: String,
-    bytes: usize,
+pub(crate) struct StoredBody {
+    pub(crate) status: &'static str,
+    pub(crate) id: String,
+    pub(crate) bytes: usize,
 }
 
 /// Content-addressed directory store using `<root>/objects/<aa>/<64-hex>`.
@@ -287,11 +289,21 @@ impl CasHttpServer {
 
     /// Validate `addr` against Tailscale CGNAT/loopback policy, bind the TCP
     /// listener, and advertise `transport_mode` in health telemetry.
+    ///
+    /// Fails closed with `CasHttpError::TransportPolicyRejected` BEFORE binding
+    /// any TCP socket when `transport_mode` is `CasTransportMode::IrohOnly`.
     pub fn bind_with_mode(
         addr: SocketAddr,
         store_root: PathBuf,
         transport_mode: CasTransportMode,
     ) -> Result<Self, CasServerError> {
+        if transport_mode == CasTransportMode::IrohOnly {
+            return Err(CasServerError::Protocol(
+                CasHttpError::TransportPolicyRejected(format!(
+                    "mode={transport_mode}:http-tcp-bind-rejected:{addr}"
+                )),
+            ));
+        }
         let validated_addr = validate_cas_bind_addr(addr)?;
         let store = CasDirectoryStore::open(store_root)?;
         let listener = TcpListener::bind(validated_addr).map_err(|source| CasServerError::Io {
@@ -439,13 +451,14 @@ impl Drop for CasServerHandle {
     }
 }
 
-/// Thin HTTP/1.1 CAS client enforcing Tailscale-only peer addresses,
+/// Thin HTTP/1.1 + Iroh QUIC CAS client enforcing Tailscale-only peer addresses,
 /// `MAX_CAS_OBJECT_BYTES`, and fail-closed BLAKE3 digest verification.
 #[derive(Debug, Clone)]
 pub struct CasHttpClient {
     timeout: Duration,
     metrics: Arc<CasMetrics>,
     transport_mode: CasTransportMode,
+    iroh_transport: Option<Arc<dyn IrohCasTransport>>,
 }
 
 impl Default for CasHttpClient {
@@ -462,6 +475,7 @@ impl CasHttpClient {
             timeout,
             metrics: Arc::new(CasMetrics::new()),
             transport_mode: CasTransportMode::DualStack,
+            iroh_transport: None,
         }
     }
 
@@ -477,6 +491,13 @@ impl CasHttpClient {
     #[must_use]
     pub const fn with_transport_mode(mut self, mode: CasTransportMode) -> Self {
         self.transport_mode = mode;
+        self
+    }
+
+    /// Attach a real Iroh/QUIC transport backend for `CasPeerEndpoint::Iroh` lookups.
+    #[must_use]
+    pub fn with_iroh_transport(mut self, transport: Arc<dyn IrohCasTransport>) -> Self {
+        self.iroh_transport = Some(transport);
         self
     }
 
@@ -638,28 +659,31 @@ impl CasHttpClient {
                 break;
             }
 
-            let (peer_addr, prefix) = match endpoint {
+            let fetch_result = match endpoint {
                 CasPeerEndpoint::HttpTailnet { url } => {
-                    let Ok(parsed) = parse_peer_http_endpoint(&url) else {
+                    let Ok((peer_addr, prefix)) = parse_peer_http_endpoint(&url) else {
                         continue;
                     };
-                    parsed
+                    self.get_object_with_prefix(SocketAddr::V4(peer_addr), &prefix, &plan.object_id)
                 }
-                CasPeerEndpoint::Iroh { .. } => {
-                    let decision = decide_peer_failover(
-                        &CasPeerAttemptOutcome::TransportError(
-                            "iroh-quic-transport-not-wired".to_string(),
-                        ),
-                        has_remaining,
-                    );
-                    if matches!(decision, CasFailoverDecision::FailoverToNextPeer { .. }) {
-                        continue;
-                    }
-                    break;
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
+                    let Some(transport) = &self.iroh_transport else {
+                        let decision = decide_peer_failover(
+                            &CasPeerAttemptOutcome::TransportError(
+                                "iroh-transport-not-configured".to_string(),
+                            ),
+                            has_remaining,
+                        );
+                        if matches!(decision, CasFailoverDecision::FailoverToNextPeer { .. }) {
+                            continue;
+                        }
+                        break;
+                    };
+                    transport.get_object(&endpoint_id, alpn, &plan.object_id)
                 }
             };
 
-            match self.get_object_with_prefix(SocketAddr::V4(peer_addr), &prefix, &plan.object_id) {
+            match fetch_result {
                 Ok(Some(bytes)) => {
                     let _ = decide_peer_failover(
                         &CasPeerAttemptOutcome::Hit {
@@ -1117,7 +1141,7 @@ fn write_http_response(
     Ok(())
 }
 
-fn map_error_status(status: u16, body: &[u8]) -> CasServerError {
+pub(crate) fn map_error_status(status: u16, body: &[u8]) -> CasServerError {
     let bounded = &body[..body.len().min(MAX_ERROR_BODY_BYTES)];
     if let Ok(parsed) = serde_json::from_slice::<ErrorBody>(bounded) {
         let mapped = match parsed.error.as_str() {
@@ -1616,5 +1640,289 @@ mod tests {
         ));
 
         handle_http.shutdown();
+    }
+
+    #[test]
+    fn iroh_only_mode_rejects_http_tcp_server_bind_fail_closed() {
+        let store_dir = TempDir::new().expect("create temp store dir");
+        for addr_str in ["127.0.0.1:0", "100.64.0.10:7780"] {
+            let addr = SocketAddr::from_str(addr_str).expect("parse addr");
+            let err = match CasHttpServer::bind_with_mode(
+                addr,
+                store_dir.path().to_path_buf(),
+                CasTransportMode::IrohOnly,
+            ) {
+                Ok(_) => panic!("IrohOnly mode must refuse binding TCP listener {addr_str}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(
+                    err,
+                    CasServerError::Protocol(CasHttpError::TransportPolicyRejected(_))
+                ),
+                "expected TransportPolicyRejected for {addr_str}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iroh_quic_serve_and_fetch_through_plan_records_metrics_and_verifies_blake3() {
+        use crunch_rust_cache_core::cas_http::IROH_CAS_ALPN;
+        use crunch_rust_cache_core::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+        use ed25519_dalek::SigningKey;
+
+        use crate::cas_iroh::CasIrohClient;
+        use crate::cas_iroh::CasIrohServer;
+
+        let peer_dir = TempDir::new().expect("iroh peer dir");
+        let local_dir = TempDir::new().expect("local dir");
+
+        let peer_key = SigningKey::from_bytes(&[0x11_u8; 32]);
+        let server = CasIrohServer::bind(
+            SocketAddr::from_str("127.0.0.1:0").expect("loopback"),
+            peer_dir.path().to_path_buf(),
+            &peer_key,
+        )
+        .expect("bind iroh server")
+        .spawn()
+        .expect("spawn iroh server");
+
+        let iroh_client = Arc::new(CasIrohClient::with_default_timeout().expect("create iroh client"));
+        iroh_client
+            .register_peer(server.endpoint_id(), SocketAddr::V4(server.local_addr()))
+            .expect("register iroh peer");
+
+        let payload = b"mantle-wave3-real-iroh-quic-blake3-verified-cas-object";
+        let id = CasObjectId::from_bytes(payload);
+        iroh_client
+            .put_object(&server.endpoint_id(), IROH_CAS_ALPN, &id, payload)
+            .expect("PUT object over real QUIC /onix/mantle-cas/1");
+
+        let health = iroh_client
+            .health_status(&server.endpoint_id())
+            .expect("GET health over QUIC");
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.transport_mode, CasTransportMode::IrohOnly);
+
+        let local_key = SigningKey::from_bytes(&[0x01_u8; 32]);
+        let local_uri = crate::cas_iroh::format_iroh_uri(&local_key.verifying_key().to_bytes());
+        let peer_uri = server.iroh_uri();
+        let peer_hex = peer_uri.strip_prefix("iroh://").expect("iroh prefix").to_string();
+        let local_hex = local_uri.strip_prefix("iroh://").expect("iroh prefix").to_string();
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "local-node".to_string(),
+                    address: local_hex,
+                    cache_endpoint: local_uri,
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+                FleetCasPeer {
+                    host: "peer-iroh-a".to_string(),
+                    address: peer_hex,
+                    cache_endpoint: peer_uri,
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+            ],
+        };
+
+        let plan = CasPeerLookupPlan::from_manifest_with_mode(
+            &manifest,
+            "local-node",
+            Some("cas-read"),
+            id.clone(),
+            CasTransportMode::IrohOnly,
+        );
+        let local_store = CasDirectoryStore::open(local_dir.path().to_path_buf()).expect("open local store");
+        let client = CasHttpClient::default()
+            .with_transport_mode(CasTransportMode::IrohOnly)
+            .with_iroh_transport(iroh_client);
+
+        let fetched = client
+            .fetch_through_plan(&plan, Some(&local_store))
+            .expect("fetch over Iroh QUIC must succeed")
+            .expect("object must be found on iroh peer");
+        assert_eq!(fetched, payload);
+
+        let snap = client.metrics().snapshot();
+        assert_eq!(snap.local_hits, 0);
+        assert_eq!(snap.peer_hits, 1);
+        assert_eq!(snap.misses, 0);
+        assert_eq!(snap.blake3_rejections, 0);
+        assert_eq!(snap.bytes_served, payload.len() as u64);
+
+        let cached = local_store
+            .get(&id)
+            .expect("read local store")
+            .expect("local store must be populated after Iroh hit");
+        assert_eq!(cached, payload);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn iroh_quic_corrupted_payload_increments_blake3_rejections_and_fails_over_to_healthy_peer() {
+        use crunch_rust_cache_core::cas_http::IROH_CAS_ALPN;
+        use crunch_rust_cache_core::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+        use ed25519_dalek::SigningKey;
+
+        use crate::cas_iroh::CasIrohClient;
+        use crate::cas_iroh::CasIrohServer;
+
+        let peer_a_dir = TempDir::new().expect("iroh peer a dir");
+        let peer_b_dir = TempDir::new().expect("iroh peer b dir");
+        let local_dir = TempDir::new().expect("local dir");
+
+        let payload = b"mantle-wave3-healthy-iroh-peer-b-object-bytes";
+        let id = CasObjectId::from_bytes(payload);
+
+        let key_a = SigningKey::from_bytes(&[0x22_u8; 32]);
+        let server_a_unspawned = CasIrohServer::bind(
+            SocketAddr::from_str("127.0.0.1:0").expect("loopback"),
+            peer_a_dir.path().to_path_buf(),
+            &key_a,
+        )
+        .expect("bind iroh peer a");
+        let corrupt_path_a = server_a_unspawned.store().object_path(&id);
+        let server_a = server_a_unspawned.spawn().expect("spawn iroh peer a");
+
+        let key_b = SigningKey::from_bytes(&[0x33_u8; 32]);
+        let server_b = CasIrohServer::bind(
+            SocketAddr::from_str("127.0.0.1:0").expect("loopback"),
+            peer_b_dir.path().to_path_buf(),
+            &key_b,
+        )
+        .expect("bind iroh peer b")
+        .spawn()
+        .expect("spawn iroh peer b");
+
+        let iroh_client = Arc::new(CasIrohClient::with_default_timeout().expect("create iroh client"));
+        iroh_client
+            .register_peer(server_a.endpoint_id(), SocketAddr::V4(server_a.local_addr()))
+            .expect("register iroh peer a");
+        iroh_client
+            .register_peer(server_b.endpoint_id(), SocketAddr::V4(server_b.local_addr()))
+            .expect("register iroh peer b");
+
+        iroh_client
+            .put_object(&server_a.endpoint_id(), IROH_CAS_ALPN, &id, payload)
+            .expect("seed iroh peer a");
+        // Corrupt peer-a's stored object on disk so QUIC GET fails BLAKE3 verification.
+        fs::write(&corrupt_path_a, b"corrupted-iroh-peer-a-payload").expect("corrupt peer a");
+        iroh_client
+            .put_object(&server_b.endpoint_id(), IROH_CAS_ALPN, &id, payload)
+            .expect("seed iroh peer b");
+
+        let local_key = SigningKey::from_bytes(&[0x01_u8; 32]);
+        let local_uri = crate::cas_iroh::format_iroh_uri(&local_key.verifying_key().to_bytes());
+        let peer_a_uri = server_a.iroh_uri();
+        let peer_b_uri = server_b.iroh_uri();
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "local-node".to_string(),
+                    address: local_uri.strip_prefix("iroh://").expect("prefix").to_string(),
+                    cache_endpoint: local_uri,
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+                FleetCasPeer {
+                    host: "peer-iroh-a".to_string(),
+                    address: peer_a_uri.strip_prefix("iroh://").expect("prefix").to_string(),
+                    cache_endpoint: peer_a_uri,
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+                FleetCasPeer {
+                    host: "peer-iroh-b".to_string(),
+                    address: peer_b_uri.strip_prefix("iroh://").expect("prefix").to_string(),
+                    cache_endpoint: peer_b_uri,
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+            ],
+        };
+
+        let plan = CasPeerLookupPlan::from_manifest_with_mode(
+            &manifest,
+            "local-node",
+            None,
+            id.clone(),
+            CasTransportMode::IrohOnly,
+        );
+        let local_store = CasDirectoryStore::open(local_dir.path().to_path_buf()).expect("open local store");
+        let client = CasHttpClient::default()
+            .with_transport_mode(CasTransportMode::IrohOnly)
+            .with_iroh_transport(iroh_client);
+
+        let fetched = client
+            .fetch_through_plan(&plan, Some(&local_store))
+            .expect("must fail over from corrupt iroh peer-a to healthy iroh peer-b")
+            .expect("object must be found on iroh peer-b");
+        assert_eq!(fetched, payload);
+
+        let snap = client.metrics().snapshot();
+        assert_eq!(snap.local_hits, 0);
+        assert_eq!(snap.peer_hits, 1);
+        assert_eq!(snap.misses, 0);
+        assert_eq!(snap.blake3_rejections, 1);
+        assert_eq!(snap.bytes_served, payload.len() as u64);
+
+        server_a.shutdown();
+        server_b.shutdown();
+    }
+
+    #[test]
+    fn iroh_quic_rejects_mismatched_ed25519_peer_identity_fail_closed() {
+        use crunch_rust_cache_core::cas_http::IROH_CAS_ALPN;
+        use ed25519_dalek::SigningKey;
+
+        use crate::cas_iroh::CasIrohClient;
+        use crate::cas_iroh::CasIrohServer;
+
+        let peer_dir = TempDir::new().expect("iroh peer dir");
+        let actual_key = SigningKey::from_bytes(&[0x44_u8; 32]);
+        let wrong_key = SigningKey::from_bytes(&[0x55_u8; 32]);
+
+        let server = CasIrohServer::bind(
+            SocketAddr::from_str("127.0.0.1:0").expect("loopback"),
+            peer_dir.path().to_path_buf(),
+            &actual_key,
+        )
+        .expect("bind iroh server")
+        .spawn()
+        .expect("spawn iroh server");
+
+        let wrong_endpoint_id = wrong_key.verifying_key().to_bytes();
+        let iroh_client = CasIrohClient::with_default_timeout().expect("create iroh client");
+        iroh_client
+            .register_peer(wrong_endpoint_id, SocketAddr::V4(server.local_addr()))
+            .expect("register wrong id");
+
+        let id = CasObjectId::from_bytes(b"identity-pinning-check");
+        let err = iroh_client
+            .get_object(&wrong_endpoint_id, IROH_CAS_ALPN, &id)
+            .expect_err("TLS 1.3 handshake must fail closed on Ed25519 endpoint ID mismatch");
+        assert!(
+            matches!(err, CasServerError::Io { .. }),
+            "expected TLS handshake IO error, got {err:?}"
+        );
+
+        server.shutdown();
     }
 }

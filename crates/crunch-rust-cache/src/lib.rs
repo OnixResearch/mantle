@@ -5,6 +5,7 @@
 //! The shell owns bounded I/O, staging, locking, and atomic publication. The
 //! `crunch-rust-cache-core` crate owns canonical identity and admission logic.
 
+pub mod cas_iroh;
 pub mod cas_server;
 pub mod cc;
 
