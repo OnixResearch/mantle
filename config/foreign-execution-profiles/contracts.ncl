@@ -1,12 +1,8 @@
 # Typed contracts for identity-bound foreign execution profiles.
 
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
 
-let NonNegativeInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value >= 0
-) in
+let NonNegativeInteger = (import "../../contracts/vein_shared.ncl").NonNegativeInteger in
 
 let ForeignScope = std.contract.from_predicate (fun value =>
   value == "foreign-bound"
@@ -28,10 +24,7 @@ let EmptyArray = std.contract.from_predicate (fun value =>
   std.is_array value && std.array.length value == 0
 ) in
 
-let ExactFields = fun fields => std.contract.from_predicate (fun value =>
-  std.is_record value
-  && std.array.all (fun field => std.array.elem field fields) (std.record.fields value)
-) in
+let ExactFields = (import "../../contracts/vein_shared.ncl").ExactFields in
 
 let ResourceLimits = {
   min_memory_bytes | NonNegativeInteger,

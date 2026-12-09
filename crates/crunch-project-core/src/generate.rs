@@ -377,32 +377,26 @@ fn generate_fossil_kind_fields(out: &mut String, repository: &str, selector: &Fo
     });
 }
 
+fn push_indented_field_pair(out: &mut String, first: (&str, &str), second: (&str, &str)) {
+    for (name, value) in [first, second] {
+        push_string_field(out, RenderedStringField {
+            indent: "    ",
+            name,
+            value,
+        });
+    }
+}
+
 fn generate_vcs_common_fields(out: &mut String, kind_name: impl AsRef<str>, repository: &str) {
-    let kind_name = kind_name.as_ref();
-    push_string_field(out, RenderedStringField {
-        indent: "    ",
-        name: "type",
-        value: kind_name,
-    });
-    push_string_field(out, RenderedStringField {
-        indent: "    ",
-        name: "repository",
-        value: repository,
-    });
+    push_indented_field_pair(out, ("type", kind_name.as_ref()), ("repository", repository));
 }
 
 fn push_selector_fields(out: &mut String, selector_type: impl AsRef<str>, selector_value: &str) {
-    let selector_type = selector_type.as_ref();
-    push_string_field(out, RenderedStringField {
-        indent: "    ",
-        name: "selector_type",
-        value: selector_type,
-    });
-    push_string_field(out, RenderedStringField {
-        indent: "    ",
-        name: "selector_value",
-        value: selector_value,
-    });
+    push_indented_field_pair(
+        out,
+        ("selector_type", selector_type.as_ref()),
+        ("selector_value", selector_value),
+    );
 }
 
 fn render_field_name(name: &str) -> String {

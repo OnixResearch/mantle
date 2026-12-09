@@ -330,21 +330,4 @@ fn identity_blocker(code: &str) -> ComponentBlocker {
     blocker(code, "component-evidence", "component evidence could not be canonically identified")
 }
 
-fn stage_label(kind: ComponentStageKind) -> String {
-    let label = match kind {
-        ComponentStageKind::PackageResolution => "package-resolution",
-        ComponentStageKind::Lock => "lock",
-        ComponentStageKind::BindingGeneration => "binding-generation",
-        ComponentStageKind::Compilation => "compilation",
-        ComponentStageKind::Componentization => "componentization",
-        ComponentStageKind::Composition => "composition",
-        ComponentStageKind::Virtualization => "virtualization",
-        ComponentStageKind::MetadataNormalization => "metadata-normalization",
-        ComponentStageKind::BuildValidation => "build-validation",
-        ComponentStageKind::OctetValidation => "octet-validation",
-        ComponentStageKind::Wizer => "wizer",
-        ComponentStageKind::Aot => "aot",
-        ComponentStageKind::MaterializationBundle => "materialization-bundle",
-    };
-    String::from(label)
-}
+use crate::bundle::stage_label;

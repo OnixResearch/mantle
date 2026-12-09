@@ -1,4 +1,3 @@
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -17,7 +16,6 @@ use crate::diagnostic::error;
 use crate::diagnostic::has_errors;
 use crate::diagnostic::ordered;
 use crate::digest::canonical_identity;
-use crate::profile::REQUIRED_NON_CLAIMS;
 
 pub const MATERIALIZATION_REPORT_SCHEMA: &str = "mantle-spacewasm-materialization-report-v1";
 pub const REFERENCE_CLAIM_CLASS: &str = "exact-reference-materialization-facts";
@@ -170,25 +168,13 @@ fn report_disposition(input: &ReportBuildInput, diagnostics: &[Diagnostic]) -> R
 }
 
 fn validate_report_non_claims(non_claims: &[String], diagnostics: &mut Vec<Diagnostic>) {
-    let values: BTreeSet<_> = non_claims.iter().map(String::as_str).collect();
-    for required in REQUIRED_NON_CLAIMS {
-        if !values.contains(required) {
-            diagnostics.push(error(ErrorDiagnostic {
-                code: "missing-required-non-claim",
-                subject: required,
-                message: "report omits a required claim boundary",
-            }));
-        }
-    }
-    if values.len() != non_claims.len() {
-        diagnostics.push(error(ErrorDiagnostic {
-            code: "duplicate-non-claim",
-            subject: "report.non-claims",
-            message: "report non-claims must be unique",
-        }));
-    }
-    debug_assert!(values.len() <= non_claims.len());
-    debug_assert!(non_claims.is_empty() || !values.is_empty());
+    crate::bundle::validate_non_claims_with_messages(
+        non_claims,
+        diagnostics,
+        "report omits a required claim boundary",
+        "report.non-claims",
+        "report non-claims must be unique",
+    );
 }
 
 #[derive(Serialize)]

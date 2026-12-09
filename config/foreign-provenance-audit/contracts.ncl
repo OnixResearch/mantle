@@ -1,8 +1,6 @@
 # Typed contract for bounded foreign provenance audit policy.
 
-let PositiveInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value > 0
-) in
+let PositiveInteger = (import "../../contracts/vein_shared.ncl").PositiveInteger in
 
 let AbsoluteLexicalPath = std.contract.from_predicate (fun value =>
   std.is_string value
@@ -10,10 +8,7 @@ let AbsoluteLexicalPath = std.contract.from_predicate (fun value =>
   && !std.string.is_match "(^|/)\\.\\.(/|$)" value
 ) in
 
-let ExactFields = fun fields => std.contract.from_predicate (fun value =>
-  std.is_record value
-  && std.array.all (fun field => std.array.elem field fields) (std.record.fields value)
-) in
+let ExactFields = (import "../../contracts/vein_shared.ncl").ExactFields in
 
 let AuditPolicyContract = {
   schema | std.contract.from_predicate (fun value => value == "mantle-foreign-provenance-policy-v1"),

@@ -8,8 +8,7 @@ let MAX_UPLOAD_CLASSES = 4 in
 let MAX_UPLOAD_OBJECTS = 65536 in
 let MIN_UPLOAD_BYTES = 0 in
 let MIN_UPLOAD_OBJECTS = 0 in
-let is_route = fun value => (std.array.elem (value) ["cached-local","trusted-substitute","archive-import","source-bundle","p2p-remote-builder","local-build","preflight-error"]
-  && (std.is_string (value))) in
+let is_route = (import "../../contracts/vein_shared.ncl").is_route in
 let is_route_rejection = fun value => ((std.is_record (value)
   && std.array.all (fun field_1 => std.array.elem field_1 ["detail","reason_code","route"]) (std.record.fields (value))
   && (!std.record.has_field "detail" (value) || ((((std.record.get "detail" (value)) == null || ((std.is_string (std.record.get "detail" (value))

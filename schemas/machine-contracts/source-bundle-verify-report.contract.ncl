@@ -8,8 +8,7 @@ let is_identity_array = fun value => ((std.is_array (value)
   && std.array.all (fun item_1 => ((std.is_string (item_1)
   && C.Utf8ByteLength (item_1) <= MAX_SOURCE_ID_BYTES
   && C.IsSafeReference (item_1)))) (value))) in
-let is_readiness = fun value => (std.array.elem (value) ["ready","missing","stale","unsupported","untrusted","network-required","unpinned"]
-  && (std.is_string (value))) in
+let is_readiness = (import "../../contracts/vein_shared.ncl").is_readiness in
 C.FromPredicate (fun value => ((std.is_record (value)
   && std.array.all (fun field_1 => std.array.elem field_1 ["manifest_blake3","missing_records","non_claim","ready_class","stale_records","unsupported_records","untrusted_records"]) (std.record.fields (value))
   && (std.record.has_field "manifest_blake3" (value) && (((std.is_string (std.record.get "manifest_blake3" (value))

@@ -8445,7 +8445,8 @@ fn validate_tinycc27_audit(
     Ok(())
 }
 
-fn validate_tinycc27_event(
+fn validate_stage_event(
+    stage_label: &str,
     event: &ProtectedSeccompAuditEvent,
     expected_path: &Path,
     expected_digest: &str,
@@ -8459,13 +8460,22 @@ fn validate_tinycc27_event(
         && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
     if !valid {
         return Err(StagexTransitionError::Audit(format!(
-            "TinyCC 0.9.27 event for {} did not match exact planned authority",
+            "{stage_label} event for {} did not match exact planned authority",
             event.executable_path.display()
         )));
     }
     assert_eq!(event.executable_path, expected_path);
     assert_eq!(event.digest_hex, expected_digest);
     Ok(())
+}
+
+fn validate_tinycc27_event(
+    event: &ProtectedSeccompAuditEvent,
+    expected_path: &Path,
+    expected_digest: &str,
+    expected_inventory_id: &str,
+) -> Result<(), StagexTransitionError> {
+    validate_stage_event("TinyCC 0.9.27", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn tinycc27_predecessor_event_count(
@@ -8980,21 +8990,7 @@ fn validate_coreutils_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "coreutils event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("coreutils", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn validate_bzip2_audit(
@@ -9078,21 +9074,7 @@ fn validate_bzip2_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "bzip2 event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("bzip2", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn validate_sed_audit(
@@ -9169,21 +9151,7 @@ fn validate_sed_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "GNU sed event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("GNU sed", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn validate_tar_audit(
@@ -9260,21 +9228,7 @@ fn validate_tar_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "GNU tar event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("GNU tar", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn validate_gzip_audit(
@@ -9377,21 +9331,7 @@ fn validate_gzip_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "gzip event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("gzip", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn validate_gnu_patch_audit(
@@ -9470,21 +9410,7 @@ fn validate_gnu_patch_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "GNU patch event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("GNU patch", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn validate_make_audit(
@@ -9556,21 +9482,7 @@ fn validate_make_event(
     expected_digest: &str,
     expected_inventory_id: &str,
 ) -> Result<(), StagexTransitionError> {
-    let valid = event.policy_decision == "allowed"
-        && event.executable_path == expected_path
-        && event.tracee_path == expected_path
-        && event.resolved_host_path == expected_path
-        && event.digest_hex == expected_digest
-        && event.inventory_entry_id.as_deref() == Some(expected_inventory_id);
-    if !valid {
-        return Err(StagexTransitionError::Audit(format!(
-            "GNU Make event for {} did not match exact planned authority",
-            event.executable_path.display()
-        )));
-    }
-    assert_eq!(event.executable_path, expected_path);
-    assert_eq!(event.digest_hex, expected_digest);
-    Ok(())
+    validate_stage_event("GNU Make", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn make_predecessor_event_count(

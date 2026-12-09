@@ -2825,22 +2825,30 @@ fn unreadable_aterm_report(logical_path: &str, file_path: &Path, error: std::io:
     )
 }
 
-fn parse_aterm_file_spec(spec: &str) -> Result<(String, PathBuf), ImportDiagnostic> {
+fn parse_prefixed_drv_file_spec(
+    spec: &str,
+    diagnostic_code: &str,
+    format_hint: &str,
+) -> Result<(String, PathBuf), ImportDiagnostic> {
     let Some((logical_path, file_path)) = spec.split_once(DRV_SPEC_SEPARATOR) else {
-        return Err(diagnostic(
-            "malformed-foreign-derivation-input",
-            None,
-            "--drv must be formatted as /store/prefix/name.drv=/path/to/file.drv",
-        ));
+        return Err(diagnostic(diagnostic_code, None, format_hint));
     };
     if logical_path.is_empty() || file_path.is_empty() {
         return Err(diagnostic(
-            "malformed-foreign-derivation-input",
+            diagnostic_code,
             None,
             "--drv logical path and file path must both be non-empty",
         ));
     }
     Ok((logical_path.to_string(), PathBuf::from(file_path)))
+}
+
+fn parse_aterm_file_spec(spec: &str) -> Result<(String, PathBuf), ImportDiagnostic> {
+    parse_prefixed_drv_file_spec(
+        spec,
+        "malformed-foreign-derivation-input",
+        "--drv must be formatted as /store/prefix/name.drv=/path/to/file.drv",
+    )
 }
 
 fn read_nix_producer_closure(
@@ -3059,21 +3067,11 @@ fn nix_input_rejection(class: &str, message: &str) -> ForeignImportCliReport {
 }
 
 fn parse_drv_file_spec(spec: &str) -> Result<(String, PathBuf), ImportDiagnostic> {
-    let Some((logical_path, file_path)) = spec.split_once(DRV_SPEC_SEPARATOR) else {
-        return Err(diagnostic(
-            "malformed-nix-derivation-input",
-            None,
-            "--drv must be formatted as /nix/store/name.drv=/path/to/file.drv",
-        ));
-    };
-    if logical_path.is_empty() || file_path.is_empty() {
-        return Err(diagnostic(
-            "malformed-nix-derivation-input",
-            None,
-            "--drv logical path and file path must both be non-empty",
-        ));
-    }
-    Ok((logical_path.to_string(), PathBuf::from(file_path)))
+    parse_prefixed_drv_file_spec(
+        spec,
+        "malformed-nix-derivation-input",
+        "--drv must be formatted as /nix/store/name.drv=/path/to/file.drv",
+    )
 }
 
 fn validate_inputs(

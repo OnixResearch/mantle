@@ -308,7 +308,7 @@ pub fn locked_source_identity(kind: LockedKind) -> String {
     source_identity(&kind)
 }
 
-fn source_identity(kind: &LockedKind) -> String {
+pub(crate) fn source_identity(kind: &LockedKind) -> String {
     match kind {
         LockedKind::File { url } => format!("file:{url}"),
         LockedKind::Tarball { url } => format!("tarball:{url}"),

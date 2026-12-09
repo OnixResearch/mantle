@@ -1,10 +1,7 @@
 # Source-review authoring contracts. These validate supplied facts; they neither
 # discover keys/currentness nor produce signatures or review decisions.
 let Exact = fun expected => std.contract.from_predicate (fun value => value == expected) in
-let ExactFields = fun fields => std.contract.from_predicate (fun value =>
-  std.is_record value
-  && std.array.all (fun field => std.array.elem field fields) (std.record.fields value)
-) in
+let ExactFields = (import "../../contracts/vein_shared.ncl").ExactFields in
 let BoundedText = std.contract.from_predicate (fun value =>
   std.is_string value && std.string.length value > 0 && std.string.length value <= 256
 ) in

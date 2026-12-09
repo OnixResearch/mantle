@@ -1,29 +1,15 @@
 # Typed contracts for deterministic Mantlepkgs source-update plans.
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
 let NonExecutableString = std.contract.from_predicate (fun value =>
   std.is_string value
   && std.string.length value > 0
   && !std.string.is_match "\\$\\(|`|\\$\\{|;|[\\n\\r]" value
 ) in
-let Blake3 = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
-) in
-let Blake3OrPlaceholder = std.contract.from_predicate (fun value =>
-  value == "" || (std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value)
-) in
-let PositiveInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value > 0
-) in
-let NonNegativeInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value >= 0
-) in
-let SafeRelativePath = std.contract.from_predicate (fun value =>
-  std.is_string value
-  && std.string.length value > 0
-  && !std.string.is_match "^/|/$|//|(^|/)\\.\\.?(/|$)|\\\\" value
-) in
+let Blake3 = (import "../../contracts/vein_shared.ncl").Blake3 in
+let Blake3OrPlaceholder = (import "../../contracts/vein_shared.ncl").Blake3OrPlaceholder in
+let PositiveInteger = (import "../../contracts/vein_shared.ncl").PositiveInteger in
+let NonNegativeInteger = (import "../../contracts/vein_shared.ncl").NonNegativeInteger in
+let SafeRelativePath = (import "../../contracts/vein_shared.ncl").SafeRelativePath in
 let JsonPointer = std.contract.from_predicate (fun value =>
   std.is_string value
   && std.string.is_match "^/[^/]+(/[^/]+)*$" value
@@ -43,9 +29,7 @@ let SourceQuery = std.contract.from_predicate (fun value =>
 let SourceKind = std.contract.from_predicate (fun value =>
   std.array.elem value ["git-tags", "release-index", "directory-index", "ecosystem-registry"]
 ) in
-let ObservationStatus = std.contract.from_predicate (fun value =>
-  std.array.elem value ["success", "unavailable", "failed"]
-) in
+let ObservationStatus = (import "../../contracts/vein_shared.ncl").ObservationStatus in
 let AdvisoryService = std.contract.from_predicate (fun value =>
   std.array.elem value ["osv", "repology"]
 ) in

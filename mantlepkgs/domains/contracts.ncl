@@ -1,25 +1,15 @@
 # Typed review contracts for Mantlepkgs domain composition.
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
-let Blake3 = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
+let Blake3 = (import "../../contracts/vein_shared.ncl").Blake3 in
 let ExactRevision = std.contract.from_predicate (fun value =>
   std.is_string value
   && (std.string.is_match "^[0-9a-f]{40}$" value || std.string.is_match "^[0-9a-f]{64}$" value)
 ) in
-let PositiveInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value > 0
-) in
+let PositiveInteger = (import "../../contracts/vein_shared.ncl").PositiveInteger in
 let DomainClass = std.contract.from_predicate (fun value =>
   value == "core" || value == "ecosystem"
 ) in
-let Selector = std.contract.from_predicate (fun value =>
-  std.is_string value
-  && std.string.length value > 0
-  && !std.string.is_match "(^\\.|\\.$|\\.\\.|/|\\\\)" value
-) in
+let Selector = (import "../../contracts/vein_shared.ncl").Selector in
 let SourceLockContract = {
   repository | NonEmptyString,
   reference | NonEmptyString,

@@ -831,42 +831,7 @@ fn input_source_label(kind: &InputKind) -> String {
     }
 }
 
-fn lock_source_label(kind: &LockedKind) -> String {
-    match kind {
-        LockedKind::File { url } => format!("file:{url}"),
-        LockedKind::Tarball { url } => format!("tarball:{url}"),
-        LockedKind::Git {
-            repository,
-            rev,
-            ref_name,
-        } => format!("git:{repository}@{}:{rev}", ref_name.clone().unwrap_or_else(|| "<detached>".into())),
-        LockedKind::Darcs {
-            repository,
-            selector,
-            context,
-            weak_hash,
-        } => format!(
-            "darcs:{repository}@{}:{}",
-            selector,
-            context.clone().or_else(|| weak_hash.clone()).unwrap_or_else(|| "<unresolved>".into())
-        ),
-        LockedKind::Pijul {
-            repository,
-            selector,
-            state,
-            change,
-        } => format!(
-            "pijul:{repository}@{}:{state}:{}",
-            selector,
-            change.clone().unwrap_or_else(|| "<no-change>".into())
-        ),
-        LockedKind::Fossil {
-            repository,
-            selector,
-            checkin,
-        } => format!("fossil:{repository}@{selector}:{checkin}"),
-    }
-}
+use crate::retention::source_identity as lock_source_label;
 
 fn git_reference_label(reference: &GitReference) -> String {
     match reference {

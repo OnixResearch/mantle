@@ -415,26 +415,42 @@ fn validate_parent_edges(
     debug_assert!(children.len() <= input.parent_edges.len());
 }
 
-fn validate_non_claims(non_claims: &[String], diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn validate_non_claims_with_messages(
+    non_claims: &[String],
+    diagnostics: &mut Vec<Diagnostic>,
+    missing_message: &'static str,
+    duplicate_subject: &'static str,
+    duplicate_message: &'static str,
+) {
     let values: BTreeSet<_> = non_claims.iter().map(String::as_str).collect();
     for required in REQUIRED_NON_CLAIMS {
         if !values.contains(required) {
             diagnostics.push(error(ErrorDiagnostic {
                 code: "missing-required-non-claim",
                 subject: required,
-                message: "bundle omits a required SpaceWasm claim boundary",
+                message: missing_message,
             }));
         }
     }
     if values.len() != non_claims.len() {
         diagnostics.push(error(ErrorDiagnostic {
             code: "duplicate-non-claim",
-            subject: "bundle.non-claims",
-            message: "bundle non-claims must be unique",
+            subject: duplicate_subject,
+            message: duplicate_message,
         }));
     }
     debug_assert!(values.len() <= non_claims.len());
     debug_assert!(non_claims.is_empty() || !values.is_empty());
+}
+
+fn validate_non_claims(non_claims: &[String], diagnostics: &mut Vec<Diagnostic>) {
+    validate_non_claims_with_messages(
+        non_claims,
+        diagnostics,
+        "bundle omits a required SpaceWasm claim boundary",
+        "bundle.non-claims",
+        "bundle non-claims must be unique",
+    );
 }
 
 fn validate_manifest_identity(manifest: &BundleManifest, diagnostics: &mut Vec<Diagnostic>) {

@@ -182,7 +182,7 @@ fn shared_tree_limits(limits: TreeCopyLimits) -> Result<bounded_tree_core::TreeL
 ///
 /// Returns a blocker if shared exact bytes cannot be represented by the
 /// retained UTF-8 compatibility surface.
-fn bounded_tree_plan(plan: &bounded_tree_core::TreePlan) -> Result<TreeCopyPlan, Vec<TreeCopyBlocker>> {
+pub fn bounded_tree_plan(plan: &bounded_tree_core::TreePlan) -> Result<TreeCopyPlan, Vec<TreeCopyBlocker>> {
     let mut entries = Vec::with_capacity(plan.member_facts().len());
     for fact in plan.member_facts() {
         let relative_path = relative_path_text(fact.path().components())?;
@@ -260,7 +260,7 @@ pub fn plan_tree_copy(
 
 /// Map shared admission blockers to Mantle's retained diagnostic surface.
 #[must_use]
-fn bounded_tree_blockers(error: &bounded_tree_core::PlanError) -> Vec<TreeCopyBlocker> {
+pub fn bounded_tree_blockers(error: &bounded_tree_core::PlanError) -> Vec<TreeCopyBlocker> {
     let mut blockers = error.blockers().iter().map(shared_blocker).collect::<Vec<_>>();
     blockers.sort_by(blocker_order);
     blockers

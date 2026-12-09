@@ -523,7 +523,7 @@ fn request_from_bundle(bundle: MaterializationBundle) -> MaterializationBundleRe
     }
 }
 
-fn stage_label(kind: ComponentStageKind) -> String {
+pub(crate) fn stage_label(kind: ComponentStageKind) -> String {
     let label = match kind {
         ComponentStageKind::PackageResolution => "package-resolution",
         ComponentStageKind::Lock => "lock",

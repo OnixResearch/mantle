@@ -1,26 +1,14 @@
 # Typed review contracts for local Mantlepkgs impact inputs and reports.
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
-let Blake3 = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
-) in
-let Blake3OrPlaceholder = std.contract.from_predicate (fun value =>
-  value == "" || (std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value)
-) in
-let PositiveInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value > 0
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
+let Blake3 = (import "../../contracts/vein_shared.ncl").Blake3 in
+let Blake3OrPlaceholder = (import "../../contracts/vein_shared.ncl").Blake3OrPlaceholder in
+let PositiveInteger = (import "../../contracts/vein_shared.ncl").PositiveInteger in
 let AbsoluteStorePrefix = std.contract.from_predicate (fun value =>
   std.is_string value
   && std.string.is_match "^/[^/].*[^/]$" value
   && !std.string.is_match "//|/\\.\\.?(/|$)" value
 ) in
-let Selector = std.contract.from_predicate (fun value =>
-  std.is_string value
-  && std.string.length value > 0
-  && !std.string.is_match "(^\\.|\\.$|\\.\\.|/|\\\\)" value
-) in
+let Selector = (import "../../contracts/vein_shared.ncl").Selector in
 let PackageKind = std.contract.from_predicate (fun value =>
   value == "package" || value == "variant"
 ) in

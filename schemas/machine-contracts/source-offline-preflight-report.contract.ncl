@@ -13,8 +13,7 @@ let is_identity_array = fun value => ((std.is_array (value)
   && std.array.all (fun item_1 => ((std.is_string (item_1)
   && C.Utf8ByteLength (item_1) <= MAX_SOURCE_ID_BYTES
   && C.IsSafeReference (item_1)))) (value))) in
-let is_kind = fun value => (std.array.elem (value) ["fixed-url","local-path","vcs-snapshot","package-mirror","bootstrap-archive","provider-manifest","toolchain-source-root","proof-input"]
-  && (std.is_string (value))) in
+let is_kind = (import "../../contracts/vein_shared.ncl").is_kind in
 let is_next_action = fun value => ((std.is_record (value)
   && std.array.all (fun field_1 => std.array.elem field_1 ["blocker_class","command_hint","description"]) (std.record.fields (value))
   && (std.record.has_field "blocker_class" (value) && (((std.is_string (std.record.get "blocker_class" (value))
@@ -23,8 +22,7 @@ let is_next_action = fun value => ((std.is_record (value)
   && C.IsRedactionSafe (std.record.get "command_hint" (value))))))
   && (std.record.has_field "description" (value) && (((std.is_string (std.record.get "description" (value))
   && C.IsRedactionSafe (std.record.get "description" (value)))))))) in
-let is_readiness = fun value => (std.array.elem (value) ["ready","missing","stale","unsupported","untrusted","network-required","unpinned"]
-  && (std.is_string (value))) in
+let is_readiness = (import "../../contracts/vein_shared.ncl").is_readiness in
 let is_record = fun value => ((std.is_record (value)
   && std.array.all (fun field_1 => std.array.elem field_1 ["content_blake3","file_count","identity","kind","payload_bytes"]) (std.record.fields (value))
   && (std.record.has_field "content_blake3" (value) && (((std.is_string (std.record.get "content_blake3" (value))

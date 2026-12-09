@@ -1999,18 +1999,37 @@ fn require_gcc40_demangle_string<'a>(
     Ok(actual)
 }
 
+fn require_labeled_object<'a>(
+    value: &'a serde_json::Value,
+    field: &str,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+    value
+        .get(field)
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| format!("{label} missing object field `{field}`"))
+}
+
+fn require_labeled_object_string<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    label: &str,
+) -> Result<&'a str, String> {
+    let actual = object
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{label} missing string field `{field}`"))?;
+    if actual.trim().is_empty() {
+        return Err(format!("{label} `{field}` must not be empty"));
+    }
+    Ok(actual)
+}
+
 fn require_gcc40_demangle_object_string<'a>(
     value: &'a serde_json::Map<String, serde_json::Value>,
     field: &str,
 ) -> Result<&'a str, String> {
-    let actual = value
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("GCC 4.0 native demangle receipt missing string field `{field}`"))?;
-    if actual.trim().is_empty() {
-        return Err(format!("GCC 4.0 native demangle receipt `{field}` must not be empty"));
-    }
-    Ok(actual)
+    require_labeled_object_string(value, field, "GCC 4.0 native demangle receipt")
 }
 
 fn require_gcc40_generator_string<'a>(
@@ -2034,14 +2053,7 @@ fn require_gcc40_generator_object_string<'a>(
     value: &'a serde_json::Map<String, serde_json::Value>,
     field: &str,
 ) -> Result<&'a str, String> {
-    let actual = value
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("GCC 4.0 native generator receipt missing string field `{field}`"))?;
-    if actual.trim().is_empty() {
-        return Err(format!("GCC 4.0 native generator receipt `{field}` must not be empty"));
-    }
-    Ok(actual)
+    require_labeled_object_string(value, field, "GCC 4.0 native generator receipt")
 }
 
 fn require_gcc40_arithmetic_string<'a>(
@@ -2065,14 +2077,7 @@ fn require_gcc40_arithmetic_object_string<'a>(
     value: &'a serde_json::Map<String, serde_json::Value>,
     field: &str,
 ) -> Result<&'a str, String> {
-    let actual = value
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("GCC 4.0 native cc1 arithmetic receipt missing string field `{field}`"))?;
-    if actual.trim().is_empty() {
-        return Err(format!("GCC 4.0 native cc1 arithmetic receipt `{field}` must not be empty"));
-    }
-    Ok(actual)
+    require_labeled_object_string(value, field, "GCC 4.0 native cc1 arithmetic receipt")
 }
 
 fn require_gcc40_derivation_marker(check: DerivationMarkerCheck<'_>) -> Result<(), String> {
@@ -2106,24 +2111,14 @@ fn require_gcc40_boundary_object<'a>(
     value: &'a serde_json::Value,
     field: &str,
 ) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
-    value
-        .get(field)
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| format!("GCC 4.0 native boundary receipt missing object field `{field}`"))
+    require_labeled_object(value, field, "GCC 4.0 native boundary receipt")
 }
 
 fn require_gcc40_boundary_object_string<'a>(
     value: &'a serde_json::Map<String, serde_json::Value>,
     field: &str,
 ) -> Result<&'a str, String> {
-    let actual = value
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("GCC 4.0 native boundary receipt missing string field `{field}`"))?;
-    if actual.trim().is_empty() {
-        return Err(format!("GCC 4.0 native boundary receipt `{field}` must not be empty"));
-    }
-    Ok(actual)
+    require_labeled_object_string(value, field, "GCC 4.0 native boundary receipt")
 }
 
 fn require_gcc40_inventory_string<'a>(
@@ -2815,10 +2810,7 @@ fn require_real_proof_object<'a>(
     value: &'a serde_json::Value,
     field: &str,
 ) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
-    value
-        .get(field)
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| format!("real self-build proof parity receipt missing object field `{field}`"))
+    require_labeled_object(value, field, "real self-build proof parity receipt")
 }
 
 fn require_real_proof_object_string<'a>(
@@ -2839,14 +2831,7 @@ fn require_real_proof_object_non_empty_string<'a>(
     object: &'a serde_json::Map<String, serde_json::Value>,
     field: &str,
 ) -> Result<&'a str, String> {
-    let actual = object
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("real self-build proof parity receipt missing string field `{field}`"))?;
-    if actual.trim().is_empty() {
-        return Err(format!("real self-build proof parity receipt `{field}` must not be empty"));
-    }
-    Ok(actual)
+    require_labeled_object_string(object, field, "real self-build proof parity receipt")
 }
 
 fn require_real_proof_object_digest<'a>(
@@ -2977,24 +2962,14 @@ fn require_self_build_object<'a>(
     value: &'a serde_json::Value,
     field: &str,
 ) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
-    value
-        .get(field)
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| format!("crunch self-build provider-kind linkage missing object field `{field}`"))
+    require_labeled_object(value, field, "crunch self-build provider-kind linkage")
 }
 
 fn require_self_build_object_string<'a>(
     object: &'a serde_json::Map<String, serde_json::Value>,
     field: &str,
 ) -> Result<&'a str, String> {
-    let actual = object
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("crunch self-build provider-kind linkage missing string field `{field}`"))?;
-    if actual.trim().is_empty() {
-        return Err(format!("crunch self-build provider-kind linkage `{field}` must not be empty"));
-    }
-    Ok(actual)
+    require_labeled_object_string(object, field, "crunch self-build provider-kind linkage")
 }
 
 fn validate_seed_full_source_root_contract(path: &Path) -> Result<(), String> {

@@ -1,7 +1,5 @@
 # Typed review contracts for Mantlepkgs historical version resolution.
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
 let Blake3 = std.contract.from_predicate (fun value =>
   value == "" || (std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value)
 ) in
@@ -26,27 +24,15 @@ let NarHash = std.contract.from_predicate (fun value =>
 let SupportedSystem = std.contract.from_predicate (fun value =>
   value == "x86_64-linux"
 ) in
-let PositiveInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value > 0
-) in
-let NonNegativeInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value >= 0
-) in
-let SafeRelativePath = std.contract.from_predicate (fun value =>
-  std.is_string value
-  && std.string.length value > 0
-  && !std.string.is_match "^/|/$|//|(^|/)\\.\\.?(/|$)|\\\\" value
-) in
+let PositiveInteger = (import "../../contracts/vein_shared.ncl").PositiveInteger in
+let NonNegativeInteger = (import "../../contracts/vein_shared.ncl").NonNegativeInteger in
+let SafeRelativePath = (import "../../contracts/vein_shared.ncl").SafeRelativePath in
 let Attribute = std.contract.from_predicate (fun value =>
   std.is_string value
   && std.string.length value > 0
   && std.string.is_match "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$" value
 ) in
-let Selector = std.contract.from_predicate (fun value =>
-  std.is_string value
-  && std.string.length value > 0
-  && !std.string.is_match "(^\\.|\\.$|\\.\\.|/|\\\\)" value
-) in
+let Selector = (import "../../contracts/vein_shared.ncl").Selector in
 let ExactNixpkgsReference = std.contract.from_predicate (fun value =>
   std.is_string value
   && std.string.is_match "^github:NixOS/nixpkgs/[0-9a-f]{40}$" value
@@ -54,9 +40,7 @@ let ExactNixpkgsReference = std.contract.from_predicate (fun value =>
 let ObservationMethod = std.contract.from_predicate (fun value =>
   value == "package-version-attribute"
 ) in
-let ObservationStatus = std.contract.from_predicate (fun value =>
-  std.array.elem value ["success", "unavailable", "failed"]
-) in
+let ObservationStatus = (import "../../contracts/vein_shared.ncl").ObservationStatus in
 let ResolutionStatus = std.contract.from_predicate (fun value =>
   std.array.elem value ["resolved", "blocked"]
 ) in

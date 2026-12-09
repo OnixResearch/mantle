@@ -19,15 +19,9 @@ let CredentialFreeEndpoint = std.contract.from_predicate (fun value =>
   && std.string.length value > 0
   && !std.string.is_match "@|[\n\r]" value
 ) in
-let Blake3 = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
-) in
-let PositiveInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value > 0
-) in
-let NonNegativeInteger = std.contract.from_predicate (fun value =>
-  std.is_number value && std.number.is_integer value && value >= 0
-) in
+let Blake3 = (import "../../contracts/vein_shared.ncl").Blake3 in
+let PositiveInteger = (import "../../contracts/vein_shared.ncl").PositiveInteger in
+let NonNegativeInteger = (import "../../contracts/vein_shared.ncl").NonNegativeInteger in
 let CacheMode = std.contract.from_predicate (fun value =>
   std.array.elem value ["off", "local-read", "local-read-write", "shared-read", "shared-read-write"]
 ) in

@@ -1,16 +1,10 @@
 # Typed contracts for Mantle store retention.
 
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
 
-let PositiveNumber = std.contract.from_predicate (fun value =>
-  std.is_number value && value > 0
-) in
+let PositiveNumber = (import "../../contracts/vein_shared.ncl").PositiveNumber in
 
-let HashAlgorithm = std.contract.from_predicate (fun value =>
-  std.is_string value && value == "BLAKE3"
-) in
+let HashAlgorithm = (import "../../contracts/vein_shared.ncl").HashAlgorithm in
 
 let Durability = std.contract.from_predicate (fun value =>
   std.is_string value &&

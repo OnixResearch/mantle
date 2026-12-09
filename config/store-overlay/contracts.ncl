@@ -1,12 +1,8 @@
 # Typed contracts for Mantle overlay-store composition.
 
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
+let NonEmptyString = (import "../../contracts/vein_shared.ncl").NonEmptyString in
 
-let PositiveNumber = std.contract.from_predicate (fun value =>
-  std.is_number value && value > 0
-) in
+let PositiveNumber = (import "../../contracts/vein_shared.ncl").PositiveNumber in
 
 let BaseLayerBound = std.contract.from_predicate (fun value =>
   std.is_number value && value > 0 && value <= 32
@@ -16,9 +12,7 @@ let RequiredTrue = std.contract.from_predicate (fun value =>
   std.is_bool value && value
 ) in
 
-let HashAlgorithm = std.contract.from_predicate (fun value =>
-  std.is_string value && value == "BLAKE3"
-) in
+let HashAlgorithm = (import "../../contracts/vein_shared.ncl").HashAlgorithm in
 
 let BaseOrder = std.contract.from_predicate (fun value =>
   std.is_string value && value == "declaration-order"
