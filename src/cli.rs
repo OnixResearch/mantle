@@ -305,6 +305,75 @@ pub(crate) enum RustCacheAction {
         #[arg(long)]
         capability: Option<String>,
     },
+
+    /// Export one or more store path closures and push the verified archive over
+    /// Ed25519-pinned Iroh QUIC (or fleet CAS peers).
+    CasPushStore {
+        /// Direct Ed25519-pinned Iroh QUIC peer URI (`iroh://<64-hex>@<ip>[:<port>]`).
+        #[arg(long, conflicts_with_all = ["peers", "host", "peer", "capability"])]
+        to: Option<String>,
+
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
+        #[arg(long, requires = "host", conflicts_with = "to")]
+        peers: Option<PathBuf>,
+
+        /// Local host name (excluded from remote peer selection when `--peers` is used).
+        #[arg(long, requires = "peers", conflicts_with = "to")]
+        host: Option<String>,
+
+        /// Optional explicit target peer host name (must exist in `--peers` and differ from
+        /// `--host`).
+        #[arg(long, requires = "peers", conflicts_with = "to")]
+        peer: Option<String>,
+
+        /// Optional peer capability preference when `--peers` is used without `--peer`.
+        #[arg(long, requires = "peers", conflicts_with = "to")]
+        capability: Option<String>,
+
+        /// Include unsigned store paths in the exported archive.
+        #[arg(long)]
+        trust_unsigned: bool,
+
+        /// Logical store paths (`<store-dir>/<hash>-<name>` or `<hash>-<name>`) to export and push.
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+
+    /// Fetch a BLAKE3-addressed store closure archive over Ed25519-pinned Iroh QUIC
+    /// (or fleet CAS peers) and import it into the local Mantle store.
+    CasPullStore {
+        /// Direct Ed25519-pinned Iroh QUIC peer URI (`iroh://<64-hex>@<ip>[:<port>]`).
+        #[arg(long, conflicts_with_all = ["peers", "host", "capability"])]
+        from: Option<String>,
+
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
+        #[arg(long, requires = "host", conflicts_with = "from")]
+        peers: Option<PathBuf>,
+
+        /// Local host name (excluded from remote peer lookup when `--peers` is used).
+        #[arg(long, requires = "peers", conflicts_with = "from")]
+        host: Option<String>,
+
+        /// 64-character lowercase hex BLAKE3 CAS object digest of the store archive.
+        #[arg(long)]
+        object: String,
+
+        /// Optional peer capability preference when `--peers` is used.
+        #[arg(long, requires = "peers", conflicts_with = "from")]
+        capability: Option<String>,
+
+        /// Trusted public keys for signature verification (name:base64).
+        #[arg(long, value_delimiter = ',')]
+        trusted_public_keys: Vec<String>,
+
+        /// Accept unsigned/unverified PathInfo entries in the imported archive.
+        #[arg(long)]
+        trust_unsigned: bool,
+
+        /// Persist into castore and PathInfo without materializing files under `--store`.
+        #[arg(long)]
+        no_materialize: bool,
+    },
 }
 
 #[derive(clap::Args, Debug, Clone, Copy)]
@@ -3126,7 +3195,7 @@ pub enum StoreAction {
         #[arg(long)]
         all: bool,
 
-        /// Recursively import one complete signed HTTP runtime closure
+        /// Recursively import one or more complete signed HTTP runtime closures
         #[arg(long, conflicts_with = "all")]
         closure: bool,
 
@@ -5137,6 +5206,56 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             file,
             peer: peer.as_deref(),
             capability: capability.as_deref(),
+        }),
+        RustCacheAction::CasPushStore {
+            to,
+            peers,
+            host,
+            peer,
+            capability,
+            trust_unsigned,
+            paths,
+        } => crate::rust_cache_cas_cmd::run_rust_cache_cas_push_store(crate::rust_cache_cas_cmd::CasStorePushInput {
+            store: crate::rust_cache_cas_cmd::CasStoreContext {
+                output_dir: &ctx.store,
+                state_dir: &ctx.resolved_state_dir,
+                backend: ctx.store_backend,
+                store_dir: &ctx.store_prefix,
+                base_state_dirs: &ctx.base_state_dirs,
+            },
+            to: to.as_deref(),
+            peers: peers.as_deref(),
+            host: host.as_deref(),
+            peer: peer.as_deref(),
+            capability: capability.as_deref(),
+            is_trust_unsigned: *trust_unsigned,
+            paths,
+        }),
+        RustCacheAction::CasPullStore {
+            from,
+            peers,
+            host,
+            object,
+            capability,
+            trusted_public_keys,
+            trust_unsigned,
+            no_materialize,
+        } => crate::rust_cache_cas_cmd::run_rust_cache_cas_pull_store(crate::rust_cache_cas_cmd::CasStorePullInput {
+            store: crate::rust_cache_cas_cmd::CasStoreContext {
+                output_dir: &ctx.store,
+                state_dir: &ctx.resolved_state_dir,
+                backend: ctx.store_backend,
+                store_dir: &ctx.store_prefix,
+                base_state_dirs: &ctx.base_state_dirs,
+            },
+            from: from.as_deref(),
+            peers: peers.as_deref(),
+            host: host.as_deref(),
+            object,
+            capability: capability.as_deref(),
+            explicit_trusted_public_keys: trusted_public_keys,
+            is_trust_unsigned: *trust_unsigned,
+            is_materialize: !*no_materialize,
         }),
     }
 }
@@ -11506,6 +11625,84 @@ mod tests {
         ]))
         .expect_err("rust-cache cas-push must reject missing required arguments");
         assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn rust_cache_cas_push_and_pull_store_cli_parse_direct_iroh_and_manifest_modes() {
+        let iroh_uri = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@192.168.1.252:7781";
+        let object_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let store_path = "/nix/store/00000000000000000000000000000000-hello";
+
+        let push_args = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "--nix-compat",
+            "rust-cache",
+            "cas-push-store",
+            "--to",
+            iroh_uri,
+            store_path,
+        ]))
+        .expect("rust-cache cas-push-store --to should parse");
+        assert!(matches!(
+            push_args.command,
+            Command::RustCache {
+                action: RustCacheAction::CasPushStore {
+                    to,
+                    peers: None,
+                    host: None,
+                    trust_unsigned: false,
+                    paths,
+                    ..
+                },
+            } if to.as_deref() == Some(iroh_uri) && paths == vec![store_path.to_string()]
+        ));
+
+        let pull_args = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "--nix-compat",
+            "rust-cache",
+            "cas-pull-store",
+            "--from",
+            iroh_uri,
+            "--object",
+            object_hex,
+            "--trusted-public-keys",
+            "test-key:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ]))
+        .expect("rust-cache cas-pull-store --from should parse");
+        assert!(matches!(
+            pull_args.command,
+            Command::RustCache {
+                action: RustCacheAction::CasPullStore {
+                    from,
+                    peers: None,
+                    host: None,
+                    object,
+                    trusted_public_keys,
+                    trust_unsigned: false,
+                    no_materialize: false,
+                    ..
+                },
+            } if from.as_deref() == Some(iroh_uri)
+                && object == object_hex
+                && trusted_public_keys == vec!["test-key:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()]
+        ));
+
+        let conflict = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "rust-cache",
+            "cas-pull-store",
+            "--from",
+            iroh_uri,
+            "--peers",
+            "/etc/mantle/peers.json",
+            "--host",
+            "aspen2",
+            "--object",
+            object_hex,
+        ]))
+        .expect_err("combining --from and --peers must fail closed");
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

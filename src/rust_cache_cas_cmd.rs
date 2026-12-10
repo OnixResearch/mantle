@@ -1,28 +1,35 @@
 //! Thin imperative CLI shell for `mantle rust-cache cas-serve`,
-//! `mantle rust-cache cas-fetch`, and `mantle rust-cache cas-push`.
+//! `mantle rust-cache cas-fetch`, `mantle rust-cache cas-push`,
+//! `mantle rust-cache cas-push-store`, and `mantle rust-cache cas-pull-store`.
 //!
 //! All Tailscale/RFC1918 bind-address policy, peer manifest validation,
 //! deterministic peer ranking, and BLAKE3 digest verification delegate to
 //! `crunch-rust-cache` and `crunch-rust-cache-core`.
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::Cursor;
 use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crunch_rust_cache::cas_http::CasHttpError;
 use crunch_rust_cache::cas_http::CasObjectId;
 use crunch_rust_cache::cas_http::CasPeerEndpoint;
 use crunch_rust_cache::cas_http::CasPeerLookupPlan;
 use crunch_rust_cache::cas_http::CasTransportMode;
+use crunch_rust_cache::cas_http::IROH_CAS_ALPN;
 use crunch_rust_cache::cas_http::MAX_CAS_OBJECT_BYTES;
+use crunch_rust_cache::cas_http::parse_direct_iroh_peer_uri;
 use crunch_rust_cache::cas_http::parse_peer_http_endpoint;
 use crunch_rust_cache::cas_http::select_peer_endpoints_for_mode;
 use crunch_rust_cache::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache::cas_http::validate_iroh_cas_bind_addr;
 use crunch_rust_cache::cas_http::validate_payload_size;
+use crunch_rust_cache::cas_iroh::CasIrohClient;
 use crunch_rust_cache::cas_iroh::CasIrohServer;
 use crunch_rust_cache::cas_iroh::CasIrohServerHandle;
 use crunch_rust_cache::cas_iroh::IrohCasTransport;
@@ -34,9 +41,14 @@ use crunch_rust_cache::cas_server::CasServerHandle;
 use crunch_rust_cache::fleet_peers::rank_peers_for_host;
 use crunch_rust_cache::load_fleet_cas_peers;
 use serde::Serialize;
+use snix_store::pathinfoservice::PathInfoService;
 use tempfile::NamedTempFile;
 
 use crate::errors::RunError;
+use crate::signing_key::load_configured_trusted_public_keys;
+use crate::signing_key::load_or_generate_signing_keypair;
+
+const STORE_CAS_LOCK_WAIT_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Serialize)]
 struct CasServeReadyLine {
@@ -108,6 +120,58 @@ pub(crate) struct CasPushInput<'a> {
     pub(crate) file: &'a Path,
     pub(crate) peer: Option<&'a str>,
     pub(crate) capability: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CasStoreContext<'a> {
+    pub(crate) output_dir: &'a Path,
+    pub(crate) state_dir: &'a Path,
+    pub(crate) backend: crunch_store::StoreBackend,
+    pub(crate) store_dir: &'a str,
+    pub(crate) base_state_dirs: &'a [PathBuf],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CasStorePushSummary {
+    pub(crate) status: &'static str,
+    pub(crate) object: String,
+    pub(crate) bytes: usize,
+    pub(crate) exported_paths: u32,
+    pub(crate) peer: String,
+    pub(crate) roots: Vec<String>,
+}
+
+pub(crate) struct CasStorePushInput<'a> {
+    pub(crate) store: CasStoreContext<'a>,
+    pub(crate) to: Option<&'a str>,
+    pub(crate) peers: Option<&'a Path>,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) peer: Option<&'a str>,
+    pub(crate) capability: Option<&'a str>,
+    pub(crate) is_trust_unsigned: bool,
+    pub(crate) paths: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CasStorePullSummary {
+    pub(crate) status: &'static str,
+    pub(crate) object: String,
+    pub(crate) bytes: usize,
+    pub(crate) imported: u32,
+    pub(crate) skipped_present: u32,
+    pub(crate) paths: Vec<String>,
+}
+
+pub(crate) struct CasStorePullInput<'a> {
+    pub(crate) store: CasStoreContext<'a>,
+    pub(crate) from: Option<&'a str>,
+    pub(crate) peers: Option<&'a Path>,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) object: &'a str,
+    pub(crate) capability: Option<&'a str>,
+    pub(crate) explicit_trusted_public_keys: &'a [String],
+    pub(crate) is_trust_unsigned: bool,
+    pub(crate) is_materialize: bool,
 }
 
 /// Validate `--bind` (and optional `--iroh-bind` / `--peers`), bind the
@@ -243,28 +307,37 @@ pub(crate) fn run_rust_cache_cas_fetch(input: CasFetchInput<'_>) -> Result<(), R
 /// Execute `cas-fetch` and return its structured summary without writing to stdout.
 pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasFetchSummary, RunError> {
     let object_id = CasObjectId::parse(input.object).map_err(|error| RunError::Build(error.to_string()))?;
-    let manifest = load_fleet_cas_peers(input.peers).map_err(|error| RunError::Build(error.to_string()))?;
-    let mode = transport_mode_for_manifest(&manifest);
-    let plan = CasPeerLookupPlan::from_manifest_with_mode(&manifest, input.host, input.capability, object_id, mode);
-    let mut client = CasHttpClient::default().with_transport_mode(mode);
-    if let Some(iroh_client) =
-        build_iroh_client_for_manifest(&manifest, input.host).map_err(|error| RunError::Build(error.to_string()))?
-    {
-        client = client.with_iroh_transport(iroh_client);
-    }
-    let bytes = match client.fetch_through_plan(&plan, None).map_err(|error| RunError::Build(error.to_string()))? {
-        Some(bytes) => bytes,
-        None => return Err(RunError::Build(format!("cas-http-not-found:{}", plan.object_id))),
-    };
+    let bytes = fetch_bytes_from_manifest_peers(input.peers, input.host, input.capability, &object_id)?;
 
     write_file_atomic(input.out, &bytes)?;
     assert!(input.out.is_file());
     Ok(CasFetchSummary {
         status: "fetched",
-        object: plan.object_id.to_string(),
+        object: object_id.to_string(),
         bytes: bytes.len(),
         out: input.out.display().to_string(),
     })
+}
+
+fn fetch_bytes_from_manifest_peers(
+    peers: &Path,
+    host: &str,
+    capability: Option<&str>,
+    object_id: &CasObjectId,
+) -> Result<Vec<u8>, RunError> {
+    let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
+    let mode = transport_mode_for_manifest(&manifest);
+    let plan = CasPeerLookupPlan::from_manifest_with_mode(&manifest, host, capability, object_id.clone(), mode);
+    let mut client = CasHttpClient::default().with_transport_mode(mode);
+    if let Some(iroh_client) =
+        build_iroh_client_for_manifest(&manifest, host).map_err(|error| RunError::Build(error.to_string()))?
+    {
+        client = client.with_iroh_transport(iroh_client);
+    }
+    match client.fetch_through_plan(&plan, None).map_err(|error| RunError::Build(error.to_string()))? {
+        Some(bytes) => Ok(bytes),
+        None => Err(RunError::Build(format!("cas-http-not-found:{}", plan.object_id))),
+    }
 }
 
 /// Read a bounded local file, BLAKE3-hash it, push it to a ranked or explicit
@@ -286,11 +359,31 @@ pub(crate) fn run_rust_cache_cas_push(input: CasPushInput<'_>) -> Result<(), Run
 pub(crate) fn push_file_to_cas_peer(input: &CasPushInput<'_>) -> Result<CasPushSummary, RunError> {
     let bytes = read_bounded_cas_file(input.file)?;
     let object_id = CasObjectId::from_bytes(&bytes);
-    let manifest = load_fleet_cas_peers(input.peers).map_err(|error| RunError::Build(error.to_string()))?;
+    let target_host =
+        push_bytes_to_manifest_peer(input.peers, input.host, input.peer, input.capability, &object_id, &bytes)?;
+
+    assert!(!target_host.is_empty());
+    Ok(CasPushSummary {
+        status: "pushed",
+        object: object_id.to_string(),
+        bytes: bytes.len(),
+        peer: target_host,
+    })
+}
+
+fn push_bytes_to_manifest_peer(
+    peers: &Path,
+    host: &str,
+    explicit_peer: Option<&str>,
+    capability: Option<&str>,
+    object_id: &CasObjectId,
+    bytes: &[u8],
+) -> Result<String, RunError> {
+    let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
     let mode = transport_mode_for_manifest(&manifest);
 
-    let (target_host, target_endpoint) = if let Some(explicit_peer) = input.peer {
-        if explicit_peer == input.host {
+    let (target_host, target_endpoint) = if let Some(explicit_peer) = explicit_peer {
+        if explicit_peer == host {
             return Err(RunError::Build(format!("cas-push: target --peer must differ from --host ({explicit_peer})")));
         }
         let peer =
@@ -306,7 +399,7 @@ pub(crate) fn push_file_to_cas_peer(input: &CasPushInput<'_>) -> Result<CasPushS
         })?;
         (peer.host.clone(), endpoint)
     } else {
-        let ranked = rank_peers_for_host(&manifest, input.host, input.capability);
+        let ranked = rank_peers_for_host(&manifest, host, capability);
         let mut chosen = None;
         for peer in ranked {
             let Ok(parsed) = CasPeerEndpoint::parse(&peer.cache_endpoint) else {
@@ -324,31 +417,271 @@ pub(crate) fn push_file_to_cas_peer(input: &CasPushInput<'_>) -> Result<CasPushS
 
     match target_endpoint {
         CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
-            let iroh_client = build_iroh_client_for_manifest(&manifest, input.host)
+            let iroh_client = build_iroh_client_for_manifest(&manifest, host)
                 .map_err(|error| RunError::Build(error.to_string()))?
                 .ok_or_else(|| {
                     RunError::Build(format!("cas-push: no direct Iroh address resolved for peer {target_host}"))
                 })?;
             iroh_client
-                .put_object(&endpoint_id, alpn, &object_id, &bytes)
+                .put_object(&endpoint_id, alpn, object_id, bytes)
                 .map_err(|error| RunError::Build(error.to_string()))?;
         }
         CasPeerEndpoint::HttpTailnet { url } => {
             let (addr, _prefix) = parse_peer_http_endpoint(&url).map_err(|error| RunError::Build(error.to_string()))?;
             let client = CasHttpClient::default().with_transport_mode(mode);
             client
-                .put_object(SocketAddr::V4(addr), &object_id, &bytes)
+                .put_object(SocketAddr::V4(addr), object_id, bytes)
                 .map_err(|error| RunError::Build(error.to_string()))?;
         }
     }
 
-    assert!(!target_host.is_empty());
-    Ok(CasPushSummary {
+    Ok(target_host)
+}
+
+/// Export one or more store path closures into a signed `mantle-store-archive-v1`
+/// payload, push it over Ed25519-pinned Iroh QUIC (direct `--to iroh://...` or
+/// fleet `--peers`), and emit a JSON summary line to `stdout`.
+pub(crate) fn run_rust_cache_cas_push_store(input: CasStorePushInput<'_>) -> Result<(), RunError> {
+    let summary = push_store_closure_to_cas_peer(&input)?;
+    let line = serde_json::to_string(&summary)
+        .map_err(|error| RunError::Internal(format!("serializing CAS store push summary: {error}")))?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| RunError::Internal(format!("writing CAS store push summary: {error}")))?;
+    assert_eq!(summary.status, "pushed");
+    Ok(())
+}
+
+/// Execute `cas-push-store` and return its structured summary without writing to stdout.
+pub(crate) fn push_store_closure_to_cas_peer(input: &CasStorePushInput<'_>) -> Result<CasStorePushSummary, RunError> {
+    if input.paths.is_empty() {
+        return Err(RunError::Build("cas-push-store: provide at least one store path".to_string()));
+    }
+    let direct_target = match (input.to, input.peers, input.host) {
+        (Some(to_uri), None, None) => {
+            let (endpoint_id, addr) =
+                parse_direct_iroh_peer_uri(to_uri).map_err(|error| RunError::Build(error.to_string()))?;
+            Some((to_uri.to_string(), endpoint_id, addr))
+        }
+        (None, Some(_), Some(_)) => None,
+        _ => {
+            return Err(RunError::Build(
+                "cas-push-store: specify either --to iroh://<64-hex>@<ip>[:<port>] or --peers with --host".to_string(),
+            ));
+        }
+    };
+
+    let parsed_paths = parse_store_path_selectors(input.paths, input.store.store_dir)?;
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|error| RunError::Internal(format!("creating CAS store push runtime: {error}")))?;
+    let (archive_bytes, export_report, root_labels) = runtime.block_on(async {
+        let store = open_cas_store_handle(input.store).await?;
+        let mut selected = Vec::with_capacity(parsed_paths.len());
+        let mut seen_digests = BTreeSet::new();
+        for store_path in &parsed_paths {
+            if !seen_digests.insert(*store_path.digest()) {
+                continue;
+            }
+            let path_info = store
+                .pathinfo_service()
+                .get(*store_path.digest())
+                .await
+                .map_err(|error| RunError::Internal(format!("reading PathInfo for {store_path}: {error}")))?
+                .ok_or_else(|| RunError::Build(format!("cas-push-store: store path not found: {store_path}")))?;
+            if path_info.store_path != *store_path {
+                return Err(RunError::Build(format!("cas-push-store: store path identity mismatch for {store_path}")));
+            }
+            selected.push(path_info);
+        }
+        let roots = selected
+            .iter()
+            .map(|pi| pi.store_path.to_absolute_path_with_prefix(input.store.store_dir))
+            .collect::<Vec<_>>();
+        let mut archive_bytes = Vec::new();
+        let report = crunch_store::export_store_archive(
+            &store,
+            &selected,
+            &mut archive_bytes,
+            &crunch_store::ArchiveExportOptions {
+                trust_unsigned: input.is_trust_unsigned,
+            },
+        )
+        .await
+        .map_err(|error| RunError::Build(format!("cas-push-store: exporting store closure archive: {error}")))?;
+        Ok::<_, RunError>((archive_bytes, report, roots))
+    })?;
+    drop(runtime);
+
+    validate_payload_size(archive_bytes.len()).map_err(|error| RunError::Build(error.to_string()))?;
+    let object_id = CasObjectId::from_bytes(&archive_bytes);
+
+    let peer_label = if let Some((to_uri, endpoint_id, addr)) = direct_target {
+        let client = CasIrohClient::with_default_timeout().map_err(|error| RunError::Build(error.to_string()))?;
+        client
+            .register_peer(endpoint_id, SocketAddr::V4(addr))
+            .map_err(|error| RunError::Build(error.to_string()))?;
+        client
+            .put_object(&endpoint_id, IROH_CAS_ALPN, &object_id, &archive_bytes)
+            .map_err(|error| RunError::Build(error.to_string()))?;
+        to_uri
+    } else {
+        let peers = input.peers.ok_or_else(|| RunError::Build("cas-push-store: --peers missing".to_string()))?;
+        let host = input.host.ok_or_else(|| RunError::Build("cas-push-store: --host missing".to_string()))?;
+        push_bytes_to_manifest_peer(peers, host, input.peer, input.capability, &object_id, &archive_bytes)?
+    };
+
+    assert!(!peer_label.is_empty());
+    assert!(export_report.exported_count >= 1);
+    Ok(CasStorePushSummary {
         status: "pushed",
         object: object_id.to_string(),
-        bytes: bytes.len(),
-        peer: target_host,
+        bytes: archive_bytes.len(),
+        exported_paths: export_report.exported_count,
+        peer: peer_label,
+        roots: root_labels,
     })
+}
+
+/// Fetch a BLAKE3-verified `mantle-store-archive-v1` object over Ed25519-pinned
+/// Iroh QUIC (direct `--from iroh://...` or fleet `--peers`), import its verified
+/// closure into the local Mantle store, and emit a JSON summary line to `stdout`.
+pub(crate) fn run_rust_cache_cas_pull_store(input: CasStorePullInput<'_>) -> Result<(), RunError> {
+    let summary = pull_store_closure_from_cas_peer(&input)?;
+    let line = serde_json::to_string(&summary)
+        .map_err(|error| RunError::Internal(format!("serializing CAS store pull summary: {error}")))?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| RunError::Internal(format!("writing CAS store pull summary: {error}")))?;
+    assert_eq!(summary.status, "pulled");
+    Ok(())
+}
+
+/// Execute `cas-pull-store` and return its structured summary without writing to stdout.
+pub(crate) fn pull_store_closure_from_cas_peer(input: &CasStorePullInput<'_>) -> Result<CasStorePullSummary, RunError> {
+    let object_id = CasObjectId::parse(input.object).map_err(|error| RunError::Build(error.to_string()))?;
+    let bytes = match (input.from, input.peers, input.host) {
+        (Some(from_uri), None, None) => {
+            let (endpoint_id, addr) =
+                parse_direct_iroh_peer_uri(from_uri).map_err(|error| RunError::Build(error.to_string()))?;
+            let client = CasIrohClient::with_default_timeout().map_err(|error| RunError::Build(error.to_string()))?;
+            client
+                .register_peer(endpoint_id, SocketAddr::V4(addr))
+                .map_err(|error| RunError::Build(error.to_string()))?;
+            match client
+                .get_object(&endpoint_id, IROH_CAS_ALPN, &object_id)
+                .map_err(|error| RunError::Build(error.to_string()))?
+            {
+                Some(bytes) => bytes,
+                None => return Err(RunError::Build(format!("cas-http-not-found:{object_id}"))),
+            }
+        }
+        (None, Some(peers), Some(host)) => fetch_bytes_from_manifest_peers(peers, host, input.capability, &object_id)?,
+        _ => {
+            return Err(RunError::Build(
+                "cas-pull-store: specify either --from iroh://<64-hex>@<ip>[:<port>] or --peers with --host"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let parsed_explicit = crate::store_cmd::parse_trusted_public_keys(input.explicit_trusted_public_keys)?;
+    let configured_keys = load_configured_trusted_public_keys(parsed_explicit.as_deref(), input.store.state_dir)?;
+    let trusted_public_keys = if input.store.backend == crunch_store::StoreBackend::Casita {
+        configured_keys.unwrap_or_default()
+    } else {
+        let keypair = load_or_generate_signing_keypair(None, input.store.state_dir, true)?;
+        crunch_build::build_trusted_keys(&keypair, configured_keys.as_deref())
+    };
+
+    crunch_store::StoreConfig::preflight_backend_identity_for(
+        input.store.backend,
+        input.store.state_dir,
+        input.store.store_dir,
+        input.store.base_state_dirs,
+        None,
+    )
+    .map_err(|error| RunError::Internal(format!("opening store: {error}")))?;
+    let _guard = crunch_store::StoreMutationGuard::acquire_wait_bounded(
+        input.store.state_dir,
+        "mantle rust-cache cas-pull-store",
+        STORE_CAS_LOCK_WAIT_TIMEOUT_MS,
+    )
+    .map_err(|error| RunError::Internal(format!("acquiring store mutation lock: {error}")))?;
+
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|error| RunError::Internal(format!("creating CAS store pull runtime: {error}")))?;
+    let import_report = runtime.block_on(async {
+        let mut store = open_cas_store_handle(input.store).await?;
+        if input.store.backend == crunch_store::StoreBackend::Casita {
+            store
+                .recover_casita_gc_under_guard(&_guard)
+                .await
+                .map_err(|error| RunError::Build(format!("recovering Casita GC before store import: {error}")))?;
+        }
+        let mut cursor = Cursor::new(bytes.as_slice());
+        crunch_store::import_store_archive(&store, &mut cursor, &crunch_store::ArchiveImportOptions {
+            trust_unsigned: input.is_trust_unsigned,
+            trusted_public_keys,
+            materialize: input.is_materialize,
+        })
+        .await
+        .map_err(|error| RunError::Build(format!("cas-pull-store: importing store closure archive: {error}")))
+    })?;
+
+    Ok(CasStorePullSummary {
+        status: "pulled",
+        object: object_id.to_string(),
+        bytes: bytes.len(),
+        imported: import_report.imported_count,
+        skipped_present: import_report.skipped_already_present_count,
+        paths: import_report.paths.into_iter().map(|entry| entry.store_path).collect(),
+    })
+}
+
+fn parse_store_path_selectors(
+    selectors: &[String],
+    store_dir: &str,
+) -> Result<Vec<nix_compat::store_path::StorePath<String>>, RunError> {
+    let mut parsed = Vec::with_capacity(selectors.len());
+    for selector in selectors {
+        let store_path = if selector.starts_with('/') {
+            nix_compat::store_path::StorePath::from_absolute_path_with_prefix(selector.as_bytes(), store_dir).map_err(
+                |error| {
+                    RunError::Build(format!(
+                        "cas-push-store: invalid logical store path '{selector}' under {store_dir}: {error}"
+                    ))
+                },
+            )?
+        } else {
+            nix_compat::store_path::StorePath::from_bytes(selector.as_bytes())
+                .map_err(|error| RunError::Build(format!("cas-push-store: invalid store path '{selector}': {error}")))?
+        };
+        parsed.push(store_path);
+    }
+    Ok(parsed)
+}
+
+async fn open_cas_store_handle(ctx: CasStoreContext<'_>) -> Result<crunch_store::StoreHandle, RunError> {
+    if ctx.store_dir.is_empty() || !Path::new(ctx.store_dir).is_absolute() {
+        return Err(RunError::Internal(format!(
+            "logical store directory must be absolute and non-empty: {:?}",
+            ctx.store_dir
+        )));
+    }
+    crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+        backend: ctx.backend,
+        state_dir: ctx.state_dir.to_path_buf(),
+        output_dir: ctx.output_dir.to_path_buf(),
+        remote_cache_urls: Vec::new(),
+        fallback_mode: crunch_store::StoreFallbackMode::Practical,
+        store_dir: ctx.store_dir.to_string(),
+        base_state_dirs: ctx.base_state_dirs.to_vec(),
+        source_admission: None,
+    })
+    .await
+    .map_err(|error| RunError::Internal(format!("opening store: {error}")))
 }
 
 fn read_bounded_cas_file(path: &Path) -> Result<Vec<u8>, RunError> {
@@ -886,6 +1219,354 @@ mod tests {
         assert_eq!(fetched.status, "fetched");
         assert_eq!(fetched.bytes, payload.len());
         assert_eq!(fs::read(&out_file).expect("read fetched"), payload);
+
+        server_a.shutdown();
+    }
+
+    #[test]
+    fn cas_push_store_and_cas_pull_store_iroh_quic_closure_roundtrip_and_fail_closed_gates() {
+        use crunch_rust_cache::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+        use nix_compat::store_path::StorePath;
+        use snix_store::nar::ingest_nar_and_hash;
+        use snix_store::path_info::PathInfo;
+        use tokio::io::AsyncWriteExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cas_dir_a = temp.path().join("cas-a");
+        let iroh_key_a_path = temp.path().join("peer-a-iroh.key");
+
+        let peer_a_store_out = temp.path().join("peer-a-store");
+        let peer_a_state = temp.path().join("peer-a-state");
+        let peer_b_store_out = temp.path().join("peer-b-store");
+        let peer_b_state = temp.path().join("peer-b-state");
+        let peer_c_store_out = temp.path().join("peer-c-store");
+        let peer_c_state = temp.path().join("peer-c-state");
+        let peer_d_store_out = temp.path().join("peer-d-store");
+        let peer_d_state = temp.path().join("peer-d-state");
+        for dir in [
+            &peer_a_store_out,
+            &peer_a_state,
+            &peer_b_store_out,
+            &peer_b_state,
+            &peer_c_store_out,
+            &peer_c_state,
+            &peer_d_store_out,
+            &peer_d_state,
+        ] {
+            fs::create_dir_all(dir).expect("create test dir");
+        }
+
+        let store_prefix = "/mantle/store";
+        let peer_a_keypair =
+            load_or_generate_signing_keypair(None, &peer_a_state, true).expect("peer-a signing keypair");
+        let peer_a_pub_key = peer_a_keypair.verifying_key.to_string();
+
+        // Populate Peer A's Mantle store with a signed 2-path closure: root -> child.
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (child_path, root_path) = rt.block_on(async {
+            let store_a = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+                backend: crunch_store::StoreBackend::Snix,
+                state_dir: peer_a_state.clone(),
+                output_dir: peer_a_store_out.clone(),
+                remote_cache_urls: Vec::new(),
+                fallback_mode: crunch_store::StoreFallbackMode::Practical,
+                store_dir: store_prefix.to_string(),
+                base_state_dirs: Vec::new(),
+                source_admission: None,
+            })
+            .await
+            .expect("open peer A store");
+
+            async fn seed_signed_file(
+                store: &crunch_store::StoreHandle,
+                signing_key: &nix_compat::narinfo::SigningKey<ed25519_dalek::SigningKey>,
+                name: &str,
+                content: &[u8],
+                references: Vec<StorePath<String>>,
+            ) -> StorePath<String> {
+                let mut nar_buf = Vec::new();
+                {
+                    let nar_writer = nix_compat::nar::writer::r#async::open(&mut nar_buf).await.expect("open nar");
+                    let mut reader = std::io::Cursor::new(content);
+                    nar_writer.file(false, content.len() as u64, &mut reader).await.expect("write nar file");
+                    AsyncWriteExt::flush(&mut nar_buf).await.expect("flush nar");
+                }
+                let mut cursor = std::io::Cursor::new(nar_buf.as_slice());
+                let (node, nar_sha256, nar_size) =
+                    ingest_nar_and_hash(store.blob_service(), store.directory_service(), &mut cursor, &None)
+                        .await
+                        .expect("ingest nar");
+                let digest_hash = blake3::hash(&nar_buf);
+                let mut sp_digest = [0_u8; 20];
+                sp_digest.copy_from_slice(&digest_hash.as_bytes()[..20]);
+                let store_path: StorePath<String> =
+                    StorePath::from_name_and_digest_fixed(name, sp_digest).expect("store path");
+                let mut pi = PathInfo {
+                    store_path: store_path.clone(),
+                    node,
+                    references,
+                    nar_sha256,
+                    nar_size,
+                    signatures: Vec::new(),
+                    deriver: None,
+                    ca: None,
+                };
+                let sp_ref = pi.store_path.as_ref();
+                let ref_refs = pi.references.iter().map(StorePath::as_ref).collect::<Vec<_>>();
+                let fp = nix_compat::narinfo::fingerprint_with_store_dir(
+                    &sp_ref,
+                    &pi.nar_sha256,
+                    pi.nar_size,
+                    ref_refs.iter(),
+                    store.store_dir(),
+                );
+                let sig = signing_key.sign(fp.as_bytes()).to_owned();
+                pi.signatures.push(sig);
+                store.pathinfo_service().put(pi).await.expect("persist pathinfo");
+                store_path
+            }
+
+            let child = seed_signed_file(
+                &store_a,
+                &peer_a_keypair.signing_key,
+                "iroh-dep-child",
+                b"child-payload-over-quic",
+                Vec::new(),
+            )
+            .await;
+            let root = seed_signed_file(
+                &store_a,
+                &peer_a_keypair.signing_key,
+                "iroh-app-root",
+                b"root-payload-referencing-child",
+                vec![child.clone()],
+            )
+            .await;
+            (child, root)
+        });
+        drop(rt);
+
+        // Start Peer A's Ed25519-pinned Iroh QUIC CAS server (zero HTTP Harmonia server!).
+        let mut ready_a = Vec::new();
+        let server_a = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &cas_dir_a,
+                iroh_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                iroh_secret_key: Some(&iroh_key_a_path),
+                peers: None,
+                host: None,
+            },
+            &mut ready_a,
+        )
+        .expect("start peer A Iroh QUIC server");
+        let iroh_a = server_a.iroh.as_ref().expect("peer A Iroh server handle");
+        let peer_a_direct_uri = format!("{}@{}", iroh_a.iroh_uri(), iroh_a.local_addr());
+
+        // 1. Peer A exports the signed closure (root + child) and pushes over Ed25519-pinned Iroh QUIC.
+        let root_abs = root_path.to_absolute_path_with_prefix(store_prefix);
+        let push_summary = push_store_closure_to_cas_peer(&CasStorePushInput {
+            store: CasStoreContext {
+                output_dir: &peer_a_store_out,
+                state_dir: &peer_a_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            to: Some(&peer_a_direct_uri),
+            peers: None,
+            host: None,
+            peer: None,
+            capability: None,
+            is_trust_unsigned: false,
+            paths: std::slice::from_ref(&root_abs),
+        })
+        .expect("cas-push-store over direct Iroh QUIC should succeed");
+        assert_eq!(push_summary.status, "pushed");
+        assert_eq!(push_summary.exported_paths, 2);
+        assert_eq!(push_summary.roots, vec![root_abs.clone()]);
+
+        // 2. Peer B pulls over Ed25519-pinned Iroh QUIC into Peer B's fresh Mantle store.
+        let pull_summary = pull_store_closure_from_cas_peer(&CasStorePullInput {
+            store: CasStoreContext {
+                output_dir: &peer_b_store_out,
+                state_dir: &peer_b_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            from: Some(&peer_a_direct_uri),
+            peers: None,
+            host: None,
+            object: &push_summary.object,
+            capability: None,
+            explicit_trusted_public_keys: std::slice::from_ref(&peer_a_pub_key),
+            is_trust_unsigned: false,
+            is_materialize: true,
+        })
+        .expect("cas-pull-store over direct Iroh QUIC should succeed");
+        assert_eq!(pull_summary.status, "pulled");
+        assert_eq!(pull_summary.object, push_summary.object);
+        assert_eq!(pull_summary.imported, 2);
+        assert_eq!(pull_summary.skipped_present, 0);
+
+        // Verify Peer B materialized both root and child with exact payload bytes and PathInfo!
+        let peer_b_child_disk = peer_b_store_out.join(child_path.to_string());
+        let peer_b_root_disk = peer_b_store_out.join(root_path.to_string());
+        assert_eq!(fs::read(&peer_b_child_disk).expect("read peer B child"), b"child-payload-over-quic");
+        assert_eq!(fs::read(&peer_b_root_disk).expect("read peer B root"), b"root-payload-referencing-child");
+
+        // Repeat pull into Peer B is idempotent.
+        let repeat_summary = pull_store_closure_from_cas_peer(&CasStorePullInput {
+            store: CasStoreContext {
+                output_dir: &peer_b_store_out,
+                state_dir: &peer_b_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            from: Some(&peer_a_direct_uri),
+            peers: None,
+            host: None,
+            object: &push_summary.object,
+            capability: None,
+            explicit_trusted_public_keys: std::slice::from_ref(&peer_a_pub_key),
+            is_trust_unsigned: false,
+            is_materialize: true,
+        })
+        .expect("repeat cas-pull-store should be idempotent");
+        assert_eq!(repeat_summary.imported, 0);
+        assert_eq!(repeat_summary.skipped_present, 2);
+
+        // 3. Fail-closed gate A: wrong pinned Ed25519 endpoint ID rejected during TLS 1.3 handshake.
+        let wrong_id_uri =
+            format!("iroh://ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@{}", iroh_a.local_addr());
+        let bad_peer_err = pull_store_closure_from_cas_peer(&CasStorePullInput {
+            store: CasStoreContext {
+                output_dir: &peer_c_store_out,
+                state_dir: &peer_c_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            from: Some(&wrong_id_uri),
+            peers: None,
+            host: None,
+            object: &push_summary.object,
+            capability: None,
+            explicit_trusted_public_keys: std::slice::from_ref(&peer_a_pub_key),
+            is_trust_unsigned: false,
+            is_materialize: true,
+        })
+        .expect_err("wrong Ed25519 endpoint ID must fail closed");
+        assert!(
+            bad_peer_err.message().contains("iroh-quic-handshake"),
+            "unexpected error for wrong Ed25519 pin: {}",
+            bad_peer_err.message()
+        );
+        assert!(!peer_c_store_out.join(root_path.to_string()).exists());
+
+        // 4. Fail-closed gate B: untrusted NAR signature rejected before admitting any path into Peer C.
+        let untrusted_err = pull_store_closure_from_cas_peer(&CasStorePullInput {
+            store: CasStoreContext {
+                output_dir: &peer_c_store_out,
+                state_dir: &peer_c_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            from: Some(&peer_a_direct_uri),
+            peers: None,
+            host: None,
+            object: &push_summary.object,
+            capability: None,
+            explicit_trusted_public_keys: &[],
+            is_trust_unsigned: false,
+            is_materialize: true,
+        })
+        .expect_err("untrusted NAR signatures must fail closed");
+        assert!(
+            untrusted_err.message().contains("untrusted") || untrusted_err.message().contains("signature"),
+            "unexpected error for untrusted signatures: {}",
+            untrusted_err.message()
+        );
+        assert!(!peer_c_store_out.join(root_path.to_string()).exists());
+
+        // 5. Fail-closed gate C: public IP rejected before any socket I/O.
+        let public_uri = format!("{}@8.8.8.8:7781", iroh_a.iroh_uri());
+        let public_err = pull_store_closure_from_cas_peer(&CasStorePullInput {
+            store: CasStoreContext {
+                output_dir: &peer_c_store_out,
+                state_dir: &peer_c_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            from: Some(&public_uri),
+            peers: None,
+            host: None,
+            object: &push_summary.object,
+            capability: None,
+            explicit_trusted_public_keys: std::slice::from_ref(&peer_a_pub_key),
+            is_trust_unsigned: false,
+            is_materialize: true,
+        })
+        .expect_err("public IP Iroh URI must fail closed");
+        assert!(public_err.message().contains("cas-http-non-tailscale-bind"));
+
+        // 6. Manifest (`--peers` + `--host`) iroh-only mode also pulls verified closure into Peer D.
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "peer-a".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: iroh_a.iroh_uri(),
+                    role: "coordinator".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(iroh_a.local_addr().port()),
+                },
+                FleetCasPeer {
+                    host: "peer-d".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_string(),
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(7781),
+                },
+            ],
+        };
+        let peers_path = temp.path().join("peers-store-iroh.json");
+        fs::write(&peers_path, serde_json::to_vec(&manifest).expect("manifest json")).expect("write peers");
+
+        let manifest_pull = pull_store_closure_from_cas_peer(&CasStorePullInput {
+            store: CasStoreContext {
+                output_dir: &peer_d_store_out,
+                state_dir: &peer_d_state,
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: store_prefix,
+                base_state_dirs: &[],
+            },
+            from: None,
+            peers: Some(&peers_path),
+            host: Some("peer-d"),
+            object: &push_summary.object,
+            capability: Some("rust-cache"),
+            explicit_trusted_public_keys: std::slice::from_ref(&peer_a_pub_key),
+            is_trust_unsigned: false,
+            is_materialize: true,
+        })
+        .expect("manifest iroh-only cas-pull-store should succeed");
+        assert_eq!(manifest_pull.imported, 2);
+        assert_eq!(
+            fs::read(peer_d_store_out.join(root_path.to_string())).expect("read peer D root"),
+            b"root-payload-referencing-child"
+        );
 
         server_a.shutdown();
     }

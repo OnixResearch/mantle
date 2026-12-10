@@ -236,6 +236,7 @@ pub use pull::PullSource;
 pub use pull::PulledPath;
 pub use pull::import_http_cache_closure;
 pub use pull::import_http_cache_closure_with_validator;
+pub use pull::import_http_cache_closures;
 pub use pull::import_paths_from_cache_dir;
 pub use pull::import_paths_from_http_cache;
 pub use pull::probe_http_cache_path;

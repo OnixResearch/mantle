@@ -772,6 +772,52 @@ pub fn resolve_iroh_peer_endpoints(
     Ok(resolved)
 }
 
+/// Parse a direct Ed25519-pinned Iroh QUIC peer URI of the form
+/// `iroh://<64-lowercase-hex-endpoint-id>@<ipv4>[:<port>]`.
+///
+/// The port defaults to [`DEFAULT_CAS_IROH_PORT`] (`7781`) when omitted and must
+/// be non-zero. The IPv4 host is validated against private LAN (RFC 1918),
+/// Tailscale CGNAT (`100.64.0.0/10`), or loopback (`127.0.0.1`) policy via
+/// [`validate_iroh_cas_bind_addr`]; public, wildcard, link-local, or IPv6 hosts
+/// fail closed.
+pub fn parse_direct_iroh_peer_uri(raw: &str) -> Result<([u8; IROH_ENDPOINT_ID_BYTES], SocketAddrV4), CasHttpError> {
+    let Some(rest) = raw.strip_prefix(IROH_URI_SCHEME) else {
+        return Err(CasHttpError::InvalidIrohEndpoint(raw.to_string()));
+    };
+    let Some((id_hex, host_port)) = rest.split_once('@') else {
+        return Err(CasHttpError::InvalidIrohEndpoint(format!("missing-peer-address:{raw}")));
+    };
+    if host_port.is_empty()
+        || host_port.contains('@')
+        || host_port.contains('/')
+        || host_port.contains('?')
+        || host_port.contains('#')
+    {
+        return Err(CasHttpError::InvalidIrohEndpoint(raw.to_string()));
+    }
+    let endpoint_id = parse_iroh_endpoint_id(&format!("{IROH_URI_SCHEME}{id_hex}"))?;
+    if host_port.starts_with('[') {
+        return Err(CasHttpError::NonTailscaleBind(host_port.to_string()));
+    }
+    let (host_str, port) = match host_port.split_once(':') {
+        Some((host, port_str)) => {
+            let parsed_port = port_str
+                .parse::<u16>()
+                .map_err(|_| CasHttpError::InvalidIrohEndpoint(format!("invalid-port:{raw}")))?;
+            if parsed_port == 0 {
+                return Err(CasHttpError::InvalidIrohEndpoint(format!("zero-iroh-port:{raw}")));
+            }
+            (host, parsed_port)
+        }
+        None => (host_port, DEFAULT_CAS_IROH_PORT),
+    };
+    let ip = Ipv4Addr::from_str(host_str).map_err(|_| CasHttpError::NonTailscaleBind(host_str.to_string()))?;
+    let validated = validate_iroh_cas_bind_addr(SocketAddr::V4(SocketAddrV4::new(ip, port)))?;
+    assert!(validated.port() > 0);
+    assert!(is_allowed_private_iroh_ipv4(*validated.ip()));
+    Ok((endpoint_id, validated))
+}
+
 /// Outcome of a single peer CAS fetch attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasPeerAttemptOutcome {
@@ -1471,6 +1517,45 @@ mantle_cas_peer_hit_rate_permille 750\n";
             let err = resolve_iroh_peer_endpoints(&bad_manifest, "local-node")
                 .expect_err("non-private peer IP must fail closed");
             assert!(matches!(err, CasHttpError::NonTailscaleBind(_)));
+        }
+    }
+
+    #[test]
+    fn parse_direct_iroh_peer_uri_accepts_private_lan_and_rejects_public_or_malformed() {
+        let id_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected_id = parse_iroh_endpoint_id(&format!("iroh://{id_hex}")).expect("valid endpoint id");
+
+        let (id_lan, addr_lan) =
+            parse_direct_iroh_peer_uri(&format!("iroh://{id_hex}@192.168.1.252:7781")).expect("RFC1918 with port");
+        assert_eq!(id_lan, expected_id);
+        assert_eq!(addr_lan, SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 252), 7781));
+
+        let (id_default_port, addr_default_port) =
+            parse_direct_iroh_peer_uri(&format!("iroh://{id_hex}@10.0.0.5")).expect("RFC1918 default port");
+        assert_eq!(id_default_port, expected_id);
+        assert_eq!(addr_default_port, SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), DEFAULT_CAS_IROH_PORT));
+
+        let (id_loopback, addr_loopback) =
+            parse_direct_iroh_peer_uri(&format!("iroh://{id_hex}@127.0.0.1:41234")).expect("loopback with port");
+        assert_eq!(id_loopback, expected_id);
+        assert_eq!(addr_loopback, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41234));
+
+        for bad_ip in ["8.8.8.8:7781", "0.0.0.0:7781", "169.254.1.1:7781", "[::1]:7781"] {
+            let err = parse_direct_iroh_peer_uri(&format!("iroh://{id_hex}@{bad_ip}"))
+                .expect_err("disallowed host must fail closed");
+            assert!(matches!(err, CasHttpError::NonTailscaleBind(_)), "unexpected error for {bad_ip}: {err:?}");
+        }
+
+        for malformed in [
+            format!("http://{id_hex}@127.0.0.1:7781"),
+            format!("iroh://{id_hex}"),
+            "iroh://deadbeef@127.0.0.1:7781".to_string(),
+            format!("iroh://{id_hex}@127.0.0.1:0"),
+            format!("iroh://{id_hex}@127.0.0.1:7781/extra"),
+            format!("iroh://{id_hex}@user@127.0.0.1:7781"),
+        ] {
+            let err = parse_direct_iroh_peer_uri(&malformed).expect_err("malformed direct Iroh URI must fail closed");
+            assert!(matches!(err, CasHttpError::InvalidIrohEndpoint(_)), "unexpected error for {malformed}: {err:?}");
         }
     }
 }

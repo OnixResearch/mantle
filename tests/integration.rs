@@ -314,6 +314,96 @@ async fn make_http_pull_cache_fixture_with_store_dir(work_dir: &Path, store_dir:
     )
 }
 
+async fn make_multi_root_http_pull_cache_fixture(work_dir: &Path) -> (PathBuf, String, String, String, String) {
+    use nix_compat::store_path::StorePath;
+    use snix_castore::Node;
+    use snix_store::path_info::PathInfo;
+    use snix_store::pathinfoservice::PathInfoService;
+    use tokio::io::AsyncWriteExt;
+
+    let store_dir = "/mantle/store";
+    let store = open_http_pull_test_store_with_store_dir(&work_dir.join("multi-seed-store"), store_dir).await;
+    let (keypair, _) = crunch_build::signing::generate_keypair();
+
+    async fn put_signed(
+        store: &crunch_store::StoreHandle,
+        signing_key: &nix_compat::narinfo::SigningKey<ed25519_dalek::SigningKey>,
+        store_dir: &str,
+        name: &str,
+        digest_byte: u8,
+        content: &[u8],
+        references: Vec<StorePath<String>>,
+    ) -> PathInfo {
+        let mut writer = store.blob_service().open_write().await;
+        writer.write_all(content).await.unwrap();
+        let blob_digest = writer.close().await.unwrap();
+        let node = Node::File {
+            digest: blob_digest,
+            size: content.len() as u64,
+            executable: false,
+        };
+        let nar_bytes = render_http_pull_nar_bytes(store, &node).await;
+        let nar_sha256: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&nar_bytes).into()
+        };
+        let store_path = StorePath::from_name_and_digest_fixed(name, [digest_byte; 20]).unwrap();
+        let mut path_info = PathInfo {
+            store_path,
+            node,
+            references,
+            nar_sha256,
+            nar_size: nar_bytes.len() as u64,
+            signatures: vec![],
+            deriver: None,
+            ca: None,
+        };
+        let sp_ref = path_info.store_path.as_ref();
+        let ref_refs = path_info.references.iter().map(StorePath::as_ref).collect::<Vec<_>>();
+        let fingerprint = nix_compat::narinfo::fingerprint_with_store_dir(
+            &sp_ref,
+            &path_info.nar_sha256,
+            path_info.nar_size,
+            ref_refs.iter(),
+            store_dir,
+        );
+        path_info.signatures.push(signing_key.sign(fingerprint.as_bytes()).to_owned());
+        store.pathinfo_service().put(path_info.clone()).await.unwrap();
+        path_info
+    }
+
+    let shared =
+        put_signed(&store, &keypair.signing_key, store_dir, "batch-shared", 11, b"shared-content", vec![]).await;
+    let root_one =
+        put_signed(&store, &keypair.signing_key, store_dir, "batch-root-one", 12, b"root-one-content", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+    let root_two =
+        put_signed(&store, &keypair.signing_key, store_dir, "batch-root-two", 13, b"root-two-content", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+
+    let cache_dir = work_dir.join("multi-cache");
+    crunch_store::export_paths_to_cache_dir(
+        &store,
+        &[shared.clone(), root_one.clone(), root_two.clone()],
+        &cache_dir,
+        &crunch_store::PushOptions { trust_unsigned: false },
+    )
+    .await
+    .unwrap();
+
+    (
+        cache_dir,
+        shared.store_path.to_absolute_path_with_prefix(store_dir),
+        root_one.store_path.to_absolute_path_with_prefix(store_dir),
+        root_two.store_path.to_absolute_path_with_prefix(store_dir),
+        keypair.verifying_key.to_string(),
+    )
+}
+
 // ── Phase 2: Eval tests ─────────────────────────────────────────
 
 #[test]
@@ -1559,7 +1649,7 @@ fn store_pull_http_requires_explicit_paths() {
 }
 
 #[test]
-fn store_pull_http_closure_requires_exactly_one_root() {
+fn store_pull_http_closure_requires_at_least_one_root() {
     let store_dir = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
     crunch_cmd()
@@ -1574,30 +1664,204 @@ fn store_pull_http_closure_requires_exactly_one_root() {
         .arg("--closure")
         .assert()
         .code(3)
-        .stderr(predicate::str::contains("--closure requires exactly one explicit logical store path"));
+        .stderr(predicate::str::contains("--closure requires at least one explicit logical store path"));
 }
 
 #[test]
-fn store_pull_http_closure_rejects_multiple_roots() {
-    let store_dir = tempfile::tempdir().unwrap();
-    let state_dir = tempfile::tempdir().unwrap();
-    const FIRST_ROOT: &str = "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first";
-    const SECOND_ROOT: &str = "/mantle/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-second";
-    crunch_cmd()
+fn store_pull_http_closure_multi_root_batch_and_warm_skip() {
+    if !require_loopback_network("store_pull_http_closure_multi_root_batch_and_warm_skip") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (cache_dir, shared_path, root_one, root_two, trusted_public_key) =
+        runtime.block_on(make_multi_root_http_pull_cache_fixture(work.path()));
+    let server = HttpFixtureServer::serve_cache_dir(&cache_dir);
+    let base_url = server.base_url.clone();
+    let store_dir = work.path().join("multi-closure-pull-store");
+    let state_dir = work.path().join("multi-closure-pull-state");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let binding_config = write_pull_source_binding(work.path(), &base_url);
+
+    // Cold batch pull of BOTH roots + shared dependency in one invocation.
+    let cold = crunch_cmd()
+        .arg("--remote-binding-config")
+        .arg(&binding_config)
         .arg("--store")
-        .arg(store_dir.path())
+        .arg(&store_dir)
         .arg("--state-dir")
-        .arg(state_dir.path())
+        .arg(&state_dir)
         .arg("store")
         .arg("pull")
         .arg("--from")
-        .arg("https://cache.example.com")
+        .arg(&base_url)
         .arg("--closure")
-        .arg(FIRST_ROOT)
-        .arg(SECOND_ROOT)
-        .assert()
-        .code(3)
-        .stderr(predicate::str::contains("--closure requires exactly one explicit logical store path"));
+        .arg("--trusted-public-keys")
+        .arg(&trusted_public_key)
+        .arg(&root_one)
+        .arg(&root_two)
+        .output()
+        .expect("multi-root HTTP closure pull should execute");
+    let cold_stdout = String::from_utf8_lossy(&cold.stdout);
+    let cold_stderr = String::from_utf8_lossy(&cold.stderr);
+    assert!(
+        cold.status.success(),
+        "cold multi-root closure pull failed (exit {}):\nstdout: {cold_stdout}\nstderr: {cold_stderr}",
+        cold.status.code().unwrap_or(-1),
+    );
+    assert!(cold_stdout.contains("CLOSURE plan_blake3="), "stdout: {cold_stdout}");
+    assert!(cold_stdout.contains("members=3"), "stdout: {cold_stdout}");
+    assert!(cold_stdout.contains("reused=0"), "stdout: {cold_stdout}");
+    assert!(cold_stdout.contains("admitted=true"), "stdout: {cold_stdout}");
+    assert!(cold_stderr.contains("imported=3"), "stderr: {cold_stderr}");
+
+    for logical_path in [&shared_path, &root_one, &root_two] {
+        let name = logical_path.rsplit('/').next().unwrap();
+        assert!(store_dir.join(name).exists(), "expected materialized path {name}");
+    }
+
+    // Shut down the HTTP server completely; warm repeat MUST skip with 0 HTTP requests!
+    drop(server);
+    let warm = crunch_cmd()
+        .arg("--remote-binding-config")
+        .arg(&binding_config)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("store")
+        .arg("pull")
+        .arg("--from")
+        .arg(&base_url)
+        .arg("--closure")
+        .arg("--trusted-public-keys")
+        .arg(&trusted_public_key)
+        .arg(&root_one)
+        .arg(&root_two)
+        .output()
+        .expect("warm multi-root HTTP closure pull should execute");
+    let warm_stdout = String::from_utf8_lossy(&warm.stdout);
+    let warm_stderr = String::from_utf8_lossy(&warm.stderr);
+    assert!(
+        warm.status.success(),
+        "warm multi-root closure pull failed (exit {}):\nstdout: {warm_stdout}\nstderr: {warm_stderr}",
+        warm.status.code().unwrap_or(-1),
+    );
+    assert!(warm_stdout.contains("CLOSURE plan_blake3="), "stdout: {warm_stdout}");
+    assert!(warm_stdout.contains("members=3"), "stdout: {warm_stdout}");
+    assert!(warm_stdout.contains("reused=3"), "stdout: {warm_stdout}");
+    assert!(warm_stdout.contains("admitted=true"), "stdout: {warm_stdout}");
+    assert!(warm_stderr.contains("imported=0"), "stderr: {warm_stderr}");
+    assert!(warm_stderr.contains("skipped_present=3"), "stderr: {warm_stderr}");
+}
+
+#[test]
+fn rust_cache_cas_store_iroh_quic_cli_peer_transfer_end_to_end() {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::process::Stdio;
+
+    if !require_loopback_network("rust_cache_cas_store_iroh_quic_cli_peer_transfer_end_to_end") {
+        return;
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_cache_dir, shared_path, root_one, _root_two, trusted_public_key) =
+        runtime.block_on(make_multi_root_http_pull_cache_fixture(work.path()));
+    let peer_a_base = work.path().join("multi-seed-store");
+    let peer_a_store = peer_a_base.join("output");
+    let peer_a_state = peer_a_base.join("state");
+    let peer_b_store = work.path().join("iroh-peer-b-store");
+    let peer_b_state = work.path().join("iroh-peer-b-state");
+    let cas_dir = work.path().join("iroh-cas-dir");
+    let iroh_key_path = work.path().join("iroh-peer-a.key");
+    std::fs::create_dir_all(&peer_b_store).unwrap();
+    std::fs::create_dir_all(&peer_b_state).unwrap();
+
+    // Start `mantle rust-cache cas-serve --iroh-bind 127.0.0.1:0` (zero Harmonia HTTP server!).
+    let mut server_child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mantle"))
+        .args(["rust-cache", "cas-serve", "--bind", "127.0.0.1:0", "--store"])
+        .arg(&cas_dir)
+        .args(["--iroh-bind", "127.0.0.1:0", "--iroh-secret-key"])
+        .arg(&iroh_key_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mantle rust-cache cas-serve");
+
+    let mut ready_line = String::new();
+    {
+        let stdout = server_child.stdout.as_mut().expect("cas-serve stdout piped");
+        let mut reader = BufReader::new(stdout);
+        reader.read_line(&mut ready_line).expect("read cas-serve ready JSON line");
+    }
+    let ready_json: serde_json::Value = serde_json::from_str(ready_line.trim()).expect("parse cas-serve ready JSON");
+    assert_eq!(ready_json["status"], "listening");
+    let iroh_bind = ready_json["iroh_bind"].as_str().expect("iroh_bind present");
+    let iroh_endpoint_id = ready_json["iroh_endpoint_id"].as_str().expect("iroh_endpoint_id present");
+    let direct_iroh_uri = format!("{iroh_endpoint_id}@{iroh_bind}");
+
+    // Peer A exports signed closure (root_one + shared_path) and pushes over Ed25519-pinned Iroh QUIC.
+    let push_out = crunch_cmd()
+        .arg("--store")
+        .arg(&peer_a_store)
+        .arg("--state-dir")
+        .arg(&peer_a_state)
+        .args(["rust-cache", "cas-push-store", "--to", &direct_iroh_uri, &root_one])
+        .output()
+        .expect("run cas-push-store");
+    let push_stdout = String::from_utf8_lossy(&push_out.stdout);
+    let push_stderr = String::from_utf8_lossy(&push_out.stderr);
+    assert!(
+        push_out.status.success(),
+        "cas-push-store failed (exit {}):\nstdout: {push_stdout}\nstderr: {push_stderr}",
+        push_out.status.code().unwrap_or(-1),
+    );
+    let push_json: serde_json::Value = serde_json::from_str(push_stdout.trim()).expect("parse cas-push-store JSON");
+    assert_eq!(push_json["status"], "pushed");
+    assert_eq!(push_json["exported_paths"], 2);
+    let object_hex = push_json["object"].as_str().expect("object digest").to_string();
+
+    // Peer B pulls over Ed25519-pinned Iroh QUIC into its fresh Mantle store.
+    let pull_out = crunch_cmd()
+        .arg("--store")
+        .arg(&peer_b_store)
+        .arg("--state-dir")
+        .arg(&peer_b_state)
+        .args([
+            "rust-cache",
+            "cas-pull-store",
+            "--from",
+            &direct_iroh_uri,
+            "--object",
+            &object_hex,
+            "--trusted-public-keys",
+            &trusted_public_key,
+        ])
+        .output()
+        .expect("run cas-pull-store");
+    let pull_stdout = String::from_utf8_lossy(&pull_out.stdout);
+    let pull_stderr = String::from_utf8_lossy(&pull_out.stderr);
+    let _ = server_child.kill();
+    let _ = server_child.wait();
+
+    assert!(
+        pull_out.status.success(),
+        "cas-pull-store failed (exit {}):\nstdout: {pull_stdout}\nstderr: {pull_stderr}",
+        pull_out.status.code().unwrap_or(-1),
+    );
+    let pull_json: serde_json::Value = serde_json::from_str(pull_stdout.trim()).expect("parse cas-pull-store JSON");
+    assert_eq!(pull_json["status"], "pulled");
+    assert_eq!(pull_json["object"], object_hex);
+    assert_eq!(pull_json["imported"], 2);
+    assert_eq!(pull_json["skipped_present"], 0);
+
+    let shared_name = shared_path.rsplit('/').next().unwrap();
+    let root_name = root_one.rsplit('/').next().unwrap();
+    assert_eq!(std::fs::read(peer_b_store.join(shared_name)).expect("peer B shared"), b"shared-content");
+    assert_eq!(std::fs::read(peer_b_store.join(root_name)).expect("peer B root"), b"root-one-content");
 }
 
 #[test]

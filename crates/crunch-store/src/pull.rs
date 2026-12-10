@@ -455,8 +455,22 @@ pub async fn import_http_cache_closure(
     options: &PullOptions,
     limits: HttpClosureLimits,
 ) -> Result<HttpClosurePullReport, Error> {
-    import_http_cache_closure_with_validator(handle, cache_url, std::slice::from_ref(root), options, limits, |_| Ok(()))
-        .await
+    import_http_cache_closures(handle, cache_url, std::slice::from_ref(root), options, limits).await
+}
+
+/// Discover and import one or more complete signed HTTP cache closures in one batch.
+///
+/// Shares a single HTTP client (keep-alive) across all roots, deduplicates shared
+/// closure members, and skips all network I/O when the complete transitive closure
+/// for every root is already present, trusted, and complete locally.
+pub async fn import_http_cache_closures(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+) -> Result<HttpClosurePullReport, Error> {
+    import_http_cache_closure_with_validator(handle, cache_url, roots, options, limits, |_| Ok(())).await
 }
 
 /// Discover and validate the complete metadata closure before content import.
@@ -477,12 +491,42 @@ where
     let _source_lease = handle.admit_http_source(cache_url)?;
     handle.revalidate_overlay_bases()?;
     validate_http_cache_url(cache_url)?;
-    let client = build_http_pull_client()?;
     let normalized_cache_url = normalize_http_cache_base_url(cache_url);
+
+    // 100x warm fast-path: if every requested root and every transitive reference
+    // is already persisted with trusted signatures and complete castore content,
+    // return immediately with zero HTTP requests.
+    if let Some((plan, local_members)) =
+        try_resolve_local_complete_closure(handle, &normalized_cache_url, roots, options, limits).await?
+    {
+        if !verify_http_closure_plan_identity(&plan).map_err(http_closure_plan_error)? {
+            return Err(Error::Store("http-closure-plan-identity-mismatch".to_string()));
+        }
+        validate_plan(&plan).map_err(Error::Store)?;
+        for member in &plan.members {
+            let path_info = local_members
+                .get(&member.store_path)
+                .ok_or_else(|| Error::Store(format!("http-closure-local-member-missing: {}", member.store_path)))?;
+            ensure_local_path_materialized(handle, path_info).await?;
+        }
+        let reused_complete_count = u32::try_from(plan.members.len())
+            .map_err(|_| Error::Store("http-closure-reused-count-overflow".to_string()))?;
+        let mut pull = empty_pull_report(0);
+        pull.skipped_already_present_count = reused_complete_count;
+        handle.revalidate_overlay_bases()?;
+        return Ok(HttpClosurePullReport {
+            plan,
+            pull,
+            reused_complete_count,
+            roots_admitted: true,
+        });
+    }
+
+    let client = build_http_pull_client()?;
     validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir()).await?;
 
     let discovered =
-        discover_http_cache_closure(&client, &normalized_cache_url, roots, handle.store_dir(), options, limits).await?;
+        discover_http_cache_closure(handle, &client, &normalized_cache_url, roots, options, limits).await?;
     if !verify_http_closure_plan_identity(&discovered.plan).map_err(http_closure_plan_error)? {
         return Err(Error::Store("http-closure-plan-identity-mismatch".to_string()));
     }
@@ -535,19 +579,137 @@ struct DiscoveredHttpNarinfo {
 }
 
 #[derive(Debug)]
+enum DiscoveredClosureMember {
+    Http(DiscoveredHttpNarinfo),
+    LocalComplete(Box<PathInfo>),
+}
+
+#[derive(Debug)]
 struct DiscoveredHttpClosure {
     plan: HttpClosurePlan,
-    narinfos: BTreeMap<String, DiscoveredHttpNarinfo>,
+    members: BTreeMap<String, DiscoveredClosureMember>,
+}
+
+fn local_pathinfo_observation_blake3(path_info: &PathInfo, store_dir: &str) -> [u8; 32] {
+    const LOCAL_CLOSURE_OBSERVATION_DOMAIN: &[u8] = b"mantle-local-closure-reuse-v1\0";
+    let mut references = path_info.references.iter().map(ToString::to_string).collect::<Vec<_>>();
+    references.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LOCAL_CLOSURE_OBSERVATION_DOMAIN);
+    hasher.update(store_dir.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(path_info.store_path.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&path_info.nar_sha256);
+    hasher.update(&path_info.nar_size.to_le_bytes());
+    for reference in &references {
+        hasher.update(reference.as_bytes());
+        hasher.update(b"\0");
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn pathinfo_has_duplicate_references(references: &[StorePath<String>]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    for reference in references {
+        if !seen.insert(reference.digest()) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn local_closure_observation(
+    handle: &StoreHandle,
+    requested_path: &StorePath<String>,
+    options: &PullOptions,
+) -> Result<Option<(HttpClosureObservation, PathInfo)>, Error> {
+    let Some(path_info) = handle
+        .pathinfo_service()
+        .get(*requested_path.digest())
+        .await
+        .map_err(|error| Error::PathInfoService(format!("checking local closure member PathInfo: {error}")))?
+    else {
+        return Ok(None);
+    };
+    if path_info.store_path != *requested_path {
+        return Ok(None);
+    }
+    if !verify_pathinfo_signatures(&path_info, handle.store_dir(), options) {
+        return Ok(None);
+    }
+    if !handle.castore_has_complete_content(&path_info.node).await? {
+        return Ok(None);
+    }
+    if pathinfo_has_duplicate_references(&path_info.references) {
+        return Ok(None);
+    }
+    let observation = HttpClosureObservation {
+        requested_path: requested_path.clone(),
+        returned_path: path_info.store_path.clone(),
+        references: path_info.references.clone(),
+        nar_sha256: path_info.nar_sha256,
+        nar_size: path_info.nar_size,
+        narinfo_blake3: local_pathinfo_observation_blake3(&path_info, handle.store_dir()),
+    };
+    Ok(Some((observation, path_info)))
+}
+
+async fn try_resolve_local_complete_closure(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+) -> Result<Option<(HttpClosurePlan, BTreeMap<String, PathInfo>)>, Error> {
+    let trust_policy_blake3 = http_pull_trust_policy_blake3(options)?;
+    let mut builder = HttpClosurePlanBuilder::new(
+        roots.to_vec(),
+        cache_url.to_string(),
+        trust_policy_blake3,
+        handle.store_dir().to_string(),
+        limits,
+    )
+    .map_err(http_closure_plan_error)?;
+    let mut local_members = BTreeMap::new();
+
+    while let Some(request) = builder.take_next_request().map_err(http_closure_plan_error)? {
+        let Some((observation, path_info)) = local_closure_observation(handle, &request.path, options).await? else {
+            return Ok(None);
+        };
+        let map_key = request.path.to_string();
+        if builder.observe(observation).is_err() {
+            return Ok(None);
+        }
+        local_members.insert(map_key, path_info);
+    }
+    let plan = builder.finalize().map_err(http_closure_plan_error)?;
+    if plan.members.len() != local_members.len() {
+        return Ok(None);
+    }
+    Ok(Some((plan, local_members)))
+}
+
+async fn ensure_local_path_materialized(handle: &StoreHandle, path_info: &PathInfo) -> Result<(), Error> {
+    let abs_path = path_info.store_path.to_absolute_path_with_prefix(handle.output_dir_str());
+    match std::fs::symlink_metadata(Path::new(&abs_path)) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            export_admitted_path(handle, path_info, PullTransport::Http).await
+        }
+        Err(error) => Err(Error::Export(format!("inspecting materialized closure member {abs_path}: {error}"))),
+    }
 }
 
 async fn discover_http_cache_closure(
+    handle: &StoreHandle,
     client: &reqwest::Client,
     cache_url: &Url,
     roots: &[StorePath<String>],
-    store_dir: &str,
     options: &PullOptions,
     limits: HttpClosureLimits,
 ) -> Result<DiscoveredHttpClosure, Error> {
+    let store_dir = handle.store_dir();
     let trust_policy_blake3 = http_pull_trust_policy_blake3(options)?;
     let mut builder = HttpClosurePlanBuilder::new(
         roots.to_vec(),
@@ -557,25 +719,33 @@ async fn discover_http_cache_closure(
         limits,
     )
     .map_err(http_closure_plan_error)?;
-    let mut narinfos = BTreeMap::new();
+    let mut members = BTreeMap::new();
 
     while let Some(request) = builder.take_next_request().map_err(http_closure_plan_error)? {
+        let map_key = request.path.to_string();
+        if let Some((observation, path_info)) = local_closure_observation(handle, &request.path, options).await? {
+            builder.observe(observation).map_err(http_closure_plan_error)?;
+            members.insert(map_key, DiscoveredClosureMember::LocalComplete(Box::new(path_info)));
+            continue;
+        }
         let text = fetch_required_closure_narinfo(client, cache_url, &request.path, limits.max_narinfo_bytes).await?;
         let observation = strict_http_closure_observation(&text, &request.path, store_dir, options)?;
-        let map_key = request.path.to_string();
         builder.observe(observation).map_err(http_closure_plan_error)?;
-        narinfos.insert(map_key, DiscoveredHttpNarinfo {
-            path: request.path,
-            text,
-        });
+        members.insert(
+            map_key,
+            DiscoveredClosureMember::Http(DiscoveredHttpNarinfo {
+                path: request.path,
+                text,
+            }),
+        );
     }
     let plan = builder.finalize().map_err(http_closure_plan_error)?;
-    if plan.members.len() != narinfos.len() {
+    if plan.members.len() != members.len() {
         return Err(Error::Store("http-closure-plan-member-count-mismatch".to_string()));
     }
-    debug_assert_eq!(plan.roots.len(), roots.len());
-    debug_assert_eq!(plan.members.len(), narinfos.len());
-    Ok(DiscoveredHttpClosure { plan, narinfos })
+    debug_assert!(!plan.roots.is_empty() && plan.roots.len() <= roots.len());
+    debug_assert_eq!(plan.members.len(), members.len());
+    Ok(DiscoveredHttpClosure { plan, members })
 }
 
 async fn fetch_required_closure_narinfo(
@@ -638,17 +808,26 @@ async fn import_discovered_http_closure(
     };
 
     for member in &discovered.plan.members {
-        let discovered_narinfo = discovered
-            .narinfos
+        let discovered_member = discovered
+            .members
             .get(&member.store_path)
             .ok_or_else(|| Error::Store(format!("http-closure-missing-planned-metadata: {}", member.store_path)))?;
-        if local_member_is_complete(handle, discovered_narinfo, member, options).await? {
-            ensure_local_member_exported(handle, &discovered_narinfo.path).await?;
-            reused_complete_count = reused_complete_count.saturating_add(1);
-            pull.skipped_already_present_count = pull.skipped_already_present_count.saturating_add(1);
-            continue;
+        match discovered_member {
+            DiscoveredClosureMember::LocalComplete(path_info) => {
+                ensure_local_path_materialized(handle, path_info).await?;
+                reused_complete_count = reused_complete_count.saturating_add(1);
+                pull.skipped_already_present_count = pull.skipped_already_present_count.saturating_add(1);
+            }
+            DiscoveredClosureMember::Http(discovered_narinfo) => {
+                if local_member_is_complete(handle, discovered_narinfo, member, options).await? {
+                    ensure_local_member_exported(handle, &discovered_narinfo.path).await?;
+                    reused_complete_count = reused_complete_count.saturating_add(1);
+                    pull.skipped_already_present_count = pull.skipped_already_present_count.saturating_add(1);
+                    continue;
+                }
+                import_planned_http_member(&context, discovered_narinfo, member, &mut pull).await?;
+            }
         }
-        import_planned_http_member(&context, discovered_narinfo, member, &mut pull).await?;
     }
 
     let members_by_path = discovered
@@ -660,13 +839,21 @@ async fn import_discovered_http_closure(
     let mut roots_admitted = true;
     for root in &discovered.plan.roots {
         let root_member = discovered
-            .narinfos
+            .members
             .get(root)
             .ok_or_else(|| Error::Store(format!("http-closure-seed-metadata-missing-after-import: {root}")))?;
         let member = members_by_path
             .get(root.as_str())
             .ok_or_else(|| Error::Store(format!("http-closure-seed-not-in-plan: {root}")))?;
-        roots_admitted = roots_admitted && local_member_is_complete(handle, root_member, member, options).await?;
+        let admitted = match root_member {
+            DiscoveredClosureMember::LocalComplete(path_info) => {
+                local_path_is_complete(handle, &path_info.store_path, member, options).await?
+            }
+            DiscoveredClosureMember::Http(discovered_narinfo) => {
+                local_member_is_complete(handle, discovered_narinfo, member, options).await?
+            }
+        };
+        roots_admitted = roots_admitted && admitted;
     }
     if !roots_admitted {
         return Err(Error::Store("http-closure-seed-not-admitted".to_string()));
@@ -686,33 +873,42 @@ async fn local_member_is_complete(
     member: &HttpClosurePlanMember,
     options: &PullOptions,
 ) -> Result<bool, Error> {
+    local_path_is_complete(handle, &discovered.path, member, options).await
+}
+
+async fn local_path_is_complete(
+    handle: &StoreHandle,
+    expected_path: &StorePath<String>,
+    member: &HttpClosurePlanMember,
+    options: &PullOptions,
+) -> Result<bool, Error> {
     let Some(path_info) = handle
         .pathinfo_service()
-        .get(*discovered.path.digest())
+        .get(*expected_path.digest())
         .await
         .map_err(|error| Error::PathInfoService(format!("checking closure member PathInfo: {error}")))?
     else {
         return Ok(false);
     };
-    ensure_pathinfo_matches_plan(&path_info, discovered, member)?;
+    ensure_pathinfo_matches_plan(&path_info, expected_path, member)?;
     if !verify_pathinfo_signatures(&path_info, handle.store_dir(), options) {
         return Ok(false);
     }
     let is_complete = handle.castore_has_complete_content(&path_info.node).await?;
-    debug_assert_eq!(path_info.store_path, discovered.path);
+    debug_assert_eq!(path_info.store_path, *expected_path);
     debug_assert_eq!(path_info.nar_size, member.nar_size);
     Ok(is_complete)
 }
 
 fn ensure_pathinfo_matches_plan(
     path_info: &PathInfo,
-    discovered: &DiscoveredHttpNarinfo,
+    expected_path: &StorePath<String>,
     member: &HttpClosurePlanMember,
 ) -> Result<(), Error> {
     let mut references = path_info.references.iter().map(ToString::to_string).collect::<Vec<_>>();
     references.sort();
     let nar_sha256_hex = data_encoding::HEXLOWER.encode(&path_info.nar_sha256);
-    if path_info.store_path != discovered.path
+    if path_info.store_path != *expected_path
         || path_info.store_path.to_string() != member.store_path
         || path_info.nar_size != member.nar_size
         || nar_sha256_hex != member.nar_sha256_hex
@@ -3215,6 +3411,252 @@ mod tests {
         assert_eq!(report.pull.skipped_parse_error_count, 0);
         assert_eq!(report.reused_complete_count, 0);
         assert!(report.roots_admitted);
+    }
+
+    #[tokio::test]
+    async fn http_closure_warm_repeat_makes_zero_http_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-warm-skip")).await;
+        let child = make_signed_pathinfo(&push_store, "warm-skip-child", b"child-bytes").await;
+        let root = make_signed_pathinfo_with_references(&push_store, "warm-skip-root", b"root-bytes", vec![
+            child.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-warm-skip");
+        export_paths_to_cache_dir(&push_store, &[child.clone(), root.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-warm-skip")).await;
+
+        let cold = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold.pull.imported_count, 2);
+        assert_eq!(cold.reused_complete_count, 0);
+        assert!(cold.roots_admitted);
+        let after_cold = server.stats();
+
+        // Warm repeat against the same counting server: ZERO additional HTTP requests.
+        let warm = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let after_warm = server.stats();
+        assert_eq!(warm.plan.members.len(), 2);
+        assert_eq!(warm.reused_complete_count, 2);
+        assert_eq!(warm.pull.imported_count, 0);
+        assert_eq!(warm.pull.skipped_already_present_count, 2);
+        assert_eq!(warm.pull.total_nar_bytes, 0);
+        assert!(warm.roots_admitted);
+        assert_eq!(after_warm.request_paths.len(), after_cold.request_paths.len());
+        assert_eq!(after_warm.narinfo_requests, after_cold.narinfo_requests);
+        assert_eq!(after_warm.nar_requests, after_cold.nar_requests);
+
+        // Even against an unreachable closed loopback port, complete local closure succeeds with 0 HTTP
+        // I/O.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let dead_url = Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        let offline = import_http_cache_closure(
+            &pull_store,
+            &dead_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(offline.reused_complete_count, 2);
+        assert_eq!(offline.pull.imported_count, 0);
+        assert_eq!(offline.pull.total_nar_bytes, 0);
+        assert!(offline.roots_admitted);
+    }
+
+    #[tokio::test]
+    async fn http_closure_incomplete_local_closure_does_not_falsely_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-missing-child")).await;
+        let child = make_signed_pathinfo(&push_store, "partial-local-child", b"child-data").await;
+        let root = make_signed_pathinfo_with_references(&push_store, "partial-local-root", b"root-data", vec![
+            child.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-missing-child");
+        export_paths_to_cache_dir(&push_store, &[child.clone(), root.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-missing-child")).await;
+
+        // Seed ONLY root (complete in pathinfo + castore + disk), leaving its referenced child absent!
+        let seed_report = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&root.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seed_report.imported_count, 1);
+        assert!(pull_store.pathinfo_service().get(*child.store_path.digest()).await.unwrap().is_none());
+
+        // Closure pull MUST NOT skip when a transitive reference is missing locally!
+        let report = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.plan.members.len(), 2);
+        assert_eq!(report.pull.imported_count, 1);
+        assert_eq!(report.reused_complete_count, 1);
+        assert!(report.roots_admitted);
+        assert!(pull_store.pathinfo_service().get(*child.store_path.digest()).await.unwrap().is_some());
+        let child_disk = child.store_path.to_absolute_path_with_prefix(pull_store.output_dir_str());
+        assert!(Path::new(&child_disk).exists(), "missing child must be materialized on disk");
+    }
+
+    #[tokio::test]
+    async fn http_closure_multi_root_batch_deduplicates_and_skips_warm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-multi-root")).await;
+        let shared = make_signed_pathinfo(&push_store, "multi-shared-leaf", b"shared").await;
+        let extra = make_signed_pathinfo(&push_store, "multi-extra-leaf", b"extra").await;
+        let root_a = make_signed_pathinfo_with_references(&push_store, "multi-root-a", b"root-a", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+        let root_b = make_signed_pathinfo_with_references(&push_store, "multi-root-b", b"root-b", vec![
+            shared.store_path.clone(),
+            extra.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-multi-root");
+        export_paths_to_cache_dir(
+            &push_store,
+            &[shared.clone(), extra.clone(), root_a.clone(), root_b.clone()],
+            &cache_dir,
+            &PushOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-multi-root")).await;
+
+        let roots = vec![root_a.store_path.clone(), root_b.store_path.clone()];
+        let cold = import_http_cache_closures(
+            &pull_store,
+            &server.base_url,
+            &roots,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold.plan.roots.len(), 2);
+        assert_eq!(cold.plan.members.len(), 4);
+        assert_eq!(cold.pull.imported_count, 4);
+        assert_eq!(cold.reused_complete_count, 0);
+        assert!(cold.roots_admitted);
+        let after_cold = server.stats();
+        assert_eq!(after_cold.narinfo_requests, 4);
+        assert_eq!(after_cold.nar_requests, 4);
+
+        // Warm repeat of both roots: 0 HTTP requests!
+        let warm = import_http_cache_closures(
+            &pull_store,
+            &server.base_url,
+            &roots,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let after_warm = server.stats();
+        assert_eq!(warm.plan.roots.len(), 2);
+        assert_eq!(warm.plan.members.len(), 4);
+        assert_eq!(warm.reused_complete_count, 4);
+        assert_eq!(warm.pull.imported_count, 0);
+        assert_eq!(warm.pull.total_nar_bytes, 0);
+        assert!(warm.roots_admitted);
+        assert_eq!(after_warm.request_paths.len(), after_cold.request_paths.len());
+    }
+
+    #[tokio::test]
+    async fn http_closure_mixed_batch_reuses_local_root_without_fetching_its_narinfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push-mixed-batch")).await;
+        let shared = make_signed_pathinfo(&push_store, "mixed-shared", b"shared").await;
+        let root_a = make_signed_pathinfo_with_references(&push_store, "mixed-root-a", b"root-a", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+        let root_b = make_signed_pathinfo_with_references(&push_store, "mixed-root-b", b"root-b", vec![
+            shared.store_path.clone(),
+        ])
+        .await;
+        let cache_dir = tmp.path().join("cache-mixed-batch");
+        export_paths_to_cache_dir(
+            &push_store,
+            &[shared.clone(), root_a.clone(), root_b.clone()],
+            &cache_dir,
+            &PushOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull-mixed-batch")).await;
+
+        // First pull only root_a (+ shared).
+        let first = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &root_a.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.pull.imported_count, 2);
+        let after_first = server.stats();
+
+        // Batch pull [root_a, root_b]: only root_b should be fetched over HTTP!
+        let mixed = import_http_cache_closures(
+            &pull_store,
+            &server.base_url,
+            &[root_a.store_path.clone(), root_b.store_path.clone()],
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let after_mixed = server.stats();
+        assert_eq!(mixed.plan.members.len(), 3);
+        assert_eq!(mixed.pull.imported_count, 1);
+        assert_eq!(mixed.reused_complete_count, 2);
+        assert!(mixed.roots_admitted);
+        assert_eq!(after_mixed.narinfo_requests - after_first.narinfo_requests, 1);
+        assert_eq!(after_mixed.nar_requests - after_first.nar_requests, 1);
     }
 
     #[tokio::test]

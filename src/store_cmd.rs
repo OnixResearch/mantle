@@ -1694,7 +1694,7 @@ fn resolve_store_verify_keys(
     Ok(crunch_build::build_trusted_keys(&keypair, configured_trusted_keys.as_deref()))
 }
 
-fn parse_trusted_public_keys(
+pub(crate) fn parse_trusted_public_keys(
     explicit_trusted_public_keys: &[String],
 ) -> Result<Option<Vec<nix_compat::narinfo::VerifyingKey>>, RunError> {
     if explicit_trusted_public_keys.len() > PATHINFO_SCAN_COUNT_MAX_USIZE {
@@ -2137,8 +2137,8 @@ fn validate_pull_request(request: &StorePullRequest<'_>) -> Result<crunch_store:
     if request.is_closure && !matches!(&pull_source, crunch_store::PullSource::Http(_)) {
         return Err(RunError::Internal("--closure is supported only for HTTP caches".to_string()));
     }
-    if request.is_closure && request.paths.len() != 1 {
-        return Err(RunError::Internal("--closure requires exactly one explicit logical store path".to_string()));
+    if request.is_closure && request.paths.is_empty() {
+        return Err(RunError::Internal("--closure requires at least one explicit logical store path".to_string()));
     }
     if request.paths.is_empty() && !request.is_all {
         let detail = if matches!(&pull_source, crunch_store::PullSource::Http(_)) {
@@ -2210,13 +2210,13 @@ async fn execute_http_pull(
     options: &crunch_store::PullOptions,
 ) -> Result<StorePullEvidence, RunError> {
     if is_closure {
-        let root = requested_paths
-            .first()
-            .ok_or_else(|| RunError::Internal("closure root disappeared after validation".to_string()))?;
-        return crunch_store::import_http_cache_closure(
+        if requested_paths.is_empty() {
+            return Err(RunError::Internal("closure roots disappeared after validation".to_string()));
+        }
+        return crunch_store::import_http_cache_closures(
             store,
             cache_url,
-            root,
+            requested_paths,
             options,
             crunch_store::HttpClosureLimits::default(),
         )
