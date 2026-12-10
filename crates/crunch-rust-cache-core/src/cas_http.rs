@@ -26,6 +26,9 @@ use crate::fleet_peers::rank_peers_for_host;
 /// Default Tailscale-only HTTP CAS listener port.
 pub const DEFAULT_CAS_HTTP_PORT: u16 = 7780;
 
+/// Default Tailscale/loopback UDP port for Iroh QUIC CAS (`/onix/mantle-cas/1`).
+pub const DEFAULT_CAS_IROH_PORT: u16 = 7781;
+
 /// Health endpoint path.
 pub const CAS_HEALTH_PATH: &str = "/v1/cas/health";
 
@@ -76,9 +79,7 @@ impl CasObjectId {
     /// Parse and strictly validate a 64-character lowercase hexadecimal BLAKE3 digest.
     pub fn parse(raw: &str) -> Result<Self, CasHttpError> {
         let is_valid = raw.len() == BLAKE3_HEX_CHARS
-            && raw
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            && raw.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
         if !is_valid {
             return Err(CasHttpError::InvalidObjectId(raw.to_string()));
         }
@@ -175,10 +176,7 @@ impl CasResponse {
     #[must_use]
     pub const fn status_code(&self) -> u16 {
         match self {
-            Self::HealthOk
-            | Self::MetricsText(_)
-            | Self::ObjectFound { .. }
-            | Self::ObjectStored { .. } => 200,
+            Self::HealthOk | Self::MetricsText(_) | Self::ObjectFound { .. } | Self::ObjectStored { .. } => 200,
             Self::Error(error) => error.status_code(),
         }
     }
@@ -187,10 +185,7 @@ impl CasResponse {
     #[must_use]
     pub const fn reason_phrase(&self) -> &'static str {
         match self {
-            Self::HealthOk
-            | Self::MetricsText(_)
-            | Self::ObjectFound { .. }
-            | Self::ObjectStored { .. } => "OK",
+            Self::HealthOk | Self::MetricsText(_) | Self::ObjectFound { .. } | Self::ObjectStored { .. } => "OK",
             Self::Error(error) => error.reason_phrase(),
         }
     }
@@ -438,8 +433,7 @@ pub fn parse_peer_http_endpoint(endpoint: &str) -> Result<(SocketAddrV4, String)
         None => (authority, DEFAULT_HTTP_PORT),
     };
 
-    let ip = Ipv4Addr::from_str(host_str)
-        .map_err(|_| CasHttpError::NonTailscaleBind(host_str.to_string()))?;
+    let ip = Ipv4Addr::from_str(host_str).map_err(|_| CasHttpError::NonTailscaleBind(host_str.to_string()))?;
     let addr = validate_cas_bind_addr(SocketAddr::V4(SocketAddrV4::new(ip, port)))?;
     assert!(addr.port() > 0);
     Ok((addr, prefix))
@@ -558,9 +552,7 @@ impl FromStr for CasTransportMode {
         match raw {
             "dual-stack" => Ok(Self::DualStack),
             "iroh-only" => Ok(Self::IrohOnly),
-            other => Err(CasHttpError::TransportPolicyRejected(format!(
-                "unsupported-transport-mode:{other}"
-            ))),
+            other => Err(CasHttpError::TransportPolicyRejected(format!("unsupported-transport-mode:{other}"))),
         }
     }
 }
@@ -590,13 +582,9 @@ impl CasPeerEndpoint {
         }
         if raw.starts_with("http://") {
             let _ = parse_peer_http_endpoint(raw)?;
-            return Ok(Self::HttpTailnet {
-                url: raw.to_string(),
-            });
+            return Ok(Self::HttpTailnet { url: raw.to_string() });
         }
-        Err(CasHttpError::MalformedRequest(format!(
-            "unsupported-peer-scheme:{raw}"
-        )))
+        Err(CasHttpError::MalformedRequest(format!("unsupported-peer-scheme:{raw}")))
     }
 
     /// Return `true` if this endpoint uses Iroh transport.
@@ -617,9 +605,7 @@ impl CasPeerEndpoint {
     /// Fail closed if this endpoint violates `mode` (e.g., HTTP/Tailscale peer under `IrohOnly`).
     pub fn validate_for_mode(&self, mode: CasTransportMode) -> Result<(), CasHttpError> {
         if !self.is_allowed_in(mode) {
-            return Err(CasHttpError::TransportPolicyRejected(format!(
-                "mode={mode}:endpoint={self}"
-            )));
+            return Err(CasHttpError::TransportPolicyRejected(format!("mode={mode}:endpoint={self}")));
         }
         Ok(())
     }
@@ -661,10 +647,7 @@ pub fn parse_iroh_endpoint_id(uri: &str) -> Result<[u8; IROH_ENDPOINT_ID_BYTES],
 /// Return `true` if `raw` is strictly 64 lowercase ASCII hex characters.
 #[must_use]
 pub fn is_valid_iroh_endpoint_hex(raw: &str) -> bool {
-    raw.len() == IROH_ENDPOINT_ID_HEX_CHARS
-        && raw
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    raw.len() == IROH_ENDPOINT_ID_HEX_CHARS && raw.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn decode_strict_lower_hex_32(hex: &str) -> Option<[u8; IROH_ENDPOINT_ID_BYTES]> {
@@ -716,6 +699,51 @@ pub fn select_peer_endpoints_for_mode(
     Ok(selected)
 }
 
+/// Resolve the peer lookup `CasTransportMode` implied by a `FleetCasPeerManifest`.
+#[must_use]
+pub fn transport_mode_for_manifest(manifest: &FleetCasPeerManifest) -> CasTransportMode {
+    if manifest.transport == crate::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY {
+        CasTransportMode::IrohOnly
+    } else {
+        CasTransportMode::DualStack
+    }
+}
+
+/// Purely resolve remote `iroh://<64-hex>` peer entries in `manifest` (excluding `local_host`)
+/// into validated `(endpoint_id, SocketAddrV4)` pairs using `peer.address` and
+/// `peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT)`.
+///
+/// Peers whose `address` equals their 64-hex endpoint ID (no direct IPv4 address) are
+/// skipped cleanly. Any non-Tailscale/non-loopback IPv4 address or zero `iroh_port`
+/// fails closed.
+pub fn resolve_iroh_peer_endpoints(
+    manifest: &FleetCasPeerManifest,
+    local_host: &str,
+) -> Result<Vec<([u8; IROH_ENDPOINT_ID_BYTES], SocketAddrV4)>, CasHttpError> {
+    let mut resolved = Vec::new();
+    for peer in &manifest.peers {
+        if peer.host == local_host {
+            continue;
+        }
+        if !peer.cache_endpoint.starts_with(IROH_URI_SCHEME) {
+            continue;
+        }
+        let endpoint_id = parse_iroh_endpoint_id(&peer.cache_endpoint)?;
+        let port = peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT);
+        if port == 0 {
+            return Err(CasHttpError::InvalidIrohEndpoint(format!("zero-iroh-port:{}", peer.host)));
+        }
+        let iroh_hex = peer.cache_endpoint.trim_start_matches(IROH_URI_SCHEME);
+        if peer.address == iroh_hex {
+            continue;
+        }
+        let ip = Ipv4Addr::from_str(&peer.address).map_err(|_| CasHttpError::NonTailscaleBind(peer.address.clone()))?;
+        let validated = validate_cas_bind_addr(SocketAddr::V4(SocketAddrV4::new(ip, port)))?;
+        resolved.push((endpoint_id, validated));
+    }
+    Ok(resolved)
+}
+
 /// Outcome of a single peer CAS fetch attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasPeerAttemptOutcome {
@@ -743,10 +771,7 @@ pub enum CasFailoverDecision {
 /// `record_blake3_rejection` is always `true`, and lookup fails over to the
 /// next peer when one remains.
 #[must_use]
-pub const fn decide_peer_failover(
-    outcome: &CasPeerAttemptOutcome,
-    has_remaining_peers: bool,
-) -> CasFailoverDecision {
+pub const fn decide_peer_failover(outcome: &CasPeerAttemptOutcome, has_remaining_peers: bool) -> CasFailoverDecision {
     match outcome {
         CasPeerAttemptOutcome::Hit { .. } => CasFailoverDecision::AcceptHit,
         CasPeerAttemptOutcome::DigestMismatch { .. } => {
@@ -810,13 +835,7 @@ impl CasPeerLookupPlan {
         required_capability: Option<&str>,
         object_id: CasObjectId,
     ) -> Self {
-        Self::from_manifest_with_mode(
-            manifest,
-            local_host,
-            required_capability,
-            object_id,
-            CasTransportMode::DualStack,
-        )
+        Self::from_manifest_with_mode(manifest, local_host, required_capability, object_id, CasTransportMode::DualStack)
     }
 
     /// Build a deterministic ordered read-through lookup plan filtered by `mode`.
@@ -906,7 +925,13 @@ mod tests {
 
     #[test]
     fn positive_and_negative_bind_addr_validation() {
-        for good in ["127.0.0.1:0", "127.0.0.1:7780", "100.64.0.1:7780", "100.110.43.11:7780", "100.127.255.254:7780"] {
+        for good in [
+            "127.0.0.1:0",
+            "127.0.0.1:7780",
+            "100.64.0.1:7780",
+            "100.110.43.11:7780",
+            "100.127.255.254:7780",
+        ] {
             let parsed = parse_cas_bind_addr(good).expect("Tailscale CGNAT or loopback must be allowed");
             assert_eq!(parsed.to_string(), good);
         }
@@ -932,10 +957,7 @@ mod tests {
     #[test]
     fn positive_and_negative_request_line_parsing() {
         let id = CasObjectId::from_bytes(b"hello-cas");
-        assert_eq!(
-            parse_cas_request_line("GET /v1/cas/health HTTP/1.1").expect("health request"),
-            CasRequest::Health
-        );
+        assert_eq!(parse_cas_request_line("GET /v1/cas/health HTTP/1.1").expect("health request"), CasRequest::Health);
         assert_eq!(
             parse_cas_request_line(&format!("GET /v1/cas/objects/{id} HTTP/1.1")).expect("get object"),
             CasRequest::GetObject(id.clone())
@@ -971,13 +993,10 @@ mod tests {
     fn negative_payload_too_large_rejected() {
         validate_payload_size(MAX_CAS_OBJECT_BYTES).expect("exact limit must pass");
         let err = validate_payload_size(MAX_CAS_OBJECT_BYTES + 1).expect_err("over limit must fail");
-        assert_eq!(
-            err,
-            CasHttpError::PayloadTooLarge {
-                size: MAX_CAS_OBJECT_BYTES + 1,
-                max: MAX_CAS_OBJECT_BYTES,
-            }
-        );
+        assert_eq!(err, CasHttpError::PayloadTooLarge {
+            size: MAX_CAS_OBJECT_BYTES + 1,
+            max: MAX_CAS_OBJECT_BYTES,
+        });
         assert_eq!(err.status_code(), 413);
     }
 
@@ -1022,10 +1041,7 @@ mod tests {
         assert_eq!(plan.object_id, id);
         let hosts: Vec<&str> = plan.targets.iter().map(|target| target.host.as_str()).collect();
         assert_eq!(hosts, vec!["aspen3", "aspen1"]);
-        assert_eq!(
-            plan.targets[0].object_url,
-            format!("http://100.108.13.4:7780/v1/cas/objects/{id}")
-        );
+        assert_eq!(plan.targets[0].object_url, format!("http://100.108.13.4:7780/v1/cas/objects/{id}"));
     }
 
     #[test]
@@ -1034,10 +1050,7 @@ mod tests {
             parse_cas_request_line("GET /v1/cas/metrics HTTP/1.1").expect("v1 metrics request"),
             CasRequest::Metrics
         );
-        assert_eq!(
-            parse_cas_request_line("GET /metrics HTTP/1.1").expect("root metrics request"),
-            CasRequest::Metrics
-        );
+        assert_eq!(parse_cas_request_line("GET /metrics HTTP/1.1").expect("root metrics request"), CasRequest::Metrics);
         assert_eq!(
             parse_cas_request_line("POST /v1/cas/metrics HTTP/1.1").expect_err("POST v1 metrics rejected"),
             CasHttpError::MethodNotAllowed("POST".to_string())
@@ -1111,8 +1124,8 @@ mantle_cas_peer_hit_rate_permille 750\n";
             CasPeerEndpoint::HttpTailnet { .. } => panic!("expected Iroh variant"),
         }
 
-        let http_peer = CasPeerEndpoint::parse("http://100.110.43.11:7780")
-            .expect("valid Tailscale HTTP peer must parse");
+        let http_peer =
+            CasPeerEndpoint::parse("http://100.110.43.11:7780").expect("valid Tailscale HTTP peer must parse");
         assert!(!http_peer.is_iroh());
         assert_eq!(http_peer.to_uri(), "http://100.110.43.11:7780");
 
@@ -1146,19 +1159,13 @@ mantle_cas_peer_hit_rate_permille 750\n";
         let http_peer = CasPeerEndpoint::parse("http://100.110.43.11:7780").expect("http peer");
 
         // DualStack admits both.
-        let both = select_peer_endpoints_for_mode(
-            &[iroh_peer.clone(), http_peer.clone()],
-            CasTransportMode::DualStack,
-        )
-        .expect("dual-stack must allow both");
+        let both = select_peer_endpoints_for_mode(&[iroh_peer.clone(), http_peer.clone()], CasTransportMode::DualStack)
+            .expect("dual-stack must allow both");
         assert_eq!(both.len(), 2);
 
         // IrohOnly admits Iroh peers.
-        let iroh_only = select_peer_endpoints_for_mode(
-            core::slice::from_ref(&iroh_peer),
-            CasTransportMode::IrohOnly,
-        )
-        .expect("iroh-only must allow iroh peer");
+        let iroh_only = select_peer_endpoints_for_mode(core::slice::from_ref(&iroh_peer), CasTransportMode::IrohOnly)
+            .expect("iroh-only must allow iroh peer");
         assert_eq!(iroh_only, vec![iroh_peer]);
 
         // IrohOnly rejects HTTP/Tailscale peers fail-closed.
@@ -1175,18 +1182,12 @@ mantle_cas_peer_hit_rate_permille 750\n";
             expected: "a".repeat(64),
             actual: "b".repeat(64),
         };
-        assert_eq!(
-            decide_peer_failover(&mismatch, true),
-            CasFailoverDecision::FailoverToNextPeer {
-                record_blake3_rejection: true,
-            }
-        );
-        assert_eq!(
-            decide_peer_failover(&mismatch, false),
-            CasFailoverDecision::ExhaustedMiss {
-                record_blake3_rejection: true,
-            }
-        );
+        assert_eq!(decide_peer_failover(&mismatch, true), CasFailoverDecision::FailoverToNextPeer {
+            record_blake3_rejection: true,
+        });
+        assert_eq!(decide_peer_failover(&mismatch, false), CasFailoverDecision::ExhaustedMiss {
+            record_blake3_rejection: true,
+        });
         assert_eq!(
             decide_peer_failover(&CasPeerAttemptOutcome::Hit { bytes_len: 128 }, true),
             CasFailoverDecision::AcceptHit
@@ -1198,10 +1199,7 @@ mantle_cas_peer_hit_rate_permille 750\n";
             }
         );
         assert_eq!(
-            decide_peer_failover(
-                &CasPeerAttemptOutcome::TransportError("timeout".to_string()),
-                false
-            ),
+            decide_peer_failover(&CasPeerAttemptOutcome::TransportError("timeout".to_string()), false),
             CasFailoverDecision::ExhaustedMiss {
                 record_blake3_rejection: false,
             }
@@ -1257,14 +1255,69 @@ mantle_cas_peer_hit_rate_permille 750\n";
         let dual_hosts: Vec<&str> = dual.targets.iter().map(|t| t.host.as_str()).collect();
         assert_eq!(dual_hosts, vec!["aspen-http", "aspen-iroh"]);
 
-        let iroh_only = CasPeerLookupPlan::from_manifest_with_mode(
-            &manifest,
-            "local-node",
-            None,
-            id,
-            CasTransportMode::IrohOnly,
-        );
+        let iroh_only =
+            CasPeerLookupPlan::from_manifest_with_mode(&manifest, "local-node", None, id, CasTransportMode::IrohOnly);
         let iroh_hosts: Vec<&str> = iroh_only.targets.iter().map(|t| t.host.as_str()).collect();
         assert_eq!(iroh_hosts, vec!["aspen-iroh"]);
+    }
+
+    #[test]
+    fn resolve_iroh_peer_endpoints_uses_default_and_explicit_ports_and_skips_local_host() {
+        let hex_local = "1111111111111111111111111111111111111111111111111111111111111111";
+        let hex_remote_a = "2222222222222222222222222222222222222222222222222222222222222222";
+        let hex_remote_b = "3333333333333333333333333333333333333333333333333333333333333333";
+        let hex_remote_hex = "4444444444444444444444444444444444444444444444444444444444444444";
+        let json = format!(
+            r#"{{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "iroh-only",
+                "peers": [
+                    {{
+                        "host": "local-node",
+                        "address": "127.0.0.1",
+                        "cache_endpoint": "iroh://{hex_local}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "remote-default-port",
+                        "address": "100.110.43.11",
+                        "cache_endpoint": "iroh://{hex_remote_a}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only"
+                    }},
+                    {{
+                        "host": "remote-custom-port",
+                        "address": "127.0.0.1",
+                        "cache_endpoint": "iroh://{hex_remote_b}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 17781
+                    }},
+                    {{
+                        "host": "remote-hex-only",
+                        "address": "{hex_remote_hex}",
+                        "cache_endpoint": "iroh://{hex_remote_hex}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only"
+                    }}
+                ]
+            }}"#
+        );
+        let manifest = parse_fleet_cas_peers_json(json.as_bytes()).expect("valid iroh-only manifest");
+        assert_eq!(transport_mode_for_manifest(&manifest), CasTransportMode::IrohOnly);
+
+        let resolved = resolve_iroh_peer_endpoints(&manifest, "local-node").expect("remote iroh peers must resolve");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].0, [0x22_u8; IROH_ENDPOINT_ID_BYTES]);
+        assert_eq!(resolved[0].1, SocketAddrV4::new(Ipv4Addr::new(100, 110, 43, 11), DEFAULT_CAS_IROH_PORT));
+        assert_eq!(resolved[1].0, [0x33_u8; IROH_ENDPOINT_ID_BYTES]);
+        assert_eq!(resolved[1].1, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 17781));
     }
 }

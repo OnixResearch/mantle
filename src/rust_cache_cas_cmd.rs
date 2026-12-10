@@ -10,11 +10,15 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use crunch_rust_cache::cas_http::CasHttpError;
 use crunch_rust_cache::cas_http::CasObjectId;
 use crunch_rust_cache::cas_http::CasPeerLookupPlan;
+use crunch_rust_cache::cas_http::CasTransportMode;
+use crunch_rust_cache::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache::cas_iroh::CasIrohServer;
 use crunch_rust_cache::cas_iroh::CasIrohServerHandle;
+use crunch_rust_cache::cas_iroh::build_iroh_client_for_manifest;
 use crunch_rust_cache::cas_iroh::load_or_generate_iroh_signing_key;
 use crunch_rust_cache::cas_server::CasHttpClient;
 use crunch_rust_cache::cas_server::CasHttpServer;
@@ -119,15 +123,31 @@ pub(crate) fn start_cas_server_with_options(
     writer: &mut impl Write,
 ) -> Result<RunningCasServer, RunError> {
     let validated_bind = validate_cas_bind_addr(input.bind).map_err(|error| RunError::Build(error.to_string()))?;
-    let mut server = CasHttpServer::bind(SocketAddr::V4(validated_bind), input.store.to_path_buf())
-        .map_err(|error| RunError::Build(error.to_string()))?;
 
-    let read_through_peers = if let Some(peers_path) = input.peers {
+    let read_through_spec = if let Some(peers_path) = input.peers {
         let local_host = input
             .host
             .ok_or_else(|| RunError::Build("cas-serve: --host is required when --peers is specified".to_string()))?;
         let manifest = load_fleet_cas_peers(peers_path).map_err(|error| RunError::Build(error.to_string()))?;
-        server = server.with_read_through(manifest, local_host.to_string());
+        let peer_mode = transport_mode_for_manifest(&manifest);
+        if peer_mode == CasTransportMode::IrohOnly && !validated_bind.ip().is_loopback() {
+            return Err(RunError::Build(
+                CasHttpError::TransportPolicyRejected(format!(
+                    "mode={peer_mode}:http-non-loopback-bind-rejected:{validated_bind}"
+                ))
+                .to_string(),
+            ));
+        }
+        Some((manifest, local_host.to_string()))
+    } else {
+        None
+    };
+
+    let mut server = CasHttpServer::bind(SocketAddr::V4(validated_bind), input.store.to_path_buf())
+        .map_err(|error| RunError::Build(error.to_string()))?;
+
+    let read_through_peers = if let Some((manifest, local_host)) = read_through_spec {
+        server = server.with_read_through(manifest, local_host).map_err(|error| RunError::Build(error.to_string()))?;
         true
     } else {
         false
@@ -195,8 +215,14 @@ pub(crate) fn run_rust_cache_cas_fetch(input: CasFetchInput<'_>) -> Result<(), R
 pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasFetchSummary, RunError> {
     let object_id = CasObjectId::parse(input.object).map_err(|error| RunError::Build(error.to_string()))?;
     let manifest = load_fleet_cas_peers(input.peers).map_err(|error| RunError::Build(error.to_string()))?;
-    let plan = CasPeerLookupPlan::from_manifest(&manifest, input.host, input.capability, object_id);
-    let client = CasHttpClient::default();
+    let mode = transport_mode_for_manifest(&manifest);
+    let plan = CasPeerLookupPlan::from_manifest_with_mode(&manifest, input.host, input.capability, object_id, mode);
+    let mut client = CasHttpClient::default().with_transport_mode(mode);
+    if let Some(iroh_client) =
+        build_iroh_client_for_manifest(&manifest, input.host).map_err(|error| RunError::Build(error.to_string()))?
+    {
+        client = client.with_iroh_transport(iroh_client);
+    }
     let bytes = match client.fetch_through_plan(&plan, None).map_err(|error| RunError::Build(error.to_string()))? {
         Some(bytes) => bytes,
         None => return Err(RunError::Build(format!("cas-http-not-found:{}", plan.object_id))),
@@ -353,6 +379,7 @@ mod tests {
                     role: "worker".to_string(),
                     capabilities: vec!["rust-cache".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "seed-peer".to_string(),
@@ -361,6 +388,7 @@ mod tests {
                     role: "coordinator".to_string(),
                     capabilities: vec!["rust-cache".to_string(), "nix-eval".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
             ],
         };
@@ -397,5 +425,138 @@ mod tests {
         assert!(!missing_out.exists());
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn cas_serve_and_cas_fetch_iroh_only_end_to_end_over_quic() {
+        use crunch_rust_cache::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_a = temp.path().join("store-a");
+        let store_b = temp.path().join("store-b");
+        let key_a_path = temp.path().join("host-a.key");
+        let key_b_path = temp.path().join("host-b.key");
+
+        let payload = b"mantle-wave9-cli-cas-serve-and-cas-fetch-iroh-only-payload";
+        let object_id = CasObjectId::from_bytes(payload);
+        CasDirectoryStore::open(store_a.clone())
+            .expect("open store a")
+            .put(&object_id, payload)
+            .expect("seed object in store a");
+
+        // Start host-a with loopback HTTP + loopback Iroh QUIC.
+        let mut ready_a = Vec::new();
+        let server_a = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &store_a,
+                iroh_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                iroh_secret_key: Some(&key_a_path),
+                peers: None,
+                host: None,
+            },
+            &mut ready_a,
+        )
+        .expect("start host-a server");
+        let iroh_a = server_a.iroh.as_ref().expect("host-a iroh handle");
+        let host_a_iroh_uri = iroh_a.iroh_uri();
+        let host_a_iroh_port = iroh_a.local_addr().port();
+
+        let key_b = load_or_generate_iroh_signing_key(Some(&key_b_path)).expect("generate key b");
+        let host_b_iroh_uri = crunch_rust_cache::cas_iroh::format_iroh_uri(&key_b.verifying_key().to_bytes());
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "host-a".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: host_a_iroh_uri,
+                    role: "coordinator".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(host_a_iroh_port),
+                },
+                FleetCasPeer {
+                    host: "host-b".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: host_b_iroh_uri,
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(7781),
+                },
+            ],
+        };
+        let peers_path = temp.path().join("peers-iroh-only.json");
+        fs::write(&peers_path, serde_json::to_vec(&manifest).expect("manifest json")).expect("write peers");
+
+        // 1. Verify `cas-fetch` directly fetches from host-a over Iroh QUIC.
+        let out_path = temp.path().join("fetched-via-iroh.bin");
+        let summary = fetch_cas_object_to_path(&CasFetchInput {
+            peers: &peers_path,
+            host: "host-b",
+            object: object_id.as_str(),
+            out: &out_path,
+            capability: Some("rust-cache"),
+        })
+        .expect("cas-fetch over iroh-only manifest should succeed");
+        assert_eq!(summary.status, "fetched");
+        assert_eq!(summary.bytes, payload.len());
+        assert_eq!(fs::read(&out_path).expect("read output"), payload);
+
+        // 2. Verify `cas-serve` refuses non-loopback HTTP bind with iroh-only manifest.
+        let mut rejected_buf = Vec::new();
+        let rejected = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)), 7780),
+                store: &store_b,
+                iroh_bind: None,
+                iroh_secret_key: None,
+                peers: Some(&peers_path),
+                host: Some("host-b"),
+            },
+            &mut rejected_buf,
+        )
+        .err()
+        .expect("iroh-only manifest must reject non-loopback HTTP bind");
+        assert!(
+            rejected.message().contains("cas-http-transport-policy-rejected"),
+            "unexpected error: {}",
+            rejected.message()
+        );
+        assert!(!store_b.exists(), "must not create store before rejecting non-loopback bind");
+
+        // 3. Start host-b on loopback HTTP with iroh-only read-through + companion Iroh QUIC listener.
+        let mut ready_b = Vec::new();
+        let server_b = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &store_b,
+                iroh_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                iroh_secret_key: Some(&key_b_path),
+                peers: Some(&peers_path),
+                host: Some("host-b"),
+            },
+            &mut ready_b,
+        )
+        .expect("start host-b server with iroh-only read-through");
+
+        let local_client = CasHttpClient::default();
+        let http_addr_b = SocketAddr::V4(server_b.local_addr());
+        let fetched = local_client
+            .get_object(http_addr_b, &object_id)
+            .expect("HTTP GET on host-b must read-through over Iroh QUIC")
+            .expect("object must be found");
+        assert_eq!(fetched, payload);
+
+        let metrics = local_client.metrics_text(http_addr_b).expect("GET /v1/cas/metrics");
+        assert!(metrics.contains("mantle_cas_peer_hits_total 1\n"), "metrics:\n{metrics}");
+        assert!(metrics.contains("mantle_cas_peer_hit_rate_permille 1000\n"), "metrics:\n{metrics}");
+
+        server_b.shutdown();
+        server_a.shutdown();
     }
 }

@@ -41,6 +41,7 @@ use crunch_rust_cache_core::cas_http::PROMETHEUS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::decide_peer_failover;
 use crunch_rust_cache_core::cas_http::parse_cas_request_line;
 use crunch_rust_cache_core::cas_http::parse_peer_http_endpoint;
+use crunch_rust_cache_core::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache_core::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache_core::cas_http::validate_payload_size;
 use crunch_rust_cache_core::cas_http::verify_object_digest;
@@ -50,6 +51,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::cas_iroh::IrohCasTransport;
+use crate::cas_iroh::build_iroh_client_for_manifest;
 
 const OBJECTS_SUBDIR: &str = "objects";
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -334,16 +336,49 @@ impl CasHttpServer {
 
     /// Enable bounded 1-hop BLAKE3-verified read-through peer fetching on local
     /// `GET /v1/cas/objects/<id>` misses, sharing this server's `CasMetrics`.
-    #[must_use]
+    ///
+    /// Automatically wires a `CasIrohClient` for remote `iroh://<64-hex>` peers
+    /// declared in `manifest`. When `manifest.transport == "iroh-only"`, the
+    /// read-through peer client is locked to `CasTransportMode::IrohOnly` (never
+    /// falling back to Tailscale HTTP) and the local HTTP listener must be
+    /// loopback-only (`127.0.0.1`).
     pub fn with_read_through(
+        self,
+        manifest: crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest,
+        local_host: String,
+    ) -> Result<Self, CasServerError> {
+        let peer_mode = transport_mode_for_manifest(&manifest);
+        if peer_mode == CasTransportMode::IrohOnly && !self.local_addr.ip().is_loopback() {
+            return Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(format!(
+                "mode={peer_mode}:http-non-loopback-bind-rejected:{}",
+                self.local_addr
+            ))));
+        }
+        let iroh_transport =
+            build_iroh_client_for_manifest(&manifest, &local_host)?.map(|client| client as Arc<dyn IrohCasTransport>);
+        Ok(self.with_read_through_transport(manifest, local_host, iroh_transport))
+    }
+
+    /// Enable bounded 1-hop BLAKE3-verified read-through peer fetching with an
+    /// explicit optional `IrohCasTransport` backend, sharing this server's `CasMetrics`.
+    #[must_use]
+    pub fn with_read_through_transport(
         mut self,
         manifest: crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest,
         local_host: String,
+        iroh_transport: Option<Arc<dyn IrohCasTransport>>,
     ) -> Self {
-        let client = CasHttpClient::default()
+        let peer_mode = match transport_mode_for_manifest(&manifest) {
+            CasTransportMode::IrohOnly => CasTransportMode::IrohOnly,
+            CasTransportMode::DualStack => self.transport_mode,
+        };
+        let mut client = CasHttpClient::default()
             .with_metrics(Arc::clone(&self.metrics))
-            .with_transport_mode(self.transport_mode)
+            .with_transport_mode(peer_mode)
             .with_no_forward(true);
+        if let Some(transport) = iroh_transport {
+            client = client.with_iroh_transport(transport);
+        }
         self.read_through = Some(Arc::new(CasReadThroughConfig {
             manifest,
             local_host,
@@ -892,7 +927,8 @@ fn handle_connection(
 
     match request {
         CasRequest::Health => {
-            let health = CasHealthStatus::from_snapshot(metrics.snapshot(), transport_mode);
+            let effective_mode = read_through.map_or(transport_mode, |rt| rt.client.transport_mode());
+            let health = CasHealthStatus::from_snapshot(metrics.snapshot(), effective_mode);
             let body = serde_json::to_vec(&health).unwrap_or_default();
             write_http_response(&mut stream, 200, "OK", "application/json", &body)
         }
@@ -907,13 +943,19 @@ fn handle_connection(
             }
             Ok(None) => {
                 if !no_forward && let Some(rt) = read_through {
-                    let plan = CasPeerLookupPlan::from_manifest(&rt.manifest, &rt.local_host, None, id.clone());
+                    let plan = CasPeerLookupPlan::from_manifest_with_mode(
+                        &rt.manifest,
+                        &rt.local_host,
+                        None,
+                        id.clone(),
+                        rt.client.transport_mode(),
+                    );
                     match rt.client.fetch_through_plan(&plan, None) {
                         Ok(Some(bytes)) => {
                             let _ = store.put(&id, &bytes);
                             return write_http_response(&mut stream, 200, "OK", "application/octet-stream", &bytes);
                         }
-                        Ok(None) => {
+                        Ok(None) | Err(CasServerError::Protocol(CasHttpError::DigestMismatch { .. })) => {
                             return write_error_response(&mut stream, &CasHttpError::NotFound(id.to_string()));
                         }
                         Err(_) => {
@@ -1326,6 +1368,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-a".to_string(),
@@ -1334,6 +1377,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-b".to_string(),
@@ -1342,6 +1386,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
             ],
         };
@@ -1469,6 +1514,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-a".to_string(),
@@ -1477,6 +1523,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-b".to_string(),
@@ -1485,6 +1532,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                    iroh_port: None,
                 },
             ],
         };
@@ -1696,6 +1744,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-iroh-a".to_string(),
@@ -1704,6 +1753,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: None,
                 },
             ],
         };
@@ -1812,6 +1862,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-iroh-a".to_string(),
@@ -1820,6 +1871,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-iroh-b".to_string(),
@@ -1828,6 +1880,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: None,
                 },
             ],
         };
@@ -1927,6 +1980,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: "tailscale-http".to_string(),
+                    iroh_port: None,
                 },
                 FleetCasPeer {
                     host: "peer-node".to_string(),
@@ -1935,6 +1989,7 @@ mod tests {
                     role: "builder".to_string(),
                     capabilities: vec!["cas-read".to_string()],
                     transport: "tailscale-http".to_string(),
+                    iroh_port: None,
                 },
             ],
         };
@@ -1943,6 +1998,7 @@ mod tests {
             CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").expect("loopback"), local_dir.path().to_path_buf())
                 .expect("bind local")
                 .with_read_through(manifest, "local-node".to_string())
+                .expect("configure read-through")
                 .spawn()
                 .expect("spawn local");
 
@@ -1976,5 +2032,154 @@ mod tests {
 
         local_server.shutdown();
         peer_server.shutdown();
+    }
+
+    #[test]
+    fn http_server_iroh_only_read_through_fetches_over_quic_caches_locally_and_reports_metrics() {
+        use crunch_rust_cache_core::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+        use crunch_rust_cache_core::fleet_peers::parse_fleet_cas_peers_json;
+
+        use crate::cas_iroh::CasIrohClient;
+        use crate::cas_iroh::CasIrohServer;
+        use crate::cas_iroh::load_or_generate_iroh_signing_key;
+
+        let dir_a = TempDir::new().expect("server a dir");
+        let dir_b = TempDir::new().expect("server b dir");
+        let key_a_path = dir_a.path().join("host-a.iroh.key");
+        let key_b_path = dir_b.path().join("host-b.iroh.key");
+
+        let key_a = load_or_generate_iroh_signing_key(Some(&key_a_path)).expect("generate key a");
+        let key_b = load_or_generate_iroh_signing_key(Some(&key_b_path)).expect("generate key b");
+
+        // Seed BLAKE3 object directly into Server A's local store.
+        let payload = b"wave9-end-to-end-iroh-only-quic-read-through-blake3-verified-payload".to_vec();
+        let id = CasObjectId::from_bytes(&payload);
+        let store_a = CasDirectoryStore::open(dir_a.path().to_path_buf()).expect("open store a");
+        store_a.put(&id, &payload).expect("seed object on server a");
+
+        // Start Server A: Ed25519-pinned QUIC CAS server on 127.0.0.1:0.
+        let server_a = CasIrohServer::bind(
+            SocketAddr::from_str("127.0.0.1:0").expect("loopback"),
+            dir_a.path().to_path_buf(),
+            &key_a,
+        )
+        .expect("bind server a iroh")
+        .spawn()
+        .expect("spawn server a iroh");
+        let server_a_iroh_port = server_a.local_addr().port();
+
+        // Build and strictly validate an iroh-only FleetCasPeerManifest referencing Server A.
+        let host_b_uri = crate::cas_iroh::format_iroh_uri(&key_b.verifying_key().to_bytes());
+        let manifest_json = format!(
+            r#"{{
+                "schema": "{FLEET_CAS_PEERS_SCHEMA}",
+                "store_prefix": "{FLEET_CAS_STORE_PREFIX}",
+                "transport": "{FLEET_CAS_TRANSPORT_IROH_ONLY}",
+                "peers": [
+                    {{
+                        "host": "host-a",
+                        "address": "127.0.0.1",
+                        "cache_endpoint": "{}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "{FLEET_CAS_TRANSPORT_IROH_ONLY}",
+                        "iroh_port": {server_a_iroh_port}
+                    }},
+                    {{
+                        "host": "host-b",
+                        "address": "127.0.0.1",
+                        "cache_endpoint": "{host_b_uri}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "{FLEET_CAS_TRANSPORT_IROH_ONLY}",
+                        "iroh_port": 7781
+                    }}
+                ]
+            }}"#,
+            server_a.iroh_uri()
+        );
+        let manifest = parse_fleet_cas_peers_json(manifest_json.as_bytes())
+            .expect("iroh-only manifest with loopback address and iroh_port must validate");
+
+        // Start Server B: loopback HTTP server with iroh-only read-through + companion CasIrohServer
+        // sharing the exact same Arc<CasMetrics>.
+        let server_b_http =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").expect("loopback"), dir_b.path().to_path_buf())
+                .expect("bind server b loopback http")
+                .with_read_through(manifest, "host-b".to_string())
+                .expect("wire iroh-only read-through on server b");
+        let shared_metrics_b = Arc::clone(server_b_http.metrics());
+        let server_b_iroh = CasIrohServer::bind_with_metrics(
+            SocketAddr::from_str("127.0.0.1:0").expect("loopback"),
+            dir_b.path().to_path_buf(),
+            &key_b,
+            shared_metrics_b,
+        )
+        .expect("bind server b iroh with shared metrics")
+        .spawn()
+        .expect("spawn server b iroh");
+        let server_b_http = server_b_http.spawn().expect("spawn server b http");
+
+        let http_addr_b = SocketAddr::V4(server_b_http.local_addr());
+        let local_client = CasHttpClient::default();
+
+        // 1. HTTP GET on Server B misses local store -> fetches from Server A over real Ed25519-pinned
+        //    QUIC, verifies BLAKE3, persists locally, and returns 200 OK with exact bytes.
+        let fetched = local_client
+            .get_object(http_addr_b, &id)
+            .expect("HTTP GET on server b must succeed via Iroh QUIC read-through")
+            .expect("object must be returned");
+        assert_eq!(fetched, payload);
+
+        // 2. Verify Prometheus metrics on both /v1/cas/metrics and /metrics.
+        let v1_metrics = local_client.metrics_text(http_addr_b).expect("GET /v1/cas/metrics");
+        let root_metrics = local_client.prometheus_metrics_text(http_addr_b).expect("GET /metrics");
+        assert_eq!(v1_metrics, root_metrics);
+        assert!(v1_metrics.contains("mantle_cas_hits_total 1\n"), "metrics:\n{v1_metrics}");
+        assert!(v1_metrics.contains("mantle_cas_peer_hits_total 1\n"), "metrics:\n{v1_metrics}");
+        assert!(v1_metrics.contains("mantle_cas_misses_total 0\n"), "metrics:\n{v1_metrics}");
+        assert!(v1_metrics.contains("mantle_cas_peer_hit_rate_permille 1000\n"), "metrics:\n{v1_metrics}");
+        assert!(
+            v1_metrics.contains(&format!("mantle_cas_bytes_served_total {}\n", payload.len())),
+            "metrics:\n{v1_metrics}"
+        );
+
+        // 3. Verify /v1/cas/health reports iroh-only transport mode and matching counters.
+        let health = local_client.health_status(http_addr_b).expect("GET /v1/cas/health");
+        assert_eq!(health.transport_mode, CasTransportMode::IrohOnly);
+        assert_eq!(health.peer_hits, 1);
+        assert_eq!(health.misses, 0);
+        assert_eq!(health.peer_hit_rate_permille, 1000);
+
+        // 4. Verify Server B's companion CasIrohServer shares the exact same Arc<CasMetrics>.
+        let probe_iroh = CasIrohClient::with_default_timeout().expect("iroh probe client");
+        probe_iroh
+            .register_peer(server_b_iroh.endpoint_id(), SocketAddr::V4(server_b_iroh.local_addr()))
+            .expect("register server b iroh");
+        let quic_metrics = probe_iroh
+            .metrics_text(&server_b_iroh.endpoint_id())
+            .expect("GET /v1/cas/metrics over QUIC on server b");
+        assert_eq!(quic_metrics, v1_metrics);
+
+        // 5. Shut down Server A, then verify Server B persisted the object locally and serves it with
+        //    local_hits=1.
+        server_a.shutdown();
+        let cached = local_client
+            .get_object(http_addr_b, &id)
+            .expect("second GET must hit local store")
+            .expect("persisted object must be present locally");
+        assert_eq!(cached, payload);
+        let snap_after_local = server_b_http.metrics().snapshot();
+        assert_eq!(snap_after_local.local_hits, 1);
+        assert_eq!(snap_after_local.peer_hits, 1);
+        assert_eq!(snap_after_local.misses, 0);
+
+        // 6. Missing object returns 404 (None) and records 1 miss.
+        let missing_id = CasObjectId::from_bytes(b"wave9-missing-object");
+        assert_eq!(local_client.get_object(http_addr_b, &missing_id).expect("missing GET"), None);
+        assert_eq!(server_b_http.metrics().snapshot().misses, 1);
+
+        server_b_iroh.shutdown();
+        server_b_http.shutdown();
     }
 }

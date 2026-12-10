@@ -49,6 +49,8 @@ pub struct FleetCasPeer {
     pub role: String,
     pub capabilities: Vec<String>,
     pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,20 +158,14 @@ pub fn rank_peers_for_host<'a>(
     local_host: &str,
     required_capability: Option<&str>,
 ) -> Vec<&'a FleetCasPeer> {
-    let mut ranked: Vec<&'a FleetCasPeer> = manifest
-        .peers
-        .iter()
-        .filter(|peer| peer.host != local_host)
-        .collect();
+    let mut ranked: Vec<&'a FleetCasPeer> = manifest.peers.iter().filter(|peer| peer.host != local_host).collect();
 
     ranked.sort_by(|left, right| {
-        let left_matches = required_capability
-            .is_some_and(|capability| left.capabilities.iter().any(|cap| cap == capability));
-        let right_matches = required_capability
-            .is_some_and(|capability| right.capabilities.iter().any(|cap| cap == capability));
-        right_matches
-            .cmp(&left_matches)
-            .then_with(|| left.host.cmp(&right.host))
+        let left_matches =
+            required_capability.is_some_and(|capability| left.capabilities.iter().any(|cap| cap == capability));
+        let right_matches =
+            required_capability.is_some_and(|capability| right.capabilities.iter().any(|cap| cap == capability));
+        right_matches.cmp(&left_matches).then_with(|| left.host.cmp(&right.host))
     });
 
     assert!(ranked.iter().all(|peer| peer.host != local_host));
@@ -190,9 +186,7 @@ pub fn is_allowed_tailscale_ipv4(ip: Ipv4Addr) -> bool {
 fn is_supported_transport(transport: &str) -> bool {
     matches!(
         transport,
-        FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
-            | FLEET_CAS_TRANSPORT_DUAL_STACK
-            | FLEET_CAS_TRANSPORT_IROH_ONLY
+        FLEET_CAS_TRANSPORT_TAILSCALE_ONLY | FLEET_CAS_TRANSPORT_DUAL_STACK | FLEET_CAS_TRANSPORT_IROH_ONLY
     )
 }
 
@@ -213,14 +207,11 @@ fn validate_peer<'a>(
     if !is_supported_transport(&peer.transport) {
         return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
     }
-    if manifest_transport == FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
-        && peer.transport != FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
+    if manifest_transport == FLEET_CAS_TRANSPORT_TAILSCALE_ONLY && peer.transport != FLEET_CAS_TRANSPORT_TAILSCALE_ONLY
     {
         return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
     }
-    if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY
-        && peer.transport != FLEET_CAS_TRANSPORT_IROH_ONLY
-    {
+    if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY && peer.transport != FLEET_CAS_TRANSPORT_IROH_ONLY {
         return Err(FleetPeerError::UnsupportedTransport(peer.transport.clone()));
     }
     if peer.capabilities.len() > MAX_FLEET_CAS_CAPABILITIES {
@@ -231,10 +222,12 @@ fn validate_peer<'a>(
     }
     for capability in &peer.capabilities {
         if !is_valid_token(capability) {
-            return Err(FleetPeerError::InvalidEndpointUrl(format!(
-                "invalid-capability:{capability}"
-            )));
+            return Err(FleetPeerError::InvalidEndpointUrl(format!("invalid-capability:{capability}")));
         }
+    }
+
+    if let Some(0) = peer.iroh_port {
+        return Err(FleetPeerError::InvalidEndpointUrl("invalid-iroh-port:0".to_string()));
     }
 
     if peer.cache_endpoint.starts_with(IROH_URI_SCHEME) {
@@ -246,24 +239,13 @@ fn validate_peer<'a>(
         parse_iroh_endpoint_id(&peer.cache_endpoint)
             .map_err(|_| FleetPeerError::InvalidEndpointUrl(peer.cache_endpoint.clone()))?;
         let iroh_hex = peer.cache_endpoint.trim_start_matches(IROH_URI_SCHEME);
-        if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY
-            || peer.transport == FLEET_CAS_TRANSPORT_IROH_ONLY
-        {
-            if peer.address != iroh_hex {
-                return Err(FleetPeerError::InvalidEndpointUrl(format!(
-                    "iroh-only-address-must-match-endpoint-id:{}",
-                    peer.address
-                )));
-            }
-        } else if peer.address != iroh_hex {
+        if peer.address != iroh_hex {
             let _ = parse_tailscale_ipv4(&peer.address)?;
         }
         return Ok(());
     }
 
-    if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY
-        || peer.transport == FLEET_CAS_TRANSPORT_IROH_ONLY
-    {
+    if manifest_transport == FLEET_CAS_TRANSPORT_IROH_ONLY || peer.transport == FLEET_CAS_TRANSPORT_IROH_ONLY {
         return Err(FleetPeerError::InvalidEndpointUrl(peer.cache_endpoint.clone()));
     }
 
@@ -273,8 +255,7 @@ fn validate_peer<'a>(
 }
 
 fn parse_tailscale_ipv4(raw: &str) -> Result<Ipv4Addr, FleetPeerError> {
-    let ip = Ipv4Addr::from_str(raw)
-        .map_err(|_| FleetPeerError::NonTailscaleAddress(raw.to_string()))?;
+    let ip = Ipv4Addr::from_str(raw).map_err(|_| FleetPeerError::NonTailscaleAddress(raw.to_string()))?;
     if !is_allowed_tailscale_ipv4(ip) {
         return Err(FleetPeerError::NonTailscaleAddress(raw.to_string()));
     }
@@ -286,10 +267,7 @@ fn validate_cache_endpoint(endpoint: &str, expected_ip: Ipv4Addr) -> Result<(), 
     if endpoint.is_empty() || endpoint.len() > MAX_STRING_BYTES {
         return Err(FleetPeerError::InvalidEndpointUrl(endpoint.to_string()));
     }
-    if endpoint
-        .bytes()
-        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-    {
+    if endpoint.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace()) {
         return Err(FleetPeerError::InvalidEndpointUrl(endpoint.to_string()));
     }
 
@@ -318,8 +296,8 @@ fn validate_cache_endpoint(endpoint: &str, expected_ip: Ipv4Addr) -> Result<(), 
         None => authority,
     };
 
-    let endpoint_ip = Ipv4Addr::from_str(host_str)
-        .map_err(|_| FleetPeerError::InvalidEndpointUrl(endpoint.to_string()))?;
+    let endpoint_ip =
+        Ipv4Addr::from_str(host_str).map_err(|_| FleetPeerError::InvalidEndpointUrl(endpoint.to_string()))?;
     if !is_allowed_tailscale_ipv4(endpoint_ip) {
         return Err(FleetPeerError::NonTailscaleAddress(host_str.to_string()));
     }
@@ -339,9 +317,7 @@ fn validate_port(port_str: &str, endpoint: &str) -> Result<(), FleetPeerError> {
     if port_str.is_empty() || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(FleetPeerError::InvalidEndpointUrl(endpoint.to_string()));
     }
-    let port = port_str
-        .parse::<u16>()
-        .map_err(|_| FleetPeerError::InvalidEndpointUrl(endpoint.to_string()))?;
+    let port = port_str.parse::<u16>().map_err(|_| FleetPeerError::InvalidEndpointUrl(endpoint.to_string()))?;
     if port == 0 {
         return Err(FleetPeerError::InvalidEndpointUrl(endpoint.to_string()));
     }
@@ -368,9 +344,7 @@ fn validate_endpoint_path(path: &str, endpoint: &str) -> Result<(), FleetPeerErr
 fn is_valid_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_STRING_BYTES
-        && !value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        && !value.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
 }
 
 #[cfg(test)]
@@ -452,8 +426,7 @@ mod tests {
                 }
             ]
         }"#;
-        let manifest = parse_fleet_cas_peers_json(json.as_bytes())
-            .expect("127.0.0.1 loopback must be allowed");
+        let manifest = parse_fleet_cas_peers_json(json.as_bytes()).expect("127.0.0.1 loopback must be allowed");
         assert_eq!(manifest.peers.len(), 1);
     }
 
@@ -483,8 +456,7 @@ mod tests {
                     }}]
                 }}"#
             );
-            let err = parse_fleet_cas_peers_json(json.as_bytes())
-                .expect_err("non-Tailscale IP must be rejected");
+            let err = parse_fleet_cas_peers_json(json.as_bytes()).expect_err("non-Tailscale IP must be rejected");
             assert_eq!(err, FleetPeerError::NonTailscaleAddress(bad_ip.to_string()));
         }
     }
@@ -493,20 +465,14 @@ mod tests {
     fn negative_rejects_bad_schema() {
         let json = sample_fleet_json().replace("kiln.mantle-cas-peers.v1", "kiln.mantle-cas-peers.v2");
         let err = parse_fleet_cas_peers_json(json.as_bytes()).expect_err("bad schema must fail");
-        assert_eq!(
-            err,
-            FleetPeerError::InvalidSchema("kiln.mantle-cas-peers.v2".to_string())
-        );
+        assert_eq!(err, FleetPeerError::InvalidSchema("kiln.mantle-cas-peers.v2".to_string()));
     }
 
     #[test]
     fn negative_rejects_nix_store_prefix() {
         let json = sample_fleet_json().replace("/mantle/store", "/nix/store");
         let err = parse_fleet_cas_peers_json(json.as_bytes()).expect_err("nix store prefix must fail");
-        assert_eq!(
-            err,
-            FleetPeerError::InvalidStorePrefix("/nix/store".to_string())
-        );
+        assert_eq!(err, FleetPeerError::InvalidStorePrefix("/nix/store".to_string()));
     }
 
     #[test]
@@ -579,12 +545,8 @@ mod tests {
                     }}]
                 }}"#
             );
-            let err = parse_fleet_cas_peers_json(json.as_bytes())
-                .expect_err("malformed endpoint URL must be rejected");
-            assert_eq!(
-                err,
-                FleetPeerError::InvalidEndpointUrl(bad_endpoint.to_string())
-            );
+            let err = parse_fleet_cas_peers_json(json.as_bytes()).expect_err("malformed endpoint URL must be rejected");
+            assert_eq!(err, FleetPeerError::InvalidEndpointUrl(bad_endpoint.to_string()));
         }
     }
 
@@ -602,6 +564,7 @@ mod tests {
                 role: "builder".to_string(),
                 capabilities: Vec::new(),
                 transport: FLEET_CAS_TRANSPORT_TAILSCALE_ONLY.to_string(),
+                iroh_port: None,
             });
         }
         let manifest = FleetCasPeerManifest {
@@ -612,51 +575,108 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&manifest).expect("serialize over-bound manifest");
         let err = parse_fleet_cas_peers_json(&bytes).expect_err("over-bound peer list must fail");
-        assert_eq!(
-            err,
-            FleetPeerError::OverBound {
-                count: MAX_FLEET_CAS_PEERS + 1,
-                max: MAX_FLEET_CAS_PEERS,
-            }
-        );
+        assert_eq!(err, FleetPeerError::OverBound {
+            count: MAX_FLEET_CAS_PEERS + 1,
+            max: MAX_FLEET_CAS_PEERS,
+        });
     }
 
     #[test]
     fn negative_rejects_unsupported_transport() {
         let json = sample_fleet_json().replace("\"tailscale-only\"", "\"public-internet\"");
-        let err = parse_fleet_cas_peers_json(json.as_bytes())
-            .expect_err("non-tailscale transport must fail");
-        assert_eq!(
-            err,
-            FleetPeerError::UnsupportedTransport("public-internet".to_string())
-        );
+        let err = parse_fleet_cas_peers_json(json.as_bytes()).expect_err("non-tailscale transport must fail");
+        assert_eq!(err, FleetPeerError::UnsupportedTransport("public-internet".to_string()));
     }
 
     #[test]
-    fn negative_iroh_only_rejects_tailscale_ipv4_address() {
-        let iroh_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fn positive_iroh_only_accepts_tailscale_loopback_and_hex_addresses_with_optional_port() {
+        let iroh_hex_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let iroh_hex_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let iroh_hex_c = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let json = format!(
             r#"{{
                 "schema": "kiln.mantle-cas-peers.v1",
                 "store_prefix": "/mantle/store",
                 "transport": "iroh-only",
+                "peers": [
+                    {{
+                        "host": "aspen-tailscale",
+                        "address": "100.110.43.11",
+                        "cache_endpoint": "iroh://{iroh_hex_a}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "local-loopback",
+                        "address": "127.0.0.1",
+                        "cache_endpoint": "iroh://{iroh_hex_b}",
+                        "role": "local",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only"
+                    }},
+                    {{
+                        "host": "legacy-hex",
+                        "address": "{iroh_hex_c}",
+                        "cache_endpoint": "iroh://{iroh_hex_c}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only"
+                    }}
+                ]
+            }}"#
+        );
+        let manifest = parse_fleet_cas_peers_json(json.as_bytes())
+            .expect("iroh-only manifest with Tailscale IPv4, loopback, and hex addresses must parse");
+        assert_eq!(manifest.peers.len(), 3);
+        assert_eq!(manifest.peers[0].iroh_port, Some(7781));
+        assert_eq!(manifest.peers[1].iroh_port, None);
+        assert_eq!(manifest.peers[2].iroh_port, None);
+    }
+
+    #[test]
+    fn negative_iroh_only_rejects_public_lan_addresses_and_zero_iroh_port() {
+        let iroh_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for bad_addr in ["8.8.8.8", "192.168.1.10", "10.0.0.5", "127.0.0.2"] {
+            let json = format!(
+                r#"{{
+                    "schema": "kiln.mantle-cas-peers.v1",
+                    "store_prefix": "/mantle/store",
+                    "transport": "iroh-only",
+                    "peers": [{{
+                        "host": "rogue-iroh",
+                        "address": "{bad_addr}",
+                        "cache_endpoint": "iroh://{iroh_hex}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }}]
+                }}"#
+            );
+            let err = parse_fleet_cas_peers_json(json.as_bytes())
+                .expect_err("iroh-only peer must reject non-Tailscale/non-loopback address");
+            assert_eq!(err, FleetPeerError::NonTailscaleAddress(bad_addr.to_string()));
+        }
+
+        let zero_port_json = format!(
+            r#"{{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "iroh-only",
                 "peers": [{{
-                    "host": "aspen-iroh",
+                    "host": "zero-port-iroh",
                     "address": "100.110.43.11",
                     "cache_endpoint": "iroh://{iroh_hex}",
                     "role": "builder",
                     "capabilities": ["cas-read"],
-                    "transport": "iroh-only"
+                    "transport": "iroh-only",
+                    "iroh_port": 0
                 }}]
             }}"#
         );
-        let err = parse_fleet_cas_peers_json(json.as_bytes())
-            .expect_err("iroh-only peer must reject Tailscale IPv4 in address");
-        assert_eq!(
-            err,
-            FleetPeerError::InvalidEndpointUrl(
-                "iroh-only-address-must-match-endpoint-id:100.110.43.11".to_string()
-            )
-        );
+        let err = parse_fleet_cas_peers_json(zero_port_json.as_bytes()).expect_err("iroh_port=0 must be rejected");
+        assert_eq!(err, FleetPeerError::InvalidEndpointUrl("invalid-iroh-port:0".to_string()));
     }
 }

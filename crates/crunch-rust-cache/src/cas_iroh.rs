@@ -39,9 +39,11 @@ use crunch_rust_cache_core::cas_http::IROH_URI_SCHEME;
 use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
 use crunch_rust_cache_core::cas_http::MAX_HTTP_REQUEST_LINE_BYTES;
 use crunch_rust_cache_core::cas_http::parse_cas_request_line;
+use crunch_rust_cache_core::cas_http::resolve_iroh_peer_endpoints;
 use crunch_rust_cache_core::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache_core::cas_http::validate_payload_size;
 use crunch_rust_cache_core::cas_http::verify_object_digest;
+use crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest;
 use ed25519_dalek::Signature;
 use ed25519_dalek::Signer;
 use ed25519_dalek::SigningKey;
@@ -596,6 +598,26 @@ impl IrohCasTransport for CasIrohClient {
         }
         Err(map_error_status(status, &body))
     }
+}
+
+/// Build a `CasIrohClient` pre-populated with all remote `iroh://<64-hex>` peers from `manifest`
+/// (excluding `local_host`) whose `address` resolves to a validated Tailscale or loopback IPv4
+/// socket address (`peer.address` + `peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT)`).
+///
+/// Returns `Ok(None)` when no remote `iroh://` peers with direct IPv4 addresses are declared.
+pub fn build_iroh_client_for_manifest(
+    manifest: &FleetCasPeerManifest,
+    local_host: &str,
+) -> Result<Option<Arc<CasIrohClient>>, CasServerError> {
+    let resolved = resolve_iroh_peer_endpoints(manifest, local_host)?;
+    if resolved.is_empty() {
+        return Ok(None);
+    }
+    let client = CasIrohClient::with_default_timeout()?;
+    for (endpoint_id, addr) in resolved {
+        client.register_peer(endpoint_id, SocketAddr::V4(addr))?;
+    }
+    Ok(Some(Arc::new(client)))
 }
 
 async fn handle_quic_connection(connection: quinn::Connection, store: CasDirectoryStore, metrics: Arc<CasMetrics>) {
