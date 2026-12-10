@@ -40,7 +40,7 @@ use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
 use crunch_rust_cache_core::cas_http::MAX_HTTP_REQUEST_LINE_BYTES;
 use crunch_rust_cache_core::cas_http::parse_cas_request_line;
 use crunch_rust_cache_core::cas_http::resolve_iroh_peer_endpoints;
-use crunch_rust_cache_core::cas_http::validate_cas_bind_addr;
+use crunch_rust_cache_core::cas_http::validate_iroh_cas_bind_addr;
 use crunch_rust_cache_core::cas_http::validate_payload_size;
 use crunch_rust_cache_core::cas_http::verify_object_digest;
 use crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest;
@@ -209,21 +209,22 @@ pub struct CasIrohServer {
 }
 
 impl CasIrohServer {
-    /// Validate `addr` against Tailscale/loopback policy and prepare a QUIC CAS server
-    /// authenticated by `signing_key`.
+    /// Validate `addr` against private LAN (RFC 1918), Tailscale CGNAT, or loopback
+    /// policy and prepare a QUIC CAS server authenticated by `signing_key`.
     pub fn bind(addr: SocketAddr, store_root: PathBuf, signing_key: &SigningKey) -> Result<Self, CasServerError> {
         Self::bind_with_metrics(addr, store_root, signing_key, Arc::new(CasMetrics::new()))
     }
 
-    /// Validate `addr` against Tailscale/loopback policy and prepare a QUIC CAS server
-    /// sharing `metrics` with a companion `CasHttpServer`.
+    /// Validate `addr` against private LAN (RFC 1918), Tailscale CGNAT, or loopback
+    /// policy and prepare a QUIC CAS server sharing `metrics` with a companion
+    /// `CasHttpServer`.
     pub fn bind_with_metrics(
         addr: SocketAddr,
         store_root: PathBuf,
         signing_key: &SigningKey,
         metrics: Arc<CasMetrics>,
     ) -> Result<Self, CasServerError> {
-        let bind_addr = validate_cas_bind_addr(addr)?;
+        let bind_addr = validate_iroh_cas_bind_addr(addr)?;
         let store = CasDirectoryStore::open(store_root)?;
         let endpoint_id = signing_key.verifying_key().to_bytes();
         let server_config = build_quinn_server_config(signing_key)?;
@@ -298,7 +299,7 @@ impl CasIrohServer {
                         }
                     };
                     let bound = match endpoint.local_addr() {
-                        Ok(addr) => match validate_cas_bind_addr(addr) {
+                        Ok(addr) => match validate_iroh_cas_bind_addr(addr) {
                             Ok(v4) => v4,
                             Err(err) => {
                                 let _ = ready_tx.send(Err(CasServerError::Protocol(err)));
@@ -456,13 +457,14 @@ impl CasIrohClient {
         Self::new(DEFAULT_IROH_TIMEOUT)
     }
 
-    /// Register a peer's 32-byte Ed25519 endpoint ID and Tailscale/loopback UDP socket address.
+    /// Register a peer's 32-byte Ed25519 endpoint ID and private LAN / Tailscale / loopback
+    /// UDP socket address.
     pub fn register_peer(
         &self,
         endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
         addr: SocketAddr,
     ) -> Result<(), CasServerError> {
-        let validated = validate_cas_bind_addr(addr)?;
+        let validated = validate_iroh_cas_bind_addr(addr)?;
         let mut guard = self.peers.write().map_err(|_| CasServerError::Io {
             context: "iroh-peer-map-lock-poisoned".to_string(),
             source: std::io::Error::other("peer map lock poisoned"),
@@ -601,8 +603,9 @@ impl IrohCasTransport for CasIrohClient {
 }
 
 /// Build a `CasIrohClient` pre-populated with all remote `iroh://<64-hex>` peers from `manifest`
-/// (excluding `local_host`) whose `address` resolves to a validated Tailscale or loopback IPv4
-/// socket address (`peer.address` + `peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT)`).
+/// (excluding `local_host`) whose `address` resolves to a validated private LAN (RFC 1918),
+/// Tailscale CGNAT, or loopback IPv4 socket address (`peer.address` +
+/// `peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT)`).
 ///
 /// Returns `Ok(None)` when no remote `iroh://` peers with direct IPv4 addresses are declared.
 pub fn build_iroh_client_for_manifest(

@@ -20,13 +20,14 @@ use serde::Serialize;
 
 use crate::BLAKE3_HEX_CHARS;
 use crate::fleet_peers::FleetCasPeerManifest;
+use crate::fleet_peers::is_allowed_private_iroh_ipv4;
 use crate::fleet_peers::is_allowed_tailscale_ipv4;
 use crate::fleet_peers::rank_peers_for_host;
 
 /// Default Tailscale-only HTTP CAS listener port.
 pub const DEFAULT_CAS_HTTP_PORT: u16 = 7780;
 
-/// Default Tailscale/loopback UDP port for Iroh QUIC CAS (`/onix/mantle-cas/1`).
+/// Default private LAN / Tailscale / loopback UDP port for Iroh QUIC CAS (`/onix/mantle-cas/1`).
 pub const DEFAULT_CAS_IROH_PORT: u16 = 7781;
 
 /// Health endpoint path.
@@ -310,6 +311,31 @@ pub fn validate_cas_bind_addr(addr: SocketAddr) -> Result<SocketAddrV4, CasHttpE
 pub fn parse_cas_bind_addr(raw: &str) -> Result<SocketAddrV4, CasHttpError> {
     let addr = SocketAddr::from_str(raw).map_err(|_| CasHttpError::NonTailscaleBind(raw.to_string()))?;
     validate_cas_bind_addr(addr)
+}
+
+/// Validate that an Ed25519-pinned Iroh QUIC CAS listener or peer socket address
+/// is strictly within IPv4 loopback (`127.0.0.1`), Tailscale CGNAT (`100.64.0.0/10`),
+/// or RFC 1918 private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+///
+/// Refuses `0.0.0.0`, public IPs, link-local, multicast, broadcast, and IPv6
+/// addresses fail-closed.
+pub fn validate_iroh_cas_bind_addr(addr: SocketAddr) -> Result<SocketAddrV4, CasHttpError> {
+    match addr {
+        SocketAddr::V4(v4) => {
+            if !is_allowed_private_iroh_ipv4(*v4.ip()) {
+                return Err(CasHttpError::NonTailscaleBind(addr.to_string()));
+            }
+            assert!(is_allowed_private_iroh_ipv4(*v4.ip()));
+            Ok(v4)
+        }
+        SocketAddr::V6(_) => Err(CasHttpError::NonTailscaleBind(addr.to_string())),
+    }
+}
+
+/// Parse a socket address string and enforce `validate_iroh_cas_bind_addr`.
+pub fn parse_iroh_cas_bind_addr(raw: &str) -> Result<SocketAddrV4, CasHttpError> {
+    let addr = SocketAddr::from_str(raw).map_err(|_| CasHttpError::NonTailscaleBind(raw.to_string()))?;
+    validate_iroh_cas_bind_addr(addr)
 }
 
 /// Enforce the bounded payload size limit (`MAX_CAS_OBJECT_BYTES`).
@@ -714,8 +740,10 @@ pub fn transport_mode_for_manifest(manifest: &FleetCasPeerManifest) -> CasTransp
 /// `peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT)`.
 ///
 /// Peers whose `address` equals their 64-hex endpoint ID (no direct IPv4 address) are
-/// skipped cleanly. Any non-Tailscale/non-loopback IPv4 address or zero `iroh_port`
-/// fails closed.
+/// skipped cleanly. Loopback (`127.0.0.1`), Tailscale CGNAT (`100.64.0.0/10`), and
+/// RFC 1918 private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) IPv4
+/// addresses are accepted via `validate_iroh_cas_bind_addr`; public, wildcard,
+/// link-local, multicast, broadcast, or IPv6 addresses and zero `iroh_port` fail closed.
 pub fn resolve_iroh_peer_endpoints(
     manifest: &FleetCasPeerManifest,
     local_host: &str,
@@ -738,7 +766,7 @@ pub fn resolve_iroh_peer_endpoints(
             continue;
         }
         let ip = Ipv4Addr::from_str(&peer.address).map_err(|_| CasHttpError::NonTailscaleBind(peer.address.clone()))?;
-        let validated = validate_cas_bind_addr(SocketAddr::V4(SocketAddrV4::new(ip, port)))?;
+        let validated = validate_iroh_cas_bind_addr(SocketAddr::V4(SocketAddrV4::new(ip, port)))?;
         resolved.push((endpoint_id, validated));
     }
     Ok(resolved)
@@ -1319,5 +1347,130 @@ mantle_cas_peer_hit_rate_permille 750\n";
         assert_eq!(resolved[0].1, SocketAddrV4::new(Ipv4Addr::new(100, 110, 43, 11), DEFAULT_CAS_IROH_PORT));
         assert_eq!(resolved[1].0, [0x33_u8; IROH_ENDPOINT_ID_BYTES]);
         assert_eq!(resolved[1].1, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 17781));
+    }
+
+    #[test]
+    fn positive_and_negative_iroh_bind_addr_validation_allows_rfc1918_while_http_rejects_lan() {
+        for good_iroh in [
+            "127.0.0.1:0",
+            "127.0.0.1:7781",
+            "100.64.0.1:7781",
+            "100.110.43.11:7781",
+            "192.168.1.252:7781",
+            "10.10.10.1:7781",
+            "172.16.0.1:7781",
+            "172.31.255.254:7781",
+        ] {
+            let parsed = parse_iroh_cas_bind_addr(good_iroh)
+                .expect("private LAN, Tailscale CGNAT, or loopback must be allowed for Iroh QUIC");
+            assert_eq!(parsed.to_string(), good_iroh);
+        }
+
+        // Plain HTTP bind validation must STILL reject RFC1918 LAN addresses fail-closed.
+        for lan_http in ["192.168.1.252:7780", "10.10.10.1:7780", "172.16.0.1:7780"] {
+            let err = parse_cas_bind_addr(lan_http).expect_err("plain HTTP bind must reject RFC1918 LAN");
+            assert!(matches!(err, CasHttpError::NonTailscaleBind(_)));
+            assert_eq!(err.status_code(), 403);
+        }
+
+        for bad_iroh in [
+            "0.0.0.0:7781",
+            "8.8.8.8:7781",
+            "1.1.1.1:7781",
+            "169.254.1.1:7781",
+            "224.0.0.1:7781",
+            "255.255.255.255:7781",
+            "127.0.0.2:7781",
+            "172.32.0.1:7781",
+            "[::]:7781",
+            "[::1]:7781",
+            "[fd00::1]:7781",
+            "not-an-addr",
+        ] {
+            let err = parse_iroh_cas_bind_addr(bad_iroh)
+                .expect_err("wildcard/public/link-local/multicast/broadcast/IPv6 must fail closed for Iroh");
+            assert!(matches!(err, CasHttpError::NonTailscaleBind(_)));
+            assert_eq!(err.status_code(), 403);
+        }
+    }
+
+    #[test]
+    fn resolve_iroh_peer_endpoints_accepts_rfc1918_lan_and_rejects_public_wildcard_link_local() {
+        let hex_local = "1111111111111111111111111111111111111111111111111111111111111111";
+        let hex_lan_a = "2222222222222222222222222222222222222222222222222222222222222222";
+        let hex_lan_b = "3333333333333333333333333333333333333333333333333333333333333333";
+        let hex_lan_c = "4444444444444444444444444444444444444444444444444444444444444444";
+        let json = format!(
+            r#"{{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "iroh-only",
+                "peers": [
+                    {{
+                        "host": "local-node",
+                        "address": "192.168.1.100",
+                        "cache_endpoint": "iroh://{hex_local}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "lan-192",
+                        "address": "192.168.1.252",
+                        "cache_endpoint": "iroh://{hex_lan_a}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "lan-10",
+                        "address": "10.10.10.1",
+                        "cache_endpoint": "iroh://{hex_lan_b}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only"
+                    }},
+                    {{
+                        "host": "lan-172",
+                        "address": "172.16.0.1",
+                        "cache_endpoint": "iroh://{hex_lan_c}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 17781
+                    }}
+                ]
+            }}"#
+        );
+        let manifest = parse_fleet_cas_peers_json(json.as_bytes()).expect("RFC1918 LAN iroh-only manifest must parse");
+        let resolved = resolve_iroh_peer_endpoints(&manifest, "local-node").expect("RFC1918 LAN peers must resolve");
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(
+            resolved[0],
+            ([0x22_u8; IROH_ENDPOINT_ID_BYTES], SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 252), 7781),)
+        );
+        assert_eq!(
+            resolved[1],
+            (
+                [0x33_u8; IROH_ENDPOINT_ID_BYTES],
+                SocketAddrV4::new(Ipv4Addr::new(10, 10, 10, 1), DEFAULT_CAS_IROH_PORT),
+            )
+        );
+        assert_eq!(
+            resolved[2],
+            ([0x44_u8; IROH_ENDPOINT_ID_BYTES], SocketAddrV4::new(Ipv4Addr::new(172, 16, 0, 1), 17781),)
+        );
+
+        // Unvalidated struct with disallowed peer addresses must still fail closed in
+        // resolve_iroh_peer_endpoints.
+        for bad_ip in ["0.0.0.0", "8.8.8.8", "169.254.1.1"] {
+            let mut bad_manifest = manifest.clone();
+            bad_manifest.peers[1].address = bad_ip.to_string();
+            let err = resolve_iroh_peer_endpoints(&bad_manifest, "local-node")
+                .expect_err("non-private peer IP must fail closed");
+            assert!(matches!(err, CasHttpError::NonTailscaleBind(_)));
+        }
     }
 }

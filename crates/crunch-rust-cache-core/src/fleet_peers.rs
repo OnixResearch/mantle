@@ -183,6 +183,18 @@ pub fn is_allowed_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     is_tailscale_cgnat || ip == LOOPBACK_IPV4
 }
 
+/// Return true if and only if `ip` is permitted for Ed25519-pinned Iroh QUIC CAS:
+/// IPv4 loopback (`127.0.0.1`), Tailscale CGNAT (`100.64.0.0/10`), or RFC 1918
+/// private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+///
+/// Rejects `0.0.0.0`, public IPs, link-local (`169.254.0.0/16`), multicast,
+/// broadcast, and non-`127.0.0.1` loopback addresses fail-closed.
+#[must_use]
+pub fn is_allowed_private_iroh_ipv4(ip: Ipv4Addr) -> bool {
+    let is_rfc1918 = matches!(ip.octets(), [10, ..] | [172, 16..=31, ..] | [192, 168, ..]);
+    is_allowed_tailscale_ipv4(ip) || is_rfc1918
+}
+
 fn is_supported_transport(transport: &str) -> bool {
     matches!(
         transport,
@@ -240,7 +252,7 @@ fn validate_peer<'a>(
             .map_err(|_| FleetPeerError::InvalidEndpointUrl(peer.cache_endpoint.clone()))?;
         let iroh_hex = peer.cache_endpoint.trim_start_matches(IROH_URI_SCHEME);
         if peer.address != iroh_hex {
-            let _ = parse_tailscale_ipv4(&peer.address)?;
+            let _ = parse_private_iroh_ipv4(&peer.address)?;
         }
         return Ok(());
     }
@@ -260,6 +272,15 @@ fn parse_tailscale_ipv4(raw: &str) -> Result<Ipv4Addr, FleetPeerError> {
         return Err(FleetPeerError::NonTailscaleAddress(raw.to_string()));
     }
     assert!(is_allowed_tailscale_ipv4(ip));
+    Ok(ip)
+}
+
+fn parse_private_iroh_ipv4(raw: &str) -> Result<Ipv4Addr, FleetPeerError> {
+    let ip = Ipv4Addr::from_str(raw).map_err(|_| FleetPeerError::NonTailscaleAddress(raw.to_string()))?;
+    if !is_allowed_private_iroh_ipv4(ip) {
+        return Err(FleetPeerError::NonTailscaleAddress(raw.to_string()));
+    }
+    assert!(is_allowed_private_iroh_ipv4(ip));
     Ok(ip)
 }
 
@@ -636,9 +657,163 @@ mod tests {
     }
 
     #[test]
-    fn negative_iroh_only_rejects_public_lan_addresses_and_zero_iroh_port() {
+    fn positive_and_negative_private_iroh_ipv4_predicate() {
+        for allowed in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 110, 43, 11),
+            Ipv4Addr::new(100, 127, 255, 254),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 10, 10, 1),
+            Ipv4Addr::new(10, 255, 255, 254),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 31, 255, 254),
+            Ipv4Addr::new(192, 168, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 252),
+            Ipv4Addr::new(192, 168, 255, 254),
+        ] {
+            assert!(is_allowed_private_iroh_ipv4(allowed), "expected {allowed} to be allowed for Iroh");
+        }
+
+        // RFC 1918 LAN IPs must remain rejected for plain HTTP Tailscale-only predicate.
+        for lan_ip in [
+            Ipv4Addr::new(10, 10, 10, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 252),
+        ] {
+            assert!(
+                !is_allowed_tailscale_ipv4(lan_ip),
+                "plain HTTP Tailscale predicate must still reject RFC1918 LAN IP {lan_ip}"
+            );
+        }
+
+        for rejected in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(127, 0, 0, 2),
+            Ipv4Addr::new(100, 63, 255, 255),
+            Ipv4Addr::new(100, 128, 0, 0),
+            Ipv4Addr::new(172, 15, 255, 255),
+            Ipv4Addr::new(172, 32, 0, 0),
+            Ipv4Addr::new(192, 167, 255, 255),
+            Ipv4Addr::new(192, 169, 0, 1),
+        ] {
+            assert!(!is_allowed_private_iroh_ipv4(rejected), "expected {rejected} to be rejected for Iroh");
+            assert!(!is_allowed_tailscale_ipv4(rejected), "expected {rejected} to be rejected for Tailscale");
+        }
+    }
+
+    #[test]
+    fn positive_iroh_only_and_dual_stack_accept_rfc1918_lan_addresses() {
+        let iroh_hex_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let iroh_hex_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let iroh_hex_c = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let iroh_only_json = format!(
+            r#"{{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "iroh-only",
+                "peers": [
+                    {{
+                        "host": "lan-192",
+                        "address": "192.168.1.252",
+                        "cache_endpoint": "iroh://{iroh_hex_a}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "lan-10",
+                        "address": "10.10.10.1",
+                        "cache_endpoint": "iroh://{iroh_hex_b}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "lan-172",
+                        "address": "172.16.0.1",
+                        "cache_endpoint": "iroh://{iroh_hex_c}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only"
+                    }}
+                ]
+            }}"#
+        );
+        let manifest = parse_fleet_cas_peers_json(iroh_only_json.as_bytes())
+            .expect("iroh-only manifest with RFC1918 LAN IPv4 peers must parse");
+        assert_eq!(manifest.peers.len(), 3);
+
+        // Dual-stack manifest accepts RFC1918 LAN for iroh:// peer while http:// peer uses Tailscale.
+        let dual_stack_json = format!(
+            r#"{{
+                "schema": "kiln.mantle-cas-peers.v1",
+                "store_prefix": "/mantle/store",
+                "transport": "dual-stack",
+                "peers": [
+                    {{
+                        "host": "lan-iroh",
+                        "address": "192.168.1.252",
+                        "cache_endpoint": "iroh://{iroh_hex_a}",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "iroh-only",
+                        "iroh_port": 7781
+                    }},
+                    {{
+                        "host": "tailnet-http",
+                        "address": "100.110.43.11",
+                        "cache_endpoint": "http://100.110.43.11:7780",
+                        "role": "builder",
+                        "capabilities": ["cas-read"],
+                        "transport": "tailscale-only"
+                    }}
+                ]
+            }}"#
+        );
+        let dual_manifest = parse_fleet_cas_peers_json(dual_stack_json.as_bytes())
+            .expect("dual-stack manifest with RFC1918 iroh:// peer must parse");
+        assert_eq!(dual_manifest.peers.len(), 2);
+
+        // Dual-stack manifest STILL rejects RFC1918 LAN for plain http:// peer.
+        let bad_dual_http = r#"{
+            "schema": "kiln.mantle-cas-peers.v1",
+            "store_prefix": "/mantle/store",
+            "transport": "dual-stack",
+            "peers": [{
+                "host": "lan-http-rogue",
+                "address": "192.168.1.252",
+                "cache_endpoint": "http://192.168.1.252:7780",
+                "role": "builder",
+                "capabilities": ["cas-read"],
+                "transport": "dual-stack"
+            }]
+        }"#;
+        let err = parse_fleet_cas_peers_json(bad_dual_http.as_bytes())
+            .expect_err("dual-stack http:// peer must still reject RFC1918 LAN IP");
+        assert_eq!(err, FleetPeerError::NonTailscaleAddress("192.168.1.252".to_string()));
+    }
+
+    #[test]
+    fn negative_iroh_only_rejects_non_private_addresses_and_zero_iroh_port() {
         let iroh_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        for bad_addr in ["8.8.8.8", "192.168.1.10", "10.0.0.5", "127.0.0.2"] {
+        for bad_addr in [
+            "0.0.0.0",
+            "8.8.8.8",
+            "1.1.1.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "127.0.0.2",
+            "172.32.0.1",
+        ] {
             let json = format!(
                 r#"{{
                     "schema": "kiln.mantle-cas-peers.v1",
@@ -656,7 +831,7 @@ mod tests {
                 }}"#
             );
             let err = parse_fleet_cas_peers_json(json.as_bytes())
-                .expect_err("iroh-only peer must reject non-Tailscale/non-loopback address");
+                .expect_err("iroh-only peer must reject non-private/public/link-local/wildcard address");
             assert_eq!(err, FleetPeerError::NonTailscaleAddress(bad_addr.to_string()));
         }
 

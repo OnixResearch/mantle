@@ -16,6 +16,7 @@ use crunch_rust_cache::cas_http::CasPeerLookupPlan;
 use crunch_rust_cache::cas_http::CasTransportMode;
 use crunch_rust_cache::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache::cas_http::validate_cas_bind_addr;
+use crunch_rust_cache::cas_http::validate_iroh_cas_bind_addr;
 use crunch_rust_cache::cas_iroh::CasIrohServer;
 use crunch_rust_cache::cas_iroh::CasIrohServerHandle;
 use crunch_rust_cache::cas_iroh::build_iroh_client_for_manifest;
@@ -123,6 +124,11 @@ pub(crate) fn start_cas_server_with_options(
     writer: &mut impl Write,
 ) -> Result<RunningCasServer, RunError> {
     let validated_bind = validate_cas_bind_addr(input.bind).map_err(|error| RunError::Build(error.to_string()))?;
+    let validated_iroh_bind = input
+        .iroh_bind
+        .map(validate_iroh_cas_bind_addr)
+        .transpose()
+        .map_err(|error| RunError::Build(error.to_string()))?;
 
     let read_through_spec = if let Some(peers_path) = input.peers {
         let local_host = input
@@ -154,8 +160,7 @@ pub(crate) fn start_cas_server_with_options(
     };
 
     let shared_metrics = std::sync::Arc::clone(server.metrics());
-    let iroh_handle = if let Some(iroh_bind) = input.iroh_bind {
-        let validated_iroh = validate_cas_bind_addr(iroh_bind).map_err(|error| RunError::Build(error.to_string()))?;
+    let iroh_handle = if let Some(validated_iroh) = validated_iroh_bind {
         let signing_key = load_or_generate_iroh_signing_key(input.iroh_secret_key)
             .map_err(|error| RunError::Build(error.to_string()))?;
         let iroh_server = CasIrohServer::bind_with_metrics(
@@ -558,5 +563,97 @@ mod tests {
 
         server_b.shutdown();
         server_a.shutdown();
+    }
+
+    #[test]
+    fn cas_serve_iroh_bind_policy_allows_rfc1918_peers_and_rejects_public_wildcard_link_local() {
+        use std::net::Ipv6Addr;
+
+        use crunch_rust_cache::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_path = temp.path().join("cas-store");
+
+        // 1. `--iroh-bind` must reject 0.0.0.0, public IPs, link-local, and IPv6 fail-closed before
+        //    touching the store directory.
+        for bad_iroh_bind in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7781),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 7781),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)), 7781),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 7781),
+        ] {
+            let mut ready_buf = Vec::new();
+            let err = start_cas_server_with_options(
+                CasServeInput {
+                    bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    store: &store_path,
+                    iroh_bind: Some(bad_iroh_bind),
+                    iroh_secret_key: None,
+                    peers: None,
+                    host: None,
+                },
+                &mut ready_buf,
+            )
+            .err()
+            .expect("disallowed --iroh-bind must fail closed");
+            assert!(
+                err.message().contains("cas-http-non-tailscale-bind"),
+                "unexpected error for {bad_iroh_bind}: {}",
+                err.message()
+            );
+            assert!(ready_buf.is_empty(), "must not emit ready line on rejected --iroh-bind");
+            assert!(!store_path.exists(), "must not create store directory on rejected --iroh-bind");
+        }
+
+        // 2. An `iroh-only` manifest with RFC1918 LAN IPv4 peers wires read-through cleanly when HTTP
+        //    `--bind` is loopback (`127.0.0.1`).
+        let iroh_hex_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let iroh_hex_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let lan_manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "host-a".to_string(),
+                    address: "192.168.1.252".to_string(),
+                    cache_endpoint: format!("iroh://{iroh_hex_a}"),
+                    role: "coordinator".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(7781),
+                },
+                FleetCasPeer {
+                    host: "host-b".to_string(),
+                    address: "192.168.1.100".to_string(),
+                    cache_endpoint: format!("iroh://{iroh_hex_b}"),
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(7781),
+                },
+            ],
+        };
+        let peers_path = temp.path().join("peers-lan-iroh.json");
+        fs::write(&peers_path, serde_json::to_vec(&lan_manifest).expect("manifest json")).expect("write peers");
+
+        let mut ready_buf = Vec::new();
+        let handle = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &store_path,
+                iroh_bind: None,
+                iroh_secret_key: None,
+                peers: Some(&peers_path),
+                host: Some("host-b"),
+            },
+            &mut ready_buf,
+        )
+        .expect("loopback HTTP + RFC1918 LAN iroh-only manifest must start cleanly");
+        let ready_json: serde_json::Value =
+            serde_json::from_slice(&ready_buf).expect("valid ready JSON line for LAN iroh-only manifest");
+        assert_eq!(ready_json["status"], "listening");
+        assert_eq!(ready_json["read_through_peers"], true);
+        handle.shutdown();
     }
 }

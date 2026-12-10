@@ -238,7 +238,8 @@ pub(crate) enum RustCacheAction {
         #[arg(long)]
         store: PathBuf,
 
-        /// Optional IPv4 Tailscale/loopback UDP bind address for QUIC/TLS 1.3 `/onix/mantle-cas/1`.
+        /// Optional IPv4 private LAN (RFC 1918), Tailscale (`100.64.0.0/10`), or loopback
+        /// (`127.0.0.1`) UDP bind address for Ed25519-pinned QUIC/TLS 1.3 `/onix/mantle-cas/1`.
         #[arg(long)]
         iroh_bind: Option<SocketAddr>,
 

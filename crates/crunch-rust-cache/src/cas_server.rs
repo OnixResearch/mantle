@@ -1291,7 +1291,15 @@ mod tests {
     #[test]
     fn public_bind_rejected_fail_closed_before_socket_bind() {
         let store_dir = TempDir::new().expect("create temp store dir");
-        for bad in ["0.0.0.0:7780", "8.8.8.8:7780", "192.168.1.5:7780", "[::]:7780"] {
+        for bad in [
+            "0.0.0.0:7780",
+            "8.8.8.8:7780",
+            "192.168.1.5:7780",
+            "10.10.10.1:7780",
+            "172.16.0.1:7780",
+            "169.254.1.1:7780",
+            "[::]:7780",
+        ] {
             let addr = SocketAddr::from_str(bad).expect("parse bad bind addr");
             let err = match CasHttpServer::bind(addr, store_dir.path().to_path_buf()) {
                 Ok(_) => panic!("non-Tailscale bind {bad} must fail closed"),
@@ -1300,6 +1308,60 @@ mod tests {
             assert!(
                 matches!(err, CasServerError::Protocol(CasHttpError::NonTailscaleBind(_))),
                 "expected NonTailscaleBind for {bad}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iroh_server_and_client_accept_rfc1918_lan_and_reject_public_wildcard_link_local() {
+        use ed25519_dalek::SigningKey;
+
+        use crate::cas_iroh::CasIrohClient;
+        use crate::cas_iroh::CasIrohServer;
+
+        let store_dir = TempDir::new().expect("create temp store dir");
+        let key = SigningKey::from_bytes(&[0x77_u8; 32]);
+        let endpoint_id = key.verifying_key().to_bytes();
+        let client = CasIrohClient::with_default_timeout().expect("create iroh client");
+
+        for allowed in [
+            "127.0.0.1:7781",
+            "100.110.43.11:7781",
+            "192.168.1.252:7781",
+            "10.10.10.1:7781",
+            "172.16.0.1:7781",
+        ] {
+            let addr = SocketAddr::from_str(allowed).expect("parse allowed iroh addr");
+            let _server = CasIrohServer::bind(addr, store_dir.path().to_path_buf(), &key)
+                .expect("private LAN, Tailscale, and loopback must be accepted by CasIrohServer::bind");
+            client
+                .register_peer(endpoint_id, addr)
+                .expect("private LAN, Tailscale, and loopback must be accepted by CasIrohClient::register_peer");
+        }
+
+        for rejected in [
+            "0.0.0.0:7781",
+            "8.8.8.8:7781",
+            "1.1.1.1:7781",
+            "169.254.1.1:7781",
+            "224.0.0.1:7781",
+            "[::]:7781",
+            "[::1]:7781",
+        ] {
+            let addr = SocketAddr::from_str(rejected).expect("parse rejected iroh addr");
+            let server_err = match CasIrohServer::bind(addr, store_dir.path().to_path_buf(), &key) {
+                Ok(_) => panic!("CasIrohServer::bind must reject {rejected}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(server_err, CasServerError::Protocol(CasHttpError::NonTailscaleBind(_))),
+                "expected NonTailscaleBind for {rejected}, got {server_err:?}"
+            );
+
+            let client_err = client.register_peer(endpoint_id, addr).expect_err("register_peer must reject bad addr");
+            assert!(
+                matches!(client_err, CasServerError::Protocol(CasHttpError::NonTailscaleBind(_))),
+                "expected NonTailscaleBind for {rejected}, got {client_err:?}"
             );
         }
     }
