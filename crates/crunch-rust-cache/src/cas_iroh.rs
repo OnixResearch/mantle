@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
@@ -27,6 +29,20 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crunch_rust_cache_core::bao_stream::BAO_CHUNK_GROUP_BYTES;
+use crunch_rust_cache_core::bao_stream::BaoChunkRange;
+use crunch_rust_cache_core::bao_stream::BaoEncodedFrame;
+use crunch_rust_cache_core::bao_stream::BaoGetRequest;
+use crunch_rust_cache_core::bao_stream::BaoOutboard;
+use crunch_rust_cache_core::bao_stream::BaoStreamDecoder;
+use crunch_rust_cache_core::bao_stream::BaoStreamEncoder;
+use crunch_rust_cache_core::bao_stream::BaoStreamError;
+use crunch_rust_cache_core::bao_stream::BaoVerifiedChunk;
+use crunch_rust_cache_core::bao_stream::BaoVerifiedSlice;
+use crunch_rust_cache_core::bao_stream::expected_outboard_bytes;
+use crunch_rust_cache_core::bao_stream::format_bao_request_line;
+use crunch_rust_cache_core::bao_stream::parse_bao_request_line;
+use crunch_rust_cache_core::bao_stream::parse_object_id_hash;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
 use crunch_rust_cache_core::cas_http::CAS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::CasHttpError;
@@ -66,6 +82,7 @@ use rustls_pki_types::PrivateKeyDer;
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use rustls_pki_types::ServerName;
 use rustls_pki_types::UnixTime;
+use tempfile::NamedTempFile;
 use tokio::sync::oneshot;
 
 use crate::cas_server::CasDirectoryStore;
@@ -495,6 +512,142 @@ impl CasIrohClient {
         Err(map_error_status(status, &body))
     }
 
+    /// Fetch an entire object over Ed25519-pinned Iroh QUIC (`/onix/mantle-cas/1`)
+    /// using Bao-tree 16 KiB verified streaming.
+    ///
+    /// Every 16 KiB chunk group is cryptographically verified against `object_id`
+    /// as it arrives off the QUIC stream. Any single-bit corruption fails closed
+    /// immediately mid-stream before the transfer completes.
+    ///
+    /// Returns `Ok(None)` when the peer responds with `404 Not Found`.
+    pub fn fetch_verified_stream(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        object_id: &CasObjectId,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        let Some(slice) = self.fetch_verified_range(endpoint_id, object_id, BaoChunkRange::all())? else {
+            return Ok(None);
+        };
+        validate_payload_size(slice.data.len())?;
+        verify_object_digest(object_id, &slice.data)?;
+        Ok(Some(slice.data))
+    }
+
+    /// Fetch a 16 KiB chunk-group range over Ed25519-pinned Iroh QUIC
+    /// (`/onix/mantle-cas/1`), verifying every 16 KiB chunk group against the
+    /// object's BLAKE3 Merkle root (`object_id`) as it arrives.
+    ///
+    /// Returns `Ok(None)` when the peer responds with `404 Not Found`.
+    pub fn fetch_verified_range(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        object_id: &CasObjectId,
+        chunk_range: BaoChunkRange,
+    ) -> Result<Option<BaoVerifiedSlice>, CasServerError> {
+        let mut data = Vec::new();
+        let mut verified_groups = Vec::new();
+        let mut first_offset: Option<u64> = None;
+
+        let Some(total_len) = self.fetch_verified_range_with_handler(endpoint_id, object_id, chunk_range, |chunk| {
+            if first_offset.is_none() {
+                first_offset = Some(chunk.byte_offset);
+            }
+            if !chunk.data.is_empty() {
+                verified_groups.push(chunk.group_index);
+                data.extend_from_slice(&chunk.data);
+            }
+            Ok(())
+        })?
+        else {
+            return Ok(None);
+        };
+
+        let canonical_range = chunk_range.validate_for_len(total_len).map_err(map_bao_error)?;
+        let (expected_start, expected_end) = canonical_range.byte_bounds(total_len).map_err(map_bao_error)?;
+        let expected_len = expected_end.saturating_sub(expected_start);
+        let actual_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if actual_len != expected_len {
+            return Err(map_bao_error(BaoStreamError::DataLengthMismatch {
+                expected: expected_len,
+                actual: actual_len,
+            }));
+        }
+
+        Ok(Some(BaoVerifiedSlice {
+            total_len,
+            range: canonical_range,
+            byte_offset: first_offset.unwrap_or(expected_start),
+            data,
+            verified_groups,
+        }))
+    }
+
+    /// Stream-verify a 16 KiB chunk-group range over Ed25519-pinned Iroh QUIC,
+    /// invoking `on_chunk` as soon as each 16 KiB chunk group passes BLAKE3
+    /// Merkle verification.
+    ///
+    /// Returns `Ok(None)` on `404 Not Found`, or `Ok(Some(total_len))` once all
+    /// chunks in `chunk_range` have been verified and EOF confirmed.
+    pub fn fetch_verified_range_with_handler<F>(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        object_id: &CasObjectId,
+        chunk_range: BaoChunkRange,
+        mut on_chunk: F,
+    ) -> Result<Option<u64>, CasServerError>
+    where
+        F: FnMut(BaoVerifiedChunk) -> Result<(), BaoStreamError>,
+    {
+        let expected_root = parse_object_id_hash(object_id).map_err(map_bao_error)?;
+        let peer_addr = self.resolve_peer(endpoint_id)?;
+        let client_config = build_quinn_client_config(*endpoint_id, IROH_CAS_ALPN)?;
+        let timeout = self.timeout;
+        let request_line = format_bao_request_line(object_id, chunk_range);
+
+        self.runtime.block_on(async move {
+            tokio::time::timeout(timeout, async move {
+                let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+                let mut endpoint = Endpoint::client(bind_addr).map_err(|source| CasServerError::Io {
+                    context: "bind-iroh-client-udp".to_string(),
+                    source,
+                })?;
+                endpoint.set_default_client_config(client_config);
+
+                let connecting =
+                    endpoint.connect(SocketAddr::V4(peer_addr), IROH_SNI_HOST).map_err(|err| CasServerError::Io {
+                        context: format!("iroh-quic-connect-init:{peer_addr}"),
+                        source: std::io::Error::other(err.to_string()),
+                    })?;
+                let connection = connecting.await.map_err(|err| CasServerError::Io {
+                    context: format!("iroh-quic-handshake:{peer_addr}"),
+                    source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string()),
+                })?;
+
+                let (mut send, mut recv) = connection.open_bi().await.map_err(|err| CasServerError::Io {
+                    context: format!("iroh-quic-open-bi:{peer_addr}"),
+                    source: std::io::Error::other(err.to_string()),
+                })?;
+
+                write_framed_request(&mut send, request_line.as_bytes(), &[]).await?;
+                let result = read_bao_verified_response(&mut recv, expected_root, chunk_range, &mut on_chunk).await;
+
+                if result.is_err() {
+                    let _ = recv.stop(1u32.into());
+                    connection.close(1u32.into(), b"bao-verify-failed");
+                } else {
+                    connection.close(0u32.into(), b"done");
+                }
+                endpoint.wait_idle().await;
+                result
+            })
+            .await
+            .map_err(|_| CasServerError::Io {
+                context: format!("iroh-quic-timeout:{peer_addr}"),
+                source: std::io::Error::new(std::io::ErrorKind::TimedOut, "iroh quic request timed out"),
+            })?
+        })
+    }
+
     fn resolve_peer(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> Result<SocketAddrV4, CasServerError> {
         let guard = self.peers.read().map_err(|_| CasServerError::Io {
             context: "iroh-peer-map-lock-poisoned".to_string(),
@@ -623,29 +776,158 @@ pub fn build_iroh_client_for_manifest(
     Ok(Some(Arc::new(client)))
 }
 
+const OUTBOARDS_SUBDIR: &str = "outboards";
+
 async fn handle_quic_connection(connection: quinn::Connection, store: CasDirectoryStore, metrics: Arc<CasMetrics>) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let stream_store = store.clone();
         let stream_metrics = Arc::clone(&metrics);
         tokio::spawn(async move {
-            let (status, body) = process_quic_stream(&mut recv, &stream_store, &stream_metrics).await;
-            let _ = write_framed_response(&mut send, status, &body).await;
+            handle_quic_stream(&mut send, &mut recv, &stream_store, &stream_metrics).await;
         });
     }
 }
 
-async fn process_quic_stream(
+async fn handle_quic_stream(
+    send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     store: &CasDirectoryStore,
     metrics: &CasMetrics,
-) -> (u16, Vec<u8>) {
+) {
     let (request_line, payload) = match read_framed_request(recv).await {
         Ok(parsed) => parsed,
-        Err(CasServerError::Protocol(err)) => return encode_error_response(&err),
-        Err(err) => return encode_internal_error(&err.to_string()),
+        Err(CasServerError::Protocol(err)) => {
+            let (status, body) = encode_error_response(&err);
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+        Err(err) => {
+            let (status, body) = encode_internal_error(&err.to_string());
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
     };
 
-    let request = match parse_cas_request_line(&request_line) {
+    match parse_bao_request_line(&request_line) {
+        Ok(Some(bao_request)) => {
+            handle_bao_get_stream(send, &bao_request, &payload, store, metrics).await;
+            return;
+        }
+        Err(err) => {
+            let (status, body) = encode_error_response(&err);
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+        Ok(None) => {}
+    }
+
+    let (status, body) = process_legacy_quic_request(&request_line, &payload, store, metrics);
+    let _ = write_framed_response(send, status, &body).await;
+}
+
+async fn handle_bao_get_stream(
+    send: &mut quinn::SendStream,
+    request: &BaoGetRequest,
+    payload: &[u8],
+    store: &CasDirectoryStore,
+    metrics: &CasMetrics,
+) {
+    if !payload.is_empty() {
+        let (status, body) =
+            encode_error_response(&CasHttpError::MalformedRequest("bao-get-unexpected-request-body".to_string()));
+        let _ = write_framed_response(send, status, &body).await;
+        return;
+    }
+
+    let bytes = match store.get(&request.object_id) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            metrics.record_miss();
+            let (status, body) = encode_error_response(&CasHttpError::NotFound(request.object_id.to_string()));
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+        Err(CasServerError::Protocol(err)) => {
+            if matches!(err, CasHttpError::DigestMismatch { .. }) {
+                metrics.record_blake3_rejection();
+            }
+            let (status, body) = encode_error_response(&err);
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+        Err(err) => {
+            let (status, body) = encode_internal_error(&err.to_string());
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+    };
+
+    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if let Err(err) = request.range.validate_for_len(total_len) {
+        let (status, body) = encode_error_response(&CasHttpError::MalformedRequest(err.to_string()));
+        let _ = write_framed_response(send, status, &body).await;
+        return;
+    }
+
+    let outboard = match load_or_compute_bao_outboard(store, &request.object_id, &bytes) {
+        Ok(ob) => ob,
+        Err(err) => {
+            let (status, body) = encode_internal_error(&err.to_string());
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+    };
+
+    let mut encoder = match BaoStreamEncoder::new(&bytes, &outboard, request.range) {
+        Ok(enc) => enc,
+        Err(err) => {
+            let (status, body) = encode_error_response(&CasHttpError::MalformedRequest(err.to_string()));
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+    };
+
+    if send.write_all(&200_u16.to_be_bytes()).await.is_err() {
+        return;
+    }
+    if send.write_all(&encoder.total_len().to_be_bytes()).await.is_err() {
+        return;
+    }
+
+    let mut leaf_bytes_sent = 0_u64;
+    loop {
+        match encoder.next_frame() {
+            Ok(Some(BaoEncodedFrame::Parent(pair))) => {
+                if send.write_all(&pair).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Some(BaoEncodedFrame::Leaf(chunk_bytes))) => {
+                if !chunk_bytes.is_empty() && send.write_all(chunk_bytes).await.is_err() {
+                    return;
+                }
+                leaf_bytes_sent = leaf_bytes_sent.saturating_add(u64::try_from(chunk_bytes.len()).unwrap_or(0));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let _ = send.reset(1u32.into());
+                return;
+            }
+        }
+    }
+
+    if send.finish().is_ok() {
+        metrics.record_local_hit(leaf_bytes_sent);
+    }
+}
+
+fn process_legacy_quic_request(
+    request_line: &str,
+    payload: &[u8],
+    store: &CasDirectoryStore,
+    metrics: &CasMetrics,
+) -> (u16, Vec<u8>) {
+    let request = match parse_cas_request_line(request_line) {
         Ok(req) => req,
         Err(err) => return encode_error_response(&err),
     };
@@ -681,8 +963,11 @@ async fn process_quic_stream(
             if let Err(err) = validate_payload_size(payload.len()) {
                 return encode_error_response(&err);
             }
-            match store.put(&id, &payload) {
+            match store.put(&id, payload) {
                 Ok(()) => {
+                    if let Ok(outboard) = BaoOutboard::compute(payload) {
+                        let _ = persist_bao_outboard(store, &id, &outboard);
+                    }
                     let body = serde_json::to_vec(&StoredBody {
                         status: "stored",
                         id: id.to_string(),
@@ -699,6 +984,175 @@ async fn process_quic_stream(
                 }
                 Err(err) => encode_internal_error(&err.to_string()),
             }
+        }
+    }
+}
+
+fn bao_outboard_path(store: &CasDirectoryStore, id: &CasObjectId) -> PathBuf {
+    store.root().join(OUTBOARDS_SUBDIR).join(id.shard_prefix()).join(format!("{}.bao", id.as_str()))
+}
+
+fn persist_bao_outboard(
+    store: &CasDirectoryStore,
+    id: &CasObjectId,
+    outboard: &BaoOutboard,
+) -> Result<(), CasServerError> {
+    let target_path = bao_outboard_path(store, id);
+    let Some(shard_dir) = target_path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(shard_dir).map_err(|source| CasServerError::Io {
+        context: format!("create-cas-outboard-dir:{}", shard_dir.display()),
+        source,
+    })?;
+    let mut temp = NamedTempFile::new_in(shard_dir).map_err(|source| CasServerError::Io {
+        context: format!("create-cas-outboard-temp:{}", shard_dir.display()),
+        source,
+    })?;
+    temp.write_all(outboard.as_bytes()).map_err(|source| CasServerError::Io {
+        context: format!("write-cas-outboard-temp:{}", target_path.display()),
+        source,
+    })?;
+    temp.as_file().sync_all().map_err(|source| CasServerError::Io {
+        context: format!("sync-cas-outboard-temp:{}", target_path.display()),
+        source,
+    })?;
+    temp.persist(&target_path).map_err(|error| CasServerError::Io {
+        context: format!("persist-cas-outboard:{}", target_path.display()),
+        source: error.error,
+    })?;
+    Ok(())
+}
+
+fn load_or_compute_bao_outboard(
+    store: &CasDirectoryStore,
+    id: &CasObjectId,
+    bytes: &[u8],
+) -> Result<BaoOutboard, CasServerError> {
+    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let expected_len = expected_outboard_bytes(total_len);
+    let path = bao_outboard_path(store, id);
+    if let Ok(raw) = fs::read(&path)
+        && u64::try_from(raw.len()).unwrap_or(u64::MAX) == expected_len
+        && let Ok(root) = parse_object_id_hash(id)
+        && let Ok(outboard) = BaoOutboard::from_parts(root, total_len, raw)
+    {
+        return Ok(outboard);
+    }
+
+    let outboard = BaoOutboard::compute(bytes).map_err(map_bao_error)?;
+    let _ = persist_bao_outboard(store, id, &outboard);
+    Ok(outboard)
+}
+
+async fn read_bao_verified_response<F>(
+    recv: &mut quinn::RecvStream,
+    expected_root: blake3::Hash,
+    chunk_range: BaoChunkRange,
+    on_chunk: &mut F,
+) -> Result<Option<u64>, CasServerError>
+where
+    F: FnMut(BaoVerifiedChunk) -> Result<(), BaoStreamError>,
+{
+    let mut status_buf = [0_u8; 2];
+    recv.read_exact(&mut status_buf).await.map_err(|err| quic_read_err("read-iroh-bao-status", err))?;
+    let status = u16::from_be_bytes(status_buf);
+
+    if status != 200 {
+        let mut body_len_buf = [0_u8; 8];
+        recv.read_exact(&mut body_len_buf)
+            .await
+            .map_err(|err| quic_read_err("read-iroh-bao-err-len", err))?;
+        let body_len = usize::try_from(u64::from_be_bytes(body_len_buf)).map_err(|_| {
+            CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+                size: usize::MAX,
+                max: MAX_CAS_OBJECT_BYTES,
+            })
+        })?;
+        validate_payload_size(body_len)?;
+        let mut body = vec![0_u8; body_len];
+        if body_len > 0 {
+            recv.read_exact(&mut body).await.map_err(|err| quic_read_err("read-iroh-bao-err-body", err))?;
+        }
+        if status == 404 {
+            return Ok(None);
+        }
+        return Err(map_error_status(status, &body));
+    }
+
+    let mut total_len_buf = [0_u8; 8];
+    recv.read_exact(&mut total_len_buf)
+        .await
+        .map_err(|err| quic_read_err("read-iroh-bao-total-len", err))?;
+    let total_len = u64::from_be_bytes(total_len_buf);
+
+    let mut decoder = BaoStreamDecoder::new(expected_root, total_len, chunk_range).map_err(map_bao_error)?;
+    let mut frame_buf = Vec::with_capacity(usize::try_from(BAO_CHUNK_GROUP_BYTES).unwrap_or(16_384));
+
+    while let Some(frame_len) = decoder.next_frame_len() {
+        let frame_usize = usize::try_from(frame_len).map_err(|_| {
+            CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+                size: usize::MAX,
+                max: MAX_CAS_OBJECT_BYTES,
+            })
+        })?;
+        frame_buf.resize(frame_usize, 0);
+        if frame_usize > 0 {
+            recv.read_exact(&mut frame_buf).await.map_err(|err| quic_read_err("read-iroh-bao-frame", err))?;
+        }
+        if let Some(chunk) = decoder.verify_next_frame(&frame_buf).map_err(map_bao_error)? {
+            on_chunk(chunk).map_err(map_bao_error)?;
+        }
+    }
+
+    let mut trailing = [0_u8; 1];
+    match recv.read(&mut trailing).await {
+        Ok(None) => Ok(Some(total_len)),
+        Ok(Some(extra)) => Err(map_bao_error(BaoStreamError::TrailingBytes {
+            count: u64::try_from(extra).unwrap_or(1),
+        })),
+        Err(err) => Err(CasServerError::Io {
+            context: "read-iroh-bao-eof".to_string(),
+            source: std::io::Error::other(err.to_string()),
+        }),
+    }
+}
+
+fn map_bao_error(err: BaoStreamError) -> CasServerError {
+    match err {
+        BaoStreamError::RootMismatch { expected, actual } => {
+            CasServerError::Protocol(CasHttpError::DigestMismatch { expected, actual })
+        }
+        BaoStreamError::ParentHashMismatch { node_index } => CasServerError::Protocol(CasHttpError::DigestMismatch {
+            expected: format!("bao-parent-node:{node_index}"),
+            actual: "parent-hash-mismatch".to_string(),
+        }),
+        BaoStreamError::LeafHashMismatch {
+            group_index,
+            byte_offset,
+        } => CasServerError::Protocol(CasHttpError::DigestMismatch {
+            expected: format!("bao-leaf-group:{group_index}:offset:{byte_offset}"),
+            actual: "leaf-hash-mismatch".to_string(),
+        }),
+        BaoStreamError::PayloadTooLarge { size, max } => CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+            size: usize::try_from(size).unwrap_or(usize::MAX),
+            max: usize::try_from(max).unwrap_or(MAX_CAS_OBJECT_BYTES),
+        }),
+        BaoStreamError::TruncatedStream { detail } => CasServerError::Io {
+            context: format!("bao-stream-truncated:{detail}"),
+            source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, detail),
+        },
+        BaoStreamError::InvalidRange { .. }
+        | BaoStreamError::RangeOutOfBounds { .. }
+        | BaoStreamError::OutboardLengthMismatch { .. }
+        | BaoStreamError::DataLengthMismatch { .. }
+        | BaoStreamError::UnexpectedFrameSize { .. }
+        | BaoStreamError::DecoderStateError(_)
+        | BaoStreamError::TrailingBytes { .. }
+        | BaoStreamError::EncodeFailed(_)
+        | BaoStreamError::MalformedRequest(_)
+        | BaoStreamError::IncompleteReassembly { .. } => {
+            CasServerError::Protocol(CasHttpError::MalformedRequest(err.to_string()))
         }
     }
 }
@@ -1126,4 +1580,229 @@ fn extract_ed25519_pubkey_from_tbs(tbs_der: &[u8]) -> Option<[u8; IROH_ENDPOINT_
     let mut key = [0_u8; IROH_ENDPOINT_ID_BYTES];
     key.copy_from_slice(&spki.full[ED25519_SPKI_PREFIX.len()..]);
     Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use crunch_rust_cache_core::bao_stream::BaoResumeAccumulator;
+    use crunch_rust_cache_core::bao_stream::compute_missing_chunk_ranges;
+    use crunch_rust_cache_core::bao_stream::compute_outboard;
+    use crunch_rust_cache_core::bao_stream::encode_verified_range;
+
+    use super::*;
+
+    fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut state = seed;
+        for _ in 0..len {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            out.push((state >> 56) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn loopback_iroh_quic_bao_verified_streaming_multi_chunk_matches_blake3_root() {
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let signing_key = SigningKey::from_bytes(&[0x42_u8; 32]);
+        let server = CasIrohServer::bind(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            store_dir.path().to_path_buf(),
+            &signing_key,
+        )
+        .expect("bind server");
+        let handle = server.spawn().expect("spawn server");
+
+        let client = CasIrohClient::with_default_timeout().expect("create client");
+        client
+            .register_peer(handle.endpoint_id(), SocketAddr::V4(handle.local_addr()))
+            .expect("register peer");
+
+        // Test 0-byte, exact 16 KiB, and >64 KiB (100_000 bytes + 128 KiB) payloads.
+        for &(size, seed) in &[(0_usize, 1_u64), (513, 2), (16_384, 3), (100_000, 4), (131_072, 5)] {
+            let payload = deterministic_bytes(size, seed);
+            let object_id = CasObjectId::from_bytes(&payload);
+
+            // Upload via existing PUT frame (backwards compatibility + eager outboard persistence).
+            client
+                .put_object(&handle.endpoint_id(), IROH_CAS_ALPN, &object_id, &payload)
+                .expect("put object over iroh quic");
+
+            // Fetch via Bao-verified chunk streaming over Ed25519-pinned QUIC.
+            let fetched = client
+                .fetch_verified_stream(&handle.endpoint_id(), &object_id)
+                .expect("bao verified stream fetch")
+                .expect("object must be found");
+            assert_eq!(fetched, payload);
+            assert_eq!(CasObjectId::from_bytes(&fetched), object_id);
+
+            // Confirm legacy GET still returns identical bytes on the same server.
+            let legacy = client
+                .get_object(&handle.endpoint_id(), IROH_CAS_ALPN, &object_id)
+                .expect("legacy get object")
+                .expect("object found via legacy get");
+            assert_eq!(legacy, payload);
+
+            // Confirm lightweight Bao outboard was persisted on disk.
+            let outboard_file = store_dir
+                .path()
+                .join(OUTBOARDS_SUBDIR)
+                .join(object_id.shard_prefix())
+                .join(format!("{}.bao", object_id.as_str()));
+            assert!(outboard_file.is_file(), "expected persisted outboard at {}", outboard_file.display());
+        }
+
+        // Confirm 404 Not Found returns Ok(None) cleanly.
+        let missing_id = CasObjectId::from_bytes(b"definitely-not-stored");
+        assert_eq!(client.fetch_verified_stream(&handle.endpoint_id(), &missing_id).expect("404 fetch"), None);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn loopback_iroh_quic_resumable_two_part_range_fetch_reassembles_and_verifies() {
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let signing_key = SigningKey::from_bytes(&[0x77_u8; 32]);
+        let server = CasIrohServer::bind(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            store_dir.path().to_path_buf(),
+            &signing_key,
+        )
+        .expect("bind server");
+        let handle = server.spawn().expect("spawn server");
+
+        let client = CasIrohClient::with_default_timeout().expect("create client");
+        client
+            .register_peer(handle.endpoint_id(), SocketAddr::V4(handle.local_addr()))
+            .expect("register peer");
+
+        // 131_072 + 5_000 bytes = 9 chunk groups (8 full 16 KiB + 1 partial 5_000-byte group).
+        let payload = deterministic_bytes(136_072, 0xfeed_face);
+        let object_id = CasObjectId::from_bytes(&payload);
+        let expected_root = blake3::hash(&payload);
+
+        // Seed object directly into store without pre-existing outboard to exercise on-demand computation.
+        let direct_store = CasDirectoryStore::open(store_dir.path().to_path_buf()).expect("open store");
+        direct_store.put(&object_id, &payload).expect("seed store");
+
+        // Part 1: fetch first half (chunk groups 0..4) over loopback Ed25519 Iroh QUIC.
+        let first_half_range = BaoChunkRange::new(0, Some(4)).expect("range 0..4");
+        let part1 = client
+            .fetch_verified_range(&handle.endpoint_id(), &object_id, first_half_range)
+            .expect("fetch part 1")
+            .expect("part 1 found");
+        assert_eq!(part1.total_len, payload.len() as u64);
+        assert_eq!(part1.verified_groups, vec![0, 1, 2, 3]);
+        assert_eq!(part1.data, payload[..(4 * 16_384)]);
+
+        let mut acc = BaoResumeAccumulator::new(expected_root, part1.total_len).expect("accumulator");
+        acc.insert_verified_slice(&part1).expect("insert part 1");
+
+        // Plan missing ranges purely from received chunk groups.
+        let missing = compute_missing_chunk_ranges(part1.total_len, &acc.received_groups());
+        assert_eq!(missing, vec![BaoChunkRange {
+            start_group: 4,
+            end_group: Some(9),
+        }]);
+        assert!(!acc.is_complete());
+
+        // Part 2: resume from chunk group 4..9 with zero redundant re-transfer.
+        for range in missing {
+            let part2 = client
+                .fetch_verified_range(&handle.endpoint_id(), &object_id, range)
+                .expect("fetch part 2")
+                .expect("part 2 found");
+            assert_eq!(part2.verified_groups, vec![4, 5, 6, 7, 8]);
+            assert_eq!(part2.data, payload[(4 * 16_384)..]);
+            acc.insert_verified_slice(&part2).expect("insert part 2");
+        }
+
+        assert!(acc.is_complete());
+        let reassembled = acc.finish().expect("finish reassembly");
+        assert_eq!(reassembled, payload);
+        assert_eq!(blake3::hash(&reassembled), expected_root);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn loopback_iroh_quic_tampered_bao_chunk_fails_closed_mid_stream() {
+        // Spawn a rogue Ed25519 QUIC peer that flips 1 bit in chunk group 3 of an 8-group (128 KiB) blob.
+        let payload = deterministic_bytes(8 * 16_384, 0xbadc_0ffe);
+        let object_id = CasObjectId::from_bytes(&payload);
+        let outboard = compute_outboard(&payload).expect("outboard");
+        let mut encoded = encode_verified_range(&payload, &outboard, BaoChunkRange::all()).expect("encode");
+
+        // Locate chunk group 3 in the encoded Bao stream (skipping 8-byte header + parent pairs + groups
+        // 0..2).
+        let mut cursor = 8_usize;
+        let mut group = 0_u64;
+        let mut target_wire_offset = None;
+        let mut encoder = BaoStreamEncoder::new(&payload, &outboard, BaoChunkRange::all()).expect("encoder");
+        while let Some(frame) = encoder.next_frame().expect("frame") {
+            match frame {
+                BaoEncodedFrame::Parent(_) => cursor += 64,
+                BaoEncodedFrame::Leaf(bytes) => {
+                    if group == 3 {
+                        target_wire_offset = Some(cursor);
+                        break;
+                    }
+                    cursor += bytes.len();
+                    group += 1;
+                }
+            }
+        }
+        let flip_at = target_wire_offset.expect("group 3 offset") + 42;
+        encoded[flip_at] ^= 0x01;
+
+        let rogue_key = SigningKey::from_bytes(&[0x99_u8; 32]);
+        let rogue_endpoint_id = rogue_key.verifying_key().to_bytes();
+        let server_config = build_quinn_server_config(&rogue_key).expect("rogue server config");
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<SocketAddrV4>();
+        let rogue_thread = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+            rt.block_on(async move {
+                let ep = Endpoint::server(server_config, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                    .expect("bind rogue endpoint");
+                let local = match ep.local_addr().expect("local addr") {
+                    SocketAddr::V4(v4) => v4,
+                    SocketAddr::V6(_) => panic!("expected ipv4"),
+                };
+                let _ = ready_tx.send(local);
+                if let Some(incoming) = ep.accept().await
+                    && let Ok(conn) = incoming.await
+                    && let Ok((mut send, mut recv)) = conn.accept_bi().await
+                {
+                    let _ = read_framed_request(&mut recv).await;
+                    let _ = send.write_all(&200_u16.to_be_bytes()).await;
+                    let _ = send.write_all(&encoded).await;
+                    let _ = send.finish();
+                    let _ = conn.closed().await;
+                }
+                ep.wait_idle().await;
+            });
+        });
+
+        let rogue_addr = ready_rx.recv().expect("rogue bound addr");
+        let client = CasIrohClient::with_default_timeout().expect("client");
+        client.register_peer(rogue_endpoint_id, SocketAddr::V4(rogue_addr)).expect("register rogue peer");
+
+        let mut verified_before_abort = Vec::new();
+        let err = client
+            .fetch_verified_range_with_handler(&rogue_endpoint_id, &object_id, BaoChunkRange::all(), |chunk| {
+                verified_before_abort.push(chunk.group_index);
+                Ok(())
+            })
+            .expect_err("tampered chunk over QUIC must fail closed mid-stream");
+
+        assert!(
+            matches!(err, CasServerError::Protocol(CasHttpError::DigestMismatch { .. })),
+            "expected DigestMismatch, got: {err}"
+        );
+        // Only chunk groups 0, 1, 2 were verified before chunk group 3 failed closed immediately!
+        assert_eq!(verified_before_abort, vec![0, 1, 2]);
+
+        let _ = rogue_thread.join();
+    }
 }

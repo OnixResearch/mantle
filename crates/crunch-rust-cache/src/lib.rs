@@ -55,6 +55,7 @@ use thiserror::Error;
 
 pub mod shared;
 
+pub use crunch_rust_cache_core::bao_stream;
 pub use crunch_rust_cache_core::cas_http;
 pub use crunch_rust_cache_core::fleet_peers;
 
@@ -71,12 +72,10 @@ pub fn load_fleet_cas_peers(path: &Path) -> Result<fleet_peers::FleetCasPeerMani
     let max_bytes = u64::try_from(fleet_peers::MAX_FLEET_CAS_MANIFEST_BYTES)
         .map_err(|_| Error::Bound("fleet-cas-peers-bound-unrepresentable".to_string()))?;
     let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| Error::Io {
-            context: format!("read-fleet-cas-peers:{}", path.display()),
-            source,
-        })?;
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| Error::Io {
+        context: format!("read-fleet-cas-peers:{}", path.display()),
+        source,
+    })?;
     if bytes.len() > fleet_peers::MAX_FLEET_CAS_MANIFEST_BYTES {
         return Err(Error::Bound(format!(
             "fleet-cas-peers-manifest-too-large:{}>{}",
@@ -84,8 +83,7 @@ pub fn load_fleet_cas_peers(path: &Path) -> Result<fleet_peers::FleetCasPeerMani
             fleet_peers::MAX_FLEET_CAS_MANIFEST_BYTES
         )));
     }
-    let manifest =
-        fleet_peers::parse_fleet_cas_peers_json(&bytes).map_err(|error| Error::Core(error.to_string()))?;
+    let manifest = fleet_peers::parse_fleet_cas_peers_json(&bytes).map_err(|error| Error::Core(error.to_string()))?;
     assert!(!manifest.peers.is_empty());
     assert!(manifest.peers.len() <= fleet_peers::MAX_FLEET_CAS_PEERS);
     Ok(manifest)

@@ -5,6 +5,7 @@
 //! This crate does not read files, inspect the environment, spawn processes,
 //! or access castore. Shell code supplies normalized and verified facts.
 extern crate alloc;
+pub mod bao_stream;
 pub mod cas_http;
 pub mod cc;
 pub mod error;
