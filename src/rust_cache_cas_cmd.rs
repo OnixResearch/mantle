@@ -13,6 +13,9 @@ use std::path::Path;
 use crunch_rust_cache::cas_http::CasObjectId;
 use crunch_rust_cache::cas_http::CasPeerLookupPlan;
 use crunch_rust_cache::cas_http::validate_cas_bind_addr;
+use crunch_rust_cache::cas_iroh::CasIrohServer;
+use crunch_rust_cache::cas_iroh::CasIrohServerHandle;
+use crunch_rust_cache::cas_iroh::load_or_generate_iroh_signing_key;
 use crunch_rust_cache::cas_server::CasHttpClient;
 use crunch_rust_cache::cas_server::CasHttpServer;
 use crunch_rust_cache::cas_server::CasServerHandle;
@@ -27,6 +30,39 @@ struct CasServeReadyLine {
     status: &'static str,
     bind: String,
     store: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iroh_bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iroh_endpoint_id: Option<String>,
+    read_through_peers: bool,
+}
+
+pub(crate) struct CasServeInput<'a> {
+    pub(crate) bind: SocketAddr,
+    pub(crate) store: &'a Path,
+    pub(crate) iroh_bind: Option<SocketAddr>,
+    pub(crate) iroh_secret_key: Option<&'a Path>,
+    pub(crate) peers: Option<&'a Path>,
+    pub(crate) host: Option<&'a str>,
+}
+
+pub(crate) struct RunningCasServer {
+    pub(crate) http: CasServerHandle,
+    pub(crate) iroh: Option<CasIrohServerHandle>,
+}
+
+impl RunningCasServer {
+    #[cfg(test)]
+    pub(crate) const fn local_addr(&self) -> std::net::SocketAddrV4 {
+        self.http.local_addr()
+    }
+
+    pub(crate) fn shutdown(self) {
+        if let Some(iroh) = self.iroh {
+            iroh.shutdown();
+        }
+        self.http.shutdown();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,11 +81,12 @@ pub(crate) struct CasFetchInput<'a> {
     pub(crate) capability: Option<&'a str>,
 }
 
-/// Validate `--bind`, bind the Tailscale-only HTTP CAS server, emit the ready
-/// JSON line to `stdout`, and serve until `SIGINT` or `SIGTERM`.
-pub(crate) fn run_rust_cache_cas_serve(bind: SocketAddr, store: &Path) -> Result<(), RunError> {
+/// Validate `--bind` (and optional `--iroh-bind` / `--peers`), bind the
+/// Tailscale-only HTTP (+ optional Iroh QUIC) CAS server, emit the ready JSON
+/// line to `stdout`, and serve until `SIGINT` or `SIGTERM`.
+pub(crate) fn run_rust_cache_cas_serve(input: CasServeInput<'_>) -> Result<(), RunError> {
     let mut stdout = std::io::stdout().lock();
-    let handle = start_cas_server(bind, store, &mut stdout)?;
+    let handle = start_cas_server_with_options(input, &mut stdout)?;
     drop(stdout);
     let wait_result = wait_for_shutdown_signal();
     handle.shutdown();
@@ -57,21 +94,74 @@ pub(crate) fn run_rust_cache_cas_serve(bind: SocketAddr, store: &Path) -> Result
 }
 
 /// Bind and spawn the Tailscale-only HTTP CAS server and emit its ready JSON line.
+#[cfg(test)]
 pub(crate) fn start_cas_server(
     bind: SocketAddr,
     store: &Path,
     writer: &mut impl Write,
-) -> Result<CasServerHandle, RunError> {
-    let validated_bind = validate_cas_bind_addr(bind).map_err(|error| RunError::Build(error.to_string()))?;
-    let server = CasHttpServer::bind(SocketAddr::V4(validated_bind), store.to_path_buf())
+) -> Result<RunningCasServer, RunError> {
+    start_cas_server_with_options(
+        CasServeInput {
+            bind,
+            store,
+            iroh_bind: None,
+            iroh_secret_key: None,
+            peers: None,
+            host: None,
+        },
+        writer,
+    )
+}
+
+/// Bind and spawn the Tailscale-only HTTP (+ optional Iroh QUIC + read-through peers) CAS server.
+pub(crate) fn start_cas_server_with_options(
+    input: CasServeInput<'_>,
+    writer: &mut impl Write,
+) -> Result<RunningCasServer, RunError> {
+    let validated_bind = validate_cas_bind_addr(input.bind).map_err(|error| RunError::Build(error.to_string()))?;
+    let mut server = CasHttpServer::bind(SocketAddr::V4(validated_bind), input.store.to_path_buf())
         .map_err(|error| RunError::Build(error.to_string()))?;
-    let handle = server
-        .spawn()
-        .map_err(|error| RunError::Internal(format!("spawning CAS HTTP server: {error}")))?;
+
+    let read_through_peers = if let Some(peers_path) = input.peers {
+        let local_host = input
+            .host
+            .ok_or_else(|| RunError::Build("cas-serve: --host is required when --peers is specified".to_string()))?;
+        let manifest = load_fleet_cas_peers(peers_path).map_err(|error| RunError::Build(error.to_string()))?;
+        server = server.with_read_through(manifest, local_host.to_string());
+        true
+    } else {
+        false
+    };
+
+    let shared_metrics = std::sync::Arc::clone(server.metrics());
+    let iroh_handle = if let Some(iroh_bind) = input.iroh_bind {
+        let validated_iroh = validate_cas_bind_addr(iroh_bind).map_err(|error| RunError::Build(error.to_string()))?;
+        let signing_key = load_or_generate_iroh_signing_key(input.iroh_secret_key)
+            .map_err(|error| RunError::Build(error.to_string()))?;
+        let iroh_server = CasIrohServer::bind_with_metrics(
+            SocketAddr::V4(validated_iroh),
+            input.store.to_path_buf(),
+            &signing_key,
+            shared_metrics,
+        )
+        .map_err(|error| RunError::Build(error.to_string()))?;
+        let handle = iroh_server
+            .spawn()
+            .map_err(|error| RunError::Internal(format!("spawning CAS Iroh QUIC server: {error}")))?;
+        Some(handle)
+    } else {
+        None
+    };
+
+    let http_handle =
+        server.spawn().map_err(|error| RunError::Internal(format!("spawning CAS HTTP server: {error}")))?;
     let ready = CasServeReadyLine {
         status: "listening",
-        bind: handle.local_addr().to_string(),
-        store: store.display().to_string(),
+        bind: http_handle.local_addr().to_string(),
+        store: input.store.display().to_string(),
+        iroh_bind: iroh_handle.as_ref().map(|h| h.local_addr().to_string()),
+        iroh_endpoint_id: iroh_handle.as_ref().map(|h| h.iroh_uri()),
+        read_through_peers,
     };
     let line = serde_json::to_string(&ready)
         .map_err(|error| RunError::Internal(format!("serializing CAS server ready line: {error}")))?;
@@ -80,7 +170,10 @@ pub(crate) fn start_cas_server(
         .map_err(|error| RunError::Internal(format!("writing CAS server ready line: {error}")))?;
     assert!(!ready.bind.is_empty());
     assert_eq!(ready.status, "listening");
-    Ok(handle)
+    Ok(RunningCasServer {
+        http: http_handle,
+        iroh: iroh_handle,
+    })
 }
 
 /// Load a fleet peer manifest, build an ordered peer lookup plan, fetch and
@@ -104,10 +197,7 @@ pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasF
     let manifest = load_fleet_cas_peers(input.peers).map_err(|error| RunError::Build(error.to_string()))?;
     let plan = CasPeerLookupPlan::from_manifest(&manifest, input.host, input.capability, object_id);
     let client = CasHttpClient::default();
-    let bytes = match client
-        .fetch_through_plan(&plan, None)
-        .map_err(|error| RunError::Build(error.to_string()))?
-    {
+    let bytes = match client.fetch_through_plan(&plan, None).map_err(|error| RunError::Build(error.to_string()))? {
         Some(bytes) => bytes,
         None => return Err(RunError::Build(format!("cas-http-not-found:{}", plan.object_id))),
     };
@@ -125,14 +215,16 @@ pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasF
 fn write_file_atomic(out: &Path, bytes: &[u8]) -> Result<(), RunError> {
     let parent = match out.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => {
-            fs::create_dir_all(dir)
-                .map_err(|error| RunError::Internal(format!("creating CAS output directory {}: {error}", dir.display())))?;
+            fs::create_dir_all(dir).map_err(|error| {
+                RunError::Internal(format!("creating CAS output directory {}: {error}", dir.display()))
+            })?;
             dir
         }
         Some(_) | None => Path::new("."),
     };
-    let mut temp = NamedTempFile::new_in(parent)
-        .map_err(|error| RunError::Internal(format!("creating temporary CAS output in {}: {error}", parent.display())))?;
+    let mut temp = NamedTempFile::new_in(parent).map_err(|error| {
+        RunError::Internal(format!("creating temporary CAS output in {}: {error}", parent.display()))
+    })?;
     temp.write_all(bytes)
         .map_err(|error| RunError::Internal(format!("writing CAS output {}: {error}", out.display())))?;
     temp.as_file()
@@ -196,10 +288,7 @@ mod tests {
                 err.message()
             );
             assert!(ready_buf.is_empty(), "must not emit ready line on rejected bind");
-            assert!(
-                !store_path.exists(),
-                "must not initialize store directory before bind policy passes"
-            );
+            assert!(!store_path.exists(), "must not initialize store directory before bind policy passes");
         }
     }
 
@@ -247,8 +336,7 @@ mod tests {
         let handle = start_cas_server(bind_addr, &store_path, &mut ready_buf).expect("start server");
 
         let ready_text = String::from_utf8(ready_buf).expect("utf8 ready line");
-        let ready_json: serde_json::Value =
-            serde_json::from_str(ready_text.trim()).expect("valid JSON ready line");
+        let ready_json: serde_json::Value = serde_json::from_str(ready_text.trim()).expect("valid JSON ready line");
         assert_eq!(ready_json["status"], "listening");
         assert_eq!(ready_json["bind"], handle.local_addr().to_string());
         assert_eq!(ready_json["store"], store_path.display().to_string());

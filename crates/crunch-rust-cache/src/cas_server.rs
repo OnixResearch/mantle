@@ -269,6 +269,14 @@ impl CasDirectoryStore {
     }
 }
 
+/// Bounded 1-hop read-through peer fetch configuration for `CasHttpServer`.
+#[derive(Clone, Debug)]
+pub struct CasReadThroughConfig {
+    pub manifest: crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest,
+    pub local_host: String,
+    pub client: Arc<CasHttpClient>,
+}
+
 /// Tailscale-only HTTP/1.1 CAS server.
 pub struct CasHttpServer {
     listener: TcpListener,
@@ -276,6 +284,7 @@ pub struct CasHttpServer {
     store: CasDirectoryStore,
     metrics: Arc<CasMetrics>,
     transport_mode: CasTransportMode,
+    read_through: Option<Arc<CasReadThroughConfig>>,
 }
 
 impl CasHttpServer {
@@ -298,11 +307,9 @@ impl CasHttpServer {
         transport_mode: CasTransportMode,
     ) -> Result<Self, CasServerError> {
         if transport_mode == CasTransportMode::IrohOnly {
-            return Err(CasServerError::Protocol(
-                CasHttpError::TransportPolicyRejected(format!(
-                    "mode={transport_mode}:http-tcp-bind-rejected:{addr}"
-                )),
-            ));
+            return Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(format!(
+                "mode={transport_mode}:http-tcp-bind-rejected:{addr}"
+            ))));
         }
         let validated_addr = validate_cas_bind_addr(addr)?;
         let store = CasDirectoryStore::open(store_root)?;
@@ -321,7 +328,28 @@ impl CasHttpServer {
             store,
             metrics: Arc::new(CasMetrics::new()),
             transport_mode,
+            read_through: None,
         })
+    }
+
+    /// Enable bounded 1-hop BLAKE3-verified read-through peer fetching on local
+    /// `GET /v1/cas/objects/<id>` misses, sharing this server's `CasMetrics`.
+    #[must_use]
+    pub fn with_read_through(
+        mut self,
+        manifest: crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest,
+        local_host: String,
+    ) -> Self {
+        let client = CasHttpClient::default()
+            .with_metrics(Arc::clone(&self.metrics))
+            .with_transport_mode(self.transport_mode)
+            .with_no_forward(true);
+        self.read_through = Some(Arc::new(CasReadThroughConfig {
+            manifest,
+            local_host,
+            client: Arc::new(client),
+        }));
+        self
     }
 
     /// Return the bound IPv4 socket address (useful when bound to `127.0.0.1:0`).
@@ -354,7 +382,7 @@ impl CasHttpServer {
             context: "accept-cas-connection".to_string(),
             source,
         })?;
-        handle_connection(stream, &self.store, &self.metrics, self.transport_mode)
+        handle_connection(stream, &self.store, &self.metrics, self.transport_mode, self.read_through.as_deref())
     }
 
     /// Spawn the server accept loop on a dedicated background thread.
@@ -367,6 +395,7 @@ impl CasHttpServer {
         let metrics = Arc::clone(&self.metrics);
         let metrics_worker = self.metrics;
         let transport_mode = self.transport_mode;
+        let read_through = self.read_through;
 
         let join = thread::Builder::new()
             .name("mantle-cas-http".to_string())
@@ -377,8 +406,13 @@ impl CasHttpServer {
                             if shutdown_worker.load(Ordering::Acquire) {
                                 break;
                             }
-                            let _ =
-                                handle_connection(stream, &store, &metrics_worker, transport_mode);
+                            let _ = handle_connection(
+                                stream,
+                                &store,
+                                &metrics_worker,
+                                transport_mode,
+                                read_through.as_deref(),
+                            );
                         }
                         Err(_) => {
                             if shutdown_worker.load(Ordering::Acquire) {
@@ -459,6 +493,7 @@ pub struct CasHttpClient {
     metrics: Arc<CasMetrics>,
     transport_mode: CasTransportMode,
     iroh_transport: Option<Arc<dyn IrohCasTransport>>,
+    no_forward: bool,
 }
 
 impl Default for CasHttpClient {
@@ -476,7 +511,16 @@ impl CasHttpClient {
             metrics: Arc::new(CasMetrics::new()),
             transport_mode: CasTransportMode::DualStack,
             iroh_transport: None,
+            no_forward: false,
         }
+    }
+
+    /// Emit `X-Mantle-Cas-No-Forward: 1` on requests so peer servers do not
+    /// perform recursive multi-hop read-through forwarding.
+    #[must_use]
+    pub const fn with_no_forward(mut self, no_forward: bool) -> Self {
+        self.no_forward = no_forward;
+        self
     }
 
     /// Attach a shared `CasMetrics` counter set to this client (e.g., to share
@@ -515,12 +559,10 @@ impl CasHttpClient {
 
     fn ensure_http_transport_allowed(&self, addr: SocketAddr) -> Result<(), CasServerError> {
         if self.transport_mode == CasTransportMode::IrohOnly {
-            return Err(CasServerError::Protocol(
-                CasHttpError::TransportPolicyRejected(format!(
-                    "mode={}:http-socket-rejected:{addr}",
-                    self.transport_mode
-                )),
-            ));
+            return Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(format!(
+                "mode={}:http-socket-rejected:{addr}",
+                self.transport_mode
+            ))));
         }
         Ok(())
     }
@@ -538,9 +580,7 @@ impl CasHttpClient {
         let (status, body) = self.send_request(validated, "GET", CAS_HEALTH_PATH, &[])?;
         if status == 200 {
             return serde_json::from_slice::<CasHealthStatus>(&body).map_err(|err| {
-                CasServerError::Protocol(CasHttpError::MalformedRequest(format!(
-                    "invalid-health-json:{err}"
-                )))
+                CasServerError::Protocol(CasHttpError::MalformedRequest(format!("invalid-health-json:{err}")))
             });
         }
         Err(map_error_status(status, &body))
@@ -562,9 +602,7 @@ impl CasHttpClient {
         let (status, body) = self.send_request(validated, "GET", path, &[])?;
         if status == 200 {
             return String::from_utf8(body).map_err(|_| {
-                CasServerError::Protocol(CasHttpError::MalformedRequest(
-                    "non-utf8-metrics-body".to_string(),
-                ))
+                CasServerError::Protocol(CasHttpError::MalformedRequest("non-utf8-metrics-body".to_string()))
             });
         }
         Err(map_error_status(status, &body))
@@ -575,12 +613,7 @@ impl CasHttpClient {
     /// Validates the peer address and payload size locally, then sends the
     /// payload to the server (which enforces BLAKE3 verification and returns
     /// `400 DigestMismatch` on any mismatch).
-    pub fn put_object(
-        &self,
-        addr: SocketAddr,
-        id: &CasObjectId,
-        bytes: &[u8],
-    ) -> Result<(), CasServerError> {
+    pub fn put_object(&self, addr: SocketAddr, id: &CasObjectId, bytes: &[u8]) -> Result<(), CasServerError> {
         self.ensure_http_transport_allowed(addr)?;
         let validated = validate_cas_bind_addr(addr)?;
         validate_payload_size(bytes.len())?;
@@ -596,11 +629,7 @@ impl CasHttpClient {
     ///
     /// Returns `Ok(None)` on `404 Not Found`. Fails closed with
     /// `CasHttpError::DigestMismatch` if the peer returns bytes that do not match `id`.
-    pub fn get_object(
-        &self,
-        addr: SocketAddr,
-        id: &CasObjectId,
-    ) -> Result<Option<Vec<u8>>, CasServerError> {
+    pub fn get_object(&self, addr: SocketAddr, id: &CasObjectId) -> Result<Option<Vec<u8>>, CasServerError> {
         self.get_object_with_prefix(addr, "", id)
     }
 
@@ -669,9 +698,7 @@ impl CasHttpClient {
                 CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
                     let Some(transport) = &self.iroh_transport else {
                         let decision = decide_peer_failover(
-                            &CasPeerAttemptOutcome::TransportError(
-                                "iroh-transport-not-configured".to_string(),
-                            ),
+                            &CasPeerAttemptOutcome::TransportError("iroh-transport-not-configured".to_string()),
                             has_remaining,
                         );
                         if matches!(decision, CasFailoverDecision::FailoverToNextPeer { .. }) {
@@ -685,12 +712,7 @@ impl CasHttpClient {
 
             match fetch_result {
                 Ok(Some(bytes)) => {
-                    let _ = decide_peer_failover(
-                        &CasPeerAttemptOutcome::Hit {
-                            bytes_len: bytes.len(),
-                        },
-                        has_remaining,
-                    );
+                    let _ = decide_peer_failover(&CasPeerAttemptOutcome::Hit { bytes_len: bytes.len() }, has_remaining);
                     if let Some(store) = local_store {
                         store.put(&plan.object_id, &bytes)?;
                     }
@@ -698,8 +720,7 @@ impl CasHttpClient {
                     return Ok(Some(bytes));
                 }
                 Ok(None) => {
-                    let decision =
-                        decide_peer_failover(&CasPeerAttemptOutcome::NotFound, has_remaining);
+                    let decision = decide_peer_failover(&CasPeerAttemptOutcome::NotFound, has_remaining);
                     if matches!(decision, CasFailoverDecision::FailoverToNextPeer { .. }) {
                         continue;
                     }
@@ -718,9 +739,8 @@ impl CasHttpClient {
                             if record_blake3_rejection {
                                 self.metrics.record_blake3_rejection();
                             }
-                            last_digest_error = Some(CasServerError::Protocol(
-                                CasHttpError::DigestMismatch { expected, actual },
-                            ));
+                            last_digest_error =
+                                Some(CasServerError::Protocol(CasHttpError::DigestMismatch { expected, actual }));
                             continue;
                         }
                         CasFailoverDecision::ExhaustedMiss {
@@ -729,19 +749,15 @@ impl CasHttpClient {
                             if record_blake3_rejection {
                                 self.metrics.record_blake3_rejection();
                             }
-                            last_digest_error = Some(CasServerError::Protocol(
-                                CasHttpError::DigestMismatch { expected, actual },
-                            ));
+                            last_digest_error =
+                                Some(CasServerError::Protocol(CasHttpError::DigestMismatch { expected, actual }));
                             break;
                         }
                         CasFailoverDecision::AcceptHit => unreachable!(),
                     }
                 }
                 Err(CasServerError::Io { context, .. }) => {
-                    let decision = decide_peer_failover(
-                        &CasPeerAttemptOutcome::TransportError(context),
-                        has_remaining,
-                    );
+                    let decision = decide_peer_failover(&CasPeerAttemptOutcome::TransportError(context), has_remaining);
                     if matches!(decision, CasFailoverDecision::FailoverToNextPeer { .. }) {
                         continue;
                     }
@@ -787,16 +803,19 @@ impl CasHttpClient {
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), CasServerError> {
         let mut stream =
-            TcpStream::connect_timeout(&SocketAddr::V4(addr), self.timeout).map_err(|source| {
-                CasServerError::Io {
-                    context: format!("connect-cas-peer:{addr}"),
-                    source,
-                }
+            TcpStream::connect_timeout(&SocketAddr::V4(addr), self.timeout).map_err(|source| CasServerError::Io {
+                context: format!("connect-cas-peer:{addr}"),
+                source,
             })?;
         configure_stream_timeouts(&stream, self.timeout)?;
 
+        let no_forward_hdr = if self.no_forward {
+            "X-Mantle-Cas-No-Forward: 1\r\n"
+        } else {
+            ""
+        };
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{no_forward_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).map_err(|source| CasServerError::Io {
@@ -823,6 +842,7 @@ fn handle_connection(
     store: &CasDirectoryStore,
     metrics: &CasMetrics,
     transport_mode: CasTransportMode,
+    read_through: Option<&CasReadThroughConfig>,
 ) -> Result<(), CasServerError> {
     configure_stream_timeouts(&stream, DEFAULT_IO_TIMEOUT)?;
 
@@ -857,7 +877,12 @@ fn handle_connection(
         }
     };
 
-    let content_length = match parse_content_length(lines) {
+    let header_lines: Vec<&str> = lines.collect();
+    let no_forward = header_lines.iter().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, val)| name.trim().eq_ignore_ascii_case("x-mantle-cas-no-forward") && val.trim() == "1")
+    });
+    let content_length = match parse_content_length(header_lines.into_iter()) {
         Ok(len) => len,
         Err(error) => {
             write_error_response(&mut stream, &error)?;
@@ -873,13 +898,7 @@ fn handle_connection(
         }
         CasRequest::Metrics => {
             let body = metrics.snapshot().render_prometheus();
-            write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                PROMETHEUS_CONTENT_TYPE,
-                body.as_bytes(),
-            )
+            write_http_response(&mut stream, 200, "OK", PROMETHEUS_CONTENT_TYPE, body.as_bytes())
         }
         CasRequest::GetObject(id) => match store.get(&id) {
             Ok(Some(bytes)) => {
@@ -887,6 +906,22 @@ fn handle_connection(
                 write_http_response(&mut stream, 200, "OK", "application/octet-stream", &bytes)
             }
             Ok(None) => {
+                if !no_forward && let Some(rt) = read_through {
+                    let plan = CasPeerLookupPlan::from_manifest(&rt.manifest, &rt.local_host, None, id.clone());
+                    match rt.client.fetch_through_plan(&plan, None) {
+                        Ok(Some(bytes)) => {
+                            let _ = store.put(&id, &bytes);
+                            return write_http_response(&mut stream, 200, "OK", "application/octet-stream", &bytes);
+                        }
+                        Ok(None) => {
+                            return write_error_response(&mut stream, &CasHttpError::NotFound(id.to_string()));
+                        }
+                        Err(_) => {
+                            metrics.record_miss();
+                            return write_error_response(&mut stream, &CasHttpError::NotFound(id.to_string()));
+                        }
+                    }
+                }
                 metrics.record_miss();
                 write_error_response(&mut stream, &CasHttpError::NotFound(id.to_string()))
             }
@@ -964,9 +999,7 @@ fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), CasServe
             return Ok((buffer, body_prefix));
         }
         if buffer.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-                "http-headers-too-large".to_string(),
-            )));
+            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest("http-headers-too-large".to_string())));
         }
         let read = stream.read(&mut chunk).map_err(|source| CasServerError::Io {
             context: "read-http-head".to_string(),
@@ -982,14 +1015,10 @@ fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), CasServe
 }
 
 fn find_header_terminator(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .windows(HEADER_TERMINATOR.len())
-        .position(|window| window == HEADER_TERMINATOR)
+    bytes.windows(HEADER_TERMINATOR.len()).position(|window| window == HEADER_TERMINATOR)
 }
 
-fn parse_content_length<'a>(
-    lines: impl Iterator<Item = &'a str>,
-) -> Result<Option<usize>, CasHttpError> {
+fn parse_content_length<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Option<usize>, CasHttpError> {
     let mut content_length: Option<usize> = None;
     for line in lines {
         if line.is_empty() {
@@ -1006,9 +1035,7 @@ fn parse_content_length<'a>(
             if let Some(previous) = content_length
                 && previous != parsed
             {
-                return Err(CasHttpError::MalformedRequest(
-                    "conflicting-content-length".to_string(),
-                ));
+                return Err(CasHttpError::MalformedRequest("conflicting-content-length".to_string()));
             }
             content_length = Some(parsed);
         }
@@ -1042,13 +1069,12 @@ fn read_exact_body(
 
 fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), CasServerError> {
     let (head_bytes, body_prefix) = read_http_head(stream)?;
-    let head_str = std::str::from_utf8(&head_bytes).map_err(|_| {
-        CasServerError::Protocol(CasHttpError::MalformedRequest("non-utf8-response-head".to_string()))
-    })?;
+    let head_str = std::str::from_utf8(&head_bytes)
+        .map_err(|_| CasServerError::Protocol(CasHttpError::MalformedRequest("non-utf8-response-head".to_string())))?;
     let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| {
-        CasServerError::Protocol(CasHttpError::MalformedRequest("empty-response".to_string()))
-    })?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| CasServerError::Protocol(CasHttpError::MalformedRequest("empty-response".to_string())))?;
     let status = parse_status_code(status_line)?;
     let content_length = parse_content_length(lines)?;
 
@@ -1073,17 +1099,11 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), CasServe
 
 fn parse_status_code(status_line: &str) -> Result<u16, CasHttpError> {
     let mut parts = status_line.split(' ');
-    let version = parts
-        .next()
-        .ok_or_else(|| CasHttpError::MalformedRequest("missing-response-version".to_string()))?;
+    let version = parts.next().ok_or_else(|| CasHttpError::MalformedRequest("missing-response-version".to_string()))?;
     if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return Err(CasHttpError::MalformedRequest(format!(
-            "unsupported-response-version:{version}"
-        )));
+        return Err(CasHttpError::MalformedRequest(format!("unsupported-response-version:{version}")));
     }
-    let code_str = parts
-        .next()
-        .ok_or_else(|| CasHttpError::MalformedRequest("missing-status-code".to_string()))?;
+    let code_str = parts.next().ok_or_else(|| CasHttpError::MalformedRequest("missing-status-code".to_string()))?;
     code_str
         .parse::<u16>()
         .map_err(|_| CasHttpError::MalformedRequest(format!("invalid-status-code:{code_str}")))
@@ -1095,13 +1115,7 @@ fn write_error_response(stream: &mut TcpStream, error: &CasHttpError) -> Result<
         detail: error.to_string(),
     })
     .unwrap_or_default();
-    write_http_response(
-        stream,
-        error.status_code(),
-        error.reason_phrase(),
-        "application/json",
-        &body,
-    )
+    write_http_response(stream, error.status_code(), error.reason_phrase(), "application/json", &body)
 }
 
 fn write_internal_error(stream: &mut TcpStream, detail: &str) -> Result<(), CasServerError> {
@@ -1190,8 +1204,7 @@ mod tests {
     fn loopback_put_get_tampered_missing_and_health() {
         let store_dir = TempDir::new().expect("create temp store dir");
         let bind_addr = SocketAddr::from_str("127.0.0.1:0").expect("parse loopback");
-        let server = CasHttpServer::bind(bind_addr, store_dir.path().to_path_buf())
-            .expect("bind loopback CAS server");
+        let server = CasHttpServer::bind(bind_addr, store_dir.path().to_path_buf()).expect("bind loopback CAS server");
         let handle = server.spawn().expect("spawn CAS server");
         let addr = SocketAddr::V4(handle.local_addr());
         let client = CasHttpClient::default();
@@ -1204,17 +1217,10 @@ mod tests {
         let id = CasObjectId::from_bytes(payload);
         client.put_object(addr, &id, payload).expect("PUT valid object");
 
-        let expected_path = store_dir
-            .path()
-            .join("objects")
-            .join(id.shard_prefix())
-            .join(id.as_str());
+        let expected_path = store_dir.path().join("objects").join(id.shard_prefix()).join(id.as_str());
         assert!(expected_path.is_file(), "object must be stored at <store>/objects/<aa>/<64-hex>");
 
-        let fetched = client
-            .get_object(addr, &id)
-            .expect("GET existing object")
-            .expect("object must be present");
+        let fetched = client.get_object(addr, &id).expect("GET existing object").expect("object must be present");
         assert_eq!(fetched, payload);
 
         // 3. Tampered PUT fails closed with 400 DigestMismatch.
@@ -1228,18 +1234,13 @@ mod tests {
             matches!(put_err, CasServerError::Protocol(CasHttpError::DigestMismatch { .. })),
             "expected DigestMismatch, got {put_err:?}"
         );
-        let tampered_path = store_dir
-            .path()
-            .join("objects")
-            .join(tampered_id.shard_prefix())
-            .join(tampered_id.as_str());
+        let tampered_path =
+            store_dir.path().join("objects").join(tampered_id.shard_prefix()).join(tampered_id.as_str());
         assert!(!tampered_path.exists(), "tampered object must never be persisted");
 
         // 4. Missing object returns 404 (Ok(None)).
         let missing_id = CasObjectId::from_bytes(b"definitely-not-stored");
-        let missing = client
-            .get_object(addr, &missing_id)
-            .expect("GET missing object must return Ok(None) on 404");
+        let missing = client.get_object(addr, &missing_id).expect("GET missing object must return Ok(None) on 404");
         assert_eq!(missing, None);
 
         handle.shutdown();
@@ -1265,8 +1266,7 @@ mod tests {
     fn on_disk_corruption_fails_closed_on_get() {
         let store_dir = TempDir::new().expect("create temp store dir");
         let bind_addr = SocketAddr::from_str("127.0.0.1:0").expect("parse loopback");
-        let server = CasHttpServer::bind(bind_addr, store_dir.path().to_path_buf())
-            .expect("bind loopback CAS server");
+        let server = CasHttpServer::bind(bind_addr, store_dir.path().to_path_buf()).expect("bind loopback CAS server");
         let object_path = server.store().object_path(&CasObjectId::from_bytes(b"clean-bytes"));
         let handle = server.spawn().expect("spawn CAS server");
         let addr = SocketAddr::V4(handle.local_addr());
@@ -1279,9 +1279,7 @@ mod tests {
         // Flip 1 byte directly on disk to simulate storage corruption.
         fs::write(&object_path, b"corrupt-byt").expect("corrupt stored object");
 
-        let err = client
-            .get_object(addr, &id)
-            .expect_err("corrupted on-disk object must fail closed on GET");
+        let err = client.get_object(addr, &id).expect_err("corrupted on-disk object must fail closed on GET");
         assert!(
             matches!(err, CasServerError::Protocol(CasHttpError::DigestMismatch { .. })),
             "expected DigestMismatch on corrupted GET, got {err:?}"
@@ -1314,9 +1312,7 @@ mod tests {
         let client = CasHttpClient::default();
         let payload = b"shared-rlib-object-from-peer-b";
         let id = CasObjectId::from_bytes(payload);
-        client
-            .put_object(SocketAddr::V4(server_b.local_addr()), &id, payload)
-            .expect("seed peer b");
+        client.put_object(SocketAddr::V4(server_b.local_addr()), &id, payload).expect("seed peer b");
 
         let manifest = FleetCasPeerManifest {
             schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
@@ -1374,12 +1370,9 @@ mod tests {
     fn metrics_and_health_endpoints_report_live_counters() {
         let store_dir = TempDir::new().expect("create temp store dir");
         let bind_addr = SocketAddr::from_str("127.0.0.1:0").expect("parse loopback");
-        let server = CasHttpServer::bind_with_mode(
-            bind_addr,
-            store_dir.path().to_path_buf(),
-            CasTransportMode::DualStack,
-        )
-        .expect("bind loopback CAS server");
+        let server =
+            CasHttpServer::bind_with_mode(bind_addr, store_dir.path().to_path_buf(), CasTransportMode::DualStack)
+                .expect("bind loopback CAS server");
         let handle = server.spawn().expect("spawn CAS server");
         let addr = SocketAddr::V4(handle.local_addr());
         let client = CasHttpClient::default();
@@ -1409,9 +1402,7 @@ mod tests {
         let mut tampered = b"tampered-metrics-payload".to_vec();
         let tampered_id = CasObjectId::from_bytes(&tampered);
         tampered[0] ^= 0x01;
-        let _ = client
-            .put_object(addr, &tampered_id, &tampered)
-            .expect_err("tampered PUT rejected");
+        let _ = client.put_object(addr, &tampered_id, &tampered).expect_err("tampered PUT rejected");
 
         // Verify both /v1/cas/metrics and /metrics return identical Prometheus text.
         let v1_metrics = client.metrics_text(addr).expect("GET /v1/cas/metrics");
@@ -1421,9 +1412,7 @@ mod tests {
         assert!(v1_metrics.contains("mantle_cas_peer_hits_total 0\n"));
         assert!(v1_metrics.contains("mantle_cas_misses_total 1\n"));
         assert!(v1_metrics.contains("mantle_cas_blake3_rejections_total 1\n"));
-        assert!(
-            v1_metrics.contains(&format!("mantle_cas_bytes_served_total {}\n", payload.len()))
-        );
+        assert!(v1_metrics.contains(&format!("mantle_cas_bytes_served_total {}\n", payload.len())));
         assert!(v1_metrics.contains("mantle_cas_peer_hit_rate_permille 0\n"));
 
         // Verify /v1/cas/health reflects the same live counters.
@@ -1463,14 +1452,10 @@ mod tests {
         .expect("spawn peer b");
 
         let seed_client = CasHttpClient::default();
-        seed_client
-            .put_object(SocketAddr::V4(handle_a.local_addr()), &id, payload)
-            .expect("seed peer a");
+        seed_client.put_object(SocketAddr::V4(handle_a.local_addr()), &id, payload).expect("seed peer a");
         // Corrupt peer-a on disk so GET from peer-a returns 400 DigestMismatch.
         fs::write(&corrupt_path_a, b"corrupted-bytes-on-peer-a").expect("corrupt peer a");
-        seed_client
-            .put_object(SocketAddr::V4(handle_b.local_addr()), &id, payload)
-            .expect("seed peer b");
+        seed_client.put_object(SocketAddr::V4(handle_b.local_addr()), &id, payload).expect("seed peer b");
 
         let manifest = FleetCasPeerManifest {
             schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
@@ -1523,10 +1508,7 @@ mod tests {
         assert_eq!(snap.peer_hit_rate_permille(), 1_000);
 
         // Second lookup hits local_store directly.
-        let cached = client
-            .fetch_through_plan(&plan, Some(&local_store))
-            .expect("local hit")
-            .expect("cached locally");
+        let cached = client.fetch_through_plan(&plan, Some(&local_store)).expect("local hit").expect("cached locally");
         assert_eq!(cached, payload);
         assert_eq!(client.metrics().snapshot().local_hits, 1);
 
@@ -1647,19 +1629,13 @@ mod tests {
         let store_dir = TempDir::new().expect("create temp store dir");
         for addr_str in ["127.0.0.1:0", "100.64.0.10:7780"] {
             let addr = SocketAddr::from_str(addr_str).expect("parse addr");
-            let err = match CasHttpServer::bind_with_mode(
-                addr,
-                store_dir.path().to_path_buf(),
-                CasTransportMode::IrohOnly,
-            ) {
-                Ok(_) => panic!("IrohOnly mode must refuse binding TCP listener {addr_str}"),
-                Err(err) => err,
-            };
+            let err =
+                match CasHttpServer::bind_with_mode(addr, store_dir.path().to_path_buf(), CasTransportMode::IrohOnly) {
+                    Ok(_) => panic!("IrohOnly mode must refuse binding TCP listener {addr_str}"),
+                    Err(err) => err,
+                };
             assert!(
-                matches!(
-                    err,
-                    CasServerError::Protocol(CasHttpError::TransportPolicyRejected(_))
-                ),
+                matches!(err, CasServerError::Protocol(CasHttpError::TransportPolicyRejected(_))),
                 "expected TransportPolicyRejected for {addr_str}, got {err:?}"
             );
         }
@@ -1698,9 +1674,7 @@ mod tests {
             .put_object(&server.endpoint_id(), IROH_CAS_ALPN, &id, payload)
             .expect("PUT object over real QUIC /onix/mantle-cas/1");
 
-        let health = iroh_client
-            .health_status(&server.endpoint_id())
-            .expect("GET health over QUIC");
+        let health = iroh_client.health_status(&server.endpoint_id()).expect("GET health over QUIC");
         assert_eq!(health.status, "ok");
         assert_eq!(health.transport_mode, CasTransportMode::IrohOnly);
 
@@ -1918,11 +1892,89 @@ mod tests {
         let err = iroh_client
             .get_object(&wrong_endpoint_id, IROH_CAS_ALPN, &id)
             .expect_err("TLS 1.3 handshake must fail closed on Ed25519 endpoint ID mismatch");
-        assert!(
-            matches!(err, CasServerError::Io { .. }),
-            "expected TLS handshake IO error, got {err:?}"
-        );
+        assert!(matches!(err, CasServerError::Io { .. }), "expected TLS handshake IO error, got {err:?}");
 
         server.shutdown();
+    }
+
+    #[test]
+    fn http_server_read_through_fetches_peer_caches_locally_and_prevents_loops() {
+        let local_dir = TempDir::new().expect("local dir");
+        let peer_dir = TempDir::new().expect("peer dir");
+
+        let peer_server =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").expect("loopback"), peer_dir.path().to_path_buf())
+                .expect("bind peer")
+                .spawn()
+                .expect("spawn peer");
+
+        let payload = b"wave8-read-through-blake3-verified-payload".to_vec();
+        let id = CasObjectId::from_bytes(&payload);
+        let missing_id = CasObjectId::from_bytes(b"definitely-not-anywhere");
+
+        let seed_client = CasHttpClient::default();
+        seed_client.put_object(SocketAddr::V4(peer_server.local_addr()), &id, &payload).expect("seed peer");
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: "tailscale-http".to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "local-node".to_string(),
+                    address: "127.0.0.1:1".to_string(),
+                    cache_endpoint: "http://127.0.0.1:1".to_string(),
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: "tailscale-http".to_string(),
+                },
+                FleetCasPeer {
+                    host: "peer-node".to_string(),
+                    address: peer_server.local_addr().to_string(),
+                    cache_endpoint: format!("http://{}", peer_server.local_addr()),
+                    role: "builder".to_string(),
+                    capabilities: vec!["cas-read".to_string()],
+                    transport: "tailscale-http".to_string(),
+                },
+            ],
+        };
+
+        let local_server =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").expect("loopback"), local_dir.path().to_path_buf())
+                .expect("bind local")
+                .with_read_through(manifest, "local-node".to_string())
+                .spawn()
+                .expect("spawn local");
+
+        let client = CasHttpClient::default();
+        let fetched = client
+            .get_object(SocketAddr::V4(local_server.local_addr()), &id)
+            .expect("read-through GET")
+            .expect("must find object via peer");
+        assert_eq!(fetched, payload);
+
+        let snap = local_server.metrics().snapshot();
+        assert_eq!(snap.peer_hits, 1);
+        assert_eq!(snap.misses, 0);
+        assert_eq!(snap.peer_hit_rate_permille(), 1000);
+
+        // Second fetch must hit local store without incrementing peer_hits.
+        let cached = client
+            .get_object(SocketAddr::V4(local_server.local_addr()), &id)
+            .expect("cached local GET")
+            .expect("must hit local store");
+        assert_eq!(cached, payload);
+        let snap2 = local_server.metrics().snapshot();
+        assert_eq!(snap2.local_hits, 1);
+        assert_eq!(snap2.peer_hits, 1);
+
+        // Missing object returns None cleanly (loop-guarded by X-Mantle-Cas-No-Forward) and records 1 miss.
+        let absent = client.get_object(SocketAddr::V4(local_server.local_addr()), &missing_id).expect("missing GET");
+        assert!(absent.is_none());
+        let snap3 = local_server.metrics().snapshot();
+        assert_eq!(snap3.misses, 1);
+
+        local_server.shutdown();
+        peer_server.shutdown();
     }
 }

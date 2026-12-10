@@ -81,9 +81,7 @@ const IROH_SNI_HOST: &str = "mantle-iroh.local";
 const ED25519_ALG_ID_DER: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
 
 /// Ed25519 SubjectPublicKeyInfo DER prefix (12 bytes) preceding the 32-byte key.
-const ED25519_SPKI_PREFIX: &[u8] = &[
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
+const ED25519_SPKI_PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
 /// Pluggable Iroh/QUIC CAS transport trait for `CasPeerEndpoint::Iroh`.
 pub trait IrohCasTransport: Send + Sync + fmt::Debug {
@@ -109,6 +107,96 @@ pub trait IrohCasTransport: Send + Sync + fmt::Debug {
     ) -> Result<(), CasServerError>;
 }
 
+const MAX_IROH_KEY_FILE_BYTES: usize = 256;
+
+/// Load a persisted Ed25519 signing key (32 raw bytes or 64 lowercase hex chars) from `path`,
+/// or generate a fresh CSPRNG key from `/dev/urandom` (persisting with `0600` perms if `path` is
+/// `Some`).
+pub fn load_or_generate_iroh_signing_key(path: Option<&std::path::Path>) -> Result<SigningKey, CasServerError> {
+    if let Some(key_path) = path
+        && key_path.exists()
+    {
+        let raw = std::fs::read(key_path).map_err(|source| CasServerError::Io {
+            context: format!("read-iroh-signing-key:{}", key_path.display()),
+            source,
+        })?;
+        if raw.len() > MAX_IROH_KEY_FILE_BYTES {
+            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                "iroh-signing-key-too-large".to_string(),
+            )));
+        }
+        if raw.len() == IROH_ENDPOINT_ID_BYTES {
+            let mut bytes = [0_u8; IROH_ENDPOINT_ID_BYTES];
+            bytes.copy_from_slice(&raw);
+            return Ok(SigningKey::from_bytes(&bytes));
+        }
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| {
+                CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-non-utf8".to_string()))
+            })?
+            .trim();
+        let decoded = data_encoding::HEXLOWER_PERMISSIVE.decode(text.as_bytes()).map_err(|_| {
+            CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-invalid-hex".to_string()))
+        })?;
+        if decoded.len() != IROH_ENDPOINT_ID_BYTES {
+            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                "iroh-signing-key-invalid-length".to_string(),
+            )));
+        }
+        let mut bytes = [0_u8; IROH_ENDPOINT_ID_BYTES];
+        bytes.copy_from_slice(&decoded);
+        return Ok(SigningKey::from_bytes(&bytes));
+    }
+
+    let mut seed = [0_u8; IROH_ENDPOINT_ID_BYTES];
+    {
+        use std::io::Read;
+        let mut rng = std::fs::File::open("/dev/urandom").map_err(|source| CasServerError::Io {
+            context: "open-urandom-for-iroh-key".to_string(),
+            source,
+        })?;
+        rng.read_exact(&mut seed).map_err(|source| CasServerError::Io {
+            context: "read-urandom-for-iroh-key".to_string(),
+            source,
+        })?;
+    }
+    let key = SigningKey::from_bytes(&seed);
+    if let Some(key_path) = path {
+        if let Some(parent) = key_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| CasServerError::Io {
+                context: format!("create-iroh-key-dir:{}", parent.display()),
+                source,
+            })?;
+        }
+        let encoded = format!("{}\n", data_encoding::HEXLOWER.encode(&seed));
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(key_path)
+                .map_err(|source| CasServerError::Io {
+                    context: format!("persist-iroh-signing-key:{}", key_path.display()),
+                    source,
+                })?;
+            file.write_all(encoded.as_bytes()).map_err(|source| CasServerError::Io {
+                context: format!("write-iroh-signing-key:{}", key_path.display()),
+                source,
+            })?;
+            file.sync_all().map_err(|source| CasServerError::Io {
+                context: format!("sync-iroh-signing-key:{}", key_path.display()),
+                source,
+            })?;
+        }
+    }
+    Ok(key)
+}
+
 /// QUIC/TLS 1.3 CAS server authenticated by an Ed25519 identity over ALPN `/onix/mantle-cas/1`.
 pub struct CasIrohServer {
     bind_addr: SocketAddrV4,
@@ -121,10 +209,17 @@ pub struct CasIrohServer {
 impl CasIrohServer {
     /// Validate `addr` against Tailscale/loopback policy and prepare a QUIC CAS server
     /// authenticated by `signing_key`.
-    pub fn bind(
+    pub fn bind(addr: SocketAddr, store_root: PathBuf, signing_key: &SigningKey) -> Result<Self, CasServerError> {
+        Self::bind_with_metrics(addr, store_root, signing_key, Arc::new(CasMetrics::new()))
+    }
+
+    /// Validate `addr` against Tailscale/loopback policy and prepare a QUIC CAS server
+    /// sharing `metrics` with a companion `CasHttpServer`.
+    pub fn bind_with_metrics(
         addr: SocketAddr,
         store_root: PathBuf,
         signing_key: &SigningKey,
+        metrics: Arc<CasMetrics>,
     ) -> Result<Self, CasServerError> {
         let bind_addr = validate_cas_bind_addr(addr)?;
         let store = CasDirectoryStore::open(store_root)?;
@@ -135,7 +230,7 @@ impl CasIrohServer {
             endpoint_id,
             server_config,
             store,
-            metrics: Arc::new(CasMetrics::new()),
+            metrics,
         })
     }
 
@@ -247,15 +342,13 @@ impl CasIrohServer {
                 source,
             })?;
 
-        let local_addr = ready_rx
-            .recv()
-            .map_err(|_| CasServerError::Io {
-                context: "iroh-server-startup-channel-closed".to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "iroh server thread exited before reporting bound address",
-                ),
-            })??;
+        let local_addr = ready_rx.recv().map_err(|_| CasServerError::Io {
+            context: "iroh-server-startup-channel-closed".to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "iroh server thread exited before reporting bound address",
+            ),
+        })??;
 
         Ok(CasIrohServerHandle {
             local_addr,
@@ -343,13 +436,12 @@ impl fmt::Debug for CasIrohClient {
 impl CasIrohClient {
     /// Create a new QUIC CAS client with the given connect and I/O timeout.
     pub fn new(timeout: Duration) -> Result<Self, CasServerError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|source| CasServerError::Io {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|source| {
+            CasServerError::Io {
                 context: "create-iroh-client-runtime".to_string(),
                 source,
-            })?;
+            }
+        })?;
         Ok(Self {
             timeout,
             peers: RwLock::new(BTreeMap::new()),
@@ -378,34 +470,22 @@ impl CasIrohClient {
     }
 
     /// Fetch and decode `GET /v1/cas/health` from an Iroh peer.
-    pub fn health_status(
-        &self,
-        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
-    ) -> Result<CasHealthStatus, CasServerError> {
-        let (status, body) =
-            self.send_quic_request(endpoint_id, IROH_CAS_ALPN, "GET", CAS_HEALTH_PATH, &[])?;
+    pub fn health_status(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> Result<CasHealthStatus, CasServerError> {
+        let (status, body) = self.send_quic_request(endpoint_id, IROH_CAS_ALPN, "GET", CAS_HEALTH_PATH, &[])?;
         if status == 200 {
             return serde_json::from_slice::<CasHealthStatus>(&body).map_err(|err| {
-                CasServerError::Protocol(CasHttpError::MalformedRequest(format!(
-                    "invalid-iroh-health-json:{err}"
-                )))
+                CasServerError::Protocol(CasHttpError::MalformedRequest(format!("invalid-iroh-health-json:{err}")))
             });
         }
         Err(map_error_status(status, &body))
     }
 
     /// Fetch Prometheus metrics text from `GET /v1/cas/metrics` over QUIC.
-    pub fn metrics_text(
-        &self,
-        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
-    ) -> Result<String, CasServerError> {
-        let (status, body) =
-            self.send_quic_request(endpoint_id, IROH_CAS_ALPN, "GET", CAS_METRICS_PATH, &[])?;
+    pub fn metrics_text(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> Result<String, CasServerError> {
+        let (status, body) = self.send_quic_request(endpoint_id, IROH_CAS_ALPN, "GET", CAS_METRICS_PATH, &[])?;
         if status == 200 {
             return String::from_utf8(body).map_err(|_| {
-                CasServerError::Protocol(CasHttpError::MalformedRequest(
-                    "non-utf8-iroh-metrics-body".to_string(),
-                ))
+                CasServerError::Protocol(CasHttpError::MalformedRequest("non-utf8-iroh-metrics-body".to_string()))
             });
         }
         Err(map_error_status(status, &body))
@@ -431,9 +511,9 @@ impl CasIrohClient {
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), CasServerError> {
         if alpn != IROH_CAS_ALPN {
-            return Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(
-                format!("unsupported-iroh-alpn:{alpn}"),
-            )));
+            return Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(format!(
+                "unsupported-iroh-alpn:{alpn}"
+            ))));
         }
         let peer_addr = self.resolve_peer(endpoint_id)?;
         let client_config = build_quinn_client_config(*endpoint_id, alpn)?;
@@ -450,9 +530,8 @@ impl CasIrohClient {
                 })?;
                 endpoint.set_default_client_config(client_config);
 
-                let connecting = endpoint
-                    .connect(SocketAddr::V4(peer_addr), IROH_SNI_HOST)
-                    .map_err(|err| CasServerError::Io {
+                let connecting =
+                    endpoint.connect(SocketAddr::V4(peer_addr), IROH_SNI_HOST).map_err(|err| CasServerError::Io {
                         context: format!("iroh-quic-connect-init:{peer_addr}"),
                         source: std::io::Error::other(err.to_string()),
                     })?;
@@ -519,11 +598,7 @@ impl IrohCasTransport for CasIrohClient {
     }
 }
 
-async fn handle_quic_connection(
-    connection: quinn::Connection,
-    store: CasDirectoryStore,
-    metrics: Arc<CasMetrics>,
-) {
+async fn handle_quic_connection(connection: quinn::Connection, store: CasDirectoryStore, metrics: Arc<CasMetrics>) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let stream_store = store.clone();
         let stream_metrics = Arc::clone(&metrics);
@@ -627,9 +702,7 @@ async fn write_framed_request(
     body: &[u8],
 ) -> Result<(), CasServerError> {
     let line_len = u32::try_from(request_line.len()).map_err(|_| {
-        CasServerError::Protocol(CasHttpError::MalformedRequest(
-            "iroh-request-line-too-long".to_string(),
-        ))
+        CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-request-line-too-long".to_string()))
     })?;
     let body_len = u64::try_from(body.len()).map_err(|_| {
         CasServerError::Protocol(CasHttpError::PayloadTooLarge {
@@ -641,16 +714,12 @@ async fn write_framed_request(
     send.write_all(&line_len.to_be_bytes())
         .await
         .map_err(|err| quic_write_err("write-iroh-req-line-len", err))?;
-    send.write_all(request_line)
-        .await
-        .map_err(|err| quic_write_err("write-iroh-req-line", err))?;
+    send.write_all(request_line).await.map_err(|err| quic_write_err("write-iroh-req-line", err))?;
     send.write_all(&body_len.to_be_bytes())
         .await
         .map_err(|err| quic_write_err("write-iroh-req-body-len", err))?;
     if !body.is_empty() {
-        send.write_all(body)
-            .await
-            .map_err(|err| quic_write_err("write-iroh-req-body", err))?;
+        send.write_all(body).await.map_err(|err| quic_write_err("write-iroh-req-body", err))?;
     }
     send.finish().map_err(|err| CasServerError::Io {
         context: "finish-iroh-req-stream".to_string(),
@@ -665,24 +734,16 @@ async fn read_framed_request(recv: &mut quinn::RecvStream) -> Result<(String, Ve
         .await
         .map_err(|err| quic_read_err("read-iroh-req-line-len", err))?;
     let line_len = usize::try_from(u32::from_be_bytes(line_len_buf)).map_err(|_| {
-        CasServerError::Protocol(CasHttpError::MalformedRequest(
-            "iroh-request-line-length-overflow".to_string(),
-        ))
+        CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-request-line-length-overflow".to_string()))
     })?;
     if line_len == 0 || line_len > MAX_HTTP_REQUEST_LINE_BYTES + 2 {
-        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-            "iroh-request-line-length".to_string(),
-        )));
+        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-request-line-length".to_string())));
     }
 
     let mut line_bytes = vec![0_u8; line_len];
-    recv.read_exact(&mut line_bytes)
-        .await
-        .map_err(|err| quic_read_err("read-iroh-req-line", err))?;
+    recv.read_exact(&mut line_bytes).await.map_err(|err| quic_read_err("read-iroh-req-line", err))?;
     let line_raw = String::from_utf8(line_bytes).map_err(|_| {
-        CasServerError::Protocol(CasHttpError::MalformedRequest(
-            "iroh-request-line-non-utf8".to_string(),
-        ))
+        CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-request-line-non-utf8".to_string()))
     })?;
     let line = line_raw.trim_end_matches("\r\n").to_string();
 
@@ -701,18 +762,12 @@ async fn read_framed_request(recv: &mut quinn::RecvStream) -> Result<(String, Ve
 
     let mut body = vec![0_u8; body_len];
     if body_len > 0 {
-        recv.read_exact(&mut body)
-            .await
-            .map_err(|err| quic_read_err("read-iroh-req-body", err))?;
+        recv.read_exact(&mut body).await.map_err(|err| quic_read_err("read-iroh-req-body", err))?;
     }
     Ok((line, body))
 }
 
-async fn write_framed_response(
-    send: &mut quinn::SendStream,
-    status: u16,
-    body: &[u8],
-) -> Result<(), CasServerError> {
+async fn write_framed_response(send: &mut quinn::SendStream, status: u16, body: &[u8]) -> Result<(), CasServerError> {
     let body_len = u64::try_from(body.len()).map_err(|_| {
         CasServerError::Protocol(CasHttpError::PayloadTooLarge {
             size: body.len(),
@@ -726,9 +781,7 @@ async fn write_framed_response(
         .await
         .map_err(|err| quic_write_err("write-iroh-resp-len", err))?;
     if !body.is_empty() {
-        send.write_all(body)
-            .await
-            .map_err(|err| quic_write_err("write-iroh-resp-body", err))?;
+        send.write_all(body).await.map_err(|err| quic_write_err("write-iroh-resp-body", err))?;
     }
     send.finish().map_err(|err| CasServerError::Io {
         context: "finish-iroh-resp-stream".to_string(),
@@ -739,15 +792,11 @@ async fn write_framed_response(
 
 async fn read_framed_response(recv: &mut quinn::RecvStream) -> Result<(u16, Vec<u8>), CasServerError> {
     let mut status_buf = [0_u8; 2];
-    recv.read_exact(&mut status_buf)
-        .await
-        .map_err(|err| quic_read_err("read-iroh-resp-status", err))?;
+    recv.read_exact(&mut status_buf).await.map_err(|err| quic_read_err("read-iroh-resp-status", err))?;
     let status = u16::from_be_bytes(status_buf);
 
     let mut body_len_buf = [0_u8; 8];
-    recv.read_exact(&mut body_len_buf)
-        .await
-        .map_err(|err| quic_read_err("read-iroh-resp-len", err))?;
+    recv.read_exact(&mut body_len_buf).await.map_err(|err| quic_read_err("read-iroh-resp-len", err))?;
     let body_len_u64 = u64::from_be_bytes(body_len_buf);
     let body_len = usize::try_from(body_len_u64).map_err(|_| {
         CasServerError::Protocol(CasHttpError::PayloadTooLarge {
@@ -759,9 +808,7 @@ async fn read_framed_response(recv: &mut quinn::RecvStream) -> Result<(u16, Vec<
 
     let mut body = vec![0_u8; body_len];
     if body_len > 0 {
-        recv.read_exact(&mut body)
-            .await
-            .map_err(|err| quic_read_err("read-iroh-resp-body", err))?;
+        recv.read_exact(&mut body).await.map_err(|err| quic_read_err("read-iroh-resp-body", err))?;
     }
     Ok((status, body))
 }
@@ -805,10 +852,7 @@ fn build_quinn_server_config(signing_key: &SigningKey) -> Result<quinn::ServerCo
             source: std::io::Error::other(err.to_string()),
         })?
         .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert_der)],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-        )
+        .with_single_cert(vec![CertificateDer::from(cert_der)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
         .map_err(|err| CasServerError::Io {
             context: "iroh-tls-server-cert".to_string(),
             source: std::io::Error::other(err.to_string()),
@@ -871,9 +915,7 @@ impl ServerCertVerifier for IrohEndpointCertVerifier {
         let pubkey = extract_ed25519_pubkey_from_tbs(tbs_der)
             .ok_or(rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
         if pubkey != self.expected_endpoint_id {
-            return Err(rustls::Error::InvalidCertificate(
-                CertificateError::NotValidForName,
-            ));
+            return Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName));
         }
         let verifying_key = VerifyingKey::from_bytes(&self.expected_endpoint_id)
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
@@ -900,12 +942,7 @@ impl ServerCertVerifier for IrohEndpointCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -942,8 +979,8 @@ fn build_ed25519_self_signed_cert_der(signing_key: &SigningKey) -> Vec<u8> {
     // Validity: 2020-01-01T00:00:00Z .. 2099-12-31T23:59:59Z
     let validity: &[u8] = &[
         0x30, 0x22, // SEQUENCE (34)
-        0x18, 0x0f, b'2', b'0', b'2', b'0', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z',
-        0x18, 0x0f, b'2', b'0', b'9', b'9', b'1', b'2', b'3', b'1', b'2', b'3', b'5', b'9', b'5', b'9', b'Z',
+        0x18, 0x0f, b'2', b'0', b'2', b'0', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z', 0x18,
+        0x0f, b'2', b'0', b'9', b'9', b'1', b'2', b'3', b'1', b'2', b'3', b'5', b'9', b'5', b'9', b'Z',
     ];
 
     let mut tbs_body = Vec::with_capacity(160);

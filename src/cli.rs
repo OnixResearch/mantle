@@ -237,6 +237,24 @@ pub(crate) enum RustCacheAction {
         /// Directory storing sharded CAS objects (`<dir>/objects/<aa>/<64-hex>`).
         #[arg(long)]
         store: PathBuf,
+
+        /// Optional IPv4 Tailscale/loopback UDP bind address for QUIC/TLS 1.3 `/onix/mantle-cas/1`.
+        #[arg(long)]
+        iroh_bind: Option<SocketAddr>,
+
+        /// Optional persisted Ed25519 signing key file for `--iroh-bind` (auto-generated if
+        /// absent).
+        #[arg(long)]
+        iroh_secret_key: Option<PathBuf>,
+
+        /// Optional `kiln.mantle-cas-peers.v1` manifest enabling bounded 1-hop read-through peer
+        /// fetch.
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Local host name excluded from `--peers` read-through lookup.
+        #[arg(long)]
+        host: Option<String>,
     },
 
     /// Fetch and BLAKE3-verify a CAS object from ranked Tailscale fleet peers.
@@ -5053,9 +5071,21 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             receipt_dir,
             once,
         } => run_rust_cache_serve(ctx, policy, receipt_dir, *once),
-        RustCacheAction::CasServe { bind, store } => {
-            crate::rust_cache_cas_cmd::run_rust_cache_cas_serve(*bind, store)
-        }
+        RustCacheAction::CasServe {
+            bind,
+            store,
+            iroh_bind,
+            iroh_secret_key,
+            peers,
+            host,
+        } => crate::rust_cache_cas_cmd::run_rust_cache_cas_serve(crate::rust_cache_cas_cmd::CasServeInput {
+            bind: *bind,
+            store,
+            iroh_bind: *iroh_bind,
+            iroh_secret_key: iroh_secret_key.as_deref(),
+            peers: peers.as_deref(),
+            host: host.as_deref(),
+        }),
         RustCacheAction::CasFetch {
             peers,
             host,
@@ -11330,7 +11360,7 @@ mod tests {
         assert!(matches!(
             args.command,
             Command::RustCache {
-                action: RustCacheAction::CasServe { bind, store },
+                action: RustCacheAction::CasServe { bind, store, .. },
             } if bind.to_string() == "100.64.0.1:7780"
                 && store.as_path() == Path::new("/tmp/mantle-cas")
         ));
