@@ -280,6 +280,31 @@ pub(crate) enum RustCacheAction {
         #[arg(long)]
         capability: Option<String>,
     },
+
+    /// Push a local file (BLAKE3-addressed) to a ranked or explicit fleet CAS peer.
+    CasPush {
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
+        #[arg(long)]
+        peers: PathBuf,
+
+        /// Local host name (excluded from remote peer selection).
+        #[arg(long)]
+        host: String,
+
+        /// Local file whose bytes are BLAKE3-hashed and pushed as a CAS object.
+        #[arg(long)]
+        file: PathBuf,
+
+        /// Optional explicit target peer host name (must exist in `--peers` and differ from
+        /// `--host`).
+        #[arg(long)]
+        peer: Option<String>,
+
+        /// Optional peer capability preference when `--peer` is omitted (e.g. `nix-eval`,
+        /// `rust-cache`).
+        #[arg(long)]
+        capability: Option<String>,
+    },
 }
 
 #[derive(clap::Args, Debug, Clone, Copy)]
@@ -5098,6 +5123,19 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             host,
             object,
             out,
+            capability: capability.as_deref(),
+        }),
+        RustCacheAction::CasPush {
+            peers,
+            host,
+            file,
+            peer,
+            capability,
+        } => crate::rust_cache_cas_cmd::run_rust_cache_cas_push(crate::rust_cache_cas_cmd::CasPushInput {
+            peers,
+            host,
+            file,
+            peer: peer.as_deref(),
             capability: capability.as_deref(),
         }),
     }
@@ -11422,6 +11460,94 @@ mod tests {
         ]))
         .expect_err("rust-cache cas-fetch must reject missing required arguments");
         assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn rust_cache_cas_push_cli_parses_all_flags_and_rejects_missing_required() {
+        let args = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "rust-cache",
+            "cas-push",
+            "--peers",
+            "/etc/mantle/peers.json",
+            "--host",
+            "aspen2",
+            "--file",
+            "/tmp/object.bin",
+            "--peer",
+            "britton-desktop",
+            "--capability",
+            "rust-cache",
+        ]))
+        .expect("rust-cache cas-push CLI should parse");
+        assert!(matches!(
+            args.command,
+            Command::RustCache {
+                action: RustCacheAction::CasPush {
+                    peers,
+                    host,
+                    file,
+                    peer,
+                    capability,
+                },
+            } if peers.as_path() == Path::new("/etc/mantle/peers.json")
+                && host == "aspen2"
+                && file.as_path() == Path::new("/tmp/object.bin")
+                && peer.as_deref() == Some("britton-desktop")
+                && capability.as_deref() == Some("rust-cache")
+        ));
+
+        let error = parse_args_with_cli_test_stack(Vec::from([
+            "mantle",
+            "rust-cache",
+            "cas-push",
+            "--peers",
+            "/etc/mantle/peers.json",
+        ]))
+        .expect_err("rust-cache cas-push must reject missing required arguments");
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn store_pull_closure_accepts_global_remote_binding_config_before_or_after_subcommand() {
+        let path = "/nix/store/00000000000000000000000000000000-hello";
+        for argv in [
+            Vec::from([
+                "mantle",
+                "--nix-compat",
+                "--remote-binding-config",
+                "/etc/mantle/remote-bindings.json",
+                "store",
+                "pull",
+                "--closure",
+                "--from",
+                "https://cache.nixos.org",
+                "--trusted-public-keys",
+                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+                path,
+            ]),
+            Vec::from([
+                "mantle",
+                "--nix-compat",
+                "store",
+                "pull",
+                "--closure",
+                "--from",
+                "http://192.168.1.239:5000",
+                "--trusted-public-keys",
+                "harmonia-lan-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+                "--remote-binding-config",
+                "/etc/mantle/remote-bindings.json",
+                path,
+            ]),
+        ] {
+            let args = parse_args_with_cli_test_stack(argv).expect("store pull CLI should parse");
+            assert!(args.nix_compat);
+            assert_eq!(args.remote_binding_config.as_deref(), Some(Path::new("/etc/mantle/remote-bindings.json")));
+            assert!(matches!(args.command, Command::Store {
+                action: StoreAction::Pull { closure: true, .. },
+            }));
+        }
     }
 
     #[test]

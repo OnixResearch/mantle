@@ -201,6 +201,14 @@ fn build_http_pull_client() -> Result<reqwest::Client, Error> {
         .map_err(|e| Error::Store(format!("building HTTP pull client: {e}")))
 }
 
+fn is_allowed_plain_http_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_loopback = ip == std::net::Ipv4Addr::LOCALHOST;
+    let is_tailscale_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_rfc1918 = matches!(octets, [10, ..] | [172, 16..=31, ..] | [192, 168, ..]);
+    is_loopback || is_tailscale_cgnat || is_rfc1918
+}
+
 fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
     if !matches!(cache_url.scheme(), "http" | "https") {
         return Err(Error::Store(format!("HTTP pull requires http:// or https:// source, got {}", cache_url.scheme())));
@@ -208,7 +216,21 @@ fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
     if !cache_url.username().is_empty() || cache_url.password().is_some() {
         return Err(Error::Store(format!("HTTP pull source must not include URL credentials: {cache_url}")));
     }
-    Ok(())
+    match (cache_url.scheme(), cache_url.host()) {
+        ("https", Some(url::Host::Domain(domain))) if !domain.is_empty() => Ok(()),
+        ("https", Some(url::Host::Ipv4(ip)))
+            if !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() && !ip.is_link_local() =>
+        {
+            Ok(())
+        }
+        ("https", Some(url::Host::Ipv6(ip))) if !ip.is_unspecified() && !ip.is_multicast() => Ok(()),
+        ("http", Some(url::Host::Ipv4(ip))) if is_allowed_plain_http_ipv4(ip) => Ok(()),
+        ("http", Some(url::Host::Ipv6(ip))) if ip.is_loopback() => Ok(()),
+        ("http", _) => Err(Error::Store(format!(
+            "HTTP pull plain http:// requires loopback, Tailscale CGNAT, or RFC1918 LAN IPv4 host: {cache_url}"
+        ))),
+        _ => Err(Error::Store(format!("HTTP pull source host is not permitted: {cache_url}"))),
+    }
 }
 
 // r[impl cache_substitution.transport_normalization]
@@ -4307,6 +4329,37 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("must not include URL credentials"));
+    }
+
+    #[test]
+    fn validate_http_cache_url_allows_https_and_private_lan_http_and_rejects_public_or_wildcard_http() {
+        for allowed in [
+            "https://cache.nixos.org",
+            "https://cache.nixos.org/",
+            "http://192.168.1.239:5000",
+            "http://192.168.1.239:5000/",
+            "http://10.0.0.5:5000/",
+            "http://172.16.0.5:5000/",
+            "http://100.64.0.10:5000/",
+            "http://127.0.0.1:5000/",
+            "http://[::1]:5000/",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(validate_http_cache_url(&url).is_ok(), "unexpectedly rejected {allowed}");
+        }
+        for rejected in [
+            "http://0.0.0.0:5000/",
+            "https://0.0.0.0/",
+            "http://[::]:5000/",
+            "https://[::]/",
+            "http://cache.nixos.org/",
+            "http://8.8.8.8:5000/",
+            "http://169.254.1.1:5000/",
+            "ftp://cache.nixos.org/",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(validate_http_cache_url(&url).is_err(), "unexpectedly accepted {rejected}");
+        }
     }
 
     #[tokio::test]

@@ -1,29 +1,37 @@
-//! Thin imperative CLI shell for `mantle rust-cache cas-serve` and
-//! `mantle rust-cache cas-fetch`.
+//! Thin imperative CLI shell for `mantle rust-cache cas-serve`,
+//! `mantle rust-cache cas-fetch`, and `mantle rust-cache cas-push`.
 //!
-//! All Tailscale bind-address policy, peer manifest validation, deterministic
-//! peer ranking, and BLAKE3 digest verification delegate to `crunch-rust-cache`
-//! and `crunch-rust-cache-core`.
+//! All Tailscale/RFC1918 bind-address policy, peer manifest validation,
+//! deterministic peer ranking, and BLAKE3 digest verification delegate to
+//! `crunch-rust-cache` and `crunch-rust-cache-core`.
 
 use std::fs;
+use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 
 use crunch_rust_cache::cas_http::CasHttpError;
 use crunch_rust_cache::cas_http::CasObjectId;
+use crunch_rust_cache::cas_http::CasPeerEndpoint;
 use crunch_rust_cache::cas_http::CasPeerLookupPlan;
 use crunch_rust_cache::cas_http::CasTransportMode;
+use crunch_rust_cache::cas_http::MAX_CAS_OBJECT_BYTES;
+use crunch_rust_cache::cas_http::parse_peer_http_endpoint;
+use crunch_rust_cache::cas_http::select_peer_endpoints_for_mode;
 use crunch_rust_cache::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache::cas_http::validate_iroh_cas_bind_addr;
+use crunch_rust_cache::cas_http::validate_payload_size;
 use crunch_rust_cache::cas_iroh::CasIrohServer;
 use crunch_rust_cache::cas_iroh::CasIrohServerHandle;
+use crunch_rust_cache::cas_iroh::IrohCasTransport;
 use crunch_rust_cache::cas_iroh::build_iroh_client_for_manifest;
 use crunch_rust_cache::cas_iroh::load_or_generate_iroh_signing_key;
 use crunch_rust_cache::cas_server::CasHttpClient;
 use crunch_rust_cache::cas_server::CasHttpServer;
 use crunch_rust_cache::cas_server::CasServerHandle;
+use crunch_rust_cache::fleet_peers::rank_peers_for_host;
 use crunch_rust_cache::load_fleet_cas_peers;
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -83,6 +91,22 @@ pub(crate) struct CasFetchInput<'a> {
     pub(crate) host: &'a str,
     pub(crate) object: &'a str,
     pub(crate) out: &'a Path,
+    pub(crate) capability: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CasPushSummary {
+    pub(crate) status: &'static str,
+    pub(crate) object: String,
+    pub(crate) bytes: usize,
+    pub(crate) peer: String,
+}
+
+pub(crate) struct CasPushInput<'a> {
+    pub(crate) peers: &'a Path,
+    pub(crate) host: &'a str,
+    pub(crate) file: &'a Path,
+    pub(crate) peer: Option<&'a str>,
     pub(crate) capability: Option<&'a str>,
 }
 
@@ -241,6 +265,102 @@ pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasF
         bytes: bytes.len(),
         out: input.out.display().to_string(),
     })
+}
+
+/// Read a bounded local file, BLAKE3-hash it, push it to a ranked or explicit
+/// fleet CAS peer over Ed25519-pinned Iroh QUIC or Tailscale HTTP, and emit a
+/// JSON summary line to `stdout`.
+pub(crate) fn run_rust_cache_cas_push(input: CasPushInput<'_>) -> Result<(), RunError> {
+    let summary = push_file_to_cas_peer(&input)?;
+    let line = serde_json::to_string(&summary)
+        .map_err(|error| RunError::Internal(format!("serializing CAS push summary: {error}")))?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| RunError::Internal(format!("writing CAS push summary: {error}")))?;
+    assert_eq!(summary.status, "pushed");
+    Ok(())
+}
+
+/// Execute `cas-push` and return its structured summary without writing to stdout.
+pub(crate) fn push_file_to_cas_peer(input: &CasPushInput<'_>) -> Result<CasPushSummary, RunError> {
+    let bytes = read_bounded_cas_file(input.file)?;
+    let object_id = CasObjectId::from_bytes(&bytes);
+    let manifest = load_fleet_cas_peers(input.peers).map_err(|error| RunError::Build(error.to_string()))?;
+    let mode = transport_mode_for_manifest(&manifest);
+
+    let (target_host, target_endpoint) = if let Some(explicit_peer) = input.peer {
+        if explicit_peer == input.host {
+            return Err(RunError::Build(format!("cas-push: target --peer must differ from --host ({explicit_peer})")));
+        }
+        let peer =
+            manifest.peers.iter().find(|peer| peer.host == explicit_peer).ok_or_else(|| {
+                RunError::Build(format!("cas-push: target peer not found in manifest: {explicit_peer}"))
+            })?;
+        let parsed =
+            CasPeerEndpoint::parse(&peer.cache_endpoint).map_err(|error| RunError::Build(error.to_string()))?;
+        let selected =
+            select_peer_endpoints_for_mode(&[parsed], mode).map_err(|error| RunError::Build(error.to_string()))?;
+        let endpoint = selected.into_iter().next().ok_or_else(|| {
+            RunError::Build(format!("cas-push: target peer rejected by transport mode: {explicit_peer}"))
+        })?;
+        (peer.host.clone(), endpoint)
+    } else {
+        let ranked = rank_peers_for_host(&manifest, input.host, input.capability);
+        let mut chosen = None;
+        for peer in ranked {
+            let Ok(parsed) = CasPeerEndpoint::parse(&peer.cache_endpoint) else {
+                continue;
+            };
+            if let Ok(selected) = select_peer_endpoints_for_mode(&[parsed], mode)
+                && let Some(endpoint) = selected.into_iter().next()
+            {
+                chosen = Some((peer.host.clone(), endpoint));
+                break;
+            }
+        }
+        chosen.ok_or_else(|| RunError::Build("cas-push: no eligible remote peer in manifest".to_string()))?
+    };
+
+    match target_endpoint {
+        CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
+            let iroh_client = build_iroh_client_for_manifest(&manifest, input.host)
+                .map_err(|error| RunError::Build(error.to_string()))?
+                .ok_or_else(|| {
+                    RunError::Build(format!("cas-push: no direct Iroh address resolved for peer {target_host}"))
+                })?;
+            iroh_client
+                .put_object(&endpoint_id, alpn, &object_id, &bytes)
+                .map_err(|error| RunError::Build(error.to_string()))?;
+        }
+        CasPeerEndpoint::HttpTailnet { url } => {
+            let (addr, _prefix) = parse_peer_http_endpoint(&url).map_err(|error| RunError::Build(error.to_string()))?;
+            let client = CasHttpClient::default().with_transport_mode(mode);
+            client
+                .put_object(SocketAddr::V4(addr), &object_id, &bytes)
+                .map_err(|error| RunError::Build(error.to_string()))?;
+        }
+    }
+
+    assert!(!target_host.is_empty());
+    Ok(CasPushSummary {
+        status: "pushed",
+        object: object_id.to_string(),
+        bytes: bytes.len(),
+        peer: target_host,
+    })
+}
+
+fn read_bounded_cas_file(path: &Path) -> Result<Vec<u8>, RunError> {
+    let file = fs::File::open(path)
+        .map_err(|error| RunError::Build(format!("opening CAS push input {}: {error}", path.display())))?;
+    let read_limit = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| RunError::Build(format!("reading CAS push input {}: {error}", path.display())))?;
+    validate_payload_size(bytes.len()).map_err(|error| RunError::Build(error.to_string()))?;
+    Ok(bytes)
 }
 
 fn write_file_atomic(out: &Path, bytes: &[u8]) -> Result<(), RunError> {
@@ -655,5 +775,118 @@ mod tests {
         assert_eq!(ready_json["status"], "listening");
         assert_eq!(ready_json["read_through_peers"], true);
         handle.shutdown();
+    }
+
+    #[test]
+    fn cas_push_and_cas_fetch_iroh_only_roundtrip_and_rejects_self_or_unknown_peer() {
+        use crunch_rust_cache::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_a = temp.path().join("store-a");
+        let key_a_path = temp.path().join("host-a.key");
+        let key_b_path = temp.path().join("host-b.key");
+
+        let mut ready_a = Vec::new();
+        let server_a = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &store_a,
+                iroh_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                iroh_secret_key: Some(&key_a_path),
+                peers: None,
+                host: None,
+            },
+            &mut ready_a,
+        )
+        .expect("start host-a iroh server");
+        let iroh_a = server_a.iroh.as_ref().expect("host-a iroh handle");
+        let host_a_uri = iroh_a.iroh_uri();
+        let host_a_port = iroh_a.local_addr().port();
+
+        let key_b = load_or_generate_iroh_signing_key(Some(&key_b_path)).expect("generate key b");
+        let host_b_uri = crunch_rust_cache::cas_iroh::format_iroh_uri(&key_b.verifying_key().to_bytes());
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "host-a".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: host_a_uri,
+                    role: "coordinator".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(host_a_port),
+                },
+                FleetCasPeer {
+                    host: "host-b".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: host_b_uri,
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(7781),
+                },
+            ],
+        };
+        let peers_path = temp.path().join("peers-push.json");
+        fs::write(&peers_path, serde_json::to_vec(&manifest).expect("manifest json")).expect("write peers");
+
+        let payload = b"mantle-wave11-direct-lan-iroh-cas-push-fetch-roundtrip";
+        let input_file = temp.path().join("input.bin");
+        fs::write(&input_file, payload).expect("write input");
+
+        // Reject self-host and unknown peers fail-closed.
+        let self_err = push_file_to_cas_peer(&CasPushInput {
+            peers: &peers_path,
+            host: "host-b",
+            file: &input_file,
+            peer: Some("host-b"),
+            capability: None,
+        })
+        .expect_err("self-host cas-push must fail closed");
+        assert!(self_err.message().contains("must differ from --host"));
+
+        let missing_err = push_file_to_cas_peer(&CasPushInput {
+            peers: &peers_path,
+            host: "host-b",
+            file: &input_file,
+            peer: Some("unknown-host"),
+            capability: None,
+        })
+        .expect_err("unknown peer cas-push must fail closed");
+        assert!(missing_err.message().contains("target peer not found"));
+
+        // Push from host-b to host-a over Ed25519-pinned QUIC/TLS 1.3.
+        let pushed = push_file_to_cas_peer(&CasPushInput {
+            peers: &peers_path,
+            host: "host-b",
+            file: &input_file,
+            peer: Some("host-a"),
+            capability: None,
+        })
+        .expect("cas-push over Iroh QUIC should succeed");
+        assert_eq!(pushed.status, "pushed");
+        assert_eq!(pushed.peer, "host-a");
+        assert_eq!(pushed.bytes, payload.len());
+        assert_eq!(pushed.object, CasObjectId::from_bytes(payload).as_str());
+
+        // Fetch it back via cas-fetch over Ed25519-pinned QUIC/TLS 1.3 and verify bytes.
+        let out_file = temp.path().join("fetched.bin");
+        let fetched = fetch_cas_object_to_path(&CasFetchInput {
+            peers: &peers_path,
+            host: "host-b",
+            object: &pushed.object,
+            out: &out_file,
+            capability: Some("rust-cache"),
+        })
+        .expect("cas-fetch after cas-push should succeed");
+        assert_eq!(fetched.status, "fetched");
+        assert_eq!(fetched.bytes, payload.len());
+        assert_eq!(fs::read(&out_file).expect("read fetched"), payload);
+
+        server_a.shutdown();
     }
 }

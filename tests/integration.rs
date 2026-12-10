@@ -217,7 +217,7 @@ fn serve_http_fixture_request(stream: &mut TcpStream, routes: &BTreeMap<String, 
     stream.flush().unwrap();
 }
 
-async fn open_http_pull_test_store(dir: &Path) -> crunch_store::StoreHandle {
+async fn open_http_pull_test_store_with_store_dir(dir: &Path, store_dir: &str) -> crunch_store::StoreHandle {
     let state_dir = dir.join("state");
     let output_dir = dir.join("output");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -230,7 +230,7 @@ async fn open_http_pull_test_store(dir: &Path) -> crunch_store::StoreHandle {
         remote_cache_urls: Vec::new(),
         base_state_dirs: Vec::new(),
         fallback_mode: crunch_store::StoreFallbackMode::Practical,
-        store_dir: "/mantle/store".to_string(),
+        store_dir: store_dir.to_string(),
     })
     .await
     .unwrap()
@@ -252,13 +252,17 @@ async fn render_http_pull_nar_bytes(handle: &crunch_store::StoreHandle, node: &s
 }
 
 async fn make_http_pull_cache_fixture(work_dir: &Path) -> (PathBuf, String, String) {
+    make_http_pull_cache_fixture_with_store_dir(work_dir, "/mantle/store").await
+}
+
+async fn make_http_pull_cache_fixture_with_store_dir(work_dir: &Path, store_dir: &str) -> (PathBuf, String, String) {
     use nix_compat::store_path::StorePath;
     use snix_castore::Node;
     use snix_store::path_info::PathInfo;
     use snix_store::pathinfoservice::PathInfoService;
     use tokio::io::AsyncWriteExt;
 
-    let store = open_http_pull_test_store(&work_dir.join("seed-store")).await;
+    let store = open_http_pull_test_store_with_store_dir(&work_dir.join("seed-store"), store_dir).await;
     let mut writer = store.blob_service().open_write().await;
     let content = b"http pull integration content";
     writer.write_all(content).await.unwrap();
@@ -291,7 +295,7 @@ async fn make_http_pull_cache_fixture(work_dir: &Path) -> (PathBuf, String, Stri
         &path_info.nar_sha256,
         path_info.nar_size,
         std::iter::empty::<&nix_compat::store_path::StorePathRef>(),
-        "/mantle/store",
+        store_dir,
     );
     path_info.signatures.push(keypair.signing_key.sign(fingerprint.as_bytes()).to_owned());
     store.pathinfo_service().put(path_info.clone()).await.unwrap();
@@ -305,7 +309,7 @@ async fn make_http_pull_cache_fixture(work_dir: &Path) -> (PathBuf, String, Stri
 
     (
         cache_dir,
-        path_info.store_path.to_absolute_path_with_prefix("/mantle/store"),
+        path_info.store_path.to_absolute_path_with_prefix(store_dir),
         keypair.verifying_key.to_string(),
     )
 }
@@ -1838,6 +1842,110 @@ fn store_pull_http_without_endpoint_binding_is_refused() {
 
     let pulled_name = logical_store_path.rsplit('/').next().unwrap();
     assert!(!store_dir.join(pulled_name).exists(), "an unbound source must not import any path");
+}
+
+#[test]
+fn store_pull_nix_compat_closure_admits_bound_cache_and_refuses_unbound_or_missing_config() {
+    if !require_loopback_network(
+        "store_pull_nix_compat_closure_admits_bound_cache_and_refuses_unbound_or_missing_config",
+    ) {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (cache_dir, logical_store_path, trusted_public_key) =
+        runtime.block_on(make_http_pull_cache_fixture_with_store_dir(work.path(), "/nix/store"));
+    let server = HttpFixtureServer::serve_cache_dir(&cache_dir);
+    let store_dir = work.path().join("nix-compat-pull-store");
+    let state_dir = work.path().join("nix-compat-pull-state");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Without --remote-binding-config: fails closed with store-source-admission-required.
+    crunch_cmd()
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("--nix-compat")
+        .args(["store", "pull", "--closure", "--from"])
+        .arg(&server.base_url)
+        .arg("--trusted-public-keys")
+        .arg(&trusted_public_key)
+        .arg(&logical_store_path)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("store-source-admission-required"));
+
+    // 2. With --remote-binding-config binding cache.nixos.org + RFC1918 LAN Harmonia only: config loads
+    //    cleanly, and the undeclared loopback server fails closed.
+    let partial_config = work.path().join("partial-remote-bindings.json");
+    remote_endpoint_binding::write_endpoint_bindings(
+        &work.path().join("partial-endpoint-state"),
+        &partial_config,
+        remote_endpoint_binding::Bindings {
+            store_prefix: "/nix/store",
+            builder: None,
+            substituters: &["https://cache.nixos.org", "http://192.168.1.239:5000"],
+        },
+    );
+    crunch_cmd()
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("--nix-compat")
+        .arg("--remote-binding-config")
+        .arg(&partial_config)
+        .args(["store", "pull", "--closure", "--from"])
+        .arg(&server.base_url)
+        .arg("--trusted-public-keys")
+        .arg(&trusted_public_key)
+        .arg(&logical_store_path)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("source endpoint admission denied"));
+
+    // 3. With --remote-binding-config also binding the loopback fixture (passed after `store pull`):
+    //    succeeds cleanly and imports the /nix/store closure.
+    let full_config = work.path().join("full-remote-bindings.json");
+    remote_endpoint_binding::write_endpoint_bindings(
+        &work.path().join("full-endpoint-state"),
+        &full_config,
+        remote_endpoint_binding::Bindings {
+            store_prefix: "/nix/store",
+            builder: None,
+            substituters: &["https://cache.nixos.org", "http://192.168.1.239:5000", &server.base_url],
+        },
+    );
+    let output = crunch_cmd()
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("--nix-compat")
+        .args(["store", "pull", "--closure", "--from"])
+        .arg(&server.base_url)
+        .arg("--trusted-public-keys")
+        .arg(&trusted_public_key)
+        .arg("--remote-binding-config")
+        .arg(&full_config)
+        .arg(&logical_store_path)
+        .output()
+        .expect("nix-compat HTTP closure pull should execute");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "nix-compat HTTP closure pull failed (exit {}):\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code().unwrap_or(-1),
+    );
+    assert!(stdout.contains("CLOSURE plan_blake3="), "stdout: {stdout}");
+    assert!(stdout.contains("admitted=true"), "stdout: {stdout}");
+    assert!(stderr.contains("imported=1"), "stderr: {stderr}");
+
+    let pulled_name = logical_store_path.rsplit('/').next().unwrap();
+    assert!(store_dir.join(pulled_name).exists(), "expected pulled /nix/store output on disk");
 }
 
 #[test]

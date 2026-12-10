@@ -273,9 +273,7 @@ fn validate_descriptor(binding: &EndpointBinding, scope: &str, trust_requirement
 
 fn validate_source(row: &SourceEndpointBindingConfig) -> Result<(), RunError> {
     let canonical = match row.endpoint_binding.spec.kind {
-        EndpointKind::Substituter => {
-            url::Url::parse(&row.source).map(|url| url.as_str() == row.source).unwrap_or(false)
-        }
+        EndpointKind::Substituter => is_admissible_substituter_source_url(&row.source),
         EndpointKind::BaseLayer => {
             let path = Path::new(&row.source);
             path.is_absolute()
@@ -288,6 +286,30 @@ fn validate_source(row: &SourceEndpointBindingConfig) -> Result<(), RunError> {
         return Err(config_error("source-invalid"));
     }
     Ok(())
+}
+
+/// Fail-closed substituter URL admission: exact canonical `url::Url` form, no
+/// embedded credentials, HTTPS for any non-unspecified routable host (e.g.
+/// `https://cache.nixos.org/`), and plain HTTP strictly limited to explicit
+/// loopback, Tailscale CGNAT (`100.64.0.0/10`), or RFC 1918 private LAN IPv4
+/// (e.g. `http://192.168.1.239:5000/`) or IPv6 loopback (`http://[::1]:5000/`).
+fn is_admissible_substituter_source_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.as_str() != raw || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host()) {
+        ("https", Some(url::Host::Domain(domain))) => !domain.is_empty(),
+        ("https", Some(url::Host::Ipv4(ip))) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() && !ip.is_link_local()
+        }
+        ("https", Some(url::Host::Ipv6(ip))) => !ip.is_unspecified() && !ip.is_multicast(),
+        ("http", Some(url::Host::Ipv4(ip))) => crunch_rust_cache::fleet_peers::is_allowed_private_iroh_ipv4(ip),
+        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+        _ => false,
+    }
 }
 
 fn deserialize_source_bindings<'de, D>(deserializer: D) -> Result<Vec<SourceEndpointBindingConfig>, D::Error>
@@ -745,5 +767,102 @@ mod tests {
                 .binding(),
             &recreated
         );
+    }
+
+    #[test]
+    fn substituter_binding_admits_https_and_explicit_private_lan_http_and_rejects_public_or_wildcard_http() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = EndpointBindingStore::open(temporary.path()).unwrap();
+        let path = temporary.path().join("config.json");
+
+        let mut nixos_spec = spec("cache-nixos-org");
+        nixos_spec.kind = EndpointKind::Substituter;
+        nixos_spec.store_prefix = "/nix/store".into();
+        let nixos_binding = store.create(nixos_spec, None, 1).unwrap();
+
+        let mut lan_spec = spec("harmonia-lan");
+        lan_spec.kind = EndpointKind::Substituter;
+        lan_spec.store_prefix = "/nix/store".into();
+        let lan_binding = store.create(lan_spec, None, 1).unwrap();
+
+        let combined = json!({
+            "schema": REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA,
+            "endpoint_state_directory": temporary.path(),
+            "source_bindings": [
+                {
+                    "source": "https://cache.nixos.org/",
+                    "endpoint_binding": nixos_binding,
+                    "scope": "farm-a",
+                    "trust_requirement": "existing-ticket-policy",
+                },
+                {
+                    "source": "http://192.168.1.239:5000/",
+                    "endpoint_binding": lan_binding,
+                    "scope": "farm-a",
+                    "trust_requirement": "existing-ticket-policy",
+                },
+            ],
+        });
+        let config = load_document(&path, &combined).unwrap();
+        assert_eq!(
+            config
+                .admit_source_at(crunch_store::StoreSource::Substituter("https://cache.nixos.org/"), "/nix/store", 2)
+                .unwrap()
+                .binding(),
+            &nixos_binding
+        );
+        assert_eq!(
+            config
+                .admit_source_at(crunch_store::StoreSource::Substituter("http://192.168.1.239:5000/"), "/nix/store", 2)
+                .unwrap()
+                .binding(),
+            &lan_binding
+        );
+        // Undeclared sources fail closed even when another source is bound.
+        for undeclared in [
+            "https://other.nixos.org/",
+            "http://192.168.1.240:5000/",
+            "http://127.0.0.1:5000/",
+        ] {
+            assert!(
+                config.admit_source_at(crunch_store::StoreSource::Substituter(undeclared), "/nix/store", 2).is_err(),
+                "unexpectedly admitted undeclared {undeclared}"
+            );
+        }
+
+        // Additional explicit private/local HTTP ranges are valid when declared.
+        for allowed in [
+            "http://10.0.0.5:5000/",
+            "http://172.16.0.5:5000/",
+            "http://100.64.0.10:5000/",
+            "http://127.0.0.1:5000/",
+            "http://[::1]:5000/",
+            "https://192.168.1.239:5443/",
+        ] {
+            let doc = source_document(temporary.path(), &lan_binding, allowed);
+            assert!(load_document(&path, &doc).is_ok(), "rejected allowed source {allowed}");
+        }
+
+        // Wildcard, public plain HTTP, link-local, multicast, broadcast, non-HTTP(S), and credential URLs
+        // fail closed.
+        for rejected in [
+            "http://0.0.0.0:5000/",
+            "https://0.0.0.0/",
+            "http://[::]:5000/",
+            "https://[::]/",
+            "http://cache.nixos.org/",
+            "http://example.com/",
+            "http://8.8.8.8:5000/",
+            "http://169.254.1.1:5000/",
+            "https://169.254.1.1/",
+            "http://224.0.0.1:5000/",
+            "http://255.255.255.255:5000/",
+            "ftp://cache.nixos.org/",
+            "file:///tmp/cache",
+            "https://user:pass@cache.nixos.org/",
+        ] {
+            let doc = source_document(temporary.path(), &lan_binding, rejected);
+            assert!(load_document(&path, &doc).is_err(), "accepted forbidden source {rejected}");
+        }
     }
 }
