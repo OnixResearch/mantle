@@ -1748,4 +1748,258 @@ let Derivation = import "derivation.ncl" in
         let invalid = evaluate_str(r#"let crunch = import "lib.ncl" in crunch.system_to_string 'bogus"#, &paths);
         assert!(invalid.is_err(), "system_to_string must reject unknown tag");
     }
+
+    #[test]
+    fn nickel_118_symbolic_example_evaluates_and_converts_end_to_end() {
+        let paths = test_stdlib_paths();
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/nickel-118-symbolic.ncl");
+        assert!(example_path.exists(), "showcase example must exist at {}", example_path.display());
+
+        let expr = evaluate(&example_path, &paths).expect("examples/nickel-118-symbolic.ncl must evaluate cleanly");
+
+        // Verify `not_exported` metadata fields were stripped during export evaluation
+        // while late-bound `name` recomputed via `& { version = "2.0" }`.
+        let record = expr.as_record().expect("showcase example must evaluate to a Derivation record");
+        assert_eq!(
+            record.value_by_name("name").and_then(|v| v.as_str().map(str::to_owned)).as_deref(),
+            Some("nickel-118-demo-2.0")
+        );
+        for hidden in ["pname", "version", "meta", "passthru"] {
+            assert!(
+                record.value_by_name(hidden).is_none(),
+                "not_exported field `{hidden}` must be stripped from evaluated Derivation"
+            );
+        }
+
+        let drv: CrunchDerivation = expr
+            .to_serde()
+            .expect("examples/nickel-118-symbolic.ncl must deserialize directly to CrunchDerivation");
+        assert_eq!(drv.name, "nickel-118-demo-2.0");
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_drv_path, nix_drv) =
+            crunch_glue::convert(&drv, &mut cache).expect("showcase Derivation must convert via crunch-glue");
+
+        // All three dependencies (`dep`, `lib_dep`, `fetched_src`) must be auto-registered
+        // solely from `drv-s%"..."%` symbolic strings with zero manual `inputs`.
+        assert_eq!(nix_drv.input_derivations.len(), 3);
+
+        let mut dep_out: Option<String> = None;
+        let mut lib_dev: Option<String> = None;
+        let mut src_out: Option<String> = None;
+
+        for (input_drv_path, selected_outputs) in &nix_drv.input_derivations {
+            let entry = cache
+                .get_by_drv_path(&input_drv_path.to_absolute_path())
+                .expect("every input derivation must exist in ConversionCache");
+            let outputs_vec: Vec<&str> = selected_outputs.iter().map(String::as_str).collect();
+            let input_name = std::str::from_utf8(entry.derivation.environment["name"].as_ref()).unwrap();
+
+            match input_name {
+                "demo-tool-1.0" => {
+                    assert_eq!(outputs_vec, vec!["out"], "dep must register only default 'out' output");
+                    dep_out = Some(entry.derivation.outputs["out"].path.as_ref().unwrap().to_absolute_path());
+                }
+                "demo-lib-1.0" => {
+                    assert_eq!(
+                        outputs_vec,
+                        vec!["dev"],
+                        "lib_dep must register ONLY the selected 'dev' output from 'Output"
+                    );
+                    lib_dev = Some(entry.derivation.outputs["dev"].path.as_ref().unwrap().to_absolute_path());
+                }
+                "nickel-118-demo-src-2.0" => {
+                    assert_eq!(outputs_vec, vec!["out"], "fetched_src FOD must register 'out' output");
+                    assert_eq!(entry.derivation.builder, "builtin:fetchurl");
+                    assert!(
+                        entry.derivation.outputs["out"].ca_hash.is_some(),
+                        "fetched_src must lower to a fixed-output derivation"
+                    );
+                    src_out = Some(entry.derivation.outputs["out"].path.as_ref().unwrap().to_absolute_path());
+                }
+                other => panic!("unexpected input derivation in showcase DAG: {other}"),
+            }
+        }
+
+        let dep_out = dep_out.expect("dep ('Drv) must be auto-registered in input_derivations");
+        let lib_dev = lib_dev.expect("lib_dep ('Output dev) must be auto-registered in input_derivations");
+        let src_out = src_out.expect("fetched_src (fetch.from_source FOD) must be auto-registered");
+
+        assert_eq!(nix_drv.builder, format!("{dep_out}/bin/demo-tool"));
+        assert_eq!(nix_drv.environment["builder"], format!("{dep_out}/bin/demo-tool"));
+        assert_eq!(nix_drv.arguments, vec![format!("--include={lib_dev}/include"), format!("--src={src_out}")]);
+        assert_eq!(nix_drv.environment["TOOL_BIN"], format!("{dep_out}/bin/demo-tool"));
+        assert_eq!(nix_drv.environment["LIB_DEV_HEADERS"], format!("{lib_dev}/include"));
+        assert_eq!(nix_drv.environment["UPSTREAM_SRC"], src_out);
+    }
+
+    #[test]
+    fn nickel_118_fetch_from_source_lowers_git_url_fods_and_rejects_local() {
+        let paths = test_stdlib_paths();
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let sha256_hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=";
+        let blake3_hash = "blake3-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=";
+
+        // 1. 'Git -> fetchGit FOD (and parity with SourceAdt::to_fixed_output_derivation)
+        let git_expr = evaluate_str(
+            &format!(
+                r#"
+                let lib = import "lib.ncl" in
+                let fetch = import "fetch.ncl" in
+                fetch.from_source (lib.source.git {{
+                  url = "https://example.com/mantle.git",
+                  rev = "{rev}",
+                  hash = "{sha256_hash}",
+                }})
+                "#
+            ),
+            &paths,
+        )
+        .expect("fetch.from_source 'Git must evaluate");
+        let git_drv: CrunchDerivation = git_expr.to_serde().expect("'Git FOD must deserialize");
+        let rust_git_drv = crunch_glue::SourceAdt::Git {
+            url: "https://example.com/mantle.git".to_string(),
+            rev: rev.to_string(),
+            hash: sha256_hash.to_string(),
+        }
+        .to_fixed_output_derivation(None)
+        .unwrap()
+        .unwrap();
+        assert_eq!(git_drv.name, "mantle");
+        assert_eq!(git_drv.builder, "builtin:fetchurl");
+        assert_eq!(git_drv.system, "builtin");
+        assert_eq!(git_drv.env.get("url").map(String::as_str), Some("https://example.com/mantle.git"));
+        assert_eq!(git_drv.env.get("type").map(String::as_str), Some("git"));
+        assert_eq!(git_drv.env.get("rev").map(String::as_str), Some(rev));
+        assert_eq!(git_drv.fixed_output.as_ref().unwrap().algo, "sha256");
+        assert_eq!(git_drv.fixed_output.as_ref().unwrap().mode, "recursive");
+        assert_eq!(git_drv.name, rust_git_drv.name);
+        assert_eq!(git_drv.system, rust_git_drv.system);
+        assert_eq!(git_drv.env, rust_git_drv.env);
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_git_path, git_nix) = crunch_glue::convert(&git_drv, &mut cache).expect("'Git FOD must convert");
+        assert!(git_nix.outputs["out"].ca_hash.is_some());
+
+        // 2. 'Url (flat, unpack = false) -> fetchurl FOD
+        let url_flat_expr = evaluate_str(
+            &format!(
+                r#"
+                let lib = import "lib.ncl" in
+                let fetch = import "fetch.ncl" in
+                fetch.from_source (lib.source.url {{
+                  url = "https://example.com/LICENSE",
+                  hash = "{sha256_hash}",
+                }})
+                "#
+            ),
+            &paths,
+        )
+        .expect("fetch.from_source flat 'Url must evaluate");
+        let url_flat_drv: CrunchDerivation = url_flat_expr.to_serde().expect("flat 'Url FOD must deserialize");
+        assert_eq!(url_flat_drv.name, "LICENSE");
+        assert_eq!(url_flat_drv.builder, "builtin:fetchurl");
+        assert_eq!(url_flat_drv.system, "x86_64-linux");
+        assert_eq!(url_flat_drv.env.get("url").map(String::as_str), Some("https://example.com/LICENSE"));
+        assert!(!url_flat_drv.env.contains_key("unpack"));
+        assert_eq!(url_flat_drv.fixed_output.as_ref().unwrap().algo, "sha256");
+        assert_eq!(url_flat_drv.fixed_output.as_ref().unwrap().mode, "flat");
+        let (_flat_path, flat_nix) = crunch_glue::convert(&url_flat_drv, &mut cache).expect("flat 'Url FOD converts");
+        assert!(flat_nix.outputs["out"].ca_hash.is_some());
+
+        // 3. 'Url (unpacked, unpack = true) -> fetchTarball FOD + from_source_with opts
+        let url_unpack_expr = evaluate_str(
+            &format!(
+                r#"
+                let lib = import "lib.ncl" in
+                let fetch = import "fetch.ncl" in
+                fetch.from_source_with
+                  {{ name = "custom-archive", fetch_policy = "build-fetch-action" }}
+                  (lib.source.url {{
+                    url = "https://example.com/archive-1.0.tar.gz",
+                    hash = "{blake3_hash}",
+                    unpack = true,
+                  }})
+                "#
+            ),
+            &paths,
+        )
+        .expect("fetch.from_source_with unpacked 'Url must evaluate");
+        let url_unpack_drv: CrunchDerivation = url_unpack_expr.to_serde().expect("unpacked 'Url FOD must deserialize");
+        assert_eq!(url_unpack_drv.name, "custom-archive");
+        assert_eq!(url_unpack_drv.builder, "builtin:fetchurl");
+        assert_eq!(url_unpack_drv.system, "x86_64-linux");
+        assert_eq!(url_unpack_drv.env.get("url").map(String::as_str), Some("https://example.com/archive-1.0.tar.gz"));
+        assert_eq!(url_unpack_drv.env.get("unpack").map(String::as_str), Some("1"));
+        assert_eq!(url_unpack_drv.env.get("fetch_policy").map(String::as_str), Some("build-fetch-action"));
+        assert_eq!(url_unpack_drv.fixed_output.as_ref().unwrap().algo, "blake3");
+        assert_eq!(url_unpack_drv.fixed_output.as_ref().unwrap().mode, "recursive");
+        let (_unpack_path, unpack_nix) =
+            crunch_glue::convert(&url_unpack_drv, &mut cache).expect("unpacked 'Url FOD converts");
+        assert!(unpack_nix.outputs["out"].ca_hash.is_some());
+
+        // 4. from_source_named helper overrides derivation name
+        let named_expr = evaluate_str(
+            &format!(
+                r#"
+                let lib = import "lib.ncl" in
+                let fetch = import "fetch.ncl" in
+                fetch.from_source_named "pinned-license" (lib.source.url {{
+                  url = "https://example.com/LICENSE",
+                  hash = "{sha256_hash}",
+                }})
+                "#
+            ),
+            &paths,
+        )
+        .expect("fetch.from_source_named must evaluate");
+        let named_drv: CrunchDerivation = named_expr.to_serde().expect("named 'Url FOD must deserialize");
+        assert_eq!(named_drv.name, "pinned-license");
+
+        // 5. 'Local must fail closed with a clear diagnostic pointing to crunch-source-core.
+        let Err(local_err) = evaluate_str(
+            r#"
+            let lib = import "lib.ncl" in
+            let fetch = import "fetch.ncl" in
+            fetch.from_source (lib.source.local { root = "crates/app" })
+            "#,
+            &paths,
+        ) else {
+            panic!("fetch.from_source must fail closed on 'Local");
+        };
+        let msg = local_err.to_string();
+        assert!(msg.contains("'Local"), "diagnostic must mention 'Local: {msg}");
+        assert!(msg.contains("crunch-source-core"), "diagnostic must point to crunch-source-core: {msg}");
+
+        // 6. Uncontracted raw 'Git with mutable rev and unknown opts must also fail closed.
+        let bad_raw_git = evaluate_str(
+            &format!(
+                r#"
+                let fetch = import "fetch.ncl" in
+                fetch.from_source ('Git {{
+                  url = "https://example.com/repo.git",
+                  rev = "main",
+                  hash = "{sha256_hash}",
+                }})
+                "#
+            ),
+            &paths,
+        );
+        assert!(bad_raw_git.is_err(), "fetch.from_source must reject mutable git rev even on raw variant");
+
+        let bad_opts = evaluate_str(
+            &format!(
+                r#"
+                let lib = import "lib.ncl" in
+                let fetch = import "fetch.ncl" in
+                fetch.from_source_with {{ unknown_opt = true }} (lib.source.url {{
+                  url = "https://example.com/LICENSE",
+                  hash = "{sha256_hash}",
+                }})
+                "#
+            ),
+            &paths,
+        );
+        assert!(bad_opts.is_err(), "fetch.from_source_with must reject undeclared options");
+    }
 }
