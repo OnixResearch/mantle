@@ -5,6 +5,9 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_eval::EvalCacheStats;
+use crunch_eval::EvalCacheStatus;
+use crunch_eval::IncrementalEvalCache;
 use crunch_glue::ConversionCache;
 use crunch_glue::CrunchDerivation;
 use crunch_glue::Input;
@@ -20,6 +23,247 @@ const DERIVATION_FILE_IMPORT_ROOT_COUNT_MAX: usize = 256;
 const DERIVATION_FILE_EXTENSION: &str = "ncl";
 const SINGLE_FILE_ROOT_COUNT: usize = 1;
 
+/// Result of evaluating a Nickel derivation file through [`IncrementalEvalCache`].
+#[derive(Debug, Clone)]
+pub struct CachedDerivationEvaluation {
+    /// Named derivation roots extracted from the cached canonical JSON payload.
+    pub roots: Vec<(String, CrunchDerivation)>,
+    /// Cache tier that satisfied this evaluation (`Miss`, `HitMemory`, or `HitDisk`).
+    pub status: EvalCacheStatus,
+    /// Canonical 64-character hex BLAKE3 cache key covering the entry file and
+    /// its transitive Nickel import closure.
+    pub cache_key: String,
+    /// Sorted transitive source files hashed into `cache_key`.
+    pub tracked_files: Vec<PathBuf>,
+}
+
+/// First-class cached Nickel derivation evaluator backed by [`IncrementalEvalCache`].
+///
+/// Evaluates Nickel `.ncl` derivation files into named [`CrunchDerivation`] roots
+/// using the two-tier (in-memory + optional persistent disk) content-addressed
+/// evaluation cache. Any edit in the transitive `.ncl` import closure invalidates
+/// the cache key fail-closed.
+#[derive(Debug, Default)]
+pub struct CachedDerivationEvaluator {
+    cache: IncrementalEvalCache,
+}
+
+impl CachedDerivationEvaluator {
+    /// Create an in-memory-only cached derivation evaluator.
+    pub fn new() -> Self {
+        Self {
+            cache: IncrementalEvalCache::new(),
+        }
+    }
+
+    /// Create a two-tier cached derivation evaluator backed by `disk_dir`.
+    pub fn with_disk_dir(disk_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cache: IncrementalEvalCache::with_disk_dir(disk_dir),
+        }
+    }
+
+    /// Override the maximum number of entries retained in the in-memory cache tier.
+    pub fn with_max_memory_entries(mut self, max_entries: u32) -> Self {
+        self.cache = self.cache.with_max_memory_entries(max_entries);
+        self
+    }
+
+    /// Wrap an existing [`IncrementalEvalCache`] instance.
+    pub fn with_cache(cache: IncrementalEvalCache) -> Self {
+        Self { cache }
+    }
+
+    /// Borrow the underlying [`IncrementalEvalCache`].
+    pub fn cache(&self) -> &IncrementalEvalCache {
+        &self.cache
+    }
+
+    /// Mutably borrow the underlying [`IncrementalEvalCache`].
+    pub fn cache_mut(&mut self) -> &mut IncrementalEvalCache {
+        &mut self.cache
+    }
+
+    /// Return cache hit/miss/corruption counters observed by this evaluator.
+    pub fn stats(&self) -> EvalCacheStats {
+        self.cache.stats()
+    }
+
+    /// Evict all entries from the in-memory tier while keeping any disk cache intact.
+    pub fn clear_memory(&mut self) {
+        self.cache.clear_memory();
+    }
+
+    /// Evaluate a Nickel derivation file through the incremental cache and return
+    /// decoded named [`CrunchDerivation`] roots alongside cache status and key.
+    pub fn evaluate_derivation_file(
+        &mut self,
+        path: &Path,
+        import_paths: &[OsString],
+    ) -> Result<CachedDerivationEvaluation, Error> {
+        evaluate_derivation_file_cached(&mut self.cache, path, import_paths)
+    }
+
+    /// Evaluate a Nickel derivation file through the incremental cache and resolve
+    /// any lazy `derivation_file` input edges using the same cache instance.
+    pub fn evaluate_and_resolve(
+        &mut self,
+        path: &Path,
+        import_paths: &[OsString],
+        conversion_cache: &mut ConversionCache,
+    ) -> Result<CachedDerivationEvaluation, Error> {
+        let mut evaluation = self.evaluate_derivation_file(path, import_paths)?;
+        let mut resolver = DerivationFileResolver::new(path, import_paths)?;
+        resolver.attach_eval_cache(std::mem::take(&mut self.cache));
+        let resolve_outcome = resolve_evaluated_roots(&mut resolver, path, &mut evaluation.roots, conversion_cache);
+        if let Some(recovered) = resolver.take_eval_cache() {
+            self.cache = recovered;
+        }
+        resolve_outcome?;
+        Ok(evaluation)
+    }
+}
+
+/// Evaluate a Nickel derivation file through `cache`, decoding cached canonical JSON
+/// into named [`CrunchDerivation`] roots and reporting `(roots, status, cache_key)`.
+///
+/// Supports all three Mantle root shapes: a single derivation record, a named
+/// package-set record of derivations, or an array of derivations.
+pub fn evaluate_derivation_file_cached(
+    cache: &mut IncrementalEvalCache,
+    path: &Path,
+    import_paths: &[OsString],
+) -> Result<CachedDerivationEvaluation, Error> {
+    assert!(!path.as_os_str().is_empty(), "derivation file path must not be empty");
+    let stats_before = cache.stats();
+
+    match cache.eval_file_and_deserialize::<CrunchDerivation>(path, import_paths) {
+        Ok((derivation, cached)) => {
+            let label = derivation.name.clone();
+            if label.is_empty() {
+                return Err(Error::Deserialize(format!(
+                    "derivation in {} is missing non-empty string field 'name'",
+                    path.display()
+                )));
+            }
+            assert!(!cached.cache_key.is_empty(), "cached evaluation key must not be empty");
+            return Ok(CachedDerivationEvaluation {
+                roots: vec![(label, derivation)],
+                status: cached.status,
+                cache_key: cached.cache_key,
+                tracked_files: cached.tracked_files,
+            });
+        }
+        Err(crunch_eval::Error::Serde(_)) => {}
+        Err(err) => return Err(map_eval_error(err)),
+    }
+
+    let initial_status = classify_initial_cache_status(stats_before, cache.stats());
+
+    if let Ok((named_map, cached)) =
+        cache.eval_file_and_deserialize::<BTreeMap<String, CrunchDerivation>>(path, import_paths)
+    {
+        let roots = collect_named_map_roots(path, named_map)?;
+        assert!(!cached.cache_key.is_empty(), "cached evaluation key must not be empty");
+        return Ok(CachedDerivationEvaluation {
+            roots,
+            status: initial_status,
+            cache_key: cached.cache_key,
+            tracked_files: cached.tracked_files,
+        });
+    }
+
+    match cache.eval_file_and_deserialize::<Vec<CrunchDerivation>>(path, import_paths) {
+        Ok((items, cached)) => {
+            let roots = collect_array_roots(path, items)?;
+            assert!(!cached.cache_key.is_empty(), "cached evaluation key must not be empty");
+            Ok(CachedDerivationEvaluation {
+                roots,
+                status: initial_status,
+                cache_key: cached.cache_key,
+                tracked_files: cached.tracked_files,
+            })
+        }
+        Err(err) => Err(map_eval_error(err)),
+    }
+}
+
+fn classify_initial_cache_status(before: EvalCacheStats, after: EvalCacheStats) -> EvalCacheStatus {
+    if after.misses > before.misses {
+        EvalCacheStatus::Miss
+    } else if after.disk_hits > before.disk_hits {
+        EvalCacheStatus::HitDisk
+    } else {
+        EvalCacheStatus::HitMemory
+    }
+}
+
+fn collect_named_map_roots(
+    path: &Path,
+    named_map: BTreeMap<String, CrunchDerivation>,
+) -> Result<Vec<(String, CrunchDerivation)>, Error> {
+    let expected_len = named_map.len();
+    let Ok(count) = u32::try_from(expected_len) else {
+        return Err(Error::Deserialize(format!(
+            "derivation file {} root count exceeds bounded maximum {DERIVATION_FILE_COUNT_MAX}",
+            path.display()
+        )));
+    };
+    if count > DERIVATION_FILE_COUNT_MAX {
+        return Err(Error::Deserialize(format!(
+            "derivation file {} root count {count} exceeds bounded maximum {DERIVATION_FILE_COUNT_MAX}",
+            path.display()
+        )));
+    }
+    let mut roots = Vec::with_capacity(expected_len);
+    for (label, drv) in named_map {
+        roots.push((label, drv));
+    }
+    assert_eq!(roots.len(), expected_len);
+    Ok(roots)
+}
+
+fn collect_array_roots(path: &Path, items: Vec<CrunchDerivation>) -> Result<Vec<(String, CrunchDerivation)>, Error> {
+    let expected_len = items.len();
+    let Ok(count) = u32::try_from(expected_len) else {
+        return Err(Error::Deserialize(format!(
+            "derivation file {} root count exceeds bounded maximum {DERIVATION_FILE_COUNT_MAX}",
+            path.display()
+        )));
+    };
+    if count > DERIVATION_FILE_COUNT_MAX {
+        return Err(Error::Deserialize(format!(
+            "derivation file {} root count {count} exceeds bounded maximum {DERIVATION_FILE_COUNT_MAX}",
+            path.display()
+        )));
+    }
+    let mut roots = Vec::with_capacity(expected_len);
+    for (index, drv) in items.into_iter().enumerate() {
+        if drv.name.is_empty() {
+            return Err(Error::Deserialize(format!(
+                "derivation [{index}] in {} is missing non-empty string field 'name'",
+                path.display()
+            )));
+        }
+        let label = drv.name.clone();
+        roots.push((label, drv));
+    }
+    assert_eq!(roots.len(), expected_len);
+    Ok(roots)
+}
+
+fn resolve_evaluated_roots(
+    resolver: &mut DerivationFileResolver,
+    root_file: &Path,
+    roots: &mut [(String, CrunchDerivation)],
+    conversion_cache: &mut ConversionCache,
+) -> Result<(), Error> {
+    for (_, derivation) in roots {
+        resolver.resolve_root_inputs(root_file, derivation, conversion_cache)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct DerivationFileResolver {
     root_dir: PathBuf,
     import_authority_catalog: Vec<PathBuf>,
@@ -27,6 +271,7 @@ pub(crate) struct DerivationFileResolver {
     resolved: BTreeMap<PathBuf, ResolvedDerivationRef>,
     visiting: BTreeSet<PathBuf>,
     resolved_file_count: u32,
+    eval_cache: Option<IncrementalEvalCache>,
 }
 
 impl DerivationFileResolver {
@@ -49,9 +294,18 @@ impl DerivationFileResolver {
             resolved: BTreeMap::new(),
             visiting: BTreeSet::new(),
             resolved_file_count: 0,
+            eval_cache: None,
         };
         assert!(resolver.import_authority_catalog.len() <= DERIVATION_FILE_IMPORT_ROOT_COUNT_MAX);
         Ok(resolver)
+    }
+
+    pub(crate) fn attach_eval_cache(&mut self, cache: IncrementalEvalCache) {
+        self.eval_cache = Some(cache);
+    }
+
+    pub(crate) fn take_eval_cache(&mut self) -> Option<IncrementalEvalCache> {
+        self.eval_cache.take()
     }
 
     pub(crate) fn resolve_root_inputs(
@@ -160,8 +414,11 @@ impl DerivationFileResolver {
         cache: &mut ConversionCache,
         depth: u32,
     ) -> Result<ResolvedDerivationRef, Error> {
-        let mut roots = crunch_eval::evaluate_and_extract_named_roots::<CrunchDerivation>(path, &self.import_paths)
-            .map_err(map_eval_error)?;
+        let mut roots = match self.eval_cache.as_mut() {
+            Some(eval_cache) => evaluate_derivation_file_cached(eval_cache, path, &self.import_paths)?.roots,
+            None => crunch_eval::evaluate_and_extract_named_roots::<CrunchDerivation>(path, &self.import_paths)
+                .map_err(map_eval_error)?,
+        };
         if roots.len() != SINGLE_FILE_ROOT_COUNT {
             return Err(Error::Deserialize(format!(
                 "derivation-file input {} must evaluate to exactly one derivation root, observed {}",
@@ -600,5 +857,171 @@ mod tests {
         let error = resolver.resolve_root_inputs(&first, &mut derivation, &mut cache).unwrap_err();
         assert!(error.to_string().contains("cycle detected"));
         assert!(resolver.visiting.is_empty());
+    }
+
+    #[test]
+    fn cached_evaluator_hits_memory_then_disk_and_invalidates_on_transitive_one_byte_edit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let leaf = workspace.path().join("leaf.ncl");
+        let mid = workspace.path().join("mid.ncl");
+        let root = workspace.path().join("root.ncl");
+
+        write_fixture(&leaf, r#"{ flag = "v1" }"#);
+        write_fixture(&mid, r#"let leaf = import "leaf.ncl" in { build_flag = leaf.flag }"#);
+        write_fixture(
+            &root,
+            r#"let mid = import "mid.ncl" in {
+                name = "cached-demo",
+                builder = "/bin/sh",
+                args = ["-c", "echo hi"],
+                env = { BUILD_FLAG = mid.build_flag },
+            }"#,
+        );
+
+        let direct_roots = crunch_eval::evaluate_and_extract_named_roots::<CrunchDerivation>(&root, &[]).unwrap();
+        let mut direct_conv_cache = ConversionCache::default();
+        let (direct_path, direct_drv) = crunch_glue::convert(&direct_roots[0].1, &mut direct_conv_cache).unwrap();
+
+        let mut evaluator = CachedDerivationEvaluator::with_disk_dir(cache_dir.path());
+
+        let first = evaluator.evaluate_derivation_file(&root, &[]).unwrap();
+        assert_eq!(first.status, EvalCacheStatus::Miss);
+        assert_eq!(first.roots.len(), 1);
+        assert_eq!(first.roots[0].0, "cached-demo");
+        assert!(first.tracked_files.len() >= 3);
+
+        let mut conv_first = ConversionCache::default();
+        let (first_path, first_drv) = crunch_glue::convert(&first.roots[0].1, &mut conv_first).unwrap();
+        assert_eq!(first_path, direct_path);
+        assert_eq!(first_drv, direct_drv);
+
+        let second = evaluator.evaluate_derivation_file(&root, &[]).unwrap();
+        assert_eq!(second.status, EvalCacheStatus::HitMemory);
+        assert_eq!(second.cache_key, first.cache_key);
+        let mut conv_second = ConversionCache::default();
+        let (second_path, second_drv) = crunch_glue::convert(&second.roots[0].1, &mut conv_second).unwrap();
+        assert_eq!(second_path, first_path);
+        assert_eq!(second_drv, first_drv);
+
+        let mut fresh_evaluator = CachedDerivationEvaluator::with_disk_dir(cache_dir.path());
+        let third = fresh_evaluator.evaluate_derivation_file(&root, &[]).unwrap();
+        assert_eq!(third.status, EvalCacheStatus::HitDisk);
+        assert_eq!(third.cache_key, first.cache_key);
+        let mut conv_third = ConversionCache::default();
+        let (third_path, third_drv) = crunch_glue::convert(&third.roots[0].1, &mut conv_third).unwrap();
+        assert_eq!(third_path, first_path);
+        assert_eq!(third_drv, first_drv);
+
+        // 1-byte edit to transitive imported helper (`"v1"` -> `"v2"`) must invalidate cache.
+        write_fixture(&leaf, r#"{ flag = "v2" }"#);
+        let after_edit = fresh_evaluator.evaluate_derivation_file(&root, &[]).unwrap();
+        assert_eq!(after_edit.status, EvalCacheStatus::Miss);
+        assert_ne!(after_edit.cache_key, first.cache_key);
+        assert_eq!(after_edit.roots[0].1.env.get("BUILD_FLAG").map(String::as_str), Some("v2"));
+
+        let mut conv_edited = ConversionCache::default();
+        let (edited_path, edited_drv) = crunch_glue::convert(&after_edit.roots[0].1, &mut conv_edited).unwrap();
+        assert_ne!(edited_path, first_path);
+        assert_ne!(edited_drv, first_drv);
+    }
+
+    #[test]
+    fn cached_evaluator_handles_package_set_and_lazy_derivation_file_edges() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let helper = workspace.path().join("helper.ncl");
+        let dep = workspace.path().join("dep.ncl");
+        let pkg_set = workspace.path().join("packages.ncl");
+
+        write_fixture(&helper, r#"{ tag = "a" }"#);
+        write_fixture(
+            &dep,
+            r#"let h = import "helper.ncl" in { name = "dep", builder = "/bin/sh", env = { TAG = h.tag } }"#,
+        );
+        write_fixture(
+            &pkg_set,
+            r#"{
+                app = { name = "app", builder = "/bin/sh", inputs = [{ derivation_file = "dep.ncl" }] },
+                tool = { name = "tool", builder = "/bin/sh" },
+            }"#,
+        );
+
+        let mut evaluator = CachedDerivationEvaluator::with_disk_dir(cache_dir.path());
+        let mut conv_a = ConversionCache::default();
+        let first = evaluator.evaluate_and_resolve(&pkg_set, &[], &mut conv_a).unwrap();
+        assert_eq!(first.status, EvalCacheStatus::Miss);
+        assert_eq!(first.roots.len(), 2);
+        assert_eq!(first.roots[0].0, "app");
+        assert_eq!(first.roots[1].0, "tool");
+        assert!(matches!(first.roots[0].1.inputs.as_slice(), [Input::ResolvedDerivation(_)]));
+
+        let mut conv_b = ConversionCache::default();
+        let second = evaluator.evaluate_and_resolve(&pkg_set, &[], &mut conv_b).unwrap();
+        assert_eq!(second.status, EvalCacheStatus::HitMemory);
+        assert_eq!(second.cache_key, first.cache_key);
+
+        let mut fresh_evaluator = CachedDerivationEvaluator::with_disk_dir(cache_dir.path());
+        let mut conv_c = ConversionCache::default();
+        let third = fresh_evaluator.evaluate_and_resolve(&pkg_set, &[], &mut conv_c).unwrap();
+        assert_eq!(third.status, EvalCacheStatus::HitDisk);
+        assert_eq!(third.cache_key, first.cache_key);
+        assert!(fresh_evaluator.stats().disk_hits >= 2);
+    }
+
+    #[test]
+    fn cached_evaluator_fails_closed_on_invalid_root_shape_and_syntax_error() {
+        let workspace = tempfile::tempdir().unwrap();
+        let not_a_drv = workspace.path().join("number.ncl");
+        let broken = workspace.path().join("broken.ncl");
+        write_fixture(&not_a_drv, "42");
+        write_fixture(&broken, "{ name = ");
+
+        let mut evaluator = CachedDerivationEvaluator::new();
+        let shape_err = evaluator.evaluate_derivation_file(&not_a_drv, &[]).unwrap_err();
+        assert!(matches!(shape_err, Error::Deserialize(_)));
+
+        let syntax_err = evaluator.evaluate_derivation_file(&broken, &[]).unwrap_err();
+        assert!(matches!(syntax_err, Error::Eval(_)));
+    }
+
+    #[test]
+    fn cached_evaluator_supports_array_of_derivations_and_transitive_invalidation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let shared = workspace.path().join("shared.ncl");
+        let list = workspace.path().join("list.ncl");
+
+        write_fixture(&shared, r#"{ rev = "1" }"#);
+        write_fixture(
+            &list,
+            r#"let s = import "shared.ncl" in [
+                { name = "alpha", builder = "/bin/sh", env = { REV = s.rev } },
+                { name = "beta", builder = "/bin/sh", env = { REV = s.rev } },
+            ]"#,
+        );
+
+        let mut evaluator = CachedDerivationEvaluator::with_disk_dir(cache_dir.path());
+        let first = evaluator.evaluate_derivation_file(&list, &[]).unwrap();
+        assert_eq!(first.status, EvalCacheStatus::Miss);
+        assert_eq!(first.roots.len(), 2);
+        assert_eq!(first.roots[0].0, "alpha");
+        assert_eq!(first.roots[1].0, "beta");
+
+        let second = evaluator.evaluate_derivation_file(&list, &[]).unwrap();
+        assert_eq!(second.status, EvalCacheStatus::HitMemory);
+        assert_eq!(second.cache_key, first.cache_key);
+
+        let mut fresh = CachedDerivationEvaluator::with_disk_dir(cache_dir.path());
+        let third = fresh.evaluate_derivation_file(&list, &[]).unwrap();
+        assert_eq!(third.status, EvalCacheStatus::HitDisk);
+        assert_eq!(third.cache_key, first.cache_key);
+
+        write_fixture(&shared, r#"{ rev = "2" }"#);
+        let fourth = fresh.evaluate_derivation_file(&list, &[]).unwrap();
+        assert_eq!(fourth.status, EvalCacheStatus::Miss);
+        assert_ne!(fourth.cache_key, first.cache_key);
+        assert_eq!(fourth.roots[0].1.env.get("REV").map(String::as_str), Some("2"));
+        assert_eq!(fourth.roots[1].1.env.get("REV").map(String::as_str), Some("2"));
     }
 }

@@ -15,6 +15,7 @@
 // r[impl foreign_derivation_import.cache_only_runtime_closure]
 // r[impl foreign_derivation_import.live_nixpkgs_realization_proof]
 
+pub mod admission_gates;
 mod derivation_file;
 mod evaluation_stream;
 mod jobs_policy;
@@ -29,6 +30,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+pub use admission_gates::BuildGateRejection;
+pub use admission_gates::CapabilityBuildMode;
+pub use admission_gates::CapabilityRejectionCode;
+pub use admission_gates::DownstreamBuildNode;
+pub use admission_gates::DownstreamInvalidationPlan;
+pub use admission_gates::QuorumCachePromotion;
+pub use admission_gates::UnitDigestTransition;
+pub use admission_gates::enforce_pre_sandbox_capabilities;
+pub use admission_gates::enforce_pre_sandbox_capabilities_json;
+pub use admission_gates::evaluate_remote_quorum_promotion;
+pub use admission_gates::plan_downstream_invalidation;
 pub use crunch_build::BUILD_ENVIRONMENT_DIGEST_ALGORITHM;
 pub use crunch_build::BuildDeterminismControl;
 pub use crunch_build::BuildDeterminismNormalizationReport;
@@ -72,11 +84,17 @@ pub use crunch_build::TypedFodMismatch;
 use crunch_build::Worker;
 use crunch_build::WorkerResult;
 use crunch_build::causal_trace::Trace;
+pub use crunch_eval::EvalCacheStats;
+pub use crunch_eval::EvalCacheStatus;
+pub use crunch_eval::IncrementalEvalCache;
 use crunch_eval::session::RootForceExecutionPolicy;
 use crunch_glue::ConversionCache;
 use crunch_glue::CrunchDerivation;
 use crunch_store::GcRootSource;
 use crunch_store::StoreMutationGuard;
+pub use derivation_file::CachedDerivationEvaluation;
+pub use derivation_file::CachedDerivationEvaluator;
+pub use derivation_file::evaluate_derivation_file_cached;
 use evaluation_stream::EvalStreamRequest;
 use evaluation_stream::EvalStreamResult;
 use evaluation_stream::EvalWorkerControl;

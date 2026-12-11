@@ -8,6 +8,7 @@
 //! Pipeline: `Derivation` → `BuildRequest` → sandbox → `BuildResult` → `PathInfo`
 
 pub mod action_result;
+pub mod admission_gates;
 pub mod artifact_auth;
 mod build_request;
 pub mod ca_mapping;
@@ -50,6 +51,16 @@ pub mod workspace_shell;
 
 pub use action_result::ActionResultRuntimeReport;
 pub use action_result::ActionResultTransferEvidence;
+pub use admission_gates::BuildGateRejection;
+pub use admission_gates::CapabilityBuildMode;
+pub use admission_gates::CapabilityRejectionCode;
+pub use admission_gates::DownstreamBuildNode;
+pub use admission_gates::DownstreamInvalidationPlan;
+pub use admission_gates::MAX_DOWNSTREAM_CONSUMERS;
+pub use admission_gates::QuorumCachePromotion;
+pub use admission_gates::UnitDigestTransition;
+pub use admission_gates::evaluate_remote_quorum_promotion;
+pub use admission_gates::plan_downstream_invalidation;
 pub use build_request::BuildRequestEnvelope;
 pub use build_request::WORKSPACE_LEASE_ENV;
 pub use build_request::WORKSPACE_POLICY_ENV;
