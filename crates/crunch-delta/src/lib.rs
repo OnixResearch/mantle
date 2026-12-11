@@ -5,6 +5,7 @@
 //! This crate still owns manifest probing, substitution orchestration, and
 //! runtime/store/network conversion while the no-std core crate grows under it.
 
+pub mod fastcdc;
 #[allow(tigerstyle::platform_dependent_cast)] // fixture code: all values are known-bounded fixture constants
 #[allow(tigerstyle::raw_arithmetic_overflow)] // fixture wire-size calculations with known-valid ordering
 #[allow(tigerstyle::no_panic)] // fixture construction panics on programmer error
@@ -21,6 +22,22 @@ mod planner;
 #[allow(tigerstyle::no_recursion)] // tree-walking traversals bounded by castore node depth
 mod substitution;
 
+pub use crunch_delta_core::ChunkDeltaPlan;
+pub use crunch_delta_core::ChunkDeltaStats;
+pub use crunch_delta_core::ChunkDeltaStep;
+pub use crunch_delta_core::ChunkDigestEntry;
+pub use crunch_delta_core::ChunkSpan;
+pub use crunch_delta_core::FastCdcConfig;
+pub use crunch_delta_core::FastCdcConfigError;
+pub use crunch_delta_core::plan_chunk_delta;
+pub use fastcdc::ChunkRecipeEntry;
+pub use fastcdc::DeltaVerifyError;
+pub use fastcdc::FastCdcChunker;
+pub use fastcdc::TransmittedChunk;
+pub use fastcdc::VerifiedChunkDelta;
+pub use fastcdc::chunk_and_diff_bytes;
+pub use fastcdc::compute_chunk_merkle_root;
+pub use fastcdc::reconstruct_and_verify;
 pub use fixtures::BenchCase;
 pub use fixtures::BenchSuite;
 pub use fixtures::ReceiverFrontierSummary;

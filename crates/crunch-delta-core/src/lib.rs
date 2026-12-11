@@ -1,7 +1,9 @@
 #![no_std]
+#![forbid(unsafe_code)]
 
 //! `crunch-delta-core`: compiler-enforced no-std home for extracted delta
-//! transfer model, protocol negotiation, and reuse planning logic.
+//! transfer model, protocol negotiation, FastCDC chunking, and reuse planning
+//! logic.
 //!
 //! `crunch-delta` stays std-facing and owns castore/store/network conversion,
 //! manifest probing, and substitution orchestration around this core crate.
@@ -11,10 +13,25 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod fastcdc;
 mod model;
 mod negotiation;
 mod planner;
 
+pub use fastcdc::BASIS_POINTS_SCALE;
+pub use fastcdc::ChunkDeltaPlan;
+pub use fastcdc::ChunkDeltaStats;
+pub use fastcdc::ChunkDeltaStep;
+pub use fastcdc::ChunkDigestEntry;
+pub use fastcdc::ChunkSpan;
+pub use fastcdc::FastCdcConfig;
+pub use fastcdc::FastCdcConfigError;
+pub use fastcdc::FastCdcMasks;
+pub use fastcdc::GEAR_TABLE;
+pub use fastcdc::MAX_ALLOWED_CHUNK_SIZE;
+pub use fastcdc::MIN_ALLOWED_CHUNK_SIZE;
+pub use fastcdc::chunk_bytes;
+pub use fastcdc::plan_chunk_delta;
 pub use model::ArtifactNode;
 pub use model::BlobNode;
 pub use model::ChunkProfile;
