@@ -1726,6 +1726,7 @@ dependencies = [
  "blake3",
  "crunch-attestation-core",
  "data-encoding",
+ "ed25519-dalek",
  "pretty_assertions",
  "serde",
  "serde_json",

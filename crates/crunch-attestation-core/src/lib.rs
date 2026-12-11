@@ -1,4 +1,5 @@
 #![no_std]
+#![forbid(unsafe_code)]
 
 //! `crunch-attestation-core`: compiler-enforced no-std home for extracted
 //! attestation functional-core logic.
@@ -13,6 +14,7 @@ mod canonical;
 mod digest;
 mod error;
 mod policy;
+pub mod quorum;
 mod release;
 mod schema;
 mod version;
@@ -41,6 +43,26 @@ pub use policy::ReleaseRevocations;
 pub use policy::ValidatedWitness;
 pub use policy::build_release_policy_profile;
 pub use policy::evaluate_policy;
+pub use quorum::BLAKE3_DIGEST_LEN;
+pub use quorum::BuilderBuildReceipt;
+pub use quorum::BuilderId;
+pub use quorum::DigestBytes;
+pub use quorum::ED25519_PUBLIC_KEY_LEN;
+pub use quorum::ED25519_SIGNATURE_LEN;
+pub use quorum::HostId;
+pub use quorum::MAX_QUORUM_BUILDERS;
+pub use quorum::MAX_QUORUM_ID_BYTES;
+pub use quorum::MAX_QUORUM_RECEIPTS;
+pub use quorum::PublicKeyBytes;
+pub use quorum::QUORUM_RECEIPT_SIGNING_DOMAIN;
+pub use quorum::QuorumError;
+pub use quorum::QuorumPolicy;
+pub use quorum::QuorumPromotionDecision;
+pub use quorum::ReceiptSigningFields;
+pub use quorum::SignatureBytes;
+pub use quorum::canonical_receipt_signing_bytes;
+pub use quorum::canonical_receipt_signing_bytes_for_fields;
+pub use quorum::evaluate_quorum;
 pub use release::AgreementWitnessClassification;
 pub use release::BinaryDigest;
 pub use release::BinaryDigestMatchInput;
