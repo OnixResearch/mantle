@@ -1,17 +1,12 @@
 # crunch stdlib: Derivation contract.
 #
-# Closed record contract describing what the Rust glue layer consumes.
-# Only fields the glue layer uses are permitted. Builder-specific
-# fields (pname, version, meta, passthru, overrideAttrs) belong in
-# the builders package, not here.
+# Native Nickel 1.18 closed record contract describing what the Rust glue layer
+# consumes, plus overridable `not_exported` builder metadata (`pname`, `version`,
+# `meta`, `passthru`) that stay invisible to JSON/Serde export while enabling
+# lazy `&` overrides (e.g. `Pkg & { version = "2.0" }`).
 # Every field has a doc annotation for `nickel query` discoverability.
-#
-# Nickel record contracts may carry at most one field without a definition, so
-# the shape is expressed as an open defaults contract that fills the optional
-# fields, followed by the shape check for the required name and builder. The
-# Rust glue layer stays the admission authority for the evaluated plan.
 
-let { Name, System, Input, Sandbox, Shape, .. } = import "contracts.ncl" in
+let { Name, System, Input, Sandbox, SymbolicOrString, .. } = import "contracts.ncl" in
 let { FixedOutput } = import "fixed_output.ncl" in
 let Gate = (import "finish_gates.ncl").Gate in
 let PositiveNumber = std.contract.from_validator (fun value =>
@@ -59,9 +54,17 @@ let Workspace = {
 } in
 let PlanInputs = std.contract.from_validator (fun value =>
   let checked = value | Array Input in
-  let names = checked
-    |> std.array.filter (fun input => std.is_record input && std.record.has_field "producer" input)
-    |> std.array.map (fun input => input.name) in
+  let names = std.array.fold_left (fun acc input =>
+    if std.is_enum input then
+      input |> match {
+        'PlanOutput ref => acc @ [ref.name],
+        _ => acc,
+      }
+    else if std.is_record input && std.record.has_field "producer" input then
+      acc @ [input.name]
+    else
+      acc
+  ) [] checked in
   let unique = std.array.fold_left (fun seen name =>
     if std.array.elem name seen then seen else seen @ [name]
   ) [] names in
@@ -69,13 +72,39 @@ let PlanInputs = std.contract.from_validator (fun value =>
   then 'Ok
   else 'Error { message = "plan-output input names must be unique and at most 16 references are allowed" }
 ) in
-let DerivationDefaults = {
+{
+  name | Name
+    | doc "Derivation name used in store paths (e.g. `hello-1.0`).",
+
+  builder | SymbolicOrString
+    | doc m%%"Executable path or Nickel 1.18 symbolic string (`drv-s%"%{dep}/bin/tool"%`) invoked to run the build."%%,
+
+  pname | String
+    | doc "Optional overridable package name metadata for lazy `&` overrides. Never exported to JSON or Serde."
+    | optional
+    | not_exported,
+
+  version | String
+    | doc "Optional overridable package version metadata for lazy `&` overrides. Never exported to JSON or Serde."
+    | optional
+    | not_exported,
+
+  meta | { _ : Dyn }
+    | doc "Optional non-exported package metadata (description, license, maintainers, etc.). Never exported to JSON or Serde."
+    | optional
+    | not_exported,
+
+  passthru | { _ : Dyn }
+    | doc "Optional non-exported auxiliary values attached for downstream Nickel consumers. Never exported to JSON or Serde."
+    | optional
+    | not_exported,
+
   system | System
     | doc "Target platform."
     | default = 'x86_64-linux,
 
-  args | Array String
-    | doc "Arguments passed to the builder."
+  args | Array SymbolicOrString
+    | doc "Arguments passed to the builder. Plain strings or Nickel 1.18 symbolic strings."
     | default = [],
 
   outputs | Array String
@@ -90,12 +119,12 @@ let DerivationDefaults = {
     | doc "Optional explicit adoption of versioned post-install gates. Existing derivations without this field keep their legacy behavior."
     | optional,
 
-  env | { _ : String }
-    | doc "Environment variables set during the build. Output paths and system are auto-populated by the glue layer."
+  env | { _ : SymbolicOrString }
+    | doc "Environment variables set during the build. Values may be plain strings or Nickel 1.18 symbolic strings. Output paths and system are auto-populated by the glue layer."
     | default = {},
 
   inputs | PlanInputs
-    | doc "Build inputs. Strings are pre-existing store paths; records may be derivations, selected outputs, or a named late-bound plan root `{ name, producer, plan_output, root, unit_output }`. Each plan-root name is unique (at most 16); use `{{mantle-plan-output:<name>}}` only in args/env."
+    | doc "Build inputs. Accepts typed ADT variants (`'StorePath`, `'Drv`, `'DrvFile`, `'Output`, `'PlanOutput`) or legacy untagged forms. Each plan-root name is unique (at most 16); use `{{mantle-plan-output:<name>}}` or symbolic strings in builder/args/env."
     | default = [],
 
   fixed_output | FixedOutput
@@ -113,26 +142,4 @@ let DerivationDefaults = {
   workspace | Workspace
     | doc "Explicit retained-tool workspace policy. Mutable sessions are practical-only and never publish strong shared action results."
     | optional,
-
-  ..
-} in
-let DerivationRequired = {
-  name : Name,
-  builder : String,
-} in
-std.contract.Sequence [
-  DerivationDefaults,
-  Shape [
-    "system",
-    "args",
-    "outputs",
-    "dynamic_plan_outputs",
-    "finish_gates",
-    "env",
-    "inputs",
-    "fixed_output",
-    "addressing_mode",
-    "sandbox",
-    "workspace",
-  ] DerivationRequired,
-]
+}

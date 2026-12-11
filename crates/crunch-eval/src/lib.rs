@@ -1179,4 +1179,369 @@ let Derivation = import "derivation.ncl" in
         // would need to be moved too, making the boundary violation visible.
         let _: fn(&str, &[OsString]) -> Result<EvaluationSession, Error> = EvaluationSession::open_str;
     }
+
+    // ── Nickel 1.18 Superpowers (P1 Symbolic Strings + P2 Native Contracts & ADTs) ──
+
+    fn test_stdlib_paths() -> Vec<OsString> {
+        let dir = stdlib::source_stdlib_dir().expect("source stdlib directory must exist");
+        vec![dir.into_os_string()]
+    }
+
+    #[test]
+    fn nickel_118_symbolic_string_in_builder_args_env_lowers_with_zero_manual_inputs() {
+        let paths = test_stdlib_paths();
+        let source = r#"
+        let crunch = import "lib.ncl" in
+        let tool = {
+          name = "mytool",
+          builder = "/bin/sh",
+          outputs = ["out", "dev"],
+          addressing_mode = 'input-addressed,
+        } | crunch.Derivation in
+        let ca_helper = {
+          name = "ca-helper",
+          builder = "/bin/sh",
+          addressing_mode = 'content-addressed,
+        } | crunch.Derivation in
+        {
+          name = "consumer",
+          addressing_mode = 'input-addressed,
+          builder = drv-s%"%{tool}/bin/mytool"%,
+          args = [
+            drv-s%"%{tool}/bin/mytool --flag"%,
+            drv-s%"--helper=%{ca_helper}/share"%,
+          ],
+          env = {
+            TOOL_BIN = drv-s%"%{tool}/bin/mytool"%,
+            SEED_SH = drv-s%"%{'StorePath "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash"}/bin/bash"%,
+          },
+        } | crunch.Derivation
+        "#;
+
+        let expr = evaluate_str(source, &paths).expect("Nickel 1.18 symbolic strings must evaluate");
+        let drv: CrunchDerivation = expr.to_serde().expect("direct to_serde must deserialize symbolic strings");
+        assert!(drv.inputs.len() >= 4, "embedded inputs must be collected automatically");
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_drv_path, nix_drv) = crunch_glue::convert(&drv, &mut cache).expect("convert must lower symbolic strings");
+
+        // Compute expected tool & ca_helper outputs independently.
+        let tool_expr = evaluate_str(
+            r#"let crunch = import "lib.ncl" in { name = "mytool", builder = "/bin/sh", outputs = ["out", "dev"], addressing_mode = 'input-addressed } | crunch.Derivation"#,
+            &paths,
+        )
+        .unwrap();
+        let tool_drv: CrunchDerivation = tool_expr.to_serde().unwrap();
+        let mut check_cache = crunch_glue::ConversionCache::default();
+        let (tool_drv_path, tool_nix) = crunch_glue::convert(&tool_drv, &mut check_cache).unwrap();
+        let tool_out = tool_nix.outputs["out"].path.as_ref().unwrap().to_absolute_path();
+
+        let ca_expr = evaluate_str(
+            r#"let crunch = import "lib.ncl" in { name = "ca-helper", builder = "/bin/sh", addressing_mode = 'content-addressed } | crunch.Derivation"#,
+            &paths,
+        )
+        .unwrap();
+        let ca_drv: CrunchDerivation = ca_expr.to_serde().unwrap();
+        let (ca_drv_path, ca_nix) = crunch_glue::convert(&ca_drv, &mut check_cache).unwrap();
+        let ca_provisional = std::str::from_utf8(ca_nix.environment["out"].as_ref()).unwrap().to_string();
+
+        assert_eq!(nix_drv.builder, format!("{tool_out}/bin/mytool"));
+        assert_eq!(nix_drv.environment["builder"], format!("{tool_out}/bin/mytool"));
+        assert_eq!(nix_drv.arguments, vec![
+            format!("{tool_out}/bin/mytool --flag"),
+            format!("--helper={ca_provisional}/share")
+        ]);
+        assert_eq!(nix_drv.environment["TOOL_BIN"], format!("{tool_out}/bin/mytool"));
+        assert_eq!(nix_drv.environment["SEED_SH"], "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash/bin/bash");
+        // Deduplicated into input_derivations and input_sources.
+        assert_eq!(nix_drv.input_derivations.len(), 2);
+        assert!(nix_drv.input_derivations.contains_key(&tool_drv_path));
+        assert!(nix_drv.input_derivations.contains_key(&ca_drv_path));
+        assert_eq!(nix_drv.input_sources.len(), 1);
+    }
+
+    #[test]
+    fn nickel_118_symbolic_string_output_variant_registers_only_selected_output() {
+        let paths = test_stdlib_paths();
+        let source = r#"
+        let crunch = import "lib.ncl" in
+        let dep = {
+          name = "libfoo",
+          builder = "/bin/sh",
+          outputs = ["out", "dev", "doc"],
+          addressing_mode = 'input-addressed,
+        } | crunch.Derivation in
+        {
+          name = "dev-consumer",
+          builder = "/bin/sh",
+          addressing_mode = 'input-addressed,
+          args = [
+            drv-s%"-I%{'Output { drv = dep, output = "dev" }}/include"%,
+          ],
+        } | crunch.Derivation
+        "#;
+
+        let expr = evaluate_str(source, &paths).expect("symbolic 'Output must evaluate");
+        let drv: CrunchDerivation = expr.to_serde().expect("direct to_serde must deserialize symbolic 'Output");
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_, nix_drv) = crunch_glue::convert(&drv, &mut cache).unwrap();
+
+        assert_eq!(nix_drv.input_derivations.len(), 1);
+        let (dep_drv_path, outputs) = nix_drv.input_derivations.iter().next().unwrap();
+        assert_eq!(outputs.iter().map(String::as_str).collect::<Vec<_>>(), vec!["dev"]);
+
+        let dep_entry = cache.get_by_drv_path(&dep_drv_path.to_absolute_path()).unwrap();
+        let dev_path = dep_entry.derivation.outputs["dev"].path.as_ref().unwrap().to_absolute_path();
+        assert_eq!(nix_drv.arguments, vec![format!("-I{dev_path}/include")]);
+    }
+
+    #[test]
+    fn nickel_118_symbolic_string_plan_output_auto_registers_binding() {
+        let paths = test_stdlib_paths();
+        let source = r#"
+        let crunch = import "lib.ncl" in
+        let plan_producer = {
+          name = "cargo-plan-producer",
+          builder = "/bin/sh",
+          outputs = ["out", "plan"],
+          dynamic_plan_outputs = ["plan"],
+          addressing_mode = 'input-addressed,
+        } | crunch.Derivation in
+        let plan_ref = 'PlanOutput {
+          name = "app",
+          producer = plan_producer,
+          plan_output = "plan",
+          root = "unit.app",
+          unit_output = "out",
+        } in
+        {
+          name = "plan-consumer",
+          builder = "/bin/sh",
+          addressing_mode = 'input-addressed,
+          args = [drv-s%"exec %{plan_ref}/bin/app"%],
+          env = { APP_DIR = drv-s%"%{plan_ref}"% },
+        } | crunch.Derivation
+        "#;
+
+        let expr = evaluate_str(source, &paths).expect("symbolic 'PlanOutput must evaluate");
+        let drv: CrunchDerivation = expr.to_serde().expect("symbolic 'PlanOutput must deserialize");
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_, nix_drv) = crunch_glue::convert(&drv, &mut cache).unwrap();
+
+        let bindings: serde_json::Value =
+            serde_json::from_slice(nix_drv.environment[crunch_glue::PLAN_OUTPUT_BINDINGS_ENV_KEY].as_ref()).unwrap();
+        assert_eq!(bindings.as_array().unwrap().len(), 1);
+        assert_eq!(bindings[0]["name"], "app");
+        assert_eq!(bindings[0]["plan_output"], "plan");
+        let placeholder = bindings[0]["placeholder"].as_str().unwrap();
+        assert!(placeholder.starts_with('/'), "placeholder must be a hash placeholder: {placeholder}");
+        assert_eq!(nix_drv.arguments, vec![format!("exec {placeholder}/bin/app")]);
+        assert_eq!(nix_drv.environment["APP_DIR"], placeholder);
+        assert_eq!(nix_drv.input_derivations.len(), 1);
+        let (_, outputs) = nix_drv.input_derivations.iter().next().unwrap();
+        assert_eq!(outputs.iter().map(String::as_str).collect::<Vec<_>>(), vec!["plan"]);
+    }
+
+    #[test]
+    fn nickel_118_derivation_not_exported_metadata_overrides_lazily_without_json_leakage() {
+        let paths = test_stdlib_paths();
+        let source = r#"
+        let crunch = import "lib.ncl" in
+        let Pkg = {
+          pname | default = "hello",
+          version | default = "1.0",
+          name | default = "%{pname}-%{version}",
+          builder = "/bin/sh",
+          meta = { description = "demo package", license = "MIT" },
+          passthru = { extra = "hidden", num = 42 },
+        } | crunch.Derivation in
+        Pkg & { version = "2.0" }
+        "#;
+
+        let json = evaluate_str_to_json(source, &paths).expect("override with not_exported fields must export JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["name"], "hello-2.0");
+        assert!(parsed.get("pname").is_none(), "pname must not leak into JSON");
+        assert!(parsed.get("version").is_none(), "version must not leak into JSON");
+        assert!(parsed.get("meta").is_none(), "meta must not leak into JSON");
+        assert!(parsed.get("passthru").is_none(), "passthru must not leak into JSON");
+
+        // Direct to_serde path also succeeds with updated name.
+        let expr = evaluate_str(source, &paths).unwrap();
+        let drv: CrunchDerivation = expr.to_serde().unwrap();
+        assert_eq!(drv.name, "hello-2.0");
+
+        // Extra undeclared fields are still rejected by closed Derivation contract.
+        let bogus = evaluate_str(
+            r#"let crunch = import "lib.ncl" in { name = "x", builder = "/bin/sh", bogus = true } | crunch.Derivation"#,
+            &paths,
+        );
+        assert!(bogus.is_err(), "closed Derivation contract must still reject unknown fields");
+    }
+
+    #[test]
+    fn nickel_118_adt_input_variants_roundtrip_through_eval_and_convert() {
+        let paths = test_stdlib_paths();
+        let source = r#"
+        let crunch = import "lib.ncl" in
+        let libfoo = {
+          name = "libfoo",
+          builder = "/bin/sh",
+          outputs = ["out", "dev"],
+          addressing_mode = 'input-addressed,
+        } | crunch.Derivation in
+        let tool = {
+          name = "tool",
+          builder = "/bin/sh",
+          addressing_mode = 'input-addressed,
+        } | crunch.Derivation in
+        let plan_producer = {
+          name = "plan-prod",
+          builder = "/bin/sh",
+          outputs = ["out", "plan"],
+          dynamic_plan_outputs = ["plan"],
+          addressing_mode = 'input-addressed,
+        } | crunch.Derivation in
+        {
+          name = "adt-consumer",
+          builder = "/bin/sh",
+          addressing_mode = 'input-addressed,
+          args = ["{{mantle-plan-output:unit_a}}/bin/run"],
+          inputs = [
+            'StorePath "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash",
+            'Drv tool,
+            'Output { drv = libfoo, output = "dev" },
+            'PlanOutput {
+              name = "unit_a",
+              producer = plan_producer,
+              plan_output = "plan",
+              root = "unit.a",
+              unit_output = "out",
+            },
+          ],
+        } | crunch.Derivation
+        "#;
+
+        let expr = evaluate_str(source, &paths).expect("ADT Input variants must evaluate");
+        let drv: CrunchDerivation = expr.to_serde().expect("ADT Input variants must deserialize via to_serde");
+        assert_eq!(drv.inputs.len(), 4);
+        assert!(matches!(&drv.inputs[0], Input::Source(p) if p.ends_with("-bash")));
+        assert!(matches!(&drv.inputs[1], Input::Derivation(d) if d.name == "tool"));
+        assert!(matches!(&drv.inputs[2], Input::OutputSelection(o) if o.output == "dev"));
+        assert!(matches!(&drv.inputs[3], Input::PlanOutput(p) if p.name == "unit_a"));
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_, nix_drv) = crunch_glue::convert(&drv, &mut cache).unwrap();
+        assert_eq!(nix_drv.input_sources.len(), 1);
+        assert_eq!(nix_drv.input_derivations.len(), 3);
+
+        // Also verify 'DrvFile ADT variant deserializes cleanly.
+        let file_expr = evaluate_str(
+            r#"let crunch = import "lib.ncl" in {
+              name = "with-file",
+              builder = "/bin/sh",
+              inputs = [ 'DrvFile { derivation_file = "deps/foo.ncl", output = "dev" } ],
+            } | crunch.Derivation"#,
+            &paths,
+        )
+        .unwrap();
+        let file_drv: CrunchDerivation = file_expr.to_serde().unwrap();
+        assert!(matches!(
+            &file_drv.inputs[0],
+            Input::DerivationFile(f) if f.path == "deps/foo.ncl" && f.output.as_deref() == Some("dev")
+        ));
+
+        // Unknown ADT variant must be rejected by Nickel Input contract.
+        let bad = evaluate_str(
+            r#"let crunch = import "lib.ncl" in {
+              name = "bad-adt",
+              builder = "/bin/sh",
+              inputs = [ 'UnknownVariant "nope" ],
+            } | crunch.Derivation"#,
+            &paths,
+        );
+        assert!(bad.is_err(), "unknown Input enum variant must fail contract");
+    }
+
+    #[test]
+    fn nickel_118_source_adt_validates_and_rejects_traversal_and_bad_hashes() {
+        let paths = test_stdlib_paths();
+        let valid = r#"
+        let crunch = import "lib.ncl" in
+        {
+          local_default = crunch.source.local { root = "crates/app" },
+          local_filtered = crunch.source.local {
+            root = ".",
+            include = ["src/**/*.rs", "Cargo.toml"],
+            exclude = ["target/**"],
+          },
+          git_sha1 = crunch.source.git {
+            url = "https://github.com/OnixResearch/mantle.git",
+            rev = "0123456789abcdef0123456789abcdef01234567",
+            hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=",
+          },
+          git_sha256 = crunch.source.git {
+            url = "https://github.com/OnixResearch/mantle.git",
+            rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            hash = "blake3-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=",
+          },
+          url_default = crunch.source.url {
+            url = "https://example.com/archive.tar.gz",
+            hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=",
+          },
+        }
+        "#;
+        evaluate_str(valid, &paths).expect("valid Source ADT values must evaluate");
+
+        let invalid_cases = [
+            ("traversal root", r#"crunch.source.local { root = "../escape" }"#),
+            ("nested traversal root", r#"crunch.source.local { root = "a/../b" }"#),
+            ("absolute root", r#"crunch.source.local { root = "/etc/passwd" }"#),
+            ("backslash root", r#"crunch.source.local { root = "a\\b" }"#),
+            ("traversal include", r#"crunch.source.local { root = "src", include = ["../secret/**"] }"#),
+            ("absolute exclude", r#"crunch.source.local { root = "src", exclude = ["/tmp/**"] }"#),
+            (
+                "mutable git rev",
+                r#"crunch.source.git { url = "https://example.com/r.git", rev = "main", hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=" }"#,
+            ),
+            ("bad hash", r#"crunch.source.url { url = "https://example.com/a.tar.gz", hash = "not-a-hash" }"#),
+            (
+                "url userinfo",
+                r#"crunch.source.url { url = "https://user:pass@example.com/a.tar.gz", hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=" }"#,
+            ),
+            (
+                "url secret query",
+                r#"crunch.source.url { url = "https://example.com/a.tar.gz?token=secret", hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=" }"#,
+            ),
+        ];
+
+        for (label, expr_body) in invalid_cases {
+            let full = format!(r#"let crunch = import "lib.ncl" in {expr_body}"#);
+            assert!(evaluate_str(&full, &paths).is_err(), "source.ncl must reject invalid case: {label}");
+        }
+    }
+
+    #[test]
+    fn nickel_118_helpers_from_enum_convert_and_reject_invalid_tags() {
+        let paths = test_stdlib_paths();
+        let valid = r#"
+        let crunch = import "lib.ncl" in
+        {
+          sys = crunch.system_to_string 'aarch64-linux,
+          algo = crunch.hash_algo_to_string 'blake3,
+          mode = crunch.hash_mode_to_string 'recursive,
+          addr = crunch.addressing_mode_to_string 'input-addressed,
+        }
+        "#;
+        let json = evaluate_str_to_json(valid, &paths).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["sys"], "aarch64-linux");
+        assert_eq!(parsed["algo"], "blake3");
+        assert_eq!(parsed["mode"], "recursive");
+        assert_eq!(parsed["addr"], "input-addressed");
+
+        let invalid = evaluate_str(r#"let crunch = import "lib.ncl" in crunch.system_to_string 'bogus"#, &paths);
+        assert!(invalid.is_err(), "system_to_string must reject unknown tag");
+    }
 }

@@ -18,6 +18,9 @@ use serde::ser::SerializeSeq;
 use crate::conversion_cache::ConversionCache;
 use crate::conversion_cache::InsertCaEntry;
 use crate::error::Error;
+use crate::symbolic_string::SYMBOLIC_INPUT_MARKER_PREFIX;
+use crate::symbolic_string::SymbolicInputResolution;
+use crate::symbolic_string::substitute_symbolic_input_markers;
 use crate::types::CrunchDerivation;
 use crate::types::FixedOutput;
 use crate::types::Input;
@@ -45,7 +48,12 @@ pub struct ResolvedDerivationRequest<'a> {
 
 type InputDerivationMap = BTreeMap<StorePath<String>, BTreeSet<String>>;
 type InputSourceSet = BTreeSet<StorePath<String>>;
-type ResolvedInputs = (InputDerivationMap, InputSourceSet, BTreeMap<String, PlanOutputBindingRecord>);
+type ResolvedInputs = (
+    InputDerivationMap,
+    InputSourceSet,
+    BTreeMap<String, PlanOutputBindingRecord>,
+    Vec<SymbolicInputResolution>,
+);
 #[derive(Serialize)]
 struct PlanOutputBindingRecord {
     name: String,
@@ -244,15 +252,56 @@ fn convert_inner(
     let store_dir = known_paths.store_dir().to_string();
 
     // 1. Resolve inputs (recursive for derivation deps).
-    let (input_derivations, input_sources, bindings) = resolve_inputs(&drv.inputs, known_paths, depth, &store_dir)?;
+    let (input_derivations, input_sources, bindings, symbolic_resolutions) =
+        resolve_inputs(&drv.inputs, known_paths, depth, &store_dir)?;
 
     // 2. Build the nix_compat::Derivation struct.
     let ca_hash = drv.fixed_output.as_ref().map(parse_fixed_output).transpose()?;
     let mut nix_drv = build_nix_derivation(drv, input_derivations, input_sources, ca_hash);
+    apply_symbolic_input_resolutions(drv, &mut nix_drv, &symbolic_resolutions)?;
     apply_plan_output_bindings(drv, &mut nix_drv, bindings)?;
 
     // 3. Finalize: compute HDM, output paths, drv path, register.
     finalize_and_register(drv, &mut nix_drv, known_paths, &store_dir)
+}
+
+fn default_symbolic_output_name(outputs: &[String]) -> Option<&str> {
+    if outputs.iter().any(|output| output == "out") {
+        Some("out")
+    } else if outputs.len() == 1 {
+        outputs.first().map(String::as_str)
+    } else {
+        None
+    }
+}
+
+/// Resolve the store path (for input-addressed / FOD derivations) or
+/// provisional path / placeholder (for content-addressed derivations) of a
+/// single output of an already-converted derivation.
+fn resolved_output_path_for_derivation(
+    drv_path: &StorePath<String>,
+    nix_drv: &Derivation,
+    output_name: &str,
+    store_dir: &str,
+) -> Result<String, Error> {
+    let Some(output) = nix_drv.outputs.get(output_name) else {
+        let available = nix_drv.outputs.keys().cloned().collect::<Vec<_>>().join(", ");
+        return Err(Error::InvalidOutputSelection {
+            drv_name: drv_path.to_absolute_path_with_prefix(store_dir),
+            output: output_name.to_string(),
+            available,
+        });
+    };
+    if let Some(path) = &output.path {
+        return Ok(path.to_absolute_path_with_prefix(store_dir));
+    }
+    if let Some(provisional) = nix_drv.environment.get(output_name)
+        && let Ok(text) = std::str::from_utf8(provisional.as_ref())
+        && !text.is_empty()
+    {
+        return Ok(text.to_string());
+    }
+    Ok(hash_placeholder(&format!("{}:{output_name}", drv_path.to_absolute_path_with_prefix(store_dir))))
 }
 
 /// Resolve all inputs: source paths are parsed, derivation inputs are
@@ -268,6 +317,7 @@ fn resolve_inputs(
     let mut input_derivations: InputDerivationMap = BTreeMap::new();
     let mut input_sources: InputSourceSet = BTreeSet::new();
     let mut bindings = BTreeMap::new();
+    let mut symbolic_resolutions = Vec::with_capacity(inputs.len());
 
     for input in inputs {
         match input {
@@ -276,7 +326,9 @@ fn resolve_inputs(
                     path_text: path_str,
                     store_dir,
                 })?;
+                let resolved_path = store_path.to_absolute_path_with_prefix(store_dir);
                 input_sources.insert(store_path);
+                symbolic_resolutions.push(SymbolicInputResolution::Path(resolved_path));
             }
             Input::DerivationFile(reference) => {
                 return Err(Error::UnresolvedDerivationFile {
@@ -296,7 +348,30 @@ fn resolve_inputs(
                         available: "<none>".to_string(),
                     });
                 }
-                input_derivations.entry(drv_path).or_default().extend(output_names);
+                let drv_abs = drv_path.to_absolute_path_with_prefix(store_dir);
+                input_derivations.entry(drv_path.clone()).or_default().extend(output_names);
+                let resolution = match known_paths.get_by_drv_path(&drv_abs) {
+                    Some(entry) => match default_symbolic_output_name(&reference.outputs) {
+                        Some(output_name) => match resolved_output_path_for_derivation(
+                            &drv_path,
+                            &entry.derivation,
+                            output_name,
+                            store_dir,
+                        ) {
+                            Ok(path) => SymbolicInputResolution::Path(path),
+                            Err(err) => SymbolicInputResolution::Unavailable(err.to_string()),
+                        },
+                        None => SymbolicInputResolution::Unavailable(format!(
+                            "resolved derivation '{}' has ambiguous outputs [{}] for symbolic substitution",
+                            drv_abs,
+                            reference.outputs.join(", ")
+                        )),
+                    },
+                    None => SymbolicInputResolution::Unavailable(format!(
+                        "resolved derivation '{drv_abs}' is not registered in conversion cache"
+                    )),
+                };
+                symbolic_resolutions.push(resolution);
             }
             Input::OutputSelection(output_ref) => {
                 // Validate the selected output exists.
@@ -307,10 +382,17 @@ fn resolve_inputs(
                         available: output_ref.drv.outputs.join(", "),
                     });
                 }
-                let (nested_drv_path, _nested_nix_drv) =
+                let (nested_drv_path, nested_nix_drv) =
                     convert_with_depth(&output_ref.drv, known_paths, depth.saturating_add(1))?;
+                let output_path = resolved_output_path_for_derivation(
+                    &nested_drv_path,
+                    &nested_nix_drv,
+                    &output_ref.output,
+                    store_dir,
+                )?;
                 // Coalesce: merge into existing entry if same drv appears twice.
                 input_derivations.entry(nested_drv_path).or_default().insert(output_ref.output.clone());
+                symbolic_resolutions.push(SymbolicInputResolution::Path(output_path));
             }
             Input::PlanOutput(reference) => {
                 if bindings.len() >= MAX_PLAN_OUTPUT_REFERENCES {
@@ -319,19 +401,69 @@ fn resolve_inputs(
                     )));
                 }
                 let (producer_path, record) = resolve_plan_output_input(reference, known_paths, depth, store_dir)?;
+                let placeholder = record.placeholder.clone();
                 input_derivations.entry(producer_path).or_default().insert(reference.plan_output.clone());
                 bindings.insert(record.name.clone(), record);
+                symbolic_resolutions.push(SymbolicInputResolution::Path(placeholder));
             }
             Input::Derivation(nested_drv) => {
-                let (nested_drv_path, _nested_nix_drv) =
+                let (nested_drv_path, nested_nix_drv) =
                     convert_with_depth(nested_drv, known_paths, depth.saturating_add(1))?;
                 let output_names: BTreeSet<String> = nested_drv.outputs.iter().cloned().collect();
+                let resolution = match default_symbolic_output_name(&nested_drv.outputs) {
+                    Some(output_name) => SymbolicInputResolution::Path(resolved_output_path_for_derivation(
+                        &nested_drv_path,
+                        &nested_nix_drv,
+                        output_name,
+                        store_dir,
+                    )?),
+                    None => SymbolicInputResolution::Unavailable(format!(
+                        "derivation '{}' has no default 'out' output (available: {}); select an explicit output",
+                        nested_drv.name,
+                        nested_drv.outputs.join(", ")
+                    )),
+                };
                 input_derivations.entry(nested_drv_path).or_default().extend(output_names);
+                symbolic_resolutions.push(resolution);
             }
         }
     }
 
-    Ok((input_derivations, input_sources, bindings))
+    debug_assert_eq!(symbolic_resolutions.len(), inputs.len());
+    Ok((input_derivations, input_sources, bindings, symbolic_resolutions))
+}
+
+fn apply_symbolic_input_resolutions(
+    drv: &CrunchDerivation,
+    nix_drv: &mut Derivation,
+    resolutions: &[SymbolicInputResolution],
+) -> Result<(), Error> {
+    for (key, value) in &drv.env {
+        if value.contains(SYMBOLIC_INPUT_MARKER_PREFIX)
+            && (matches!(key.as_str(), "system" | "builder" | "name" | "outputs") || drv.outputs.contains(key))
+        {
+            return Err(Error::InvalidSymbolicString(format!(
+                "symbolic string reference in overwritten environment key '{key}'"
+            )));
+        }
+    }
+    if nix_drv.builder.contains(SYMBOLIC_INPUT_MARKER_PREFIX) {
+        nix_drv.builder = substitute_symbolic_input_markers(&nix_drv.builder, resolutions)?;
+        nix_drv.environment.insert("builder".to_string(), nix_drv.builder.as_bytes().into());
+    }
+    for argument in &mut nix_drv.arguments {
+        if argument.contains(SYMBOLIC_INPUT_MARKER_PREFIX) {
+            *argument = substitute_symbolic_input_markers(argument, resolutions)?;
+        }
+    }
+    for value in nix_drv.environment.values_mut() {
+        if let Ok(text) = std::str::from_utf8(value.as_ref())
+            && text.contains(SYMBOLIC_INPUT_MARKER_PREFIX)
+        {
+            *value = substitute_symbolic_input_markers(text, resolutions)?.into_bytes().into();
+        }
+    }
+    Ok(())
 }
 
 /// Convert the inline producer and build the canonical request record for
@@ -418,6 +550,10 @@ fn apply_plan_output_bindings(
         }
     }
     // Output placeholders are computed by existing finalization after marker substitution.
+    if nix_drv.builder.contains(PLAN_OUTPUT_MARKER) {
+        nix_drv.builder = substitute_plan_output_markers(&nix_drv.builder, &bindings)?;
+        nix_drv.environment.insert("builder".to_string(), nix_drv.builder.as_bytes().into());
+    }
     for argument in &mut nix_drv.arguments {
         if argument.contains(PLAN_OUTPUT_MARKER) {
             *argument = substitute_plan_output_markers(argument, &bindings)?;

@@ -43,6 +43,7 @@ const STDLIB_FILES: &[(&str, &str)] = &[
     ("project.ncl", include_str!("../../../lib/project.ncl")),
     ("project_outputs.ncl", include_str!("../../../lib/project_outputs.ncl")),
     ("seed.ncl", include_str!("../../../lib/seed.ncl")),
+    ("source.ncl", include_str!("../../../lib/source.ncl")),
     ("remote-builders.ncl", include_str!("../../../lib/remote-builders.ncl")),
     ("wasm_component.ncl", include_str!("../../../lib/wasm_component.ncl")),
     ("scheduling.ncl", include_str!("../../../lib/scheduling.ncl")),
@@ -256,6 +257,7 @@ mod tests {
         let expr = crate::evaluate_str(r#"let lib = import "lib.ncl" in "ok""#, &import_paths).unwrap();
         assert_eq!(expr.as_str(), Some("ok"));
         assert!(dir.path().join("fetch.ncl").exists());
+        assert!(dir.path().join("source.ncl").exists());
         assert!(dir.path().join("kernelscript_experiment.ncl").exists());
         assert!(dir.path().join("oci_registry_trust.ncl").exists());
         assert!(dir.path().join("android/sources.ncl").exists());

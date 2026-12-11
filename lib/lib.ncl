@@ -7,6 +7,7 @@ let { FixedOutput } = import "fixed_output.ncl" in
 let FixedOutputContract = FixedOutput in
 let helpers = import "helpers.ncl" in
 let fetch = import "fetch.ncl" in
+let source_mod = import "source.ncl" in
 let offline_cargo = import "offline_cargo.ncl" in
 let wasm_component = import "wasm_component.ncl" in
 let kernelscript_experiment = import "kernelscript_experiment.ncl" in
@@ -27,17 +28,23 @@ let pnpm = import "pnpm.ncl" in
   StorePath = contracts.StorePath,
   Name = contracts.Name,
 
-  # Enum contracts
+  # Enum and input/symbolic-string contracts
   System = contracts.System,
   HashAlgo = contracts.HashAlgo,
   HashMode = contracts.HashMode,
   Sandbox = contracts.Sandbox,
   Input = contracts.Input,
+  SymbolicOrString = contracts.SymbolicOrString,
+
+  # Typed Source ADT and constructors
+  Source = source_mod.Source,
+  source = source_mod,
 
   # Conversion helpers
   system_to_string = helpers.system_to_string,
   hash_algo_to_string = helpers.hash_algo_to_string,
   hash_mode_to_string = helpers.hash_mode_to_string,
+  addressing_mode_to_string = helpers.addressing_mode_to_string,
 
   # Fetchers
   fetchurl = fetch.fetchurl,

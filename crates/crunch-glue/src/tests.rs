@@ -826,3 +826,197 @@ fn json_with_extra_mkderivation_fields_deserializes() {
     assert!(!nix_drv.environment.contains_key("meta"));
     assert!(!nix_drv.environment.contains_key("passthru"));
 }
+
+#[test]
+fn symbolic_string_in_builder_args_env_auto_registers_and_substitutes_ia_and_ca_paths() {
+    let json = r#"{
+        "name": "consumer",
+        "addressing_mode": "input-addressed",
+        "builder": {
+            "tag": "SymbolicString",
+            "prefix": "drv",
+            "fragments": [
+                {
+                    "name": "tool",
+                    "builder": "/bin/sh",
+                    "addressing_mode": "input-addressed"
+                },
+                "/bin/tool"
+            ]
+        },
+        "args": [
+            {
+                "tag": "SymbolicString",
+                "prefix": "drv",
+                "fragments": [
+                    "--with-lib=",
+                    {
+                        "drv": {
+                            "name": "libfoo",
+                            "builder": "/bin/sh",
+                            "outputs": ["out", "dev"],
+                            "addressing_mode": "input-addressed"
+                        },
+                        "output": "dev"
+                    },
+                    "/include"
+                ]
+            },
+            {
+                "tag": "SymbolicString",
+                "prefix": "drv",
+                "fragments": [
+                    "--ca=",
+                    {
+                        "name": "ca-dep",
+                        "builder": "/bin/sh",
+                        "addressing_mode": "content-addressed"
+                    }
+                ]
+            }
+        ],
+        "env": {
+            "SRC_ROOT": {
+                "tag": "SymbolicString",
+                "prefix": "drv",
+                "fragments": [
+                    { "StorePath": "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-seed" },
+                    "/share"
+                ]
+            }
+        }
+    }"#;
+
+    let drv: CrunchDerivation = serde_json::from_str(json).expect("symbolic derivation must deserialize");
+    let mut cache = ConversionCache::new("/mantle/store");
+    let (_drv_path, nix_drv) = convert(&drv, &mut cache).expect("symbolic derivation must convert");
+
+    // Verify exact store paths computed for each dependency.
+    let tool = minimal_drv("tool", "/bin/sh");
+    let mut check_cache = ConversionCache::new("/mantle/store");
+    let (tool_drv_path, tool_nix) = convert(&tool, &mut check_cache).unwrap();
+    let tool_out = tool_nix.outputs["out"].path.as_ref().unwrap().to_absolute_path_with_prefix("/mantle/store");
+
+    let mut libfoo = minimal_drv("libfoo", "/bin/sh");
+    libfoo.outputs = vec!["out".to_string(), "dev".to_string()];
+    let (libfoo_drv_path, libfoo_nix) = convert(&libfoo, &mut check_cache).unwrap();
+    let libfoo_dev = libfoo_nix.outputs["dev"].path.as_ref().unwrap().to_absolute_path_with_prefix("/mantle/store");
+
+    let mut ca_dep = minimal_drv("ca-dep", "/bin/sh");
+    ca_dep.addressing_mode = "content-addressed".to_string();
+    let (ca_drv_path, ca_nix) = convert(&ca_dep, &mut check_cache).unwrap();
+    let ca_provisional = std::str::from_utf8(ca_nix.environment["out"].as_ref()).unwrap().to_string();
+
+    assert_eq!(nix_drv.builder, format!("{tool_out}/bin/tool"));
+    assert_eq!(nix_drv.environment["builder"], format!("{tool_out}/bin/tool"));
+    assert_eq!(nix_drv.arguments, vec![
+        format!("--with-lib={libfoo_dev}/include"),
+        format!("--ca={ca_provisional}")
+    ]);
+    assert_eq!(nix_drv.environment["SRC_ROOT"], "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-seed/share");
+
+    // Zero manual inputs duplication: all 3 derivations + 1 source auto-registered!
+    assert_eq!(nix_drv.input_derivations.len(), 3);
+    assert_eq!(nix_drv.input_derivations[&tool_drv_path].iter().map(String::as_str).collect::<Vec<_>>(), vec![
+        "out"
+    ]);
+    assert_eq!(nix_drv.input_derivations[&libfoo_drv_path].iter().map(String::as_str).collect::<Vec<_>>(), vec![
+        "dev"
+    ]);
+    assert_eq!(nix_drv.input_derivations[&ca_drv_path].iter().map(String::as_str).collect::<Vec<_>>(), vec!["out"]);
+    assert_eq!(nix_drv.input_sources.len(), 1);
+
+    // Lowered CrunchDerivation round-trips cleanly through JSON for remote dispatch.
+    let roundtrip_json = serde_json::to_string(&drv).unwrap();
+    let roundtrip: CrunchDerivation = serde_json::from_str(&roundtrip_json).unwrap();
+    let mut rt_cache = ConversionCache::new("/mantle/store");
+    let (_, rt_nix) = convert(&roundtrip, &mut rt_cache).unwrap();
+    assert_eq!(rt_nix, nix_drv);
+}
+
+#[test]
+fn symbolic_string_with_plan_output_auto_registers_binding_and_deduplicates() {
+    let producer = plan_producer();
+    let reference = plan_reference("app");
+    let json = serde_json::json!({
+        "name": "sym-plan-consumer",
+        "builder": "/bin/sh",
+        "addressing_mode": "input-addressed",
+        "args": [{
+            "tag": "SymbolicString",
+            "prefix": "drv",
+            "fragments": [
+                "run ",
+                { "PlanOutput": serde_json::to_value(&reference).unwrap() },
+                "/bin/app"
+            ]
+        }],
+        "env": {
+            "APP_BIN": {
+                "tag": "SymbolicString",
+                "prefix": "drv",
+                "fragments": [
+                    { "PlanOutput": serde_json::to_value(&reference).unwrap() },
+                    "/bin/app"
+                ]
+            }
+        }
+    });
+    let drv: CrunchDerivation = serde_json::from_value(json).unwrap();
+    let mut cache = ConversionCache::default();
+    let (_, converted) = convert(&drv, &mut cache).unwrap();
+
+    let placeholder = nix_compat::store_path::hash_placeholder("mantle-plan-output:app");
+    assert_eq!(converted.arguments, vec![format!("run {placeholder}/bin/app")]);
+    assert_eq!(converted.environment["APP_BIN"], format!("{placeholder}/bin/app"));
+    let records: serde_json::Value =
+        serde_json::from_slice(converted.environment[PLAN_OUTPUT_BINDINGS_ENV_KEY].as_ref()).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 1);
+    assert_eq!(records[0]["name"], "app");
+    assert_eq!(records[0]["plan_output"], "plan");
+    let (prod_path, _) = convert(&producer, &mut ConversionCache::default()).unwrap();
+    assert_eq!(converted.input_derivations[&prod_path].iter().map(String::as_str).collect::<Vec<_>>(), vec!["plan"]);
+}
+
+#[test]
+fn adt_tagged_input_json_variants_deserialize_and_reject_mixed_keys() {
+    let store: Input =
+        serde_json::from_str(r#"{"StorePath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash"}"#).unwrap();
+    assert!(matches!(store, Input::Source(p) if p.ends_with("-bash")));
+
+    let drv: Input = serde_json::from_str(r#"{"Drv":{"name":"dep","builder":"/bin/sh"}}"#).unwrap();
+    assert!(matches!(drv, Input::Derivation(d) if d.name == "dep"));
+
+    let file: Input = serde_json::from_str(r#"{"DrvFile":{"derivation_file":"dep.ncl","output":"dev"}}"#).unwrap();
+    assert!(matches!(file, Input::DerivationFile(f) if f.path == "dep.ncl" && f.output.as_deref() == Some("dev")));
+
+    let output: Input =
+        serde_json::from_str(r#"{"Output":{"drv":{"name":"dep","builder":"/bin/sh"},"output":"dev"}}"#).unwrap();
+    assert!(matches!(output, Input::OutputSelection(o) if o.output == "dev"));
+
+    let mixed = serde_json::from_str::<Input>(
+        r#"{"StorePath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash","extra":true}"#,
+    );
+    assert!(mixed.is_err(), "mixed keys in tagged Input ADT must fail");
+}
+
+#[test]
+fn symbolic_string_marker_in_overwritten_env_key_is_rejected() {
+    let json = r#"{
+        "name": "bad-env",
+        "builder": "/bin/sh",
+        "addressing_mode": "input-addressed",
+        "env": {
+            "out": {
+                "tag": "SymbolicString",
+                "prefix": "drv",
+                "fragments": [
+                    { "name": "dep", "builder": "/bin/sh", "addressing_mode": "input-addressed" }
+                ]
+            }
+        }
+    }"#;
+    let drv: CrunchDerivation = serde_json::from_str(json).unwrap();
+    let err = convert(&drv, &mut ConversionCache::default()).unwrap_err().to_string();
+    assert!(err.contains("overwritten environment key"), "unexpected error: {err}");
+}

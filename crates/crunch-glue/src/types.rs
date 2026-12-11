@@ -11,11 +11,15 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use serde::de;
+use serde::de::EnumAccess;
 use serde::de::MapAccess;
+use serde::de::VariantAccess;
 use serde::de::Visitor;
 use serde::de::value::MapAccessDeserializer;
 
 use crate::nickel_string::NickelString;
+use crate::symbolic_string::StringOrSymbolic;
+use crate::symbolic_string::lower_string_or_symbolic;
 
 pub const WORKSPACE_POLICY_ENV: &str = "__MANTLE_STATEFUL_WORKSPACE_POLICY";
 pub const FINISH_GATES_POLICY_ENV: &str = "__MANTLE_DERIVATION_FINISH_GATES";
@@ -203,18 +207,45 @@ struct FinishDlopen {
 #[derive(Deserialize)]
 struct RawCrunchDerivation {
     name: String,
-    builder: String,
+    builder: StringOrSymbolic,
     system: Option<NickelString>,
-    args: Option<Vec<String>>,
+    args: Option<Vec<StringOrSymbolic>>,
     outputs: Option<Vec<String>>,
     dynamic_plan_outputs: Option<Vec<String>>,
-    env: Option<HashMap<String, String>>,
+    env: Option<HashMap<String, StringOrSymbolic>>,
     inputs: Option<Vec<Input>>,
     fixed_output: Option<FixedOutput>,
     addressing_mode: Option<NickelString>,
     provenance: Option<Claims>,
     workspace: Option<WorkspaceConfig>,
     finish_gates: Option<FinishGates>,
+}
+
+fn lower_symbolic_env(
+    raw_env: Option<HashMap<String, StringOrSymbolic>>,
+    inputs: &mut Vec<Input>,
+) -> Result<HashMap<String, String>, String> {
+    let mut entries: Vec<(String, StringOrSymbolic)> = raw_env.unwrap_or_default().into_iter().collect();
+    // Sort keys so appended symbolic-input indices are deterministic.
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut env = HashMap::with_capacity(entries.len());
+    for (key, value) in entries {
+        let lowered = lower_string_or_symbolic(value, inputs)?;
+        env.insert(key, lowered);
+    }
+    Ok(env)
+}
+
+fn lower_symbolic_args(
+    raw_args: Option<Vec<StringOrSymbolic>>,
+    inputs: &mut Vec<Input>,
+) -> Result<Vec<String>, String> {
+    let raw_args = raw_args.unwrap_or_default();
+    let mut args = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        args.push(lower_string_or_symbolic(arg, inputs)?);
+    }
+    Ok(args)
 }
 
 impl<'de> Deserialize<'de> for CrunchDerivation {
@@ -224,8 +255,11 @@ impl<'de> Deserialize<'de> for CrunchDerivation {
         let outputs = raw.outputs.unwrap_or_else(default_outputs);
         let dynamic_plan_outputs = raw.dynamic_plan_outputs.unwrap_or_else(Vec::new);
         validate_dynamic_plan_outputs(&outputs, &dynamic_plan_outputs).map_err(de::Error::custom)?;
-        validate_plan_output_inputs(raw.inputs.as_deref().unwrap_or(&[])).map_err(de::Error::custom)?;
-        let mut env = raw.env.unwrap_or_else(HashMap::new);
+        let mut inputs = raw.inputs.unwrap_or_else(Vec::new);
+        let builder = lower_string_or_symbolic(raw.builder, &mut inputs).map_err(de::Error::custom)?;
+        let args = lower_symbolic_args(raw.args, &mut inputs).map_err(de::Error::custom)?;
+        let mut env = lower_symbolic_env(raw.env, &mut inputs).map_err(de::Error::custom)?;
+        validate_plan_output_inputs(&inputs).map_err(de::Error::custom)?;
         if env.contains_key(PLAN_OUTPUT_BINDINGS_ENV_KEY) {
             return Err(de::Error::custom("reserved plan-output bindings environment key is set"));
         }
@@ -246,13 +280,13 @@ impl<'de> Deserialize<'de> for CrunchDerivation {
         }
         Ok(Self {
             name: raw.name,
-            builder: raw.builder,
+            builder,
             system: raw.system.map(|value| value.0).unwrap_or_else(default_system),
-            args: raw.args.unwrap_or_else(Vec::new),
+            args,
             outputs,
             dynamic_plan_outputs,
             env,
-            inputs: raw.inputs.unwrap_or_else(Vec::new),
+            inputs,
             fixed_output: raw.fixed_output,
             addressing_mode: raw.addressing_mode.map(|value| value.0).unwrap_or_else(default_addressing_mode),
             provenance: raw.provenance,
@@ -309,6 +343,12 @@ pub enum Input {
 
 #[derive(Debug, Clone)]
 struct RawInputRecord {
+    adt_store_path: Option<String>,
+    adt_drv: Option<CrunchDerivation>,
+    adt_drv_file: Option<DerivationFileRef>,
+    adt_output: Option<OutputRef>,
+    adt_plan_output: Option<PlanOutputRef>,
+    field_count: usize,
     producer: Option<CrunchDerivation>,
     plan_output: Option<String>,
     root: Option<String>,
@@ -332,6 +372,12 @@ struct RawInputRecord {
 
 #[derive(Default)]
 struct RawInputRecordFields {
+    adt_store_path: Option<String>,
+    adt_drv: Option<CrunchDerivation>,
+    adt_drv_file: Option<DerivationFileRef>,
+    adt_output: Option<OutputRef>,
+    adt_plan_output: Option<PlanOutputRef>,
+    field_count: usize,
     producer: Option<CrunchDerivation>,
     plan_output: Option<String>,
     root: Option<String>,
@@ -341,12 +387,12 @@ struct RawInputRecordFields {
     drv: Option<CrunchDerivation>,
     output: Option<String>,
     name: Option<String>,
-    builder: Option<String>,
+    builder: Option<StringOrSymbolic>,
     system: Option<NickelString>,
-    args: Option<Vec<String>>,
+    args: Option<Vec<StringOrSymbolic>>,
     outputs: Option<Vec<String>>,
     dynamic_plan_outputs: Option<Vec<String>>,
-    env: Option<HashMap<String, String>>,
+    env: Option<HashMap<String, StringOrSymbolic>>,
     inputs: Option<Vec<Input>>,
     fixed_output: Option<FixedOutput>,
     addressing_mode: Option<NickelString>,
@@ -358,6 +404,16 @@ struct RawInputRecordFields {
 #[derive(Deserialize)]
 #[serde(field_identifier, rename_all = "snake_case")]
 enum InputField {
+    #[serde(rename = "StorePath")]
+    AdtStorePath,
+    #[serde(rename = "Drv")]
+    AdtDrv,
+    #[serde(rename = "DrvFile")]
+    AdtDrvFile,
+    #[serde(rename = "Output")]
+    AdtOutput,
+    #[serde(rename = "PlanOutput")]
+    AdtPlanOutput,
     Producer,
     PlanOutput,
     Root,
@@ -402,6 +458,7 @@ impl<'de> Deserialize<'de> for RawInputRecordFields {
                             return Err(de::Error::duplicate_field(stringify!($field)));
                         }
                         seen |= bit;
+                        fields.field_count += 1;
                         fields.$field = map.next_value()?;
                     }};
                 }
@@ -425,7 +482,13 @@ impl<'de> Deserialize<'de> for RawInputRecordFields {
                         InputField::FixedOutput => read_field!(fixed_output, 15),
                         InputField::AddressingMode => read_field!(addressing_mode, 16),
                         InputField::Provenance => read_field!(provenance, 17),
+                        InputField::AdtStorePath => read_field!(adt_store_path, 18),
+                        InputField::AdtDrv => read_field!(adt_drv, 19),
+                        InputField::AdtDrvFile => read_field!(adt_drv_file, 20),
+                        InputField::AdtOutput => read_field!(adt_output, 21),
+                        InputField::AdtPlanOutput => read_field!(adt_plan_output, 22),
                         InputField::Unknown => {
+                            fields.field_count += 1;
                             fields.unknown_fields = true;
                             let _: de::IgnoredAny = map.next_value()?;
                         }
@@ -443,7 +506,12 @@ impl<'de> Deserialize<'de> for RawInputRecord {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
         let raw = RawInputRecordFields::deserialize(deserializer)?;
-        let has_forbidden_plan_fields = raw.derivation_file.is_some()
+        let has_forbidden_plan_fields = raw.adt_store_path.is_some()
+            || raw.adt_drv.is_some()
+            || raw.adt_drv_file.is_some()
+            || raw.adt_output.is_some()
+            || raw.adt_plan_output.is_some()
+            || raw.derivation_file.is_some()
             || raw.drv.is_some()
             || raw.output.is_some()
             || raw.builder.is_some()
@@ -460,7 +528,22 @@ impl<'de> Deserialize<'de> for RawInputRecord {
         let outputs = raw.outputs.unwrap_or_else(default_outputs);
         let dynamic_plan_outputs = raw.dynamic_plan_outputs.unwrap_or_else(Vec::new);
         validate_dynamic_plan_outputs(&outputs, &dynamic_plan_outputs).map_err(de::Error::custom)?;
+        let mut inputs = raw.inputs.unwrap_or_else(Vec::new);
+        let builder = raw
+            .builder
+            .map(|value| lower_string_or_symbolic(value, &mut inputs))
+            .transpose()
+            .map_err(de::Error::custom)?;
+        let args = lower_symbolic_args(raw.args, &mut inputs).map_err(de::Error::custom)?;
+        let env = lower_symbolic_env(raw.env, &mut inputs).map_err(de::Error::custom)?;
+        validate_plan_output_inputs(&inputs).map_err(de::Error::custom)?;
         Ok(Self {
+            adt_store_path: raw.adt_store_path,
+            adt_drv: raw.adt_drv,
+            adt_drv_file: raw.adt_drv_file,
+            adt_output: raw.adt_output,
+            adt_plan_output: raw.adt_plan_output,
+            field_count: raw.field_count,
             producer: raw.producer,
             plan_output: raw.plan_output,
             root: raw.root,
@@ -470,13 +553,13 @@ impl<'de> Deserialize<'de> for RawInputRecord {
             drv: raw.drv,
             output: raw.output,
             name: raw.name,
-            builder: raw.builder,
+            builder,
             system: raw.system.map(|value| value.0).unwrap_or_else(default_system),
-            args: raw.args.unwrap_or_else(Vec::new),
+            args,
             outputs,
             dynamic_plan_outputs,
-            env: raw.env.unwrap_or_else(HashMap::new),
-            inputs: raw.inputs.unwrap_or_else(Vec::new),
+            env,
+            inputs,
             fixed_output: raw.fixed_output,
             addressing_mode: raw.addressing_mode.map(|value| value.0).unwrap_or_else(default_addressing_mode),
             provenance: raw.provenance,
@@ -485,6 +568,37 @@ impl<'de> Deserialize<'de> for RawInputRecord {
 }
 
 impl RawInputRecord {
+    fn has_adt_fields(&self) -> bool {
+        self.adt_store_path.is_some()
+            || self.adt_drv.is_some()
+            || self.adt_drv_file.is_some()
+            || self.adt_output.is_some()
+            || self.adt_plan_output.is_some()
+    }
+
+    fn into_adt_input<E: de::Error>(self) -> Result<Input, E> {
+        if self.field_count != 1 {
+            return Err(E::custom("tagged Input ADT object must contain exactly one variant key"));
+        }
+        if let Some(path) = self.adt_store_path {
+            return Ok(Input::Source(path));
+        }
+        if let Some(drv) = self.adt_drv {
+            return Ok(Input::Derivation(Box::new(drv)));
+        }
+        if let Some(file) = self.adt_drv_file {
+            return Ok(Input::DerivationFile(file));
+        }
+        if let Some(output_ref) = self.adt_output {
+            return Ok(Input::OutputSelection(Box::new(output_ref)));
+        }
+        if let Some(plan_ref) = self.adt_plan_output {
+            validate_plan_output_ref(&plan_ref).map_err(E::custom)?;
+            return Ok(Input::PlanOutput(Box::new(plan_ref)));
+        }
+        Err(E::custom("empty tagged Input ADT object"))
+    }
+
     fn has_plan_output_fields(&self) -> bool {
         let present = [
             self.producer.is_some(),
@@ -544,6 +658,9 @@ impl RawInputRecord {
     }
 
     fn into_input<E: de::Error>(self) -> Result<Input, E> {
+        if self.has_adt_fields() {
+            return self.into_adt_input();
+        }
         if self.has_plan_output_fields() {
             return self.into_plan_output();
         }
@@ -564,13 +681,46 @@ impl RawInputRecord {
     }
 }
 
+/// Deserialize a Nickel 1.18 enum-variant `Input` ADT (`'StorePath`, `'Drv`,
+/// `'DrvFile`, `'Output`, `'PlanOutput`).
+pub(crate) fn deserialize_input_enum<'de, A>(data: A) -> Result<Input, A::Error>
+where A: EnumAccess<'de> {
+    let (tag, variant): (String, _) = data.variant()?;
+    match tag.as_str() {
+        "StorePath" => {
+            let path: String = variant.newtype_variant()?;
+            Ok(Input::Source(path))
+        }
+        "Drv" => {
+            let drv: CrunchDerivation = variant.newtype_variant()?;
+            Ok(Input::Derivation(Box::new(drv)))
+        }
+        "DrvFile" => {
+            let reference: DerivationFileRef = variant.newtype_variant()?;
+            Ok(Input::DerivationFile(reference))
+        }
+        "Output" => {
+            let output_ref: OutputRef = variant.newtype_variant()?;
+            Ok(Input::OutputSelection(Box::new(output_ref)))
+        }
+        "PlanOutput" => {
+            let reference: PlanOutputRef = variant.newtype_variant()?;
+            validate_plan_output_ref(&reference).map_err(de::Error::custom)?;
+            Ok(Input::PlanOutput(Box::new(reference)))
+        }
+        other => Err(de::Error::custom(format!(
+            "unknown input enum variant '{other}'; expected StorePath, Drv, DrvFile, Output, or PlanOutput"
+        ))),
+    }
+}
+
 struct InputVisitor;
 
 impl<'de> Visitor<'de> for InputVisitor {
     type Value = Input;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("string source path, derivation-file record, output selection record, plan-output record, or derivation record")
+        formatter.write_str("string source path, Input enum variant, derivation-file record, output selection record, plan-output record, or derivation record")
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Input, E> {
@@ -579,6 +729,11 @@ impl<'de> Visitor<'de> for InputVisitor {
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Input, E> {
         Ok(Input::Source(value))
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Input, A::Error>
+    where A: EnumAccess<'de> {
+        deserialize_input_enum(data)
     }
 
     fn visit_map<A>(self, map: A) -> Result<Input, A::Error>

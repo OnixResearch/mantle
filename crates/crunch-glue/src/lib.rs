@@ -4,6 +4,8 @@
 //! The pipeline: `Expr::to_serde::<CrunchDerivation>()` -> `convert()` ->
 //! `(StorePath, nix_compat::Derivation)`.
 
+#![forbid(unsafe_code)]
+
 // The current Cairn profile scans `crates/`, while Mantle's CLI shell is in
 // `src/`. These markers link to the implementation modules there until the
 // repository profile also scans that shell.
@@ -17,6 +19,7 @@ mod conversion_cache;
 mod convert;
 mod error;
 pub mod nickel_string;
+pub mod symbolic_string;
 mod types;
 
 pub use conversion_cache::ConversionCache;
@@ -26,6 +29,10 @@ pub use convert::ResolvedDerivationRequest;
 pub use convert::convert;
 pub use convert::resolve_derivation_registration;
 pub use error::Error;
+pub use symbolic_string::MAX_SYMBOLIC_FRAGMENTS;
+pub use symbolic_string::StringOrSymbolic;
+pub use symbolic_string::SymbolicFragment;
+pub use symbolic_string::SymbolicString;
 pub use types::*;
 
 #[cfg(test)]
