@@ -26,6 +26,7 @@ cranelift-native = { version = "0.116", optional = true }
 
 [dev-dependencies]
 crunch-glue = { path = "../crunch-glue" }
+crunch-source-core = { path = "../crunch-source-core" }
 tempfile = "3"
 
 [[example]]

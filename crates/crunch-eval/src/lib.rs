@@ -1523,6 +1523,210 @@ let Derivation = import "derivation.ncl" in
     }
 
     #[test]
+    fn nickel_118_source_adt_local_eval_to_source_core_observation() {
+        let paths = test_stdlib_paths();
+        let source = r#"
+        let lib = import "lib.ncl" in
+        lib.source.local {
+          root = "src",
+          include = ["**/*.rs"],
+          exclude = ["target/**"],
+        }
+        "#;
+
+        let expr = evaluate_str(source, &paths).expect("lib.source.local must evaluate");
+        let adt: crunch_glue::SourceAdt =
+            expr.to_serde().expect("Expr::to_serde must deserialize 'Local SourceAdt directly");
+        assert_eq!(adt, crunch_glue::SourceAdt::Local {
+            root: "src".to_string(),
+            include: vec!["**/*.rs".to_string()],
+            exclude: vec!["target/**".to_string()],
+        });
+
+        let request = adt.to_observation_request().expect("SourceAdt::Local must lower to SourceObservationRequest");
+        assert_eq!(request.kind, crunch_source_core::SourceKind::LocalLogical);
+        assert_eq!(request.locator, crunch_source_core::LocatorClass::LocalLogical {
+            path: "src".to_string()
+        });
+        assert_eq!(request.projection.as_string(), "src");
+
+        let admission = crunch_source_core::admit_source_observation(
+            &request,
+            &crunch_source_core::LocatorBoundaryPolicy::default(),
+        );
+        let observation = admission.observation.expect("local SourceObservationRequest must admit");
+        assert_eq!(observation.kind, crunch_source_core::SourceKind::LocalLogical);
+        assert!(adt.to_fixed_output_derivation(None).expect("valid local FOD query").is_none());
+    }
+
+    #[test]
+    fn nickel_118_source_adt_git_eval_to_observation_and_fod() {
+        let paths = test_stdlib_paths();
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=";
+        let source = format!(
+            r#"
+            let lib = import "lib.ncl" in
+            lib.source.git {{
+              url = "https://example.com/repo.git",
+              rev = "{rev}",
+              hash = "{hash}",
+            }}
+            "#
+        );
+
+        let expr = evaluate_str(&source, &paths).expect("lib.source.git must evaluate");
+        let adt: crunch_glue::SourceAdt =
+            expr.to_serde().expect("Expr::to_serde must deserialize 'Git SourceAdt directly");
+        assert_eq!(adt, crunch_glue::SourceAdt::Git {
+            url: "https://example.com/repo.git".to_string(),
+            rev: rev.to_string(),
+            hash: hash.to_string(),
+        });
+
+        let request = adt.to_observation_request().expect("SourceAdt::Git must lower to SourceObservationRequest");
+        assert_eq!(request.kind, crunch_source_core::SourceKind::Git);
+        assert_eq!(request.locator, crunch_source_core::LocatorClass::GitRemote {
+            remote: "https://example.com/repo.git".to_string()
+        });
+        assert_eq!(request.git_object_format, Some(crunch_source_core::GitObjectFormat::Sha1));
+        assert_eq!(request.git_revision.as_deref(), Some(rev));
+
+        let admission = crunch_source_core::admit_source_observation(
+            &request,
+            &crunch_source_core::LocatorBoundaryPolicy::default(),
+        );
+        assert!(admission.observation.is_some(), "git SourceObservationRequest must admit");
+
+        let fod = adt
+            .to_fixed_output_derivation(None)
+            .expect("git FOD lowering succeeds")
+            .expect("git yields Some(CrunchDerivation)");
+        assert_eq!(fod.name, "repo");
+        assert_eq!(fod.builder, "builtin:fetchurl");
+        assert_eq!(fod.system, "builtin");
+        assert_eq!(fod.env.get("url").map(String::as_str), Some("https://example.com/repo.git"));
+        assert_eq!(fod.env.get("type").map(String::as_str), Some("git"));
+        assert_eq!(fod.env.get("rev").map(String::as_str), Some(rev));
+        assert_eq!(fod.fixed_output.as_ref().unwrap().algo, "sha256");
+        assert_eq!(fod.fixed_output.as_ref().unwrap().mode, "recursive");
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_drv_path, nix_drv) = crunch_glue::convert(&fod, &mut cache).expect("git FOD must convert");
+        assert!(nix_drv.outputs["out"].ca_hash.is_some());
+    }
+
+    #[test]
+    fn nickel_118_source_adt_url_eval_to_observation_and_fod() {
+        let paths = test_stdlib_paths();
+        let hash = "blake3-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=";
+        let source = format!(
+            r#"
+            let lib = import "lib.ncl" in
+            lib.source.url {{
+              url = "https://example.com/a.tar.gz",
+              hash = "{hash}",
+              unpack = true,
+            }}
+            "#
+        );
+
+        let expr = evaluate_str(&source, &paths).expect("lib.source.url must evaluate");
+        let adt: crunch_glue::SourceAdt =
+            expr.to_serde().expect("Expr::to_serde must deserialize 'Url SourceAdt directly");
+        assert_eq!(adt, crunch_glue::SourceAdt::Url {
+            url: "https://example.com/a.tar.gz".to_string(),
+            hash: hash.to_string(),
+            unpack: true,
+        });
+
+        let request = adt.to_observation_request().expect("SourceAdt::Url must lower to SourceObservationRequest");
+        assert_eq!(request.kind, crunch_source_core::SourceKind::FixedUrl);
+        assert_eq!(request.locator, crunch_source_core::LocatorClass::FixedUrl {
+            url: "https://example.com/a.tar.gz".to_string()
+        });
+        assert_eq!(request.snapshot_profile.name, crunch_glue::SOURCE_ADT_URL_UNPACKED_PROFILE);
+
+        let admission = crunch_source_core::admit_source_observation(
+            &request,
+            &crunch_source_core::LocatorBoundaryPolicy::default(),
+        );
+        assert!(admission.observation.is_some(), "url SourceObservationRequest must admit");
+
+        let fod = adt
+            .to_fixed_output_derivation(None)
+            .expect("url FOD lowering succeeds")
+            .expect("url yields Some(CrunchDerivation)");
+        assert_eq!(fod.name, "a");
+        assert_eq!(fod.builder, "builtin:fetchurl");
+        assert_eq!(fod.system, "x86_64-linux");
+        assert_eq!(fod.env.get("url").map(String::as_str), Some("https://example.com/a.tar.gz"));
+        assert_eq!(fod.env.get("unpack").map(String::as_str), Some("1"));
+        assert_eq!(fod.fixed_output.as_ref().unwrap().algo, "blake3");
+        assert_eq!(fod.fixed_output.as_ref().unwrap().mode, "recursive");
+
+        let mut cache = crunch_glue::ConversionCache::default();
+        let (_drv_path, nix_drv) = crunch_glue::convert(&fod, &mut cache).expect("url FOD must convert");
+        assert!(nix_drv.outputs["out"].ca_hash.is_some());
+    }
+
+    #[test]
+    fn nickel_118_source_adt_negative_controls_fail_closed_at_both_nickel_and_rust_boundaries() {
+        let paths = test_stdlib_paths();
+        let valid_hash = "sha256-Q3QXOoy+iN4VK2CflvRulYvPZXYgF0dO7FoF7CvWFTA=";
+
+        // Pairs of (label, contracted_nickel_expr, uncontracted_raw_variant_expr).
+        // Contracted expressions must fail during Nickel evaluation; uncontracted raw
+        // enum variants bypass Nickel contracts and must still fail closed at the Rust
+        // crunch-glue / crunch-source-core boundary.
+        let cases = [
+            (
+                "secret query param",
+                format!(
+                    r#"let lib = import "lib.ncl" in lib.source.url {{ url = "https://example.com/a.tar.gz?token=abc", hash = "{valid_hash}" }}"#
+                ),
+                format!(
+                    r#"'Url {{ url = "https://example.com/a.tar.gz?token=abc", hash = "{valid_hash}", unpack = false }}"#
+                ),
+            ),
+            (
+                "path traversal",
+                r#"let lib = import "lib.ncl" in lib.source.local { root = "../escape" }"#.to_string(),
+                r#"'Local { root = "../escape", include = ["**"], exclude = [] }"#.to_string(),
+            ),
+            (
+                "bad git rev",
+                format!(
+                    r#"let lib = import "lib.ncl" in lib.source.git {{ url = "https://example.com/repo.git", rev = "refs/heads/main", hash = "{valid_hash}" }}"#
+                ),
+                format!(
+                    r#"'Git {{ url = "https://example.com/repo.git", rev = "refs/heads/main", hash = "{valid_hash}" }}"#
+                ),
+            ),
+            (
+                "bad hash",
+                r#"let lib = import "lib.ncl" in lib.source.url { url = "https://example.com/a.tar.gz", hash = "not-a-hash" }"#.to_string(),
+                r#"'Url { url = "https://example.com/a.tar.gz", hash = "not-a-hash", unpack = false }"#.to_string(),
+            ),
+        ];
+
+        for (label, contracted, raw_variant) in cases {
+            assert!(evaluate_str(&contracted, &paths).is_err(), "Nickel contract must reject {label}");
+            let raw_expr = evaluate_str(&raw_variant, &paths)
+                .unwrap_or_else(|err| panic!("uncontracted raw variant for {label} should eval: {err}"));
+            let adt: crunch_glue::SourceAdt = raw_expr
+                .to_serde()
+                .unwrap_or_else(|err| panic!("raw variant for {label} should deserialize to SourceAdt: {err}"));
+            assert!(adt.validate().is_err(), "Rust validate() must reject {label}");
+            assert!(adt.to_observation_request().is_err(), "Rust to_observation_request() must reject {label}");
+            assert!(
+                adt.to_fixed_output_derivation(None).is_err(),
+                "Rust to_fixed_output_derivation() must reject {label}"
+            );
+        }
+    }
+
+    #[test]
     fn nickel_118_helpers_from_enum_convert_and_reject_invalid_tags() {
         let paths = test_stdlib_paths();
         let valid = r#"
