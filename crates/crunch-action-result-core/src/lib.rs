@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(not(kani), feature(register_tool))]
 #![register_tool(tigerstyle)]
 //! Pure bounded identity and admission planning for shared Mantle action results.
@@ -5,7 +6,16 @@
 //! This crate has no filesystem, network, clock, environment, CAS, or executor
 //! access. Shells supply verified facts; the core canonicalizes immutable
 //! records and decides whether strong reuse is admissible.
+pub mod early_cutoff;
 pub mod error;
+pub use early_cutoff::ABI_INTERFACE_DIGEST_DOMAIN;
+pub use early_cutoff::AbiInterfaceDigest;
+pub use early_cutoff::AbiInterfaceKind;
+pub use early_cutoff::DownstreamConsumerKind;
+pub use early_cutoff::EarlyCutoffDecision;
+pub use early_cutoff::UnitBuildDigests;
+pub use early_cutoff::evaluate_early_cutoff;
+pub use early_cutoff::evaluate_early_cutoff_raw;
 pub use error::ActionResultError;
 
 pub mod artifact_auth;
