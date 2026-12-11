@@ -158,6 +158,38 @@ fn force_embedded_stdlib_from_env() -> bool {
     }
 }
 
+/// Canonical BLAKE3 hex digest over all compile-time embedded stdlib files.
+pub fn embedded_stdlib_blake3() -> String {
+    assert!(!STDLIB_FILES.is_empty(), "embedded stdlib must not be empty");
+    let mut files: Vec<(&str, &str)> = STDLIB_FILES.to_vec();
+    files.sort_unstable_by_key(|(name, _)| *name);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle-embedded-stdlib-v1");
+    for (name, contents) in files {
+        let name_len = u64::try_from(name.len());
+        assert!(name_len.is_ok(), "embedded stdlib file name length must fit in u64");
+        if let Ok(name_len_bytes) = name_len {
+            hasher.update(&name_len_bytes.to_le_bytes());
+        }
+        hasher.update(name.as_bytes());
+
+        let content_len = u64::try_from(contents.len());
+        assert!(content_len.is_ok(), "embedded stdlib file content length must fit in u64");
+        if let Ok(content_len_bytes) = content_len {
+            hasher.update(&content_len_bytes.to_le_bytes());
+        }
+        hasher.update(contents.as_bytes());
+    }
+    let digest = hasher.finalize().to_hex().to_string();
+    debug_assert_eq!(digest.len(), 64, "BLAKE3 hex digest must be 64 characters");
+    digest
+}
+
+/// Returns whether `CRUNCH_FORCE_EMBEDDED_STDLIB` currently forces the embedded stdlib.
+pub fn is_embedded_stdlib_forced() -> bool {
+    force_embedded_stdlib_from_env()
+}
+
 /// Get the stdlib import path — tries source tree first, falls back to
 /// writing embedded files. Set `CRUNCH_FORCE_EMBEDDED_STDLIB=1` to force the
 /// embedded path even in a source checkout.
