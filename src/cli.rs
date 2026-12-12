@@ -755,6 +755,10 @@ pub(crate) enum Command {
         /// Discover and force all top-level roots through the bounded worker
         #[arg(long, requires = "budget_policy")]
         all_roots: bool,
+
+        /// Persistent content-addressed incremental evaluation cache directory
+        #[arg(long = "eval-cache-dir", conflicts_with = "budget_policy")]
+        eval_cache_dir: Option<PathBuf>,
     },
 
     /// Internal owned evaluator worker
@@ -4955,6 +4959,7 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
             budget_report,
             roots,
             all_roots,
+            eval_cache_dir,
         } => {
             command_input::admit_evaluation(&command_input::evaluation_command(file, roots))?;
             run_eval(EvalCommandInput {
@@ -4964,6 +4969,7 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
                 budget_report: budget_report.as_deref(),
                 roots,
                 is_all_roots: *all_roots,
+                eval_cache_dir: eval_cache_dir.as_deref(),
             })
         }
         Command::EvaluatorWorker => evaluator_budget::worker_main(),
@@ -5646,17 +5652,19 @@ struct EvalCommandInput<'a> {
     budget_report: Option<&'a Path>,
     roots: &'a [String],
     is_all_roots: bool,
+    eval_cache_dir: Option<&'a Path>,
 }
 
 fn run_eval(input: EvalCommandInput<'_>) -> Result<(), RunError> {
-    evaluation_cmd::run(
-        input.file,
-        input.import_paths,
-        input.budget_policy,
-        input.budget_report,
-        input.roots,
-        input.is_all_roots,
-    )
+    evaluation_cmd::run(&evaluation_cmd::EvalRunRequest {
+        file: input.file,
+        import_paths: input.import_paths,
+        budget_policy: input.budget_policy,
+        budget_report: input.budget_report,
+        roots: input.roots,
+        is_all_roots: input.is_all_roots,
+        eval_cache_dir: input.eval_cache_dir,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13765,5 +13773,74 @@ mod remote_import_evidence_tests {
         };
         let plan = remote_build::operation::plan(remote_build::operation::RemoteOperation::Build).unwrap();
         assert!(classify_remote_build_imports(&report, &plan, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod eval_cache_cli_tests {
+    use clap::Parser;
+
+    use super::*;
+
+    fn parse_eval_args(argv: &[&str]) -> Result<Args, clap::Error> {
+        let owned: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+        std::thread::Builder::new()
+            .stack_size(crate::command_input::test_support::CLI_PARSE_TEST_STACK_BYTES)
+            .spawn(move || Args::try_parse_from(owned))
+            .expect("spawn CLI parser test thread")
+            .join()
+            .expect("join CLI parser test thread")
+    }
+
+    #[test]
+    fn eval_without_cache_dir_parses_as_none() {
+        let args = parse_eval_args(&["mantle", "eval", "entry.ncl"]).expect("eval without cache dir must parse");
+        match args.command {
+            Command::Eval {
+                file, eval_cache_dir, ..
+            } => {
+                assert_eq!(file, PathBuf::from("entry.ncl"));
+                assert_eq!(eval_cache_dir, None);
+            }
+            other => panic!("expected Command::Eval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_with_cache_dir_parses_path() {
+        let args = parse_eval_args(&[
+            "mantle",
+            "eval",
+            "entry.ncl",
+            "--eval-cache-dir",
+            "/tmp/mantle-eval-cache",
+        ])
+        .expect("eval with --eval-cache-dir must parse");
+        match args.command {
+            Command::Eval {
+                file, eval_cache_dir, ..
+            } => {
+                assert_eq!(file, PathBuf::from("entry.ncl"));
+                assert_eq!(eval_cache_dir, Some(PathBuf::from("/tmp/mantle-eval-cache")));
+            }
+            other => panic!("expected Command::Eval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_cache_dir_conflicts_with_budget_policy_in_cli_parser() {
+        let err = parse_eval_args(&[
+            "mantle",
+            "eval",
+            "entry.ncl",
+            "--eval-cache-dir",
+            "/tmp/mantle-eval-cache",
+            "--budget-policy",
+            "policy.json",
+            "--budget-report",
+            "report.json",
+        ])
+        .expect_err("--eval-cache-dir and --budget-policy must conflict at CLI parse time");
+        assert!(err.to_string().contains("--eval-cache-dir"));
     }
 }

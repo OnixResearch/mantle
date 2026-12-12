@@ -19,6 +19,7 @@ mod manifest;
 mod model;
 mod negotiation;
 mod planner;
+pub mod store_transfer;
 #[allow(tigerstyle::no_recursion)] // tree-walking traversals bounded by castore node depth
 mod substitution;
 
@@ -72,6 +73,16 @@ pub use negotiation::chunk_profile_wire_v1;
 pub use negotiation::negotiate_protocol;
 pub use planner::PlanError;
 pub use planner::plan_transfer;
+pub use store_transfer::FastCdcStoreTransfer;
+pub use store_transfer::MAX_STORE_DELTA_PAYLOAD_BYTES;
+pub use store_transfer::StoreBlobDeltaPlanRequest;
+pub use store_transfer::StoreDeltaTransferEnvelope;
+pub use store_transfer::StoreDeltaTransferError;
+pub use store_transfer::StoreDeltaTransferRequest;
+pub use store_transfer::StoreDeltaTransferResult;
+pub use store_transfer::StoreDeltaTransferTelemetry;
+pub use store_transfer::apply_store_delta_transfer;
+pub use store_transfer::plan_store_delta_transfer;
 pub use substitution::ContentCatalog;
 pub use substitution::DeltaAcceptanceMode;
 pub use substitution::DeltaCandidateResponse;
