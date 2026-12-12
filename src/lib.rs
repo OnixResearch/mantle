@@ -197,6 +197,7 @@ mod cargo_profile;
     tigerstyle::unbounded_collection_growth
 )]
 mod cargo_profile_manifest;
+pub mod catalog_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(tigerstyle::unbounded_loop)]

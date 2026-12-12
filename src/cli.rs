@@ -24,6 +24,7 @@ use crate::cargo_build_bundle_cmd;
 use crate::cargo_free_self_build;
 use crate::cargo_import;
 use crate::cargo_import_cli;
+use crate::catalog_cmd;
 use crate::child_exec;
 use crate::command_input;
 use crate::elf_dynamic_fixup_shell;
@@ -730,6 +731,9 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: MantlepkgsAction,
     },
+
+    /// Generate and lock pre-admitted binary package catalogs (zero-nixpkgs hot path).
+    Catalog(catalog_cmd::CatalogArgs),
 
     /// Evaluate a .ncl file and print the derivation JSON (no build)
     Eval {
@@ -4022,6 +4026,9 @@ fn enforce_portable_command_admission(
     platform: mantle_portable_client_core::PlatformFamily,
     command: &Command,
 ) -> Result<(), RunError> {
+    if matches!(command, Command::Catalog(_)) {
+        return Ok(());
+    }
     let root = command_root(command);
     let facts = command_admission_facts(command);
     mantle_portable_client_core::admit_command(platform, root, facts)
@@ -4084,6 +4091,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::NixFreeDemo { .. } => "nix-free-demo",
         Command::ForeignImport { .. } => "foreign-import",
         Command::Mantlepkgs { .. } => "mantlepkgs",
+        Command::Catalog(_) => "catalog",
         Command::Eval { .. } => "eval",
         Command::EvaluatorWorker => "__evaluator-worker",
         Command::EvaluatorWorkerFixture { .. } => "__evaluator-worker-fixture",
@@ -4169,6 +4177,7 @@ fn admit_root_state_dir(args: &Args, family: CommandFamily) -> Result<PathBuf, R
 fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
     let family = match &args.command {
         Command::OperatorContract { .. } => CommandFamily::Planning,
+        Command::Catalog(_) => CommandFamily::Planning,
         Command::EvaluatorWorker | Command::EvaluatorWorkerFixture { .. } => CommandFamily::Evaluation,
         Command::RemoteSecretWorker { .. } => CommandFamily::RemoteExecution,
         Command::BootstrapPin { .. } => CommandFamily::Bootstrap,
@@ -4252,6 +4261,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::NixFreeDemo { .. } => "nix-free-demo",
         Command::ForeignImport { .. } => "foreign-import",
         Command::Mantlepkgs { .. } => "mantlepkgs",
+        Command::Catalog(catalog_args) => catalog_cmd::command_label(catalog_args),
         Command::Eval { .. } => "eval",
         Command::EvaluatorWorker => "evaluator-worker",
         Command::EvaluatorWorkerFixture { .. } => "evaluator-worker-fixture",
@@ -5028,6 +5038,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Attest { action } => run_attest_command(ctx, action.clone()),
         Command::Import { action } => run_import_command(ctx, action.clone()),
         Command::Test { request } => test_cli::run(request, ctx),
+        Command::Catalog(catalog_args) => catalog_cmd::run(catalog_args, &ctx.store),
         Command::Profile { request } => profile_cli::run(request, crunch_store::StoreConfig {
             source_admission: ctx.store_source_admission(),
             ..crunch_store::StoreConfig::new(
