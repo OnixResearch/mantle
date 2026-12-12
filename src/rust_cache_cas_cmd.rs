@@ -15,6 +15,10 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_delta::store_transfer::FastCdcPeerDeltaNegotiator;
+use crunch_delta::store_transfer::PeerDeltaFallbackReason;
+use crunch_delta::store_transfer::PeerDeltaPullRequest;
+use crunch_delta::store_transfer::PeerDeltaWireFrame;
 use crunch_rust_cache::cas_http::CasHttpError;
 use crunch_rust_cache::cas_http::CasObjectId;
 use crunch_rust_cache::cas_http::CasPeerEndpoint;
@@ -307,16 +311,72 @@ pub(crate) fn run_rust_cache_cas_fetch(input: CasFetchInput<'_>) -> Result<(), R
 /// Execute `cas-fetch` and return its structured summary without writing to stdout.
 pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasFetchSummary, RunError> {
     let object_id = CasObjectId::parse(input.object).map_err(|error| RunError::Build(error.to_string()))?;
-    let bytes = fetch_bytes_from_manifest_peers(input.peers, input.host, input.capability, &object_id)?;
+    let target_digest = decode_cas_object_digest(&object_id)?;
+    let max_payload_bytes = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
+    let negotiator = FastCdcPeerDeltaNegotiator::default_16k()
+        .with_max_payload_bytes(max_payload_bytes)
+        .map_err(|error| RunError::Internal(format!("configuring peer delta negotiator: {error}")))?;
 
-    write_file_atomic(input.out, &bytes)?;
+    let local_base = try_read_existing_local_base(input.out);
+    let local_base_digest = local_base.as_deref().map(|bytes| *blake3::hash(bytes).as_bytes());
+    let request = PeerDeltaPullRequest::new(target_digest, local_base_digest).with_max_payload_bytes(max_payload_bytes);
+
+    if local_base_digest == Some(target_digest) {
+        let verified = negotiator
+            .receive_frame(&request, local_base.as_deref(), &PeerDeltaWireFrame::Identical)
+            .map_err(|error| RunError::Build(format!("verifying local CAS base object: {error}")))?;
+        assert!(input.out.is_file());
+        return Ok(CasFetchSummary {
+            status: "fetched",
+            object: object_id.to_string(),
+            bytes: verified.payload.len(),
+            out: input.out.display().to_string(),
+        });
+    }
+
+    let bytes = fetch_bytes_from_manifest_peers(input.peers, input.host, input.capability, &object_id)?;
+    let fallback_reason = if local_base_digest.is_some() {
+        PeerDeltaFallbackReason::BaseUnavailable
+    } else {
+        PeerDeltaFallbackReason::NoLocalBase
+    };
+    let verified = negotiator
+        .receive_frame(&request, local_base.as_deref(), &PeerDeltaWireFrame::FullBlob {
+            target_blake3: target_digest,
+            fallback_reason,
+            payload: bytes,
+        })
+        .map_err(|error| RunError::Build(format!("verifying fetched CAS object: {error}")))?;
+
+    write_file_atomic(input.out, &verified.payload)?;
     assert!(input.out.is_file());
     Ok(CasFetchSummary {
         status: "fetched",
         object: object_id.to_string(),
-        bytes: bytes.len(),
+        bytes: verified.payload.len(),
         out: input.out.display().to_string(),
     })
+}
+
+fn decode_cas_object_digest(object_id: &CasObjectId) -> Result<[u8; 32], RunError> {
+    let raw = data_encoding::HEXLOWER
+        .decode(object_id.as_str().as_bytes())
+        .map_err(|error| RunError::Build(format!("decoding CAS object BLAKE3 hex {}: {error}", object_id.as_str())))?;
+    let digest: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| RunError::Build(format!("invalid CAS object BLAKE3 digest length: {}", object_id.as_str())))?;
+    debug_assert_eq!(data_encoding::HEXLOWER.encode(&digest), object_id.as_str());
+    debug_assert_eq!(digest.len(), 32);
+    Ok(digest)
+}
+
+fn try_read_existing_local_base(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = read_bounded_cas_file(path).ok()?;
+    debug_assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES);
+    Some(bytes)
 }
 
 fn fetch_bytes_from_manifest_peers(
@@ -1569,5 +1629,209 @@ mod tests {
         );
 
         server_a.shutdown();
+    }
+
+    #[test]
+    fn cas_peer_delta_pull_over_loopback_tcp_transfers_under_4_percent_and_falls_back_or_fails_closed() {
+        use crunch_delta::store_transfer::PeerDeltaPullTelemetry;
+        use crunch_delta::store_transfer::PeerDeltaTransferMode;
+        use crunch_delta::store_transfer::encode_peer_delta_frame_bytes;
+        use crunch_delta::store_transfer::read_peer_delta_request;
+        use crunch_delta::store_transfer::write_peer_delta_frame;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+        use tokio::net::TcpStream;
+
+        const HALF_MIB: usize = 512 * 1024;
+
+        fn deterministic_bytes(len_bytes: usize, seed: u64) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len_bytes);
+            let mut state = seed;
+            for _ in 0..len_bytes {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                out.push((state >> 56) as u8);
+            }
+            out
+        }
+
+        fn cas_id_from_digest(digest: &[u8; 32]) -> CasObjectId {
+            CasObjectId::parse(&data_encoding::HEXLOWER.encode(digest)).expect("valid 64-hex CasObjectId")
+        }
+
+        async fn run_one_tcp_pull(
+            cas_dir: PathBuf,
+            negotiator: FastCdcPeerDeltaNegotiator,
+            request: PeerDeltaPullRequest,
+            local_base: Option<&[u8]>,
+            out_path: &Path,
+            tamper_last_wire_byte: bool,
+        ) -> Result<(PeerDeltaPullTelemetry, u64), String> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback TCP peer listener");
+            let peer_addr = listener.local_addr().expect("local addr");
+
+            let server_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept peer client");
+                let req = read_peer_delta_request(&mut stream).await.expect("server read delta request");
+                let store = CasDirectoryStore::open(cas_dir).expect("open sender CasDirectoryStore");
+                let target_id = cas_id_from_digest(&req.target_digest);
+                let target_bytes = store.get(&target_id).expect("read target").expect("target present in sender CAS");
+                let base_bytes = req.base_digest.and_then(|digest| {
+                    let base_id = cas_id_from_digest(&digest);
+                    store.get(&base_id).expect("lookup base")
+                });
+                let frame =
+                    negotiator.serve_bytes(&req, &target_bytes, base_bytes.as_deref()).expect("sender negotiate frame");
+                if tamper_last_wire_byte {
+                    let mut raw = encode_peer_delta_frame_bytes(&frame, req.max_payload_bytes).expect("encode frame");
+                    let idx = raw.len() - 1;
+                    raw[idx] ^= 0x01;
+                    stream.write_all(&raw).await.expect("write tampered frame");
+                    stream.flush().await.expect("flush tampered frame");
+                } else {
+                    let _written = write_peer_delta_frame(&mut stream, &frame, req.max_payload_bytes)
+                        .await
+                        .expect("write verified frame");
+                }
+            });
+
+            let mut client = TcpStream::connect(peer_addr).await.expect("connect to loopback peer");
+            let pull_res = negotiator.pull_over_stream(&mut client, &request, local_base).await;
+            server_task.await.expect("server task join");
+            let (outcome, framed_wire_bytes) = pull_res.map_err(|err| err.to_string())?;
+            write_file_atomic(out_path, &outcome.payload).map_err(|err| err.to_string())?;
+            Ok((outcome.telemetry, framed_wire_bytes))
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cas_dir = temp.path().join("sender-cas");
+        let store = CasDirectoryStore::open(cas_dir.clone()).expect("open sender CAS");
+
+        let base_payload = deterministic_bytes(HALF_MIB, 0x3110_0000_0000_0001);
+        let mut target_1b_payload = base_payload.clone();
+        target_1b_payload[HALF_MIB / 2] ^= 0x01;
+        let unrelated_random_payload = deterministic_bytes(HALF_MIB, 0x3110_0000_0000_0002);
+        let absent_base_payload = deterministic_bytes(HALF_MIB, 0x3110_0000_0000_0003);
+
+        let base_digest = *blake3::hash(&base_payload).as_bytes();
+        let target_1b_digest = *blake3::hash(&target_1b_payload).as_bytes();
+        let unrelated_digest = *blake3::hash(&unrelated_random_payload).as_bytes();
+        let absent_base_digest = *blake3::hash(&absent_base_payload).as_bytes();
+
+        store.put(&cas_id_from_digest(&base_digest), &base_payload).expect("seed base");
+        store.put(&cas_id_from_digest(&target_1b_digest), &target_1b_payload).expect("seed 1-byte target");
+        store
+            .put(&cas_id_from_digest(&unrelated_digest), &unrelated_random_payload)
+            .expect("seed random target");
+
+        let negotiator = FastCdcPeerDeltaNegotiator::small_4k();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+        rt.block_on(async {
+            // 1. 512 KiB 1-byte mutation over loopback TCP transfers < 4% bytes (VerifiedDelta).
+            let out_delta = temp.path().join("out_delta.bin");
+            let req_delta = PeerDeltaPullRequest::new(target_1b_digest, Some(base_digest));
+            let (telemetry_delta, framed_delta_bytes) =
+                run_one_tcp_pull(cas_dir.clone(), negotiator, req_delta, Some(&base_payload), &out_delta, false)
+                    .await
+                    .expect("512 KiB 1-byte mutation delta pull must succeed");
+            assert_eq!(telemetry_delta.mode, PeerDeltaTransferMode::VerifiedDelta);
+            assert_eq!(telemetry_delta.fallback_reason, None);
+            assert_eq!(telemetry_delta.target_blake3, target_1b_digest);
+            assert!(
+                telemetry_delta.wire_bytes * 25 < HALF_MIB as u64,
+                "expected < 4% delta wire bytes, got {} / {} bytes",
+                telemetry_delta.wire_bytes,
+                HALF_MIB,
+            );
+            assert!(
+                framed_delta_bytes * 25 < HALF_MIB as u64,
+                "expected < 4% TCP framed wire bytes, got {} / {} bytes",
+                framed_delta_bytes,
+                HALF_MIB,
+            );
+            println!(
+                "cas loopback TCP 512KiB 1-byte mutation: target_bytes={} raw_wire_bytes={} ({:.2}%) framed_wire_bytes={} ({:.2}%) savings_bps={}",
+                telemetry_delta.target_bytes,
+                telemetry_delta.wire_bytes,
+                (telemetry_delta.wire_bytes as f64 / telemetry_delta.target_bytes as f64) * 100.0,
+                framed_delta_bytes,
+                (framed_delta_bytes as f64 / telemetry_delta.target_bytes as f64) * 100.0,
+                telemetry_delta.savings_bps,
+            );
+            assert_eq!(fs::read(&out_delta).expect("read delta output"), target_1b_payload);
+
+            // 2. Absent base in sender CAS triggers clean FullBlob fallback (BaseUnavailable).
+            let out_absent = temp.path().join("out_absent_base.bin");
+            let req_absent = PeerDeltaPullRequest::new(target_1b_digest, Some(absent_base_digest));
+            let (telemetry_absent, _) = run_one_tcp_pull(
+                cas_dir.clone(),
+                negotiator,
+                req_absent,
+                Some(&absent_base_payload),
+                &out_absent,
+                false,
+            )
+            .await
+            .expect("absent base fallback must succeed");
+            assert_eq!(telemetry_absent.mode, PeerDeltaTransferMode::FullBlob);
+            assert_eq!(telemetry_absent.fallback_reason, Some(PeerDeltaFallbackReason::BaseUnavailable));
+            assert_eq!(fs::read(&out_absent).expect("read absent-base output"), target_1b_payload);
+
+            // 3. Unbeneficial random payload triggers clean FullBlob fallback (BelowSavingsThreshold).
+            let out_random = temp.path().join("out_random_fallback.bin");
+            let req_random = PeerDeltaPullRequest::new(unrelated_digest, Some(base_digest));
+            let (telemetry_random, _) =
+                run_one_tcp_pull(cas_dir.clone(), negotiator, req_random, Some(&base_payload), &out_random, false)
+                    .await
+                    .expect("unbeneficial random fallback must succeed");
+            assert_eq!(telemetry_random.mode, PeerDeltaTransferMode::FullBlob);
+            assert_eq!(telemetry_random.fallback_reason, Some(PeerDeltaFallbackReason::BelowSavingsThreshold));
+            assert_eq!(fs::read(&out_random).expect("read random output"), unrelated_random_payload);
+
+            // 4. 1-bit wire tamper in VerifiedDelta fails closed with zero corrupted write!
+            let out_tampered_delta = temp.path().join("out_tampered_delta.bin");
+            let err_delta = run_one_tcp_pull(
+                cas_dir.clone(),
+                negotiator,
+                req_delta,
+                Some(&base_payload),
+                &out_tampered_delta,
+                true,
+            )
+            .await
+            .expect_err("1-bit wire tamper in VerifiedDelta must fail closed");
+            assert!(err_delta.contains("digest verification"), "unexpected tamper delta error: {err_delta}");
+            assert!(!out_tampered_delta.exists(), "tampered VerifiedDelta must never write output file");
+
+            // 5. 1-bit wire tamper in FullBlob fails closed with zero corrupted write!
+            let out_tampered_full = temp.path().join("out_tampered_full.bin");
+            let err_full = run_one_tcp_pull(
+                cas_dir.clone(),
+                negotiator,
+                req_absent,
+                Some(&absent_base_payload),
+                &out_tampered_full,
+                true,
+            )
+            .await
+            .expect_err("1-bit wire tamper in FullBlob must fail closed");
+            assert!(err_full.contains("BLAKE3 verification"), "unexpected tamper full error: {err_full}");
+            assert!(!out_tampered_full.exists(), "tampered FullBlob must never write output file");
+        });
+
+        // 6. Live `fetch_cas_object_to_path` identical local output short-circuits with zero network I/O.
+        let identical_out = temp.path().join("already_present.bin");
+        fs::write(&identical_out, &target_1b_payload).expect("seed local output");
+        let missing_peers_path = temp.path().join("unused-peers.json");
+        let identical_summary = fetch_cas_object_to_path(&CasFetchInput {
+            peers: &missing_peers_path,
+            host: "local-worker",
+            object: cas_id_from_digest(&target_1b_digest).as_str(),
+            out: &identical_out,
+            capability: None,
+        })
+        .expect("identical local file must verify via Identical fast-path without peer network I/O");
+        assert_eq!(identical_summary.status, "fetched");
+        assert_eq!(identical_summary.bytes, HALF_MIB);
     }
 }
