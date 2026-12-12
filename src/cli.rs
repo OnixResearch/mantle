@@ -80,6 +80,7 @@ use crate::source_root_provider_flow;
 use crate::source_toolchain_closure;
 use crate::stagex_provider;
 use crate::store_cmd;
+use crate::store_delta_cmd::StoreDeltaAction;
 use crate::structured_refactor;
 use crate::test_cli;
 use crate::test_sentinel;
@@ -3232,6 +3233,11 @@ pub enum StoreAction {
         #[command(subcommand)]
         action: StoreCompositionAction,
     },
+    /// Plan, apply, or verify a FastCDC chunk-level delta transfer envelope
+    Delta {
+        #[command(subcommand)]
+        action: StoreDeltaAction,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -4563,6 +4569,15 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::Pull { .. } => "store.pull",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
+        StoreAction::Delta { action } => store_delta_command_label(action),
+    }
+}
+
+fn store_delta_command_label(action: &StoreDeltaAction) -> &'static str {
+    match action {
+        StoreDeltaAction::Plan { .. } => "store.delta.plan",
+        StoreDeltaAction::Apply { .. } => "store.delta.apply",
+        StoreDeltaAction::Verify { .. } => "store.delta.verify",
     }
 }
 

@@ -106,7 +106,8 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::Push { .. }
         | StoreAction::Pull { .. }
         | StoreAction::Archive { .. }
-        | StoreAction::Composition { .. } => StoreCommandAdmission::NotAdministered,
+        | StoreAction::Composition { .. }
+        | StoreAction::Delta { .. } => StoreCommandAdmission::NotAdministered,
     }
 }
 

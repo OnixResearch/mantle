@@ -1709,6 +1709,7 @@ mod stagex_transition;
     tigerstyle::too_many_parameters
 )]
 mod store_cmd;
+pub mod store_delta_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(

@@ -48,7 +48,8 @@ pub struct StoreBlobDeltaPlanRequest<'a> {
 
 /// Verified delta transfer envelope emitted by a sender peer and validated
 /// fail-closed by the receiver store adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreDeltaTransferEnvelope {
     /// Content-defined chunk recipe, missing chunk payloads, and Merkle/root digests.
     pub delta: VerifiedChunkDelta,
@@ -599,5 +600,40 @@ mod tests {
                 max_payload_bytes: 1024,
             })
         );
+    }
+
+    #[test]
+    fn store_delta_envelope_serde_json_roundtrip_and_unknown_field_rejection() {
+        let base_payload = deterministic_store_payload(256 * 1024, 0x2805_5000_0000_0005);
+        let mut target_payload = base_payload.clone();
+        target_payload[100_000] ^= 0x42;
+
+        let envelope = FastCdcStoreTransfer::default_16k()
+            .plan(StoreDeltaTransferRequest {
+                base_payload: &base_payload,
+                target_payload: &target_payload,
+            })
+            .expect("delta planning must succeed");
+
+        let encoded = serde_json::to_vec(&envelope).expect("envelope must serialize cleanly");
+        let decoded: StoreDeltaTransferEnvelope =
+            serde_json::from_slice(&encoded).expect("envelope must deserialize cleanly");
+        assert_eq!(decoded, envelope);
+
+        let applied = FastCdcStoreTransfer::default_16k()
+            .apply(&base_payload, &decoded)
+            .expect("decoded envelope must apply");
+        assert_eq!(applied.payload, target_payload);
+
+        let mut tampered_value: serde_json::Value =
+            serde_json::from_slice(&encoded).expect("envelope JSON must parse as Value");
+        tampered_value
+            .as_object_mut()
+            .expect("envelope JSON must be an object")
+            .insert("unexpected_field".to_string(), serde_json::Value::Bool(true));
+        let tampered_bytes = serde_json::to_vec(&tampered_value).expect("re-encoding tampered JSON must succeed");
+        let err = serde_json::from_slice::<StoreDeltaTransferEnvelope>(&tampered_bytes)
+            .expect_err("unknown fields must fail closed");
+        assert!(err.to_string().contains("unknown field"), "unexpected error: {err}");
     }
 }

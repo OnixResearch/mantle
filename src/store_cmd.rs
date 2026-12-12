@@ -36,7 +36,7 @@ struct StoreCommandPlan {
     selection: Option<StorePlan>,
 }
 
-fn plan_store_command(action: &crate::StoreAction) -> StoreCommandPlan {
+fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, RunError> {
     use crate::StoreAction as Action;
     let leaf = match action {
         Action::List => StoreLeaf::List,
@@ -71,16 +71,19 @@ fn plan_store_command(action: &crate::StoreAction) -> StoreCommandPlan {
                 stdio: is_stdio_path(from),
             },
         },
+        Action::Delta { .. } => {
+            return Err(RunError::Internal("store delta does not require a store handle plan".to_string()));
+        }
     };
     let selection = match leaf {
         StoreLeaf::Push => Some(StorePlan::new(StoreLeaf::PushSelection)),
         StoreLeaf::ArchiveExport { .. } => Some(StorePlan::new(StoreLeaf::ArchiveSelection)),
         _ => None,
     };
-    StoreCommandPlan {
+    Ok(StoreCommandPlan {
         operation: StorePlan::new(leaf),
         selection,
-    }
+    })
 }
 
 struct StoreCapability<F> {
@@ -126,7 +129,10 @@ pub fn cmd_store(
     is_json_output: bool,
 ) -> Result<(), RunError> {
     crate::command_input::admit_store_action_or_block(&action)?;
-    let plan = plan_store_command(&action);
+    if let crate::StoreAction::Delta { action } = action {
+        return crate::store_delta_cmd::run(action, is_json_output);
+    }
+    let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
     rt.block_on(async {
         cmd_store_async(action, StoreCommandContext {
@@ -359,6 +365,7 @@ async fn cmd_store_mutation_or_transfer(
         }
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
+        crate::StoreAction::Delta { action } => crate::store_delta_cmd::run(action, context.is_json_output),
         crate::StoreAction::List
         | crate::StoreAction::Info { .. }
         | crate::StoreAction::Roots { .. }
@@ -2946,7 +2953,7 @@ mod tests {
             source_admission: None,
             view,
             is_json_output: true,
-            plan: plan_store_command(action),
+            plan: plan_store_command(action).expect("test store action must have a store plan"),
         }
     }
 

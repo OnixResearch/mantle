@@ -16,6 +16,8 @@ use crunch_delta_core::FastCdcConfig;
 use crunch_delta_core::FastCdcConfigError;
 use crunch_delta_core::chunk_bytes;
 use crunch_delta_core::plan_chunk_delta;
+use serde::Deserialize;
+use serde::Serialize;
 
 const MERKLE_EMPTY_DOMAIN: &[u8] = b"crunch-delta:merkle-empty:v1";
 const MERKLE_LEAF_DOMAIN: &[u8] = b"crunch-delta:merkle-leaf:v1";
@@ -86,16 +88,36 @@ impl Default for FastCdcChunker {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "FastCdcConfig", deny_unknown_fields)]
+struct FastCdcConfigSerde {
+    min_size: usize,
+    avg_size: usize,
+    max_size: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ChunkDeltaStats", deny_unknown_fields)]
+struct ChunkDeltaStatsSerde {
+    reused_chunks: u64,
+    transferred_chunks: u64,
+    reused_bytes: u64,
+    transferred_bytes: u64,
+    savings_bps: u16,
+}
+
 /// Ordered chunk reference inside a [`VerifiedChunkDelta`] reconstruction
 /// recipe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkRecipeEntry {
     pub digest: [u8; 32],
     pub len: usize,
 }
 
 /// Self-describing chunk payload transmitted across the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransmittedChunk {
     pub digest: [u8; 32],
     pub bytes: Vec<u8>,
@@ -103,14 +125,17 @@ pub struct TransmittedChunk {
 
 /// Verifiable chunk-level delta between an `old` base blob and a `new` target
 /// blob.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedChunkDelta {
+    #[serde(with = "FastCdcConfigSerde")]
     pub config: FastCdcConfig,
     pub recipe: Vec<ChunkRecipeEntry>,
     pub transmitted_chunks: Vec<TransmittedChunk>,
     pub chunk_merkle_root: [u8; 32],
     pub expected_root_digest: [u8; 32],
     pub expected_total_bytes: usize,
+    #[serde(with = "ChunkDeltaStatsSerde")]
     pub stats: ChunkDeltaStats,
 }
 
