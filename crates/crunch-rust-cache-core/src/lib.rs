@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod bao_stream;
 pub mod cas_http;
 pub mod cc;
+pub mod early_cutoff;
 pub mod error;
 pub mod fleet_peers;
 pub mod slots;

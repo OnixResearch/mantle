@@ -63,9 +63,12 @@ pub const DEFAULT_MAX_SESSIONS: usize = 32;
 pub const MIN_MAX_SESSIONS: usize = 1;
 /// Maximum allowed `--max-sessions` bound.
 pub const MAX_MAX_SESSIONS: usize = 256;
+/// Maximum allowed `--prewarm` entries on daemon startup.
+pub const MAX_PREWARM_FILES: usize = 32;
 /// Strict upper bound on any single newline-delimited JSON wire frame (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+const BASIS_POINTS_MAX: u64 = 10_000;
 const MAX_ATTR_SEGMENTS: usize = 64;
 const MAX_ATTR_LEN_BYTES: usize = 1_024;
 const MAX_IMPORT_PATHS_PER_QUERY: usize = 64;
@@ -120,6 +123,14 @@ pub struct EvalDaemonServeArgs {
     /// Additional default import paths for Nickel evaluation.
     #[arg(long = "import-path", short = 'I')]
     pub import_paths: Vec<PathBuf>,
+
+    /// Pre-evaluate one or more Nickel files on startup before accepting queries (max 32).
+    #[arg(long = "prewarm")]
+    pub prewarm: Vec<PathBuf>,
+
+    /// Optional dotted attribute path applied to `--prewarm` entries (e.g. `foo` or `foo.bar`).
+    #[arg(long = "prewarm-attr")]
+    pub prewarm_attr: Option<String>,
 }
 
 /// Output format for `mantle eval-daemon query`.
@@ -164,6 +175,10 @@ pub struct EvalDaemonReady {
     pub listen: String,
     pub max_sessions: usize,
     pub max_requests: Option<u64>,
+    #[serde(default)]
+    pub prewarmed_sessions: u64,
+    #[serde(default)]
+    pub prewarm_duration_us: u64,
 }
 
 /// Structured shutdown summary emitted by `mantle eval-daemon serve`.
@@ -172,6 +187,8 @@ pub struct EvalDaemonReady {
 pub struct EvalDaemonSummary {
     pub schema: String,
     pub listen: String,
+    #[serde(default)]
+    pub uptime_ms: u64,
     pub total_queries: u64,
     pub warm_hits: u64,
     pub cold_evals: u64,
@@ -181,6 +198,12 @@ pub struct EvalDaemonSummary {
     pub active_sessions: usize,
     pub warm_hit_total_us: u64,
     pub median_warm_hit_us: Option<u64>,
+    #[serde(default)]
+    pub prewarmed_sessions: u64,
+    #[serde(default)]
+    pub prewarm_duration_us: u64,
+    #[serde(default)]
+    pub warm_hit_rate_bps: u64,
 }
 
 /// Operation selector carried on newline-delimited wire requests.
@@ -225,6 +248,12 @@ pub struct EvalDaemonPingResponse {
     pub max_sessions: usize,
     pub sessions_evicted: u64,
     pub median_warm_hit_us: Option<u64>,
+    #[serde(default)]
+    pub prewarmed_sessions: u64,
+    #[serde(default)]
+    pub prewarm_duration_us: u64,
+    #[serde(default)]
+    pub warm_hit_rate_bps: u64,
 }
 
 #[derive(Deserialize)]
@@ -314,6 +343,8 @@ struct DaemonStats {
     incremental_re_evals: u64,
     failed_queries: u64,
     sessions_evicted: u64,
+    prewarmed_sessions: u64,
+    prewarm_duration_us: u64,
     warm_hit_total_us: u64,
     warm_hit_samples_us: Vec<u64>,
 }
@@ -377,6 +408,23 @@ pub fn validate_serve_args(args: &EvalDaemonServeArgs) -> Result<(), RunError> {
             args.import_paths.len()
         )));
     }
+    if args.prewarm.len() > MAX_PREWARM_FILES {
+        return Err(RunError::Internal(format!(
+            "too many --prewarm entries ({} > {MAX_PREWARM_FILES})",
+            args.prewarm.len()
+        )));
+    }
+    if args.prewarm.len() > args.max_sessions {
+        return Err(RunError::Internal(format!(
+            "--prewarm entry count ({}) exceeds --max-sessions ({})",
+            args.prewarm.len(),
+            args.max_sessions
+        )));
+    }
+    if let Some(attr) = &args.prewarm_attr {
+        parse_attr_segments(attr)
+            .map_err(|message| RunError::Internal(format!("invalid --prewarm-attr '{attr}': {message}")))?;
+    }
     Ok(())
 }
 
@@ -388,32 +436,48 @@ pub async fn bind_eval_daemon_listener(args: &EvalDaemonServeArgs) -> Result<Tcp
         .map_err(|error| RunError::Internal(format!("binding eval-daemon listener on {}: {error}", args.listen)))
 }
 
+/// Build and prewarm an [`EvalDaemonEngine`] before emitting readiness or accepting connections.
+pub async fn prepare_eval_daemon_engine(args: &EvalDaemonServeArgs) -> Result<EvalDaemonEngine, RunError> {
+    validate_serve_args(args)?;
+    let max_sessions = args.max_sessions;
+    let import_paths = args.import_paths.clone();
+    let prewarm = args.prewarm.clone();
+    let prewarm_attr = args.prewarm_attr.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut engine = EvalDaemonEngine::new(max_sessions, import_paths)?;
+        engine.prewarm_entries(&prewarm, prewarm_attr.as_deref())?;
+        Ok(engine)
+    })
+    .await
+    .map_err(|error| RunError::Internal(format!("eval-daemon prewarm worker failed: {error}")))?
+}
+
 async fn run_serve(args: &EvalDaemonServeArgs, is_json_output: bool) -> Result<EvalDaemonSummary, RunError> {
+    let engine = prepare_eval_daemon_engine(args).await?;
     let listener = bind_eval_daemon_listener(args).await?;
     let local_addr = listener
         .local_addr()
         .map_err(|error| RunError::Internal(format!("querying eval-daemon listen addr: {error}")))?;
-    emit_ready_notice(local_addr, args, is_json_output)?;
-    let summary = serve_on_listener(listener, args.clone(), None).await?;
+    let ready = engine.ready_notice(local_addr, args.max_requests);
+    emit_ready_notice(&ready, is_json_output)?;
+    let summary = serve_on_listener_with_engine(listener, args.clone(), engine, None).await?;
     emit_summary_notice(&summary, is_json_output)?;
     Ok(summary)
 }
 
-fn emit_ready_notice(local_addr: SocketAddr, args: &EvalDaemonServeArgs, is_json_output: bool) -> Result<(), RunError> {
-    let ready = EvalDaemonReady {
-        schema: EVAL_DAEMON_READY_SCHEMA.to_string(),
-        listen: local_addr.to_string(),
-        max_sessions: args.max_sessions,
-        max_requests: args.max_requests,
-    };
+fn emit_ready_notice(ready: &EvalDaemonReady, is_json_output: bool) -> Result<(), RunError> {
     let mut stdout = std::io::stdout().lock();
     if is_json_output {
-        let encoded = serde_json::to_string(&ready)
+        let encoded = serde_json::to_string(ready)
             .map_err(|error| RunError::Internal(format!("serializing ready notice: {error}")))?;
         writeln!(stdout, "{encoded}").map_err(|error| RunError::Internal(format!("writing ready notice: {error}")))?;
     } else {
-        writeln!(stdout, "eval-daemon ready listen={} max_sessions={}", ready.listen, ready.max_sessions)
-            .map_err(|error| RunError::Internal(format!("writing ready notice: {error}")))?;
+        writeln!(
+            stdout,
+            "eval-daemon ready listen={} max_sessions={} prewarmed_sessions={} prewarm_duration_us={}",
+            ready.listen, ready.max_sessions, ready.prewarmed_sessions, ready.prewarm_duration_us,
+        )
+        .map_err(|error| RunError::Internal(format!("writing ready notice: {error}")))?;
     }
     stdout.flush().map_err(|error| RunError::Internal(format!("flushing ready notice: {error}")))?;
     Ok(())
@@ -429,14 +493,17 @@ fn emit_summary_notice(summary: &EvalDaemonSummary, is_json_output: bool) -> Res
     } else {
         writeln!(
             stdout,
-            "eval-daemon shutdown listen={} total_queries={} warm_hits={} cold_evals={} incremental_re_evals={} failed_queries={} sessions_evicted={}",
+            "eval-daemon shutdown listen={} uptime_ms={} total_queries={} warm_hits={} warm_hit_rate_bps={} cold_evals={} incremental_re_evals={} failed_queries={} sessions_evicted={} prewarmed_sessions={}",
             summary.listen,
+            summary.uptime_ms,
             summary.total_queries,
             summary.warm_hits,
+            summary.warm_hit_rate_bps,
             summary.cold_evals,
             summary.incremental_re_evals,
             summary.failed_queries,
             summary.sessions_evicted,
+            summary.prewarmed_sessions,
         )
         .map_err(|error| RunError::Internal(format!("writing daemon summary: {error}")))?;
     }
@@ -451,11 +518,22 @@ pub async fn serve_on_listener(
     args: EvalDaemonServeArgs,
     external_shutdown: Option<Arc<Notify>>,
 ) -> Result<EvalDaemonSummary, RunError> {
+    let engine = prepare_eval_daemon_engine(&args).await?;
+    serve_on_listener_with_engine(listener, args, engine, external_shutdown).await
+}
+
+/// Serve requests on an already-bound TCP listener using a prewarmed [`EvalDaemonEngine`].
+pub async fn serve_on_listener_with_engine(
+    listener: TcpListener,
+    args: EvalDaemonServeArgs,
+    engine: EvalDaemonEngine,
+    external_shutdown: Option<Arc<Notify>>,
+) -> Result<EvalDaemonSummary, RunError> {
     validate_serve_args(&args)?;
     let local_addr = listener
         .local_addr()
         .map_err(|error| RunError::Internal(format!("reading listener address: {error}")))?;
-    let engine = Arc::new(Mutex::new(EvalDaemonEngine::new(args.max_sessions, args.import_paths.clone())?));
+    let engine = Arc::new(Mutex::new(engine));
     let reserved_requests = Arc::new(AtomicU64::new(0));
     let max_requests_hit = Arc::new(Notify::new());
     let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -965,10 +1043,135 @@ impl EvalDaemonEngine {
         self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
     }
 
+    /// Pre-evaluate `--prewarm` Nickel files into warm incremental sessions before
+    /// accepting client connections.
+    ///
+    /// Fails closed if any entry cannot be resolved, evaluated, verified as JSON,
+    /// or fingerprinted stably. Prewarmed evaluations do NOT increment client
+    /// `total_queries`, `warm_hits`, or `cold_evals`, so a fresh client querying a
+    /// prewarmed entry receives an immediate warm hit (`warm_hit_rate_bps == 10_000`).
+    pub fn prewarm_entries(&mut self, entries: &[PathBuf], prewarm_attr: Option<&str>) -> Result<(), RunError> {
+        if entries.len() > MAX_PREWARM_FILES {
+            return Err(RunError::Internal(format!(
+                "too many --prewarm entries ({} > {MAX_PREWARM_FILES})",
+                entries.len()
+            )));
+        }
+        if entries.len() > self.max_sessions {
+            return Err(RunError::Internal(format!(
+                "--prewarm entry count ({}) exceeds --max-sessions ({})",
+                entries.len(),
+                self.max_sessions
+            )));
+        }
+        let attr_segments = match prewarm_attr {
+            Some(attr) => Some(
+                parse_attr_segments(attr)
+                    .map_err(|message| RunError::Internal(format!("invalid --prewarm-attr '{attr}': {message}")))?,
+            ),
+            None => None,
+        };
+        if entries.is_empty() {
+            self.stats.prewarmed_sessions = 0;
+            self.stats.prewarm_duration_us = 0;
+            return Ok(());
+        }
+
+        let started = Instant::now();
+        let combined_imports = merge_import_paths(&self.default_import_paths, &[]);
+        let search_dirs = crate::build_cmd::build_import_paths(&combined_imports)?;
+        let current_stdlib_fp = stdlib_fingerprint();
+        let mut warmed_count = 0_u64;
+
+        for entry in entries {
+            let canonical_entry = std::fs::canonicalize(entry)
+                .map_err(|error| RunError::Eval(format!("prewarm '{}' failed: {error}", entry.display())))?;
+            let key = SessionKey {
+                canonical_entry,
+                canonical_import_paths: combined_imports.clone(),
+                attr: prewarm_attr.map(ToString::to_string),
+            };
+            if self.sessions.contains_key(&key) {
+                continue;
+            }
+
+            let pre_fingerprints =
+                capture_transitive_fingerprints(&key.canonical_entry, &search_dirs).map_err(|error| {
+                    RunError::Eval(format!("prewarm '{}' dependency scan failed: {error}", entry.display()))
+                })?;
+
+            let (eval_result, updated_root_cache) = run_nickel_evaluation(
+                &key.canonical_entry,
+                &search_dirs,
+                attr_segments.as_deref(),
+                &current_stdlib_fp,
+                PersistentRootCache::default(),
+            );
+            let fresh = eval_result
+                .map_err(|error| RunError::Eval(format!("prewarm '{}' evaluation failed: {error}", entry.display())))?;
+            crate::evaluation_cmd::verify_json(&fresh.output_json).map_err(|error| {
+                RunError::Eval(format!("prewarm '{}' JSON verification failed: {error}", entry.display()))
+            })?;
+
+            let post_fingerprints =
+                capture_transitive_fingerprints(&key.canonical_entry, &search_dirs).map_err(|error| {
+                    RunError::Eval(format!("prewarm '{}' post-eval dependency scan failed: {error}", entry.display()))
+                })?;
+            if post_fingerprints != pre_fingerprints {
+                return Err(RunError::Eval(format!(
+                    "prewarm '{}' changed on disk during startup prewarm",
+                    entry.display()
+                )));
+            }
+
+            let output_blake3 = blake3::hash(fresh.output_json.as_bytes()).to_hex().to_string();
+            let mut all_roots = fresh.reused_roots;
+            all_roots.extend(fresh.executed_roots);
+            all_roots.sort();
+            all_roots.dedup();
+
+            let cached_snapshot = CachedEvalSnapshot {
+                output_json: fresh.output_json,
+                output_blake3,
+                stdlib_fingerprint: current_stdlib_fp.clone(),
+                fingerprints: post_fingerprints,
+                last_roots: all_roots,
+            };
+
+            let next_seq = self.next_seq();
+            self.evict_lru_if_full();
+            self.sessions.insert(key, WarmSession {
+                last_used_seq: next_seq,
+                has_completed_eval: true,
+                root_cache: updated_root_cache,
+                cached: Some(cached_snapshot),
+            });
+            debug_assert!(self.sessions.len() <= self.max_sessions);
+            warmed_count = warmed_count.saturating_add(1);
+        }
+
+        self.stats.prewarmed_sessions = self.stats.prewarmed_sessions.saturating_add(warmed_count);
+        self.stats.prewarm_duration_us = self.stats.prewarm_duration_us.saturating_add(elapsed_us(started));
+        Ok(())
+    }
+
+    /// Build the startup readiness notice reflecting prewarmed sessions and duration.
+    pub fn ready_notice(&self, listen: SocketAddr, max_requests: Option<u64>) -> EvalDaemonReady {
+        EvalDaemonReady {
+            schema: EVAL_DAEMON_READY_SCHEMA.to_string(),
+            listen: listen.to_string(),
+            max_sessions: self.max_sessions,
+            max_requests,
+            prewarmed_sessions: self.stats.prewarmed_sessions,
+            prewarm_duration_us: self.stats.prewarm_duration_us,
+        }
+    }
+
     /// Snapshot live health and cache telemetry for `mantle eval-daemon ping` without
     /// mutating query counters or session LRU state.
     pub fn ping_status(&self, listen: SocketAddr) -> EvalDaemonPingResponse {
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let warm_hit_rate_bps = compute_warm_hit_rate_bps(self.stats.warm_hits, self.stats.total_queries);
         EvalDaemonPingResponse {
             schema: EVAL_DAEMON_PING_SCHEMA.to_string(),
             ok: true,
@@ -983,14 +1186,20 @@ impl EvalDaemonEngine {
             max_sessions: self.max_sessions,
             sessions_evicted: self.stats.sessions_evicted,
             median_warm_hit_us: compute_median_us(&self.stats.warm_hit_samples_us),
+            prewarmed_sessions: self.stats.prewarmed_sessions,
+            prewarm_duration_us: self.stats.prewarm_duration_us,
+            warm_hit_rate_bps,
         }
     }
 
     /// Snapshot cumulative telemetry for daemon shutdown reporting.
     pub fn summary(&self, listen: SocketAddr) -> EvalDaemonSummary {
+        let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let warm_hit_rate_bps = compute_warm_hit_rate_bps(self.stats.warm_hits, self.stats.total_queries);
         EvalDaemonSummary {
             schema: EVAL_DAEMON_SUMMARY_SCHEMA.to_string(),
             listen: listen.to_string(),
+            uptime_ms,
             total_queries: self.stats.total_queries,
             warm_hits: self.stats.warm_hits,
             cold_evals: self.stats.cold_evals,
@@ -1000,6 +1209,9 @@ impl EvalDaemonEngine {
             active_sessions: self.sessions.len(),
             warm_hit_total_us: self.stats.warm_hit_total_us,
             median_warm_hit_us: compute_median_us(&self.stats.warm_hit_samples_us),
+            prewarmed_sessions: self.stats.prewarmed_sessions,
+            prewarm_duration_us: self.stats.prewarm_duration_us,
+            warm_hit_rate_bps,
         }
     }
 
@@ -1498,6 +1710,15 @@ fn compute_median_us(samples: &[u64]) -> Option<u64> {
     }
 }
 
+fn compute_warm_hit_rate_bps(warm_hits: u64, total_queries: u64) -> u64 {
+    if total_queries == 0 {
+        return 0;
+    }
+    let scaled = u128::from(warm_hits).saturating_mul(u128::from(BASIS_POINTS_MAX));
+    let bps = scaled / u128::from(total_queries);
+    u64::try_from(bps).unwrap_or(BASIS_POINTS_MAX).min(BASIS_POINTS_MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,6 +1730,8 @@ mod tests {
             max_requests,
             max_sessions,
             import_paths: Vec::new(),
+            prewarm: Vec::new(),
+            prewarm_attr: None,
         }
     }
 
@@ -1529,6 +1752,8 @@ mod tests {
             max_requests: None,
             max_sessions: DEFAULT_MAX_SESSIONS,
             import_paths: Vec::new(),
+            prewarm: Vec::new(),
+            prewarm_attr: None,
         };
         let err = validate_serve_args(&public_v4).expect_err("non-loopback listen must be rejected by default");
         assert!(err.to_string().contains("non-loopback"));
@@ -1543,6 +1768,8 @@ mod tests {
             max_requests: None,
             max_sessions: DEFAULT_MAX_SESSIONS,
             import_paths: Vec::new(),
+            prewarm: Vec::new(),
+            prewarm_attr: None,
         };
         assert!(validate_serve_args(&loopback_v6).is_ok());
 
@@ -1554,6 +1781,48 @@ mod tests {
 
         let bad_max_requests = serve_args_loopback(DEFAULT_MAX_SESSIONS, Some(0));
         assert!(validate_serve_args(&bad_max_requests).is_err());
+    }
+
+    #[test]
+    fn prewarm_serve_args_validation_enforces_bounds_and_attr() {
+        // Reject > MAX_PREWARM_FILES (32).
+        let mut too_many = serve_args_loopback(MAX_MAX_SESSIONS, None);
+        too_many.prewarm = (0..=MAX_PREWARM_FILES).map(|idx| PathBuf::from(format!("f{idx}.ncl"))).collect();
+        let err = validate_serve_args(&too_many).expect_err("prewarm > MAX_PREWARM_FILES must fail");
+        assert!(err.to_string().contains("too many --prewarm"), "unexpected err: {err}");
+
+        // Reject prewarm.len() > max_sessions.
+        let mut exceeds_sessions = serve_args_loopback(2, None);
+        exceeds_sessions.prewarm = vec![PathBuf::from("a.ncl"), PathBuf::from("b.ncl"), PathBuf::from("c.ncl")];
+        let err = validate_serve_args(&exceeds_sessions).expect_err("prewarm > max_sessions must fail");
+        assert!(err.to_string().contains("exceeds --max-sessions"), "unexpected err: {err}");
+
+        // Reject invalid --prewarm-attr.
+        for bad_attr in ["", ".foo", "foo.", "foo..bar", "foo\nbar"] {
+            let mut invalid_attr = serve_args_loopback(4, None);
+            invalid_attr.prewarm = vec![PathBuf::from("a.ncl")];
+            invalid_attr.prewarm_attr = Some(bad_attr.to_string());
+            let err = validate_serve_args(&invalid_attr).expect_err("invalid --prewarm-attr must fail");
+            assert!(err.to_string().contains("--prewarm-attr"), "unexpected err for '{bad_attr}': {err}");
+        }
+
+        // Valid bounded prewarm + attr succeeds.
+        let mut valid = serve_args_loopback(4, None);
+        valid.prewarm = vec![PathBuf::from("a.ncl"), PathBuf::from("b.ncl")];
+        valid.prewarm_attr = Some("packages.hello".to_string());
+        assert!(validate_serve_args(&valid).is_ok());
+    }
+
+    #[test]
+    fn warm_hit_rate_bps_integer_math_is_bounded_and_exact() {
+        assert_eq!(compute_warm_hit_rate_bps(0, 0), 0);
+        assert_eq!(compute_warm_hit_rate_bps(0, 5), 0);
+        assert_eq!(compute_warm_hit_rate_bps(1, 1), 10_000);
+        assert_eq!(compute_warm_hit_rate_bps(1, 2), 5_000);
+        assert_eq!(compute_warm_hit_rate_bps(1, 3), 3_333);
+        assert_eq!(compute_warm_hit_rate_bps(4, 9), 4_444);
+        assert_eq!(compute_warm_hit_rate_bps(u64::MAX, u64::MAX), 10_000);
+        assert_eq!(compute_warm_hit_rate_bps(10, 5), 10_000);
     }
 
     #[test]
@@ -2031,5 +2300,143 @@ mod tests {
         let summary = server_task.await.expect("join").expect("summary");
         assert_eq!(summary.total_queries, 2);
         assert_eq!(summary.failed_queries, 2);
+        assert_eq!(summary.warm_hit_rate_bps, 0);
+        assert_eq!(summary.prewarmed_sessions, 0);
+        assert_eq!(summary.prewarm_duration_us, 0);
+    }
+
+    #[tokio::test]
+    async fn e2e_prewarm_serves_first_query_warm_and_reports_telemetry() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let leaf = dir.path().join("leaf.ncl");
+        let entry = dir.path().join("entry.ncl");
+        std::fs::write(&leaf, "{ factor = 6 }\n").expect("write leaf");
+        std::fs::write(&entry, "let l = import \"leaf.ncl\" in { answer = l.factor * 7 }\n").expect("write entry");
+
+        let mut args = serve_args_loopback(8, Some(1));
+        args.prewarm = vec![entry.clone()];
+
+        let engine = prepare_eval_daemon_engine(&args).await.expect("prewarm engine");
+        let listener = bind_eval_daemon_listener(&args).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let ready = engine.ready_notice(addr, args.max_requests);
+        assert_eq!(ready.schema, EVAL_DAEMON_READY_SCHEMA);
+        assert_eq!(ready.prewarmed_sessions, 1);
+        assert!(ready.prewarm_duration_us > 0 || ready.prewarmed_sessions == 1);
+
+        let server_task = tokio::spawn(serve_on_listener_with_engine(listener, args, engine, None));
+
+        // Ping before any client query: prewarmed_sessions == 1, active_sessions == 1,
+        // zero client queries, zero warm hits, warm_hit_rate_bps == 0.
+        let before = send_ping_request(addr).await.expect("ping before query");
+        assert!(before.ok);
+        assert_eq!(before.prewarmed_sessions, 1);
+        assert_eq!(before.prewarm_duration_us, ready.prewarm_duration_us);
+        assert_eq!(before.active_sessions, 1);
+        assert_eq!(before.total_queries, 0);
+        assert_eq!(before.warm_hits, 0);
+        assert_eq!(before.cold_evals, 0);
+        assert_eq!(before.warm_hit_rate_bps, 0);
+
+        // Very first client query MUST be an immediate warm cache hit!
+        let first = send_query_request(addr, &make_query(&entry, None)).await.expect("first query");
+        assert!(first.ok, "first query error: {:?}", first.error);
+        assert!(first.cache_hit, "prewarmed entry must hit cache on first query");
+        assert!(!first.re_evaluated);
+        assert_eq!(first.output_json.as_deref(), Some(r#"{"answer":42}"#));
+
+        let summary = server_task.await.expect("join").expect("summary");
+        assert_eq!(summary.total_queries, 1);
+        assert_eq!(summary.warm_hits, 1);
+        assert_eq!(summary.cold_evals, 0);
+        assert_eq!(summary.incremental_re_evals, 0);
+        assert_eq!(summary.failed_queries, 0);
+        assert_eq!(summary.prewarmed_sessions, 1);
+        assert_eq!(summary.prewarm_duration_us, ready.prewarm_duration_us);
+        assert_eq!(summary.warm_hit_rate_bps, 10_000);
+        assert!(summary.uptime_ms >= before.uptime_ms);
+    }
+
+    #[tokio::test]
+    async fn e2e_prewarm_with_attr_and_disk_edit_invalidates_cleanly() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let entry = dir.path().join("attr_prewarm.ncl");
+        std::fs::write(&entry, "{ nested = { value = 100 } }\n").expect("write entry");
+
+        let mut args = serve_args_loopback(8, Some(2));
+        args.prewarm = vec![entry.clone()];
+        args.prewarm_attr = Some("nested.value".to_string());
+
+        let listener = bind_eval_daemon_listener(&args).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(serve_on_listener(listener, args, None));
+
+        // 1. First client query matching --prewarm-attr gets warm hit!
+        let hit = send_query_request(addr, &make_query(&entry, Some("nested.value"))).await.expect("warm hit");
+        assert!(hit.ok);
+        assert!(hit.cache_hit);
+        assert_eq!(hit.output_json.as_deref(), Some("100"));
+
+        let mid_ping = send_ping_request(addr).await.expect("mid ping");
+        assert_eq!(mid_ping.prewarmed_sessions, 1);
+        assert_eq!(mid_ping.total_queries, 1);
+        assert_eq!(mid_ping.warm_hits, 1);
+        assert_eq!(mid_ping.cold_evals, 0);
+        assert_eq!(mid_ping.warm_hit_rate_bps, 10_000);
+
+        // 2. Edit file on disk -> invalidates prewarmed cache cleanly (cache_hit == false).
+        std::fs::write(&entry, "{ nested = { value = 250 } }\n").expect("mutate entry");
+        let after_edit = send_query_request(addr, &make_query(&entry, Some("nested.value"))).await.expect("after edit");
+        assert!(after_edit.ok);
+        assert!(!after_edit.cache_hit, "edited prewarmed file must invalidate cleanly");
+        assert!(after_edit.re_evaluated);
+        assert_eq!(after_edit.output_json.as_deref(), Some("250"));
+        assert!(
+            after_edit.invalidated_files.iter().any(|path| path.ends_with("attr_prewarm.ncl")),
+            "expected attr_prewarm.ncl in invalidated_files, got {:?}",
+            after_edit.invalidated_files
+        );
+
+        let summary = server_task.await.expect("join").expect("summary");
+        assert_eq!(summary.total_queries, 2);
+        assert_eq!(summary.warm_hits, 1);
+        assert_eq!(summary.cold_evals, 0);
+        assert_eq!(summary.incremental_re_evals, 1);
+        assert_eq!(summary.prewarmed_sessions, 1);
+        assert_eq!(summary.warm_hit_rate_bps, 5_000);
+        assert!(summary.uptime_ms >= mid_ping.uptime_ms);
+    }
+
+    #[tokio::test]
+    async fn e2e_prewarm_fails_closed_on_missing_or_invalid_nickel_file() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing = dir.path().join("does_not_exist.ncl");
+        let broken = dir.path().join("broken.ncl");
+        std::fs::write(&broken, "{ unclosed = ").expect("write broken");
+
+        // 1. Missing prewarm file fails closed before serving.
+        let mut missing_args = serve_args_loopback(4, Some(1));
+        missing_args.prewarm = vec![missing.clone()];
+        let missing_listener = bind_eval_daemon_listener(&missing_args).await.expect("bind");
+        let missing_err = serve_on_listener(missing_listener, missing_args, None)
+            .await
+            .expect_err("missing prewarm file must fail closed");
+        assert!(
+            missing_err.to_string().contains("does_not_exist.ncl"),
+            "error should name failing prewarm file: {missing_err}"
+        );
+
+        // 2. Invalid Nickel syntax in prewarm file fails closed before serving.
+        let mut broken_args = serve_args_loopback(4, Some(1));
+        broken_args.prewarm = vec![broken.clone()];
+        let broken_listener = bind_eval_daemon_listener(&broken_args).await.expect("bind");
+        let broken_err = serve_on_listener(broken_listener, broken_args, None)
+            .await
+            .expect_err("broken prewarm Nickel file must fail closed");
+        assert!(
+            broken_err.to_string().contains("broken.ncl"),
+            "error should name failing prewarm file: {broken_err}"
+        );
     }
 }

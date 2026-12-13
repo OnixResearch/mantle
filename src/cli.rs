@@ -13913,6 +13913,39 @@ mod eval_cache_cli_tests {
                     assert!(!serve.allow_non_loopback);
                     assert_eq!(serve.max_requests, Some(10));
                     assert_eq!(serve.max_sessions, 64);
+                    assert!(serve.prewarm.is_empty());
+                    assert_eq!(serve.prewarm_attr, None);
+                }
+                other => panic!("expected EvalDaemonAction::Serve, got {other:?}"),
+            },
+            other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_daemon_serve_parses_prewarm_and_prewarm_attr() {
+        let args = parse_eval_args(&[
+            "mantle",
+            "eval-daemon",
+            "serve",
+            "--listen",
+            "127.0.0.1:41234",
+            "--max-sessions",
+            "16",
+            "--prewarm",
+            "hosts/a.ncl",
+            "--prewarm",
+            "hosts/b.ncl",
+            "--prewarm-attr",
+            "packages.default",
+        ])
+        .expect("eval-daemon serve with --prewarm must parse");
+        match args.command {
+            Command::EvalDaemon(daemon_args) => match daemon_args.action {
+                eval_daemon_cmd::EvalDaemonAction::Serve(serve) => {
+                    assert_eq!(serve.prewarm, vec![PathBuf::from("hosts/a.ncl"), PathBuf::from("hosts/b.ncl")]);
+                    assert_eq!(serve.prewarm_attr.as_deref(), Some("packages.default"));
+                    assert!(eval_daemon_cmd::validate_serve_args(&serve).is_ok());
                 }
                 other => panic!("expected EvalDaemonAction::Serve, got {other:?}"),
             },
