@@ -78,6 +78,12 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
                 stdio: is_stdio_path(from),
             },
         },
+        Action::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. },
+        } => StoreLeaf::Pull {
+            closure: false,
+            http: true,
+        },
         Action::Delta { .. } => {
             return Err(RunError::Internal("store delta does not require a store handle plan".to_string()));
         }
@@ -136,8 +142,10 @@ pub fn cmd_store(
     is_json_output: bool,
 ) -> Result<(), RunError> {
     crate::command_input::admit_store_action_or_block(&action)?;
-    if let crate::StoreAction::Delta { action } = action {
-        return crate::store_delta_cmd::run(action, is_json_output);
+    if let crate::StoreAction::Delta { action } = &action
+        && !matches!(action, crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. })
+    {
+        return crate::store_delta_cmd::run(action.clone(), is_json_output);
     }
     let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
@@ -363,7 +371,21 @@ async fn cmd_store_mutation_or_transfer(
         }
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
-        crate::StoreAction::Delta { action } => crate::store_delta_cmd::run_async(action, context.is_json_output).await,
+        crate::StoreAction::Delta { action } => {
+            let import_target =
+                matches!(&action, crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }).then(
+                    || crate::store_delta_cmd::StoreImportTarget {
+                        output_dir: context.output_dir.to_path_buf(),
+                        state_dir: context.state_dir.to_path_buf(),
+                        backend: context.backend,
+                        store_dir: context.store_dir.to_string(),
+                        base_state_dirs: context.base_state_dirs.to_vec(),
+                        source_admission: context.source_admission.cloned(),
+                    },
+                );
+            crate::store_delta_cmd::run_async_with_store_target(action, import_target.as_ref(), context.is_json_output)
+                .await
+        }
         crate::StoreAction::List
         | crate::StoreAction::Info { .. }
         | crate::StoreAction::Roots { .. }
@@ -4649,5 +4671,72 @@ mod tests {
             .expect_err("over-limit --closure-members-only batch must fail closed before opening store");
         assert!(over_err.to_string().contains("exceeds maximum"), "{over_err}");
         assert!(!over_err.to_string().contains("opening store"), "{over_err}");
+    }
+
+    // r[verify mantle.authority_attenuation.attenuated_store_view]
+    #[tokio::test]
+    async fn restricted_view_refuses_delta_sync_import_store_before_opening_store() {
+        let fixture = view_fixture().await;
+        let view: std::sync::Arc<dyn crunch_store::LogicalPathView> =
+            std::sync::Arc::new(ExactPaths(vec![fixture.inside.clone()]));
+        let blocker = fixture.state.path().join("not-a-directory-delta-sync-view");
+        std::fs::write(&blocker, b"not a store").unwrap();
+
+        let import_action = crate::StoreAction::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Sync {
+                addr: "127.0.0.1:9".to_string(),
+                manifest: None,
+                from_catalog: Some(fixture.state.path().join("catalog.json")),
+                output_dir: Some(fixture.state.path().join("nars")),
+                basis_dir: None,
+                system: None,
+                packages: Vec::new(),
+                transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
+                endpoint_id: Some("0".repeat(64)),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 1,
+                import_store: true,
+            },
+        };
+        let planned = plan_store_command(&import_action).expect("delta sync --import-store must plan cleanly");
+        assert_eq!(
+            planned.operation,
+            StorePlan::new(StoreLeaf::Pull {
+                closure: false,
+                http: true
+            })
+        );
+        crate::command_input::admit_store_action_or_block(&import_action)
+            .expect("delta sync --import-store must pass command_input admission");
+
+        let mut context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &import_action);
+        context.state_dir = &blocker;
+        let error = cmd_store_async(import_action, context)
+            .await
+            .expect_err("restricted view must refuse delta sync --import-store before opening store");
+        let message = error.to_string();
+        assert!(message.contains(crunch_store::RESTRICTED_VIEW_DENIED), "{message}");
+        assert!(!message.contains("opening store"), "refusal must precede store open: {message}");
+
+        // Without --import-store, plan_store_command retains existing short-circuit behavior.
+        let non_import_action = crate::StoreAction::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Sync {
+                addr: "127.0.0.1:9".to_string(),
+                manifest: None,
+                from_catalog: Some(fixture.state.path().join("catalog.json")),
+                output_dir: Some(fixture.state.path().join("nars")),
+                basis_dir: None,
+                system: None,
+                packages: Vec::new(),
+                transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
+                endpoint_id: Some("0".repeat(64)),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 1,
+                import_store: false,
+            },
+        };
+        assert!(plan_store_command(&non_import_action).is_err());
     }
 }

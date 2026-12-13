@@ -229,6 +229,8 @@ pub use publisher::PublicationObservation;
 pub use publisher::Publisher;
 #[cfg(test)]
 pub use publisher::RecordingPublisher;
+pub use pull::CatalogNarImportItem;
+pub use pull::CatalogNarImportReport;
 pub use pull::HttpClosurePullReport;
 pub use pull::PullOptions;
 pub use pull::PullReport;
@@ -239,6 +241,7 @@ pub use pull::import_http_cache_closure_with_validator;
 pub use pull::import_http_cache_closures;
 pub use pull::import_paths_from_cache_dir;
 pub use pull::import_paths_from_http_cache;
+pub use pull::import_verified_catalog_nars;
 pub use pull::probe_http_cache_path;
 pub use push::PushOptions;
 pub use push::PushReport;

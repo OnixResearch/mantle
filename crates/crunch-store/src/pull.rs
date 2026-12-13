@@ -16,22 +16,28 @@
 //! Binary cache pull: import narinfo + NAR files into the local store.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crunch_nar::CaseHackPolicy;
 use crunch_nar::FilesystemNarRequest;
+use futures::StreamExt;
 use futures::TryStreamExt;
 use nix_compat::narinfo::NarInfo;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::nixbase32;
 use nix_compat::nixhash::HashAlgo;
+use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;
 use serde::Serialize;
 use snix_castore::Node;
+use snix_castore::refscan::ReferencePattern;
+use snix_castore::refscan::ReferenceReader;
+use snix_castore::refscan::ReferenceScanner;
 use snix_store::nar::ingest_nar_and_hash;
 use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
@@ -1341,6 +1347,7 @@ async fn ingest_http_nar(
 enum PullTransport {
     Directory,
     Http,
+    CatalogDelta,
 }
 
 impl PullTransport {
@@ -1351,6 +1358,9 @@ impl PullTransport {
             }
             Self::Http => {
                 Error::Export(format!("exporting imported HTTP path {}: {}", failure.abs_path, failure.error))
+            }
+            Self::CatalogDelta => {
+                Error::Export(format!("exporting imported catalog delta path {}: {}", failure.abs_path, failure.error))
             }
         }
     }
@@ -1817,6 +1827,425 @@ async fn ingest_directory_nar(
             Ok(None)
         }
     }
+}
+
+/// Chunk size for streaming BLAKE3 verification and reference scanning of catalog NAR files.
+const CATALOG_NAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Expected lowercase hex string length for a 32-byte BLAKE3 digest.
+const CATALOG_BLAKE3_HEX_LEN: usize = 64;
+/// Raw byte length of a BLAKE3 digest.
+const CATALOG_BLAKE3_DIGEST_BYTES: usize = 32;
+
+/// Verified local catalog NAR file scheduled for batch ingestion into a Mantle store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogNarImportItem {
+    /// Canonical absolute logical store path (e.g. `/nix/store/<32-nixbase32>-<name>`).
+    pub store_path: String,
+    /// Path to the verified raw NAR file on disk.
+    pub nar_file: PathBuf,
+    /// Expected 64-character lowercase hex BLAKE3 digest of the raw NAR file.
+    pub expected_blake3_hex: String,
+    /// Optional expected SRI NAR SHA-256 digest (e.g. `sha256-<base64>`).
+    pub expected_nar_hash_sri: Option<String>,
+    /// Optional extra candidate store paths (e.g. from the same catalog) used for reference
+    /// scanning.
+    pub candidate_store_paths: Vec<String>,
+}
+
+/// Deterministic summary emitted by [`import_verified_catalog_nars`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogNarImportReport {
+    pub imported_count: u64,
+    pub skipped_already_present_count: u64,
+    pub total_nar_bytes: u64,
+    pub imported_store_paths: Vec<String>,
+}
+
+struct ValidatedCatalogNarImportItem {
+    abs_store_path: String,
+    store_path: StorePath<String>,
+    nar_file: PathBuf,
+    expected_blake3: [u8; CATALOG_BLAKE3_DIGEST_BYTES],
+    expected_sha256: Option<[u8; 32]>,
+    extra_candidates: Vec<StorePath<String>>,
+}
+
+/// Fail-closed batch ingestion and materialization of pre-synced catalog NAR files into a single
+/// opened [`StoreHandle`].
+///
+/// Validates all store paths, digests, and NAR payloads (BLAKE3 + NAR parse + optional SRI
+/// SHA-256) before persisting any `PathInfo` record or materializing any output tree on disk.
+pub async fn import_verified_catalog_nars(
+    handle: &StoreHandle,
+    items: &[CatalogNarImportItem],
+) -> Result<CatalogNarImportReport, Error> {
+    if items.len() > MAX_PULL_PATHS {
+        return Err(Error::Store(format!(
+            "catalog NAR import batch exceeds limit ({} > {MAX_PULL_PATHS})",
+            items.len()
+        )));
+    }
+    handle.revalidate_overlay_bases()?;
+    if items.is_empty() {
+        return Ok(CatalogNarImportReport {
+            imported_count: 0,
+            skipped_already_present_count: 0,
+            total_nar_bytes: 0,
+            imported_store_paths: Vec::new(),
+        });
+    }
+
+    let store_dir = handle.store_dir();
+    let validated_items = validate_catalog_nar_import_items(items, store_dir)?;
+    let mut skipped_already_present_count: u64 = 0;
+    let mut to_import: Vec<&ValidatedCatalogNarImportItem> = Vec::with_capacity(validated_items.len());
+
+    for item in &validated_items {
+        if let Some(existing) = handle.pathinfo_service().get(*item.store_path.digest()).await.map_err(|error| {
+            Error::PathInfoService(format!("checking existing PathInfo for {}: {error}", item.abs_store_path))
+        })? {
+            if existing.store_path != item.store_path {
+                return Err(Error::Store(format!(
+                    "existing PathInfo identity conflict for {}: found {}",
+                    item.abs_store_path, existing.store_path
+                )));
+            }
+            if let Some(expected_sha256) = item.expected_sha256
+                && existing.nar_sha256 != expected_sha256
+            {
+                return Err(Error::Store(format!(
+                    "existing PathInfo NAR SHA-256 conflicts with catalog nar_hash for {}",
+                    item.abs_store_path
+                )));
+            }
+            let materialized_path = Path::new(handle.output_dir_str()).join(item.store_path.to_string());
+            if handle.castore_has_complete_content(&existing.node).await?
+                && materialized_nar_matches(&materialized_path, &existing).await?
+            {
+                skipped_already_present_count = skipped_already_present_count.saturating_add(1);
+                continue;
+            }
+        }
+        to_import.push(item);
+    }
+
+    if to_import.is_empty() {
+        handle.revalidate_overlay_bases()?;
+        return Ok(CatalogNarImportReport {
+            imported_count: 0,
+            skipped_already_present_count,
+            total_nar_bytes: 0,
+            imported_store_paths: Vec::new(),
+        });
+    }
+
+    let (candidate_map, reference_pattern) = collect_catalog_reference_candidates(handle, &validated_items).await?;
+
+    // Verify BLAKE3, scan references, ingest NAR into castore, and verify SRI SHA-256 for EVERY
+    // item before persisting any PathInfo or materializing any tree on disk.
+    let mut prepared_admissions: Vec<PathInfo> = Vec::with_capacity(to_import.len());
+    for item in &to_import {
+        handle.revalidate_overlay_bases()?;
+        let path_info = ingest_verified_catalog_nar(handle, item, &reference_pattern, &candidate_map).await?;
+        prepared_admissions.push(path_info);
+    }
+
+    let mut imported_count: u64 = 0;
+    let mut total_nar_bytes: u64 = 0;
+    let mut imported_store_paths: Vec<String> = Vec::with_capacity(prepared_admissions.len());
+
+    for path_info in prepared_admissions {
+        handle.revalidate_overlay_bases()?;
+        handle.pathinfo_service().put(path_info.clone()).await.map_err(|error| {
+            Error::PathInfoService(format!(
+                "persisting catalog PathInfo for {}: {error}",
+                path_info.store_path.to_absolute_path_with_prefix(store_dir)
+            ))
+        })?;
+        export_admitted_path(handle, &path_info, PullTransport::CatalogDelta).await?;
+        handle.revalidate_overlay_bases()?;
+
+        imported_count = imported_count.saturating_add(1);
+        total_nar_bytes = total_nar_bytes.saturating_add(path_info.nar_size);
+        imported_store_paths.push(path_info.store_path.to_absolute_path_with_prefix(store_dir));
+    }
+
+    imported_store_paths.sort();
+    debug_assert_eq!(imported_store_paths.len(), usize::try_from(imported_count).unwrap_or(usize::MAX));
+    Ok(CatalogNarImportReport {
+        imported_count,
+        skipped_already_present_count,
+        total_nar_bytes,
+        imported_store_paths,
+    })
+}
+
+fn parse_expected_blake3_hex(hex_str: &str) -> Result<[u8; CATALOG_BLAKE3_DIGEST_BYTES], Error> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != CATALOG_BLAKE3_HEX_LEN {
+        return Err(Error::Store(format!(
+            "catalog NAR expected BLAKE3 hex length mismatch: expected {CATALOG_BLAKE3_HEX_LEN} lowercase hex chars, got {}",
+            trimmed.len()
+        )));
+    }
+    let decoded = data_encoding::HEXLOWER
+        .decode(trimmed.as_bytes())
+        .map_err(|error| Error::Store(format!("invalid lowercase hex catalog BLAKE3 digest '{trimmed}': {error}")))?;
+    if decoded.len() != CATALOG_BLAKE3_DIGEST_BYTES {
+        return Err(Error::Store(format!(
+            "decoded catalog BLAKE3 digest length mismatch: expected {CATALOG_BLAKE3_DIGEST_BYTES} bytes, got {}",
+            decoded.len()
+        )));
+    }
+    let mut digest = [0u8; CATALOG_BLAKE3_DIGEST_BYTES];
+    digest.copy_from_slice(&decoded);
+    Ok(digest)
+}
+
+fn parse_expected_nar_sha256_sri(sri: &str) -> Result<[u8; 32], Error> {
+    let trimmed = sri.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Store("catalog NAR expected SRI hash must not be empty".to_string()));
+    }
+    let parsed = NixHash::from_sri(trimmed)
+        .map_err(|error| Error::Store(format!("malformed catalog NAR SRI hash '{trimmed}': {error}")))?;
+    match parsed {
+        NixHash::Sha256(digest) => Ok(digest),
+        other => Err(Error::Store(format!(
+            "unsupported catalog NAR SRI hash algorithm '{}' in '{trimmed}'; expected sha256",
+            other.algo()
+        ))),
+    }
+}
+
+fn validate_catalog_nar_import_items(
+    items: &[CatalogNarImportItem],
+    store_dir: &str,
+) -> Result<Vec<ValidatedCatalogNarImportItem>, Error> {
+    assert!(!store_dir.is_empty(), "store_dir must not be empty");
+    let mut validated = Vec::with_capacity(items.len());
+    let mut seen: BTreeMap<[u8; 20], ([u8; CATALOG_BLAKE3_DIGEST_BYTES], Option<[u8; 32]>, String)> = BTreeMap::new();
+
+    for item in items {
+        if item.nar_file.as_os_str().is_empty() {
+            return Err(Error::Store(format!(
+                "catalog NAR import item for '{}' has empty nar_file path",
+                item.store_path
+            )));
+        }
+        let store_path = StorePath::<String>::from_absolute_path_with_prefix(item.store_path.as_bytes(), store_dir)
+            .map_err(|error| {
+                Error::Store(format!(
+                    "catalog NAR import store_path '{}' is invalid for store_dir '{store_dir}': {error}",
+                    item.store_path
+                ))
+            })?;
+        let canonical = store_path.to_absolute_path_with_prefix(store_dir);
+        if canonical != item.store_path {
+            return Err(Error::Store(format!(
+                "catalog NAR import store_path '{}' is not canonical (expected '{canonical}')",
+                item.store_path
+            )));
+        }
+        let expected_blake3 = parse_expected_blake3_hex(&item.expected_blake3_hex)?;
+        let expected_sha256 = match item.expected_nar_hash_sri.as_deref() {
+            Some(sri) => Some(parse_expected_nar_sha256_sri(sri)?),
+            None => None,
+        };
+
+        let digest_key = *store_path.digest();
+        if let Some((prev_blake3, prev_sha256, prev_path)) = seen.get(&digest_key) {
+            if *prev_path != canonical || *prev_blake3 != expected_blake3 || *prev_sha256 != expected_sha256 {
+                return Err(Error::Store(format!("conflicting duplicate catalog NAR import item for '{canonical}'")));
+            }
+            continue;
+        }
+        seen.insert(digest_key, (expected_blake3, expected_sha256, canonical.clone()));
+
+        let mut extra_candidates = Vec::new();
+        for raw_candidate in &item.candidate_store_paths {
+            if let Ok(candidate_path) =
+                StorePath::<String>::from_absolute_path_with_prefix(raw_candidate.as_bytes(), store_dir)
+                && candidate_path.to_absolute_path_with_prefix(store_dir) == *raw_candidate
+            {
+                extra_candidates.push(candidate_path);
+            }
+        }
+
+        validated.push(ValidatedCatalogNarImportItem {
+            abs_store_path: canonical,
+            store_path,
+            nar_file: item.nar_file.clone(),
+            expected_blake3,
+            expected_sha256,
+            extra_candidates,
+        });
+    }
+
+    Ok(validated)
+}
+
+fn store_path_reference_prefix(store_dir: &str, store_path: &StorePath<String>) -> String {
+    format!("{store_dir}/{}", nixbase32::encode(store_path.digest()))
+}
+
+async fn collect_catalog_reference_candidates(
+    handle: &StoreHandle,
+    validated_items: &[ValidatedCatalogNarImportItem],
+) -> Result<(BTreeMap<String, StorePath<String>>, ReferencePattern<String>), Error> {
+    let store_dir = handle.store_dir();
+    let mut candidate_map: BTreeMap<String, StorePath<String>> = BTreeMap::new();
+
+    for item in validated_items {
+        let key = store_path_reference_prefix(store_dir, &item.store_path);
+        candidate_map.entry(key).or_insert_with(|| item.store_path.clone());
+        for extra in &item.extra_candidates {
+            let extra_key = store_path_reference_prefix(store_dir, extra);
+            candidate_map.entry(extra_key).or_insert_with(|| extra.clone());
+        }
+    }
+
+    let mut pathinfo_stream = handle.pathinfo_service().list();
+    for _ in 0..MAX_PULL_PATHS {
+        let Some(next_res) = pathinfo_stream.next().await else {
+            break;
+        };
+        let path_info = next_res.map_err(|error| {
+            Error::PathInfoService(format!("listing existing PathInfo entries for reference scanning: {error}"))
+        })?;
+        let key = store_path_reference_prefix(store_dir, &path_info.store_path);
+        candidate_map.entry(key).or_insert(path_info.store_path);
+    }
+
+    let patterns: Vec<String> = candidate_map.keys().cloned().collect();
+    let reference_pattern = ReferencePattern::new(patterns);
+    Ok((candidate_map, reference_pattern))
+}
+
+async fn verify_nar_blake3_and_scan_references(
+    nar_file: &Path,
+    expected_blake3: &[u8; CATALOG_BLAKE3_DIGEST_BYTES],
+    reference_pattern: &ReferencePattern<String>,
+    candidate_map: &BTreeMap<String, StorePath<String>>,
+) -> Result<(u64, Vec<StorePath<String>>), Error> {
+    let file = tokio::fs::File::open(nar_file)
+        .await
+        .map_err(|error| Error::Store(format!("opening verified catalog NAR {}: {error}", nar_file.display())))?;
+    let scanner = ReferenceScanner::new(reference_pattern.clone());
+    let mut reader = ReferenceReader::with_capacity(CATALOG_NAR_STREAM_CHUNK_BYTES, &scanner, file);
+
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; CATALOG_NAR_STREAM_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    let max_reads = MAX_PULL_NAR_OBSERVATION_BYTES
+        .checked_div(u64::try_from(CATALOG_NAR_STREAM_CHUNK_BYTES).unwrap_or(1))
+        .unwrap_or(0)
+        .saturating_add(2);
+    let mut reached_eof = false;
+    for _ in 0..max_reads {
+        let read_count = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|error| Error::Store(format!("reading catalog NAR {}: {error}", nar_file.display())))?;
+        if read_count == 0 {
+            reached_eof = true;
+            break;
+        }
+        let read_bytes = u64::try_from(read_count)
+            .map_err(|_| Error::Store(format!("catalog NAR {} read size overflow", nar_file.display())))?;
+        total_bytes = total_bytes.saturating_add(read_bytes);
+        if total_bytes > MAX_PULL_NAR_OBSERVATION_BYTES {
+            return Err(Error::Store(format!(
+                "catalog NAR {} exceeds maximum observation size ({MAX_PULL_NAR_OBSERVATION_BYTES} bytes)",
+                nar_file.display()
+            )));
+        }
+        blake3_hasher.update(&buffer[..read_count]);
+    }
+    if !reached_eof {
+        return Err(Error::Store(format!(
+            "catalog NAR {} exceeded bounded streaming read iterations",
+            nar_file.display()
+        )));
+    }
+
+    let actual_blake3 = *blake3_hasher.finalize().as_bytes();
+    if actual_blake3 != *expected_blake3 {
+        return Err(Error::Store(format!(
+            "catalog NAR {} failed BLAKE3 verification (expected {}, got {})",
+            nar_file.display(),
+            data_encoding::HEXLOWER.encode(expected_blake3),
+            data_encoding::HEXLOWER.encode(&actual_blake3)
+        )));
+    }
+    if total_bytes == 0 {
+        return Err(Error::Store(format!("catalog NAR {} is empty", nar_file.display())));
+    }
+
+    let matched_keys: BTreeSet<String> = scanner.finalise();
+    let mut references: Vec<StorePath<String>> =
+        matched_keys.iter().filter_map(|matched_key| candidate_map.get(matched_key).cloned()).collect();
+    references.sort_by(|left, right| left.to_string().cmp(&right.to_string()));
+    references.dedup_by(|left, right| left.digest() == right.digest());
+
+    Ok((total_bytes, references))
+}
+
+async fn ingest_verified_catalog_nar(
+    handle: &StoreHandle,
+    item: &ValidatedCatalogNarImportItem,
+    reference_pattern: &ReferencePattern<String>,
+    candidate_map: &BTreeMap<String, StorePath<String>>,
+) -> Result<PathInfo, Error> {
+    let (file_bytes, references) =
+        verify_nar_blake3_and_scan_references(&item.nar_file, &item.expected_blake3, reference_pattern, candidate_map)
+            .await?;
+
+    let nar_file = tokio::fs::File::open(&item.nar_file).await.map_err(|error| {
+        Error::Store(format!("re-opening verified catalog NAR {}: {error}", item.nar_file.display()))
+    })?;
+    let nar_reader = tokio::io::BufReader::new(nar_file);
+    let mut bounded_nar_reader = nar_reader.take(file_bytes.saturating_add(1));
+    let (node, nar_sha256, nar_size) =
+        ingest_nar_and_hash(handle.blob_service(), handle.directory_service(), &mut bounded_nar_reader, &None)
+            .await
+            .map_err(|error| {
+                Error::Store(format!(
+                    "ingesting catalog NAR {} for {}: {error}",
+                    item.nar_file.display(),
+                    item.abs_store_path
+                ))
+            })?;
+
+    if nar_size != file_bytes {
+        return Err(Error::Store(format!(
+            "catalog NAR {} for {} has trailing or truncated bytes (ingested {nar_size} bytes, file is {file_bytes} bytes)",
+            item.nar_file.display(),
+            item.abs_store_path
+        )));
+    }
+    if let Some(expected_sha256) = item.expected_sha256
+        && nar_sha256 != expected_sha256
+    {
+        return Err(Error::Store(format!(
+            "catalog NAR SHA-256 mismatch for {}: expected {}, got {}",
+            item.abs_store_path,
+            data_encoding::HEXLOWER.encode(&expected_sha256),
+            data_encoding::HEXLOWER.encode(&nar_sha256)
+        )));
+    }
+
+    Ok(PathInfo {
+        store_path: item.store_path.clone(),
+        node,
+        references,
+        nar_sha256,
+        nar_size,
+        signatures: Vec::new(),
+        deriver: None,
+        ca: None,
+    })
 }
 
 #[cfg(test)]
@@ -4935,5 +5364,225 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("does not exist"), "error: {err}");
+    }
+
+    async fn build_directory_nar_bytes(handle: &StoreHandle, files: &[(&str, &[u8], bool)]) -> (Vec<u8>, [u8; 32]) {
+        let mut dir = Directory::new();
+        for (name, content, executable) in files {
+            let mut writer = handle.blob_service().open_write().await;
+            writer.write_all(content).await.unwrap();
+            let digest = writer.close().await.unwrap();
+            dir.add(snix_castore::PathComponent::try_from(*name).unwrap(), Node::File {
+                digest,
+                size: content.len() as u64,
+                executable: *executable,
+            })
+            .unwrap();
+        }
+        let dir_size = dir.size();
+        let dir_digest = handle.directory_service().put(dir).await.unwrap();
+        let root_node = Node::Directory {
+            digest: dir_digest,
+            size: dir_size,
+        };
+        let nar_bytes = render_nar_bytes(handle, &root_node).await;
+        let nar_sha256: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&nar_bytes).into()
+        };
+        (nar_bytes, nar_sha256)
+    }
+
+    #[tokio::test]
+    async fn import_verified_catalog_nars_ingests_scans_references_materializes_and_skips_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builder_store = open_test_store(&tmp.path().join("builder")).await;
+        let target_store = open_test_store(&tmp.path().join("target")).await;
+
+        // Pre-populate an existing path in target_store so reference scanning discovers existing store
+        // paths.
+        let existing_pi = make_signed_pathinfo(&target_store, "existing-dep-1.0", b"existing dep payload").await;
+        target_store.pathinfo_service().put(existing_pi.clone()).await.unwrap();
+        let existing_abs = existing_pi.store_path.to_absolute_path_with_prefix(target_store.output_dir_str());
+        assert!(!Path::new(&existing_abs).exists());
+        let existing_logical = existing_pi.store_path.to_absolute_path_with_prefix(target_store.store_dir());
+
+        let lib_sp = StorePath::<String>::from_name_and_digest_fixed("catalog-lib-1.0", [0x11; 20]).unwrap();
+        let app_sp = StorePath::<String>::from_name_and_digest_fixed("catalog-app-1.0", [0x22; 20]).unwrap();
+        let unknown_sp = StorePath::<String>::from_name_and_digest_fixed("unknown-ghost-9.9", [0x33; 20]).unwrap();
+        let lib_logical = lib_sp.to_absolute_path_with_prefix(target_store.store_dir());
+        let app_logical = app_sp.to_absolute_path_with_prefix(target_store.store_dir());
+        let unknown_logical = unknown_sp.to_absolute_path_with_prefix(target_store.store_dir());
+
+        let (lib_nar, lib_sha256) =
+            build_directory_nar_bytes(&builder_store, &[("lib.txt", b"hello lib\n", false)]).await;
+        let app_script = format!(
+            "#!/bin/sh\necho {lib_logical}/lib.txt\necho {existing_logical}\necho {app_logical}/run\necho {unknown_logical}\n"
+        );
+        let (app_nar, app_sha256) =
+            build_directory_nar_bytes(&builder_store, &[("run", app_script.as_bytes(), true)]).await;
+
+        let nar_dir = tmp.path().join("nars");
+        std::fs::create_dir_all(&nar_dir).unwrap();
+        let lib_nar_file = nar_dir.join(lib_sp.to_string());
+        let app_nar_file = nar_dir.join(app_sp.to_string());
+        std::fs::write(&lib_nar_file, &lib_nar).unwrap();
+        std::fs::write(&app_nar_file, &app_nar).unwrap();
+
+        let lib_b3 = blake3::hash(&lib_nar).to_hex().to_string();
+        let app_b3 = blake3::hash(&app_nar).to_hex().to_string();
+        let lib_sri = NixHash::Sha256(lib_sha256).to_sri_string();
+        let app_sri = NixHash::Sha256(app_sha256).to_sri_string();
+
+        let items = vec![
+            CatalogNarImportItem {
+                store_path: app_logical.clone(),
+                nar_file: app_nar_file.clone(),
+                expected_blake3_hex: app_b3.clone(),
+                expected_nar_hash_sri: Some(app_sri.clone()),
+                candidate_store_paths: vec![],
+            },
+            CatalogNarImportItem {
+                store_path: lib_logical.clone(),
+                nar_file: lib_nar_file.clone(),
+                expected_blake3_hex: lib_b3.clone(),
+                expected_nar_hash_sri: Some(lib_sri.clone()),
+                candidate_store_paths: vec![],
+            },
+        ];
+
+        let report = import_verified_catalog_nars(&target_store, &items).await.unwrap();
+        assert_eq!(report.imported_count, 2);
+        assert_eq!(report.skipped_already_present_count, 0);
+        assert_eq!(report.total_nar_bytes, (lib_nar.len() + app_nar.len()) as u64);
+        let mut expected_paths = vec![lib_logical.clone(), app_logical.clone()];
+        expected_paths.sort();
+        assert_eq!(report.imported_store_paths, expected_paths);
+
+        // Verify PathInfo persisted in redb with verified SHA-256, size, and scanned references.
+        let lib_pi = target_store.pathinfo_service().get(*lib_sp.digest()).await.unwrap().expect("lib PathInfo");
+        assert_eq!(lib_pi.nar_sha256, lib_sha256);
+        assert_eq!(lib_pi.nar_size, lib_nar.len() as u64);
+        assert!(lib_pi.references.is_empty(), "leaf lib has no references");
+
+        let app_pi = target_store.pathinfo_service().get(*app_sp.digest()).await.unwrap().expect("app PathInfo");
+        assert_eq!(app_pi.nar_sha256, app_sha256);
+        assert_eq!(app_pi.nar_size, app_nar.len() as u64);
+        let app_ref_strings: Vec<String> = app_pi.references.iter().map(ToString::to_string).collect();
+        let mut expected_refs = vec![
+            existing_pi.store_path.to_string(),
+            lib_sp.to_string(),
+            app_sp.to_string(),
+        ];
+        expected_refs.sort();
+        assert_eq!(app_ref_strings, expected_refs, "must capture existing + catalog + self refs and ignore unknown");
+
+        // Verify files materialized on disk with exact contents.
+        let lib_disk = Path::new(target_store.output_dir_str()).join(lib_sp.to_string()).join("lib.txt");
+        let app_disk = Path::new(target_store.output_dir_str()).join(app_sp.to_string()).join("run");
+        assert_eq!(std::fs::read(&lib_disk).unwrap(), b"hello lib\n");
+        assert_eq!(std::fs::read(&app_disk).unwrap(), app_script.as_bytes());
+
+        // Second run must report skipped_already_present_count without re-importing.
+        let second = import_verified_catalog_nars(&target_store, &items).await.unwrap();
+        assert_eq!(second.imported_count, 0);
+        assert_eq!(second.skipped_already_present_count, 2);
+        assert_eq!(second.total_nar_bytes, 0);
+        assert!(second.imported_store_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_verified_catalog_nars_fails_closed_on_wrong_sri_and_corrupt_nar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builder_store = open_test_store(&tmp.path().join("builder")).await;
+        let target_store = open_test_store(&tmp.path().join("target")).await;
+
+        let good_sp = StorePath::<String>::from_name_and_digest_fixed("good-pkg-1.0", [0x44; 20]).unwrap();
+        let bad_sp = StorePath::<String>::from_name_and_digest_fixed("bad-pkg-1.0", [0x55; 20]).unwrap();
+        let good_logical = good_sp.to_absolute_path_with_prefix(target_store.store_dir());
+        let bad_logical = bad_sp.to_absolute_path_with_prefix(target_store.store_dir());
+
+        let (good_nar, good_sha256) = build_directory_nar_bytes(&builder_store, &[("ok.txt", b"ok", false)]).await;
+        let (bad_nar, _) = build_directory_nar_bytes(&builder_store, &[("bad.txt", b"bad", false)]).await;
+
+        let nar_dir = tmp.path().join("nars");
+        std::fs::create_dir_all(&nar_dir).unwrap();
+        let good_file = nar_dir.join("good.nar");
+        let bad_file = nar_dir.join("bad.nar");
+        let corrupt_file = nar_dir.join("corrupt.nar");
+        std::fs::write(&good_file, &good_nar).unwrap();
+        std::fs::write(&bad_file, &bad_nar).unwrap();
+        let corrupt_bytes = b"this is definitely not a nix-archive-1 stream";
+        std::fs::write(&corrupt_file, corrupt_bytes).unwrap();
+
+        let wrong_sri = NixHash::Sha256([0xAA; 32]).to_sri_string();
+        let good_item = CatalogNarImportItem {
+            store_path: good_logical.clone(),
+            nar_file: good_file.clone(),
+            expected_blake3_hex: blake3::hash(&good_nar).to_hex().to_string(),
+            expected_nar_hash_sri: Some(NixHash::Sha256(good_sha256).to_sri_string()),
+            candidate_store_paths: vec![],
+        };
+
+        // Case 1: wrong SRI sha256 on item 2 must abort entire batch before persisting item 1.
+        let wrong_sri_item = CatalogNarImportItem {
+            store_path: bad_logical.clone(),
+            nar_file: bad_file.clone(),
+            expected_blake3_hex: blake3::hash(&bad_nar).to_hex().to_string(),
+            expected_nar_hash_sri: Some(wrong_sri),
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[good_item.clone(), wrong_sri_item]).await.unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(target_store.pathinfo_service().get(*good_sp.digest()).await.unwrap().is_none());
+        assert!(target_store.pathinfo_service().get(*bad_sp.digest()).await.unwrap().is_none());
+        assert!(!Path::new(target_store.output_dir_str()).join(good_sp.to_string()).exists());
+        assert!(!Path::new(target_store.output_dir_str()).join(bad_sp.to_string()).exists());
+
+        // Case 2: corrupted non-NAR bytes (even with matching BLAKE3) must fail closed, persisting nothing.
+        let corrupt_item = CatalogNarImportItem {
+            store_path: bad_logical.clone(),
+            nar_file: corrupt_file.clone(),
+            expected_blake3_hex: blake3::hash(corrupt_bytes).to_hex().to_string(),
+            expected_nar_hash_sri: None,
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[good_item.clone(), corrupt_item]).await.unwrap_err();
+        assert!(err.to_string().contains("ingesting catalog NAR"), "unexpected error: {err}");
+        assert!(target_store.pathinfo_service().get(*good_sp.digest()).await.unwrap().is_none());
+        assert!(!Path::new(target_store.output_dir_str()).join(good_sp.to_string()).exists());
+
+        // Case 3: non-sha256 SRI (e.g. sha512) and malformed SRI must fail closed.
+        let non_sha256_item = CatalogNarImportItem {
+            store_path: good_logical.clone(),
+            nar_file: good_file.clone(),
+            expected_blake3_hex: blake3::hash(&good_nar).to_hex().to_string(),
+            expected_nar_hash_sri: Some(NixHash::Sha512(Box::new([0xBB; 64])).to_sri_string()),
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[non_sha256_item]).await.unwrap_err();
+        assert!(err.to_string().contains("expected sha256"), "unexpected error: {err}");
+
+        // Case 4: wrong store_dir prefix must fail closed.
+        let wrong_prefix_item = CatalogNarImportItem {
+            store_path: format!("/mantle/store/{}", good_sp),
+            nar_file: good_file.clone(),
+            expected_blake3_hex: blake3::hash(&good_nar).to_hex().to_string(),
+            expected_nar_hash_sri: None,
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[wrong_prefix_item]).await.unwrap_err();
+        assert!(err.to_string().contains("invalid for store_dir"), "unexpected error: {err}");
+
+        // Case 5: BLAKE3 mismatch must fail closed.
+        let wrong_b3_item = CatalogNarImportItem {
+            store_path: good_logical,
+            nar_file: good_file,
+            expected_blake3_hex: "0".repeat(64),
+            expected_nar_hash_sri: None,
+            candidate_store_paths: vec![],
+        };
+        let err = import_verified_catalog_nars(&target_store, &[wrong_b3_item]).await.unwrap_err();
+        assert!(err.to_string().contains("BLAKE3 verification"), "unexpected error: {err}");
     }
 }
