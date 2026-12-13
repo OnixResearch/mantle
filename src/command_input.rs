@@ -264,6 +264,7 @@ mod tests {
             StoreAction::Roots { migrate: false },
             StoreAction::Info {
                 batch: false,
+                closure_members_only: false,
                 paths: vec![String::from("/mantle/store/aaaaaaaa")],
             },
             StoreAction::Pin {

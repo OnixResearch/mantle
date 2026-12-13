@@ -18,6 +18,10 @@ const PATHINFO_SCAN_COUNT_MAX_USIZE: usize = 1_000_000;
 pub(crate) const MAX_STORE_INFO_BATCH_PATHS: usize = 1_024;
 const STORE_INFO_SCHEMA: &str = "mantle-store-info-v3";
 const STORE_INFO_BATCH_SCHEMA: &str = "mantle-store-info-batch-v1";
+const STORE_INFO_MEMBERS_SCHEMA: &str = "mantle-store-info-members-v1";
+const MAX_CLOSURE_MEMBERS_NODES_COUNT: u32 = PATHINFO_SCAN_COUNT_MAX;
+const MAX_CLOSURE_MEMBERS_EDGES_COUNT: u32 = 16_777_216;
+const MAX_CLOSURE_MEMBERS_DEPTH_COUNT: u32 = 4_096;
 const MAX_FOREIGN_RECEIPT_ROOT_PATHS: usize = 64;
 const MAX_FOREIGN_REALIZATION_RECEIPT_BYTES: u64 = 16_777_216;
 const FOREIGN_REALIZATION_RECEIPT_READ_LIMIT: u64 = MAX_FOREIGN_REALIZATION_RECEIPT_BYTES + 1;
@@ -177,7 +181,10 @@ fn deny_unrestricted_command_under_view(
     view: Option<&std::sync::Arc<dyn crunch_store::LogicalPathView>>,
 ) -> Result<(), RunError> {
     let is_restricted = view.is_some();
-    let is_exact_info = matches!(action, crate::StoreAction::Info { .. });
+    let is_exact_info = matches!(action, crate::StoreAction::Info {
+        closure_members_only: false,
+        ..
+    });
     debug_assert!(!crunch_store::RESTRICTED_VIEW_DENIED.is_empty());
     debug_assert!(view.is_none() || is_restricted);
     if is_restricted && !is_exact_info {
@@ -193,7 +200,11 @@ async fn cmd_store_async(action: crate::StoreAction, context: StoreCommandContex
             let store = open_store(context).await?;
             cmd_store_list(&store, context.plan.operation, context.is_json_output).await
         }
-        crate::StoreAction::Info { batch, paths } => cmd_store_info_action(batch, &paths, context).await,
+        crate::StoreAction::Info {
+            batch,
+            closure_members_only,
+            paths,
+        } => cmd_store_info_action(batch, closure_members_only, &paths, context).await,
         crate::StoreAction::Roots { migrate } => {
             let _guard = if migrate {
                 Some(store_mutation_guard(context, "store-roots-migrate")?)
@@ -880,11 +891,7 @@ impl<'a> StoreInfoEntryIndex<'a> {
         }
     }
 
-    fn match_entries(
-        &self,
-        query: &str,
-        store_dir: &str,
-    ) -> (Vec<crunch_store::layer::Layered<snix_store::path_info::PathInfo>>, String) {
+    fn match_indices(&self, query: &str, store_dir: &str) -> (Vec<usize>, String) {
         debug_assert!(!query.is_empty());
         debug_assert!(!store_dir.is_empty());
         if let Ok(parsed) =
@@ -892,18 +899,182 @@ impl<'a> StoreInfoEntryIndex<'a> {
             && parsed.to_absolute_path_with_prefix(store_dir) == query
         {
             let key = parsed.to_string();
-            let matched =
-                self.by_store_path.get(&key).map(|&index| vec![self.entries[index].clone()]).unwrap_or_default();
+            let matched = self.by_store_path.get(&key).copied().into_iter().collect();
             return (matched, key);
         }
         let matched = self
-            .entries
+            .basenames
             .iter()
-            .zip(&self.basenames)
+            .enumerate()
             .filter(|(_, basename)| basename.contains(query))
-            .map(|(entry, _)| entry.clone())
+            .map(|(index, _)| index)
             .collect();
         (matched, query.to_string())
+    }
+
+    fn match_entries(
+        &self,
+        query: &str,
+        store_dir: &str,
+    ) -> (Vec<crunch_store::layer::Layered<snix_store::path_info::PathInfo>>, String) {
+        let (indices, key) = self.match_indices(query, store_dir);
+        let matched = indices.into_iter().map(|index| self.entries[index].clone()).collect();
+        (matched, key)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct StoreInfoClosureMembers {
+    schema: &'static str,
+    store_path: String,
+    completeness: &'static str,
+    unknown_reference_member_count: u32,
+    members: Vec<String>,
+}
+
+enum StoreInfoClosureMembersOutcome {
+    Ok(StoreInfoClosureMembers),
+    NotFound(String),
+    Error(String),
+}
+
+struct StoreInfoClosureMembersBatchEntry {
+    query: String,
+    outcome: StoreInfoClosureMembersOutcome,
+}
+
+struct StoreInfoClosureMembersBatchReport {
+    results: Vec<StoreInfoClosureMembersBatchEntry>,
+}
+
+#[derive(Serialize)]
+struct StoreInfoClosureMembersBatchJson<'a> {
+    schema: &'static str,
+    results: Vec<StoreInfoClosureMembersBatchEntryJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct StoreInfoClosureMembersBatchEntryJson<'a> {
+    query: &'a str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info: Option<&'a StoreInfoClosureMembers>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+struct StoreInfoClosureGraph<'a> {
+    entries: &'a [crunch_store::layer::Layered<snix_store::path_info::PathInfo>],
+    by_store_path: std::collections::HashMap<&'a nix_compat::store_path::StorePath<String>, usize>,
+    logical_paths: Vec<Option<String>>,
+    store_dir: &'a str,
+}
+
+impl<'a> StoreInfoClosureGraph<'a> {
+    fn new(entries: &'a [crunch_store::layer::Layered<snix_store::path_info::PathInfo>], store_dir: &'a str) -> Self {
+        assert!(!store_dir.is_empty());
+        assert!(store_dir.starts_with('/'));
+        let mut by_store_path = std::collections::HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            by_store_path.insert(&entry.value.store_path, index);
+        }
+        debug_assert!(by_store_path.len() <= entries.len());
+        Self {
+            entries,
+            by_store_path,
+            logical_paths: vec![None; entries.len()],
+            store_dir,
+        }
+    }
+
+    fn logical_path(&mut self, index: usize) -> &str {
+        assert!(index < self.entries.len());
+        let store_dir = self.store_dir;
+        let entry = &self.entries[index];
+        let slot = &mut self.logical_paths[index];
+        let path = slot.get_or_insert_with(|| entry.value.store_path.to_absolute_path_with_prefix(store_dir));
+        debug_assert!(path.starts_with(store_dir));
+        path.as_str()
+    }
+
+    fn traverse_root(&mut self, root_index: usize) -> Result<StoreInfoClosureMembers, String> {
+        assert!(root_index < self.entries.len());
+        debug_assert!(!self.store_dir.is_empty());
+        let (visited_indices, unknown_reference_member_count) = self.walk_closure_indices(root_index)?;
+        let mut members = Vec::with_capacity(visited_indices.len());
+        for index in visited_indices {
+            members.push(self.logical_path(index).to_string());
+        }
+        members.sort();
+        members.dedup();
+        let store_path = self.logical_path(root_index).to_string();
+        let completeness = if unknown_reference_member_count == 0 {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        debug_assert!(!members.is_empty());
+        debug_assert!(members.binary_search(&store_path).is_ok());
+        Ok(StoreInfoClosureMembers {
+            schema: STORE_INFO_MEMBERS_SCHEMA,
+            store_path,
+            completeness,
+            unknown_reference_member_count,
+            members,
+        })
+    }
+
+    fn walk_closure_indices(&self, root_index: usize) -> Result<(Vec<usize>, u32), String> {
+        assert!(root_index < self.entries.len());
+        let max_nodes_usize = usize::try_from(MAX_CLOSURE_MEMBERS_NODES_COUNT)
+            .map_err(|_| "closure node limit exceeds platform usize".to_string())?;
+        let mut visited = std::collections::HashSet::with_capacity(64);
+        let mut missing_refs = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::with_capacity(64);
+        let mut visited_order = Vec::with_capacity(64);
+        visited.insert(root_index);
+        queue.push_back((root_index, 0_u32));
+
+        let mut examined_edges_count: u32 = 0;
+        let max_steps = MAX_CLOSURE_MEMBERS_NODES_COUNT.saturating_add(1);
+        for _step in 0..max_steps {
+            let Some((current_index, depth_count)) = queue.pop_front() else {
+                break;
+            };
+            visited_order.push(current_index);
+            let references = &self.entries[current_index].value.references;
+            if !references.is_empty() && depth_count >= MAX_CLOSURE_MEMBERS_DEPTH_COUNT {
+                return Err(format!("closure traversal exceeded maximum depth {MAX_CLOSURE_MEMBERS_DEPTH_COUNT}"));
+            }
+            let next_depth = depth_count.saturating_add(1);
+            for reference in references {
+                if examined_edges_count >= MAX_CLOSURE_MEMBERS_EDGES_COUNT {
+                    return Err(format!(
+                        "closure traversal exceeded maximum edge count {MAX_CLOSURE_MEMBERS_EDGES_COUNT}"
+                    ));
+                }
+                examined_edges_count = examined_edges_count.saturating_add(1);
+                if let Some(&target_index) = self.by_store_path.get(reference) {
+                    if visited.insert(target_index) {
+                        if visited.len() > max_nodes_usize {
+                            return Err(format!(
+                                "closure traversal exceeded maximum node count {MAX_CLOSURE_MEMBERS_NODES_COUNT}"
+                            ));
+                        }
+                        queue.push_back((target_index, next_depth));
+                    }
+                } else {
+                    missing_refs.insert(reference);
+                }
+            }
+        }
+        if !queue.is_empty() {
+            return Err(format!("closure traversal exceeded maximum node count {MAX_CLOSURE_MEMBERS_NODES_COUNT}"));
+        }
+        let unknown_count = u32::try_from(missing_refs.len())
+            .map_err(|_| "unknown reference count exceeds u32 capacity".to_string())?;
+        debug_assert!(!visited_order.is_empty());
+        Ok((visited_order, unknown_count))
     }
 }
 
@@ -924,6 +1095,7 @@ fn validate_store_info_paths(paths: &[String]) -> Result<(), RunError> {
 
 async fn cmd_store_info_action(
     is_batch: bool,
+    is_closure_members_only: bool,
     paths: &[String],
     context: StoreCommandContext<'_>,
 ) -> Result<(), RunError> {
@@ -931,6 +1103,17 @@ async fn cmd_store_info_action(
     let is_batch_mode = is_batch || paths.len() > 1;
     debug_assert!(is_batch_mode || paths.len() == 1);
     debug_assert!(!paths.is_empty());
+    if is_closure_members_only {
+        if context.view.is_some() {
+            return Err(RunError::Internal(crunch_store::RESTRICTED_VIEW_DENIED.to_string()));
+        }
+        if !is_batch_mode {
+            let report = collect_store_info_closure_members_single(&paths[0], context).await?;
+            return render_store_info_closure_members_single(&report, context.is_json_output);
+        }
+        let report = collect_store_info_closure_members_batch(paths, context).await?;
+        return render_store_info_closure_members_batch(&report, context.is_json_output);
+    }
     if !is_batch_mode {
         let path = &paths[0];
         // A restricted view gates the exact path BEFORE the backend opens, so
@@ -946,6 +1129,203 @@ async fn cmd_store_info_action(
     }
     let report = collect_store_info_batch(paths, context).await?;
     render_store_info_batch(&report, context.is_json_output)
+}
+
+async fn collect_store_info_closure_members_single(
+    path: &str,
+    context: StoreCommandContext<'_>,
+) -> Result<StoreInfoClosureMembers, RunError> {
+    if context.view.is_some() {
+        return Err(RunError::Internal(crunch_store::RESTRICTED_VIEW_DENIED.to_string()));
+    }
+    if path.is_empty() {
+        return Err(RunError::Internal("store info path filter must not be empty".to_string()));
+    }
+    let store = open_store(context).await?;
+    let entries = execute_store_port(context.plan.operation, StoreLeaf::Info, async {
+        store.list_pathinfos_with_layer().await.map_err(|error| RunError::Internal(format!("{error}")))
+    })
+    .await?;
+    let index = StoreInfoEntryIndex::new(&entries);
+    let (indices, match_filter) = index.match_indices(path, store.store_dir());
+    if indices.is_empty() {
+        return Err(RunError::Internal(format!("no PathInfo matching '{match_filter}'")));
+    }
+    if indices.len() > 1 {
+        return Err(RunError::Internal(format!("ambiguous PathInfo query '{path}' matched {} entries", indices.len())));
+    }
+    let mut graph = StoreInfoClosureGraph::new(&entries, store.store_dir());
+    let info = graph.traverse_root(indices[0]).map_err(RunError::Internal)?;
+    debug_assert!(!info.store_path.is_empty());
+    debug_assert!(!info.members.is_empty());
+    classify_store_result(context.plan.operation, StoreFacts::Rows {
+        rows: 1,
+        invalid_rows: usize::from(info.members.is_empty()),
+    })?;
+    Ok(info)
+}
+
+async fn collect_store_info_closure_members_batch(
+    paths: &[String],
+    context: StoreCommandContext<'_>,
+) -> Result<StoreInfoClosureMembersBatchReport, RunError> {
+    validate_store_info_paths(paths)?;
+    if context.view.is_some() {
+        return Err(RunError::Internal(crunch_store::RESTRICTED_VIEW_DENIED.to_string()));
+    }
+    let store = open_store(context).await?;
+    let entries = execute_store_port(context.plan.operation, StoreLeaf::Info, async {
+        store.list_pathinfos_with_layer().await.map_err(|error| RunError::Internal(format!("{error}")))
+    })
+    .await?;
+    let index = StoreInfoEntryIndex::new(&entries);
+    let mut graph = StoreInfoClosureGraph::new(&entries, store.store_dir());
+    let mut results = Vec::with_capacity(paths.len());
+    for query in paths {
+        let outcome = resolve_closure_members_batch_entry(&index, &mut graph, store.store_dir(), query);
+        results.push(StoreInfoClosureMembersBatchEntry {
+            query: query.clone(),
+            outcome,
+        });
+    }
+    debug_assert_eq!(results.len(), paths.len());
+    debug_assert!(u32::try_from(results.len()).is_ok());
+    let invalid_rows = results
+        .iter()
+        .filter(|entry| match &entry.outcome {
+            StoreInfoClosureMembersOutcome::Ok(info) => info.members.is_empty() || info.store_path.is_empty(),
+            StoreInfoClosureMembersOutcome::NotFound(error) | StoreInfoClosureMembersOutcome::Error(error) => {
+                error.is_empty()
+            }
+        })
+        .count();
+    classify_store_result(context.plan.operation, StoreFacts::Rows {
+        rows: results.len(),
+        invalid_rows,
+    })?;
+    Ok(StoreInfoClosureMembersBatchReport { results })
+}
+
+fn resolve_closure_members_batch_entry(
+    index: &StoreInfoEntryIndex<'_>,
+    graph: &mut StoreInfoClosureGraph<'_>,
+    store_dir: &str,
+    query: &str,
+) -> StoreInfoClosureMembersOutcome {
+    assert!(!store_dir.is_empty());
+    if query.is_empty() {
+        return StoreInfoClosureMembersOutcome::Error("store info path filter must not be empty".to_string());
+    }
+    let (indices, _) = index.match_indices(query, store_dir);
+    debug_assert!(u32::try_from(indices.len()).is_ok());
+    if indices.is_empty() {
+        return StoreInfoClosureMembersOutcome::NotFound(format!("no PathInfo matching '{query}'"));
+    }
+    if indices.len() > 1 {
+        return StoreInfoClosureMembersOutcome::Error(format!(
+            "ambiguous PathInfo query '{query}' matched {} entries",
+            indices.len()
+        ));
+    }
+    match graph.traverse_root(indices[0]) {
+        Ok(info) => StoreInfoClosureMembersOutcome::Ok(info),
+        Err(error) => StoreInfoClosureMembersOutcome::Error(error),
+    }
+}
+
+fn build_closure_members_batch_json<'a>(
+    report: &'a StoreInfoClosureMembersBatchReport,
+) -> StoreInfoClosureMembersBatchJson<'a> {
+    assert!(!report.results.is_empty());
+    assert!(report.results.len() <= MAX_STORE_INFO_BATCH_PATHS);
+    let results = report
+        .results
+        .iter()
+        .map(|item| match &item.outcome {
+            StoreInfoClosureMembersOutcome::Ok(info) => StoreInfoClosureMembersBatchEntryJson {
+                query: item.query.as_str(),
+                status: "ok",
+                info: Some(info),
+                error: None,
+            },
+            StoreInfoClosureMembersOutcome::NotFound(error) => StoreInfoClosureMembersBatchEntryJson {
+                query: item.query.as_str(),
+                status: "not_found",
+                info: None,
+                error: Some(error.as_str()),
+            },
+            StoreInfoClosureMembersOutcome::Error(error) => StoreInfoClosureMembersBatchEntryJson {
+                query: item.query.as_str(),
+                status: "error",
+                info: None,
+                error: Some(error.as_str()),
+            },
+        })
+        .collect();
+    StoreInfoClosureMembersBatchJson {
+        schema: STORE_INFO_BATCH_SCHEMA,
+        results,
+    }
+}
+
+fn render_store_info_closure_members_single(
+    info: &StoreInfoClosureMembers,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    assert!(!info.store_path.is_empty());
+    assert!(!info.members.is_empty());
+    if is_json_output {
+        let encoded = serde_json::to_string(info)
+            .map_err(|error| RunError::Internal(format!("serializing store info closure members: {error}")))?;
+        println!("{encoded}");
+        return Ok(());
+    }
+    print_store_info_closure_members(info);
+    Ok(())
+}
+
+fn render_store_info_closure_members_batch(
+    report: &StoreInfoClosureMembersBatchReport,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    assert!(!report.results.is_empty());
+    assert!(report.results.len() <= MAX_STORE_INFO_BATCH_PATHS);
+    if is_json_output {
+        let payload = build_closure_members_batch_json(report);
+        let encoded = serde_json::to_string(&payload)
+            .map_err(|error| RunError::Internal(format!("serializing store info closure members batch: {error}")))?;
+        println!("{encoded}");
+        return Ok(());
+    }
+    for item in &report.results {
+        match &item.outcome {
+            StoreInfoClosureMembersOutcome::Ok(info) => {
+                println!("--- query: {} (status=ok) ---", item.query);
+                print_store_info_closure_members(info);
+            }
+            StoreInfoClosureMembersOutcome::NotFound(error) => {
+                println!("--- query: {} (status=not_found) ---", item.query);
+                println!("error:      {error}");
+            }
+            StoreInfoClosureMembersOutcome::Error(error) => {
+                println!("--- query: {} (status=error) ---", item.query);
+                println!("error:      {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_store_info_closure_members(info: &StoreInfoClosureMembers) {
+    assert!(!info.store_path.is_empty());
+    assert!(!info.members.is_empty());
+    println!("store_path:   {}", info.store_path);
+    println!("completeness: {}", info.completeness);
+    println!("unknown_reference_member_count: {}", info.unknown_reference_member_count);
+    println!("members ({}):", info.members.len());
+    for member in &info.members {
+        println!("  {member}");
+    }
 }
 
 async fn collect_store_info_single(
@@ -3396,6 +3776,7 @@ mod tests {
     fn info(path: &str) -> crate::StoreAction {
         crate::StoreAction::Info {
             batch: false,
+            closure_members_only: false,
             paths: vec![path.to_string()],
         }
     }
@@ -3403,6 +3784,7 @@ mod tests {
     fn info_batch(batch: bool, paths: &[&str]) -> crate::StoreAction {
         crate::StoreAction::Info {
             batch,
+            closure_members_only: false,
             paths: paths.iter().map(|path| (*path).to_string()).collect(),
         }
     }
@@ -3624,9 +4006,15 @@ mod tests {
         assert!(parsed.json);
         match parsed.command {
             crate::cli::Command::Store {
-                action: crate::StoreAction::Info { batch, paths },
+                action:
+                    crate::StoreAction::Info {
+                        batch,
+                        closure_members_only,
+                        paths,
+                    },
             } => {
                 assert!(!batch);
+                assert!(!closure_members_only);
                 assert_eq!(paths, vec!["compat-app".to_string()]);
             }
             other => panic!("unexpected parsed command: {other:?}"),
@@ -3688,9 +4076,15 @@ mod tests {
         ]);
         match parsed.command {
             crate::cli::Command::Store {
-                action: crate::StoreAction::Info { batch, paths },
+                action:
+                    crate::StoreAction::Info {
+                        batch,
+                        closure_members_only,
+                        paths,
+                    },
             } => {
                 assert!(batch);
+                assert!(!closure_members_only);
                 assert_eq!(paths, vec!["root-a", "root-b", "missing-root"]);
             }
             other => panic!("unexpected parsed command: {other:?}"),
@@ -3731,6 +4125,7 @@ mod tests {
         let query_vec = vec![root_one_abs.clone(), root_two_basename.clone(), missing_abs.clone()];
         let action = crate::StoreAction::Info {
             batch: true,
+            closure_members_only: false,
             paths: query_vec.clone(),
         };
         let context = view_context(&fixture, VIEW_STORE_DIR, None, &action);
@@ -3778,9 +4173,15 @@ mod tests {
         let parsed = parse_cli_args(&["mantle", "--json", "store", "info", "--batch", "inside-view"]);
         match parsed.command {
             crate::cli::Command::Store {
-                action: crate::StoreAction::Info { batch, paths },
+                action:
+                    crate::StoreAction::Info {
+                        batch,
+                        closure_members_only,
+                        paths,
+                    },
             } => {
                 assert!(batch);
+                assert!(!closure_members_only);
                 assert_eq!(paths, vec!["inside-view".to_string()]);
             }
             other => panic!("unexpected parsed command: {other:?}"),
@@ -3825,6 +4226,7 @@ mod tests {
         let over_limit: Vec<String> = (0..=MAX_STORE_INFO_BATCH_PATHS).map(|index| format!("p-{index}")).collect();
         let action = crate::StoreAction::Info {
             batch: true,
+            closure_members_only: false,
             paths: over_limit,
         };
         let blocker = fixture.state.path().join("not-a-directory-bound-check");
@@ -3861,6 +4263,7 @@ mod tests {
         ];
         let action = crate::StoreAction::Info {
             batch: true,
+            closure_members_only: false,
             paths: queries.clone(),
         };
         let report = collect_store_info_batch(&queries, view_context(&fixture, VIEW_STORE_DIR, Some(&view), &action))
@@ -3898,6 +4301,7 @@ mod tests {
         let all_denied_queries = vec![fixture.outside.clone(), fragment];
         let all_denied_action = crate::StoreAction::Info {
             batch: true,
+            closure_members_only: false,
             paths: all_denied_queries.clone(),
         };
         let mut denied_context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &all_denied_action);
@@ -3910,5 +4314,340 @@ mod tests {
         assert_eq!(denied_json["results"][0]["error"], crunch_store::RESTRICTED_VIEW_DENIED);
         assert_eq!(denied_json["results"][1]["status"], "error");
         assert_eq!(denied_json["results"][1]["error"], crunch_store::RESTRICTED_VIEW_DENIED);
+    }
+
+    async fn put_test_pathinfo(
+        store: &crunch_store::StoreHandle,
+        store_path: nix_compat::store_path::StorePath<String>,
+        nar_size: u64,
+        references: Vec<nix_compat::store_path::StorePath<String>>,
+    ) {
+        store
+            .pathinfo_service()
+            .put(snix_store::path_info::PathInfo {
+                store_path,
+                node: snix_castore::Node::Symlink {
+                    target: snix_castore::SymlinkTarget::try_from("target").unwrap(),
+                },
+                references,
+                nar_size,
+                nar_sha256: [17; 32],
+                signatures: Vec::new(),
+                deriver: None,
+                ca: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closure_members_only_batch_resolves_complete_incomplete_ambiguous_and_missing() {
+        use nix_compat::store_path::StorePath;
+
+        let parsed = parse_cli_args(&[
+            "mantle",
+            "--json",
+            "store",
+            "info",
+            "--batch",
+            "--closure-members-only",
+            "root-complete",
+            "root-incomplete",
+            "missing-root",
+        ]);
+        match parsed.command {
+            crate::cli::Command::Store {
+                action:
+                    crate::StoreAction::Info {
+                        batch,
+                        closure_members_only,
+                        paths,
+                    },
+            } => {
+                assert!(batch);
+                assert!(closure_members_only);
+                assert_eq!(paths, vec!["root-complete", "root-incomplete", "missing-root"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let fixture = view_fixture().await;
+        let store = open_store(view_context(&fixture, VIEW_STORE_DIR, None, &crate::StoreAction::List)).await.unwrap();
+        let leaf = StorePath::<String>::from_name_and_digest_fixed("cm-shared-leaf", [101_u8; 20]).unwrap();
+        let mid_a = StorePath::<String>::from_name_and_digest_fixed("cm-mid-alpha", [102_u8; 20]).unwrap();
+        let mid_b = StorePath::<String>::from_name_and_digest_fixed("cm-mid-beta", [103_u8; 20]).unwrap();
+        let root_complete = StorePath::<String>::from_name_and_digest_fixed("cm-root-complete", [104_u8; 20]).unwrap();
+        let missing_dep = StorePath::<String>::from_name_and_digest_fixed("cm-absent-dep", [105_u8; 20]).unwrap();
+        let root_incomplete =
+            StorePath::<String>::from_name_and_digest_fixed("cm-root-incomplete", [106_u8; 20]).unwrap();
+
+        put_test_pathinfo(&store, leaf.clone(), 10, vec![]).await;
+        put_test_pathinfo(&store, mid_a.clone(), 20, vec![leaf.clone()]).await;
+        put_test_pathinfo(&store, mid_b.clone(), 30, vec![leaf.clone(), mid_a.clone()]).await;
+        put_test_pathinfo(&store, root_complete.clone(), 40, vec![mid_a.clone(), mid_b.clone()]).await;
+        // Reference the same absent dependency twice via root and mid_a-like duplicate to verify
+        // deduplication.
+        put_test_pathinfo(&store, root_incomplete.clone(), 50, vec![leaf.clone(), missing_dep.clone(), missing_dep])
+            .await;
+        drop(store);
+
+        let complete_abs = root_complete.to_absolute_path_with_prefix(VIEW_STORE_DIR);
+        let incomplete_abs = root_incomplete.to_absolute_path_with_prefix(VIEW_STORE_DIR);
+        let missing_abs = format!("{VIEW_STORE_DIR}/00000000000000000000000000000000-not-in-store");
+        let queries = vec![
+            complete_abs.clone(),
+            incomplete_abs.clone(),
+            "cm-mid-".to_string(),
+            missing_abs.clone(),
+        ];
+        let action = crate::StoreAction::Info {
+            batch: true,
+            closure_members_only: true,
+            paths: queries.clone(),
+        };
+        let report =
+            collect_store_info_closure_members_batch(&queries, view_context(&fixture, VIEW_STORE_DIR, None, &action))
+                .await
+                .unwrap();
+        let encoded = serde_json::to_string(&build_closure_members_batch_json(&report)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+
+        assert_eq!(json["schema"], STORE_INFO_BATCH_SCHEMA);
+        let results = json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+
+        let mut expected_complete_members = vec![
+            leaf.to_absolute_path_with_prefix(VIEW_STORE_DIR),
+            mid_a.to_absolute_path_with_prefix(VIEW_STORE_DIR),
+            mid_b.to_absolute_path_with_prefix(VIEW_STORE_DIR),
+            complete_abs.clone(),
+        ];
+        expected_complete_members.sort();
+        assert_eq!(results[0]["query"], complete_abs);
+        assert_eq!(results[0]["status"], "ok");
+        assert!(results[0].get("error").is_none());
+        assert_eq!(results[0]["info"]["schema"], STORE_INFO_MEMBERS_SCHEMA);
+        assert_eq!(results[0]["info"]["store_path"], complete_abs);
+        assert_eq!(results[0]["info"]["completeness"], "complete");
+        assert_eq!(results[0]["info"]["unknown_reference_member_count"], 0);
+        assert_eq!(results[0]["info"]["members"], serde_json::json!(expected_complete_members));
+
+        let mut expected_incomplete_members = vec![
+            leaf.to_absolute_path_with_prefix(VIEW_STORE_DIR),
+            incomplete_abs.clone(),
+        ];
+        expected_incomplete_members.sort();
+        assert_eq!(results[1]["query"], incomplete_abs);
+        assert_eq!(results[1]["status"], "ok");
+        assert_eq!(results[1]["info"]["schema"], STORE_INFO_MEMBERS_SCHEMA);
+        assert_eq!(results[1]["info"]["store_path"], incomplete_abs);
+        assert_eq!(results[1]["info"]["completeness"], "incomplete");
+        assert_eq!(results[1]["info"]["unknown_reference_member_count"], 1);
+        assert_eq!(results[1]["info"]["members"], serde_json::json!(expected_incomplete_members));
+
+        assert_eq!(results[2]["query"], "cm-mid-");
+        assert_eq!(results[2]["status"], "error");
+        assert!(results[2].get("info").is_none());
+        assert!(results[2]["error"].as_str().unwrap().contains("ambiguous PathInfo query"));
+
+        assert_eq!(results[3]["query"], missing_abs);
+        assert_eq!(results[3]["status"], "not_found");
+        assert!(results[3].get("info").is_none());
+        assert!(results[3]["error"].as_str().unwrap().contains("no PathInfo matching"));
+
+        // Single-path without --batch emits mantle-store-info-members-v1 directly.
+        let single_action = crate::StoreAction::Info {
+            batch: false,
+            closure_members_only: true,
+            paths: vec![complete_abs.clone()],
+        };
+        let single_info = collect_store_info_closure_members_single(
+            &complete_abs,
+            view_context(&fixture, VIEW_STORE_DIR, None, &single_action),
+        )
+        .await
+        .unwrap();
+        let single_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&single_info).unwrap()).unwrap();
+        assert_eq!(single_json["schema"], STORE_INFO_MEMBERS_SCHEMA);
+        assert!(single_json.get("results").is_none());
+        assert_eq!(single_json, results[0]["info"]);
+
+        cmd_store_async(action.clone(), view_context(&fixture, VIEW_STORE_DIR, None, &action))
+            .await
+            .expect("JSON batch --closure-members-only executes cleanly");
+        let mut human_context = view_context(&fixture, VIEW_STORE_DIR, None, &action);
+        human_context.is_json_output = false;
+        cmd_store_async(action, human_context)
+            .await
+            .expect("human batch --closure-members-only renders cleanly");
+        cmd_store_async(single_action.clone(), view_context(&fixture, VIEW_STORE_DIR, None, &single_action))
+            .await
+            .expect("single-path --closure-members-only executes cleanly");
+    }
+
+    #[tokio::test]
+    async fn closure_members_only_matches_runtime_closure_parity_and_shrinks_json_payload() {
+        use nix_compat::store_path::StorePath;
+
+        let fixture = view_fixture().await;
+        let store = open_store(view_context(&fixture, VIEW_STORE_DIR, None, &crate::StoreAction::List)).await.unwrap();
+
+        // Build a diamond + cycle graph for complete parity, plus an incomplete root with a missing
+        // transitive ref.
+        let base = StorePath::<String>::from_name_and_digest_fixed("parity-base", [111_u8; 20]).unwrap();
+        let cycle_a = StorePath::<String>::from_name_and_digest_fixed("parity-cycle-a", [112_u8; 20]).unwrap();
+        let cycle_b = StorePath::<String>::from_name_and_digest_fixed("parity-cycle-b", [113_u8; 20]).unwrap();
+        let complete_root =
+            StorePath::<String>::from_name_and_digest_fixed("parity-complete-root", [114_u8; 20]).unwrap();
+        let absent_ref = StorePath::<String>::from_name_and_digest_fixed("parity-missing-ref", [115_u8; 20]).unwrap();
+        let broken_branch_a =
+            StorePath::<String>::from_name_and_digest_fixed("parity-broken-branch-a", [116_u8; 20]).unwrap();
+        let broken_branch_b =
+            StorePath::<String>::from_name_and_digest_fixed("parity-broken-branch-b", [117_u8; 20]).unwrap();
+        let incomplete_root =
+            StorePath::<String>::from_name_and_digest_fixed("parity-incomplete-root", [118_u8; 20]).unwrap();
+
+        put_test_pathinfo(&store, base.clone(), 128, vec![base.clone()]).await;
+        put_test_pathinfo(&store, cycle_a.clone(), 256, vec![base.clone(), cycle_b.clone()]).await;
+        put_test_pathinfo(&store, cycle_b.clone(), 512, vec![base.clone(), cycle_a.clone()]).await;
+        put_test_pathinfo(&store, complete_root.clone(), 64, vec![cycle_a.clone(), cycle_b.clone()]).await;
+
+        put_test_pathinfo(&store, broken_branch_a.clone(), 64, vec![base.clone(), absent_ref.clone()]).await;
+        put_test_pathinfo(&store, broken_branch_b.clone(), 64, vec![absent_ref]).await;
+        put_test_pathinfo(&store, incomplete_root.clone(), 32, vec![broken_branch_a.clone(), broken_branch_b.clone()])
+            .await;
+        drop(store);
+
+        let complete_abs = complete_root.to_absolute_path_with_prefix(VIEW_STORE_DIR);
+        let incomplete_abs = incomplete_root.to_absolute_path_with_prefix(VIEW_STORE_DIR);
+        let queries = vec![complete_abs.clone(), incomplete_abs.clone()];
+
+        let full_action = crate::StoreAction::Info {
+            batch: true,
+            closure_members_only: false,
+            paths: queries.clone(),
+        };
+        let full_report =
+            collect_store_info_batch(&queries, view_context(&fixture, VIEW_STORE_DIR, None, &full_action))
+                .await
+                .unwrap();
+        let full_json_bytes = serde_json::to_string_pretty(&store_info_batch_to_json(&full_report)).unwrap().len();
+
+        let fast_action = crate::StoreAction::Info {
+            batch: true,
+            closure_members_only: true,
+            paths: queries.clone(),
+        };
+        let fast_report = collect_store_info_closure_members_batch(
+            &queries,
+            view_context(&fixture, VIEW_STORE_DIR, None, &fast_action),
+        )
+        .await
+        .unwrap();
+        let fast_json_bytes = serde_json::to_string(&build_closure_members_batch_json(&fast_report)).unwrap().len();
+
+        assert_eq!(full_report.results.len(), fast_report.results.len());
+        for (full_entry, fast_entry) in full_report.results.iter().zip(&fast_report.results) {
+            let StoreInfoBatchOutcome::Ok(full_single) = &full_entry.outcome else {
+                panic!("expected full ok outcome for {}", full_entry.query);
+            };
+            let StoreInfoClosureMembersOutcome::Ok(fast_info) = &fast_entry.outcome else {
+                panic!("expected fast ok outcome for {}", fast_entry.query);
+            };
+            let explanation = full_single.runtime_closure.as_ref().expect("full runtime closure present");
+            let expected_complete = explanation.completeness == crunch_store::RuntimeClosureCompleteness::Complete;
+            assert_eq!(fast_info.completeness == "complete", expected_complete);
+            assert_eq!(fast_info.unknown_reference_member_count, explanation.unknown_reference_member_count);
+            let mut expected_present_members: Vec<String> = explanation
+                .members
+                .iter()
+                .filter(|member| member.references.is_some())
+                .map(|member| member.path_id.clone())
+                .collect();
+            expected_present_members.sort();
+            expected_present_members.dedup();
+            assert_eq!(fast_info.members, expected_present_members);
+        }
+
+        // Complete root has 4 present members and 0 unknown refs; incomplete root has 4 present members and
+        // 1 unknown ref.
+        let StoreInfoClosureMembersOutcome::Ok(complete_fast) = &fast_report.results[0].outcome else {
+            panic!("complete root must be ok");
+        };
+        assert_eq!(complete_fast.completeness, "complete");
+        assert_eq!(complete_fast.unknown_reference_member_count, 0);
+        assert_eq!(complete_fast.members.len(), 4);
+
+        let StoreInfoClosureMembersOutcome::Ok(incomplete_fast) = &fast_report.results[1].outcome else {
+            panic!("incomplete root must be ok");
+        };
+        assert_eq!(incomplete_fast.completeness, "incomplete");
+        assert_eq!(incomplete_fast.unknown_reference_member_count, 1);
+        assert_eq!(incomplete_fast.members.len(), 4);
+
+        // Compact members-only JSON must be dramatically smaller than full v3 JSON.
+        eprintln!(
+            "closure_members_only parity payload: fast={fast_json_bytes} bytes, full={full_json_bytes} bytes ({}x smaller)",
+            full_json_bytes / fast_json_bytes.max(1)
+        );
+        assert!(
+            fast_json_bytes * 5 < full_json_bytes,
+            "expected >5x JSON reduction: fast={fast_json_bytes} bytes, full={full_json_bytes} bytes"
+        );
+    }
+
+    // r[verify mantle.authority_attenuation.attenuated_store_view]
+    #[tokio::test]
+    async fn restricted_view_refuses_closure_members_only_before_opening_store() {
+        let fixture = view_fixture().await;
+        let view: std::sync::Arc<dyn crunch_store::LogicalPathView> =
+            std::sync::Arc::new(ExactPaths(vec![fixture.inside.clone()]));
+        let blocker = fixture.state.path().join("not-a-directory-closure-members-view");
+        std::fs::write(&blocker, b"not a store").unwrap();
+
+        for (batch, paths) in [
+            (false, vec![fixture.inside.clone()]),
+            (true, vec![fixture.inside.clone(), fixture.outside.clone()]),
+        ] {
+            let action = crate::StoreAction::Info {
+                batch,
+                closure_members_only: true,
+                paths: paths.clone(),
+            };
+            let mut context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &action);
+            context.state_dir = &blocker;
+            let error = cmd_store_async(action.clone(), context)
+                .await
+                .expect_err("restricted view must refuse --closure-members-only before opening store");
+            let message = error.to_string();
+            assert!(message.contains(crunch_store::RESTRICTED_VIEW_DENIED), "{message}");
+            assert!(!message.contains("opening store"), "refusal must precede store open: {message}");
+            assert!(!message.contains("inside-view"), "refusal must not leak inside path: {message}");
+            assert!(!message.contains("outside-view"), "refusal must not leak outside path: {message}");
+
+            let direct_err = if batch {
+                collect_store_info_closure_members_batch(&paths, context).await.err()
+            } else {
+                collect_store_info_closure_members_single(&paths[0], context).await.err()
+            }
+            .expect("direct closure-members helper must also fail closed under restricted view");
+            assert!(direct_err.to_string().contains(crunch_store::RESTRICTED_VIEW_DENIED), "{direct_err}");
+        }
+
+        // Over-limit batch with --closure-members-only also fails closed before opening store.
+        let over_limit: Vec<String> = (0..=MAX_STORE_INFO_BATCH_PATHS).map(|index| format!("p-{index}")).collect();
+        let over_action = crate::StoreAction::Info {
+            batch: true,
+            closure_members_only: true,
+            paths: over_limit,
+        };
+        let mut over_context = view_context(&fixture, VIEW_STORE_DIR, None, &over_action);
+        over_context.state_dir = &blocker;
+        let over_err = cmd_store_async(over_action, over_context)
+            .await
+            .expect_err("over-limit --closure-members-only batch must fail closed before opening store");
+        assert!(over_err.to_string().contains("exceeds maximum"), "{over_err}");
+        assert!(!over_err.to_string().contains("opening store"), "{over_err}");
     }
 }

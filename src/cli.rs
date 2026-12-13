@@ -3090,6 +3090,10 @@ pub enum StoreAction {
         /// Emit batched JSON envelope (`mantle-store-info-batch-v1`) for one or more paths
         #[arg(long)]
         batch: bool,
+        /// Emit compact closure membership (`mantle-store-info-members-v1`) via fast in-memory
+        /// graph traversal
+        #[arg(long)]
+        closure_members_only: bool,
         /// One or more store paths (full or fragment to match)
         #[arg(required = true, num_args = 1..)]
         paths: Vec<String>,
