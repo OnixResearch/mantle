@@ -365,7 +365,7 @@ async fn cmd_store_mutation_or_transfer(
         }
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
-        crate::StoreAction::Delta { action } => crate::store_delta_cmd::run(action, context.is_json_output),
+        crate::StoreAction::Delta { action } => crate::store_delta_cmd::run_async(action, context.is_json_output).await,
         crate::StoreAction::List
         | crate::StoreAction::Info { .. }
         | crate::StoreAction::Roots { .. }

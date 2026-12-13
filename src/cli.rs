@@ -3233,7 +3233,7 @@ pub enum StoreAction {
         #[command(subcommand)]
         action: StoreCompositionAction,
     },
-    /// Plan, apply, or verify a FastCDC chunk-level delta transfer envelope
+    /// Plan, apply, verify, serve, or pull FastCDC chunk-level delta transfers
     Delta {
         #[command(subcommand)]
         action: StoreDeltaAction,
@@ -4578,6 +4578,8 @@ fn store_delta_command_label(action: &StoreDeltaAction) -> &'static str {
         StoreDeltaAction::Plan { .. } => "store.delta.plan",
         StoreDeltaAction::Apply { .. } => "store.delta.apply",
         StoreDeltaAction::Verify { .. } => "store.delta.verify",
+        StoreDeltaAction::Serve { .. } => "store.delta.serve",
+        StoreDeltaAction::Pull { .. } => "store.delta.pull",
     }
 }
 

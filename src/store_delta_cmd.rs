@@ -1,17 +1,21 @@
-//! Fail-closed `mantle store delta` CLI command (`plan`, `apply`, `verify`).
+//! Fail-closed `mantle store delta` CLI command (`plan`, `apply`, `verify`, `serve`, `pull`).
 //!
-//! Exposes `crunch_delta::FastCdcStoreTransfer` directly at the `mantle store`
-//! CLI boundary for content-defined chunk delta planning, BLAKE3/Merkle-verified
-//! reconstruction, and dry-run envelope verification.
+//! Exposes `crunch_delta::FastCdcStoreTransfer` and
+//! `crunch_delta::store_transfer::FastCdcPeerDeltaNegotiator` directly at the
+//! `mantle store` CLI boundary for content-defined chunk delta planning,
+//! BLAKE3/Merkle-verified reconstruction, dry-run envelope verification, and
+//! live `MPR1`/`MPD1` TCP peer delta serve/pull transfers.
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Subcommand;
 use crunch_delta::FastCdcStoreTransfer;
@@ -19,8 +23,19 @@ use crunch_delta::MAX_STORE_DELTA_PAYLOAD_BYTES;
 use crunch_delta::StoreDeltaTransferEnvelope;
 use crunch_delta::StoreDeltaTransferRequest;
 use crunch_delta::StoreDeltaTransferTelemetry;
+use crunch_delta::store_transfer::DEFAULT_PEER_DELTA_MIN_SAVINGS_BPS;
+use crunch_delta::store_transfer::FastCdcPeerDeltaNegotiator;
+use crunch_delta::store_transfer::MAX_PEER_DELTA_SAVINGS_BPS;
+use crunch_delta::store_transfer::PeerDeltaFallbackReason;
+use crunch_delta::store_transfer::PeerDeltaPullRequest;
+use crunch_delta::store_transfer::PeerDeltaTransferMode;
+use crunch_delta::store_transfer::PeerDeltaWireFrame;
+use crunch_delta::store_transfer::read_peer_delta_request;
+use crunch_delta::store_transfer::write_peer_delta_frame;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 
 use crate::errors::RunError;
 
@@ -32,6 +47,14 @@ const ENVELOPE_JSON_EXPANSION_FACTOR: u64 = 6;
 const ENVELOPE_JSON_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Expected lowercase hex string length for a 32-byte BLAKE3 digest.
 const BLAKE3_HEX_LEN: usize = 64;
+/// Byte length of a raw BLAKE3 digest.
+const BLAKE3_DIGEST_BYTES: usize = 32;
+/// Maximum number of per-request telemetry entries retained in `StoreDeltaServeReport`.
+const MAX_RECORDED_SERVE_REQUESTS: usize = 1_024;
+/// Per-connection I/O timeout for `MPR1`/`MPD1` peer delta requests (seconds).
+const PEER_DELTA_IO_TIMEOUT_SECS: u64 = 30;
+/// Client transfer timeout for `mantle store delta pull` (seconds).
+const PEER_DELTA_PULL_TIMEOUT_SECS: u64 = 120;
 
 /// Subcommands under `mantle store delta`.
 #[derive(Subcommand, Debug, Clone)]
@@ -86,6 +109,76 @@ pub enum StoreDeltaAction {
         #[arg(long = "max-payload-bytes", value_name = "BYTES")]
         max_payload_bytes: Option<u64>,
     },
+    /// Serve BLAKE3-indexed blobs over TCP using the MPR1/MPD1 FastCDC peer delta protocol
+    Serve {
+        /// TCP listen address (`HOST:PORT`)
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: String,
+
+        /// Directory containing BLAKE3-indexed blobs (`<store-dir>/<64-hex>`)
+        #[arg(long = "store-dir", value_name = "DIR")]
+        store_dir: PathBuf,
+
+        /// Optional bounded request count before graceful shutdown (unlimited if omitted)
+        #[arg(long = "max-requests", value_name = "COUNT")]
+        max_requests: Option<u64>,
+
+        /// Maximum permitted payload size in bytes (default: 64 MiB)
+        #[arg(long = "max-payload-bytes", value_name = "BYTES")]
+        max_payload_bytes: Option<u64>,
+
+        /// Minimum savings floor in basis points (`0..=10000`) required to stream a delta
+        #[arg(long = "min-savings-bps", value_name = "BPS")]
+        min_savings_bps: Option<u16>,
+    },
+    /// Pull and cryptographically verify a target blob over TCP using MPR1/MPD1 FastCDC delta
+    /// negotiation
+    Pull {
+        /// Remote peer TCP address (`HOST:PORT`)
+        #[arg(long, value_name = "HOST:PORT")]
+        from: String,
+
+        /// Expected 64-character lowercase hex BLAKE3 digest of the target blob
+        #[arg(long = "target-digest", value_name = "B3_HEX")]
+        target_digest: String,
+
+        /// Output path written atomically only after cryptographic verification succeeds
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+
+        /// Optional local base artifact file to negotiate a FastCDC chunk delta against
+        #[arg(long, value_name = "FILE")]
+        base: Option<PathBuf>,
+
+        /// Maximum permitted payload size in bytes (default: 64 MiB)
+        #[arg(long = "max-payload-bytes", value_name = "BYTES")]
+        max_payload_bytes: Option<u64>,
+
+        /// Minimum bandwidth savings in basis points (`0..=10000`) required to stream a delta
+        #[arg(long = "min-savings-bps", value_name = "BPS")]
+        min_savings_bps: Option<u16>,
+    },
+}
+
+/// Configuration for `mantle store delta serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreDeltaServeConfig {
+    pub listen: String,
+    pub store_dir: PathBuf,
+    pub max_requests: Option<u64>,
+    pub max_payload_bytes: Option<u64>,
+    pub min_savings_bps: Option<u16>,
+}
+
+/// Configuration for `mantle store delta pull`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreDeltaPullConfig {
+    pub from: String,
+    pub target_digest: String,
+    pub output: PathBuf,
+    pub base: Option<PathBuf>,
+    pub max_payload_bytes: Option<u64>,
+    pub min_savings_bps: Option<u16>,
 }
 
 /// Deterministic telemetry report emitted by `mantle store delta {plan,apply,verify}`.
@@ -110,16 +203,118 @@ pub struct StoreDeltaReport {
     pub is_verified: bool,
 }
 
+/// Structured per-request telemetry emitted by `mantle store delta serve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreDeltaServeRequestReport {
+    pub mode: PeerDeltaTransferMode,
+    pub target_blake3: String,
+    pub source_blake3: Option<String>,
+    pub target_bytes: u64,
+    pub wire_bytes: u64,
+    pub framed_wire_bytes: u64,
+    pub wire_ratio_ppm: u64,
+    pub savings_bps: u16,
+    pub fallback_reason: Option<PeerDeltaFallbackReason>,
+}
+
+/// Deterministic summary report emitted by `mantle store delta serve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreDeltaServeReport {
+    pub action: String,
+    pub listen_addr: String,
+    pub store_dir: String,
+    pub served_requests: u64,
+    pub failed_requests: u64,
+    pub requests: Vec<StoreDeltaServeRequestReport>,
+}
+
+/// Deterministic telemetry report emitted by `mantle store delta pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreDeltaPullReport {
+    pub action: String,
+    pub mode: PeerDeltaTransferMode,
+    pub target_blake3: String,
+    pub source_blake3: Option<String>,
+    pub target_bytes: u64,
+    pub wire_bytes: u64,
+    pub framed_wire_bytes: u64,
+    pub wire_ratio_ppm: u64,
+    pub framed_wire_ratio_ppm: u64,
+    pub savings_bps: u16,
+    pub fallback_reason: Option<PeerDeltaFallbackReason>,
+    pub output_path: String,
+    #[serde(rename = "verified")]
+    pub is_verified: bool,
+}
+
 /// Execute `mantle store delta <action>` and emit deterministic human or JSON output.
 pub fn run(action: StoreDeltaAction, is_json_output: bool) -> Result<(), RunError> {
-    let report = execute_action(&action)?;
-    let rendered = render_report(&report, is_json_output)?;
+    match action {
+        StoreDeltaAction::Plan { .. } | StoreDeltaAction::Apply { .. } | StoreDeltaAction::Verify { .. } => {
+            let report = execute_action(&action)?;
+            let rendered = render_report(&report, is_json_output)?;
+            debug_assert!(!rendered.is_empty());
+            debug_assert!(rendered.ends_with('\n'));
+            write_stdout_output(rendered.as_bytes())
+        }
+        StoreDeltaAction::Serve { .. } | StoreDeltaAction::Pull { .. } => {
+            let runtime =
+                tokio::runtime::Runtime::new().map_err(|err| RunError::Internal(format!("tokio runtime: {err}")))?;
+            runtime.block_on(run_async(action, is_json_output))
+        }
+    }
+}
+
+/// Async execution entrypoint for `mantle store delta <action>`.
+pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result<(), RunError> {
+    let rendered = match action {
+        StoreDeltaAction::Plan { .. } | StoreDeltaAction::Apply { .. } | StoreDeltaAction::Verify { .. } => {
+            let report = execute_action(&action)?;
+            render_report(&report, is_json_output)?
+        }
+        StoreDeltaAction::Serve {
+            listen,
+            store_dir,
+            max_requests,
+            max_payload_bytes,
+            min_savings_bps,
+        } => {
+            let config = StoreDeltaServeConfig {
+                listen,
+                store_dir,
+                max_requests,
+                max_payload_bytes,
+                min_savings_bps,
+            };
+            let report = execute_serve(&config).await?;
+            render_serve_report(&report, is_json_output)?
+        }
+        StoreDeltaAction::Pull {
+            from,
+            target_digest,
+            output,
+            base,
+            max_payload_bytes,
+            min_savings_bps,
+        } => {
+            let config = StoreDeltaPullConfig {
+                from,
+                target_digest,
+                output,
+                base,
+                max_payload_bytes,
+                min_savings_bps,
+            };
+            let report = execute_pull(&config).await?;
+            render_pull_report(&report, is_json_output)?
+        }
+    };
     debug_assert!(!rendered.is_empty());
     debug_assert!(rendered.ends_with('\n'));
     write_stdout_output(rendered.as_bytes())
 }
 
-/// Execute a `StoreDeltaAction` and return its structured telemetry report.
+/// Execute a local envelope `StoreDeltaAction` (`plan`, `apply`, `verify`) and return its report.
 pub fn execute_action(action: &StoreDeltaAction) -> Result<StoreDeltaReport, RunError> {
     match action {
         StoreDeltaAction::Plan {
@@ -139,7 +334,563 @@ pub fn execute_action(action: &StoreDeltaAction) -> Result<StoreDeltaReport, Run
             delta,
             max_payload_bytes,
         } => execute_verify(base, delta, *max_payload_bytes),
+        StoreDeltaAction::Serve { .. } | StoreDeltaAction::Pull { .. } => Err(RunError::Internal(
+            "network store delta actions require execute_serve/execute_pull or run_async".to_string(),
+        )),
     }
+}
+
+/// Bind a TCP listener for `mantle store delta serve`.
+pub async fn bind_delta_listener(listen: &str) -> Result<TcpListener, RunError> {
+    let trimmed = listen.trim();
+    if trimmed.is_empty() {
+        return Err(RunError::Internal("--listen address must not be empty".to_string()));
+    }
+    let listener = TcpListener::bind(trimmed)
+        .await
+        .map_err(|err| RunError::Internal(format!("binding store delta TCP listener on {trimmed}: {err}")))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|err| RunError::Internal(format!("inspecting bound store delta TCP address: {err}")))?;
+    debug_assert!(!trimmed.is_empty());
+    debug_assert!(local_addr.port() > 0);
+    Ok(listener)
+}
+
+/// Execute `mantle store delta serve`, binding a TCP listener and serving `MPR1`/`MPD1` peer delta
+/// requests.
+pub async fn execute_serve(config: &StoreDeltaServeConfig) -> Result<StoreDeltaServeReport, RunError> {
+    validate_serve_config(config)?;
+    let listener = bind_delta_listener(&config.listen).await?;
+    let report = serve_on_listener(listener, config).await?;
+    debug_assert_eq!(report.action, "serve");
+    debug_assert!(report.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
+    Ok(report)
+}
+
+/// Serve `MPR1`/`MPD1` peer delta requests on an already-bound `TcpListener`.
+pub async fn serve_on_listener(
+    listener: TcpListener,
+    config: &StoreDeltaServeConfig,
+) -> Result<StoreDeltaServeReport, RunError> {
+    validate_serve_config(config)?;
+    let negotiator = build_negotiator(config.max_payload_bytes)?;
+    let server_min_savings_bps = config.min_savings_bps.unwrap_or(0);
+    let local_addr = listener
+        .local_addr()
+        .map_err(|err| RunError::Internal(format!("reading store delta listener address: {err}")))?;
+    let listen_addr = local_addr.to_string();
+
+    tracing::info!(
+        target: "mantle::store_delta",
+        listen_addr = %listen_addr,
+        store_dir = %config.store_dir.display(),
+        max_requests = ?config.max_requests,
+        max_payload_bytes = negotiator.transfer().max_payload_bytes(),
+        min_savings_bps = server_min_savings_bps,
+        "store delta server listening"
+    );
+
+    let initial_cap = config
+        .max_requests
+        .and_then(|limit| usize::try_from(limit).ok())
+        .map_or(0, |count| count.min(MAX_RECORDED_SERVE_REQUESTS));
+    let mut requests = Vec::with_capacity(initial_cap);
+    let mut served_count: u64 = 0;
+    let mut failed_count: u64 = 0;
+
+    loop {
+        let handled_count = served_count.saturating_add(failed_count);
+        if let Some(limit_count) = config.max_requests
+            && handled_count >= limit_count
+        {
+            break;
+        }
+
+        let Some(accepted) = accept_or_ctrl_c(&listener).await else {
+            break;
+        };
+        let (stream, peer_addr) =
+            accepted.map_err(|err| RunError::Internal(format!("accepting store delta TCP connection: {err}")))?;
+
+        match dispatch_peer_connection(stream, peer_addr, &config.store_dir, negotiator, server_min_savings_bps).await {
+            Some(request_report) => {
+                served_count = served_count.saturating_add(1);
+                if requests.len() < MAX_RECORDED_SERVE_REQUESTS {
+                    requests.push(request_report);
+                }
+            }
+            None => {
+                failed_count = failed_count.saturating_add(1);
+            }
+        }
+    }
+
+    debug_assert!(requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
+    debug_assert!(u64::try_from(requests.len()).unwrap_or(u64::MAX) <= served_count);
+    Ok(StoreDeltaServeReport {
+        action: "serve".to_string(),
+        listen_addr,
+        store_dir: config.store_dir.display().to_string(),
+        served_requests: served_count,
+        failed_requests: failed_count,
+        requests,
+    })
+}
+
+async fn accept_or_ctrl_c(listener: &TcpListener) -> Option<io::Result<(TcpStream, std::net::SocketAddr)>> {
+    tokio::select! {
+        accepted = listener.accept() => Some(accepted),
+        ctrl_c_res = tokio::signal::ctrl_c() => {
+            if let Err(err) = ctrl_c_res {
+                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+            }
+            None
+        }
+    }
+}
+
+async fn dispatch_peer_connection(
+    stream: TcpStream,
+    peer_addr: std::net::SocketAddr,
+    store_dir: &Path,
+    negotiator: FastCdcPeerDeltaNegotiator,
+    server_min_savings_bps: u16,
+) -> Option<StoreDeltaServeRequestReport> {
+    assert!(store_dir.is_dir());
+    assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
+    let conn_future = handle_peer_delta_connection(stream, store_dir, negotiator, server_min_savings_bps);
+    match tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), conn_future).await {
+        Ok(Ok(request_report)) => {
+            tracing::info!(
+                target: "mantle::store_delta",
+                peer_addr = %peer_addr,
+                mode = ?request_report.mode,
+                target_blake3 = %request_report.target_blake3,
+                wire_bytes = request_report.wire_bytes,
+                framed_wire_bytes = request_report.framed_wire_bytes,
+                target_bytes = request_report.target_bytes,
+                savings_bps = request_report.savings_bps,
+                fallback_reason = ?request_report.fallback_reason,
+                "served peer delta request"
+            );
+            Some(request_report)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                peer_addr = %peer_addr,
+                error = %err,
+                "peer delta request failed closed"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                peer_addr = %peer_addr,
+                timeout_secs = PEER_DELTA_IO_TIMEOUT_SECS,
+                "peer delta request timed out"
+            );
+            None
+        }
+    }
+}
+
+/// Execute `mantle store delta pull`, negotiating `MPR1`/`MPD1` over TCP and writing atomically on
+/// verification.
+pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPullReport, RunError> {
+    let remote_addr = config.from.trim();
+    if remote_addr.is_empty() {
+        return Err(RunError::Internal("--from address must not be empty".to_string()));
+    }
+    if config.output.as_os_str().is_empty() {
+        return Err(RunError::Internal("--output path must not be empty".to_string()));
+    }
+    let target_digest = parse_blake3_hex(&config.target_digest)?;
+    let negotiator = build_negotiator(config.max_payload_bytes)?;
+    let limit_bytes = negotiator.transfer().max_payload_bytes();
+    let min_savings_bps = config.min_savings_bps.unwrap_or(DEFAULT_PEER_DELTA_MIN_SAVINGS_BPS);
+    validate_min_savings_bps(min_savings_bps)?;
+
+    let local_base = resolve_local_pull_base(config.base.as_deref(), &config.output, &target_digest, limit_bytes)?;
+    let base_digest = local_base.as_ref().map(|base| base.digest);
+    let local_base_bytes = local_base.as_ref().map(|base| base.bytes.as_slice());
+
+    let request = PeerDeltaPullRequest::new(target_digest, base_digest)
+        .with_max_payload_bytes(limit_bytes)
+        .with_min_savings_bps(min_savings_bps);
+
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), TcpStream::connect(remote_addr))
+            .await
+            .map_err(|_| {
+                RunError::Internal(format!(
+                    "timed out connecting to store delta peer {remote_addr} after {PEER_DELTA_IO_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|err| RunError::Internal(format!("connecting to store delta peer {remote_addr}: {err}")))?;
+
+    let (outcome, framed_wire_bytes) = tokio::time::timeout(
+        Duration::from_secs(PEER_DELTA_PULL_TIMEOUT_SECS),
+        negotiator.pull_over_stream(&mut stream, &request, local_base_bytes),
+    )
+    .await
+    .map_err(|_| {
+        RunError::Internal(format!(
+            "timed out pulling store delta from {remote_addr} after {PEER_DELTA_PULL_TIMEOUT_SECS}s"
+        ))
+    })?
+    .map_err(|err| RunError::Internal(format!("pulling FastCDC store delta from {remote_addr}: {err}")))?;
+
+    // Fail-closed final BLAKE3 verification MUST succeed before touching `--output`.
+    let verified_blake3 = *blake3::hash(&outcome.payload).as_bytes();
+    if verified_blake3 != target_digest {
+        return Err(RunError::Internal("pulled target payload failed final BLAKE3 verification".to_string()));
+    }
+
+    write_atomic_bytes(&config.output, &outcome.payload, "pulled target")?;
+    debug_assert_eq!(outcome.telemetry.target_blake3, target_digest);
+    debug_assert_eq!(u64::try_from(outcome.payload.len()).unwrap_or(u64::MAX), outcome.telemetry.target_bytes);
+
+    let target_blake3 = encode_digest_hex(&outcome.telemetry.target_blake3);
+    let source_blake3 = outcome.telemetry.base_blake3.as_ref().map(encode_digest_hex);
+    let target_bytes = outcome.telemetry.target_bytes;
+    let wire_bytes = outcome.telemetry.wire_bytes;
+
+    Ok(StoreDeltaPullReport {
+        action: "pull".to_string(),
+        mode: outcome.telemetry.mode,
+        target_blake3,
+        source_blake3,
+        target_bytes,
+        wire_bytes,
+        framed_wire_bytes,
+        wire_ratio_ppm: compute_wire_ratio_ppm(wire_bytes, target_bytes),
+        framed_wire_ratio_ppm: compute_wire_ratio_ppm(framed_wire_bytes, target_bytes),
+        savings_bps: outcome.telemetry.savings_bps,
+        fallback_reason: outcome.telemetry.fallback_reason,
+        output_path: config.output.display().to_string(),
+        is_verified: true,
+    })
+}
+
+fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<(), RunError> {
+    if config.listen.trim().is_empty() {
+        return Err(RunError::Internal("--listen address must not be empty".to_string()));
+    }
+    if !config.store_dir.is_dir() {
+        return Err(RunError::Internal(format!(
+            "store delta --store-dir {} does not exist or is not a directory",
+            config.store_dir.display()
+        )));
+    }
+    if config.max_requests == Some(0) {
+        return Err(RunError::Internal("--max-requests must be greater than zero".to_string()));
+    }
+    if let Some(min_savings_bps) = config.min_savings_bps {
+        validate_min_savings_bps(min_savings_bps)?;
+    }
+    let _negotiator = build_negotiator(config.max_payload_bytes)?;
+    debug_assert!(config.store_dir.is_dir());
+    debug_assert!(config.max_requests != Some(0));
+    Ok(())
+}
+
+fn validate_min_savings_bps(min_savings_bps: u16) -> Result<(), RunError> {
+    if min_savings_bps > MAX_PEER_DELTA_SAVINGS_BPS {
+        return Err(RunError::Internal(format!(
+            "--min-savings-bps must be <= {MAX_PEER_DELTA_SAVINGS_BPS}, got {min_savings_bps}"
+        )));
+    }
+    debug_assert!(min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
+    Ok(())
+}
+
+fn build_negotiator(max_payload_bytes: Option<u64>) -> Result<FastCdcPeerDeltaNegotiator, RunError> {
+    let base = FastCdcPeerDeltaNegotiator::small_4k();
+    let negotiator = match max_payload_bytes {
+        Some(limit_bytes) => base
+            .with_max_payload_bytes(limit_bytes)
+            .map_err(|err| RunError::Internal(format!("configuring FastCDC peer delta negotiator: {err}")))?,
+        None => base,
+    };
+    debug_assert!(negotiator.transfer().max_payload_bytes() > 0);
+    debug_assert_eq!(
+        negotiator.transfer().max_payload_bytes(),
+        max_payload_bytes.unwrap_or(MAX_STORE_DELTA_PAYLOAD_BYTES)
+    );
+    Ok(negotiator)
+}
+
+async fn handle_peer_delta_connection(
+    mut stream: TcpStream,
+    store_dir: &Path,
+    negotiator: FastCdcPeerDeltaNegotiator,
+    server_min_savings_bps: u16,
+) -> Result<StoreDeltaServeRequestReport, RunError> {
+    assert!(store_dir.is_dir());
+    assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
+
+    let request = read_peer_delta_request(&mut stream)
+        .await
+        .map_err(|err| RunError::Internal(format!("reading MPR1 peer delta request: {err}")))?;
+    let effective_max_bytes = request.max_payload_bytes.min(negotiator.transfer().max_payload_bytes());
+    let effective_min_savings_bps = request.min_savings_bps.max(server_min_savings_bps);
+    let effective_request = PeerDeltaPullRequest::new(request.target_digest, request.base_digest)
+        .with_max_payload_bytes(effective_max_bytes)
+        .with_min_savings_bps(effective_min_savings_bps);
+
+    let target_payload = read_store_dir_blob(store_dir, &effective_request.target_digest, effective_max_bytes)?
+        .ok_or_else(|| {
+            RunError::Internal(format!(
+                "requested target blob {} not found in store directory {}",
+                encode_digest_hex(&effective_request.target_digest),
+                store_dir.display()
+            ))
+        })?;
+    let target_len_bytes = u64::try_from(target_payload.len()).unwrap_or(u64::MAX);
+
+    let base_payload = match effective_request.base_digest {
+        Some(base_digest) if base_digest != effective_request.target_digest => {
+            read_store_dir_optional_base(store_dir, &base_digest, effective_max_bytes)?
+        }
+        _ => None,
+    };
+
+    let frame = negotiator
+        .serve_bytes(&effective_request, &target_payload, base_payload.as_deref())
+        .map_err(|err| RunError::Internal(format!("negotiating peer delta frame: {err}")))?;
+    let framed_wire_bytes = write_peer_delta_frame(&mut stream, &frame, effective_max_bytes)
+        .await
+        .map_err(|err| RunError::Internal(format!("writing MPD1 peer delta frame: {err}")))?;
+
+    debug_assert!(framed_wire_bytes > 0);
+    Ok(serve_request_report_from_frame(&effective_request, &frame, target_len_bytes, framed_wire_bytes))
+}
+
+fn read_store_dir_optional_base(
+    store_dir: &Path,
+    base_digest: &[u8; 32],
+    max_payload_bytes: u64,
+) -> Result<Option<Vec<u8>>, RunError> {
+    assert!(max_payload_bytes > 0);
+    let result = read_store_dir_blob(store_dir, base_digest, max_payload_bytes);
+    match result {
+        Ok(maybe_bytes) => Ok(maybe_bytes),
+        Err(err) if err.to_string().contains("exceeds configured --max-payload-bytes bound") => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+fn read_store_dir_blob(
+    store_dir: &Path,
+    expected_digest: &[u8; 32],
+    max_payload_bytes: u64,
+) -> Result<Option<Vec<u8>>, RunError> {
+    assert!(max_payload_bytes > 0);
+    let hex_digest = encode_digest_hex(expected_digest);
+    debug_assert_eq!(hex_digest.len(), BLAKE3_HEX_LEN);
+
+    let flat_path = store_dir.join(&hex_digest);
+    let sharded_path = store_dir.join("objects").join(&hex_digest[..2]).join(&hex_digest);
+
+    let blob_path = if flat_path.is_file() {
+        flat_path
+    } else if sharded_path.is_file() {
+        sharded_path
+    } else {
+        return Ok(None);
+    };
+
+    let bytes = read_bounded_payload_file(&blob_path, "store blob", max_payload_bytes)?;
+    let actual_digest = *blake3::hash(&bytes).as_bytes();
+    if actual_digest != *expected_digest {
+        return Err(RunError::Internal(format!(
+            "store blob {} failed BLAKE3 integrity check (expected {}, got {})",
+            blob_path.display(),
+            hex_digest,
+            encode_digest_hex(&actual_digest)
+        )));
+    }
+    debug_assert_eq!(actual_digest, *expected_digest);
+    Ok(Some(bytes))
+}
+
+struct LocalPullBase {
+    digest: [u8; 32],
+    bytes: Vec<u8>,
+}
+
+fn resolve_local_pull_base(
+    explicit_base: Option<&Path>,
+    output_path: &Path,
+    target_digest: &[u8; 32],
+    max_payload_bytes: u64,
+) -> Result<Option<LocalPullBase>, RunError> {
+    assert!(max_payload_bytes > 0);
+    if let Some(base_path) = explicit_base {
+        let base_bytes = read_bounded_payload_file(base_path, "base", max_payload_bytes)?;
+        let base_digest = *blake3::hash(&base_bytes).as_bytes();
+        debug_assert!(u64::try_from(base_bytes.len()).unwrap_or(u64::MAX) <= max_payload_bytes);
+        return Ok(Some(LocalPullBase {
+            digest: base_digest,
+            bytes: base_bytes,
+        }));
+    }
+
+    if output_path.is_file()
+        && let Ok(existing_bytes) = read_bounded_payload_file(output_path, "existing output", max_payload_bytes)
+    {
+        let existing_digest = *blake3::hash(&existing_bytes).as_bytes();
+        if existing_digest == *target_digest {
+            debug_assert_eq!(existing_digest, *target_digest);
+            return Ok(Some(LocalPullBase {
+                digest: existing_digest,
+                bytes: existing_bytes,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn serve_request_report_from_frame(
+    request: &PeerDeltaPullRequest,
+    frame: &PeerDeltaWireFrame,
+    target_bytes: u64,
+    framed_wire_bytes: u64,
+) -> StoreDeltaServeRequestReport {
+    let target_blake3 = encode_digest_hex(&request.target_digest);
+    let source_blake3 = request.base_digest.as_ref().map(encode_digest_hex);
+    let (mode, wire_bytes, savings_bps, fallback_reason) = match frame {
+        PeerDeltaWireFrame::Identical => (PeerDeltaTransferMode::Identical, 0u64, MAX_PEER_DELTA_SAVINGS_BPS, None),
+        PeerDeltaWireFrame::VerifiedDelta(envelope) => {
+            (PeerDeltaTransferMode::VerifiedDelta, envelope.wire_bytes, envelope.savings_bps, None)
+        }
+        PeerDeltaWireFrame::FullBlob {
+            target_blake3: _,
+            fallback_reason,
+            payload,
+        } => {
+            let payload_len_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+            (PeerDeltaTransferMode::FullBlob, payload_len_bytes, 0u16, Some(*fallback_reason))
+        }
+    };
+    debug_assert_eq!(target_blake3.len(), BLAKE3_HEX_LEN);
+    debug_assert!(framed_wire_bytes > 0);
+
+    StoreDeltaServeRequestReport {
+        mode,
+        target_blake3,
+        source_blake3,
+        target_bytes,
+        wire_bytes,
+        framed_wire_bytes,
+        wire_ratio_ppm: compute_wire_ratio_ppm(wire_bytes, target_bytes),
+        savings_bps,
+        fallback_reason,
+    }
+}
+
+fn parse_blake3_hex(hex_str: &str) -> Result<[u8; 32], RunError> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != BLAKE3_HEX_LEN {
+        return Err(RunError::Internal(format!(
+            "invalid BLAKE3 digest length: expected {BLAKE3_HEX_LEN} lowercase hex characters, got {}",
+            trimmed.len()
+        )));
+    }
+    let decoded = data_encoding::HEXLOWER
+        .decode(trimmed.as_bytes())
+        .map_err(|err| RunError::Internal(format!("invalid lowercase hex BLAKE3 digest '{trimmed}': {err}")))?;
+    if decoded.len() != BLAKE3_DIGEST_BYTES {
+        return Err(RunError::Internal(format!(
+            "decoded BLAKE3 digest length mismatch: expected {BLAKE3_DIGEST_BYTES} bytes, got {}",
+            decoded.len()
+        )));
+    }
+    let mut digest = [0u8; BLAKE3_DIGEST_BYTES];
+    digest.copy_from_slice(&decoded);
+    debug_assert_eq!(encode_digest_hex(&digest), trimmed);
+    Ok(digest)
+}
+
+fn format_transfer_mode(mode: PeerDeltaTransferMode) -> &'static str {
+    match mode {
+        PeerDeltaTransferMode::Identical => "Identical",
+        PeerDeltaTransferMode::VerifiedDelta => "VerifiedDelta",
+        PeerDeltaTransferMode::FullBlob => "FullBlob",
+    }
+}
+
+fn format_fallback_reason(reason: Option<PeerDeltaFallbackReason>) -> &'static str {
+    match reason {
+        Some(PeerDeltaFallbackReason::NoLocalBase) => "NoLocalBase",
+        Some(PeerDeltaFallbackReason::BaseUnavailable) => "BaseUnavailable",
+        Some(PeerDeltaFallbackReason::BelowSavingsThreshold) => "BelowSavingsThreshold",
+        None => "none",
+    }
+}
+
+/// Render a deterministic human-readable or JSON report for `mantle store delta pull`.
+pub fn render_pull_report(report: &StoreDeltaPullReport, is_json_output: bool) -> Result<String, RunError> {
+    assert!(!report.action.is_empty());
+    let rendered = if is_json_output {
+        let mut json = serde_json::to_string_pretty(report)
+            .map_err(|err| RunError::Internal(format!("serializing store delta pull report JSON: {err}")))?;
+        json.push('\n');
+        json
+    } else {
+        let source_display = report.source_blake3.as_deref().unwrap_or("none");
+        format!(
+            "store delta {} ok: mode={} target_blake3={} source_blake3={} target_bytes={} wire_bytes={} framed_wire_bytes={} savings_bps={} fallback_reason={} output_path={}\n",
+            report.action,
+            format_transfer_mode(report.mode),
+            report.target_blake3,
+            source_display,
+            report.target_bytes,
+            report.wire_bytes,
+            report.framed_wire_bytes,
+            report.savings_bps,
+            format_fallback_reason(report.fallback_reason),
+            report.output_path,
+        )
+    };
+    debug_assert!(rendered.ends_with('\n'));
+    Ok(rendered)
+}
+
+/// Render a deterministic human-readable or JSON report for `mantle store delta serve`.
+pub fn render_serve_report(report: &StoreDeltaServeReport, is_json_output: bool) -> Result<String, RunError> {
+    assert!(!report.action.is_empty());
+    let rendered = if is_json_output {
+        let mut json = serde_json::to_string_pretty(report)
+            .map_err(|err| RunError::Internal(format!("serializing store delta serve report JSON: {err}")))?;
+        json.push('\n');
+        json
+    } else {
+        let mut out = format!(
+            "store delta {} ok: listen_addr={} store_dir={} served_requests={} failed_requests={}\n",
+            report.action, report.listen_addr, report.store_dir, report.served_requests, report.failed_requests,
+        );
+        for req in &report.requests {
+            let _ = writeln!(
+                out,
+                "  request mode={} target_blake3={} target_bytes={} wire_bytes={} framed_wire_bytes={} savings_bps={} fallback_reason={}",
+                format_transfer_mode(req.mode),
+                req.target_blake3,
+                req.target_bytes,
+                req.wire_bytes,
+                req.framed_wire_bytes,
+                req.savings_bps,
+                format_fallback_reason(req.fallback_reason),
+            );
+        }
+        out
+    };
+    debug_assert!(rendered.ends_with('\n'));
+    Ok(rendered)
 }
 
 fn execute_plan(
@@ -911,5 +1662,506 @@ mod tests {
         .expect_err("apply exceeding target payload ceiling must fail closed");
         assert!(grow_err.to_string().contains("exceeds configured bound"), "unexpected error: {grow_err}");
         assert!(!grow_out.exists(), "output file must NOT be created when target exceeds apply ceiling");
+    }
+
+    fn write_store_blob(store_dir: &Path, payload: &[u8]) -> String {
+        let hex = encode_digest_hex(blake3::hash(payload).as_bytes());
+        fs::write(store_dir.join(&hex), payload).expect("write store blob");
+        hex
+    }
+
+    #[tokio::test]
+    async fn store_delta_tcp_serve_pull_512kib_1byte_mutation_under_3_percent_framed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let base_path = dir.path().join("local_base.bin");
+        let output_path = dir.path().join("pulled_target.bin");
+
+        let base_bytes = deterministic_binary(SAMPLE_PAYLOAD_BYTES, 0x3201_0000_0000_0001);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[SAMPLE_PAYLOAD_BYTES / 2] ^= 0x01;
+
+        let base_hex = write_store_blob(&store_dir, &base_bytes);
+        let target_hex = write_store_blob(&store_dir, &target_bytes);
+        fs::write(&base_path, &base_bytes).expect("write local base");
+
+        let listener = bind_delta_listener("127.0.0.1:0").await.expect("bind TCP listener");
+        let addr = listener.local_addr().expect("listener local_addr").to_string();
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: store_dir.clone(),
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
+
+        let pull_report = execute_pull(&StoreDeltaPullConfig {
+            from: addr,
+            target_digest: target_hex.clone(),
+            output: output_path.clone(),
+            base: Some(base_path),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("TCP delta pull must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join serve task")
+            .expect("serve_on_listener must exit cleanly after max_requests=1");
+
+        let framed_pct = (pull_report.framed_wire_bytes as f64 / pull_report.target_bytes as f64) * 100.0;
+        let raw_pct = (pull_report.wire_bytes as f64 / pull_report.target_bytes as f64) * 100.0;
+        println!(
+            "TCP loopback 512KiB 1-byte mutation: mode={:?} target_bytes={} wire_bytes={} ({:.2}%) framed_wire_bytes={} ({:.2}%) savings_bps={}",
+            pull_report.mode,
+            pull_report.target_bytes,
+            pull_report.wire_bytes,
+            raw_pct,
+            pull_report.framed_wire_bytes,
+            framed_pct,
+            pull_report.savings_bps,
+        );
+
+        assert_eq!(pull_report.action, "pull");
+        assert_eq!(pull_report.mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert_eq!(pull_report.target_blake3, target_hex);
+        assert_eq!(pull_report.source_blake3, Some(base_hex));
+        assert_eq!(pull_report.target_bytes, SAMPLE_PAYLOAD_BYTES as u64);
+        assert_eq!(pull_report.fallback_reason, None);
+        assert_eq!(pull_report.output_path, output_path.display().to_string());
+        assert!(pull_report.is_verified);
+        assert!(
+            pull_report.framed_wire_bytes * 100 < pull_report.target_bytes * 3,
+            "expected < 3% framed wire bytes on 512 KiB 1-byte mutation, got {} / {} ({:.2}%)",
+            pull_report.framed_wire_bytes,
+            pull_report.target_bytes,
+            framed_pct,
+        );
+        assert!(pull_report.savings_bps > 9_700, "expected savings_bps > 9700, got {}", pull_report.savings_bps,);
+
+        let reconstructed = fs::read(&output_path).expect("read pulled output");
+        assert_eq!(reconstructed, target_bytes);
+        assert_eq!(encode_digest_hex(blake3::hash(&reconstructed).as_bytes()), target_hex);
+
+        assert_eq!(serve_report.action, "serve");
+        assert_eq!(serve_report.served_requests, 1);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(serve_report.requests.len(), 1);
+        assert_eq!(serve_report.requests[0].mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert_eq!(serve_report.requests[0].target_blake3, target_hex);
+        assert_eq!(serve_report.requests[0].wire_bytes, pull_report.wire_bytes);
+        assert_eq!(serve_report.requests[0].framed_wire_bytes, pull_report.framed_wire_bytes);
+        assert_eq!(serve_report.requests[0].savings_bps, pull_report.savings_bps);
+        assert_eq!(serve_report.requests[0].fallback_reason, None);
+    }
+
+    #[tokio::test]
+    async fn store_delta_tcp_serve_pull_without_base_falls_back_to_full_blob_no_local_base() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let output_path = dir.path().join("pulled_full.bin");
+
+        let target_bytes = deterministic_binary(256 * 1024, 0x3202_0000_0000_0002);
+        let target_hex = write_store_blob(&store_dir, &target_bytes);
+
+        let listener = bind_delta_listener("127.0.0.1:0").await.expect("bind TCP listener");
+        let addr = listener.local_addr().expect("listener local_addr").to_string();
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir,
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
+
+        let pull_report = execute_pull(&StoreDeltaPullConfig {
+            from: addr,
+            target_digest: target_hex.clone(),
+            output: output_path.clone(),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("TCP pull without --base must succeed via FullBlob fallback");
+
+        let serve_report = server_task.await.expect("join serve task").expect("serve report");
+
+        assert_eq!(pull_report.mode, PeerDeltaTransferMode::FullBlob);
+        assert_eq!(pull_report.fallback_reason, Some(PeerDeltaFallbackReason::NoLocalBase));
+        assert_eq!(pull_report.source_blake3, None);
+        assert_eq!(pull_report.target_blake3, target_hex);
+        assert_eq!(pull_report.wire_bytes, target_bytes.len() as u64);
+        assert_eq!(pull_report.target_bytes, target_bytes.len() as u64);
+        assert_eq!(pull_report.savings_bps, 0);
+        assert!(pull_report.is_verified);
+
+        let pulled = fs::read(&output_path).expect("read pulled output");
+        assert_eq!(pulled, target_bytes);
+        assert_eq!(encode_digest_hex(blake3::hash(&pulled).as_bytes()), target_hex);
+
+        assert_eq!(serve_report.served_requests, 1);
+        assert_eq!(serve_report.requests[0].mode, PeerDeltaTransferMode::FullBlob);
+        assert_eq!(serve_report.requests[0].fallback_reason, Some(PeerDeltaFallbackReason::NoLocalBase));
+    }
+
+    #[tokio::test]
+    async fn store_delta_tcp_serve_pull_identical_base_short_circuits_zero_wire_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let base_path = dir.path().join("identical_base.bin");
+        let output_explicit = dir.path().join("out_explicit_base.bin");
+        let output_existing = dir.path().join("out_existing_match.bin");
+
+        let payload = deterministic_binary(256 * 1024, 0x3203_0000_0000_0003);
+        let target_hex = write_store_blob(&store_dir, &payload);
+        fs::write(&base_path, &payload).expect("write identical base");
+        fs::write(&output_existing, &payload).expect("write pre-existing matching output");
+
+        let listener = bind_delta_listener("127.0.0.1:0").await.expect("bind TCP listener");
+        let addr = listener.local_addr().expect("listener local_addr").to_string();
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir,
+            max_requests: Some(2),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
+
+        // 1. Explicit --base matching target -> Identical with wire_bytes == 0.
+        let pull_explicit = execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: target_hex.clone(),
+            output: output_explicit.clone(),
+            base: Some(base_path),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("identical explicit-base pull must succeed");
+
+        assert_eq!(pull_explicit.mode, PeerDeltaTransferMode::Identical);
+        assert_eq!(pull_explicit.wire_bytes, 0);
+        assert_eq!(pull_explicit.savings_bps, MAX_PEER_DELTA_SAVINGS_BPS);
+        assert_eq!(pull_explicit.fallback_reason, None);
+        assert_eq!(pull_explicit.source_blake3, Some(target_hex.clone()));
+        assert_eq!(fs::read(&output_explicit).expect("read explicit output"), payload);
+
+        // 2. No --base, but local existing --output already matches target -> Identical with wire_bytes ==
+        //    0.
+        let pull_existing = execute_pull(&StoreDeltaPullConfig {
+            from: addr,
+            target_digest: target_hex.clone(),
+            output: output_existing.clone(),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("identical existing-output pull must succeed");
+
+        let serve_report = server_task.await.expect("join serve task").expect("serve report");
+
+        assert_eq!(pull_existing.mode, PeerDeltaTransferMode::Identical);
+        assert_eq!(pull_existing.wire_bytes, 0);
+        assert_eq!(pull_existing.savings_bps, MAX_PEER_DELTA_SAVINGS_BPS);
+        assert_eq!(pull_existing.fallback_reason, None);
+        assert_eq!(fs::read(&output_existing).expect("read existing output"), payload);
+        assert_eq!(serve_report.served_requests, 2);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert!(
+            serve_report
+                .requests
+                .iter()
+                .all(|req| req.mode == PeerDeltaTransferMode::Identical && req.wire_bytes == 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn store_delta_tcp_pull_rogue_peer_1bit_wire_corruption_fails_closed_without_writing_output() {
+        use crunch_delta::store_transfer::encode_peer_delta_frame_bytes;
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_path = dir.path().join("base.bin");
+        let out_delta = dir.path().join("never_written_delta.bin");
+        let out_full = dir.path().join("never_written_full.bin");
+
+        let base_bytes = deterministic_binary(256 * 1024, 0x3204_0000_0000_0004);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[128 * 1024] ^= 0x55;
+        let target_hex = encode_digest_hex(blake3::hash(&target_bytes).as_bytes());
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        // 1. Rogue peer flips 1 bit in an encoded MPD1 VerifiedDelta frame.
+        let rogue_delta_listener = bind_delta_listener("127.0.0.1:0").await.expect("bind rogue delta listener");
+        let rogue_delta_addr = rogue_delta_listener.local_addr().expect("rogue delta addr").to_string();
+        let rogue_base = base_bytes.clone();
+        let rogue_target = target_bytes.clone();
+        let rogue_delta_task = tokio::spawn(async move {
+            let (mut stream, _) = rogue_delta_listener.accept().await.expect("accept client");
+            let req = read_peer_delta_request(&mut stream).await.expect("read MPR1 request");
+            let negotiator = FastCdcPeerDeltaNegotiator::small_4k();
+            let frame =
+                negotiator.serve_bytes(&req, &rogue_target, Some(&rogue_base)).expect("build VerifiedDelta frame");
+            assert!(matches!(frame, PeerDeltaWireFrame::VerifiedDelta(_)));
+            let mut wire = encode_peer_delta_frame_bytes(&frame, req.max_payload_bytes).expect("encode MPD1");
+            let last_idx = wire.len() - 1;
+            wire[last_idx] ^= 0x01;
+            stream.write_all(&wire).await.expect("write corrupted delta wire");
+            stream.flush().await.expect("flush corrupted delta wire");
+        });
+
+        let delta_err = execute_pull(&StoreDeltaPullConfig {
+            from: rogue_delta_addr,
+            target_digest: target_hex.clone(),
+            output: out_delta.clone(),
+            base: Some(base_path),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("1-bit corrupted VerifiedDelta frame from rogue peer must fail closed");
+        rogue_delta_task.await.expect("join rogue delta task");
+        assert!(
+            delta_err.to_string().contains("digest verification"),
+            "unexpected error for corrupted VerifiedDelta: {delta_err}"
+        );
+        assert!(!out_delta.exists(), "--output MUST NOT be created on 1-bit VerifiedDelta corruption");
+
+        // 2. Rogue peer flips 1 bit in an encoded MPD1 FullBlob frame.
+        let rogue_full_listener = bind_delta_listener("127.0.0.1:0").await.expect("bind rogue full listener");
+        let rogue_full_addr = rogue_full_listener.local_addr().expect("rogue full addr").to_string();
+        let rogue_full_target = target_bytes;
+        let rogue_full_task = tokio::spawn(async move {
+            let (mut stream, _) = rogue_full_listener.accept().await.expect("accept client");
+            let req = read_peer_delta_request(&mut stream).await.expect("read MPR1 request");
+            let negotiator = FastCdcPeerDeltaNegotiator::small_4k();
+            let frame = negotiator.serve_bytes(&req, &rogue_full_target, None).expect("build FullBlob frame");
+            assert!(matches!(frame, PeerDeltaWireFrame::FullBlob { .. }));
+            let mut wire = encode_peer_delta_frame_bytes(&frame, req.max_payload_bytes).expect("encode MPD1");
+            let last_idx = wire.len() - 1;
+            wire[last_idx] ^= 0x80;
+            stream.write_all(&wire).await.expect("write corrupted full wire");
+            stream.flush().await.expect("flush corrupted full wire");
+        });
+
+        let full_err = execute_pull(&StoreDeltaPullConfig {
+            from: rogue_full_addr,
+            target_digest: target_hex,
+            output: out_full.clone(),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("1-bit corrupted FullBlob frame from rogue peer must fail closed");
+        rogue_full_task.await.expect("join rogue full task");
+        assert!(
+            full_err.to_string().contains("BLAKE3 verification"),
+            "unexpected error for corrupted FullBlob: {full_err}"
+        );
+        assert!(!out_full.exists(), "--output MUST NOT be created on 1-bit FullBlob corruption");
+    }
+
+    #[tokio::test]
+    async fn store_delta_serve_and_pull_clap_parsing_and_json_schema() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let base_path = dir.path().join("base.bin");
+        let output_path = dir.path().join("out.bin");
+
+        let base_bytes = deterministic_binary(256 * 1024, 0x3205_0000_0000_0005);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[65_536] ^= 0x42;
+        let _ = write_store_blob(&store_dir, &base_bytes);
+        let target_hex = write_store_blob(&store_dir, &target_bytes);
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        // Verify clap parses `mantle store delta serve` with all flags and trailing --json.
+        let serve_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--store-dir",
+            store_dir.to_str().expect("utf8 store_dir"),
+            "--max-requests",
+            "1",
+            "--max-payload-bytes",
+            "1048576",
+            "--min-savings-bps",
+            "1500",
+            "--json",
+        ]);
+        assert!(serve_args.json);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Serve {
+                            listen,
+                            store_dir: parsed_store_dir,
+                            max_requests,
+                            max_payload_bytes,
+                            min_savings_bps,
+                        },
+                },
+        } = serve_args.command
+        else {
+            panic!("expected StoreAction::Delta::Serve");
+        };
+        assert_eq!(listen, "127.0.0.1:0");
+        assert_eq!(parsed_store_dir, store_dir);
+        assert_eq!(max_requests, Some(1));
+        assert_eq!(max_payload_bytes, Some(1_048_576));
+        assert_eq!(min_savings_bps, Some(1_500));
+
+        // Bind a real ephemeral listener and execute parsed serve + pull end-to-end.
+        let listener = bind_delta_listener(&listen).await.expect("bind listener");
+        let addr = listener.local_addr().expect("local_addr").to_string();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: parsed_store_dir,
+            max_requests,
+            max_payload_bytes,
+            min_savings_bps,
+        };
+        let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
+
+        let pull_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "pull",
+            "--from",
+            &addr,
+            "--target-digest",
+            &target_hex,
+            "--output",
+            output_path.to_str().expect("utf8 output"),
+            "--base",
+            base_path.to_str().expect("utf8 base"),
+            "--max-payload-bytes",
+            "1048576",
+            "--min-savings-bps",
+            "1500",
+            "--json",
+        ]);
+        assert!(pull_args.json);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Pull {
+                            from,
+                            target_digest,
+                            output,
+                            base,
+                            max_payload_bytes: pull_max_bytes,
+                            min_savings_bps: pull_min_bps,
+                        },
+                },
+        } = pull_args.command
+        else {
+            panic!("expected StoreAction::Delta::Pull");
+        };
+        assert_eq!(from, addr);
+        assert_eq!(target_digest, target_hex);
+        assert_eq!(output, output_path);
+        assert_eq!(base, Some(base_path));
+        assert_eq!(pull_max_bytes, Some(1_048_576));
+        assert_eq!(pull_min_bps, Some(1_500));
+
+        let pull_report = execute_pull(&StoreDeltaPullConfig {
+            from,
+            target_digest,
+            output,
+            base,
+            max_payload_bytes: pull_max_bytes,
+            min_savings_bps: pull_min_bps,
+        })
+        .await
+        .expect("parsed pull must succeed");
+        let serve_report = server_task.await.expect("join serve task").expect("serve report");
+
+        // Validate pull --json output schema.
+        let pull_json_text = render_pull_report(&pull_report, true).expect("render pull JSON");
+        let pull_json: serde_json::Value = serde_json::from_str(&pull_json_text).expect("valid pull JSON");
+        let pull_obj = pull_json.as_object().expect("pull JSON object");
+        for key in [
+            "action",
+            "mode",
+            "target_blake3",
+            "source_blake3",
+            "target_bytes",
+            "wire_bytes",
+            "framed_wire_bytes",
+            "savings_bps",
+            "fallback_reason",
+            "output_path",
+            "verified",
+        ] {
+            assert!(pull_obj.contains_key(key), "missing required pull JSON key '{key}'");
+        }
+        assert_eq!(pull_obj["action"], "pull");
+        assert_eq!(pull_obj["mode"], "VerifiedDelta");
+        assert_eq!(pull_obj["target_blake3"], target_hex);
+        assert_eq!(pull_obj["fallback_reason"], serde_json::Value::Null);
+        assert_eq!(pull_obj["verified"], true);
+
+        let pull_human = render_pull_report(&pull_report, false).expect("render pull human");
+        assert!(pull_human.starts_with("store delta pull ok: mode=VerifiedDelta "));
+        assert!(pull_human.ends_with('\n'));
+
+        // Validate serve --json output schema.
+        let serve_json_text = render_serve_report(&serve_report, true).expect("render serve JSON");
+        let serve_json: serde_json::Value = serde_json::from_str(&serve_json_text).expect("valid serve JSON");
+        let serve_obj = serve_json.as_object().expect("serve JSON object");
+        for key in [
+            "action",
+            "listen_addr",
+            "store_dir",
+            "served_requests",
+            "failed_requests",
+            "requests",
+        ] {
+            assert!(serve_obj.contains_key(key), "missing required serve JSON key '{key}'");
+        }
+        assert_eq!(serve_obj["action"], "serve");
+        assert_eq!(serve_obj["served_requests"], 1);
+        let req0 = serve_obj["requests"][0].as_object().expect("first request object");
+        for key in [
+            "mode",
+            "target_blake3",
+            "wire_bytes",
+            "framed_wire_bytes",
+            "target_bytes",
+            "savings_bps",
+            "fallback_reason",
+        ] {
+            assert!(req0.contains_key(key), "missing required serve request JSON key '{key}'");
+        }
+        assert_eq!(req0["mode"], "VerifiedDelta");
+        assert_eq!(req0["fallback_reason"], serde_json::Value::Null);
+
+        let serve_human = render_serve_report(&serve_report, false).expect("render serve human");
+        assert!(serve_human.starts_with("store delta serve ok:"));
+        assert!(serve_human.contains("mode=VerifiedDelta"));
+        assert!(serve_human.ends_with('\n'));
     }
 }
