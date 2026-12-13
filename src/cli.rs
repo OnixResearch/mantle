@@ -3085,10 +3085,14 @@ pub enum ReceiptBundleAction {
 pub enum StoreAction {
     /// List all known store paths
     List,
-    /// Show detailed PathInfo for a store path
+    /// Show detailed PathInfo for one or more store paths
     Info {
-        /// Store path (full or fragment to match)
-        path: String,
+        /// Emit batched JSON envelope (`mantle-store-info-batch-v1`) for one or more paths
+        #[arg(long)]
+        batch: bool,
+        /// One or more store paths (full or fragment to match)
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<String>,
     },
     /// List retained GC roots with provenance
     Roots {

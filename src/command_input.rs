@@ -263,7 +263,8 @@ mod tests {
             StoreAction::Usage,
             StoreAction::Roots { migrate: false },
             StoreAction::Info {
-                path: String::from("/mantle/store/aaaaaaaa"),
+                batch: false,
+                paths: vec![String::from("/mantle/store/aaaaaaaa")],
             },
             StoreAction::Pin {
                 path: String::from("/mantle/store/aaaaaaaa"),

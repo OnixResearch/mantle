@@ -15,6 +15,9 @@ use serde::Serialize;
 
 const PATHINFO_SCAN_COUNT_MAX: u32 = 1_000_000;
 const PATHINFO_SCAN_COUNT_MAX_USIZE: usize = 1_000_000;
+pub(crate) const MAX_STORE_INFO_BATCH_PATHS: usize = 1_024;
+const STORE_INFO_SCHEMA: &str = "mantle-store-info-v3";
+const STORE_INFO_BATCH_SCHEMA: &str = "mantle-store-info-batch-v1";
 const MAX_FOREIGN_RECEIPT_ROOT_PATHS: usize = 64;
 const MAX_FOREIGN_REALIZATION_RECEIPT_BYTES: u64 = 16_777_216;
 const FOREIGN_REALIZATION_RECEIPT_READ_LIMIT: u64 = MAX_FOREIGN_REALIZATION_RECEIPT_BYTES + 1;
@@ -190,23 +193,7 @@ async fn cmd_store_async(action: crate::StoreAction, context: StoreCommandContex
             let store = open_store(context).await?;
             cmd_store_list(&store, context.plan.operation, context.is_json_output).await
         }
-        crate::StoreAction::Info { path } => {
-            // A restricted view gates the exact path BEFORE the backend opens, so
-            // a refused path causes no store startup effect.
-            if let Some(view) = context.view {
-                gate_restricted_info_path(&path, context.store_dir, view)?;
-            }
-            let store = open_store(context).await?;
-            cmd_store_info(
-                &store,
-                context.plan.operation,
-                &path,
-                context.view,
-                context.base_state_dirs,
-                context.is_json_output,
-            )
-            .await
-        }
+        crate::StoreAction::Info { batch, paths } => cmd_store_info_action(batch, &paths, context).await,
         crate::StoreAction::Roots { migrate } => {
             let _guard = if migrate {
                 Some(store_mutation_guard(context, "store-roots-migrate")?)
@@ -837,33 +824,155 @@ fn build_store_info_closure_options(
     Ok(options.with_trusted_public_keys(&configured_keys))
 }
 
-async fn cmd_store_info(
+struct StoreInfoSingleEntry {
+    details: Vec<crunch_store::layer::Layered<snix_store::path_info::PathInfo>>,
+    runtime_closure: Option<crunch_store::RuntimeClosureExplanation>,
+}
+
+struct StoreInfoSingleReport {
+    backend: crunch_store::StoreBackend,
+    store_dir: String,
+    overlay: Option<crunch_store::StoreOverlayReport>,
+    interests: Vec<crunch_store::GcPathInterests>,
+    entry: StoreInfoSingleEntry,
+}
+
+enum StoreInfoBatchOutcome {
+    Ok(Box<StoreInfoSingleEntry>),
+    NotFound(String),
+    Error(String),
+}
+
+struct StoreInfoBatchEntry {
+    query: String,
+    outcome: StoreInfoBatchOutcome,
+}
+
+struct StoreInfoBatchReport {
+    backend: crunch_store::StoreBackend,
+    store_dir: String,
+    overlay: Option<crunch_store::StoreOverlayReport>,
+    interests: Vec<crunch_store::GcPathInterests>,
+    results: Vec<StoreInfoBatchEntry>,
+}
+
+struct StoreInfoEntryIndex<'a> {
+    entries: &'a [crunch_store::layer::Layered<snix_store::path_info::PathInfo>],
+    basenames: Vec<String>,
+    by_store_path: std::collections::HashMap<String, usize>,
+}
+
+impl<'a> StoreInfoEntryIndex<'a> {
+    fn new(entries: &'a [crunch_store::layer::Layered<snix_store::path_info::PathInfo>]) -> Self {
+        let mut basenames = Vec::with_capacity(entries.len());
+        let mut by_store_path = std::collections::HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let basename = entry.value.store_path.to_string();
+            by_store_path.insert(basename.clone(), index);
+            basenames.push(basename);
+        }
+        debug_assert_eq!(basenames.len(), entries.len());
+        debug_assert!(by_store_path.len() <= entries.len());
+        Self {
+            entries,
+            basenames,
+            by_store_path,
+        }
+    }
+
+    fn match_entries(
+        &self,
+        query: &str,
+        store_dir: &str,
+    ) -> (Vec<crunch_store::layer::Layered<snix_store::path_info::PathInfo>>, String) {
+        debug_assert!(!query.is_empty());
+        debug_assert!(!store_dir.is_empty());
+        if let Ok(parsed) =
+            nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(query.as_bytes(), store_dir)
+            && parsed.to_absolute_path_with_prefix(store_dir) == query
+        {
+            let key = parsed.to_string();
+            let matched =
+                self.by_store_path.get(&key).map(|&index| vec![self.entries[index].clone()]).unwrap_or_default();
+            return (matched, key);
+        }
+        let matched = self
+            .entries
+            .iter()
+            .zip(&self.basenames)
+            .filter(|(_, basename)| basename.contains(query))
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        (matched, query.to_string())
+    }
+}
+
+fn validate_store_info_paths(paths: &[String]) -> Result<(), RunError> {
+    if paths.is_empty() {
+        return Err(RunError::Internal("store info requires at least one path".to_string()));
+    }
+    if paths.len() > MAX_STORE_INFO_BATCH_PATHS {
+        return Err(RunError::Internal(format!(
+            "store info batch path count {} exceeds maximum {MAX_STORE_INFO_BATCH_PATHS}",
+            paths.len()
+        )));
+    }
+    debug_assert!(!paths.is_empty());
+    debug_assert!(paths.len() <= MAX_STORE_INFO_BATCH_PATHS);
+    Ok(())
+}
+
+async fn cmd_store_info_action(
+    is_batch: bool,
+    paths: &[String],
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    validate_store_info_paths(paths)?;
+    let is_batch_mode = is_batch || paths.len() > 1;
+    debug_assert!(is_batch_mode || paths.len() == 1);
+    debug_assert!(!paths.is_empty());
+    if !is_batch_mode {
+        let path = &paths[0];
+        // A restricted view gates the exact path BEFORE the backend opens, so
+        // a refused path causes no store startup effect.
+        if let Some(view) = context.view {
+            gate_restricted_info_path(path, context.store_dir, view)?;
+        }
+        let store = open_store(context).await?;
+        let report =
+            collect_store_info_single(&store, context.plan.operation, path, context.view, context.base_state_dirs)
+                .await?;
+        return render_store_info_single(&report, context.is_json_output);
+    }
+    let report = collect_store_info_batch(paths, context).await?;
+    render_store_info_batch(&report, context.is_json_output)
+}
+
+async fn collect_store_info_single(
     store: &crunch_store::StoreHandle,
     plan: StorePlan,
     path: &str,
     view: Option<&std::sync::Arc<dyn crunch_store::LogicalPathView>>,
     base_state_dirs: &[std::path::PathBuf],
-    is_json_output: bool,
-) -> Result<(), RunError> {
+) -> Result<StoreInfoSingleReport, RunError> {
     if path.is_empty() {
         return Err(RunError::Internal("store info path filter must not be empty".to_string()));
     }
-    let restricted_filter;
-    let (entries, path) = if let Some(view) = view {
+    let (details, match_filter) = if let Some(view) = view {
         let (entries, filter) = restricted_info_entries(store, plan, path, view).await?;
-        restricted_filter = filter;
-        (entries, restricted_filter.as_str())
+        let filtered: Vec<_> =
+            entries.into_iter().filter(|entry| entry.value.store_path.to_string().contains(&filter)).collect();
+        (filtered, filter)
     } else {
         let entries = execute_store_port(plan, StoreLeaf::Info, async {
             store.list_pathinfos_with_layer().await.map_err(|error| RunError::Internal(format!("{error}")))
         })
         .await?;
-        (entries, path)
+        let index = StoreInfoEntryIndex::new(&entries);
+        index.match_entries(path, store.store_dir())
     };
-    let details: Vec<_> =
-        entries.into_iter().filter(|entry| entry.value.store_path.to_string().contains(path)).collect();
     if details.is_empty() {
-        return Err(RunError::Internal(format!("no PathInfo matching '{path}'")));
+        return Err(RunError::Internal(format!("no PathInfo matching '{match_filter}'")));
     }
     debug_assert!(u32::try_from(details.len()).is_ok());
     // Overlay composition and retention interests describe paths and state beyond
@@ -890,48 +999,333 @@ async fn cmd_store_info(
     };
     classify_store_result(plan, StoreFacts::Rows {
         rows: details.len(),
-        invalid_rows: details.iter().filter(|entry| !entry.value.store_path.to_string().contains(path)).count(),
-    })?;
-    if is_json_output {
-        let paths = details
+        invalid_rows: details
             .iter()
-            .map(|detail| {
-                let path_info = &detail.value;
-                let logical_path = path_info.store_path.to_absolute_path_with_prefix(store.store_dir());
-                let retention_interests = interests.iter().find(|entry| entry.logical_path == logical_path);
-                serde_json::json!({
-                    "store_path": path_info.store_path.to_string(),
-                    "layer": detail.layer,
-                    "shadows": detail.shadows,
-                    "nar_size": path_info.nar_size,
-                    "nar_sha256": data_encoding::HEXLOWER.encode(path_info.nar_sha256.as_ref()),
-                    "deriver": path_info.deriver.as_ref().map(ToString::to_string),
-                    "references": path_info.references.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    "signatures": path_info.signatures.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    "ca": path_info.ca.as_ref().map(|value| format!("{value:?}")),
-                    "node": format!("{:?}", path_info.node),
-                    "retention_interests": retention_interests,
-                })
+            .filter(|entry| !entry.value.store_path.to_string().contains(&match_filter))
+            .count(),
+    })?;
+    Ok(StoreInfoSingleReport {
+        backend: store.backend(),
+        store_dir: store.store_dir().to_string(),
+        overlay,
+        interests,
+        entry: StoreInfoSingleEntry {
+            details,
+            runtime_closure,
+        },
+    })
+}
+
+async fn collect_store_info_batch(
+    paths: &[String],
+    context: StoreCommandContext<'_>,
+) -> Result<StoreInfoBatchReport, RunError> {
+    validate_store_info_paths(paths)?;
+    let report = if let Some(view) = context.view {
+        collect_restricted_store_info_batch(paths, context, view).await?
+    } else {
+        collect_unrestricted_store_info_batch(paths, context).await?
+    };
+    debug_assert_eq!(report.results.len(), paths.len());
+    debug_assert!(u32::try_from(report.results.len()).is_ok());
+    let invalid_rows = report
+        .results
+        .iter()
+        .filter(|entry| match &entry.outcome {
+            StoreInfoBatchOutcome::Ok(single) => single.details.is_empty(),
+            StoreInfoBatchOutcome::NotFound(error) | StoreInfoBatchOutcome::Error(error) => error.is_empty(),
+        })
+        .count();
+    classify_store_result(context.plan.operation, StoreFacts::Rows {
+        rows: report.results.len(),
+        invalid_rows,
+    })?;
+    Ok(report)
+}
+
+// r[impl mantle.authority_attenuation.attenuated_store_view]
+async fn collect_restricted_store_info_batch(
+    paths: &[String],
+    context: StoreCommandContext<'_>,
+    view: &std::sync::Arc<dyn crunch_store::LogicalPathView>,
+) -> Result<StoreInfoBatchReport, RunError> {
+    validate_store_info_paths(paths)?;
+    let mut gated = Vec::with_capacity(paths.len());
+    let mut admitted_count: usize = 0;
+    for query in paths {
+        match gate_restricted_info_path(query, context.store_dir, view) {
+            Ok(parsed) => {
+                admitted_count = admitted_count.saturating_add(1);
+                gated.push(Ok(parsed));
+            }
+            Err(_) => {
+                gated.push(Err(crunch_store::RESTRICTED_VIEW_DENIED.to_string()));
+            }
+        }
+    }
+    if admitted_count == 0 {
+        let results = paths
+            .iter()
+            .zip(gated)
+            .map(|(query, gate)| StoreInfoBatchEntry {
+                query: query.clone(),
+                outcome: StoreInfoBatchOutcome::Error(
+                    gate.err().unwrap_or_else(|| crunch_store::RESTRICTED_VIEW_DENIED.to_string()),
+                ),
             })
-            .collect::<Vec<_>>();
-        let runtime_closure_json = runtime_closure.as_ref().map(runtime_closure_to_json);
+            .collect();
+        return Ok(StoreInfoBatchReport {
+            backend: context.backend,
+            store_dir: context.store_dir.to_string(),
+            overlay: None,
+            interests: Vec::new(),
+            results,
+        });
+    }
+    let store = open_store(context).await?;
+    let lookup = crunch_store::RestrictedOutputLookup::new(store.output_lookup(), std::sync::Arc::clone(view));
+    let results = execute_store_port(context.plan.operation, StoreLeaf::Info, async {
+        let mut results = Vec::with_capacity(paths.len());
+        for (query, gate) in paths.iter().zip(gated) {
+            let outcome = match gate {
+                Err(denied) => StoreInfoBatchOutcome::Error(denied),
+                Ok(parsed) => match lookup.find_with_layer(&parsed).await {
+                    Ok(Some(entry)) => StoreInfoBatchOutcome::Ok(Box::new(StoreInfoSingleEntry {
+                        details: vec![entry],
+                        runtime_closure: None,
+                    })),
+                    Ok(None) => StoreInfoBatchOutcome::NotFound(format!("no PathInfo matching '{parsed}'")),
+                    Err(error) => return Err(RunError::Internal(format!("{error}"))),
+                },
+            };
+            results.push(StoreInfoBatchEntry {
+                query: query.clone(),
+                outcome,
+            });
+        }
+        Ok(results)
+    })
+    .await?;
+    debug_assert_eq!(results.len(), paths.len());
+    Ok(StoreInfoBatchReport {
+        backend: store.backend(),
+        store_dir: store.store_dir().to_string(),
+        overlay: None,
+        interests: Vec::new(),
+        results,
+    })
+}
+
+async fn collect_unrestricted_store_info_batch(
+    paths: &[String],
+    context: StoreCommandContext<'_>,
+) -> Result<StoreInfoBatchReport, RunError> {
+    validate_store_info_paths(paths)?;
+    let store = open_store(context).await?;
+    let entries = execute_store_port(context.plan.operation, StoreLeaf::Info, async {
+        store.list_pathinfos_with_layer().await.map_err(|error| RunError::Internal(format!("{error}")))
+    })
+    .await?;
+    let overlay = store
+        .overlay_report()
+        .map_err(|error| RunError::Internal(format!("building overlay report: {error}")))?;
+    let interests = crunch_store::list_interest_reports(store.state_dir())
+        .map_err(|error| RunError::Internal(format!("listing retention interests: {error}")))?;
+    let closure_options = build_store_info_closure_options(&store, context.base_state_dirs)?;
+    let index = StoreInfoEntryIndex::new(&entries);
+    let mut results = Vec::with_capacity(paths.len());
+    for query in paths {
+        let outcome = resolve_unrestricted_batch_entry(&store, &index, &closure_options, query).await;
+        results.push(StoreInfoBatchEntry {
+            query: query.clone(),
+            outcome,
+        });
+    }
+    debug_assert_eq!(results.len(), paths.len());
+    Ok(StoreInfoBatchReport {
+        backend: store.backend(),
+        store_dir: store.store_dir().to_string(),
+        overlay,
+        interests,
+        results,
+    })
+}
+
+async fn resolve_unrestricted_batch_entry(
+    store: &crunch_store::StoreHandle,
+    index: &StoreInfoEntryIndex<'_>,
+    closure_options: &crunch_store::RuntimeClosureQueryOptions,
+    query: &str,
+) -> StoreInfoBatchOutcome {
+    if query.is_empty() {
+        return StoreInfoBatchOutcome::Error("store info path filter must not be empty".to_string());
+    }
+    let (details, _) = index.match_entries(query, store.store_dir());
+    if details.is_empty() {
+        return StoreInfoBatchOutcome::NotFound(format!("no PathInfo matching '{query}'"));
+    }
+    debug_assert!(u32::try_from(details.len()).is_ok());
+    let runtime_closure = if details.len() == 1 {
+        match crunch_store::store_runtime_closure(
+            store,
+            &[details[0].value.store_path.clone()],
+            closure_options.clone(),
+        )
+        .await
+        {
+            Ok(explanation) => Some(explanation),
+            Err(error) => {
+                return StoreInfoBatchOutcome::Error(format!("explaining runtime closure: {error}"));
+            }
+        }
+    } else {
+        None
+    };
+    StoreInfoBatchOutcome::Ok(Box::new(StoreInfoSingleEntry {
+        details,
+        runtime_closure,
+    }))
+}
+
+fn store_info_entry_to_json(
+    backend: crunch_store::StoreBackend,
+    store_dir: &str,
+    overlay: Option<&crunch_store::StoreOverlayReport>,
+    interests: &[crunch_store::GcPathInterests],
+    entry: &StoreInfoSingleEntry,
+) -> serde_json::Value {
+    debug_assert!(!store_dir.is_empty());
+    debug_assert!(!entry.details.is_empty());
+    let paths = entry
+        .details
+        .iter()
+        .map(|detail| {
+            let path_info = &detail.value;
+            let logical_path = path_info.store_path.to_absolute_path_with_prefix(store_dir);
+            let retention_interests = interests.iter().find(|item| item.logical_path == logical_path);
+            serde_json::json!({
+                "store_path": path_info.store_path.to_string(),
+                "layer": detail.layer,
+                "shadows": detail.shadows,
+                "nar_size": path_info.nar_size,
+                "nar_sha256": data_encoding::HEXLOWER.encode(path_info.nar_sha256.as_ref()),
+                "deriver": path_info.deriver.as_ref().map(ToString::to_string),
+                "references": path_info.references.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "signatures": path_info.signatures.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "ca": path_info.ca.as_ref().map(|value| format!("{value:?}")),
+                "node": format!("{:?}", path_info.node),
+                "retention_interests": retention_interests,
+            })
+        })
+        .collect::<Vec<_>>();
+    let runtime_closure_json = entry.runtime_closure.as_ref().map(runtime_closure_to_json);
+    serde_json::json!({
+        "schema": STORE_INFO_SCHEMA,
+        "backend": backend.as_str(),
+        "backend_capabilities": backend.profile(),
+        "overlay": overlay,
+        "paths": paths,
+        "runtime_closure": runtime_closure_json,
+    })
+}
+
+fn store_info_single_to_json(report: &StoreInfoSingleReport) -> serde_json::Value {
+    debug_assert!(!report.store_dir.is_empty());
+    debug_assert!(!report.entry.details.is_empty());
+    store_info_entry_to_json(
+        report.backend,
+        &report.store_dir,
+        report.overlay.as_ref(),
+        &report.interests,
+        &report.entry,
+    )
+}
+
+fn store_info_batch_to_json(report: &StoreInfoBatchReport) -> serde_json::Value {
+    debug_assert!(!report.results.is_empty());
+    debug_assert!(report.results.len() <= MAX_STORE_INFO_BATCH_PATHS);
+    let results: Vec<serde_json::Value> = report
+        .results
+        .iter()
+        .map(|item| match &item.outcome {
+            StoreInfoBatchOutcome::Ok(entry) => serde_json::json!({
+                "query": item.query,
+                "status": "ok",
+                "info": store_info_entry_to_json(
+                    report.backend,
+                    &report.store_dir,
+                    report.overlay.as_ref(),
+                    &report.interests,
+                    entry,
+                ),
+            }),
+            StoreInfoBatchOutcome::NotFound(error) => serde_json::json!({
+                "query": item.query,
+                "status": "not_found",
+                "error": error,
+            }),
+            StoreInfoBatchOutcome::Error(error) => serde_json::json!({
+                "query": item.query,
+                "status": "error",
+                "error": error,
+            }),
+        })
+        .collect();
+    serde_json::json!({
+        "schema": STORE_INFO_BATCH_SCHEMA,
+        "results": results,
+    })
+}
+
+fn render_store_info_single(report: &StoreInfoSingleReport, is_json_output: bool) -> Result<(), RunError> {
+    if is_json_output {
+        let value = store_info_single_to_json(report);
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema": "mantle-store-info-v3",
-                "backend": store.backend().as_str(),
-                "backend_capabilities": store.backend().profile(),
-                "overlay": overlay,
-                "paths": paths,
-                "runtime_closure": runtime_closure_json,
-            }))
-            .map_err(|error| RunError::Internal(format!("serializing store info: {error}")))?
+            serde_json::to_string_pretty(&value)
+                .map_err(|error| RunError::Internal(format!("serializing store info: {error}")))?
         );
         return Ok(());
     }
-    print_overlay_summary(overlay.as_ref());
-    let profile = store.backend().profile();
-    println!("backend:    {}", store.backend().as_str());
+    print_store_info_header(report.backend, report.overlay.as_ref());
+    print_store_info_entry(&report.store_dir, &report.interests, &report.entry);
+    Ok(())
+}
+
+fn render_store_info_batch(report: &StoreInfoBatchReport, is_json_output: bool) -> Result<(), RunError> {
+    if is_json_output {
+        let value = store_info_batch_to_json(report);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value)
+                .map_err(|error| RunError::Internal(format!("serializing store info batch: {error}")))?
+        );
+        return Ok(());
+    }
+    print_store_info_header(report.backend, report.overlay.as_ref());
+    for item in &report.results {
+        match &item.outcome {
+            StoreInfoBatchOutcome::Ok(entry) => {
+                println!("--- query: {} (status=ok) ---", item.query);
+                print_store_info_entry(&report.store_dir, &report.interests, entry);
+            }
+            StoreInfoBatchOutcome::NotFound(error) => {
+                println!("--- query: {} (status=not_found) ---", item.query);
+                println!("error:      {error}");
+            }
+            StoreInfoBatchOutcome::Error(error) => {
+                println!("--- query: {} (status=error) ---", item.query);
+                println!("error:      {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_store_info_header(backend: crunch_store::StoreBackend, overlay: Option<&crunch_store::StoreOverlayReport>) {
+    print_overlay_summary(overlay);
+    let profile = backend.profile();
+    println!("backend:    {}", backend.as_str());
     println!("capabilities:");
     for capability in profile.core {
         println!("  {capability}");
@@ -944,7 +1338,12 @@ async fn cmd_store_info(
         Some(bound) => println!("  max-root-changes: {bound}"),
         None => println!("  max-root-changes: unbounded-by-backend"),
     }
-    for detail in &details {
+}
+
+fn print_store_info_entry(store_dir: &str, interests: &[crunch_store::GcPathInterests], entry: &StoreInfoSingleEntry) {
+    debug_assert!(!store_dir.is_empty());
+    debug_assert!(!entry.details.is_empty());
+    for detail in &entry.details {
         let path_info = &detail.value;
         println!("store_path: {}", path_info.store_path);
         println!("layer:      {}", detail.layer);
@@ -972,8 +1371,8 @@ async fn cmd_store_info(
             }
         }
         println!("node:       {:?}", path_info.node);
-        let logical_path = path_info.store_path.to_absolute_path_with_prefix(store.store_dir());
-        if let Some(path_interests) = interests.iter().find(|entry| entry.logical_path == logical_path) {
+        let logical_path = path_info.store_path.to_absolute_path_with_prefix(store_dir);
+        if let Some(path_interests) = interests.iter().find(|item| item.logical_path == logical_path) {
             println!("retention_record_count: {}", path_interests.record_count);
             println!("retention_legacy_unmanaged: {}", path_interests.legacy_unmanaged);
             for fact in &path_interests.interests {
@@ -986,10 +1385,9 @@ async fn cmd_store_info(
             }
         }
     }
-    if let Some(closure) = runtime_closure.as_ref() {
+    if let Some(closure) = entry.runtime_closure.as_ref() {
         print_runtime_closure_summary(closure);
     }
-    Ok(())
 }
 
 fn print_runtime_closure_summary(closure: &crunch_store::RuntimeClosureExplanation) {
@@ -2996,7 +3394,29 @@ mod tests {
     }
 
     fn info(path: &str) -> crate::StoreAction {
-        crate::StoreAction::Info { path: path.to_string() }
+        crate::StoreAction::Info {
+            batch: false,
+            paths: vec![path.to_string()],
+        }
+    }
+
+    fn info_batch(batch: bool, paths: &[&str]) -> crate::StoreAction {
+        crate::StoreAction::Info {
+            batch,
+            paths: paths.iter().map(|path| (*path).to_string()).collect(),
+        }
+    }
+
+    fn parse_cli_args(argv: &[&str]) -> crate::cli::Args {
+        use clap::Parser;
+        let owned: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+        std::thread::Builder::new()
+            .stack_size(crate::command_input::test_support::CLI_PARSE_TEST_STACK_BYTES)
+            .spawn(move || crate::cli::Args::try_parse_from(owned))
+            .expect("spawn CLI parser test thread")
+            .join()
+            .expect("join CLI parser test thread")
+            .expect("store info CLI args parse")
     }
 
     // A restricted view serves one exact in-view path through `store info` and
@@ -3194,5 +3614,301 @@ mod tests {
         cmd_store_async(action.clone(), view_context(&fixture, VIEW_STORE_DIR, None, &action))
             .await
             .expect("unrestricted store info succeeds with configured trusted keys and local signing key");
+    }
+
+    #[tokio::test]
+    async fn single_path_store_info_without_batch_preserves_direct_schema() {
+        use nix_compat::store_path::StorePath;
+
+        let parsed = parse_cli_args(&["mantle", "--json", "store", "info", "compat-app"]);
+        assert!(parsed.json);
+        match parsed.command {
+            crate::cli::Command::Store {
+                action: crate::StoreAction::Info { batch, paths },
+            } => {
+                assert!(!batch);
+                assert_eq!(paths, vec!["compat-app".to_string()]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let fixture = view_fixture().await;
+        let store = open_store(view_context(&fixture, VIEW_STORE_DIR, None, &crate::StoreAction::List)).await.unwrap();
+        let dep = StorePath::<String>::from_name_and_digest_fixed("compat-dep", [41_u8; 20]).unwrap();
+        let app = StorePath::<String>::from_name_and_digest_fixed("compat-app", [42_u8; 20]).unwrap();
+        for (sp, size, refs) in [(dep.clone(), 24_u64, vec![]), (app.clone(), 16_u64, vec![dep.clone()])] {
+            store
+                .pathinfo_service()
+                .put(snix_store::path_info::PathInfo {
+                    store_path: sp,
+                    node: snix_castore::Node::Symlink {
+                        target: snix_castore::SymlinkTarget::try_from("target").unwrap(),
+                    },
+                    references: refs,
+                    nar_size: size,
+                    nar_sha256: [11; 32],
+                    signatures: Vec::new(),
+                    deriver: None,
+                    ca: None,
+                })
+                .await
+                .unwrap();
+        }
+        let action = info("compat-app");
+        let plan = plan_store_command(&action).unwrap().operation;
+        let report = collect_store_info_single(&store, plan, "compat-app", None, &[]).await.unwrap();
+        let json = store_info_single_to_json(&report);
+        assert_eq!(json["schema"], STORE_INFO_SCHEMA);
+        assert!(json.get("results").is_none());
+        assert_eq!(json["backend"], "snix");
+        assert_eq!(json["paths"][0]["store_path"], app.to_string());
+        assert_eq!(json["paths"][0]["references"][0], dep.to_string());
+        assert_eq!(json["runtime_closure"]["observed_member_count"], 2);
+        assert_eq!(json["runtime_closure"]["completeness"], "complete");
+        drop(store);
+
+        cmd_store_async(action.clone(), view_context(&fixture, VIEW_STORE_DIR, None, &action))
+            .await
+            .expect("single-path store info without --batch executes cleanly");
+    }
+
+    #[tokio::test]
+    async fn batched_store_info_resolves_multiple_roots_and_reports_missing_in_order() {
+        use nix_compat::store_path::StorePath;
+
+        let parsed = parse_cli_args(&[
+            "mantle",
+            "--json",
+            "store",
+            "info",
+            "--batch",
+            "root-a",
+            "root-b",
+            "missing-root",
+        ]);
+        match parsed.command {
+            crate::cli::Command::Store {
+                action: crate::StoreAction::Info { batch, paths },
+            } => {
+                assert!(batch);
+                assert_eq!(paths, vec!["root-a", "root-b", "missing-root"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let fixture = view_fixture().await;
+        let store = open_store(view_context(&fixture, VIEW_STORE_DIR, None, &crate::StoreAction::List)).await.unwrap();
+        let shared_dep = StorePath::<String>::from_name_and_digest_fixed("batch-shared-dep", [51_u8; 20]).unwrap();
+        let root_one = StorePath::<String>::from_name_and_digest_fixed("batch-root-one", [52_u8; 20]).unwrap();
+        let root_two = StorePath::<String>::from_name_and_digest_fixed("batch-root-two", [53_u8; 20]).unwrap();
+        for (sp, size, refs) in [
+            (shared_dep.clone(), 100_u64, vec![]),
+            (root_one.clone(), 20_u64, vec![shared_dep.clone()]),
+            (root_two.clone(), 30_u64, vec![root_one.clone()]),
+        ] {
+            store
+                .pathinfo_service()
+                .put(snix_store::path_info::PathInfo {
+                    store_path: sp,
+                    node: snix_castore::Node::Symlink {
+                        target: snix_castore::SymlinkTarget::try_from("target").unwrap(),
+                    },
+                    references: refs,
+                    nar_size: size,
+                    nar_sha256: [13; 32],
+                    signatures: Vec::new(),
+                    deriver: None,
+                    ca: None,
+                })
+                .await
+                .unwrap();
+        }
+        drop(store);
+
+        let root_one_abs = root_one.to_absolute_path_with_prefix(VIEW_STORE_DIR);
+        let root_two_basename = root_two.to_string();
+        let missing_abs = format!("{VIEW_STORE_DIR}/00000000000000000000000000000000-not-in-store");
+        let query_vec = vec![root_one_abs.clone(), root_two_basename.clone(), missing_abs.clone()];
+        let action = crate::StoreAction::Info {
+            batch: true,
+            paths: query_vec.clone(),
+        };
+        let context = view_context(&fixture, VIEW_STORE_DIR, None, &action);
+        let report = collect_store_info_batch(&query_vec, context).await.unwrap();
+        let json = store_info_batch_to_json(&report);
+        assert_eq!(json["schema"], STORE_INFO_BATCH_SCHEMA);
+        let results = json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+
+        assert_eq!(results[0]["query"], root_one_abs);
+        assert_eq!(results[0]["status"], "ok");
+        assert!(results[0].get("error").is_none());
+        assert_eq!(results[0]["info"]["schema"], STORE_INFO_SCHEMA);
+        assert_eq!(results[0]["info"]["paths"][0]["store_path"], root_one.to_string());
+        assert_eq!(results[0]["info"]["paths"][0]["references"][0], shared_dep.to_string());
+        assert_eq!(results[0]["info"]["runtime_closure"]["observed_member_count"], 2);
+        assert_eq!(results[0]["info"]["runtime_closure"]["observed_known_nar_bytes"], 120);
+        assert_eq!(results[0]["info"]["runtime_closure"]["completeness"], "complete");
+
+        assert_eq!(results[1]["query"], root_two_basename);
+        assert_eq!(results[1]["status"], "ok");
+        assert_eq!(results[1]["info"]["schema"], STORE_INFO_SCHEMA);
+        assert_eq!(results[1]["info"]["paths"][0]["store_path"], root_two.to_string());
+        assert_eq!(results[1]["info"]["paths"][0]["references"][0], root_one.to_string());
+        assert_eq!(results[1]["info"]["runtime_closure"]["observed_member_count"], 3);
+        assert_eq!(results[1]["info"]["runtime_closure"]["observed_known_nar_bytes"], 150);
+
+        assert_eq!(results[2]["query"], missing_abs);
+        assert_eq!(results[2]["status"], "not_found");
+        assert!(results[2].get("info").is_none());
+        assert!(results[2]["error"].as_str().unwrap().contains("no PathInfo matching"));
+
+        cmd_store_async(action.clone(), view_context(&fixture, VIEW_STORE_DIR, None, &action))
+            .await
+            .expect("batched store info exits Ok even when one entry is missing");
+
+        // Human text rendering also succeeds cleanly for batch results with missing entries.
+        let mut human_context = view_context(&fixture, VIEW_STORE_DIR, None, &action);
+        human_context.is_json_output = false;
+        cmd_store_async(action, human_context).await.expect("human-mode batched store info renders cleanly");
+    }
+
+    #[tokio::test]
+    async fn single_path_with_batch_flag_emits_batch_envelope_matching_single_payload() {
+        let parsed = parse_cli_args(&["mantle", "--json", "store", "info", "--batch", "inside-view"]);
+        match parsed.command {
+            crate::cli::Command::Store {
+                action: crate::StoreAction::Info { batch, paths },
+            } => {
+                assert!(batch);
+                assert_eq!(paths, vec!["inside-view".to_string()]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let fixture = view_fixture().await;
+        let single_action = info("inside-view");
+        let batch_action = info_batch(true, &["inside-view"]);
+        let single_store = open_store(view_context(&fixture, VIEW_STORE_DIR, None, &single_action)).await.unwrap();
+        let single_plan = plan_store_command(&single_action).unwrap().operation;
+        let single_report =
+            collect_store_info_single(&single_store, single_plan, "inside-view", None, &[]).await.unwrap();
+        let single_json = store_info_single_to_json(&single_report);
+        drop(single_store);
+
+        let batch_paths = vec!["inside-view".to_string()];
+        let batch_report =
+            collect_store_info_batch(&batch_paths, view_context(&fixture, VIEW_STORE_DIR, None, &batch_action))
+                .await
+                .unwrap();
+        let batch_json = store_info_batch_to_json(&batch_report);
+        assert_eq!(batch_json["schema"], STORE_INFO_BATCH_SCHEMA);
+        let results = batch_json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["query"], "inside-view");
+        assert_eq!(results[0]["status"], "ok");
+        assert_eq!(results[0]["info"], single_json);
+
+        cmd_store_async(batch_action.clone(), view_context(&fixture, VIEW_STORE_DIR, None, &batch_action))
+            .await
+            .expect("single-path --batch executes cleanly");
+    }
+
+    #[tokio::test]
+    async fn store_info_batch_rejects_empty_and_over_limit_queries_fail_closed() {
+        let fixture = view_fixture().await;
+        assert!(validate_store_info_paths(&[]).is_err());
+
+        let exact_limit: Vec<String> = (0..MAX_STORE_INFO_BATCH_PATHS).map(|index| format!("p-{index}")).collect();
+        assert!(validate_store_info_paths(&exact_limit).is_ok());
+
+        let over_limit: Vec<String> = (0..=MAX_STORE_INFO_BATCH_PATHS).map(|index| format!("p-{index}")).collect();
+        let action = crate::StoreAction::Info {
+            batch: true,
+            paths: over_limit,
+        };
+        let blocker = fixture.state.path().join("not-a-directory-bound-check");
+        std::fs::write(&blocker, b"not a store").unwrap();
+        let mut context = view_context(&fixture, VIEW_STORE_DIR, None, &action);
+        context.state_dir = &blocker;
+        let error = cmd_store_async(action, context)
+            .await
+            .expect_err("batch exceeding MAX_STORE_INFO_BATCH_PATHS must fail closed before opening store");
+        let message = error.to_string();
+        assert!(message.contains("exceeds maximum"), "{message}");
+        assert!(!message.contains("opening store"), "bounds check must precede store open: {message}");
+    }
+
+    // r[verify mantle.authority_attenuation.attenuated_store_view]
+    #[tokio::test]
+    async fn restricted_view_batch_refuses_out_of_view_paths_per_entry_without_leaking_metadata() {
+        use nix_compat::store_path::StorePath;
+
+        let fixture = view_fixture().await;
+        let admitted_absent = StorePath::<String>::from_name_and_digest_fixed("admitted-absent", [77_u8; 20])
+            .unwrap()
+            .to_absolute_path_with_prefix(VIEW_STORE_DIR);
+        let view: std::sync::Arc<dyn crunch_store::LogicalPathView> =
+            std::sync::Arc::new(ExactPaths(vec![fixture.inside.clone(), admitted_absent.clone()]));
+        let fragment = "inside-view".to_string();
+        let traversal = format!("{VIEW_STORE_DIR}/../etc");
+        let queries = vec![
+            fixture.inside.clone(),
+            fixture.outside.clone(),
+            fragment.clone(),
+            traversal.clone(),
+            admitted_absent.clone(),
+        ];
+        let action = crate::StoreAction::Info {
+            batch: true,
+            paths: queries.clone(),
+        };
+        let report = collect_store_info_batch(&queries, view_context(&fixture, VIEW_STORE_DIR, Some(&view), &action))
+            .await
+            .unwrap();
+        let json = store_info_batch_to_json(&report);
+        assert_eq!(json["schema"], STORE_INFO_BATCH_SCHEMA);
+        let results = json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 5);
+
+        assert_eq!(results[0]["query"], fixture.inside);
+        assert_eq!(results[0]["status"], "ok");
+        assert_eq!(results[0]["info"]["schema"], STORE_INFO_SCHEMA);
+        assert!(results[0]["info"]["overlay"].is_null());
+        assert!(results[0]["info"]["runtime_closure"].is_null());
+        assert!(results[0]["info"]["paths"][0]["store_path"].as_str().unwrap().contains("inside-view"));
+
+        for (index, expected_query) in [(1, &fixture.outside), (2, &fragment), (3, &traversal)] {
+            assert_eq!(results[index]["query"], expected_query.as_str());
+            assert_eq!(results[index]["status"], "error");
+            assert!(results[index].get("info").is_none());
+            let error = results[index]["error"].as_str().unwrap();
+            assert_eq!(error, crunch_store::RESTRICTED_VIEW_DENIED);
+            assert!(!error.contains("outside-view"), "refusal leaked outside path: {error}");
+            assert!(!error.contains("inside-view"), "refusal leaked inside path: {error}");
+        }
+
+        assert_eq!(results[4]["query"], admitted_absent);
+        assert_eq!(results[4]["status"], "not_found");
+        assert!(results[4].get("info").is_none());
+
+        // When every query in a restricted batch is refused, the store is never opened.
+        let blocker = fixture.state.path().join("not-a-directory-restricted-batch");
+        std::fs::write(&blocker, b"not a store").unwrap();
+        let all_denied_queries = vec![fixture.outside.clone(), fragment];
+        let all_denied_action = crate::StoreAction::Info {
+            batch: true,
+            paths: all_denied_queries.clone(),
+        };
+        let mut denied_context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &all_denied_action);
+        denied_context.state_dir = &blocker;
+        let denied_report = collect_store_info_batch(&all_denied_queries, denied_context)
+            .await
+            .expect("all-denied restricted batch returns per-entry denials without opening store");
+        let denied_json = store_info_batch_to_json(&denied_report);
+        assert_eq!(denied_json["results"][0]["status"], "error");
+        assert_eq!(denied_json["results"][0]["error"], crunch_store::RESTRICTED_VIEW_DENIED);
+        assert_eq!(denied_json["results"][1]["status"], "error");
+        assert_eq!(denied_json["results"][1]["error"], crunch_store::RESTRICTED_VIEW_DENIED);
     }
 }
