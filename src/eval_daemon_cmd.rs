@@ -1,7 +1,8 @@
 //! Portable loopback persistent incremental Nickel 1.18 evaluation daemon.
 //!
-//! Exposes `mantle eval-daemon serve` and `mantle eval-daemon query` over
-//! portable loopback TCP (`127.0.0.1` / `[::1]`) with zero Unix-only APIs.
+//! Exposes `mantle eval-daemon serve`, `mantle eval-daemon query`, and
+//! `mantle eval-daemon ping` over portable loopback TCP (`127.0.0.1` / `[::1]`)
+//! with zero Unix-only APIs.
 //! Warm sessions track transitive Nickel import dependencies via
 //! [`crunch_eval::watch_imports`] and retain AST-proven independent roots in
 //! [`crunch_eval::session::incremental::PersistentRootCache`], serving
@@ -53,6 +54,8 @@ pub const EVAL_DAEMON_SUMMARY_SCHEMA: &str = "mantle.eval-daemon.summary.v1";
 pub const EVAL_DAEMON_REQUEST_SCHEMA: &str = "mantle.eval-daemon.request.v1";
 /// Schema identifier for newline-delimited JSON evaluation responses.
 pub const EVAL_DAEMON_RESPONSE_SCHEMA: &str = "mantle.eval-daemon.response.v1";
+/// Schema identifier for newline-delimited JSON health/status ping responses.
+pub const EVAL_DAEMON_PING_SCHEMA: &str = "mantle.eval-daemon.ping.v1";
 
 /// Default maximum warm incremental evaluation sessions held in memory.
 pub const DEFAULT_MAX_SESSIONS: usize = 32;
@@ -86,6 +89,12 @@ pub enum EvalDaemonAction {
     Serve(EvalDaemonServeArgs),
     /// Query a running persistent incremental Nickel 1.18 evaluation daemon.
     Query(EvalDaemonQueryArgs),
+    /// Probe a running eval daemon for liveness and live cache telemetry without evaluating.
+    Ping {
+        /// Loopback TCP address (`<host:port>`) of the running eval daemon.
+        #[arg(long)]
+        server: SocketAddr,
+    },
 }
 
 /// Arguments for `mantle eval-daemon serve`.
@@ -172,6 +181,68 @@ pub struct EvalDaemonSummary {
     pub active_sessions: usize,
     pub warm_hit_total_us: u64,
     pub median_warm_hit_us: Option<u64>,
+}
+
+/// Operation selector carried on newline-delimited wire requests.
+///
+/// Missing `"op"` defaults to [`EvalDaemonOp::Eval`] for 100% backwards compatibility
+/// with existing `mantle.eval-daemon.request.v1` query frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EvalDaemonOp {
+    #[default]
+    Eval,
+    Ping,
+}
+
+fn default_request_schema() -> String {
+    EVAL_DAEMON_REQUEST_SCHEMA.to_string()
+}
+
+/// Wire ping request framed as a single newline-delimited JSON line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvalDaemonPingRequest {
+    #[serde(default = "default_request_schema")]
+    pub schema: String,
+    pub op: EvalDaemonOp,
+}
+
+/// Wire health/status ping response framed as a single newline-delimited JSON line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvalDaemonPingResponse {
+    pub schema: String,
+    pub ok: bool,
+    pub listen: String,
+    pub uptime_ms: u64,
+    pub total_queries: u64,
+    pub warm_hits: u64,
+    pub cold_evals: u64,
+    pub incremental_re_evals: u64,
+    pub failed_queries: u64,
+    pub active_sessions: usize,
+    pub max_sessions: usize,
+    pub sessions_evicted: u64,
+    pub median_warm_hit_us: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireEvalRequest {
+    schema: String,
+    #[serde(default)]
+    op: EvalDaemonOp,
+    entry: PathBuf,
+    #[serde(default)]
+    attr: Option<String>,
+    #[serde(default)]
+    import_paths: Vec<PathBuf>,
+}
+
+enum ParsedWireRequest {
+    Eval(EvalDaemonRequest),
+    Ping { schema: String },
 }
 
 /// Wire request framed as a single newline-delimited JSON line.
@@ -265,6 +336,7 @@ pub(crate) fn command_label(args: &EvalDaemonArgs) -> &'static str {
     match &args.action {
         EvalDaemonAction::Serve(_) => "eval-daemon.serve",
         EvalDaemonAction::Query(_) => "eval-daemon.query",
+        EvalDaemonAction::Ping { .. } => "eval-daemon.ping",
     }
 }
 
@@ -278,6 +350,7 @@ pub(crate) fn run(args: &EvalDaemonArgs, is_json_output: bool) -> Result<(), Run
             Ok(())
         }
         EvalDaemonAction::Query(query_args) => runtime.block_on(run_query(query_args, is_json_output)),
+        EvalDaemonAction::Ping { server } => runtime.block_on(run_ping(*server, is_json_output)),
     }
 }
 
@@ -430,7 +503,7 @@ pub async fn serve_on_listener(
                 let max_requests = args.max_requests;
                 tasks.spawn(async move {
                     let _permit = permit;
-                    handle_connection(stream, engine_ref, reserved_ref, max_requests, notify_ref).await;
+                    handle_connection(stream, local_addr, engine_ref, reserved_ref, max_requests, notify_ref).await;
                 });
             }
         }
@@ -459,8 +532,48 @@ fn try_reserve_request_slot(counter: &AtomicU64, max_requests: Option<u64>) -> b
     false
 }
 
+fn parse_wire_request(frame_bytes: &[u8]) -> Result<ParsedWireRequest, String> {
+    let raw: serde_json::Value =
+        serde_json::from_slice(frame_bytes).map_err(|error| format!("invalid JSON request: {error}"))?;
+    let Some(object) = raw.as_object() else {
+        return Err("invalid JSON request: expected JSON object".to_string());
+    };
+    let op = match object.get("op") {
+        None => EvalDaemonOp::Eval,
+        Some(value) => serde_json::from_value::<EvalDaemonOp>(value.clone())
+            .map_err(|_| format!("invalid JSON request: unsupported op {value}, expected \"eval\" or \"ping\""))?,
+    };
+    match op {
+        EvalDaemonOp::Eval => {
+            let wire: WireEvalRequest =
+                serde_json::from_value(raw).map_err(|error| format!("invalid JSON request: {error}"))?;
+            debug_assert_eq!(wire.op, EvalDaemonOp::Eval);
+            Ok(ParsedWireRequest::Eval(EvalDaemonRequest {
+                schema: wire.schema,
+                entry: wire.entry,
+                attr: wire.attr,
+                import_paths: wire.import_paths,
+            }))
+        }
+        EvalDaemonOp::Ping => {
+            let wire: EvalDaemonPingRequest =
+                serde_json::from_value(raw).map_err(|error| format!("invalid JSON request: {error}"))?;
+            debug_assert_eq!(wire.op, EvalDaemonOp::Ping);
+            Ok(ParsedWireRequest::Ping { schema: wire.schema })
+        }
+    }
+}
+
+/// Handle one accepted loopback TCP connection.
+///
+/// Valid `"op": "ping"` frames are read-only liveness/telemetry probes: they do
+/// not increment `total_queries`, do not mutate session LRU ordering, and do not
+/// consume `--max-requests` evaluation slots. Evaluation queries and protocol
+/// violations (malformed frames, invalid JSON, unsupported ops, or wrong schemas)
+/// count against both `total_queries` and `--max-requests`.
 async fn handle_connection(
     stream: TcpStream,
+    local_addr: SocketAddr,
     engine: Arc<Mutex<EvalDaemonEngine>>,
     reserved_requests: Arc<AtomicU64>,
     max_requests: Option<u64>,
@@ -510,13 +623,62 @@ async fn handle_connection(
             }
         };
 
+        if max_requests.is_some_and(|limit| reserved_requests.load(Ordering::Acquire) >= limit) {
+            max_requests_hit.notify_waiters();
+            break;
+        }
+
+        let parsed = parse_wire_request(&frame_bytes);
+        if let Ok(ParsedWireRequest::Ping { schema }) = &parsed
+            && schema == EVAL_DAEMON_REQUEST_SCHEMA
+        {
+            let engine_for_ping = Arc::clone(&engine);
+            let ping_result = tokio::task::spawn_blocking(move || {
+                let guard = engine_for_ping.lock().map_err(|_| "eval-daemon engine lock poisoned".to_string())?;
+                Ok::<EvalDaemonPingResponse, String>(guard.ping_status(local_addr))
+            })
+            .await;
+
+            let write_result = match ping_result {
+                Ok(Ok(ping_response)) => {
+                    tokio::time::timeout(
+                        timeout,
+                        write_bounded_json_line(&mut write_half, &ping_response, MAX_FRAME_BYTES),
+                    )
+                    .await
+                }
+                Ok(Err(message)) => {
+                    let error_response = EvalDaemonResponse::error_response(message, 0, Vec::new());
+                    tokio::time::timeout(
+                        timeout,
+                        write_bounded_json_line(&mut write_half, &error_response, MAX_FRAME_BYTES),
+                    )
+                    .await
+                }
+                Err(join_err) => {
+                    let error_response =
+                        EvalDaemonResponse::error_response(format!("ping worker failed: {join_err}"), 0, Vec::new());
+                    tokio::time::timeout(
+                        timeout,
+                        write_bounded_json_line(&mut write_half, &error_response, MAX_FRAME_BYTES),
+                    )
+                    .await
+                }
+            };
+
+            if !matches!(write_result, Ok(Ok(()))) {
+                break;
+            }
+            continue;
+        }
+
         if !try_reserve_request_slot(&reserved_requests, max_requests) {
             max_requests_hit.notify_waiters();
             break;
         }
 
-        let response = match serde_json::from_slice::<EvalDaemonRequest>(&frame_bytes) {
-            Ok(request) => {
+        let response = match parsed {
+            Ok(ParsedWireRequest::Eval(request)) => {
                 let engine_for_eval = Arc::clone(&engine);
                 match tokio::task::spawn_blocking(move || {
                     let mut guard =
@@ -532,11 +694,21 @@ async fn handle_connection(
                     }
                 }
             }
-            Err(parse_err) => {
+            Ok(ParsedWireRequest::Ping { schema }) => {
                 if let Ok(mut guard) = engine.lock() {
                     guard.record_failed_frame();
                 }
-                EvalDaemonResponse::error_response(format!("invalid JSON request: {parse_err}"), 0, Vec::new())
+                EvalDaemonResponse::error_response(
+                    format!("unsupported request schema '{schema}', expected '{EVAL_DAEMON_REQUEST_SCHEMA}'"),
+                    0,
+                    Vec::new(),
+                )
+            }
+            Err(error_message) => {
+                if let Ok(mut guard) = engine.lock() {
+                    guard.record_failed_frame();
+                }
+                EvalDaemonResponse::error_response(error_message, 0, Vec::new())
             }
         };
 
@@ -554,11 +726,7 @@ async fn handle_connection(
     }
 }
 
-/// Send one evaluation query over TCP to a running `mantle eval-daemon serve`.
-pub async fn send_query_request(
-    server: SocketAddr,
-    request: &EvalDaemonRequest,
-) -> Result<EvalDaemonResponse, RunError> {
+async fn send_wire_request_frame<T: Serialize>(server: SocketAddr, request: &T) -> Result<Vec<u8>, RunError> {
     let timeout = Duration::from_secs(DAEMON_IO_TIMEOUT_SECS);
     let stream = tokio::time::timeout(timeout, TcpStream::connect(server))
         .await
@@ -571,7 +739,7 @@ pub async fn send_query_request(
         .map_err(|_| RunError::Internal(format!("sending eval-daemon request to {server} timed out")))??;
 
     let mut reader = BufReader::new(read_half);
-    let frame = tokio::time::timeout(timeout, read_bounded_frame_line(&mut reader, MAX_FRAME_BYTES))
+    tokio::time::timeout(timeout, read_bounded_frame_line(&mut reader, MAX_FRAME_BYTES))
         .await
         .map_err(|_| RunError::Internal(format!("reading eval-daemon response from {server} timed out")))?
         .map_err(|frame_err| match frame_err {
@@ -583,8 +751,15 @@ pub async fn send_query_request(
             }
             FrameReadError::Io(err) => RunError::Internal(format!("reading eval-daemon response: {err}")),
         })?
-        .ok_or_else(|| RunError::Internal(format!("eval-daemon {server} closed connection without a response")))?;
+        .ok_or_else(|| RunError::Internal(format!("eval-daemon {server} closed connection without a response")))
+}
 
+/// Send one evaluation query over TCP to a running `mantle eval-daemon serve`.
+pub async fn send_query_request(
+    server: SocketAddr,
+    request: &EvalDaemonRequest,
+) -> Result<EvalDaemonResponse, RunError> {
+    let frame = send_wire_request_frame(server, request).await?;
     let response: EvalDaemonResponse = serde_json::from_slice(&frame)
         .map_err(|error| RunError::Internal(format!("decoding eval-daemon response JSON: {error}")))?;
     if response.schema != EVAL_DAEMON_RESPONSE_SCHEMA {
@@ -594,6 +769,47 @@ pub async fn send_query_request(
         )));
     }
     Ok(response)
+}
+
+/// Send one non-evaluating health/status ping over TCP to a running `mantle eval-daemon serve`.
+pub async fn send_ping_request(server: SocketAddr) -> Result<EvalDaemonPingResponse, RunError> {
+    let request = EvalDaemonPingRequest {
+        schema: EVAL_DAEMON_REQUEST_SCHEMA.to_string(),
+        op: EvalDaemonOp::Ping,
+    };
+    let frame = send_wire_request_frame(server, &request).await?;
+    let response: EvalDaemonPingResponse = match serde_json::from_slice(&frame) {
+        Ok(parsed) => parsed,
+        Err(parse_err) => {
+            if let Ok(err_resp) = serde_json::from_slice::<EvalDaemonResponse>(&frame)
+                && !err_resp.ok
+                && let Some(message) = err_resp.error
+            {
+                return Err(RunError::Internal(format!("eval-daemon ping failed: {message}")));
+            }
+            return Err(RunError::Internal(format!("decoding eval-daemon ping response JSON: {parse_err}")));
+        }
+    };
+    if response.schema != EVAL_DAEMON_PING_SCHEMA {
+        return Err(RunError::Internal(format!(
+            "unexpected eval-daemon ping schema '{}', expected '{EVAL_DAEMON_PING_SCHEMA}'",
+            response.schema
+        )));
+    }
+    if !response.ok {
+        return Err(RunError::Internal(format!("eval-daemon {server} reported ok=false on ping")));
+    }
+    Ok(response)
+}
+
+async fn run_ping(server: SocketAddr, _is_json_output: bool) -> Result<(), RunError> {
+    let response = send_ping_request(server).await?;
+    let encoded = serde_json::to_string(&response)
+        .map_err(|error| RunError::Internal(format!("serializing ping response: {error}")))?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{encoded}").map_err(|error| RunError::Internal(format!("writing ping response: {error}")))?;
+    stdout.flush().map_err(|error| RunError::Internal(format!("flushing ping response: {error}")))?;
+    Ok(())
 }
 
 async fn run_query(args: &EvalDaemonQueryArgs, is_json_output: bool) -> Result<(), RunError> {
@@ -717,6 +933,7 @@ pub struct EvalDaemonEngine {
     default_import_paths: Vec<PathBuf>,
     sessions: BTreeMap<SessionKey, WarmSession>,
     access_seq: u64,
+    started_at: Instant,
     stats: DaemonStats,
 }
 
@@ -733,6 +950,7 @@ impl EvalDaemonEngine {
             default_import_paths,
             sessions: BTreeMap::new(),
             access_seq: 0,
+            started_at: Instant::now(),
             stats: DaemonStats::default(),
         })
     }
@@ -745,6 +963,27 @@ impl EvalDaemonEngine {
     fn record_failed_frame(&mut self) {
         self.stats.total_queries = self.stats.total_queries.saturating_add(1);
         self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+    }
+
+    /// Snapshot live health and cache telemetry for `mantle eval-daemon ping` without
+    /// mutating query counters or session LRU state.
+    pub fn ping_status(&self, listen: SocketAddr) -> EvalDaemonPingResponse {
+        let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        EvalDaemonPingResponse {
+            schema: EVAL_DAEMON_PING_SCHEMA.to_string(),
+            ok: true,
+            listen: listen.to_string(),
+            uptime_ms,
+            total_queries: self.stats.total_queries,
+            warm_hits: self.stats.warm_hits,
+            cold_evals: self.stats.cold_evals,
+            incremental_re_evals: self.stats.incremental_re_evals,
+            failed_queries: self.stats.failed_queries,
+            active_sessions: self.sessions.len(),
+            max_sessions: self.max_sessions,
+            sessions_evicted: self.stats.sessions_evicted,
+            median_warm_hit_us: compute_median_us(&self.stats.warm_hit_samples_us),
+        }
     }
 
     /// Snapshot cumulative telemetry for daemon shutdown reporting.
@@ -1614,5 +1853,183 @@ mod tests {
         assert_eq!(summary.total_queries, 3);
         assert_eq!(summary.failed_queries, 2);
         assert_eq!(summary.cold_evals, 1);
+    }
+
+    #[tokio::test]
+    async fn e2e_ping_reports_live_telemetry_before_and_after_cold_and_warm_queries() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let entry = dir.path().join("ping_target.ncl");
+        std::fs::write(&entry, "{ greeting = \"hello\", count = 42 }\n").expect("write entry");
+
+        let args = serve_args_loopback(8, None);
+        let listener = bind_eval_daemon_listener(&args).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_on_listener(listener, args, Some(Arc::clone(&shutdown))));
+
+        // 1. Ping before any queries: alive, zero queries, zero sessions.
+        let before = send_ping_request(addr).await.expect("ping before queries");
+        assert_eq!(before.schema, EVAL_DAEMON_PING_SCHEMA);
+        assert!(before.ok);
+        assert_eq!(before.listen, addr.to_string());
+        assert_eq!(before.total_queries, 0);
+        assert_eq!(before.warm_hits, 0);
+        assert_eq!(before.cold_evals, 0);
+        assert_eq!(before.incremental_re_evals, 0);
+        assert_eq!(before.failed_queries, 0);
+        assert_eq!(before.active_sessions, 0);
+        assert_eq!(before.max_sessions, 8);
+        assert_eq!(before.sessions_evicted, 0);
+        assert_eq!(before.median_warm_hit_us, None);
+
+        // 2. Cold evaluation query (legacy frame without "op" field).
+        let cold = send_query_request(addr, &make_query(&entry, None)).await.expect("cold query");
+        assert!(cold.ok);
+        assert!(!cold.cache_hit);
+
+        // 3. Ping after cold eval: active_sessions == 1, cold_evals == 1, warm_hits == 0.
+        let after_cold = send_ping_request(addr).await.expect("ping after cold");
+        assert!(after_cold.ok);
+        assert_eq!(after_cold.total_queries, 1);
+        assert_eq!(after_cold.cold_evals, 1);
+        assert_eq!(after_cold.warm_hits, 0);
+        assert_eq!(after_cold.active_sessions, 1);
+        assert_eq!(after_cold.max_sessions, 8);
+        assert_eq!(after_cold.median_warm_hit_us, None);
+
+        // 4. Warm evaluation query.
+        let warm = send_query_request(addr, &make_query(&entry, None)).await.expect("warm query");
+        assert!(warm.ok);
+        assert!(warm.cache_hit);
+        assert_eq!(warm.output_json, cold.output_json);
+
+        // 5. Ping after warm query: active_sessions == 1, warm_hits == 1, cold_evals == 1, ok == true.
+        let after_warm = send_ping_request(addr).await.expect("ping after warm");
+        assert_eq!(after_warm.schema, EVAL_DAEMON_PING_SCHEMA);
+        assert!(after_warm.ok);
+        assert_eq!(after_warm.listen, addr.to_string());
+        assert!(after_warm.uptime_ms >= before.uptime_ms);
+        assert_eq!(after_warm.total_queries, 2);
+        assert_eq!(after_warm.warm_hits, 1);
+        assert_eq!(after_warm.cold_evals, 1);
+        assert_eq!(after_warm.incremental_re_evals, 0);
+        assert_eq!(after_warm.failed_queries, 0);
+        assert_eq!(after_warm.active_sessions, 1);
+        assert_eq!(after_warm.max_sessions, 8);
+        assert_eq!(after_warm.sessions_evicted, 0);
+        assert!(after_warm.median_warm_hit_us.is_some());
+
+        shutdown.notify_waiters();
+        let summary = server_task.await.expect("join").expect("summary");
+        assert_eq!(summary.total_queries, 2);
+        assert_eq!(summary.warm_hits, 1);
+        assert_eq!(summary.cold_evals, 1);
+        assert_eq!(summary.active_sessions, 1);
+    }
+
+    #[tokio::test]
+    async fn e2e_ping_does_not_consume_max_requests_and_explicit_op_eval_works() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let entry = dir.path().join("op_compat.ncl");
+        std::fs::write(&entry, "{ ok = true }\n").expect("write entry");
+
+        let args = serve_args_loopback(4, Some(2));
+        let listener = bind_eval_daemon_listener(&args).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(serve_on_listener(listener, args, None));
+
+        // Multiple pings (both full schema and minimal `{"op":"ping"}`) must NOT consume max_requests.
+        let p1 = send_ping_request(addr).await.expect("ping 1");
+        assert!(p1.ok);
+        assert_eq!(p1.total_queries, 0);
+
+        {
+            let mut stream = TcpStream::connect(addr).await.expect("connect minimal ping");
+            stream.write_all(b"{\"op\":\"ping\"}\n").await.expect("write minimal ping");
+            stream.flush().await.expect("flush minimal ping");
+            let mut reader = BufReader::new(stream);
+            let line = read_bounded_frame_line(&mut reader, MAX_FRAME_BYTES)
+                .await
+                .expect("read minimal ping")
+                .expect("non-empty minimal ping");
+            let resp: EvalDaemonPingResponse = serde_json::from_slice(&line).expect("decode minimal ping");
+            assert_eq!(resp.schema, EVAL_DAEMON_PING_SCHEMA);
+            assert!(resp.ok);
+            assert_eq!(resp.total_queries, 0);
+        }
+
+        // Request 1/2: explicit `"op": "eval"` wire frame.
+        {
+            let explicit_eval = serde_json::json!({
+                "schema": EVAL_DAEMON_REQUEST_SCHEMA,
+                "op": "eval",
+                "entry": entry,
+                "attr": null,
+                "import_paths": [],
+            });
+            let frame = send_wire_request_frame(addr, &explicit_eval).await.expect("explicit op eval");
+            let resp: EvalDaemonResponse = serde_json::from_slice(&frame).expect("decode explicit op eval");
+            assert!(resp.ok);
+            assert!(!resp.cache_hit);
+            assert_eq!(resp.output_json.as_deref(), Some(r#"{"ok":true}"#));
+        }
+
+        // Interleaved ping sees 1 cold eval and still does not consume request slot 2/2.
+        let p2 = send_ping_request(addr).await.expect("ping 2");
+        assert!(p2.ok);
+        assert_eq!(p2.total_queries, 1);
+        assert_eq!(p2.cold_evals, 1);
+        assert_eq!(p2.active_sessions, 1);
+
+        // Request 2/2: legacy query without `"op"` triggers warm hit and exact `--max-requests` exit.
+        let warm = send_query_request(addr, &make_query(&entry, None)).await.expect("warm query");
+        assert!(warm.ok);
+        assert!(warm.cache_hit);
+
+        let summary = server_task.await.expect("join").expect("summary");
+        assert_eq!(summary.total_queries, 2);
+        assert_eq!(summary.cold_evals, 1);
+        assert_eq!(summary.warm_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn e2e_ping_fails_closed_on_unreachable_server_and_invalid_ops() {
+        // 1. Unreachable server (ephemeral loopback port immediately closed).
+        let ephemeral = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
+        let closed_addr = ephemeral.local_addr().expect("ephemeral addr");
+        drop(ephemeral);
+
+        let err = send_ping_request(closed_addr).await.expect_err("unreachable server must fail closed");
+        assert!(err.to_string().contains("connecting to eval-daemon"), "unexpected unreachable error: {err}");
+
+        // 2. Unsupported `"op"` and wrong ping schema fail closed without poisoning the daemon.
+        let args = serve_args_loopback(4, Some(2));
+        let listener = bind_eval_daemon_listener(&args).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(serve_on_listener(listener, args, None));
+
+        let bad_op = serde_json::json!({ "op": "shutdown" });
+        let bad_op_frame = send_wire_request_frame(addr, &bad_op).await.expect("bad op frame");
+        let bad_op_resp: EvalDaemonResponse = serde_json::from_slice(&bad_op_frame).expect("decode bad op");
+        assert!(!bad_op_resp.ok);
+        assert!(
+            bad_op_resp.error.as_deref().is_some_and(|msg| msg.contains("unsupported op")),
+            "unexpected bad op error: {:?}",
+            bad_op_resp.error
+        );
+
+        let bad_schema = serde_json::json!({ "schema": "mantle.eval-daemon.request.v999", "op": "ping" });
+        let bad_schema_frame = send_wire_request_frame(addr, &bad_schema).await.expect("bad schema frame");
+        let bad_schema_resp: EvalDaemonResponse = serde_json::from_slice(&bad_schema_frame).expect("decode bad schema");
+        assert!(!bad_schema_resp.ok);
+        assert!(
+            bad_schema_resp.error.as_deref().is_some_and(|msg| msg.contains("unsupported request schema")),
+            "unexpected bad schema error: {:?}",
+            bad_schema_resp.error
+        );
+
+        let summary = server_task.await.expect("join").expect("summary");
+        assert_eq!(summary.total_queries, 2);
+        assert_eq!(summary.failed_queries, 2);
     }
 }

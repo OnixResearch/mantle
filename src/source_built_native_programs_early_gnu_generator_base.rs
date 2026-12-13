@@ -15,6 +15,9 @@ use super::literal;
 use super::predecessor;
 use super::produced;
 use crate::errors::RunError;
+use crate::source_built_mantle_programs::output as output_member;
+use crate::source_built_mantle_programs::prefixed;
+use crate::source_built_mantle_programs::runtime_word as runtime;
 use crate::source_built_native_programs::NativeNodeProgram;
 use crate::source_built_native_programs::NativeNodeRequest;
 use crate::source_built_native_programs::STAGE;
@@ -45,32 +48,12 @@ fn exact() -> RecipeExitPolicy {
     RecipeExitPolicy::Exact { code: 0 }
 }
 fn out(path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: "result".into(),
-            path: path.into(),
-        }],
-    }
-}
-fn runtime(root: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Runtime {
-            mount: root.into(),
-            path: path.into(),
-        }],
-    }
+    output_member("result", path)
 }
 fn runtime_flag(flag: &str, root: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![
-            WordPart::Literal { text: flag.into() },
-            WordPart::Runtime {
-                mount: root.into(),
-                path: path.into(),
-            },
-            WordPart::DirectorySeparator {},
-        ],
-    }
+    let mut word = prefixed(flag, runtime(root, path));
+    word.parts.push(WordPart::DirectorySeparator {});
+    word
 }
 fn dep<'a>(request: &'a NativeNodeRequest<'_, '_>, name: &str) -> Result<(String, &'a NativeNodeProgram), RunError> {
     let suffix = format!("-{name}.drv");
@@ -500,7 +483,7 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
     cc_map.insert("/tmp".into(), "/outputs/temps".into());
     let mut cc1 = phase(
         gcc_cc1,
-        runtime(prefix, &format!("{GCC_EXEC}/cc1")),
+        runtime(prefix, format!("{GCC_EXEC}/cc1")),
         Files::new(),
         BTreeMap::from([("temps".into(), bounded(ArtifactKind::Tree, disk))]),
         cc_map,
@@ -536,7 +519,7 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
     let objects = gcc_phase_output(STAGE, &id, 1, "temps");
     let mut collect = phase(
         collect_tool.clone(),
-        runtime(prefix, &format!("{GCC_EXEC}/collect2")),
+        runtime(prefix, format!("{GCC_EXEC}/collect2")),
         Files::from([("objects".into(), objects.clone())]),
         BTreeMap::from([("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX))]),
         collect_map,
@@ -547,12 +530,7 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
         runtime_flag("-B", prefix, "gcc/bin"),
         runtime_flag("-B", prefix, GCC_EXEC),
         runtime_flag("-B", prefix, GCC_LIB),
-        RecipeWord {
-            parts: vec![WordPart::Literal { text: "-I".into() }, WordPart::Runtime {
-                mount: prefix.clone(),
-                path: "musl/include".into(),
-            }],
-        },
+        prefixed("-I", runtime(prefix, "musl/include")),
         literal("-static"),
         input("unit.c", ""),
         literal("-o"),
@@ -608,7 +586,7 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
         crt_directory: runtime(prefix, "musl/lib"),
         libc: runtime(prefix, "musl/lib/libc.a"),
         libm: runtime(prefix, "musl/lib/libm.a"),
-        libgcc: runtime(prefix, &format!("{GCC_LIB}/libgcc.a")),
+        libgcc: runtime(prefix, format!("{GCC_LIB}/libgcc.a")),
         runtime_supplement: literal(""),
         compatibility_object: literal(""),
         runtime_mounts: mounts.clone(),

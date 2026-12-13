@@ -5,6 +5,11 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::input;
+use super::literal as lit;
+use super::output_root as output;
+use super::prefixed;
+use super::runtime_word;
 use crate::errors::RunError;
 use crate::source_built_native_programs::phases::GccInvocation;
 use crate::source_built_native_programs::phases::GccPhase;
@@ -22,7 +27,6 @@ use crate::source_built_recipe::RecipePhaseState;
 use crate::source_built_recipe::RecipeStep;
 use crate::source_built_recipe::RecipeWord;
 use crate::source_built_recipe::SourceRecipe;
-use crate::source_built_recipe::WordPart;
 use crate::source_built_recipe::error;
 use crate::source_built_recipe::relative;
 
@@ -83,27 +87,6 @@ pub(crate) struct NativeExpansion {
     pub archive: ArtifactRef,
 }
 
-fn lit(text: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Literal { text: text.into() }],
-    }
-}
-fn input(name: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Input {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
-}
-fn output(name: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: name.into(),
-            path: String::new(),
-        }],
-    }
-}
 fn product(stage: &str, step: &str, name: &str) -> ArtifactRef {
     ArtifactRef::Produced {
         action_id: format!("{stage}/{step}"),
@@ -778,12 +761,7 @@ pub(crate) fn append_native_link_and_run(
                 merge_stderr: false,
                 executable_input: "native-linker".into(),
                 invocation_input: None,
-                arguments: vec![RecipeWord {
-                    parts: vec![WordPart::Literal { text: "@".into() }, WordPart::Input {
-                        name: "native-link-response".into(),
-                        path: String::new(),
-                    }],
-                }],
+                arguments: vec![prefixed("@", input("native-link-response", ""))],
                 environment: environment.clone(),
                 runtime_mounts: runtime_mounts.clone(),
                 cwd_input: None,
@@ -943,16 +921,7 @@ pub(crate) fn append_native_request(
         decode_arguments.extend([lit("--binding"), lit(name), input(name, "")]);
     }
     for (mount, name) in &tools.native.runtime_mounts {
-        decode_arguments.extend([
-            lit("--runtime"),
-            RecipeWord {
-                parts: vec![WordPart::Runtime {
-                    mount: mount.clone(),
-                    path: String::new(),
-                }],
-            },
-            lit(name),
-        ]);
+        decode_arguments.extend([lit("--runtime"), runtime_word(mount, ""), lit(name)]);
     }
     fragment.steps.push(RecipeStep {
         id: decode_id.clone(),

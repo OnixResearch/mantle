@@ -14,6 +14,7 @@ use super::metadata;
 use super::native;
 use super::output;
 use super::prefixed;
+use super::runtime_word as mounted;
 use super::rust_probes;
 use crate::errors::RunError;
 use crate::rust_plan::CargoFreeUnitTopology;
@@ -40,15 +41,6 @@ pub(super) fn source_files() -> BTreeMap<String, String> {
     files.extend(native::source_files());
     files.extend(aws::source_files());
     files
-}
-
-fn mounted(mount: &str, path: &str) -> crate::source_built_recipe::RecipeWord {
-    crate::source_built_recipe::RecipeWord {
-        parts: vec![crate::source_built_recipe::WordPart::Runtime {
-            mount: mount.into(),
-            path: path.into(),
-        }],
-    }
 }
 
 fn mounted_directory(mount: &str, path: &str) -> crate::source_built_recipe::RecipeWord {
@@ -230,16 +222,16 @@ impl Stage<'_> {
         let mut environment = BTreeMap::from([
             ("MANTLE_GCC_ASSEMBLER".into(), mounted(&prefixes.provider, "bin/as")),
             ("MANTLE_GCC_LINKER".into(), mounted(&prefixes.provider, "bin/ld")),
-            ("MANTLE_GCC_LINK_LIBC".into(), mounted(&prefixes.provider, &format!("{provider_lib}/libc.so"))),
-            ("MANTLE_GCC_LINK_LIBM".into(), mounted(&prefixes.provider, &format!("{provider_lib}/libc.so"))),
-            ("MANTLE_GCC_LINK_LIBGCC".into(), mounted(&prefixes.provider, &format!("{provider_lib}/libgcc.a"))),
+            ("MANTLE_GCC_LINK_LIBC".into(), mounted(&prefixes.provider, format!("{provider_lib}/libc.so"))),
+            ("MANTLE_GCC_LINK_LIBM".into(), mounted(&prefixes.provider, format!("{provider_lib}/libc.so"))),
+            ("MANTLE_GCC_LINK_LIBGCC".into(), mounted(&prefixes.provider, format!("{provider_lib}/libgcc.a"))),
             (
                 "MANTLE_GCC_LINK_LIBGCC_EH".into(),
-                mounted(&prefixes.provider, &format!("{provider_lib}/libgcc_eh.a")),
+                mounted(&prefixes.provider, format!("{provider_lib}/libgcc_eh.a")),
             ),
             (
                 "MANTLE_GCC_LINK_LIBGCC_S".into(),
-                mounted(&prefixes.provider, &format!("{provider_lib}/libgcc_s.so.1")),
+                mounted(&prefixes.provider, format!("{provider_lib}/libgcc_s.so.1")),
             ),
             ("MANTLE_GCC_LINK_CRT".into(), mounted(&prefixes.provider, provider_lib)),
         ]);
@@ -267,7 +259,7 @@ impl Stage<'_> {
                     prefixed("--sysroot=", mounted(&prefixes.provider, "x86_64-linux-musl")),
                     prefixed(
                         "-Wl,-dynamic-linker,",
-                        mounted(&prefixes.provider, &format!("{provider_lib}/ld-musl-x86_64.so.1")),
+                        mounted(&prefixes.provider, format!("{provider_lib}/ld-musl-x86_64.so.1")),
                     ),
                     prefixed("-Wl,-rpath,", mounted(&prefixes.provider, provider_lib)),
                 ],

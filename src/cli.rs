@@ -767,7 +767,7 @@ pub(crate) enum Command {
         eval_cache_dir: Option<PathBuf>,
     },
 
-    /// Persistent loopback incremental Nickel 1.18 evaluation daemon (`serve` / `query`).
+    /// Persistent loopback incremental Nickel 1.18 evaluation daemon (`serve` / `query` / `ping`).
     EvalDaemon(eval_daemon_cmd::EvalDaemonArgs),
 
     /// Internal owned evaluator worker
@@ -13944,6 +13944,21 @@ mod eval_cache_cli_tests {
                     assert_eq!(query.format, eval_daemon_cmd::EvalDaemonQueryFormat::Json);
                 }
                 other => panic!("expected EvalDaemonAction::Query, got {other:?}"),
+            },
+            other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_daemon_ping_parses_server() {
+        let args = parse_eval_args(&["mantle", "eval-daemon", "ping", "--server", "127.0.0.1:41234"])
+            .expect("eval-daemon ping must parse");
+        match args.command {
+            Command::EvalDaemon(daemon_args) => match daemon_args.action {
+                eval_daemon_cmd::EvalDaemonAction::Ping { server } => {
+                    assert_eq!(server, "127.0.0.1:41234".parse().expect("addr"));
+                }
+                other => panic!("expected EvalDaemonAction::Ping, got {other:?}"),
             },
             other => panic!("expected Command::EvalDaemon, got {other:?}"),
         }

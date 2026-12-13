@@ -53,13 +53,13 @@ pub(super) fn error(message: impl Into<String>) -> RunError {
     RunError::Build(format!("Mantle source authoring: {}", message.into()))
 }
 
-pub(super) fn literal(text: impl Into<String>) -> RecipeWord {
+pub(crate) fn literal(text: impl Into<String>) -> RecipeWord {
     RecipeWord {
         parts: vec![WordPart::Literal { text: text.into() }],
     }
 }
 
-pub(super) fn input(name: impl Into<String>, path: impl Into<String>) -> RecipeWord {
+pub(crate) fn input(name: impl Into<String>, path: impl Into<String>) -> RecipeWord {
     RecipeWord {
         parts: vec![WordPart::Input {
             name: name.into(),
@@ -68,7 +68,7 @@ pub(super) fn input(name: impl Into<String>, path: impl Into<String>) -> RecipeW
     }
 }
 
-pub(super) fn output(name: impl Into<String>, path: impl Into<String>) -> RecipeWord {
+pub(crate) fn output(name: impl Into<String>, path: impl Into<String>) -> RecipeWord {
     RecipeWord {
         parts: vec![WordPart::Output {
             name: name.into(),
@@ -77,7 +77,20 @@ pub(super) fn output(name: impl Into<String>, path: impl Into<String>) -> Recipe
     }
 }
 
-pub(super) fn prefixed(prefix: &str, mut word: RecipeWord) -> RecipeWord {
+pub(crate) fn output_root(name: impl Into<String>) -> RecipeWord {
+    output(name, "")
+}
+
+pub(crate) fn runtime_word(mount: impl Into<String>, path: impl Into<String>) -> RecipeWord {
+    RecipeWord {
+        parts: vec![WordPart::Runtime {
+            mount: mount.into(),
+            path: path.into(),
+        }],
+    }
+}
+
+pub(crate) fn prefixed(prefix: &str, mut word: RecipeWord) -> RecipeWord {
     word.parts.insert(0, WordPart::Literal { text: prefix.into() });
     word
 }
@@ -857,12 +870,7 @@ impl Stage<'_> {
                     }
                 }
                 if invocation_input.is_none() && !environment.contains_key("LD_LIBRARY_PATH") {
-                    let mut path = RecipeWord {
-                        parts: vec![WordPart::Runtime {
-                            mount: "/mantle-rust-runtime".into(),
-                            path: String::new(),
-                        }],
-                    };
+                    let mut path = runtime_word("/mantle-rust-runtime", "");
                     if step.inputs.contains_key("rust-provider") {
                         for member in ["lib".to_owned(), format!("lib/rustlib/{host}/lib")] {
                             path.parts.push(WordPart::Literal { text: ":".into() });

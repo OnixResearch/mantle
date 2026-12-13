@@ -2,6 +2,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::input;
+use super::literal;
+use super::output_root as output;
 use crate::errors::RunError;
 use crate::rust_plan::RustUnitDerivationSummary;
 use crate::source_built_recipe::ArtifactKind;
@@ -91,27 +94,6 @@ pub(crate) fn compiler_invocation_arguments() -> Vec<RecipeWord> {
     ]
 }
 
-fn literal(text: impl Into<String>) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Literal { text: text.into() }],
-    }
-}
-fn input(name: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Input {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
-}
-fn output(name: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: name.into(),
-            path: String::new(),
-        }],
-    }
-}
 fn produced(stage: &str, id: &str, name: &str) -> ArtifactRef {
     ArtifactRef::Produced {
         action_id: format!("{stage}/{id}"),

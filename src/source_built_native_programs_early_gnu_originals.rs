@@ -13,6 +13,7 @@ use super::predecessor;
 use super::produced;
 use crate::errors::RunError;
 use crate::source_built_fixed_point::SourceAuthorityRole;
+use crate::source_built_mantle_programs::output as output_member;
 use crate::source_built_native_programs::NativeNodeProgram;
 use crate::source_built_native_programs::NativeNodeRequest;
 use crate::source_built_native_programs::NativeSource;
@@ -22,8 +23,6 @@ use crate::source_built_recipe::ArtifactRef;
 use crate::source_built_recipe::RecipeExitPolicy;
 use crate::source_built_recipe::RecipeOperation;
 use crate::source_built_recipe::RecipeStep;
-use crate::source_built_recipe::RecipeWord;
-use crate::source_built_recipe::WordPart;
 
 type Files = BTreeMap<String, ArtifactRef>;
 pub(crate) struct EarlyOriginal {
@@ -91,12 +90,7 @@ pub(super) fn install_source(
         ]),
         operation: RecipeOperation::Exec {
             executable_input: "copy".into(),
-            arguments: vec![input("source", ""), RecipeWord {
-                parts: vec![WordPart::Output {
-                    name: "result".into(),
-                    path: path.into(),
-                }],
-            }],
+            arguments: vec![input("source", ""), output_member("result", path)],
             environment: BTreeMap::new(),
             runtime_mounts: BTreeMap::new(),
             cwd_input: None,

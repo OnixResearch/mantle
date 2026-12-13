@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 
 use crate::errors::RunError;
 use crate::source_built_fixed_point::SourceAuthorityRole;
+use crate::source_built_mantle_programs::input;
+use crate::source_built_mantle_programs::output as output_member;
+use crate::source_built_mantle_programs::output_root as output;
+use crate::source_built_mantle_programs::prefixed;
 use crate::source_built_native_programs::NativeNodeProgram;
 use crate::source_built_native_programs::NativeNodeRequest;
 use crate::source_built_native_programs::RECORD_IDENTITY;
@@ -48,29 +52,8 @@ fn literal(text: impl Into<String>) -> RecipeWord {
         parts: vec![WordPart::LiteralData { text: text.into() }],
     }
 }
-fn input(name: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Input {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
-}
-fn output(name: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: name.into(),
-            path: String::new(),
-        }],
-    }
-}
 fn flag(prefix: &str, name: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Literal { text: prefix.into() }, WordPart::Input {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
+    prefixed(prefix, input(name, path))
 }
 fn bounded(kind: ArtifactKind, bytes_max: u64) -> RecipeOutput {
     RecipeOutput { kind, bytes_max }
@@ -303,12 +286,7 @@ pub(crate) fn append_gcc4_phase_ready_source(
             ]),
             operation: RecipeOperation::Exec {
                 executable_input: "cp".into(),
-                arguments: vec![input("source", ""), RecipeWord {
-                    parts: vec![WordPart::Output {
-                        name: "result".into(),
-                        path,
-                    }],
-                }],
+                arguments: vec![input("source", ""), output_member("result", path)],
                 environment: BTreeMap::new(),
                 runtime_mounts: BTreeMap::new(),
                 cwd_input: None,

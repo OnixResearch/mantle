@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::compression::append_schedule_with;
+use super::input;
+use super::literal as lit;
 use super::metadata::ScriptProcessBoundary;
 use super::metadata::ScriptProcessKind;
 use super::metadata::ScriptRun;
@@ -14,6 +16,8 @@ use super::native::NativeRequestTools;
 use super::native::NativeToolchain;
 use super::native::append_native_request;
 use super::native::append_x86_64_perlasm;
+use super::output as output_member;
+use super::output_root as output;
 use crate::errors::RunError;
 use crate::source_built_recipe::ArtifactKind;
 use crate::source_built_recipe::ArtifactRef;
@@ -239,35 +243,6 @@ pub(crate) fn selected_schedule(
         assembly,
         prefix: "aws_lc_0_45_0".into(),
     }))
-}
-fn lit(s: impl Into<String>) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Literal { text: s.into() }],
-    }
-}
-fn input(name: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Input {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
-}
-fn output(name: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: name.into(),
-            path: String::new(),
-        }],
-    }
-}
-fn output_member(name: &str, path: impl Into<String>) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
 }
 fn product(program: &SourceRecipe, id: &str, name: &str) -> ArtifactRef {
     ArtifactRef::Produced {

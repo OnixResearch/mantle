@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::input;
 use super::metadata::ScriptRun;
 use super::metadata::original_script_run;
 use super::native::NativeCommandPhase;
 use super::native::NativeRequestTools;
 use super::native::append_cc_reply_files_tree;
 use super::native::append_native_request;
+use super::output as output_member;
+use super::output_root as output;
 use crate::errors::RunError;
 use crate::source_built_recipe::ArtifactKind;
 use crate::source_built_recipe::ArtifactRef;
@@ -20,7 +23,6 @@ use crate::source_built_recipe::RecipeOutput;
 use crate::source_built_recipe::RecipeStep;
 use crate::source_built_recipe::RecipeWord;
 use crate::source_built_recipe::SourceRecipe;
-use crate::source_built_recipe::WordPart;
 use crate::source_built_recipe::error;
 
 /// The source operand documents the original phase; the actual request is emitted
@@ -227,22 +229,6 @@ pub(crate) fn selected_schedule(
         probes_pkg_config,
     }))
 }
-fn input(name: &str, path: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Input {
-            name: name.into(),
-            path: path.into(),
-        }],
-    }
-}
-fn output(name: &str) -> RecipeWord {
-    RecipeWord {
-        parts: vec![WordPart::Output {
-            name: name.into(),
-            path: String::new(),
-        }],
-    }
-}
 fn product(stage: &str, step: &str, name: &str) -> ArtifactRef {
     ArtifactRef::Produced {
         action_id: format!("{stage}/{step}"),
@@ -353,12 +339,7 @@ where
     let RecipeOperation::Exec { environment, .. } = &mut run.step.operation else {
         unreachable!()
     };
-    environment.insert("MANTLE_CC_REQUEST".into(), RecipeWord {
-        parts: vec![WordPart::Output {
-            name: "out-dir".into(),
-            path: ".unexpected-native-request".into(),
-        }],
-    });
+    environment.insert("MANTLE_CC_REQUEST".into(), output_member("out-dir", ".unexpected-native-request"));
     Ok(run)
 }
 pub(crate) fn continuation(
