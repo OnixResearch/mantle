@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Subcommand;
@@ -42,6 +43,7 @@ use crunch_delta::store_transfer::read_peer_delta_request;
 use crunch_delta::store_transfer::write_peer_delta_frame;
 use crunch_glue::capabilities::CatalogLock;
 use crunch_glue::capabilities::CatalogSystem;
+use crunch_rust_cache::cas_iroh::MAX_CONCURRENT_STREAMS_PER_QUIC_CONN;
 use crunch_rust_cache::cas_iroh::QuicAlpnConnection;
 use crunch_rust_cache::cas_iroh::QuicAlpnServer;
 use crunch_rust_cache::cas_iroh::QuicAlpnStream;
@@ -56,6 +58,8 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::errors::RunError;
 
@@ -83,8 +87,12 @@ const MAX_BASIS_DIR_ENTRIES: usize = 65_536;
 const NIX_STORE_PREFIX: &str = "/nix/store/";
 /// Canonical Mantle store path prefix for catalog entries.
 const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
-/// Maximum sequential bidirectional streams served on a single QUIC peer connection.
+/// Maximum bidirectional streams served on a single QUIC peer connection.
 const MAX_STREAMS_PER_QUIC_CONNECTION: u64 = 4_096;
+/// Maximum bounded concurrent pipelined streams for `mantle store delta sync` (`1..=8`).
+pub const MAX_SYNC_CONCURRENCY: usize = MAX_CONCURRENT_STREAMS_PER_QUIC_CONN;
+/// Default sequential stream concurrency for `mantle store delta sync`.
+const DEFAULT_SYNC_CONCURRENCY: usize = 1;
 /// Per-connection I/O timeout for `MPR1`/`MPD1` peer delta requests (seconds).
 const PEER_DELTA_IO_TIMEOUT_SECS: u64 = 30;
 /// Client transfer timeout for `mantle store delta pull` and per-object `sync` streams (seconds).
@@ -314,6 +322,11 @@ pub enum StoreDeltaAction {
         /// Minimum bandwidth savings in basis points (`0..=10000`) required to stream a delta
         #[arg(long = "min-savings-bps", value_name = "BPS")]
         min_savings_bps: Option<u16>,
+
+        /// Maximum concurrent pipelined streams over the single QUIC session (`1..=8`; default:
+        /// `1`)
+        #[arg(long, default_value_t = DEFAULT_SYNC_CONCURRENCY, value_name = "COUNT")]
+        concurrency: usize,
     },
 }
 
@@ -356,6 +369,7 @@ pub struct StoreDeltaSyncConfig {
     pub endpoint_id: Option<String>,
     pub max_payload_bytes: Option<u64>,
     pub min_savings_bps: Option<u16>,
+    pub concurrency: usize,
 }
 
 /// Single object entry in a `mantle store delta sync --manifest` JSON array.
@@ -476,6 +490,7 @@ pub struct StoreDeltaSyncReport {
     pub catalog_system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_packages_selected: Option<usize>,
+    pub concurrency: usize,
     pub handshake_count: u64,
     pub total_objects: u64,
     pub identical_count: u64,
@@ -571,6 +586,7 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
             endpoint_id,
             max_payload_bytes,
             min_savings_bps,
+            concurrency,
         } => {
             let config = StoreDeltaSyncConfig {
                 addr,
@@ -584,6 +600,7 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
                 endpoint_id,
                 max_payload_bytes,
                 min_savings_bps,
+                concurrency,
             };
             let report = execute_sync(&config).await?;
             render_sync_report(&report, is_json_output)?
@@ -769,10 +786,11 @@ enum QuicStreamAcceptOutcome {
 /// Serve `MPR1`/`MPD1` peer delta requests on an already-bound Ed25519-authenticated
 /// [`QuicAlpnServer`] over ALPN `/onix/mantle-delta/1`.
 ///
-/// Each accepted QUIC connection may multiplex multiple bidirectional streams sequentially
-/// (up to `MAX_STREAMS_PER_QUIC_CONNECTION`) until the peer closes the connection cleanly,
-/// supporting both single-stream `mantle store delta pull` and single-session batch
-/// `mantle store delta sync`.
+/// Each accepted QUIC connection may multiplex multiple bidirectional streams sequentially or
+/// concurrently (up to `MAX_CONCURRENT_STREAMS_PER_QUIC_CONN = 8` in-flight streams per
+/// connection and `MAX_STREAMS_PER_QUIC_CONNECTION` total) until the peer closes the connection
+/// cleanly, supporting single-stream `mantle store delta pull`, sequential `--concurrency 1`,
+/// and pipelined multi-stream `mantle store delta sync`.
 pub async fn serve_on_quic_server(
     server: QuicAlpnServer,
     config: &StoreDeltaServeConfig,
@@ -877,72 +895,193 @@ async fn serve_quic_connection(
     assert!(config.store_dir.is_dir());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
     let peer_addr = conn.remote_addr();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_QUIC_CONN));
+    let mut in_flight: JoinSet<Option<StoreDeltaServeRequestReport>> = JoinSet::new();
     let mut streams_on_conn: u64 = 0;
+    let mut peer_closed = false;
 
-    while streams_on_conn < MAX_STREAMS_PER_QUIC_CONNECTION {
-        if has_reached_request_limit(config.max_requests, counters.served_count, counters.failed_count) {
-            conn.wait_closed(Duration::from_secs(QUIC_SERVE_DRAIN_TIMEOUT_SECS)).await;
+    loop {
+        let in_flight_u64 = u64::try_from(in_flight.len()).unwrap_or(u64::MAX);
+        let reached_stream_cap = streams_on_conn >= MAX_STREAMS_PER_QUIC_CONNECTION;
+        let reached_request_cap = has_reached_request_limit(
+            config.max_requests,
+            counters.served_count.saturating_add(in_flight_u64),
+            counters.failed_count,
+        );
+        let can_accept = !peer_closed && !reached_stream_cap && !reached_request_cap;
+
+        if !can_accept && in_flight.is_empty() {
+            if !peer_closed {
+                conn.wait_closed(Duration::from_secs(QUIC_SERVE_DRAIN_TIMEOUT_SECS)).await;
+                if reached_stream_cap && !reached_request_cap {
+                    conn.close(0, b"max-streams-per-conn");
+                }
+            }
             return false;
         }
 
-        match accept_quic_stream_or_ctrl_c(conn).await {
-            QuicStreamAcceptOutcome::Stream(stream) => {
-                streams_on_conn = streams_on_conn.saturating_add(1);
-                match dispatch_quic_stream(stream, peer_addr, &config.store_dir, negotiator, server_min_savings_bps)
-                    .await
-                {
-                    Some(request_report) => {
-                        counters.served_count = counters.served_count.saturating_add(1);
-                        if counters.requests.len() < MAX_RECORDED_SERVE_REQUESTS {
-                            counters.requests.push(request_report);
-                        }
+        let maybe_permit = if can_accept && in_flight.len() < MAX_CONCURRENT_STREAMS_PER_QUIC_CONN {
+            Arc::clone(&semaphore).try_acquire_owned().ok()
+        } else {
+            None
+        };
+
+        let Some(permit) = maybe_permit else {
+            debug_assert!(!in_flight.is_empty());
+            match drain_next_quic_task_or_ctrl_c(&mut in_flight, counters).await {
+                QuicTaskDrainOutcome::Continue => continue,
+                QuicTaskDrainOutcome::StreamFailed => {
+                    conn.close(1, b"delta-error");
+                    abort_and_drain_quic_tasks(&mut in_flight).await;
+                    return false;
+                }
+                QuicTaskDrainOutcome::Shutdown => {
+                    conn.close(0, b"shutdown");
+                    abort_and_drain_quic_tasks(&mut in_flight).await;
+                    return true;
+                }
+            }
+        };
+
+        tokio::select! {
+            joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                drop(permit);
+                if !record_quic_stream_outcome(joined, counters) {
+                    conn.close(1, b"delta-error");
+                    abort_and_drain_quic_tasks(&mut in_flight).await;
+                    return false;
+                }
+            }
+            outcome = accept_quic_stream_or_ctrl_c(conn) => {
+                match outcome {
+                    QuicStreamAcceptOutcome::Stream(stream) => {
+                        streams_on_conn = streams_on_conn.saturating_add(1);
+                        let store_dir = config.store_dir.clone();
+                        in_flight.spawn(async move {
+                            let _permit = permit;
+                            dispatch_quic_stream(
+                                stream,
+                                peer_addr,
+                                &store_dir,
+                                negotiator,
+                                server_min_savings_bps,
+                            )
+                            .await
+                        });
                     }
-                    None => {
-                        conn.close(1, b"delta-error");
-                        counters.failed_count = counters.failed_count.saturating_add(1);
+                    QuicStreamAcceptOutcome::ClosedCleanly => {
+                        drop(permit);
+                        peer_closed = true;
+                    }
+                    QuicStreamAcceptOutcome::Shutdown => {
+                        drop(permit);
+                        conn.close(0, b"shutdown");
+                        abort_and_drain_quic_tasks(&mut in_flight).await;
+                        return true;
+                    }
+                    QuicStreamAcceptOutcome::Error(err) => {
+                        drop(permit);
+                        tracing::warn!(
+                            target: "mantle::store_delta",
+                            transport = "quic",
+                            peer_addr = %peer_addr,
+                            error = %err,
+                            "QUIC peer delta stream accept failed closed"
+                        );
+                        conn.close(1, b"accept-bi-error");
+                        abort_and_drain_quic_tasks(&mut in_flight).await;
+                        if streams_on_conn == 0 {
+                            counters.failed_count = counters.failed_count.saturating_add(1);
+                        }
+                        return false;
+                    }
+                    QuicStreamAcceptOutcome::TimedOut => {
+                        drop(permit);
+                        if !in_flight.is_empty() {
+                            continue;
+                        }
+                        tracing::warn!(
+                            target: "mantle::store_delta",
+                            transport = "quic",
+                            peer_addr = %peer_addr,
+                            timeout_secs = PEER_DELTA_IO_TIMEOUT_SECS,
+                            "QUIC peer delta connection idle timed out"
+                        );
+                        conn.close(0, b"idle-timeout");
+                        if streams_on_conn == 0 {
+                            counters.failed_count = counters.failed_count.saturating_add(1);
+                        }
                         return false;
                     }
                 }
             }
-            QuicStreamAcceptOutcome::ClosedCleanly => return false,
-            QuicStreamAcceptOutcome::Shutdown => {
-                conn.close(0, b"shutdown");
-                return true;
-            }
-            QuicStreamAcceptOutcome::Error(err) => {
-                tracing::warn!(
-                    target: "mantle::store_delta",
-                    transport = "quic",
-                    peer_addr = %peer_addr,
-                    error = %err,
-                    "QUIC peer delta stream accept failed closed"
-                );
-                conn.close(1, b"accept-bi-error");
-                if streams_on_conn == 0 {
-                    counters.failed_count = counters.failed_count.saturating_add(1);
-                }
-                return false;
-            }
-            QuicStreamAcceptOutcome::TimedOut => {
-                tracing::warn!(
-                    target: "mantle::store_delta",
-                    transport = "quic",
-                    peer_addr = %peer_addr,
-                    timeout_secs = PEER_DELTA_IO_TIMEOUT_SECS,
-                    "QUIC peer delta connection idle timed out"
-                );
-                conn.close(0, b"idle-timeout");
-                if streams_on_conn == 0 {
-                    counters.failed_count = counters.failed_count.saturating_add(1);
-                }
-                return false;
-            }
         }
     }
+}
 
-    conn.wait_closed(Duration::from_secs(QUIC_SERVE_DRAIN_TIMEOUT_SECS)).await;
-    conn.close(0, b"max-streams-per-conn");
-    false
+enum QuicTaskDrainOutcome {
+    Continue,
+    StreamFailed,
+    Shutdown,
+}
+
+async fn drain_next_quic_task_or_ctrl_c(
+    in_flight: &mut JoinSet<Option<StoreDeltaServeRequestReport>>,
+    counters: &mut QuicServeCounters,
+) -> QuicTaskDrainOutcome {
+    assert!(!in_flight.is_empty());
+    tokio::select! {
+        joined = in_flight.join_next() => {
+            if record_quic_stream_outcome(joined, counters) {
+                QuicTaskDrainOutcome::Continue
+            } else {
+                QuicTaskDrainOutcome::StreamFailed
+            }
+        }
+        ctrl_c_res = tokio::signal::ctrl_c() => {
+            if let Err(err) = ctrl_c_res {
+                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+            }
+            QuicTaskDrainOutcome::Shutdown
+        }
+    }
+}
+
+fn record_quic_stream_outcome(
+    joined: Option<Result<Option<StoreDeltaServeRequestReport>, tokio::task::JoinError>>,
+    counters: &mut QuicServeCounters,
+) -> bool {
+    match joined {
+        Some(Ok(Some(request_report))) => {
+            counters.served_count = counters.served_count.saturating_add(1);
+            if counters.requests.len() < MAX_RECORDED_SERVE_REQUESTS {
+                counters.requests.push(request_report);
+            }
+            debug_assert!(counters.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
+            true
+        }
+        Some(Ok(None)) => {
+            counters.failed_count = counters.failed_count.saturating_add(1);
+            false
+        }
+        Some(Err(join_err)) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                transport = "quic",
+                error = %join_err,
+                "QUIC peer delta stream worker task failed"
+            );
+            counters.failed_count = counters.failed_count.saturating_add(1);
+            false
+        }
+        None => true,
+    }
+}
+
+async fn abort_and_drain_quic_tasks<T: 'static>(in_flight: &mut JoinSet<T>) {
+    in_flight.abort_all();
+    while in_flight.join_next().await.is_some() {}
+    debug_assert!(in_flight.is_empty());
 }
 
 async fn accept_or_ctrl_c(listener: &TcpListener) -> Option<io::Result<(TcpStream, SocketAddr)>> {
@@ -1245,7 +1384,7 @@ pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPul
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ValidatedSyncEntry {
     package: Option<String>,
     object_id: String,
@@ -1283,9 +1422,11 @@ enum ValidatedSyncTarget {
 }
 
 /// Execute `mantle store delta sync`, syncing a bounded manifest or OnixOS `CatalogLock` JSON of
-/// BLAKE3-indexed blobs over a single Ed25519-authenticated QUIC session (`handshake_count == 1`)
-/// or TCP fallback, verifying every object's BLAKE3 digest before atomically persisting it.
+/// BLAKE3-indexed blobs over a single Ed25519-authenticated QUIC session (`handshake_count == 1`,
+/// with bounded `--concurrency 1..=8` multi-stream pipelining) or sequential TCP fallback,
+/// verifying every object's BLAKE3 digest before atomically persisting it.
 pub async fn execute_sync(config: &StoreDeltaSyncConfig) -> Result<StoreDeltaSyncReport, RunError> {
+    let concurrency = validate_sync_concurrency(config.concurrency, config.transport)?;
     let target = validate_sync_target(config)?;
     let source = validate_sync_source(config)?;
     let negotiator = build_negotiator(config.max_payload_bytes)?;
@@ -1327,17 +1468,35 @@ pub async fn execute_sync(config: &StoreDeltaSyncConfig) -> Result<StoreDeltaSyn
                 catalog_meta,
                 negotiator,
                 min_savings_bps,
+                concurrency,
             )
             .await?
         }
         ValidatedSyncTarget::Tcp { remote_addr } => {
-            execute_sync_tcp(&remote_addr, &entries, catalog_meta, negotiator, min_savings_bps).await?
+            execute_sync_tcp(&remote_addr, &entries, catalog_meta, negotiator, min_savings_bps, concurrency).await?
         }
     };
 
     debug_assert_eq!(report.action, "sync");
+    debug_assert_eq!(report.concurrency, concurrency);
     debug_assert_eq!(report.total_objects, u64::try_from(entries.len()).unwrap_or(u64::MAX));
     Ok(report)
+}
+
+fn validate_sync_concurrency(concurrency: usize, transport: StoreDeltaTransport) -> Result<usize, RunError> {
+    if concurrency == 0 || concurrency > MAX_SYNC_CONCURRENCY {
+        return Err(RunError::Internal(format!(
+            "--concurrency must be within 1..={MAX_SYNC_CONCURRENCY}, got {concurrency}"
+        )));
+    }
+    if transport == StoreDeltaTransport::Tcp && concurrency > 1 {
+        return Err(RunError::Internal(format!(
+            "--concurrency {concurrency} > 1 requires --transport quic (TCP fallback is sequential)"
+        )));
+    }
+    debug_assert!((1..=MAX_SYNC_CONCURRENCY).contains(&concurrency));
+    debug_assert!(transport == StoreDeltaTransport::Quic || concurrency == 1);
+    Ok(concurrency)
 }
 
 fn validate_sync_target(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncTarget, RunError> {
@@ -1759,6 +1918,7 @@ fn read_and_validate_sync_manifest(manifest_path: &Path) -> Result<Vec<Validated
     Ok(validated)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_sync_quic(
     peer_sock: SocketAddr,
     expected_endpoint_id: [u8; 32],
@@ -1767,63 +1927,118 @@ async fn execute_sync_quic(
     catalog_meta: CatalogSyncMetadata,
     negotiator: FastCdcPeerDeltaNegotiator,
     min_savings_bps: u16,
+    concurrency: usize,
 ) -> Result<StoreDeltaSyncReport, RunError> {
     assert!(!entries.is_empty());
+    assert!((1..=MAX_SYNC_CONCURRENCY).contains(&concurrency));
     assert!(min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
     let limit_bytes = negotiator.transfer().max_payload_bytes();
 
-    let mut session = tokio::time::timeout(
-        Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS),
-        connect_quic_alpn_session(peer_sock, expected_endpoint_id, IROH_DELTA_ALPN),
-    )
-    .await
-    .map_err(|_| {
-        RunError::Internal(format!(
-            "timed out connecting to QUIC store delta peer {peer_sock} after {PEER_DELTA_IO_TIMEOUT_SECS}s"
-        ))
-    })?
-    .map_err(|err| RunError::Internal(format!("connecting to Ed25519 QUIC store delta peer {peer_sock}: {err}")))?;
+    let session = Arc::new(
+        tokio::time::timeout(
+            Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS),
+            connect_quic_alpn_session(peer_sock, expected_endpoint_id, IROH_DELTA_ALPN),
+        )
+        .await
+        .map_err(|_| {
+            RunError::Internal(format!(
+                "timed out connecting to QUIC store delta peer {peer_sock} after {PEER_DELTA_IO_TIMEOUT_SECS}s"
+            ))
+        })?
+        .map_err(|err| RunError::Internal(format!("connecting to Ed25519 QUIC store delta peer {peer_sock}: {err}")))?,
+    );
 
     let handshake_count = session.handshake_count();
     debug_assert_eq!(handshake_count, 1);
 
-    let mut items = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let mut stream = match session.open_bi().await {
-            Ok(stream) => stream,
-            Err(err) => {
-                session.close_gracefully(1, b"open-bi-failed").await;
-                return Err(RunError::Internal(format!(
-                    "opening QUIC batch sync stream for {} on {peer_sock}: {err}",
-                    entry.object_id
-                )));
-            }
-        };
+    let effective_concurrency = concurrency.min(entries.len());
+    let semaphore = Arc::new(Semaphore::new(effective_concurrency));
+    let mut join_set: JoinSet<Result<(usize, StoreDeltaSyncItemReport), RunError>> = JoinSet::new();
+    let mut ordered_items: Vec<Option<StoreDeltaSyncItemReport>> = vec![None; entries.len()];
+    let mut next_index: usize = 0;
 
-        match sync_single_entry_over_stream(&mut stream, entry, negotiator, min_savings_bps, limit_bytes, "QUIC").await
-        {
-            Ok(item_report) => {
-                let _ = stream.finish_send();
-                items.push(item_report);
-            }
-            Err(err) => {
-                stream.stop_recv(1);
-                stream.reset_send(1);
-                session.close_gracefully(1, b"sync-failed").await;
-                return Err(err);
+    while next_index < entries.len() || !join_set.is_empty() {
+        while next_index < entries.len() && join_set.len() < effective_concurrency {
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| RunError::Internal("QUIC sync concurrency semaphore closed unexpectedly".to_string()))?;
+            let task_index = next_index;
+            let entry = entries[task_index].clone();
+            let task_session = Arc::clone(&session);
+            next_index = next_index.saturating_add(1);
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let mut stream = task_session.open_bi().await.map_err(|err| {
+                    RunError::Internal(format!(
+                        "opening QUIC batch sync stream for {} on {peer_sock}: {err}",
+                        entry.object_id
+                    ))
+                })?;
+                match sync_single_entry_over_stream(
+                    &mut stream,
+                    &entry,
+                    negotiator,
+                    min_savings_bps,
+                    limit_bytes,
+                    "QUIC",
+                )
+                .await
+                {
+                    Ok(item_report) => {
+                        let _ = stream.finish_send();
+                        Ok((task_index, item_report))
+                    }
+                    Err(err) => {
+                        stream.stop_recv(1);
+                        stream.reset_send(1);
+                        Err(err)
+                    }
+                }
+            });
+        }
+
+        if let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok((idx, item_report))) => {
+                    debug_assert!(idx < ordered_items.len());
+                    debug_assert!(ordered_items[idx].is_none());
+                    ordered_items[idx] = Some(item_report);
+                }
+                Ok(Err(err)) => {
+                    session.close(1, b"sync-failed");
+                    abort_and_drain_quic_tasks(&mut join_set).await;
+                    session.close_and_wait_idle(1, b"sync-failed").await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    session.close(1, b"sync-task-failed");
+                    abort_and_drain_quic_tasks(&mut join_set).await;
+                    session.close_and_wait_idle(1, b"sync-task-failed").await;
+                    return Err(RunError::Internal(format!("QUIC batch sync worker task failed: {join_err}")));
+                }
             }
         }
     }
 
+    let mut items = Vec::with_capacity(entries.len());
+    for maybe_item in ordered_items {
+        let item = maybe_item
+            .ok_or_else(|| RunError::Internal("QUIC batch sync missing completed item report".to_string()))?;
+        items.push(item);
+    }
+
     debug_assert_eq!(session.handshake_count(), 1);
     debug_assert_eq!(session.streams_opened(), u64::try_from(entries.len()).unwrap_or(u64::MAX));
-    session.close_gracefully(0, b"done").await;
+    session.close_and_wait_idle(0, b"done").await;
 
     Ok(build_sync_report(
         StoreDeltaTransport::Quic,
         Some(endpoint_id_hex),
         Some(IROH_DELTA_ALPN.to_string()),
         catalog_meta,
+        concurrency,
         handshake_count,
         items,
     ))
@@ -1835,8 +2050,10 @@ async fn execute_sync_tcp(
     catalog_meta: CatalogSyncMetadata,
     negotiator: FastCdcPeerDeltaNegotiator,
     min_savings_bps: u16,
+    concurrency: usize,
 ) -> Result<StoreDeltaSyncReport, RunError> {
     assert!(!entries.is_empty());
+    assert_eq!(concurrency, 1);
     assert!(min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
     let limit_bytes = negotiator.transfer().max_payload_bytes();
 
@@ -1860,7 +2077,15 @@ async fn execute_sync_tcp(
     }
 
     debug_assert_eq!(handshake_count, u64::try_from(entries.len()).unwrap_or(u64::MAX));
-    Ok(build_sync_report(StoreDeltaTransport::Tcp, None, None, catalog_meta, handshake_count, items))
+    Ok(build_sync_report(
+        StoreDeltaTransport::Tcp,
+        None,
+        None,
+        catalog_meta,
+        concurrency,
+        handshake_count,
+        items,
+    ))
 }
 
 async fn sync_single_entry_over_stream<S>(
@@ -1944,6 +2169,7 @@ fn build_sync_report(
     endpoint_id: Option<String>,
     alpn: Option<String>,
     catalog_meta: CatalogSyncMetadata,
+    concurrency: usize,
     handshake_count: u64,
     items: Vec<StoreDeltaSyncItemReport>,
 ) -> StoreDeltaSyncReport {
@@ -1976,6 +2202,7 @@ fn build_sync_report(
 
     debug_assert_eq!(identical_count.saturating_add(delta_count).saturating_add(full_count), total_objects);
     debug_assert!(handshake_count > 0 || total_objects == 0);
+    debug_assert!((1..=MAX_SYNC_CONCURRENCY).contains(&concurrency));
 
     StoreDeltaSyncReport {
         action: "sync".to_string(),
@@ -1984,6 +2211,7 @@ fn build_sync_report(
         alpn,
         catalog_system: catalog_meta.catalog_system,
         catalog_packages_selected: catalog_meta.catalog_packages_selected,
+        concurrency,
         handshake_count,
         total_objects,
         identical_count,
@@ -2378,12 +2606,13 @@ pub fn render_sync_report(report: &StoreDeltaSyncReport, is_json_output: bool) -
         }
         let _ = writeln!(
             out,
-            " handshake_count={} total_objects={} identical={} delta={} full={} raw_bytes_total={} wire_bytes_total={} framed_wire_bytes_total={} bytes_saved={} wire_ratio={:.6}",
+            " handshake_count={} total_objects={} identical={} delta={} full={} concurrency={} raw_bytes_total={} wire_bytes_total={} framed_wire_bytes_total={} bytes_saved={} wire_ratio={:.6}",
             report.handshake_count,
             report.total_objects,
             report.identical_count,
             report.delta_count,
             report.full_count,
+            report.concurrency,
             report.raw_bytes_total,
             report.wire_bytes_total,
             report.framed_wire_bytes_total,
@@ -4308,6 +4537,7 @@ mod tests {
                             endpoint_id: parsed_endpoint_id,
                             max_payload_bytes,
                             min_savings_bps,
+                            concurrency,
                         },
                 },
         } = sync_args.command
@@ -4334,6 +4564,7 @@ mod tests {
             endpoint_id: parsed_endpoint_id,
             max_payload_bytes,
             min_savings_bps,
+            concurrency,
         })
         .await
         .expect("single-session Ed25519 QUIC batch sync must succeed");
@@ -4522,6 +4753,7 @@ mod tests {
             endpoint_id: Some(wrong_endpoint_hex),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("wrong --endpoint-id must reject MITM at TLS 1.3 handshake before opening any stream");
@@ -4632,6 +4864,7 @@ mod tests {
             endpoint_id: Some(rogue_id),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("tampered Object 2 response must fail closed with integrity error");
@@ -4700,6 +4933,7 @@ mod tests {
             endpoint_id: Some(trunc_id),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("truncated stream on Object 2 must fail closed");
@@ -4837,6 +5071,7 @@ mod tests {
                             endpoint_id: parsed_endpoint_id,
                             max_payload_bytes,
                             min_savings_bps,
+                            concurrency,
                         },
                 },
         } = sync_args.command
@@ -4863,6 +5098,7 @@ mod tests {
             endpoint_id: parsed_endpoint_id,
             max_payload_bytes,
             min_savings_bps,
+            concurrency,
         })
         .await
         .expect("single-session Ed25519 QUIC --from-catalog sync must succeed");
@@ -5051,6 +5287,7 @@ mod tests {
                             endpoint_id,
                             max_payload_bytes,
                             min_savings_bps,
+                            concurrency,
                         },
                 },
         } = sync_args.command
@@ -5071,6 +5308,7 @@ mod tests {
             endpoint_id,
             max_payload_bytes,
             min_savings_bps,
+            concurrency,
         })
         .await
         .expect("filtered --package catalog sync must succeed");
@@ -5102,6 +5340,7 @@ mod tests {
             endpoint_id: Some(endpoint_id_hex),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("unknown --package must fail closed before dialing");
@@ -5152,6 +5391,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("cross-arch --system mismatch must fail closed before dialing");
@@ -5199,6 +5439,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("execute_sync must reject both --manifest and --from-catalog");
@@ -5231,6 +5472,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("execute_sync must reject neither --manifest nor --from-catalog");
@@ -5265,6 +5507,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("execute_sync must reject --from-catalog without --output-dir");
@@ -5301,6 +5544,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("execute_sync must reject --system with --manifest");
@@ -5335,6 +5579,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("store_path with ../escape must fail closed before dialing");
@@ -5389,6 +5634,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("malformed blake3 must fail closed before dialing");
@@ -5433,6 +5679,7 @@ mod tests {
             endpoint_id: Some(dummy_endpoint_id),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect_err("conflicting duplicate output path must fail closed before dialing");
@@ -5569,6 +5816,7 @@ mod tests {
             endpoint_id: Some(endpoint_id_hex.clone()),
             max_payload_bytes: None,
             min_savings_bps: None,
+            concurrency: DEFAULT_SYNC_CONCURRENCY,
         })
         .await
         .expect("Ed25519 QUIC --from-catalog sync on Nickel-exported aspen2 JSON must succeed");
@@ -5638,12 +5886,566 @@ mod tests {
                 endpoint_id: Some(endpoint_id_hex.clone()),
                 max_payload_bytes: None,
                 min_savings_bps: None,
+                concurrency: DEFAULT_SYNC_CONCURRENCY,
             })
             .await
             .expect_err("malformed Nickel-exported catalog must fail closed before dialing");
             assert!(
                 err.to_string().contains("parsing sync catalog JSON"),
                 "expected catalog parse/validation error for {label}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_pipelined_batch_sync_concurrency_4_six_objects_deterministic_order() {
+        const ONE_MIB_BYTES: usize = 1024 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        fs::create_dir_all(&out_dir).expect("create out dir");
+
+        // 2x VerifiedDelta (1 MiB each, 1-byte mutation)
+        let delta1_base = deterministic_binary(ONE_MIB_BYTES, 0x4101_0000_0000_0001);
+        let mut delta1_target = delta1_base.clone();
+        delta1_target[ONE_MIB_BYTES / 3] ^= 0x01;
+        let _ = write_store_blob(&store_dir, &delta1_base);
+        let delta1_hex = write_store_blob(&store_dir, &delta1_target);
+        let delta1_basis_path = dir.path().join("delta1_basis.bin");
+        fs::write(&delta1_basis_path, &delta1_base).expect("write delta1 basis");
+        let delta1_out = out_dir.join("00-delta1.bin");
+
+        let delta2_base = deterministic_binary(ONE_MIB_BYTES, 0x4101_0000_0000_0002);
+        let mut delta2_target = delta2_base.clone();
+        delta2_target[(2 * ONE_MIB_BYTES) / 3] ^= 0x80;
+        let _ = write_store_blob(&store_dir, &delta2_base);
+        let delta2_hex = write_store_blob(&store_dir, &delta2_target);
+        let delta2_basis_path = dir.path().join("delta2_basis.bin");
+        fs::write(&delta2_basis_path, &delta2_base).expect("write delta2 basis");
+        let delta2_out = out_dir.join("03-delta2.bin");
+
+        // 2x Identical (exact local basis)
+        let ident1_bytes = deterministic_binary(128 * 1024, 0x4101_0000_0000_0003);
+        let ident1_hex = write_store_blob(&store_dir, &ident1_bytes);
+        let ident1_basis_path = dir.path().join("ident1_basis.bin");
+        fs::write(&ident1_basis_path, &ident1_bytes).expect("write ident1 basis");
+        let ident1_out = out_dir.join("01-ident1.bin");
+
+        let ident2_bytes = deterministic_binary(256 * 1024, 0x4101_0000_0000_0004);
+        let ident2_hex = write_store_blob(&store_dir, &ident2_bytes);
+        let ident2_basis_path = dir.path().join("ident2_basis.bin");
+        fs::write(&ident2_basis_path, &ident2_bytes).expect("write ident2 basis");
+        let ident2_out = out_dir.join("05-ident2.bin");
+
+        // 2x FullBlob (no local basis)
+        let full1_bytes = deterministic_binary(96 * 1024, 0x4101_0000_0000_0005);
+        let full1_hex = write_store_blob(&store_dir, &full1_bytes);
+        let full1_out = out_dir.join("02-full1.bin");
+
+        let full2_bytes = deterministic_binary(64 * 1024, 0x4101_0000_0000_0006);
+        let full2_hex = write_store_blob(&store_dir, &full2_bytes);
+        let full2_out = out_dir.join("04-full2.bin");
+
+        // Deliberately interleaved manifest order: [Delta1, Identical1, Full1, Delta2, Full2, Identical2]
+        let manifest_entries = vec![
+            StoreDeltaSyncManifestEntry {
+                object_id: delta1_hex.clone(),
+                basis: Some(delta1_basis_path),
+                output: delta1_out.clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: ident1_hex.clone(),
+                basis: Some(ident1_basis_path),
+                output: ident1_out.clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: full1_hex.clone(),
+                basis: None,
+                output: full1_out.clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: delta2_hex.clone(),
+                basis: Some(delta2_basis_path),
+                output: delta2_out.clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: full2_hex.clone(),
+                basis: None,
+                output: full2_out.clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: ident2_hex.clone(),
+                basis: Some(ident2_basis_path),
+                output: ident2_out.clone(),
+            },
+        ];
+        let manifest_path = dir.path().join("pipelined-6-manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest_entries).expect("encode manifest"))
+            .expect("write pipelined manifest");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC delta server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: store_dir.clone(),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(6),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        let sync_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            &addr,
+            "--endpoint-id",
+            &endpoint_id_hex,
+            "--manifest",
+            manifest_path.to_str().expect("utf8 manifest"),
+            "--concurrency",
+            "4",
+            "--json",
+        ]);
+        assert!(sync_args.json);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            addr: parsed_addr,
+                            manifest: parsed_manifest,
+                            from_catalog,
+                            output_dir,
+                            basis_dir,
+                            system,
+                            packages,
+                            transport,
+                            endpoint_id,
+                            max_payload_bytes,
+                            min_savings_bps,
+                            concurrency,
+                        },
+                },
+        } = sync_args.command
+        else {
+            panic!("expected StoreAction::Delta::Sync");
+        };
+        assert_eq!(concurrency, 4);
+        assert_eq!(transport, StoreDeltaTransport::Quic);
+
+        let sync_report = execute_sync(&StoreDeltaSyncConfig {
+            addr: parsed_addr,
+            manifest: parsed_manifest,
+            from_catalog,
+            output_dir,
+            basis_dir,
+            system,
+            packages,
+            transport,
+            endpoint_id,
+            max_payload_bytes,
+            min_savings_bps,
+            concurrency,
+        })
+        .await
+        .expect("pipelined QUIC batch sync (--concurrency 4) across 6 objects must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join QUIC serve task")
+            .expect("serve_on_quic_server must exit cleanly after 6 concurrent streams");
+
+        let d1_framed_pct =
+            (sync_report.items[0].framed_wire_bytes as f64 / sync_report.items[0].raw_bytes as f64) * 100.0;
+        let d2_framed_pct =
+            (sync_report.items[3].framed_wire_bytes as f64 / sync_report.items[3].raw_bytes as f64) * 100.0;
+        println!(
+            "QUIC pipelined batch sync (concurrency=4, 6 objects): handshake_count={} server_accepted_conns={} served_requests={} total_objects={} identical={} delta={} full={} raw_bytes_total={} wire_bytes_total={} framed_wire_bytes_total={} wire_ratio={:.6} bytes_saved={} delta1_framed={} ({:.2}%) delta2_framed={} ({:.2}%)",
+            sync_report.handshake_count,
+            serve_report.accepted_connections,
+            serve_report.served_requests,
+            sync_report.total_objects,
+            sync_report.identical_count,
+            sync_report.delta_count,
+            sync_report.full_count,
+            sync_report.raw_bytes_total,
+            sync_report.wire_bytes_total,
+            sync_report.framed_wire_bytes_total,
+            sync_report.wire_ratio,
+            sync_report.bytes_saved,
+            sync_report.items[0].framed_wire_bytes,
+            d1_framed_pct,
+            sync_report.items[3].framed_wire_bytes,
+            d2_framed_pct,
+        );
+
+        assert_eq!(sync_report.action, "sync");
+        assert_eq!(sync_report.transport, StoreDeltaTransport::Quic);
+        assert_eq!(sync_report.concurrency, 4);
+        assert_eq!(sync_report.handshake_count, 1);
+        assert_eq!(serve_report.accepted_connections, 1);
+        assert_eq!(serve_report.served_requests, 6);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(sync_report.total_objects, 6);
+        assert_eq!(sync_report.identical_count, 2);
+        assert_eq!(sync_report.delta_count, 2);
+        assert_eq!(sync_report.full_count, 2);
+        assert_eq!(sync_report.items.len(), 6);
+
+        // Verify EXACT deterministic input order & bit-identical outputs for all 6 objects.
+        let expected_items: [(&str, PeerDeltaTransferMode, &Path, &[u8]); 6] = [
+            (&delta1_hex, PeerDeltaTransferMode::VerifiedDelta, &delta1_out, &delta1_target),
+            (&ident1_hex, PeerDeltaTransferMode::Identical, &ident1_out, &ident1_bytes),
+            (&full1_hex, PeerDeltaTransferMode::FullBlob, &full1_out, &full1_bytes),
+            (&delta2_hex, PeerDeltaTransferMode::VerifiedDelta, &delta2_out, &delta2_target),
+            (&full2_hex, PeerDeltaTransferMode::FullBlob, &full2_out, &full2_bytes),
+            (&ident2_hex, PeerDeltaTransferMode::Identical, &ident2_out, &ident2_bytes),
+        ];
+        for (idx, (expected_hex, expected_mode, expected_path, expected_bytes)) in expected_items.iter().enumerate() {
+            let item = &sync_report.items[idx];
+            assert_eq!(item.object_id, *expected_hex, "deterministic order mismatch at index {idx}");
+            assert_eq!(item.blake3, *expected_hex, "blake3 mismatch at index {idx}");
+            assert_eq!(item.mode, *expected_mode, "mode mismatch at index {idx}");
+            assert_eq!(item.output, expected_path.display().to_string(), "output mismatch at index {idx}");
+            assert_eq!(item.raw_bytes, expected_bytes.len() as u64);
+            assert!(item.is_verified);
+            assert_eq!(fs::read(expected_path).expect("read synced output"), *expected_bytes);
+        }
+
+        // Verify both 1 MiB 1-byte-edit deltas stay strictly < 2.5% framed wire ratio!
+        for delta_idx in [0usize, 3usize] {
+            let item = &sync_report.items[delta_idx];
+            assert!(
+                item.framed_wire_bytes * 1_000 < item.raw_bytes * 25,
+                "expected < 2.5% framed wire ratio for 1 MiB delta at index {delta_idx}, got {} / {}",
+                item.framed_wire_bytes,
+                item.raw_bytes,
+            );
+        }
+
+        let json_text = render_sync_report(&sync_report, true).expect("render pipelined sync JSON");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_text).expect("valid pipelined sync JSON");
+        assert_eq!(parsed_json["concurrency"], 4);
+        assert_eq!(parsed_json["handshake_count"], 1);
+        assert_eq!(parsed_json["total_objects"], 6);
+
+        let human_text = render_sync_report(&sync_report, false).expect("render pipelined sync human");
+        assert!(human_text.contains("concurrency=4"));
+        assert!(human_text.contains("handshake_count=1 total_objects=6 identical=2 delta=2 full=2"));
+    }
+
+    #[tokio::test]
+    async fn store_delta_sync_concurrency_bounds_fail_closed_before_dialing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dummy_endpoint_id = encode_digest_hex(blake3::hash(b"concurrency-bounds-endpoint").as_bytes());
+        let dummy_obj = encode_digest_hex(blake3::hash(b"concurrency-bounds-object").as_bytes());
+        let never_written = dir.path().join("never_written.bin");
+        let manifest_path = dir.path().join("bounds-manifest.json");
+        let manifest = vec![StoreDeltaSyncManifestEntry {
+            object_id: dummy_obj,
+            basis: None,
+            output: never_written.clone(),
+        }];
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).expect("encode manifest")).expect("write manifest");
+
+        // 1. --concurrency 0 rejected BEFORE dialing.
+        let zero_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: Some(manifest_path.clone()),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: 0,
+        })
+        .await
+        .expect_err("--concurrency 0 must fail closed before dialing");
+        assert!(
+            zero_err.to_string().contains("--concurrency") && zero_err.to_string().contains("1..=8"),
+            "unexpected --concurrency 0 error: {zero_err}"
+        );
+        assert!(!never_written.exists());
+
+        // 2. --concurrency 9 (> MAX_SYNC_CONCURRENCY) rejected BEFORE dialing.
+        let high_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: Some(manifest_path.clone()),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: MAX_SYNC_CONCURRENCY + 1,
+        })
+        .await
+        .expect_err("--concurrency 9 must fail closed before dialing");
+        assert!(
+            high_err.to_string().contains("--concurrency") && high_err.to_string().contains("1..=8"),
+            "unexpected --concurrency 9 error: {high_err}"
+        );
+        assert!(!never_written.exists());
+
+        // 3. --transport tcp with --concurrency > 1 rejected BEFORE dialing.
+        let tcp_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: Some(manifest_path.clone()),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: 2,
+        })
+        .await
+        .expect_err("--transport tcp with --concurrency 2 must fail closed before dialing");
+        assert!(tcp_err.to_string().contains("--transport quic"), "unexpected TCP concurrency error: {tcp_err}");
+        assert!(!never_written.exists());
+
+        // 4. Clap defaults --concurrency to 1 and accepts 8.
+        let manifest_str = manifest_path.to_str().expect("utf8 manifest");
+        let default_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            "127.0.0.1:1",
+            "--endpoint-id",
+            &dummy_endpoint_id,
+            "--manifest",
+            manifest_str,
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            concurrency: default_c, ..
+                        },
+                },
+        } = default_args.command
+        else {
+            panic!("expected StoreDeltaAction::Sync");
+        };
+        assert_eq!(default_c, 1);
+
+        let max_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            "127.0.0.1:1",
+            "--endpoint-id",
+            &dummy_endpoint_id,
+            "--manifest",
+            manifest_str,
+            "--concurrency",
+            "8",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action: StoreDeltaAction::Sync { concurrency: max_c, .. },
+                },
+        } = max_args.command
+        else {
+            panic!("expected StoreDeltaAction::Sync");
+        };
+        assert_eq!(max_c, 8);
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_pipelined_batch_sync_concurrency_4_tampered_object_fails_closed() {
+        use crunch_delta::store_transfer::encode_peer_delta_frame_bytes;
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&out_dir).expect("create out dir");
+
+        // Build 6 objects; object index 2 (1-bit tampered VerifiedDelta) will be sabotaged mid-batch.
+        let obj0_bytes = deterministic_binary(64 * 1024, 0x4103_0000_0000_0001);
+        let obj1_bytes = deterministic_binary(64 * 1024, 0x4103_0000_0000_0002);
+        let obj2_base = deterministic_binary(256 * 1024, 0x4103_0000_0000_0003);
+        let mut obj2_target = obj2_base.clone();
+        obj2_target[128 * 1024] ^= 0x55;
+        let obj3_bytes = deterministic_binary(64 * 1024, 0x4103_0000_0000_0004);
+        let obj4_bytes = deterministic_binary(64 * 1024, 0x4103_0000_0000_0005);
+        let obj5_bytes = deterministic_binary(64 * 1024, 0x4103_0000_0000_0006);
+
+        let obj0_digest = *blake3::hash(&obj0_bytes).as_bytes();
+        let obj1_digest = *blake3::hash(&obj1_bytes).as_bytes();
+        let obj2_digest = *blake3::hash(&obj2_target).as_bytes();
+        let obj3_digest = *blake3::hash(&obj3_bytes).as_bytes();
+        let obj4_digest = *blake3::hash(&obj4_bytes).as_bytes();
+        let obj5_digest = *blake3::hash(&obj5_bytes).as_bytes();
+
+        let obj2_basis_path = dir.path().join("obj2_basis.bin");
+        fs::write(&obj2_basis_path, &obj2_base).expect("write obj2 basis");
+
+        let out_paths: Vec<PathBuf> = (0..6).map(|idx| out_dir.join(format!("obj{idx}.bin"))).collect();
+        let expected_blobs: Vec<([u8; 32], Vec<u8>)> = vec![
+            (obj0_digest, obj0_bytes.clone()),
+            (obj1_digest, obj1_bytes.clone()),
+            (obj2_digest, obj2_target.clone()),
+            (obj3_digest, obj3_bytes.clone()),
+            (obj4_digest, obj4_bytes.clone()),
+            (obj5_digest, obj5_bytes.clone()),
+        ];
+
+        let entries = vec![
+            StoreDeltaSyncManifestEntry {
+                object_id: encode_digest_hex(&obj0_digest),
+                basis: None,
+                output: out_paths[0].clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: encode_digest_hex(&obj1_digest),
+                basis: None,
+                output: out_paths[1].clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: encode_digest_hex(&obj2_digest),
+                basis: Some(obj2_basis_path),
+                output: out_paths[2].clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: encode_digest_hex(&obj3_digest),
+                basis: None,
+                output: out_paths[3].clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: encode_digest_hex(&obj4_digest),
+                basis: None,
+                output: out_paths[4].clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: encode_digest_hex(&obj5_digest),
+                basis: None,
+                output: out_paths[5].clone(),
+            },
+        ];
+        let manifest_path = dir.path().join("concurrent-tamper-manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec(&entries).expect("encode tamper manifest"))
+            .expect("write tamper manifest");
+
+        let mut blob_map: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        for (digest, bytes) in &expected_blobs {
+            blob_map.insert(*digest, bytes.clone());
+        }
+        let blob_map = Arc::new(blob_map);
+        let obj2_base_arc = Arc::new(obj2_base);
+
+        let rogue_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind rogue QUIC server");
+        let rogue_addr = rogue_server.local_addr().to_string();
+        let rogue_id = rogue_server.endpoint_id_hex();
+
+        let rogue_task = tokio::spawn(async move {
+            let conn = rogue_server.accept_connection().await.expect("accept opt").expect("accept conn");
+            let mut workers: JoinSet<()> = JoinSet::new();
+            while let Ok(Some(mut stream)) = conn.accept_bi().await {
+                let blobs = Arc::clone(&blob_map);
+                let base2 = Arc::clone(&obj2_base_arc);
+                workers.spawn(async move {
+                    let Ok(req) = read_peer_delta_request(&mut stream).await else {
+                        return;
+                    };
+                    let negotiator = FastCdcPeerDeltaNegotiator::small_4k();
+                    let Some(target_bytes) = blobs.get(&req.target_digest) else {
+                        return;
+                    };
+                    if req.target_digest == obj2_digest {
+                        // Tamper 1 bit in the VerifiedDelta MPD1 wire frame for object 2!
+                        let frame = negotiator
+                            .serve_bytes(&req, target_bytes, Some(base2.as_slice()))
+                            .expect("serve tampered delta");
+                        assert!(matches!(frame, PeerDeltaWireFrame::VerifiedDelta(_)));
+                        let mut wire = encode_peer_delta_frame_bytes(&frame, req.max_payload_bytes)
+                            .expect("encode tampered frame");
+                        let last = wire.len() - 1;
+                        wire[last] ^= 0x01;
+                        let _ = stream.write_all(&wire).await;
+                        let _ = stream.flush().await;
+                        let _ = stream.finish_send();
+                    } else {
+                        let frame = negotiator.serve_bytes(&req, target_bytes, None).expect("serve honest blob");
+                        let _ = write_peer_delta_frame(&mut stream, &frame, req.max_payload_bytes).await;
+                        let _ = stream.finish_send();
+                    }
+                });
+            }
+            while workers.join_next().await.is_some() {}
+            rogue_server.close().await;
+        });
+
+        let tamper_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: rogue_addr,
+            manifest: Some(manifest_path),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(rogue_id),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: 4,
+        })
+        .await
+        .expect_err("concurrent --concurrency 4 batch sync with 1 tampered object must fail closed");
+
+        rogue_task.await.expect("join rogue server task");
+        assert!(
+            tamper_err.to_string().contains("digest verification"),
+            "expected digest verification error on concurrent tamper, got: {tamper_err}"
+        );
+
+        // Tampered object 2 MUST NOT exist on disk!
+        assert!(!out_paths[2].exists(), "tampered object 2 output MUST NOT be written");
+
+        // Any sibling object that completed before abort MUST be 100% genuine & verified (ZERO
+        // tampered bytes anywhere), and zero stray temp files may remain in out_dir.
+        for (idx, (_digest, genuine_bytes)) in expected_blobs.iter().enumerate() {
+            if out_paths[idx].exists() {
+                assert_ne!(idx, 2, "tampered index 2 must never exist");
+                assert_eq!(
+                    fs::read(&out_paths[idx]).expect("read surviving verified output"),
+                    *genuine_bytes,
+                    "surviving output at index {idx} must be 100% verified genuine bytes"
+                );
+            }
+        }
+        for entry in fs::read_dir(&out_dir).expect("read out_dir") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                name_str.starts_with("obj") && name_str.ends_with(".bin"),
+                "unexpected stray temp or unknown file left in out_dir: {name_str}"
             );
         }
     }

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -104,6 +105,10 @@ use crate::cas_server::map_error_status;
 const DEFAULT_IROH_TIMEOUT: Duration = Duration::from_secs(10);
 const IROH_SNI_HOST: &str = "mantle-iroh.local";
 const MAX_ALPN_BYTES: usize = 255;
+
+/// Maximum number of concurrent bidirectional streams serviced on a single
+/// Ed25519-authenticated [`QuicAlpnConnection`].
+pub const MAX_CONCURRENT_STREAMS_PER_QUIC_CONN: usize = 8;
 
 /// Ed25519 AlgorithmIdentifier DER (`SEQUENCE { OID 1.3.101.112 }`).
 const ED25519_ALG_ID_DER: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
@@ -1529,7 +1534,9 @@ impl AsyncWrite for QuicAlpnStream {
 }
 
 /// Accepted server-side Ed25519-authenticated QUIC/TLS 1.3 connection capable of serving
-/// multiple sequential or bounded bidirectional [`QuicAlpnStream`]s over a single handshake.
+/// multiple sequential or bounded concurrent bidirectional [`QuicAlpnStream`]s over a single
+/// handshake (up to [`MAX_CONCURRENT_STREAMS_PER_QUIC_CONN`]).
+#[derive(Clone)]
 pub struct QuicAlpnConnection {
     connection: quinn::Connection,
     remote_addr: SocketAddr,
@@ -1577,8 +1584,8 @@ impl QuicAlpnConnection {
 /// Reusable client-side Ed25519-authenticated QUIC/TLS 1.3 session over a custom ALPN.
 ///
 /// Performs exactly one TLS 1.3 / Ed25519 peer-verification handshake upon creation and
-/// allows opening multiple independent bidirectional [`QuicAlpnStream`]s on that single
-/// authenticated connection.
+/// allows opening multiple independent bidirectional [`QuicAlpnStream`]s sequentially or
+/// concurrently via `&self` / `Arc<Self>` on that single authenticated connection.
 pub struct QuicAlpnClientSession {
     connection: quinn::Connection,
     endpoint: Endpoint,
@@ -1586,8 +1593,8 @@ pub struct QuicAlpnClientSession {
     endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
     alpn: String,
     handshake_count: u64,
-    streams_opened: u64,
-    closed: bool,
+    streams_opened: AtomicU64,
+    closed: AtomicBool,
 }
 
 impl fmt::Debug for QuicAlpnClientSession {
@@ -1597,8 +1604,8 @@ impl fmt::Debug for QuicAlpnClientSession {
             .field("endpoint_id", &self.endpoint_id_hex())
             .field("alpn", &self.alpn)
             .field("handshake_count", &self.handshake_count)
-            .field("streams_opened", &self.streams_opened)
-            .field("closed", &self.closed)
+            .field("streams_opened", &self.streams_opened())
+            .field("closed", &self.closed.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -1636,14 +1643,16 @@ impl QuicAlpnClientSession {
 
     /// Return the number of bidirectional streams opened on this session.
     #[must_use]
-    pub const fn streams_opened(&self) -> u64 {
-        self.streams_opened
+    pub fn streams_opened(&self) -> u64 {
+        self.streams_opened.load(Ordering::Relaxed)
     }
 
     /// Open a fresh bidirectional stream on this established Ed25519-authenticated QUIC session
     /// without performing any additional TLS 1.3 handshake.
-    pub async fn open_bi(&mut self) -> Result<QuicAlpnStream, CasServerError> {
-        if self.closed {
+    ///
+    /// Safe to invoke concurrently across tasks sharing `&Self` or `Arc<Self>`.
+    pub async fn open_bi(&self) -> Result<QuicAlpnStream, CasServerError> {
+        if self.closed.load(Ordering::Acquire) {
             return Err(CasServerError::Io {
                 context: format!("quic-alpn-session-closed:{}", self.remote_addr),
                 source: std::io::Error::new(
@@ -1656,23 +1665,35 @@ impl QuicAlpnClientSession {
             context: format!("quic-alpn-open-bi:{}", self.remote_addr),
             source: std::io::Error::other(err.to_string()),
         })?;
-        self.streams_opened = self.streams_opened.saturating_add(1);
+        let opened = self.streams_opened.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         debug_assert_eq!(self.handshake_count, 1);
-        debug_assert!(self.streams_opened > 0);
+        debug_assert!(opened > 0);
         Ok(QuicAlpnStream::new(send, recv, SocketAddr::V4(self.remote_addr)))
     }
 
-    /// Close the QUIC session cleanly with an application code and drain the client UDP endpoint.
-    pub async fn close_gracefully(mut self, code: u32, reason: &[u8]) {
-        self.closed = true;
+    /// Immediately signal closure of the underlying QUIC connection with an application code and
+    /// reason without waiting for the UDP endpoint to drain.
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        self.closed.store(true, Ordering::Release);
         self.connection.close(code.into(), reason);
+    }
+
+    /// Close the QUIC session cleanly via shared reference (`&self` / `Arc<Self>`) and drain the
+    /// client UDP endpoint.
+    pub async fn close_and_wait_idle(&self, code: u32, reason: &[u8]) {
+        self.close(code, reason);
         self.endpoint.wait_idle().await;
+    }
+
+    /// Close the QUIC session cleanly with an application code and drain the client UDP endpoint.
+    pub async fn close_gracefully(self, code: u32, reason: &[u8]) {
+        self.close_and_wait_idle(code, reason).await;
     }
 }
 
 impl Drop for QuicAlpnClientSession {
     fn drop(&mut self) {
-        if !self.closed {
+        if !self.closed.swap(true, Ordering::AcqRel) {
             self.connection.close(1u32.into(), b"session-dropped");
         }
     }
@@ -1924,8 +1945,8 @@ pub async fn connect_quic_alpn_session(
         endpoint_id: expected_endpoint_id,
         alpn: alpn.to_string(),
         handshake_count: 1,
-        streams_opened: 0,
-        closed: false,
+        streams_opened: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
     })
 }
 
@@ -2606,7 +2627,7 @@ mod tests {
             });
 
             // Establish ONE Ed25519-authenticated QUIC session and multiplex 4 streams sequentially.
-            let mut session = connect_quic_alpn_session(server_addr, server_endpoint_id, IROH_DELTA_ALPN)
+            let session = connect_quic_alpn_session(server_addr, server_endpoint_id, IROH_DELTA_ALPN)
                 .await
                 .expect("connect quic alpn session");
             assert_eq!(session.handshake_count(), 1);
@@ -2654,6 +2675,109 @@ mod tests {
             let (server_saw_err, accepted) = reject_task.await.expect("join reject server");
             assert!(server_saw_err);
             assert_eq!(accepted, 0);
+        });
+    }
+
+    #[test]
+    fn quic_alpn_client_session_and_connection_multiplex_four_concurrent_streams_over_single_handshake() {
+        use crunch_rust_cache_core::cas_http::IROH_DELTA_ALPN;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::sync::Barrier;
+        use tokio::sync::Semaphore;
+        use tokio::task::JoinSet;
+
+        const CONCURRENT_STREAMS: usize = 4;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+        rt.block_on(async {
+            let server =
+                bind_quic_alpn_server(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None, IROH_DELTA_ALPN)
+                    .expect("bind quic alpn server");
+            let server_addr = server.local_addr();
+            let server_endpoint_id = server.endpoint_id();
+
+            let server_task = tokio::spawn(async move {
+                let conn = server
+                    .accept_connection()
+                    .await
+                    .expect("accept option")
+                    .expect("accept authenticated quic connection");
+                let barrier = Arc::new(Barrier::new(CONCURRENT_STREAMS));
+                let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_QUIC_CONN));
+                let mut in_flight: JoinSet<u8> = JoinSet::new();
+                let mut streams_served = 0_u64;
+
+                while let Some(mut stream) = conn.accept_bi().await.expect("accept concurrent bi stream") {
+                    let permit = Arc::clone(&semaphore).acquire_owned().await.expect("acquire stream permit");
+                    let stream_barrier = Arc::clone(&barrier);
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        let mut req = [0_u8; 8];
+                        stream.read_exact(&mut req).await.expect("server read concurrent stream");
+                        // All 4 streams MUST be simultaneously open and active on this single QUIC
+                        // connection to pass the barrier (proves true concurrent multiplexing).
+                        let _ = stream_barrier.wait().await;
+                        let resp: [u8; 8] = req.map(|byte| byte ^ 0xa5);
+                        stream.write_all(&resp).await.expect("server write concurrent stream");
+                        stream.flush().await.expect("server flush concurrent stream");
+                        stream.finish_send().expect("server finish concurrent stream");
+                        req[0]
+                    });
+                }
+
+                while let Some(res) = in_flight.join_next().await {
+                    let _idx = res.expect("server stream task succeeded");
+                    streams_served = streams_served.saturating_add(1);
+                }
+                let accepted_connections = server.accepted_connections();
+                server.close().await;
+                (accepted_connections, streams_served)
+            });
+
+            let session = Arc::new(
+                connect_quic_alpn_session(server_addr, server_endpoint_id, IROH_DELTA_ALPN)
+                    .await
+                    .expect("connect quic alpn session"),
+            );
+            assert_eq!(session.handshake_count(), 1);
+            assert_eq!(session.streams_opened(), 0);
+
+            let mut client_tasks: JoinSet<(u8, [u8; 8], [u8; 8])> = JoinSet::new();
+            for idx in 0_u8..(CONCURRENT_STREAMS as u8) {
+                let task_session = Arc::clone(&session);
+                client_tasks.spawn(async move {
+                    let mut stream = task_session.open_bi().await.expect("concurrent open_bi on shared session");
+                    let req = [idx, 0x10 + idx, 0x20 + idx, 0x30 + idx, 0x41, 0x52, 0x63, 0x74];
+                    stream.write_all(&req).await.expect("client concurrent write");
+                    stream.flush().await.expect("client concurrent flush");
+                    stream.finish_send().expect("client concurrent finish send");
+                    let mut resp = [0_u8; 8];
+                    stream.read_exact(&mut resp).await.expect("client concurrent read");
+                    (idx, req, resp)
+                });
+            }
+
+            let mut seen = [false; CONCURRENT_STREAMS];
+            let completed = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(joined) = client_tasks.join_next().await {
+                    let (idx, req, resp) = joined.expect("client task panicked");
+                    let expected: [u8; 8] = req.map(|byte| byte ^ 0xa5);
+                    assert_eq!(resp, expected);
+                    seen[usize::from(idx)] = true;
+                }
+            })
+            .await;
+            assert!(completed.is_ok(), "4 concurrent QUIC streams timed out (head-of-line blocked!)");
+            assert!(seen.iter().all(|&done| done));
+
+            assert_eq!(session.handshake_count(), 1);
+            assert_eq!(session.streams_opened(), CONCURRENT_STREAMS as u64);
+            session.close_and_wait_idle(0, b"concurrent-batch-done").await;
+
+            let (accepted_connections, streams_served) = server_task.await.expect("join server");
+            assert_eq!(accepted_connections, 1);
+            assert_eq!(streams_served, CONCURRENT_STREAMS as u64);
         });
     }
 }
