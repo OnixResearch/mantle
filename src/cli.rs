@@ -3233,7 +3233,8 @@ pub enum StoreAction {
         #[command(subcommand)]
         action: StoreCompositionAction,
     },
-    /// Plan, apply, verify, serve, or pull FastCDC chunk-level delta transfers
+    /// Plan, apply, verify, serve, or pull FastCDC chunk-level delta transfers (TCP or Ed25519
+    /// QUIC)
     Delta {
         #[command(subcommand)]
         action: StoreDeltaAction,

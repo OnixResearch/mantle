@@ -4,7 +4,8 @@
 //! `crunch_delta::store_transfer::FastCdcPeerDeltaNegotiator` directly at the
 //! `mantle store` CLI boundary for content-defined chunk delta planning,
 //! BLAKE3/Merkle-verified reconstruction, dry-run envelope verification, and
-//! live `MPR1`/`MPD1` TCP peer delta serve/pull transfers.
+//! live `MPR1`/`MPD1` peer delta serve/pull transfers over TCP or
+//! Ed25519-authenticated QUIC/TLS 1.3 (`ALPN /onix/mantle-delta/1`).
 
 #![forbid(unsafe_code)]
 
@@ -13,11 +14,13 @@ use std::fs;
 use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Subcommand;
+use clap::ValueEnum;
 use crunch_delta::FastCdcStoreTransfer;
 use crunch_delta::MAX_STORE_DELTA_PAYLOAD_BYTES;
 use crunch_delta::StoreDeltaTransferEnvelope;
@@ -32,8 +35,16 @@ use crunch_delta::store_transfer::PeerDeltaTransferMode;
 use crunch_delta::store_transfer::PeerDeltaWireFrame;
 use crunch_delta::store_transfer::read_peer_delta_request;
 use crunch_delta::store_transfer::write_peer_delta_frame;
+use crunch_rust_cache::cas_iroh::QuicAlpnServer;
+use crunch_rust_cache::cas_iroh::QuicBiStream;
+use crunch_rust_cache::cas_iroh::bind_quic_alpn_server_from_key_file;
+use crunch_rust_cache::cas_iroh::connect_quic_alpn_bi;
+use crunch_rust_cache_core::cas_http::IROH_DELTA_ALPN;
+use crunch_rust_cache_core::cas_http::parse_iroh_endpoint_hex;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
@@ -55,6 +66,30 @@ const MAX_RECORDED_SERVE_REQUESTS: usize = 1_024;
 const PEER_DELTA_IO_TIMEOUT_SECS: u64 = 30;
 /// Client transfer timeout for `mantle store delta pull` (seconds).
 const PEER_DELTA_PULL_TIMEOUT_SECS: u64 = 120;
+/// Bounded server-side drain timeout after finishing a QUIC response stream (seconds).
+const QUIC_SERVE_DRAIN_TIMEOUT_SECS: u64 = 2;
+
+/// Wire transport for `mantle store delta serve` and `mantle store delta pull`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreDeltaTransport {
+    /// Plain TCP transport (default, backwards-compatible).
+    #[default]
+    Tcp,
+    /// Ed25519-authenticated QUIC/TLS 1.3 transport over ALPN `/onix/mantle-delta/1`.
+    Quic,
+}
+
+impl StoreDeltaTransport {
+    /// Canonical lowercase transport label (`"tcp"` or `"quic"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Quic => "quic",
+        }
+    }
+}
 
 /// Subcommands under `mantle store delta`.
 #[derive(Subcommand, Debug, Clone)]
@@ -109,15 +144,25 @@ pub enum StoreDeltaAction {
         #[arg(long = "max-payload-bytes", value_name = "BYTES")]
         max_payload_bytes: Option<u64>,
     },
-    /// Serve BLAKE3-indexed blobs over TCP using the MPR1/MPD1 FastCDC peer delta protocol
+    /// Serve BLAKE3-indexed blobs over TCP or Ed25519-authenticated QUIC using the MPR1/MPD1
+    /// FastCDC peer delta protocol
     Serve {
-        /// TCP listen address (`HOST:PORT`)
+        /// Listen address (`HOST:PORT`)
         #[arg(long, value_name = "HOST:PORT")]
         listen: String,
 
         /// Directory containing BLAKE3-indexed blobs (`<store-dir>/<64-hex>`)
         #[arg(long = "store-dir", value_name = "DIR")]
         store_dir: PathBuf,
+
+        /// Wire transport (`tcp` or `quic`; default: `tcp`)
+        #[arg(long, value_enum, default_value_t = StoreDeltaTransport::Tcp)]
+        transport: StoreDeltaTransport,
+
+        /// Optional Ed25519 signing key file (32 raw bytes or 64-hex) for `--transport quic`
+        /// (ephemeral key generated if omitted)
+        #[arg(long = "secret-key-file", value_name = "PATH")]
+        secret_key_file: Option<PathBuf>,
 
         /// Optional bounded request count before graceful shutdown (unlimited if omitted)
         #[arg(long = "max-requests", value_name = "COUNT")]
@@ -131,10 +176,10 @@ pub enum StoreDeltaAction {
         #[arg(long = "min-savings-bps", value_name = "BPS")]
         min_savings_bps: Option<u16>,
     },
-    /// Pull and cryptographically verify a target blob over TCP using MPR1/MPD1 FastCDC delta
-    /// negotiation
+    /// Pull and cryptographically verify a target blob over TCP or Ed25519-authenticated QUIC using
+    /// MPR1/MPD1 FastCDC delta negotiation
     Pull {
-        /// Remote peer TCP address (`HOST:PORT`)
+        /// Remote peer address (`HOST:PORT`)
         #[arg(long, value_name = "HOST:PORT")]
         from: String,
 
@@ -145,6 +190,15 @@ pub enum StoreDeltaAction {
         /// Output path written atomically only after cryptographic verification succeeds
         #[arg(long, value_name = "FILE")]
         output: PathBuf,
+
+        /// Wire transport (`tcp` or `quic`; default: `tcp`)
+        #[arg(long, value_enum, default_value_t = StoreDeltaTransport::Tcp)]
+        transport: StoreDeltaTransport,
+
+        /// Expected 64-character lowercase hex Ed25519 endpoint ID of the peer (required for
+        /// `--transport quic`)
+        #[arg(long = "endpoint-id", value_name = "ED25519_HEX")]
+        endpoint_id: Option<String>,
 
         /// Optional local base artifact file to negotiate a FastCDC chunk delta against
         #[arg(long, value_name = "FILE")]
@@ -165,6 +219,8 @@ pub enum StoreDeltaAction {
 pub struct StoreDeltaServeConfig {
     pub listen: String,
     pub store_dir: PathBuf,
+    pub transport: StoreDeltaTransport,
+    pub secret_key_file: Option<PathBuf>,
     pub max_requests: Option<u64>,
     pub max_payload_bytes: Option<u64>,
     pub min_savings_bps: Option<u16>,
@@ -176,6 +232,8 @@ pub struct StoreDeltaPullConfig {
     pub from: String,
     pub target_digest: String,
     pub output: PathBuf,
+    pub transport: StoreDeltaTransport,
+    pub endpoint_id: Option<String>,
     pub base: Option<PathBuf>,
     pub max_payload_bytes: Option<u64>,
     pub min_savings_bps: Option<u16>,
@@ -221,7 +279,12 @@ pub struct StoreDeltaServeRequestReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreDeltaServeReport {
     pub action: String,
+    pub transport: StoreDeltaTransport,
     pub listen_addr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
     pub store_dir: String,
     pub served_requests: u64,
     pub failed_requests: u64,
@@ -232,6 +295,11 @@ pub struct StoreDeltaServeReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreDeltaPullReport {
     pub action: String,
+    pub transport: StoreDeltaTransport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
     pub mode: PeerDeltaTransferMode,
     pub target_blake3: String,
     pub source_blake3: Option<String>,
@@ -275,6 +343,8 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
         StoreDeltaAction::Serve {
             listen,
             store_dir,
+            transport,
+            secret_key_file,
             max_requests,
             max_payload_bytes,
             min_savings_bps,
@@ -282,6 +352,8 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
             let config = StoreDeltaServeConfig {
                 listen,
                 store_dir,
+                transport,
+                secret_key_file,
                 max_requests,
                 max_payload_bytes,
                 min_savings_bps,
@@ -293,6 +365,8 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
             from,
             target_digest,
             output,
+            transport,
+            endpoint_id,
             base,
             max_payload_bytes,
             min_savings_bps,
@@ -301,6 +375,8 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
                 from,
                 target_digest,
                 output,
+                transport,
+                endpoint_id,
                 base,
                 max_payload_bytes,
                 min_savings_bps,
@@ -357,12 +433,39 @@ pub async fn bind_delta_listener(listen: &str) -> Result<TcpListener, RunError> 
     Ok(listener)
 }
 
-/// Execute `mantle store delta serve`, binding a TCP listener and serving `MPR1`/`MPD1` peer delta
-/// requests.
+/// Bind an Ed25519-authenticated QUIC/TLS 1.3 listener on ALPN `/onix/mantle-delta/1`
+/// for `mantle store delta serve --transport quic`.
+///
+/// Must be called from within an active Tokio runtime context.
+pub fn bind_quic_delta_server(listen: &str, secret_key_file: Option<&Path>) -> Result<QuicAlpnServer, RunError> {
+    let trimmed = listen.trim();
+    if trimmed.is_empty() {
+        return Err(RunError::Internal("--listen address must not be empty".to_string()));
+    }
+    let addr = trimmed
+        .parse::<SocketAddr>()
+        .map_err(|err| RunError::Internal(format!("parsing store delta QUIC --listen address '{trimmed}': {err}")))?;
+    let server = bind_quic_alpn_server_from_key_file(addr, secret_key_file, IROH_DELTA_ALPN)
+        .map_err(|err| RunError::Internal(format!("binding store delta QUIC server on {trimmed}: {err}")))?;
+    debug_assert_eq!(server.alpn(), IROH_DELTA_ALPN);
+    debug_assert!(server.local_addr().port() > 0);
+    Ok(server)
+}
+
+/// Execute `mantle store delta serve`, binding a TCP or Ed25519-authenticated QUIC listener
+/// and serving `MPR1`/`MPD1` peer delta requests.
 pub async fn execute_serve(config: &StoreDeltaServeConfig) -> Result<StoreDeltaServeReport, RunError> {
     validate_serve_config(config)?;
-    let listener = bind_delta_listener(&config.listen).await?;
-    let report = serve_on_listener(listener, config).await?;
+    let report = match config.transport {
+        StoreDeltaTransport::Tcp => {
+            let listener = bind_delta_listener(&config.listen).await?;
+            serve_on_listener(listener, config).await?
+        }
+        StoreDeltaTransport::Quic => {
+            let server = bind_quic_delta_server(&config.listen, config.secret_key_file.as_deref())?;
+            serve_on_quic_server(server, config).await?
+        }
+    };
     debug_assert_eq!(report.action, "serve");
     debug_assert!(report.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
     Ok(report)
@@ -383,6 +486,7 @@ pub async fn serve_on_listener(
 
     tracing::info!(
         target: "mantle::store_delta",
+        transport = "tcp",
         listen_addr = %listen_addr,
         store_dir = %config.store_dir.display(),
         max_requests = ?config.max_requests,
@@ -430,7 +534,10 @@ pub async fn serve_on_listener(
     debug_assert!(u64::try_from(requests.len()).unwrap_or(u64::MAX) <= served_count);
     Ok(StoreDeltaServeReport {
         action: "serve".to_string(),
+        transport: StoreDeltaTransport::Tcp,
         listen_addr,
+        endpoint_id: None,
+        alpn: None,
         store_dir: config.store_dir.display().to_string(),
         served_requests: served_count,
         failed_requests: failed_count,
@@ -438,7 +545,102 @@ pub async fn serve_on_listener(
     })
 }
 
-async fn accept_or_ctrl_c(listener: &TcpListener) -> Option<io::Result<(TcpStream, std::net::SocketAddr)>> {
+/// Serve `MPR1`/`MPD1` peer delta requests on an already-bound Ed25519-authenticated
+/// [`QuicAlpnServer`] over ALPN `/onix/mantle-delta/1`.
+pub async fn serve_on_quic_server(
+    server: QuicAlpnServer,
+    config: &StoreDeltaServeConfig,
+) -> Result<StoreDeltaServeReport, RunError> {
+    validate_serve_config(config)?;
+    if config.transport != StoreDeltaTransport::Quic {
+        return Err(RunError::Internal("serve_on_quic_server requires StoreDeltaTransport::Quic".to_string()));
+    }
+    let negotiator = build_negotiator(config.max_payload_bytes)?;
+    let server_min_savings_bps = config.min_savings_bps.unwrap_or(0);
+    let listen_addr = server.local_addr().to_string();
+    let endpoint_id_hex = server.endpoint_id_hex();
+    let alpn = server.alpn().to_string();
+    debug_assert_eq!(endpoint_id_hex.len(), BLAKE3_HEX_LEN);
+    debug_assert_eq!(alpn, IROH_DELTA_ALPN);
+
+    tracing::info!(
+        target: "mantle::store_delta",
+        transport = "quic",
+        listen_addr = %listen_addr,
+        endpoint_id = %endpoint_id_hex,
+        alpn = %alpn,
+        store_dir = %config.store_dir.display(),
+        max_requests = ?config.max_requests,
+        max_payload_bytes = negotiator.transfer().max_payload_bytes(),
+        min_savings_bps = server_min_savings_bps,
+        "store delta QUIC server listening"
+    );
+
+    let initial_cap = config
+        .max_requests
+        .and_then(|limit| usize::try_from(limit).ok())
+        .map_or(0, |count| count.min(MAX_RECORDED_SERVE_REQUESTS));
+    let mut requests = Vec::with_capacity(initial_cap);
+    let mut served_count: u64 = 0;
+    let mut failed_count: u64 = 0;
+
+    loop {
+        let handled_count = served_count.saturating_add(failed_count);
+        if let Some(limit_count) = config.max_requests
+            && handled_count >= limit_count
+        {
+            break;
+        }
+
+        let Some(accepted) = accept_quic_or_ctrl_c(&server).await else {
+            break;
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    target: "mantle::store_delta",
+                    error = %err,
+                    "QUIC peer delta handshake/stream failed closed"
+                );
+                failed_count = failed_count.saturating_add(1);
+                continue;
+            }
+        };
+
+        match dispatch_quic_peer_connection(stream, peer_addr, &config.store_dir, negotiator, server_min_savings_bps)
+            .await
+        {
+            Some(request_report) => {
+                served_count = served_count.saturating_add(1);
+                if requests.len() < MAX_RECORDED_SERVE_REQUESTS {
+                    requests.push(request_report);
+                }
+            }
+            None => {
+                failed_count = failed_count.saturating_add(1);
+            }
+        }
+    }
+
+    server.close().await;
+
+    debug_assert!(requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
+    debug_assert!(u64::try_from(requests.len()).unwrap_or(u64::MAX) <= served_count);
+    Ok(StoreDeltaServeReport {
+        action: "serve".to_string(),
+        transport: StoreDeltaTransport::Quic,
+        listen_addr,
+        endpoint_id: Some(endpoint_id_hex),
+        alpn: Some(alpn),
+        store_dir: config.store_dir.display().to_string(),
+        served_requests: served_count,
+        failed_requests: failed_count,
+        requests,
+    })
+}
+
+async fn accept_or_ctrl_c(listener: &TcpListener) -> Option<io::Result<(TcpStream, SocketAddr)>> {
     tokio::select! {
         accepted = listener.accept() => Some(accepted),
         ctrl_c_res = tokio::signal::ctrl_c() => {
@@ -450,20 +652,35 @@ async fn accept_or_ctrl_c(listener: &TcpListener) -> Option<io::Result<(TcpStrea
     }
 }
 
+async fn accept_quic_or_ctrl_c(
+    server: &QuicAlpnServer,
+) -> Option<Result<(QuicBiStream, SocketAddr), crunch_rust_cache::cas_server::CasServerError>> {
+    tokio::select! {
+        accepted = server.accept_bi() => accepted,
+        ctrl_c_res = tokio::signal::ctrl_c() => {
+            if let Err(err) = ctrl_c_res {
+                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+            }
+            None
+        }
+    }
+}
+
 async fn dispatch_peer_connection(
-    stream: TcpStream,
-    peer_addr: std::net::SocketAddr,
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
     store_dir: &Path,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
 ) -> Option<StoreDeltaServeRequestReport> {
     assert!(store_dir.is_dir());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
-    let conn_future = handle_peer_delta_connection(stream, store_dir, negotiator, server_min_savings_bps);
+    let conn_future = handle_peer_delta_connection(&mut stream, store_dir, negotiator, server_min_savings_bps);
     match tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), conn_future).await {
         Ok(Ok(request_report)) => {
             tracing::info!(
                 target: "mantle::store_delta",
+                transport = "tcp",
                 peer_addr = %peer_addr,
                 mode = ?request_report.mode,
                 target_blake3 = %request_report.target_blake3,
@@ -479,6 +696,7 @@ async fn dispatch_peer_connection(
         Ok(Err(err)) => {
             tracing::warn!(
                 target: "mantle::store_delta",
+                transport = "tcp",
                 peer_addr = %peer_addr,
                 error = %err,
                 "peer delta request failed closed"
@@ -488,6 +706,7 @@ async fn dispatch_peer_connection(
         Err(_) => {
             tracing::warn!(
                 target: "mantle::store_delta",
+                transport = "tcp",
                 peer_addr = %peer_addr,
                 timeout_secs = PEER_DELTA_IO_TIMEOUT_SECS,
                 "peer delta request timed out"
@@ -497,8 +716,62 @@ async fn dispatch_peer_connection(
     }
 }
 
-/// Execute `mantle store delta pull`, negotiating `MPR1`/`MPD1` over TCP and writing atomically on
-/// verification.
+async fn dispatch_quic_peer_connection(
+    mut stream: QuicBiStream,
+    peer_addr: SocketAddr,
+    store_dir: &Path,
+    negotiator: FastCdcPeerDeltaNegotiator,
+    server_min_savings_bps: u16,
+) -> Option<StoreDeltaServeRequestReport> {
+    assert!(store_dir.is_dir());
+    assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
+    let conn_future = handle_peer_delta_connection(&mut stream, store_dir, negotiator, server_min_savings_bps);
+    match tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), conn_future).await {
+        Ok(Ok(request_report)) => {
+            stream.finish_and_drain(Duration::from_secs(QUIC_SERVE_DRAIN_TIMEOUT_SECS)).await;
+            tracing::info!(
+                target: "mantle::store_delta",
+                transport = "quic",
+                alpn = IROH_DELTA_ALPN,
+                peer_addr = %peer_addr,
+                mode = ?request_report.mode,
+                target_blake3 = %request_report.target_blake3,
+                wire_bytes = request_report.wire_bytes,
+                framed_wire_bytes = request_report.framed_wire_bytes,
+                target_bytes = request_report.target_bytes,
+                savings_bps = request_report.savings_bps,
+                fallback_reason = ?request_report.fallback_reason,
+                "served peer delta request over QUIC"
+            );
+            Some(request_report)
+        }
+        Ok(Err(err)) => {
+            stream.close_gracefully(1, b"delta-error").await;
+            tracing::warn!(
+                target: "mantle::store_delta",
+                transport = "quic",
+                peer_addr = %peer_addr,
+                error = %err,
+                "QUIC peer delta request failed closed"
+            );
+            None
+        }
+        Err(_) => {
+            stream.close_gracefully(1, b"delta-timeout").await;
+            tracing::warn!(
+                target: "mantle::store_delta",
+                transport = "quic",
+                peer_addr = %peer_addr,
+                timeout_secs = PEER_DELTA_IO_TIMEOUT_SECS,
+                "QUIC peer delta request timed out"
+            );
+            None
+        }
+    }
+}
+
+/// Execute `mantle store delta pull`, negotiating `MPR1`/`MPD1` over TCP or Ed25519-authenticated
+/// QUIC (`ALPN /onix/mantle-delta/1`) and writing atomically on verification.
 pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPullReport, RunError> {
     let remote_addr = config.from.trim();
     if remote_addr.is_empty() {
@@ -513,6 +786,28 @@ pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPul
     let min_savings_bps = config.min_savings_bps.unwrap_or(DEFAULT_PEER_DELTA_MIN_SAVINGS_BPS);
     validate_min_savings_bps(min_savings_bps)?;
 
+    let validated_quic_target = match config.transport {
+        StoreDeltaTransport::Tcp => {
+            if config.endpoint_id.is_some() {
+                return Err(RunError::Internal("--endpoint-id is only valid with --transport quic".to_string()));
+            }
+            None
+        }
+        StoreDeltaTransport::Quic => {
+            let raw_id = config.endpoint_id.as_deref().ok_or_else(|| {
+                RunError::Internal("--endpoint-id <64-hex> is required when --transport quic is selected".to_string())
+            })?;
+            let trimmed_id = raw_id.trim();
+            let parsed_id = parse_iroh_endpoint_hex(trimmed_id).map_err(|err| {
+                RunError::Internal(format!("invalid --endpoint-id '{trimmed_id}' for --transport quic: {err}"))
+            })?;
+            let peer_sock = remote_addr.parse::<SocketAddr>().map_err(|err| {
+                RunError::Internal(format!("parsing store delta QUIC --from address '{remote_addr}': {err}"))
+            })?;
+            Some((peer_sock, parsed_id, trimmed_id.to_string()))
+        }
+    };
+
     let local_base = resolve_local_pull_base(config.base.as_deref(), &config.output, &target_digest, limit_bytes)?;
     let base_digest = local_base.as_ref().map(|base| base.digest);
     let local_base_bytes = local_base.as_ref().map(|base| base.bytes.as_slice());
@@ -521,27 +816,75 @@ pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPul
         .with_max_payload_bytes(limit_bytes)
         .with_min_savings_bps(min_savings_bps);
 
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), TcpStream::connect(remote_addr))
+    let (outcome, framed_wire_bytes, report_endpoint_id, report_alpn) = match validated_quic_target {
+        None => {
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), TcpStream::connect(remote_addr))
+                    .await
+                    .map_err(|_| {
+                        RunError::Internal(format!(
+                            "timed out connecting to store delta peer {remote_addr} after {PEER_DELTA_IO_TIMEOUT_SECS}s"
+                        ))
+                    })?
+                    .map_err(|err| {
+                        RunError::Internal(format!("connecting to store delta peer {remote_addr}: {err}"))
+                    })?;
+
+            let (outcome, framed_wire_bytes) = tokio::time::timeout(
+                Duration::from_secs(PEER_DELTA_PULL_TIMEOUT_SECS),
+                negotiator.pull_over_stream(&mut stream, &request, local_base_bytes),
+            )
             .await
             .map_err(|_| {
                 RunError::Internal(format!(
-                    "timed out connecting to store delta peer {remote_addr} after {PEER_DELTA_IO_TIMEOUT_SECS}s"
+                    "timed out pulling store delta from {remote_addr} after {PEER_DELTA_PULL_TIMEOUT_SECS}s"
                 ))
             })?
-            .map_err(|err| RunError::Internal(format!("connecting to store delta peer {remote_addr}: {err}")))?;
+            .map_err(|err| RunError::Internal(format!("pulling FastCDC store delta from {remote_addr}: {err}")))?;
 
-    let (outcome, framed_wire_bytes) = tokio::time::timeout(
-        Duration::from_secs(PEER_DELTA_PULL_TIMEOUT_SECS),
-        negotiator.pull_over_stream(&mut stream, &request, local_base_bytes),
-    )
-    .await
-    .map_err(|_| {
-        RunError::Internal(format!(
-            "timed out pulling store delta from {remote_addr} after {PEER_DELTA_PULL_TIMEOUT_SECS}s"
-        ))
-    })?
-    .map_err(|err| RunError::Internal(format!("pulling FastCDC store delta from {remote_addr}: {err}")))?;
+            (outcome, framed_wire_bytes, None, None)
+        }
+        Some((peer_sock, expected_endpoint_id, endpoint_id_hex)) => {
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS),
+                connect_quic_alpn_bi(peer_sock, expected_endpoint_id, IROH_DELTA_ALPN),
+            )
+            .await
+            .map_err(|_| {
+                RunError::Internal(format!(
+                    "timed out connecting to QUIC store delta peer {peer_sock} after {PEER_DELTA_IO_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|err| {
+                RunError::Internal(format!("connecting to Ed25519 QUIC store delta peer {peer_sock}: {err}"))
+            })?;
+
+            let pull_result = tokio::time::timeout(
+                Duration::from_secs(PEER_DELTA_PULL_TIMEOUT_SECS),
+                negotiator.pull_over_stream(&mut stream, &request, local_base_bytes),
+            )
+            .await;
+
+            match pull_result {
+                Ok(Ok((outcome, framed_wire_bytes))) => {
+                    stream.close_gracefully(0, b"done").await;
+                    (outcome, framed_wire_bytes, Some(endpoint_id_hex), Some(IROH_DELTA_ALPN.to_string()))
+                }
+                Ok(Err(err)) => {
+                    stream.close_gracefully(1, b"pull-failed").await;
+                    return Err(RunError::Internal(format!(
+                        "pulling FastCDC store delta over QUIC from {peer_sock}: {err}"
+                    )));
+                }
+                Err(_) => {
+                    stream.close_gracefully(1, b"pull-timeout").await;
+                    return Err(RunError::Internal(format!(
+                        "timed out pulling QUIC store delta from {peer_sock} after {PEER_DELTA_PULL_TIMEOUT_SECS}s"
+                    )));
+                }
+            }
+        }
+    };
 
     // Fail-closed final BLAKE3 verification MUST succeed before touching `--output`.
     let verified_blake3 = *blake3::hash(&outcome.payload).as_bytes();
@@ -560,6 +903,9 @@ pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPul
 
     Ok(StoreDeltaPullReport {
         action: "pull".to_string(),
+        transport: config.transport,
+        endpoint_id: report_endpoint_id,
+        alpn: report_alpn,
         mode: outcome.telemetry.mode,
         target_blake3,
         source_blake3,
@@ -578,6 +924,15 @@ pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPul
 fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<(), RunError> {
     if config.listen.trim().is_empty() {
         return Err(RunError::Internal("--listen address must not be empty".to_string()));
+    }
+    if config.transport == StoreDeltaTransport::Tcp && config.secret_key_file.is_some() {
+        return Err(RunError::Internal("--secret-key-file is only valid with --transport quic".to_string()));
+    }
+    if config.transport == StoreDeltaTransport::Quic {
+        let trimmed = config.listen.trim();
+        let _addr = trimmed.parse::<SocketAddr>().map_err(|err| {
+            RunError::Internal(format!("parsing store delta QUIC --listen address '{trimmed}': {err}"))
+        })?;
     }
     if !config.store_dir.is_dir() {
         return Err(RunError::Internal(format!(
@@ -623,16 +978,19 @@ fn build_negotiator(max_payload_bytes: Option<u64>) -> Result<FastCdcPeerDeltaNe
     Ok(negotiator)
 }
 
-async fn handle_peer_delta_connection(
-    mut stream: TcpStream,
+async fn handle_peer_delta_connection<S>(
+    stream: &mut S,
     store_dir: &Path,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
-) -> Result<StoreDeltaServeRequestReport, RunError> {
+) -> Result<StoreDeltaServeRequestReport, RunError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     assert!(store_dir.is_dir());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
 
-    let request = read_peer_delta_request(&mut stream)
+    let request = read_peer_delta_request(stream)
         .await
         .map_err(|err| RunError::Internal(format!("reading MPR1 peer delta request: {err}")))?;
     let effective_max_bytes = request.max_payload_bytes.min(negotiator.transfer().max_payload_bytes());
@@ -661,7 +1019,7 @@ async fn handle_peer_delta_connection(
     let frame = negotiator
         .serve_bytes(&effective_request, &target_payload, base_payload.as_deref())
         .map_err(|err| RunError::Internal(format!("negotiating peer delta frame: {err}")))?;
-    let framed_wire_bytes = write_peer_delta_frame(&mut stream, &frame, effective_max_bytes)
+    let framed_wire_bytes = write_peer_delta_frame(stream, &frame, effective_max_bytes)
         .await
         .map_err(|err| RunError::Internal(format!("writing MPD1 peer delta frame: {err}")))?;
 
@@ -843,10 +1201,21 @@ pub fn render_pull_report(report: &StoreDeltaPullReport, is_json_output: bool) -
         json
     } else {
         let source_display = report.source_blake3.as_deref().unwrap_or("none");
-        format!(
-            "store delta {} ok: mode={} target_blake3={} source_blake3={} target_bytes={} wire_bytes={} framed_wire_bytes={} savings_bps={} fallback_reason={} output_path={}\n",
+        let mut out = format!(
+            "store delta {} ok: mode={} transport={}",
             report.action,
             format_transfer_mode(report.mode),
+            report.transport.as_str(),
+        );
+        if let Some(endpoint_id) = report.endpoint_id.as_deref() {
+            let _ = write!(out, " endpoint_id={endpoint_id}");
+        }
+        if let Some(alpn) = report.alpn.as_deref() {
+            let _ = write!(out, " alpn={alpn}");
+        }
+        let _ = writeln!(
+            out,
+            " target_blake3={} source_blake3={} target_bytes={} wire_bytes={} framed_wire_bytes={} savings_bps={} fallback_reason={} output_path={}",
             report.target_blake3,
             source_display,
             report.target_bytes,
@@ -855,7 +1224,8 @@ pub fn render_pull_report(report: &StoreDeltaPullReport, is_json_output: bool) -
             report.savings_bps,
             format_fallback_reason(report.fallback_reason),
             report.output_path,
-        )
+        );
+        out
     };
     debug_assert!(rendered.ends_with('\n'));
     Ok(rendered)
@@ -871,8 +1241,21 @@ pub fn render_serve_report(report: &StoreDeltaServeReport, is_json_output: bool)
         json
     } else {
         let mut out = format!(
-            "store delta {} ok: listen_addr={} store_dir={} served_requests={} failed_requests={}\n",
-            report.action, report.listen_addr, report.store_dir, report.served_requests, report.failed_requests,
+            "store delta {} ok: transport={} listen_addr={}",
+            report.action,
+            report.transport.as_str(),
+            report.listen_addr,
+        );
+        if let Some(endpoint_id) = report.endpoint_id.as_deref() {
+            let _ = write!(out, " endpoint_id={endpoint_id}");
+        }
+        if let Some(alpn) = report.alpn.as_deref() {
+            let _ = write!(out, " alpn={alpn}");
+        }
+        let _ = writeln!(
+            out,
+            " store_dir={} served_requests={} failed_requests={}",
+            report.store_dir, report.served_requests, report.failed_requests,
         );
         for req in &report.requests {
             let _ = writeln!(
@@ -1692,6 +2075,8 @@ mod tests {
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
             store_dir: store_dir.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            secret_key_file: None,
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1702,6 +2087,8 @@ mod tests {
             from: addr,
             target_digest: target_hex.clone(),
             output: output_path.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
             base: Some(base_path),
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1776,6 +2163,8 @@ mod tests {
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
             store_dir,
+            transport: StoreDeltaTransport::Tcp,
+            secret_key_file: None,
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1786,6 +2175,8 @@ mod tests {
             from: addr,
             target_digest: target_hex.clone(),
             output: output_path.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
             base: None,
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1833,6 +2224,8 @@ mod tests {
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
             store_dir,
+            transport: StoreDeltaTransport::Tcp,
+            secret_key_file: None,
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1844,6 +2237,8 @@ mod tests {
             from: addr.clone(),
             target_digest: target_hex.clone(),
             output: output_explicit.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
             base: Some(base_path),
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1864,6 +2259,8 @@ mod tests {
             from: addr,
             target_digest: target_hex.clone(),
             output: output_existing.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
             base: None,
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1927,6 +2324,8 @@ mod tests {
             from: rogue_delta_addr,
             target_digest: target_hex.clone(),
             output: out_delta.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
             base: Some(base_path),
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -1961,6 +2360,8 @@ mod tests {
             from: rogue_full_addr,
             target_digest: target_hex,
             output: out_full.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
             base: None,
             max_payload_bytes: None,
             min_savings_bps: None,
@@ -2016,6 +2417,8 @@ mod tests {
                         StoreDeltaAction::Serve {
                             listen,
                             store_dir: parsed_store_dir,
+                            transport,
+                            secret_key_file,
                             max_requests,
                             max_payload_bytes,
                             min_savings_bps,
@@ -2027,6 +2430,8 @@ mod tests {
         };
         assert_eq!(listen, "127.0.0.1:0");
         assert_eq!(parsed_store_dir, store_dir);
+        assert_eq!(transport, StoreDeltaTransport::Tcp);
+        assert_eq!(secret_key_file, None);
         assert_eq!(max_requests, Some(1));
         assert_eq!(max_payload_bytes, Some(1_048_576));
         assert_eq!(min_savings_bps, Some(1_500));
@@ -2037,6 +2442,8 @@ mod tests {
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
             store_dir: parsed_store_dir,
+            transport,
+            secret_key_file,
             max_requests,
             max_payload_bytes,
             min_savings_bps,
@@ -2071,6 +2478,8 @@ mod tests {
                             from,
                             target_digest,
                             output,
+                            transport: pull_transport,
+                            endpoint_id: pull_endpoint_id,
                             base,
                             max_payload_bytes: pull_max_bytes,
                             min_savings_bps: pull_min_bps,
@@ -2083,6 +2492,8 @@ mod tests {
         assert_eq!(from, addr);
         assert_eq!(target_digest, target_hex);
         assert_eq!(output, output_path);
+        assert_eq!(pull_transport, StoreDeltaTransport::Tcp);
+        assert_eq!(pull_endpoint_id, None);
         assert_eq!(base, Some(base_path));
         assert_eq!(pull_max_bytes, Some(1_048_576));
         assert_eq!(pull_min_bps, Some(1_500));
@@ -2091,6 +2502,8 @@ mod tests {
             from,
             target_digest,
             output,
+            transport: pull_transport,
+            endpoint_id: pull_endpoint_id,
             base,
             max_payload_bytes: pull_max_bytes,
             min_savings_bps: pull_min_bps,
@@ -2163,5 +2576,492 @@ mod tests {
         assert!(serve_human.starts_with("store delta serve ok:"));
         assert!(serve_human.contains("mode=VerifiedDelta"));
         assert!(serve_human.ends_with('\n'));
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_alpn_serve_pull_512kib_1byte_mutation_under_2_5_percent_framed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let base_path = dir.path().join("local_base.bin");
+        let output_path = dir.path().join("pulled_quic_target.bin");
+        let key_path = dir.path().join("quic-server.key");
+
+        let base_bytes = deterministic_binary(SAMPLE_PAYLOAD_BYTES, 0x3401_0000_0000_0001);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[SAMPLE_PAYLOAD_BYTES / 2] ^= 0x01;
+
+        let base_hex = write_store_blob(&store_dir, &base_bytes);
+        let target_hex = write_store_blob(&store_dir, &target_bytes);
+        fs::write(&base_path, &base_bytes).expect("write local base");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", Some(&key_path)).expect("bind QUIC delta server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        assert_eq!(quic_server.alpn(), IROH_DELTA_ALPN);
+        assert_eq!(endpoint_id_hex.len(), BLAKE3_HEX_LEN);
+        assert!(key_path.is_file(), "expected persisted Ed25519 key file at {}", key_path.display());
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: store_dir.clone(),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: Some(key_path),
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        let pull_report = execute_pull(&StoreDeltaPullConfig {
+            from: addr,
+            target_digest: target_hex.clone(),
+            output: output_path.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex.clone()),
+            base: Some(base_path),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("Ed25519 QUIC ALPN delta pull must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join QUIC serve task")
+            .expect("serve_on_quic_server must exit cleanly after max_requests=1");
+
+        let framed_pct = (pull_report.framed_wire_bytes as f64 / pull_report.target_bytes as f64) * 100.0;
+        let raw_pct = (pull_report.wire_bytes as f64 / pull_report.target_bytes as f64) * 100.0;
+        println!(
+            "QUIC ALPN /onix/mantle-delta/1 loopback 512KiB 1-byte mutation: mode={:?} target_bytes={} wire_bytes={} ({:.2}%) framed_wire_bytes={} ({:.2}%) savings_bps={}",
+            pull_report.mode,
+            pull_report.target_bytes,
+            pull_report.wire_bytes,
+            raw_pct,
+            pull_report.framed_wire_bytes,
+            framed_pct,
+            pull_report.savings_bps,
+        );
+
+        assert_eq!(pull_report.action, "pull");
+        assert_eq!(pull_report.transport, StoreDeltaTransport::Quic);
+        assert_eq!(pull_report.endpoint_id.as_deref(), Some(endpoint_id_hex.as_str()));
+        assert_eq!(pull_report.alpn.as_deref(), Some(IROH_DELTA_ALPN));
+        assert_eq!(pull_report.mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert_eq!(pull_report.target_blake3, target_hex);
+        assert_eq!(pull_report.source_blake3, Some(base_hex));
+        assert_eq!(pull_report.target_bytes, SAMPLE_PAYLOAD_BYTES as u64);
+        assert_eq!(pull_report.fallback_reason, None);
+        assert_eq!(pull_report.output_path, output_path.display().to_string());
+        assert!(pull_report.is_verified);
+        assert!(
+            pull_report.framed_wire_bytes * 1_000 < pull_report.target_bytes * 25,
+            "expected < 2.5% framed wire bytes on QUIC 512 KiB 1-byte mutation, got {} / {} ({:.2}%)",
+            pull_report.framed_wire_bytes,
+            pull_report.target_bytes,
+            framed_pct,
+        );
+        assert!(
+            pull_report.savings_bps > 9_800,
+            "expected savings_bps > 9800 over QUIC, got {}",
+            pull_report.savings_bps,
+        );
+
+        let reconstructed = fs::read(&output_path).expect("read pulled QUIC output");
+        assert_eq!(reconstructed, target_bytes);
+        assert_eq!(encode_digest_hex(blake3::hash(&reconstructed).as_bytes()), target_hex);
+
+        assert_eq!(serve_report.action, "serve");
+        assert_eq!(serve_report.transport, StoreDeltaTransport::Quic);
+        assert_eq!(serve_report.endpoint_id.as_deref(), Some(endpoint_id_hex.as_str()));
+        assert_eq!(serve_report.alpn.as_deref(), Some(IROH_DELTA_ALPN));
+        assert_eq!(serve_report.served_requests, 1);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(serve_report.requests.len(), 1);
+        assert_eq!(serve_report.requests[0].mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert_eq!(serve_report.requests[0].target_blake3, target_hex);
+        assert_eq!(serve_report.requests[0].wire_bytes, pull_report.wire_bytes);
+        assert_eq!(serve_report.requests[0].framed_wire_bytes, pull_report.framed_wire_bytes);
+        assert_eq!(serve_report.requests[0].savings_bps, pull_report.savings_bps);
+        assert_eq!(serve_report.requests[0].fallback_reason, None);
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_wrong_endpoint_id_mitm_and_invalid_cli_configs_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let base_path = dir.path().join("base.bin");
+        let output_mitm = dir.path().join("never_written_mitm.bin");
+        let output_missing_id = dir.path().join("never_written_missing_id.bin");
+        let output_bad_id = dir.path().join("never_written_bad_id.bin");
+
+        let base_bytes = deterministic_binary(128 * 1024, 0x3402_0000_0000_0002);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[64 * 1024] ^= 0x55;
+        let _ = write_store_blob(&store_dir, &base_bytes);
+        let target_hex = write_store_blob(&store_dir, &target_bytes);
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind honest QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let honest_endpoint_hex = quic_server.endpoint_id_hex();
+        let wrong_endpoint_hex = encode_digest_hex(blake3::hash(b"wrong-ed25519-impersonator-key").as_bytes());
+        assert_ne!(wrong_endpoint_hex, honest_endpoint_hex);
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: store_dir.clone(),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        // 1. Peer impersonation / MITM (wrong --endpoint-id) fails closed at TLS 1.3 handshake.
+        let mitm_err = execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: target_hex.clone(),
+            output: output_mitm.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(wrong_endpoint_hex),
+            base: Some(base_path.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("wrong --endpoint-id must fail closed at TLS 1.3 Ed25519 handshake");
+        assert!(
+            mitm_err.to_string().contains("quic-alpn-ed25519-handshake"),
+            "expected TLS 1.3 Ed25519 handshake rejection, got: {mitm_err}"
+        );
+        assert!(!output_mitm.exists(), "--output MUST NOT be created on wrong --endpoint-id MITM rejection");
+
+        let serve_report = server_task.await.expect("join QUIC server").expect("server exit");
+        assert_eq!(serve_report.served_requests, 0);
+        assert_eq!(serve_report.failed_requests, 1);
+
+        // 2. Omitted --endpoint-id with --transport quic fails closed before dialing.
+        let missing_err = execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: target_hex.clone(),
+            output: output_missing_id.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: None,
+            base: Some(base_path.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("omitted --endpoint-id must fail closed for --transport quic");
+        assert!(missing_err.to_string().contains("--endpoint-id"), "unexpected error: {missing_err}");
+        assert!(!output_missing_id.exists());
+
+        // 3. Malformed --endpoint-id with --transport quic fails closed before dialing.
+        let bad_err = execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: target_hex.clone(),
+            output: output_bad_id.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some("NOT-VALID-HEX".to_string()),
+            base: Some(base_path),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("malformed --endpoint-id must fail closed");
+        assert!(bad_err.to_string().contains("invalid --endpoint-id"), "unexpected error: {bad_err}");
+        assert!(!output_bad_id.exists());
+
+        // 4. --endpoint-id with --transport tcp fails closed.
+        let tcp_id_err = execute_pull(&StoreDeltaPullConfig {
+            from: addr,
+            target_digest: target_hex,
+            output: dir.path().join("never_written_tcp_id.bin"),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: Some(honest_endpoint_hex),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("--endpoint-id must fail closed on --transport tcp");
+        assert!(
+            tcp_id_err.to_string().contains("only valid with --transport quic"),
+            "unexpected error: {tcp_id_err}"
+        );
+
+        // 5. --secret-key-file with --transport tcp fails closed.
+        let tcp_key_err = execute_serve(&StoreDeltaServeConfig {
+            listen: "127.0.0.1:0".to_string(),
+            store_dir,
+            transport: StoreDeltaTransport::Tcp,
+            secret_key_file: Some(dir.path().join("unused.key")),
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("--secret-key-file must fail closed on --transport tcp");
+        assert!(
+            tcp_key_err.to_string().contains("only valid with --transport quic"),
+            "unexpected error: {tcp_key_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_pull_rogue_peer_1bit_wire_corruption_fails_closed_without_writing_output() {
+        use crunch_delta::store_transfer::encode_peer_delta_frame_bytes;
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_path = dir.path().join("base.bin");
+        let out_delta = dir.path().join("never_written_quic_delta.bin");
+        let out_full = dir.path().join("never_written_quic_full.bin");
+
+        let base_bytes = deterministic_binary(256 * 1024, 0x3403_0000_0000_0003);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[128 * 1024] ^= 0x55;
+        let target_hex = encode_digest_hex(blake3::hash(&target_bytes).as_bytes());
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        // 1. Rogue QUIC peer with valid Ed25519 identity flips 1 bit in encoded MPD1 VerifiedDelta.
+        let rogue_delta_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind rogue QUIC delta server");
+        let rogue_delta_addr = rogue_delta_server.local_addr().to_string();
+        let rogue_delta_id = rogue_delta_server.endpoint_id_hex();
+        let rogue_base = base_bytes.clone();
+        let rogue_target = target_bytes.clone();
+        let rogue_delta_task = tokio::spawn(async move {
+            let (mut stream, _) = rogue_delta_server.accept_bi().await.expect("accept option").expect("accept quic bi");
+            let req = read_peer_delta_request(&mut stream).await.expect("read MPR1 over QUIC");
+            let negotiator = FastCdcPeerDeltaNegotiator::small_4k();
+            let frame =
+                negotiator.serve_bytes(&req, &rogue_target, Some(&rogue_base)).expect("build VerifiedDelta frame");
+            assert!(matches!(frame, PeerDeltaWireFrame::VerifiedDelta(_)));
+            let mut wire = encode_peer_delta_frame_bytes(&frame, req.max_payload_bytes).expect("encode MPD1");
+            let last_idx = wire.len() - 1;
+            wire[last_idx] ^= 0x01;
+            stream.write_all(&wire).await.expect("write corrupted delta wire over QUIC");
+            stream.flush().await.expect("flush corrupted delta wire over QUIC");
+            stream.finish_and_drain(Duration::from_secs(2)).await;
+            rogue_delta_server.close().await;
+        });
+
+        let delta_err = execute_pull(&StoreDeltaPullConfig {
+            from: rogue_delta_addr,
+            target_digest: target_hex.clone(),
+            output: out_delta.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(rogue_delta_id),
+            base: Some(base_path),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("1-bit corrupted VerifiedDelta over QUIC must fail closed");
+        rogue_delta_task.await.expect("join rogue QUIC delta task");
+        assert!(
+            delta_err.to_string().contains("digest verification"),
+            "unexpected error for corrupted QUIC VerifiedDelta: {delta_err}"
+        );
+        assert!(!out_delta.exists(), "--output MUST NOT be created on 1-bit QUIC VerifiedDelta corruption");
+
+        // 2. Rogue QUIC peer flips 1 bit in encoded MPD1 FullBlob.
+        let rogue_full_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind rogue QUIC full server");
+        let rogue_full_addr = rogue_full_server.local_addr().to_string();
+        let rogue_full_id = rogue_full_server.endpoint_id_hex();
+        let rogue_full_target = target_bytes;
+        let rogue_full_task = tokio::spawn(async move {
+            let (mut stream, _) = rogue_full_server.accept_bi().await.expect("accept option").expect("accept quic bi");
+            let req = read_peer_delta_request(&mut stream).await.expect("read MPR1 over QUIC");
+            let negotiator = FastCdcPeerDeltaNegotiator::small_4k();
+            let frame = negotiator.serve_bytes(&req, &rogue_full_target, None).expect("build FullBlob frame");
+            assert!(matches!(frame, PeerDeltaWireFrame::FullBlob { .. }));
+            let mut wire = encode_peer_delta_frame_bytes(&frame, req.max_payload_bytes).expect("encode MPD1");
+            let last_idx = wire.len() - 1;
+            wire[last_idx] ^= 0x80;
+            stream.write_all(&wire).await.expect("write corrupted full wire over QUIC");
+            stream.flush().await.expect("flush corrupted full wire over QUIC");
+            stream.finish_and_drain(Duration::from_secs(2)).await;
+            rogue_full_server.close().await;
+        });
+
+        let full_err = execute_pull(&StoreDeltaPullConfig {
+            from: rogue_full_addr,
+            target_digest: target_hex,
+            output: out_full.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(rogue_full_id),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("1-bit corrupted FullBlob over QUIC must fail closed");
+        rogue_full_task.await.expect("join rogue QUIC full task");
+        assert!(
+            full_err.to_string().contains("BLAKE3 verification"),
+            "unexpected error for corrupted QUIC FullBlob: {full_err}"
+        );
+        assert!(!out_full.exists(), "--output MUST NOT be created on 1-bit QUIC FullBlob corruption");
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_clap_parsing_and_json_schema() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let base_path = dir.path().join("base.bin");
+        let output_path = dir.path().join("out_quic.bin");
+        let key_path = dir.path().join("server-ed25519.key");
+
+        let base_bytes = deterministic_binary(256 * 1024, 0x3404_0000_0000_0004);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[65_536] ^= 0x42;
+        let _ = write_store_blob(&store_dir, &base_bytes);
+        let target_hex = write_store_blob(&store_dir, &target_bytes);
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        // Verify clap parses `mantle store delta serve --transport quic --secret-key-file ... --json`.
+        let serve_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--store-dir",
+            store_dir.to_str().expect("utf8 store_dir"),
+            "--transport",
+            "quic",
+            "--secret-key-file",
+            key_path.to_str().expect("utf8 key_path"),
+            "--max-requests",
+            "1",
+            "--json",
+        ]);
+        assert!(serve_args.json);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Serve {
+                            listen,
+                            store_dir: parsed_store_dir,
+                            transport,
+                            secret_key_file,
+                            max_requests,
+                            max_payload_bytes,
+                            min_savings_bps,
+                        },
+                },
+        } = serve_args.command
+        else {
+            panic!("expected StoreAction::Delta::Serve");
+        };
+        assert_eq!(transport, StoreDeltaTransport::Quic);
+        assert_eq!(secret_key_file, Some(key_path.clone()));
+
+        let quic_server = bind_quic_delta_server(&listen, secret_key_file.as_deref()).expect("bind QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: parsed_store_dir,
+            transport,
+            secret_key_file,
+            max_requests,
+            max_payload_bytes,
+            min_savings_bps,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        // Verify clap parses `mantle store delta pull --transport quic --endpoint-id <64-hex> --json`.
+        let pull_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "pull",
+            "--from",
+            &addr,
+            "--target-digest",
+            &target_hex,
+            "--output",
+            output_path.to_str().expect("utf8 output"),
+            "--transport",
+            "quic",
+            "--endpoint-id",
+            &endpoint_id_hex,
+            "--base",
+            base_path.to_str().expect("utf8 base"),
+            "--json",
+        ]);
+        assert!(pull_args.json);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Pull {
+                            from,
+                            target_digest,
+                            output,
+                            transport: pull_transport,
+                            endpoint_id: parsed_endpoint_id,
+                            base,
+                            max_payload_bytes: pull_max_bytes,
+                            min_savings_bps: pull_min_bps,
+                        },
+                },
+        } = pull_args.command
+        else {
+            panic!("expected StoreAction::Delta::Pull");
+        };
+        assert_eq!(pull_transport, StoreDeltaTransport::Quic);
+        assert_eq!(parsed_endpoint_id, Some(endpoint_id_hex.clone()));
+
+        let pull_report = execute_pull(&StoreDeltaPullConfig {
+            from,
+            target_digest,
+            output,
+            transport: pull_transport,
+            endpoint_id: parsed_endpoint_id,
+            base,
+            max_payload_bytes: pull_max_bytes,
+            min_savings_bps: pull_min_bps,
+        })
+        .await
+        .expect("parsed QUIC pull must succeed");
+        let serve_report = server_task.await.expect("join QUIC serve task").expect("QUIC serve report");
+
+        let pull_json_text = render_pull_report(&pull_report, true).expect("render QUIC pull JSON");
+        let pull_json: serde_json::Value = serde_json::from_str(&pull_json_text).expect("valid QUIC pull JSON");
+        assert_eq!(pull_json["action"], "pull");
+        assert_eq!(pull_json["transport"], "quic");
+        assert_eq!(pull_json["endpoint_id"], endpoint_id_hex);
+        assert_eq!(pull_json["alpn"], IROH_DELTA_ALPN);
+        assert_eq!(pull_json["mode"], "VerifiedDelta");
+        assert_eq!(pull_json["verified"], true);
+
+        let pull_human = render_pull_report(&pull_report, false).expect("render QUIC pull human");
+        assert!(pull_human.starts_with("store delta pull ok: mode=VerifiedDelta transport=quic "));
+        assert!(pull_human.contains(&format!("endpoint_id={endpoint_id_hex}")));
+        assert!(pull_human.contains(&format!("alpn={IROH_DELTA_ALPN}")));
+
+        let serve_json_text = render_serve_report(&serve_report, true).expect("render QUIC serve JSON");
+        let serve_json: serde_json::Value = serde_json::from_str(&serve_json_text).expect("valid QUIC serve JSON");
+        assert_eq!(serve_json["action"], "serve");
+        assert_eq!(serve_json["transport"], "quic");
+        assert_eq!(serve_json["endpoint_id"], endpoint_id_hex);
+        assert_eq!(serve_json["alpn"], IROH_DELTA_ALPN);
+        assert_eq!(serve_json["served_requests"], 1);
+        assert_eq!(serve_json["failed_requests"], 0);
+
+        let serve_human = render_serve_report(&serve_report, false).expect("render QUIC serve human");
+        assert!(serve_human.starts_with("store delta serve ok: transport=quic "));
+        assert!(serve_human.contains(&format!("endpoint_id={endpoint_id_hex}")));
+        assert!(serve_human.contains(&format!("alpn={IROH_DELTA_ALPN}")));
     }
 }

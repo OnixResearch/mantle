@@ -23,8 +23,11 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::task::Context;
+use std::task::Poll;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -83,6 +86,9 @@ use rustls_pki_types::PrivatePkcs8KeyDer;
 use rustls_pki_types::ServerName;
 use rustls_pki_types::UnixTime;
 use tempfile::NamedTempFile;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
 use tokio::sync::oneshot;
 
 use crate::cas_server::CasDirectoryStore;
@@ -95,6 +101,7 @@ use crate::cas_server::map_error_status;
 
 const DEFAULT_IROH_TIMEOUT: Duration = Duration::from_secs(10);
 const IROH_SNI_HOST: &str = "mantle-iroh.local";
+const MAX_ALPN_BYTES: usize = 255;
 
 /// Ed25519 AlgorithmIdentifier DER (`SEQUENCE { OID 1.3.101.112 }`).
 const ED25519_ALG_ID_DER: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
@@ -1306,20 +1313,345 @@ fn quic_read_err(context: &str, err: quinn::ReadExactError) -> CasServerError {
     }
 }
 
-/// Format a 32-byte Ed25519 endpoint ID as `iroh://<64-lowercase-hex>`.
+/// Format a 32-byte Ed25519 endpoint ID as 64 lowercase hex characters.
 #[must_use]
-pub fn format_iroh_uri(endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> String {
+pub fn format_endpoint_id_hex(endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(IROH_URI_SCHEME.len() + IROH_ENDPOINT_ID_BYTES * 2);
-    out.push_str(IROH_URI_SCHEME);
+    let mut out = String::with_capacity(IROH_ENDPOINT_ID_BYTES * 2);
     for &byte in endpoint_id {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
+    debug_assert_eq!(out.len(), IROH_ENDPOINT_ID_BYTES * 2);
     out
 }
 
+/// Format a 32-byte Ed25519 endpoint ID as `iroh://<64-lowercase-hex>`.
+#[must_use]
+pub fn format_iroh_uri(endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> String {
+    let hex = format_endpoint_id_hex(endpoint_id);
+    let mut out = String::with_capacity(IROH_URI_SCHEME.len() + hex.len());
+    out.push_str(IROH_URI_SCHEME);
+    out.push_str(&hex);
+    out
+}
+
+fn validate_alpn(alpn: &str) -> Result<(), CasServerError> {
+    if alpn.is_empty() || alpn.len() > MAX_ALPN_BYTES {
+        return Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(format!(
+            "invalid-iroh-alpn-length:{}",
+            alpn.len()
+        ))));
+    }
+    debug_assert!(!alpn.is_empty() && alpn.len() <= MAX_ALPN_BYTES);
+    Ok(())
+}
+
+/// Bidirectional Ed25519-authenticated QUIC stream implementing Tokio [`AsyncRead`] and
+/// [`AsyncWrite`], abstracting `quinn` stream and connection lifetime management.
+pub struct QuicBiStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    connection: quinn::Connection,
+    client_endpoint: Option<Endpoint>,
+    closed: bool,
+}
+
+impl fmt::Debug for QuicBiStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicBiStream")
+            .field("remote_addr", &self.connection.remote_address())
+            .field("is_client", &self.client_endpoint.is_some())
+            .field("closed", &self.closed)
+            .finish()
+    }
+}
+
+impl QuicBiStream {
+    const fn from_server(send: quinn::SendStream, recv: quinn::RecvStream, connection: quinn::Connection) -> Self {
+        Self {
+            send,
+            recv,
+            connection,
+            client_endpoint: None,
+            closed: false,
+        }
+    }
+
+    const fn from_client(
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        connection: quinn::Connection,
+        endpoint: Endpoint,
+    ) -> Self {
+        Self {
+            send,
+            recv,
+            connection,
+            client_endpoint: Some(endpoint),
+            closed: false,
+        }
+    }
+
+    /// Return the remote UDP socket address of the peer.
+    #[must_use]
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    /// Mark the outgoing half of the bidirectional QUIC stream as finished (`FIN`).
+    pub fn finish_send(&mut self) -> Result<(), CasServerError> {
+        self.send.finish().map_err(|err| CasServerError::Io {
+            context: "finish-quic-bi-send-stream".to_string(),
+            source: std::io::Error::other(err.to_string()),
+        })
+    }
+
+    /// Finish the outgoing QUIC stream and drain until the peer acknowledges closure
+    /// (or `timeout` elapses), ensuring all in-flight response packets are delivered.
+    pub async fn finish_and_drain(mut self, timeout: Duration) {
+        let _ = self.send.finish();
+        let _ = tokio::time::timeout(timeout, self.connection.closed()).await;
+        self.closed = true;
+    }
+
+    /// Close the underlying QUIC connection with an explicit application code and reason,
+    /// draining the client UDP endpoint when owned.
+    pub async fn close_gracefully(mut self, code: u32, reason: &[u8]) {
+        self.closed = true;
+        let _ = self.send.finish();
+        self.connection.close(code.into(), reason);
+        if let Some(endpoint) = self.client_endpoint.take() {
+            endpoint.wait_idle().await;
+        }
+    }
+}
+
+impl Drop for QuicBiStream {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.connection.close(1u32.into(), b"stream-dropped");
+        }
+    }
+}
+
+impl AsyncRead for QuicBiStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicBiStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
+    }
+}
+
+/// Reusable Ed25519-authenticated QUIC/TLS 1.3 listener bound to a single custom ALPN
+/// (e.g., `/onix/mantle-delta/1`).
+pub struct QuicAlpnServer {
+    endpoint: Endpoint,
+    local_addr: SocketAddrV4,
+    endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
+    alpn: String,
+}
+
+impl fmt::Debug for QuicAlpnServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicAlpnServer")
+            .field("local_addr", &self.local_addr)
+            .field("endpoint_id", &self.endpoint_id_hex())
+            .field("alpn", &self.alpn)
+            .finish()
+    }
+}
+
+impl QuicAlpnServer {
+    /// Return the bound IPv4 UDP socket address of this QUIC listener.
+    #[must_use]
+    pub const fn local_addr_v4(&self) -> SocketAddrV4 {
+        self.local_addr
+    }
+
+    /// Return the bound UDP socket address of this QUIC listener.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        SocketAddr::V4(self.local_addr)
+    }
+
+    /// Return the 32-byte Ed25519 public key (endpoint ID) authenticating this server.
+    #[must_use]
+    pub const fn endpoint_id(&self) -> [u8; IROH_ENDPOINT_ID_BYTES] {
+        self.endpoint_id
+    }
+
+    /// Return the 64-character lowercase hex Ed25519 endpoint ID for this server.
+    #[must_use]
+    pub fn endpoint_id_hex(&self) -> String {
+        format_endpoint_id_hex(&self.endpoint_id)
+    }
+
+    /// Return the canonical `iroh://<64-hex>` URI for this server.
+    #[must_use]
+    pub fn iroh_uri(&self) -> String {
+        format_iroh_uri(&self.endpoint_id)
+    }
+
+    /// Return the TLS 1.3 ALPN protocol identifier enforced by this server.
+    #[must_use]
+    pub fn alpn(&self) -> &str {
+        &self.alpn
+    }
+
+    /// Accept the next incoming QUIC connection and its first bidirectional stream.
+    ///
+    /// Returns `None` once the server endpoint has been closed. Handshake failures
+    /// (such as wrong ALPN or peer certificate rejection) and stream timeouts are
+    /// returned as `Some(Err(...))`.
+    pub async fn accept_bi(&self) -> Option<Result<(QuicBiStream, SocketAddr), CasServerError>> {
+        let incoming = self.endpoint.accept().await?;
+        let remote_addr = incoming.remote_address();
+        let accepted = tokio::time::timeout(DEFAULT_IROH_TIMEOUT, async move {
+            let connection = incoming.await.map_err(|err| CasServerError::Io {
+                context: format!("quic-alpn-server-handshake:{remote_addr}"),
+                source: std::io::Error::new(std::io::ErrorKind::ConnectionAborted, err.to_string()),
+            })?;
+            let (send, recv) = connection.accept_bi().await.map_err(|err| CasServerError::Io {
+                context: format!("quic-alpn-server-accept-bi:{remote_addr}"),
+                source: std::io::Error::other(err.to_string()),
+            })?;
+            Ok((QuicBiStream::from_server(send, recv, connection), remote_addr))
+        })
+        .await;
+
+        match accepted {
+            Ok(result) => Some(result),
+            Err(_) => Some(Err(CasServerError::Io {
+                context: format!("quic-alpn-server-accept-timeout:{remote_addr}"),
+                source: std::io::Error::new(std::io::ErrorKind::TimedOut, "quic alpn accept timed out"),
+            })),
+        }
+    }
+
+    /// Close the QUIC endpoint cleanly and wait for active connections to drain.
+    pub async fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+        self.endpoint.wait_idle().await;
+    }
+}
+
+/// Bind an Ed25519-authenticated QUIC/TLS 1.3 server on `listen_addr` for custom `alpn`.
+///
+/// Enforces private LAN (RFC 1918), Tailscale CGNAT (`100.64.0.0/10`), or IPv4 loopback
+/// bind policy via [`validate_iroh_cas_bind_addr`]. Uses `secret_key_bytes` when provided
+/// or generates a fresh CSPRNG ephemeral Ed25519 key when `None`.
+///
+/// Must be called from within an active Tokio runtime context.
+pub fn bind_quic_alpn_server(
+    listen_addr: SocketAddr,
+    secret_key_bytes: Option<[u8; IROH_ENDPOINT_ID_BYTES]>,
+    alpn: &str,
+) -> Result<QuicAlpnServer, CasServerError> {
+    let bind_addr = validate_iroh_cas_bind_addr(listen_addr)?;
+    validate_alpn(alpn)?;
+    let signing_key = match secret_key_bytes {
+        Some(seed) => SigningKey::from_bytes(&seed),
+        None => load_or_generate_iroh_signing_key(None)?,
+    };
+    let endpoint_id = signing_key.verifying_key().to_bytes();
+    let server_config = build_quinn_server_config_for_alpn(&signing_key, alpn)?;
+
+    let endpoint = Endpoint::server(server_config, SocketAddr::V4(bind_addr)).map_err(|source| CasServerError::Io {
+        context: format!("bind-quic-alpn-server:{bind_addr}"),
+        source,
+    })?;
+    let local_raw = endpoint.local_addr().map_err(|source| CasServerError::Io {
+        context: "quic-alpn-server-local-addr".to_string(),
+        source,
+    })?;
+    let local_addr = validate_iroh_cas_bind_addr(local_raw)?;
+    debug_assert!(local_addr.port() > 0);
+
+    Ok(QuicAlpnServer {
+        endpoint,
+        local_addr,
+        endpoint_id,
+        alpn: alpn.to_string(),
+    })
+}
+
+/// Bind an Ed25519-authenticated QUIC/TLS 1.3 server for `alpn`, loading (or creating)
+/// the 32-byte Ed25519 signing key from `secret_key_file` or generating an ephemeral key
+/// when `None`.
+///
+/// Must be called from within an active Tokio runtime context.
+pub fn bind_quic_alpn_server_from_key_file(
+    listen_addr: SocketAddr,
+    secret_key_file: Option<&std::path::Path>,
+    alpn: &str,
+) -> Result<QuicAlpnServer, CasServerError> {
+    let signing_key = load_or_generate_iroh_signing_key(secret_key_file)?;
+    bind_quic_alpn_server(listen_addr, Some(signing_key.to_bytes()), alpn)
+}
+
+/// Connect to an Ed25519-authenticated QUIC/TLS 1.3 peer at `peer_addr` over `alpn`,
+/// cryptographically verifying `expected_endpoint_id` during the TLS 1.3 handshake,
+/// and return an open bidirectional [`QuicBiStream`].
+///
+/// Fails closed if `peer_addr` violates private LAN / Tailscale / loopback policy, if
+/// the peer's Ed25519 certificate does not match `expected_endpoint_id`, or if ALPN
+/// negotiation fails.
+pub async fn connect_quic_alpn_bi(
+    peer_addr: SocketAddr,
+    expected_endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
+    alpn: &str,
+) -> Result<QuicBiStream, CasServerError> {
+    let validated_peer = validate_iroh_cas_bind_addr(peer_addr)?;
+    validate_alpn(alpn)?;
+    let client_config = build_quinn_client_config(expected_endpoint_id, alpn)?;
+
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let mut endpoint = Endpoint::client(bind_addr).map_err(|source| CasServerError::Io {
+        context: "bind-quic-alpn-client-udp".to_string(),
+        source,
+    })?;
+    endpoint.set_default_client_config(client_config);
+
+    let connecting =
+        endpoint.connect(SocketAddr::V4(validated_peer), IROH_SNI_HOST).map_err(|err| CasServerError::Io {
+            context: format!("quic-alpn-connect-init:{validated_peer}"),
+            source: std::io::Error::other(err.to_string()),
+        })?;
+    let connection = connecting.await.map_err(|err| CasServerError::Io {
+        context: format!("quic-alpn-ed25519-handshake:{validated_peer}"),
+        source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string()),
+    })?;
+
+    let (send, recv) = connection.open_bi().await.map_err(|err| CasServerError::Io {
+        context: format!("quic-alpn-open-bi:{validated_peer}"),
+        source: std::io::Error::other(err.to_string()),
+    })?;
+
+    Ok(QuicBiStream::from_client(send, recv, connection, endpoint))
+}
+
 fn build_quinn_server_config(signing_key: &SigningKey) -> Result<quinn::ServerConfig, CasServerError> {
+    build_quinn_server_config_for_alpn(signing_key, IROH_CAS_ALPN)
+}
+
+fn build_quinn_server_config_for_alpn(
+    signing_key: &SigningKey,
+    alpn: &str,
+) -> Result<quinn::ServerConfig, CasServerError> {
+    validate_alpn(alpn)?;
     let cert_der = build_ed25519_self_signed_cert_der(signing_key);
     let key_der = build_ed25519_pkcs8_der(signing_key);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1336,7 +1668,7 @@ fn build_quinn_server_config(signing_key: &SigningKey) -> Result<quinn::ServerCo
             context: "iroh-tls-server-cert".to_string(),
             source: std::io::Error::other(err.to_string()),
         })?;
-    tls_config.alpn_protocols = vec![IROH_CAS_ALPN.as_bytes().to_vec()];
+    tls_config.alpn_protocols = vec![alpn.as_bytes().to_vec()];
     tls_config.max_early_data_size = 0;
 
     let quic_crypto = QuicServerConfig::try_from(tls_config).map_err(|err| CasServerError::Io {
@@ -1350,6 +1682,7 @@ fn build_quinn_client_config(
     expected_endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
     alpn: &str,
 ) -> Result<quinn::ClientConfig, CasServerError> {
+    validate_alpn(alpn)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(IrohEndpointCertVerifier {
         expected_endpoint_id,
@@ -1804,5 +2137,121 @@ mod tests {
         assert_eq!(verified_before_abort, vec![0, 1, 2]);
 
         let _ = rogue_thread.join();
+    }
+
+    #[test]
+    fn quic_alpn_bi_stream_roundtrip_rejects_wrong_endpoint_id_and_wrong_alpn() {
+        use crunch_rust_cache_core::cas_http::IROH_DELTA_ALPN;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        fn assert_stream_bounds<T: AsyncRead + AsyncWrite + Unpin + Send>() {}
+        assert_stream_bounds::<QuicBiStream>();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+        rt.block_on(async {
+            // 1. Bind Ed25519 QUIC server on custom ALPN `/onix/mantle-delta/1` with ephemeral key.
+            let server =
+                bind_quic_alpn_server(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None, IROH_DELTA_ALPN)
+                    .expect("bind quic alpn server");
+            assert_eq!(server.alpn(), IROH_DELTA_ALPN);
+            assert_eq!(server.endpoint_id_hex().len(), 64);
+            assert_eq!(server.iroh_uri(), format!("iroh://{}", server.endpoint_id_hex()));
+            let server_addr = server.local_addr();
+            let server_endpoint_id = server.endpoint_id();
+
+            let server_task = tokio::spawn(async move {
+                // Accept 1 valid stream, plus 2 rejected handshakes (wrong endpoint ID, wrong ALPN).
+                let mut valid_served = 0usize;
+                let mut handshake_rejections = 0usize;
+                while valid_served < 1 || handshake_rejections < 2 {
+                    match server.accept_bi().await {
+                        Some(Ok((mut stream, _peer))) => {
+                            let mut buf = [0u8; 16];
+                            stream.read_exact(&mut buf).await.expect("server read");
+                            assert_eq!(&buf, b"mantle-delta-req");
+                            stream.write_all(b"mantle-delta-ack").await.expect("server write");
+                            stream.flush().await.expect("server flush");
+                            stream.finish_and_drain(Duration::from_secs(2)).await;
+                            valid_served += 1;
+                        }
+                        Some(Err(_)) => {
+                            handshake_rejections += 1;
+                        }
+                        None => break,
+                    }
+                }
+                server.close().await;
+                (valid_served, handshake_rejections)
+            });
+
+            // 1a. Valid Ed25519 endpoint ID + matching ALPN succeeds.
+            let mut client =
+                connect_quic_alpn_bi(server_addr, server_endpoint_id, IROH_DELTA_ALPN).await.expect("connect valid");
+            client.write_all(b"mantle-delta-req").await.expect("client write");
+            client.flush().await.expect("client flush");
+            let mut reply = [0u8; 16];
+            client.read_exact(&mut reply).await.expect("client read");
+            assert_eq!(&reply, b"mantle-delta-ack");
+            client.close_gracefully(0, b"done").await;
+
+            // 1b. Wrong Ed25519 endpoint ID fails closed at TLS 1.3 handshake.
+            let wrong_endpoint_id = SigningKey::from_bytes(&[0xee_u8; 32]).verifying_key().to_bytes();
+            assert_ne!(wrong_endpoint_id, server_endpoint_id);
+            let mitm_err = connect_quic_alpn_bi(server_addr, wrong_endpoint_id, IROH_DELTA_ALPN)
+                .await
+                .expect_err("wrong endpoint ID must fail closed at TLS 1.3 handshake");
+            assert!(
+                mitm_err.to_string().contains("quic-alpn-ed25519-handshake"),
+                "unexpected wrong-endpoint error: {mitm_err}"
+            );
+
+            // 1c. Wrong ALPN (`/onix/mantle-cas/1` against `/onix/mantle-delta/1`) fails closed.
+            let alpn_err = connect_quic_alpn_bi(server_addr, server_endpoint_id, IROH_CAS_ALPN)
+                .await
+                .expect_err("ALPN mismatch must fail closed at TLS 1.3 handshake");
+            assert!(
+                alpn_err.to_string().contains("quic-alpn-ed25519-handshake"),
+                "unexpected wrong-alpn error: {alpn_err}"
+            );
+
+            let (valid_served, handshake_rejections) = server_task.await.expect("join server task");
+            assert_eq!(valid_served, 1);
+            assert_eq!(handshake_rejections, 2);
+
+            // 2. Key-file persistence reproduces deterministic endpoint_id across restarts.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let key_path = dir.path().join("delta-ed25519.key");
+            let s1 = bind_quic_alpn_server_from_key_file(
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                Some(&key_path),
+                IROH_DELTA_ALPN,
+            )
+            .expect("bind s1");
+            let id1 = s1.endpoint_id();
+            s1.close().await;
+            let s2 = bind_quic_alpn_server_from_key_file(
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                Some(&key_path),
+                IROH_DELTA_ALPN,
+            )
+            .expect("bind s2");
+            assert_eq!(s2.endpoint_id(), id1);
+            s2.close().await;
+
+            // 3. Policy rejections: public IP and empty ALPN fail closed.
+            let pub_err = bind_quic_alpn_server(
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 7782)),
+                None,
+                IROH_DELTA_ALPN,
+            )
+            .expect_err("public IP bind must fail closed");
+            assert!(matches!(pub_err, CasServerError::Protocol(CasHttpError::NonTailscaleBind(_))));
+
+            let empty_alpn_err =
+                bind_quic_alpn_server(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None, "")
+                    .expect_err("empty ALPN must fail closed");
+            assert!(matches!(empty_alpn_err, CasServerError::Protocol(CasHttpError::TransportPolicyRejected(_))));
+        });
     }
 }

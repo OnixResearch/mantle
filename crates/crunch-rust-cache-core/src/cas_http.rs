@@ -45,6 +45,9 @@ pub const CAS_OBJECTS_PREFIX: &str = "/v1/cas/objects/";
 /// Iroh ALPN identifier for Mantle peer CAS mesh transport.
 pub const IROH_CAS_ALPN: &str = "/onix/mantle-cas/1";
 
+/// Iroh ALPN identifier for Mantle peer FastCDC delta negotiation transport.
+pub const IROH_DELTA_ALPN: &str = "/onix/mantle-delta/1";
+
 /// Iroh URI scheme prefix (`iroh://<64-hex-lowercase>`).
 pub const IROH_URI_SCHEME: &str = "iroh://";
 
@@ -660,6 +663,11 @@ impl FromStr for CasPeerEndpoint {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         Self::parse(raw)
     }
+}
+
+/// Strictly parse a bare 64-character lowercase hex Ed25519 endpoint ID into 32 bytes.
+pub fn parse_iroh_endpoint_hex(raw: &str) -> Result<[u8; IROH_ENDPOINT_ID_BYTES], CasHttpError> {
+    decode_strict_lower_hex_32(raw).ok_or_else(|| CasHttpError::InvalidIrohEndpoint(raw.to_string()))
 }
 
 /// Strictly parse an `iroh://<64-lowercase-hex>` URI into its 32-byte Ed25519 endpoint ID.
@@ -1556,6 +1564,29 @@ mantle_cas_peer_hit_rate_permille 750\n";
         ] {
             let err = parse_direct_iroh_peer_uri(&malformed).expect_err("malformed direct Iroh URI must fail closed");
             assert!(matches!(err, CasHttpError::InvalidIrohEndpoint(_)), "unexpected error for {malformed}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn iroh_delta_alpn_and_endpoint_hex_parser_enforce_strict_invariants() {
+        assert_eq!(IROH_DELTA_ALPN, "/onix/mantle-delta/1");
+        assert_ne!(IROH_DELTA_ALPN, IROH_CAS_ALPN);
+
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let decoded = parse_iroh_endpoint_hex(valid_hex).expect("valid 64-hex endpoint id");
+        assert_eq!(decoded[0], 0x01);
+        assert_eq!(decoded[1], 0x23);
+        assert_eq!(decoded[31], 0xef);
+
+        for invalid in [
+            "",
+            "deadbeef",
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+            "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+        ] {
+            let err = parse_iroh_endpoint_hex(invalid).expect_err("invalid endpoint hex must fail closed");
+            assert!(matches!(err, CasHttpError::InvalidIrohEndpoint(_)), "unexpected error for {invalid}: {err:?}");
         }
     }
 }
