@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -72,6 +73,7 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -126,6 +128,12 @@ const MAX_NAR_EXPORT_INITIAL_CAPACITY_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_SERVE_NAR_CACHE_MB: u64 = 256;
 /// Maximum permitted in-memory verified-NAR LRU cache size in MiB (`4 GiB`).
 pub const MAX_SERVE_NAR_CACHE_MB: u64 = 4_096;
+/// Default maximum number of concurrent peer connections served simultaneously by
+/// `mantle store delta serve`.
+pub const DEFAULT_SERVE_MAX_CONCURRENT_PEERS: usize = 4;
+/// Maximum permitted number of concurrent peer connections served simultaneously by
+/// `mantle store delta serve`.
+pub const MAX_SERVE_MAX_CONCURRENT_PEERS: usize = 16;
 /// Bytes per MiB (`1024 * 1024`).
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
@@ -257,6 +265,15 @@ pub enum StoreDeltaAction {
         /// caching; default: `256`, max: `4096`)
         #[arg(long = "nar-cache-mb", value_name = "MIB", default_value_t = DEFAULT_SERVE_NAR_CACHE_MB)]
         nar_cache_mb: u64,
+
+        /// Maximum number of concurrent peer connections served simultaneously (`1..=16`;
+        /// default: `4`)
+        #[arg(
+            long = "max-concurrent-peers",
+            value_name = "N",
+            default_value_t = DEFAULT_SERVE_MAX_CONCURRENT_PEERS
+        )]
+        max_concurrent_peers: usize,
     },
     /// Pull and cryptographically verify a target blob over TCP or Ed25519-authenticated QUIC using
     /// MPR1/MPD1 FastCDC delta negotiation
@@ -405,6 +422,7 @@ pub struct StoreDeltaServeConfig {
     pub max_payload_bytes: Option<u64>,
     pub min_savings_bps: Option<u16>,
     pub nar_cache_mb: u64,
+    pub max_concurrent_peers: usize,
 }
 
 /// Configuration for `mantle store delta pull`.
@@ -515,6 +533,10 @@ pub struct StoreDeltaServeReport {
     pub nar_cache_hits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nar_cache_evictions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_peers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_concurrent_peers: Option<u64>,
     pub accepted_connections: u64,
     pub served_requests: u64,
     pub failed_requests: u64,
@@ -661,6 +683,7 @@ pub async fn run_async_with_store_target(
             max_payload_bytes,
             min_savings_bps,
             nar_cache_mb,
+            max_concurrent_peers,
         } => {
             let config = StoreDeltaServeConfig {
                 listen,
@@ -673,6 +696,7 @@ pub async fn run_async_with_store_target(
                 max_payload_bytes,
                 min_savings_bps,
                 nar_cache_mb,
+                max_concurrent_peers,
             };
             let report = execute_serve_with_store_target(&config, store_target).await?;
             render_serve_report(&report, is_json_output)?
@@ -856,6 +880,258 @@ pub async fn serve_on_listener_with_store_target(
     serve_on_listener_with_backing(listener, config, backing).await
 }
 
+struct ServeCoordinator {
+    max_requests: Option<u64>,
+    claimed_slots: AtomicU64,
+    shutdown_requested: AtomicBool,
+    stop_notify: Notify,
+    active_peers: AtomicU64,
+    peak_peers: AtomicU64,
+}
+
+impl ServeCoordinator {
+    fn new(max_requests: Option<u64>) -> Self {
+        Self {
+            max_requests,
+            claimed_slots: AtomicU64::new(0),
+            shutdown_requested: AtomicBool::new(false),
+            stop_notify: Notify::new(),
+            active_peers: AtomicU64::new(0),
+            peak_peers: AtomicU64::new(0),
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        match self.max_requests {
+            Some(limit) => self.claimed_slots.load(Ordering::Acquire) >= limit,
+            None => false,
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_shutdown() || self.is_exhausted()
+    }
+
+    fn try_claim_slot(&self) -> bool {
+        match self.max_requests {
+            None => {
+                let _ = self.claimed_slots.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Some(limit) => {
+                let mut current = self.claimed_slots.load(Ordering::Acquire);
+                loop {
+                    if current >= limit {
+                        return false;
+                    }
+                    let next = current.saturating_add(1);
+                    match self.claimed_slots.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => {
+                            if next >= limit {
+                                self.stop_notify.notify_waiters();
+                            }
+                            return true;
+                        }
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_failure_slot(&self) -> bool {
+        self.try_claim_slot()
+    }
+
+    fn trigger_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    async fn wait_stop(&self) {
+        loop {
+            let notified = self.stop_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_stopped() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_shutdown(&self) {
+        loop {
+            let notified = self.stop_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_shutdown() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn enter_peer(self: &Arc<Self>) -> ActivePeerGuard {
+        let prev = self.active_peers.fetch_add(1, Ordering::AcqRel);
+        let current = prev.saturating_add(1);
+        let mut observed_peak = self.peak_peers.load(Ordering::Acquire);
+        while current > observed_peak {
+            match self.peak_peers.compare_exchange_weak(observed_peak, current, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => observed_peak = actual,
+            }
+        }
+        ActivePeerGuard {
+            coordinator: Arc::clone(self),
+        }
+    }
+
+    fn peak_concurrent_peers(&self) -> u64 {
+        self.peak_peers.load(Ordering::Acquire)
+    }
+}
+
+struct ActivePeerGuard {
+    coordinator: Arc<ServeCoordinator>,
+}
+
+impl Drop for ActivePeerGuard {
+    fn drop(&mut self) {
+        let prev = self.coordinator.active_peers.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0);
+    }
+}
+
+enum TcpPeerOutcome {
+    Served(StoreDeltaServeRequestReport),
+    Failed,
+    Shutdown,
+}
+
+struct PeerServeOutcome {
+    served_count: u64,
+    failed_count: u64,
+    requests: Vec<StoreDeltaServeRequestReport>,
+}
+
+async fn acquire_peer_permit_or_stop<T: 'static>(
+    peer_semaphore: &Arc<Semaphore>,
+    peer_tasks: &mut JoinSet<T>,
+    coordinator: &ServeCoordinator,
+    on_joined: &mut impl FnMut(Option<Result<T, tokio::task::JoinError>>),
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    loop {
+        if coordinator.is_stopped() {
+            return None;
+        }
+        if let Ok(permit) = Arc::clone(peer_semaphore).try_acquire_owned() {
+            return Some(permit);
+        }
+        debug_assert!(!peer_tasks.is_empty());
+        tokio::select! {
+            joined = peer_tasks.join_next() => {
+                on_joined(joined);
+            }
+            _ = coordinator.wait_stop() => {
+                return None;
+            }
+            ctrl_c_res = tokio::signal::ctrl_c() => {
+                if let Err(err) = ctrl_c_res {
+                    tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+                }
+                coordinator.trigger_shutdown();
+                return None;
+            }
+        }
+    }
+}
+
+async fn drain_peer_tasks_gracefully<T: 'static>(
+    peer_tasks: &mut JoinSet<T>,
+    coordinator: &ServeCoordinator,
+    on_joined: &mut impl FnMut(Option<Result<T, tokio::task::JoinError>>),
+) {
+    while !peer_tasks.is_empty() {
+        if coordinator.is_shutdown() {
+            if let Some(joined) = peer_tasks.join_next().await {
+                on_joined(Some(joined));
+            }
+        } else {
+            tokio::select! {
+                joined = peer_tasks.join_next() => {
+                    on_joined(joined);
+                }
+                ctrl_c_res = tokio::signal::ctrl_c() => {
+                    if let Err(err) = ctrl_c_res {
+                        tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+                    }
+                    coordinator.trigger_shutdown();
+                }
+            }
+        }
+    }
+    debug_assert!(peer_tasks.is_empty());
+}
+
+fn record_tcp_peer_outcome(
+    joined: Option<Result<TcpPeerOutcome, tokio::task::JoinError>>,
+    counters: &mut QuicServeCounters,
+) {
+    match joined {
+        Some(Ok(TcpPeerOutcome::Served(request_report))) => {
+            counters.served_count = counters.served_count.saturating_add(1);
+            if counters.requests.len() < MAX_RECORDED_SERVE_REQUESTS {
+                counters.requests.push(request_report);
+            }
+        }
+        Some(Ok(TcpPeerOutcome::Failed)) => {
+            counters.failed_count = counters.failed_count.saturating_add(1);
+        }
+        Some(Ok(TcpPeerOutcome::Shutdown)) | None => {}
+        Some(Err(join_err)) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                transport = "tcp",
+                error = %join_err,
+                "TCP peer delta worker task failed"
+            );
+            counters.failed_count = counters.failed_count.saturating_add(1);
+        }
+    }
+}
+
+fn merge_peer_serve_outcome(
+    joined: Option<Result<PeerServeOutcome, tokio::task::JoinError>>,
+    counters: &mut QuicServeCounters,
+) {
+    match joined {
+        Some(Ok(outcome)) => {
+            counters.served_count = counters.served_count.saturating_add(outcome.served_count);
+            counters.failed_count = counters.failed_count.saturating_add(outcome.failed_count);
+            let remaining = MAX_RECORDED_SERVE_REQUESTS.saturating_sub(counters.requests.len());
+            if remaining > 0 {
+                counters.requests.extend(outcome.requests.into_iter().take(remaining));
+            }
+            debug_assert!(counters.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
+        }
+        Some(Err(join_err)) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                transport = "quic",
+                error = %join_err,
+                "QUIC peer delta connection worker task failed"
+            );
+            counters.failed_count = counters.failed_count.saturating_add(1);
+        }
+        None => {}
+    }
+}
+
 async fn serve_on_listener_with_backing(
     listener: TcpListener,
     config: &StoreDeltaServeConfig,
@@ -875,6 +1151,7 @@ async fn serve_on_listener_with_backing(
         store_dir = %backing.store_dir_label,
         catalog_entries = ?backing.backend.catalog_entries_count(),
         nar_cache_mb = config.nar_cache_mb,
+        max_concurrent_peers = config.max_concurrent_peers,
         max_requests = ?config.max_requests,
         max_payload_bytes = negotiator.transfer().max_payload_bytes(),
         min_savings_bps = server_min_savings_bps,
@@ -885,37 +1162,94 @@ async fn serve_on_listener_with_backing(
         .max_requests
         .and_then(|limit| usize::try_from(limit).ok())
         .map_or(0, |count| count.min(MAX_RECORDED_SERVE_REQUESTS));
-    let mut requests = Vec::with_capacity(initial_cap);
-    let mut served_count: u64 = 0;
-    let mut failed_count: u64 = 0;
+    let mut counters = QuicServeCounters {
+        served_count: 0,
+        failed_count: 0,
+        requests: Vec::with_capacity(initial_cap),
+    };
+    let peer_semaphore = Arc::new(Semaphore::new(config.max_concurrent_peers));
+    let coordinator = Arc::new(ServeCoordinator::new(config.max_requests));
+    let mut peer_tasks: JoinSet<TcpPeerOutcome> = JoinSet::new();
 
-    loop {
-        let handled_count = served_count.saturating_add(failed_count);
-        if let Some(limit_count) = config.max_requests
-            && handled_count >= limit_count
-        {
-            break;
-        }
-
-        let Some(accepted) = accept_or_ctrl_c(&listener).await else {
-            break;
+    'accept: loop {
+        let Some(permit) = acquire_peer_permit_or_stop(&peer_semaphore, &mut peer_tasks, &coordinator, &mut |joined| {
+            record_tcp_peer_outcome(joined, &mut counters)
+        })
+        .await
+        else {
+            break 'accept;
         };
-        let (stream, peer_addr) =
-            accepted.map_err(|err| RunError::Internal(format!("accepting store delta TCP connection: {err}")))?;
 
-        match dispatch_peer_connection(stream, peer_addr, &backing.backend, negotiator, server_min_savings_bps).await {
-            Some(request_report) => {
-                served_count = served_count.saturating_add(1);
-                if requests.len() < MAX_RECORDED_SERVE_REQUESTS {
-                    requests.push(request_report);
+        let accepted = loop {
+            tokio::select! {
+                joined = peer_tasks.join_next(), if !peer_tasks.is_empty() => {
+                    record_tcp_peer_outcome(joined, &mut counters);
+                }
+                _ = coordinator.wait_stop() => {
+                    drop(permit);
+                    break 'accept;
+                }
+                ctrl_c_res = tokio::signal::ctrl_c() => {
+                    if let Err(err) = ctrl_c_res {
+                        tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+                    }
+                    drop(permit);
+                    coordinator.trigger_shutdown();
+                    break 'accept;
+                }
+                accepted = listener.accept() => {
+                    break accepted;
                 }
             }
-            None => {
-                failed_count = failed_count.saturating_add(1);
+        };
+
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(permit);
+                coordinator.trigger_shutdown();
+                drain_peer_tasks_gracefully(&mut peer_tasks, &coordinator, &mut |joined| {
+                    record_tcp_peer_outcome(joined, &mut counters);
+                })
+                .await;
+                return Err(RunError::Internal(format!("accepting store delta TCP connection: {err}")));
             }
+        };
+
+        if !coordinator.try_claim_slot() {
+            drop(permit);
+            drop(stream);
+            break 'accept;
         }
+
+        let active_guard = coordinator.enter_peer();
+        let task_backend = Arc::clone(&backing.backend);
+        let task_coordinator = Arc::clone(&coordinator);
+        peer_tasks.spawn(async move {
+            let _permit = permit;
+            let _active_guard = active_guard;
+            tokio::select! {
+                outcome = dispatch_peer_connection(
+                    stream,
+                    peer_addr,
+                    &task_backend,
+                    negotiator,
+                    server_min_savings_bps,
+                ) => match outcome {
+                    Some(request_report) => TcpPeerOutcome::Served(request_report),
+                    None => TcpPeerOutcome::Failed,
+                },
+                _ = task_coordinator.wait_shutdown() => TcpPeerOutcome::Shutdown,
+            }
+        });
     }
 
+    drain_peer_tasks_gracefully(&mut peer_tasks, &coordinator, &mut |joined| {
+        record_tcp_peer_outcome(joined, &mut counters);
+    })
+    .await;
+
+    let peak_concurrent_peers = coordinator.peak_concurrent_peers();
     let catalog_entries = backing.backend.catalog_entries_count();
     let store_backed_exports = backing.backend.store_backed_exports_count();
     let cache_stats = backing.backend.nar_cache_stats();
@@ -924,8 +1258,9 @@ async fn serve_on_listener_with_backing(
     let store_dir_label = backing.store_dir_label;
     drop(backing._store_handle);
 
-    debug_assert!(requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
-    debug_assert!(u64::try_from(requests.len()).unwrap_or(u64::MAX) <= served_count);
+    debug_assert!(counters.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
+    debug_assert!(u64::try_from(counters.requests.len()).unwrap_or(u64::MAX) <= counters.served_count);
+    debug_assert!(peak_concurrent_peers <= u64::try_from(config.max_concurrent_peers).unwrap_or(u64::MAX));
     Ok(StoreDeltaServeReport {
         action: "serve".to_string(),
         transport: StoreDeltaTransport::Tcp,
@@ -937,10 +1272,12 @@ async fn serve_on_listener_with_backing(
         store_backed_exports,
         nar_cache_hits,
         nar_cache_evictions,
-        accepted_connections: served_count.saturating_add(failed_count),
-        served_requests: served_count,
-        failed_requests: failed_count,
-        requests,
+        max_concurrent_peers: Some(config.max_concurrent_peers),
+        peak_concurrent_peers: Some(peak_concurrent_peers),
+        accepted_connections: counters.served_count.saturating_add(counters.failed_count),
+        served_requests: counters.served_count,
+        failed_requests: counters.failed_count,
+        requests: counters.requests,
     })
 }
 
@@ -953,7 +1290,7 @@ struct QuicServeCounters {
 enum QuicStreamAcceptOutcome {
     Stream(QuicAlpnStream),
     ClosedCleanly,
-    Shutdown,
+    Stopped,
     Error(String),
     TimedOut,
 }
@@ -961,11 +1298,14 @@ enum QuicStreamAcceptOutcome {
 /// Serve `MPR1`/`MPD1` peer delta requests on an already-bound Ed25519-authenticated
 /// [`QuicAlpnServer`] over ALPN `/onix/mantle-delta/1`.
 ///
-/// Each accepted QUIC connection may multiplex multiple bidirectional streams sequentially or
-/// concurrently (up to `MAX_CONCURRENT_STREAMS_PER_QUIC_CONN = 8` in-flight streams per
-/// connection and `MAX_STREAMS_PER_QUIC_CONNECTION` total) until the peer closes the connection
-/// cleanly, supporting single-stream `mantle store delta pull`, sequential `--concurrency 1`,
-/// and pipelined multi-stream `mantle store delta sync`.
+/// Up to `config.max_concurrent_peers` (`1..=16`, default `4`) authenticated peer connections are
+/// served concurrently without head-of-line blocking, sharing the same bounded
+/// `VerifiedNarLruCache` and global `--max-requests` budget. Each accepted QUIC connection may
+/// multiplex multiple bidirectional streams sequentially or concurrently (up to
+/// `MAX_CONCURRENT_STREAMS_PER_QUIC_CONN = 8` in-flight streams per connection and
+/// `MAX_STREAMS_PER_QUIC_CONNECTION` total) until the peer closes the connection cleanly,
+/// supporting single-stream `mantle store delta pull`, sequential `--concurrency 1`, and
+/// pipelined multi-stream `mantle store delta sync`.
 pub async fn serve_on_quic_server(
     server: QuicAlpnServer,
     config: &StoreDeltaServeConfig,
@@ -1013,6 +1353,7 @@ async fn serve_on_quic_server_with_backing(
         store_dir = %backing.store_dir_label,
         catalog_entries = ?backing.backend.catalog_entries_count(),
         nar_cache_mb = config.nar_cache_mb,
+        max_concurrent_peers = config.max_concurrent_peers,
         max_requests = ?config.max_requests,
         max_payload_bytes = negotiator.transfer().max_payload_bytes(),
         min_savings_bps = server_min_savings_bps,
@@ -1028,44 +1369,93 @@ async fn serve_on_quic_server_with_backing(
         failed_count: 0,
         requests: Vec::with_capacity(initial_cap),
     };
+    let peer_semaphore = Arc::new(Semaphore::new(config.max_concurrent_peers));
+    let coordinator = Arc::new(ServeCoordinator::new(config.max_requests));
+    let mut peer_tasks: JoinSet<PeerServeOutcome> = JoinSet::new();
 
-    loop {
-        if has_reached_request_limit(config.max_requests, counters.served_count, counters.failed_count) {
-            break;
-        }
-        let Some(accepted) = accept_quic_connection_or_ctrl_c(&server).await else {
-            break;
+    'accept: loop {
+        let Some(permit) = acquire_peer_permit_or_stop(&peer_semaphore, &mut peer_tasks, &coordinator, &mut |joined| {
+            merge_peer_serve_outcome(joined, &mut counters)
+        })
+        .await
+        else {
+            break 'accept;
         };
-        let conn = match accepted {
-            Ok(conn) => conn,
+
+        // Pin `accept_connection` across `peer_tasks.join_next()` completions so an in-progress
+        // TLS 1.3 handshake is never cancelled when an unrelated peer finishes.
+        let accept_fut = server.accept_connection();
+        tokio::pin!(accept_fut);
+
+        let accepted_result = loop {
+            tokio::select! {
+                joined = peer_tasks.join_next(), if !peer_tasks.is_empty() => {
+                    merge_peer_serve_outcome(joined, &mut counters);
+                }
+                _ = coordinator.wait_stop() => {
+                    drop(permit);
+                    break 'accept;
+                }
+                ctrl_c_res = tokio::signal::ctrl_c() => {
+                    if let Err(err) = ctrl_c_res {
+                        tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
+                    }
+                    drop(permit);
+                    coordinator.trigger_shutdown();
+                    break 'accept;
+                }
+                accepted = &mut accept_fut => {
+                    match accepted {
+                        Some(result) => break result,
+                        None => {
+                            drop(permit);
+                            break 'accept;
+                        }
+                    }
+                }
+            }
+        };
+
+        match accepted_result {
+            Ok(conn) => {
+                if coordinator.is_stopped() {
+                    drop(permit);
+                    conn.close(0, b"max-requests");
+                    break 'accept;
+                }
+                let active_guard = coordinator.enter_peer();
+                let task_backend = Arc::clone(&backing.backend);
+                let task_coordinator = Arc::clone(&coordinator);
+                peer_tasks.spawn(async move {
+                    let _permit = permit;
+                    let _active_guard = active_guard;
+                    serve_quic_connection(conn, task_coordinator, task_backend, negotiator, server_min_savings_bps)
+                        .await
+                });
+            }
             Err(err) => {
+                drop(permit);
                 tracing::warn!(
                     target: "mantle::store_delta",
                     error = %err,
                     "QUIC peer delta handshake failed closed"
                 );
-                counters.failed_count = counters.failed_count.saturating_add(1);
-                continue;
+                if coordinator.record_failure_slot() {
+                    counters.failed_count = counters.failed_count.saturating_add(1);
+                }
             }
-        };
-
-        let shutdown_requested = serve_quic_connection(
-            &conn,
-            config.max_requests,
-            &backing.backend,
-            negotiator,
-            server_min_savings_bps,
-            &mut counters,
-        )
-        .await;
-        if shutdown_requested {
-            break;
         }
     }
+
+    drain_peer_tasks_gracefully(&mut peer_tasks, &coordinator, &mut |joined| {
+        merge_peer_serve_outcome(joined, &mut counters);
+    })
+    .await;
 
     let accepted_connections = server.accepted_connections();
     server.close().await;
 
+    let peak_concurrent_peers = coordinator.peak_concurrent_peers();
     let catalog_entries = backing.backend.catalog_entries_count();
     let store_backed_exports = backing.backend.store_backed_exports_count();
     let cache_stats = backing.backend.nar_cache_stats();
@@ -1076,6 +1466,7 @@ async fn serve_on_quic_server_with_backing(
 
     debug_assert!(counters.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
     debug_assert!(u64::try_from(counters.requests.len()).unwrap_or(u64::MAX) <= counters.served_count);
+    debug_assert!(peak_concurrent_peers <= u64::try_from(config.max_concurrent_peers).unwrap_or(u64::MAX));
     Ok(StoreDeltaServeReport {
         action: "serve".to_string(),
         transport: StoreDeltaTransport::Quic,
@@ -1087,6 +1478,8 @@ async fn serve_on_quic_server_with_backing(
         store_backed_exports,
         nar_cache_hits,
         nar_cache_evictions,
+        max_concurrent_peers: Some(config.max_concurrent_peers),
+        peak_concurrent_peers: Some(peak_concurrent_peers),
         accepted_connections,
         served_requests: counters.served_count,
         failed_requests: counters.failed_count,
@@ -1094,49 +1487,51 @@ async fn serve_on_quic_server_with_backing(
     })
 }
 
-fn has_reached_request_limit(max_requests: Option<u64>, served_count: u64, failed_count: u64) -> bool {
-    let handled_count = served_count.saturating_add(failed_count);
-    debug_assert!(handled_count >= served_count);
-    match max_requests {
-        Some(limit_count) => handled_count >= limit_count,
-        None => false,
-    }
-}
-
 async fn serve_quic_connection(
-    conn: &QuicAlpnConnection,
-    max_requests: Option<u64>,
-    backend: &Arc<StoreServeBackend>,
+    conn: QuicAlpnConnection,
+    coordinator: Arc<ServeCoordinator>,
+    backend: Arc<StoreServeBackend>,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
-    counters: &mut QuicServeCounters,
-) -> bool {
+) -> PeerServeOutcome {
     assert!(backend.has_source());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
     let peer_addr = conn.remote_addr();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_QUIC_CONN));
     let mut in_flight: JoinSet<Option<StoreDeltaServeRequestReport>> = JoinSet::new();
+    let mut counters = QuicServeCounters {
+        served_count: 0,
+        failed_count: 0,
+        requests: Vec::new(),
+    };
     let mut streams_on_conn: u64 = 0;
     let mut peer_closed = false;
 
     loop {
-        let in_flight_u64 = u64::try_from(in_flight.len()).unwrap_or(u64::MAX);
+        if coordinator.is_shutdown() {
+            conn.close(0, b"shutdown");
+            abort_and_drain_quic_tasks(&mut in_flight).await;
+            break;
+        }
+
         let reached_stream_cap = streams_on_conn >= MAX_STREAMS_PER_QUIC_CONNECTION;
-        let reached_request_cap = has_reached_request_limit(
-            max_requests,
-            counters.served_count.saturating_add(in_flight_u64),
-            counters.failed_count,
-        );
+        let reached_request_cap = coordinator.is_exhausted();
         let can_accept = !peer_closed && !reached_stream_cap && !reached_request_cap;
 
         if !can_accept && in_flight.is_empty() {
             if !peer_closed {
-                conn.wait_closed(Duration::from_secs(QUIC_SERVE_DRAIN_TIMEOUT_SECS)).await;
-                if reached_stream_cap && !reached_request_cap {
-                    conn.close(0, b"max-streams-per-conn");
+                if reached_request_cap && streams_on_conn == 0 {
+                    conn.close(0, b"max-requests");
+                } else {
+                    conn.wait_closed(Duration::from_secs(QUIC_SERVE_DRAIN_TIMEOUT_SECS)).await;
+                    if reached_request_cap {
+                        conn.close(0, b"max-requests");
+                    } else if reached_stream_cap {
+                        conn.close(0, b"max-streams-per-conn");
+                    }
                 }
             }
-            return false;
+            break;
         }
 
         let maybe_permit = if can_accept && in_flight.len() < MAX_CONCURRENT_STREAMS_PER_QUIC_CONN {
@@ -1147,17 +1542,17 @@ async fn serve_quic_connection(
 
         let Some(permit) = maybe_permit else {
             debug_assert!(!in_flight.is_empty());
-            match drain_next_quic_task_or_ctrl_c(&mut in_flight, counters).await {
+            match drain_next_quic_task_or_shutdown(&mut in_flight, &coordinator, &mut counters).await {
                 QuicTaskDrainOutcome::Continue => continue,
                 QuicTaskDrainOutcome::StreamFailed => {
                     conn.close(1, b"delta-error");
                     abort_and_drain_quic_tasks(&mut in_flight).await;
-                    return false;
+                    break;
                 }
                 QuicTaskDrainOutcome::Shutdown => {
                     conn.close(0, b"shutdown");
                     abort_and_drain_quic_tasks(&mut in_flight).await;
-                    return true;
+                    break;
                 }
             }
         };
@@ -1165,17 +1560,22 @@ async fn serve_quic_connection(
         tokio::select! {
             joined = in_flight.join_next(), if !in_flight.is_empty() => {
                 drop(permit);
-                if !record_quic_stream_outcome(joined, counters) {
+                if !record_quic_stream_outcome(joined, &mut counters) {
                     conn.close(1, b"delta-error");
                     abort_and_drain_quic_tasks(&mut in_flight).await;
-                    return false;
+                    break;
                 }
             }
-            outcome = accept_quic_stream_or_ctrl_c(conn) => {
+            outcome = accept_quic_stream_or_stop(&conn, &coordinator) => {
                 match outcome {
-                    QuicStreamAcceptOutcome::Stream(stream) => {
+                    QuicStreamAcceptOutcome::Stream(mut stream) => {
+                        if !coordinator.try_claim_slot() {
+                            drop(permit);
+                            stream.reset_send(0);
+                            continue;
+                        }
                         streams_on_conn = streams_on_conn.saturating_add(1);
-                        let task_backend = Arc::clone(backend);
+                        let task_backend = Arc::clone(&backend);
                         in_flight.spawn(async move {
                             let _permit = permit;
                             dispatch_quic_stream(
@@ -1192,11 +1592,8 @@ async fn serve_quic_connection(
                         drop(permit);
                         peer_closed = true;
                     }
-                    QuicStreamAcceptOutcome::Shutdown => {
+                    QuicStreamAcceptOutcome::Stopped => {
                         drop(permit);
-                        conn.close(0, b"shutdown");
-                        abort_and_drain_quic_tasks(&mut in_flight).await;
-                        return true;
                     }
                     QuicStreamAcceptOutcome::Error(err) => {
                         drop(permit);
@@ -1209,10 +1606,10 @@ async fn serve_quic_connection(
                         );
                         conn.close(1, b"accept-bi-error");
                         abort_and_drain_quic_tasks(&mut in_flight).await;
-                        if streams_on_conn == 0 {
+                        if streams_on_conn == 0 && coordinator.record_failure_slot() {
                             counters.failed_count = counters.failed_count.saturating_add(1);
                         }
-                        return false;
+                        break;
                     }
                     QuicStreamAcceptOutcome::TimedOut => {
                         drop(permit);
@@ -1227,14 +1624,20 @@ async fn serve_quic_connection(
                             "QUIC peer delta connection idle timed out"
                         );
                         conn.close(0, b"idle-timeout");
-                        if streams_on_conn == 0 {
+                        if streams_on_conn == 0 && coordinator.record_failure_slot() {
                             counters.failed_count = counters.failed_count.saturating_add(1);
                         }
-                        return false;
+                        break;
                     }
                 }
             }
         }
+    }
+
+    PeerServeOutcome {
+        served_count: counters.served_count,
+        failed_count: counters.failed_count,
+        requests: counters.requests,
     }
 }
 
@@ -1244,8 +1647,9 @@ enum QuicTaskDrainOutcome {
     Shutdown,
 }
 
-async fn drain_next_quic_task_or_ctrl_c(
+async fn drain_next_quic_task_or_shutdown(
     in_flight: &mut JoinSet<Option<StoreDeltaServeRequestReport>>,
+    coordinator: &ServeCoordinator,
     counters: &mut QuicServeCounters,
 ) -> QuicTaskDrainOutcome {
     assert!(!in_flight.is_empty());
@@ -1257,12 +1661,7 @@ async fn drain_next_quic_task_or_ctrl_c(
                 QuicTaskDrainOutcome::StreamFailed
             }
         }
-        ctrl_c_res = tokio::signal::ctrl_c() => {
-            if let Err(err) = ctrl_c_res {
-                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
-            }
-            QuicTaskDrainOutcome::Shutdown
-        }
+        _ = coordinator.wait_shutdown() => QuicTaskDrainOutcome::Shutdown,
     }
 }
 
@@ -1303,33 +1702,10 @@ async fn abort_and_drain_quic_tasks<T: 'static>(in_flight: &mut JoinSet<T>) {
     debug_assert!(in_flight.is_empty());
 }
 
-async fn accept_or_ctrl_c(listener: &TcpListener) -> Option<io::Result<(TcpStream, SocketAddr)>> {
-    tokio::select! {
-        accepted = listener.accept() => Some(accepted),
-        ctrl_c_res = tokio::signal::ctrl_c() => {
-            if let Err(err) = ctrl_c_res {
-                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
-            }
-            None
-        }
-    }
-}
-
-async fn accept_quic_connection_or_ctrl_c(
-    server: &QuicAlpnServer,
-) -> Option<Result<QuicAlpnConnection, crunch_rust_cache::cas_server::CasServerError>> {
-    tokio::select! {
-        accepted = server.accept_connection() => accepted,
-        ctrl_c_res = tokio::signal::ctrl_c() => {
-            if let Err(err) = ctrl_c_res {
-                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
-            }
-            None
-        }
-    }
-}
-
-async fn accept_quic_stream_or_ctrl_c(conn: &QuicAlpnConnection) -> QuicStreamAcceptOutcome {
+async fn accept_quic_stream_or_stop(
+    conn: &QuicAlpnConnection,
+    coordinator: &ServeCoordinator,
+) -> QuicStreamAcceptOutcome {
     tokio::select! {
         accepted = tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), conn.accept_bi()) => {
             match accepted {
@@ -1339,12 +1715,7 @@ async fn accept_quic_stream_or_ctrl_c(conn: &QuicAlpnConnection) -> QuicStreamAc
                 Err(_) => QuicStreamAcceptOutcome::TimedOut,
             }
         }
-        ctrl_c_res = tokio::signal::ctrl_c() => {
-            if let Err(err) = ctrl_c_res {
-                tracing::warn!(target: "mantle::store_delta", error = %err, "ctrl-c signal handler error");
-            }
-            QuicStreamAcceptOutcome::Shutdown
-        }
+        _ = coordinator.wait_stop() => QuicStreamAcceptOutcome::Stopped,
     }
 }
 
@@ -3046,6 +3417,29 @@ impl VerifiedNarLruCache {
     }
 }
 
+enum InFlightExportSlot<'a> {
+    Leader(InFlightExportGuard<'a>),
+    Follower(tokio::sync::watch::Receiver<bool>),
+}
+
+struct InFlightExportGuard<'a> {
+    backend: &'a StoreServeBackend,
+    digest: [u8; 32],
+    sender: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for InFlightExportGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = match self.backend.in_flight_exports.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&self.digest);
+        drop(guard);
+        let _ = self.sender.send(true);
+    }
+}
+
 struct StoreServeBackend {
     /// Optional read-only on-disk BLAKE3 blob directory (`--store-dir`), checked before
     /// falling back to live `StoreHandle` NAR export when combined with `--from-catalog`.
@@ -3054,6 +3448,9 @@ struct StoreServeBackend {
     catalog: Option<Arc<CatalogStoreBackend>>,
     /// Optional bounded in-memory verified-NAR LRU cache (`None` when `--nar-cache-mb 0`).
     nar_cache: Option<Mutex<VerifiedNarLruCache>>,
+    /// Per-digest single-flight coalescing table used when `nar_cache` is enabled so concurrent
+    /// peers requesting the same uncached NAR do not stampede `redb`/castore simultaneously.
+    in_flight_exports: Mutex<HashMap<[u8; 32], tokio::sync::watch::Sender<bool>>>,
 }
 
 impl StoreServeBackend {
@@ -3088,6 +3485,24 @@ impl StoreServeBackend {
             Err(poisoned) => poisoned.into_inner(),
         };
         let _ = guard.insert_verified(digest, Arc::clone(payload));
+    }
+
+    fn acquire_export_slot(&self, digest: [u8; 32]) -> Option<InFlightExportSlot<'_>> {
+        self.nar_cache.as_ref()?;
+        let mut guard = match self.in_flight_exports.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing_tx) = guard.get(&digest) {
+            return Some(InFlightExportSlot::Follower(existing_tx.subscribe()));
+        }
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        guard.insert(digest, tx.clone());
+        Some(InFlightExportSlot::Leader(InFlightExportGuard {
+            backend: self,
+            digest,
+            sender: tx,
+        }))
     }
 
     fn nar_cache_stats(&self) -> Option<VerifiedNarCacheStats> {
@@ -3199,6 +3614,12 @@ fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<Option<Catalo
             config.nar_cache_mb
         )));
     }
+    if config.max_concurrent_peers == 0 || config.max_concurrent_peers > MAX_SERVE_MAX_CONCURRENT_PEERS {
+        return Err(RunError::Internal(format!(
+            "--max-concurrent-peers must be within 1..={MAX_SERVE_MAX_CONCURRENT_PEERS}, got {}",
+            config.max_concurrent_peers
+        )));
+    }
     if let Some(min_savings_bps) = config.min_savings_bps {
         validate_min_savings_bps(min_savings_bps)?;
     }
@@ -3206,6 +3627,7 @@ fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<Option<Catalo
     debug_assert!(config.store_dir.is_some() || config.from_catalog.is_some());
     debug_assert!(config.max_requests != Some(0));
     debug_assert!(config.nar_cache_mb <= MAX_SERVE_NAR_CACHE_MB);
+    debug_assert!((1..=MAX_SERVE_MAX_CONCURRENT_PEERS).contains(&config.max_concurrent_peers));
     Ok(expected_system)
 }
 
@@ -3226,6 +3648,7 @@ async fn prepare_serve_backing(
                 store_dir: Some(store_dir),
                 catalog: None,
                 nar_cache,
+                in_flight_exports: Mutex::new(HashMap::new()),
             }),
             store_dir_label,
         });
@@ -3289,6 +3712,7 @@ async fn prepare_serve_backing(
             store_dir: config.store_dir.clone(),
             catalog: Some(catalog_backend),
             nar_cache,
+            in_flight_exports: Mutex::new(HashMap::new()),
         }),
         store_dir_label,
     })
@@ -3544,6 +3968,21 @@ fn store_dir_has_blob_file(store_dir: &Path, digest: &[u8; 32]) -> bool {
         || store_dir.join("objects").join(&hex_digest[..2]).join(&hex_digest).is_file()
 }
 
+fn check_cached_blob_bounds(
+    cached: Arc<Vec<u8>>,
+    target_digest: &[u8; 32],
+    max_payload_bytes: u64,
+) -> Result<Arc<Vec<u8>>, RunError> {
+    let cached_len = u64::try_from(cached.len()).unwrap_or(u64::MAX);
+    if cached_len > max_payload_bytes {
+        return Err(RunError::Internal(format!(
+            "cached blob {} exceeds configured --max-payload-bytes bound ({cached_len} > {max_payload_bytes} bytes)",
+            encode_digest_hex(target_digest)
+        )));
+    }
+    Ok(cached)
+}
+
 async fn resolve_serve_target_blob(
     backend: &StoreServeBackend,
     target_digest: &[u8; 32],
@@ -3553,21 +3992,50 @@ async fn resolve_serve_target_blob(
     let catalog_entry = backend.catalog.as_deref().and_then(|catalog| catalog.entries.get(target_digest));
     let is_authorized = catalog_entry.is_some()
         || backend.store_dir.as_deref().is_some_and(|dir| store_dir_has_blob_file(dir, target_digest));
-    if is_authorized && let Some(cached) = backend.get_cached_nar(target_digest) {
-        let cached_len = u64::try_from(cached.len()).unwrap_or(u64::MAX);
-        if cached_len > max_payload_bytes {
+    if !is_authorized {
+        if backend.catalog.is_some() {
             return Err(RunError::Internal(format!(
-                "cached blob {} exceeds configured --max-payload-bytes bound ({cached_len} > {max_payload_bytes} bytes)",
+                "requested target blob {} not found in serve catalog",
                 encode_digest_hex(target_digest)
             )));
         }
-        return Ok(cached);
+        let store_dir_display =
+            backend.store_dir.as_deref().map_or_else(|| "<none>".to_string(), |dir| dir.display().to_string());
+        return Err(RunError::Internal(format!(
+            "requested target blob {} not found in store directory {}",
+            encode_digest_hex(target_digest),
+            store_dir_display,
+        )));
     }
+
+    if let Some(cached) = backend.get_cached_nar(target_digest) {
+        return check_cached_blob_bounds(cached, target_digest, max_payload_bytes);
+    }
+
+    let export_guard = match backend.acquire_export_slot(*target_digest) {
+        Some(InFlightExportSlot::Follower(mut rx)) => {
+            let _ = rx.wait_for(|done| *done).await;
+            if let Some(cached) = backend.get_cached_nar(target_digest) {
+                return check_cached_blob_bounds(cached, target_digest, max_payload_bytes);
+            }
+            None
+        }
+        Some(InFlightExportSlot::Leader(guard)) => {
+            if let Some(cached) = backend.get_cached_nar(target_digest) {
+                drop(guard);
+                return check_cached_blob_bounds(cached, target_digest, max_payload_bytes);
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+
     if let Some(store_dir) = backend.store_dir.as_deref()
         && let Some(bytes) = read_store_dir_blob(store_dir, target_digest, max_payload_bytes)?
     {
         let payload = Arc::new(bytes);
         backend.insert_verified_nar(*target_digest, &payload);
+        drop(export_guard);
         return Ok(payload);
     }
     if let Some(catalog) = backend.catalog.as_deref() {
@@ -3580,6 +4048,7 @@ async fn resolve_serve_target_blob(
         let bytes = export_verified_catalog_store_nar(catalog, target_digest, entry, max_payload_bytes).await?;
         let payload = Arc::new(bytes);
         backend.insert_verified_nar(*target_digest, &payload);
+        drop(export_guard);
         return Ok(payload);
     }
     let store_dir_display =
@@ -4008,6 +4477,12 @@ pub fn render_serve_report(report: &StoreDeltaServeReport, is_json_output: bool)
         }
         if let Some(nar_cache_evictions) = report.nar_cache_evictions {
             let _ = write!(out, " nar_cache_evictions={nar_cache_evictions}");
+        }
+        if let Some(max_concurrent_peers) = report.max_concurrent_peers {
+            let _ = write!(out, " max_concurrent_peers={max_concurrent_peers}");
+        }
+        if let Some(peak_concurrent_peers) = report.peak_concurrent_peers {
+            let _ = write!(out, " peak_concurrent_peers={peak_concurrent_peers}");
         }
         out.push('\n');
         for req in &report.requests {
@@ -4918,6 +5393,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -5009,6 +5485,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -5073,6 +5550,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -5269,6 +5747,7 @@ mod tests {
                             max_payload_bytes,
                             min_savings_bps,
                             nar_cache_mb,
+                            max_concurrent_peers,
                         },
                 },
         } = serve_args.command
@@ -5299,6 +5778,7 @@ mod tests {
             max_payload_bytes,
             min_savings_bps,
             nar_cache_mb,
+            max_concurrent_peers,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -5465,6 +5945,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -5576,6 +6057,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -5664,6 +6146,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         })
         .await
         .expect_err("--secret-key-file must fail closed on --transport tcp");
@@ -5820,6 +6303,7 @@ mod tests {
                             max_payload_bytes,
                             min_savings_bps,
                             nar_cache_mb,
+                            max_concurrent_peers,
                         },
                 },
         } = serve_args.command
@@ -5843,6 +6327,7 @@ mod tests {
             max_payload_bytes,
             min_savings_bps,
             nar_cache_mb,
+            max_concurrent_peers,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -6000,6 +6485,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -6242,6 +6728,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -6545,6 +7032,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -6767,6 +7255,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -7346,6 +7835,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -7549,6 +8039,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -8232,6 +8723,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task1 = tokio::spawn(async move { serve_on_quic_server(quic_server1, &serve_cfg1).await });
 
@@ -8339,6 +8831,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task2 = tokio::spawn(async move { serve_on_quic_server(quic_server2, &serve_cfg2).await });
 
@@ -8386,6 +8879,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task3 = tokio::spawn(async move { serve_on_quic_server(quic_server3, &serve_cfg3).await });
         let report3 = execute_sync(&StoreDeltaSyncConfig {
@@ -8484,6 +8978,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task1 = tokio::spawn(async move { serve_on_quic_server(quic_server1, &serve_cfg1).await });
 
@@ -8546,6 +9041,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task2 = tokio::spawn(async move { serve_on_quic_server(quic_server2, &serve_cfg2).await });
 
@@ -8765,6 +9261,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         })
         .await
         .expect_err("execute_serve without store_target must fail closed for --from-catalog");
@@ -8891,6 +9388,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_target_clone = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -9016,6 +9514,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let hybrid_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(hybrid_server, &hybrid_cfg, Some(&server_target)).await
@@ -9145,6 +9644,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_target_clone = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -9237,6 +9737,7 @@ mod tests {
             max_payload_bytes: Some(16), // smaller than good_nar!
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let capped_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(capped_server, &capped_cfg, Some(&server_target)).await
@@ -9564,6 +10065,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_target_clone = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -9691,6 +10193,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_task2 = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(quic_server2, &serve_cfg2, Some(&server_target)).await
@@ -9885,6 +10388,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let srv_clone = server_target.clone();
         let prec_task = tokio::spawn(async move {
@@ -9978,6 +10482,7 @@ mod tests {
             max_payload_bytes: Some(64 * 1024),
             min_savings_bps: None,
             nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let fb_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(fb_server, &fb_serve_cfg, Some(&server_target)).await
@@ -10189,6 +10694,7 @@ mod tests {
                 max_payload_bytes: None,
                 min_savings_bps: None,
                 nar_cache_mb: parsed_mb,
+                max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
             };
             validate_serve_config(&cfg).expect("valid --nar-cache-mb must pass validation");
         }
@@ -10207,6 +10713,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: MAX_SERVE_NAR_CACHE_MB + 1,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         })
         .await
         .expect_err("--nar-cache-mb 4097 must fail closed before binding socket");
@@ -10310,6 +10817,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: 64,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_target_a = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -10386,6 +10894,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: 64,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let server_target_b = server_target.clone();
         let delta_task = tokio::spawn(async move {
@@ -10460,6 +10969,7 @@ mod tests {
             max_payload_bytes: None,
             min_savings_bps: None,
             nar_cache_mb: 0,
+            max_concurrent_peers: DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
         };
         let uncached_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(uncached_server, &uncached_cfg, Some(&server_target)).await
@@ -10513,5 +11023,484 @@ mod tests {
         let uncached_human = render_serve_report(&uncached_report, false).expect("render uncached human");
         assert!(!uncached_human.contains("nar_cache_hits="), "{uncached_human}");
         assert!(!uncached_human.contains("nar_cache_evictions="), "{uncached_human}");
+    }
+
+    #[tokio::test]
+    async fn store_delta_serve_max_concurrent_peers_cli_parsing_and_fail_closed_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("blobs");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+
+        // 1. Default `--max-concurrent-peers` is DEFAULT_SERVE_MAX_CONCURRENT_PEERS (4).
+        let default_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--store-dir",
+            store_dir.to_str().expect("utf8 store_dir"),
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Serve {
+                            max_concurrent_peers, ..
+                        },
+                },
+        } = default_args.command
+        else {
+            panic!("expected StoreDeltaAction::Serve");
+        };
+        assert_eq!(max_concurrent_peers, DEFAULT_SERVE_MAX_CONCURRENT_PEERS);
+        assert_eq!(max_concurrent_peers, 4);
+
+        // 2. Explicit `1` and `16` parse cleanly and pass serve config validation.
+        for valid_peers in [1usize, MAX_SERVE_MAX_CONCURRENT_PEERS] {
+            let peers_str = valid_peers.to_string();
+            let parsed = parse_cli(&[
+                "mantle",
+                "store",
+                "delta",
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--store-dir",
+                store_dir.to_str().expect("utf8 store_dir"),
+                "--max-concurrent-peers",
+                &peers_str,
+            ]);
+            let crate::Command::Store {
+                action:
+                    crate::StoreAction::Delta {
+                        action:
+                            StoreDeltaAction::Serve {
+                                max_concurrent_peers: parsed_peers,
+                                ..
+                            },
+                    },
+            } = parsed.command
+            else {
+                panic!("expected StoreDeltaAction::Serve");
+            };
+            assert_eq!(parsed_peers, valid_peers);
+
+            let cfg = StoreDeltaServeConfig {
+                listen: "127.0.0.1:0".to_string(),
+                store_dir: Some(store_dir.clone()),
+                from_catalog: None,
+                system: None,
+                transport: StoreDeltaTransport::Quic,
+                secret_key_file: None,
+                max_requests: Some(1),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+                max_concurrent_peers: parsed_peers,
+            };
+            validate_serve_config(&cfg).expect("valid --max-concurrent-peers must pass validation");
+        }
+
+        // 3. `0` and `17` (> MAX_SERVE_MAX_CONCURRENT_PEERS) fail closed BEFORE binding any socket or
+        //    opening StoreHandle.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied port");
+        let occupied_addr = occupied.local_addr().expect("occupied local addr").to_string();
+        let bogus_state = dir.path().join("not-a-store-file");
+        fs::write(&bogus_state, b"blocker").expect("write store blocker");
+        let bogus_target = StoreImportTarget {
+            output_dir: dir.path().join("bogus-out"),
+            state_dir: bogus_state,
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+
+        for invalid_peers in [0usize, MAX_SERVE_MAX_CONCURRENT_PEERS + 1] {
+            let err = execute_serve_with_store_target(
+                &StoreDeltaServeConfig {
+                    listen: occupied_addr.clone(),
+                    store_dir: Some(store_dir.clone()),
+                    from_catalog: None,
+                    system: None,
+                    transport: StoreDeltaTransport::Tcp,
+                    secret_key_file: None,
+                    max_requests: Some(1),
+                    max_payload_bytes: None,
+                    min_savings_bps: None,
+                    nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
+                    max_concurrent_peers: invalid_peers,
+                },
+                Some(&bogus_target),
+            )
+            .await
+            .expect_err("out-of-range --max-concurrent-peers must fail closed before binding socket");
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("--max-concurrent-peers must be within 1..=16"),
+                "expected max-concurrent-peers bound error before socket bind, got: {err_msg}"
+            );
+            assert!(!err_msg.contains("binding store delta"), "{err_msg}");
+            assert!(!err_msg.contains("opening store"), "{err_msg}");
+        }
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_serve_concurrent_multi_peer_shared_nar_lru_cache_e2e() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let server_target = StoreImportTarget {
+            output_dir: dir.path().join("server-mantle-store"),
+            state_dir: dir.path().join("server-mantle-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+
+        let pkga_sp = StorePath::<String>::from_name_and_digest_fixed("peer-pkga-1.0", [0xa1; 20]).expect("pkga sp");
+        let pkgb_sp = StorePath::<String>::from_name_and_digest_fixed("peer-pkgb-1.0", [0xa2; 20]).expect("pkgb sp");
+        let pkgc_sp = StorePath::<String>::from_name_and_digest_fixed("peer-pkgc-1.0", [0xa3; 20]).expect("pkgc sp");
+
+        let pkga_payload = deterministic_binary(256 * 1024, 0x4801_0000_0000_0001);
+        let pkgb_payload = deterministic_binary(320 * 1024, 0x4801_0000_0000_0002);
+        let pkgc_payload = deterministic_binary(192 * 1024, 0x4801_0000_0000_0003);
+
+        let (pkga_nar, _pkga_sha, pkga_sri, pkga_b3) =
+            build_real_catalog_nar_bytes(&[("pkga.bin", &pkga_payload, true)]).await;
+        let (pkgb_nar, _pkgb_sha, pkgb_sri, pkgb_b3) =
+            build_real_catalog_nar_bytes(&[("pkgb.bin", &pkgb_payload, false)]).await;
+        let (pkgc_nar, _pkgc_sha, pkgc_sri, pkgc_b3) =
+            build_real_catalog_nar_bytes(&[("pkgc.bin", &pkgc_payload, false)]).await;
+
+        populate_mantle_store_nars(&server_target, &dir.path().join("seed-staging"), &[
+            (&pkga_sp, &pkga_nar, &pkga_b3, &pkga_sri),
+            (&pkgb_sp, &pkgb_nar, &pkgb_b3, &pkgb_sri),
+            (&pkgc_sp, &pkgc_nar, &pkgc_b3, &pkgc_sri),
+        ])
+        .await;
+
+        let mut packages = BTreeMap::new();
+        packages.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkga_sp.to_absolute_path(),
+            blake3: pkga_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkga_sri.clone()),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgb_sp.to_absolute_path(),
+            blake3: pkgb_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgb_sri.clone()),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgc_sp.to_absolute_path(),
+            blake3: pkgc_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgc_sri.clone()),
+            outputs: Vec::new(),
+        });
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("concurrent-peers.catalog.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog")).expect("write catalog");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind concurrent QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(9),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: 64,
+            max_concurrent_peers: 4,
+        };
+        let server_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(quic_server, &serve_cfg, Some(&server_target)).await
+        });
+
+        let make_client_env = |name: &str| {
+            let sync_out = dir.path().join(format!("{name}-nars"));
+            fs::create_dir_all(&sync_out).expect("create client sync out dir");
+            let dest_target = StoreImportTarget {
+                output_dir: dir.path().join(format!("{name}-mantle-store")),
+                state_dir: dir.path().join(format!("{name}-mantle-state")),
+                backend: crunch_store::StoreBackend::Snix,
+                store_dir: "/nix/store".to_string(),
+                base_state_dirs: Vec::new(),
+                source_admission: None,
+            };
+            let cfg = StoreDeltaSyncConfig {
+                addr: addr.clone(),
+                manifest: None,
+                from_catalog: Some(catalog_path.clone()),
+                output_dir: Some(sync_out.clone()),
+                basis_dir: None,
+                basis_from_store: false,
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(endpoint_id_hex.clone()),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: true,
+            };
+            (cfg, dest_target, sync_out)
+        };
+
+        let (cfg1, target1, out1) = make_client_env("aspen1");
+        let (cfg2, target2, out2) = make_client_env("aspen2");
+        let (cfg3, target3, out3) = make_client_env("britton-mac-pro");
+
+        let (res1, res2, res3) = tokio::join!(
+            execute_sync_with_store_import(&cfg1, Some(&target1)),
+            execute_sync_with_store_import(&cfg2, Some(&target2)),
+            execute_sync_with_store_import(&cfg3, Some(&target3)),
+        );
+
+        for (label, res, dest_target, sync_out) in [
+            ("aspen1", res1, &target1, &out1),
+            ("aspen2", res2, &target2, &out2),
+            ("britton-mac-pro", res3, &target3, &out3),
+        ] {
+            let sync_report = res.unwrap_or_else(|err| panic!("concurrent client {label} must succeed: {err}"));
+            assert_eq!(sync_report.handshake_count, 1, "{label} must use single QUIC handshake");
+            assert_eq!(sync_report.total_objects, 3, "{label} total_objects");
+            let import_rep = sync_report.store_import.as_ref().expect("store_import report");
+            assert_eq!(import_rep.imported_count, 3, "{label} imported_count");
+            assert_eq!(import_rep.skipped_already_present_count, 0);
+
+            // Verify synced NAR files and materialized store trees are bit-identical.
+            assert_eq!(fs::read(sync_out.join(pkga_sp.to_string())).expect("pkga nar"), pkga_nar);
+            assert_eq!(fs::read(sync_out.join(pkgb_sp.to_string())).expect("pkgb nar"), pkgb_nar);
+            assert_eq!(fs::read(sync_out.join(pkgc_sp.to_string())).expect("pkgc nar"), pkgc_nar);
+            assert_eq!(
+                fs::read(dest_target.output_dir.join(pkga_sp.to_string()).join("pkga.bin")).expect("pkga tree"),
+                pkga_payload
+            );
+            assert_eq!(
+                fs::read(dest_target.output_dir.join(pkgb_sp.to_string()).join("pkgb.bin")).expect("pkgb tree"),
+                pkgb_payload
+            );
+            assert_eq!(
+                fs::read(dest_target.output_dir.join(pkgc_sp.to_string()).join("pkgc.bin")).expect("pkgc tree"),
+                pkgc_payload
+            );
+        }
+
+        let serve_report = server_task
+            .await
+            .expect("join concurrent QUIC server")
+            .expect("concurrent QUIC server must exit cleanly after 9 requests");
+        assert_eq!(serve_report.accepted_connections, 3);
+        assert_eq!(serve_report.served_requests, 9);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(serve_report.requests.len(), 9);
+        assert_eq!(serve_report.max_concurrent_peers, Some(4));
+        let peak = serve_report.peak_concurrent_peers.expect("peak_concurrent_peers must be reported");
+        assert!((2..=4).contains(&peak), "expected peak_concurrent_peers in 2..=4, got {peak}");
+        let exports = serve_report.store_backed_exports.expect("store_backed_exports must be reported");
+        assert!((3..=9).contains(&exports), "expected store_backed_exports in 3..=9, got {exports}");
+        let hits = serve_report.nar_cache_hits.expect("nar_cache_hits must be reported");
+        assert!(hits >= 3, "expected concurrent RAM LRU reuse (nar_cache_hits >= 3), got {hits}");
+
+        let serve_json: serde_json::Value =
+            serde_json::from_str(&render_serve_report(&serve_report, true).expect("render serve JSON"))
+                .expect("parse serve JSON");
+        assert_eq!(serve_json["max_concurrent_peers"], 4);
+        assert_eq!(serve_json["peak_concurrent_peers"], peak);
+        let serve_human = render_serve_report(&serve_report, false).expect("render serve human");
+        assert!(serve_human.contains("max_concurrent_peers=4"), "{serve_human}");
+        assert!(serve_human.contains(&format!("peak_concurrent_peers={peak}")), "{serve_human}");
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_and_tcp_slow_peer_does_not_block_concurrent_peers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("blobs");
+        fs::create_dir_all(&store_dir).expect("create blobs dir");
+
+        let payload_a = deterministic_binary(64 * 1024, 0x4802_0000_0000_0001);
+        let payload_b = deterministic_binary(64 * 1024, 0x4802_0000_0000_0002);
+        let digest_a = write_store_blob(&store_dir, &payload_a);
+        let digest_b = write_store_blob(&store_dir, &payload_b);
+
+        // Part A: QUIC `--max-concurrent-peers 2 --max-requests 3`.
+        // Hold Peer #1 open idle while Peer #2 completes a 2-object sync AND Peer #3 completes a
+        // 1-object pull, proving zero head-of-line blocking AND bounded permit reuse (`peak == 2`).
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind slow-peer QUIC server");
+        let quic_addr = quic_server.local_addr();
+        let quic_addr_str = quic_addr.to_string();
+        let quic_ep_id = quic_server.endpoint_id();
+        let quic_ep_hex = quic_server.endpoint_id_hex();
+
+        let quic_cfg = StoreDeltaServeConfig {
+            listen: quic_addr_str.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: 64,
+            max_concurrent_peers: 2,
+        };
+        let quic_server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &quic_cfg).await });
+
+        // Open Peer #1 and keep it completely idle (no streams opened, not closed yet).
+        let slow_quic_peer = connect_quic_alpn_session(quic_addr, quic_ep_id, IROH_DELTA_ALPN)
+            .await
+            .expect("slow QUIC peer handshake must succeed");
+
+        let peer2_manifest = dir.path().join("peer2-manifest.json");
+        let peer2_out_a = dir.path().join("peer2/a.bin");
+        let peer2_out_b = dir.path().join("peer2/b.bin");
+        let manifest_entries = vec![
+            StoreDeltaSyncManifestEntry {
+                object_id: digest_a.clone(),
+                basis: None,
+                output: peer2_out_a.clone(),
+            },
+            StoreDeltaSyncManifestEntry {
+                object_id: digest_b.clone(),
+                basis: None,
+                output: peer2_out_b.clone(),
+            },
+        ];
+        fs::write(&peer2_manifest, serde_json::to_vec(&manifest_entries).expect("encode manifest"))
+            .expect("write manifest");
+
+        let started = std::time::Instant::now();
+        let peer2_report = execute_sync(&StoreDeltaSyncConfig {
+            addr: quic_addr_str.clone(),
+            manifest: Some(peer2_manifest),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            basis_from_store: false,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(quic_ep_hex.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: 2,
+            import_store: false,
+        })
+        .await
+        .expect("Peer #2 QUIC sync must complete cleanly while Peer #1 is held open idle");
+        assert_eq!(peer2_report.total_objects, 2);
+        assert_eq!(fs::read(&peer2_out_a).expect("read peer2 a"), payload_a);
+        assert_eq!(fs::read(&peer2_out_b).expect("read peer2 b"), payload_b);
+
+        // Peer #3 reuses permit #2 while Peer #1 is STILL held open idle.
+        let peer3_out_a = dir.path().join("peer3/a.bin");
+        let peer3_report = execute_pull(&StoreDeltaPullConfig {
+            from: quic_addr_str,
+            target_digest: digest_a.clone(),
+            output: peer3_out_a.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(quic_ep_hex),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("Peer #3 QUIC pull must complete cleanly while Peer #1 is still held open idle");
+        assert_eq!(peer3_report.target_blake3, digest_a);
+        assert_eq!(fs::read(&peer3_out_a).expect("read peer3 a"), payload_a);
+
+        // Both Peer #2 and Peer #3 finished far faster than PEER_DELTA_IO_TIMEOUT_SECS (30s) while
+        // Peer #1 was still connected!
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "concurrent peers must not be blocked by idle Peer #1 (elapsed {:?})",
+            started.elapsed()
+        );
+
+        slow_quic_peer.close_gracefully(0, b"slow-peer-done").await;
+
+        let quic_report = quic_server_task
+            .await
+            .expect("join QUIC slow-peer server")
+            .expect("QUIC slow-peer server must exit cleanly");
+        assert_eq!(quic_report.accepted_connections, 3);
+        assert_eq!(quic_report.served_requests, 3);
+        assert_eq!(quic_report.failed_requests, 0);
+        assert_eq!(quic_report.max_concurrent_peers, Some(2));
+        assert_eq!(quic_report.peak_concurrent_peers, Some(2));
+
+        // Part B: TCP `--max-concurrent-peers 2 --max-requests 2`.
+        // Hold idle TCP Peer #1 open while TCP Peer #2 completes a full pull without blocking.
+        let tcp_listener = bind_delta_listener("127.0.0.1:0").await.expect("bind slow-peer TCP listener");
+        let tcp_addr = tcp_listener.local_addr().expect("tcp local addr").to_string();
+        let tcp_cfg = StoreDeltaServeConfig {
+            listen: tcp_addr.clone(),
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
+            transport: StoreDeltaTransport::Tcp,
+            secret_key_file: None,
+            max_requests: Some(2),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: 64,
+            max_concurrent_peers: 2,
+        };
+        let tcp_server_task = tokio::spawn(async move { serve_on_listener(tcp_listener, &tcp_cfg).await });
+
+        let slow_tcp_peer = TcpStream::connect(&tcp_addr).await.expect("connect idle slow TCP peer");
+        let tcp_started = std::time::Instant::now();
+        let tcp_out_b = dir.path().join("tcp-peer2/b.bin");
+        let tcp_pull = execute_pull(&StoreDeltaPullConfig {
+            from: tcp_addr,
+            target_digest: digest_b.clone(),
+            output: tcp_out_b.clone(),
+            transport: StoreDeltaTransport::Tcp,
+            endpoint_id: None,
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("TCP Peer #2 must complete cleanly while TCP Peer #1 is held open idle");
+        assert_eq!(tcp_pull.target_blake3, digest_b);
+        assert_eq!(fs::read(&tcp_out_b).expect("read tcp peer2 b"), payload_b);
+        assert!(
+            tcp_started.elapsed() < Duration::from_secs(10),
+            "TCP Peer #2 must not be head-of-line blocked by idle TCP Peer #1 (elapsed {:?})",
+            tcp_started.elapsed()
+        );
+        drop(slow_tcp_peer);
+
+        let tcp_report = tcp_server_task
+            .await
+            .expect("join TCP slow-peer server")
+            .expect("TCP slow-peer server must exit cleanly");
+        assert_eq!(tcp_report.accepted_connections, 2);
+        assert_eq!(tcp_report.served_requests, 1);
+        assert_eq!(tcp_report.failed_requests, 1);
+        assert_eq!(tcp_report.max_concurrent_peers, Some(2));
+        assert_eq!(tcp_report.peak_concurrent_peers, Some(2));
     }
 }
