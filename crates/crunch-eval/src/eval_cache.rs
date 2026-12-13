@@ -541,18 +541,64 @@ fn eval_selected_roots_expr(entry: &Path, import_paths: &[OsString], roots: &[St
     default_backend().eval(request)
 }
 
+/// Evaluate `entry` and serialize the reduced Nickel value to canonical JSON,
+/// preserving Nickel 1.18 enum variants with payloads.
+pub fn evaluate_to_canonical_json(entry: &Path, import_paths: &[OsString]) -> Result<String, Error> {
+    assert!(!entry.as_os_str().is_empty(), "entry path must not be empty");
+    let expr = evaluate(entry, import_paths)?;
+    expr_to_canonical_json(&expr)
+}
+
+/// Evaluate a projected attribute path (`attr_segments`) from `entry` lazily
+/// and serialize the reduced value to canonical JSON.
+pub fn evaluate_attr_to_canonical_json(
+    entry: &Path,
+    import_paths: &[OsString],
+    attr_segments: &[String],
+) -> Result<String, Error> {
+    assert!(!entry.as_os_str().is_empty(), "entry path must not be empty");
+    if attr_segments.is_empty() {
+        return Err(boundary("attribute projection path must contain at least one segment"));
+    }
+    for segment in attr_segments {
+        if segment.is_empty() {
+            return Err(boundary("attribute projection path segment must not be empty"));
+        }
+    }
+
+    let source = std::fs::read_to_string(entry)?;
+    let mut projection = String::with_capacity(source.len().saturating_add(64));
+    projection.push_str("(\n");
+    projection.push_str(&source);
+    projection.push_str("\n)");
+    for segment in attr_segments {
+        let quoted = nickel_lang_core::pretty::ident_quoted(segment.as_str());
+        projection.push('.');
+        projection.push_str(&quoted);
+    }
+    debug_assert!(!projection.is_empty(), "attribute projection source must not be empty");
+
+    let request = EvalRequest {
+        source: &projection,
+        import_paths: import_paths_for_file(entry, import_paths),
+        source_name: entry.display().to_string(),
+    };
+    let expr = default_backend().eval(request)?;
+    expr_to_canonical_json(&expr)
+}
+
 /// Serialize a deeply evaluated Nickel [`Expr`] to deterministic JSON.
 ///
 /// Unlike Nickel's built-in `Context::expr_to_json`, this preserves Nickel 1.18
 /// enum variants with payloads (`'Drv dep`, `'Output { ... }`, `'Url { ... }`)
 /// using externally-tagged single-key JSON objects (`{"Drv": ...}`), matching
 /// `crunch-glue`'s ADT deserializer.
-fn expr_to_canonical_json(expr: &Expr) -> Result<String, Error> {
+pub fn expr_to_canonical_json(expr: &Expr) -> Result<String, Error> {
     let value = expr_to_json_value(expr)?;
     serde_json::to_string(&value).map_err(|err| Error::Serde(err.to_string()))
 }
 
-fn expr_to_json_value(root: &Expr) -> Result<serde_json::Value, Error> {
+pub(crate) fn expr_to_json_value(root: &Expr) -> Result<serde_json::Value, Error> {
     let mut stack: Vec<JsonFrame> = Vec::with_capacity(MAX_JSON_EXPORT_DEPTH);
     let mut current = root.clone();
 
@@ -1158,5 +1204,30 @@ mod tests {
         assert_eq!(cached_drv_path, uncached_drv_path);
         assert_eq!(cached_nix_drv, uncached_nix_drv);
         assert_eq!(cached_nix_drv.input_derivations.len(), 3);
+    }
+
+    #[test]
+    fn evaluate_attr_to_canonical_json_projects_lazily_and_rejects_empty_segments() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let main = src_dir.path().join("attrs.ncl");
+        std::fs::write(
+            &main,
+            r#"{
+              nested = { answer = 42, label = "ok" },
+              broken = std.fail_with "unselected field must remain lazy",
+            }"#,
+        )
+        .unwrap();
+
+        let answer =
+            evaluate_attr_to_canonical_json(&main, &[], &["nested".to_string(), "answer".to_string()]).unwrap();
+        assert_eq!(answer, "42");
+
+        let nested = evaluate_attr_to_canonical_json(&main, &[], &["nested".to_string()]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&nested).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "answer": 42, "label": "ok" }));
+
+        assert!(evaluate_attr_to_canonical_json(&main, &[], &[]).is_err());
+        assert!(evaluate_attr_to_canonical_json(&main, &[], &[String::new()]).is_err());
     }
 }

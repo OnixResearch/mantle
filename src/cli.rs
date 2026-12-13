@@ -28,6 +28,7 @@ use crate::catalog_cmd;
 use crate::child_exec;
 use crate::command_input;
 use crate::elf_dynamic_fixup_shell;
+use crate::eval_daemon_cmd;
 use crate::evaluation_cmd;
 use crate::evaluator_budget;
 use crate::expression_scratch;
@@ -765,6 +766,9 @@ pub(crate) enum Command {
         #[arg(long = "eval-cache-dir", conflicts_with = "budget_policy")]
         eval_cache_dir: Option<PathBuf>,
     },
+
+    /// Persistent loopback incremental Nickel 1.18 evaluation daemon (`serve` / `query`).
+    EvalDaemon(eval_daemon_cmd::EvalDaemonArgs),
 
     /// Internal owned evaluator worker
     #[command(hide = true)]
@@ -4041,7 +4045,7 @@ fn enforce_portable_command_admission(
     platform: mantle_portable_client_core::PlatformFamily,
     command: &Command,
 ) -> Result<(), RunError> {
-    if matches!(command, Command::Catalog(_)) {
+    if matches!(command, Command::Catalog(_) | Command::EvalDaemon(_)) {
         return Ok(());
     }
     let root = command_root(command);
@@ -4108,6 +4112,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Mantlepkgs { .. } => "mantlepkgs",
         Command::Catalog(_) => "catalog",
         Command::Eval { .. } => "eval",
+        Command::EvalDaemon(_) => "eval-daemon",
         Command::EvaluatorWorker => "__evaluator-worker",
         Command::EvaluatorWorkerFixture { .. } => "__evaluator-worker-fixture",
         Command::Export { .. } => "export",
@@ -4193,6 +4198,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
     let family = match &args.command {
         Command::OperatorContract { .. } => CommandFamily::Planning,
         Command::Catalog(_) => CommandFamily::Planning,
+        Command::EvalDaemon(_) => CommandFamily::Evaluation,
         Command::EvaluatorWorker | Command::EvaluatorWorkerFixture { .. } => CommandFamily::Evaluation,
         Command::RemoteSecretWorker { .. } => CommandFamily::RemoteExecution,
         Command::BootstrapPin { .. } => CommandFamily::Bootstrap,
@@ -4278,6 +4284,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Mantlepkgs { .. } => "mantlepkgs",
         Command::Catalog(catalog_args) => catalog_cmd::command_label(catalog_args),
         Command::Eval { .. } => "eval",
+        Command::EvalDaemon(eval_daemon_args) => eval_daemon_cmd::command_label(eval_daemon_args),
         Command::EvaluatorWorker => "evaluator-worker",
         Command::EvaluatorWorkerFixture { .. } => "evaluator-worker-fixture",
         Command::Export { .. } => "export",
@@ -5066,6 +5073,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Import { action } => run_import_command(ctx, action.clone()),
         Command::Test { request } => test_cli::run(request, ctx),
         Command::Catalog(catalog_args) => catalog_cmd::run(catalog_args, &ctx.store),
+        Command::EvalDaemon(eval_daemon_args) => eval_daemon_cmd::run(eval_daemon_args, ctx.json),
         Command::Profile { request } => profile_cli::run(request, crunch_store::StoreConfig {
             source_admission: ctx.store_source_admission(),
             ..crunch_store::StoreConfig::new(
@@ -13880,5 +13888,64 @@ mod eval_cache_cli_tests {
         ])
         .expect_err("--eval-cache-dir and --budget-policy must conflict at CLI parse time");
         assert!(err.to_string().contains("--eval-cache-dir"));
+    }
+
+    #[test]
+    fn eval_daemon_serve_parses_defaults_and_overrides() {
+        let args = parse_eval_args(&[
+            "mantle",
+            "eval-daemon",
+            "serve",
+            "--listen",
+            "127.0.0.1:41234",
+            "--max-requests",
+            "10",
+            "--max-sessions",
+            "64",
+            "--json",
+        ])
+        .expect("eval-daemon serve must parse");
+        assert!(args.json);
+        match args.command {
+            Command::EvalDaemon(daemon_args) => match daemon_args.action {
+                eval_daemon_cmd::EvalDaemonAction::Serve(serve) => {
+                    assert_eq!(serve.listen, "127.0.0.1:41234".parse().expect("addr"));
+                    assert!(!serve.allow_non_loopback);
+                    assert_eq!(serve.max_requests, Some(10));
+                    assert_eq!(serve.max_sessions, 64);
+                }
+                other => panic!("expected EvalDaemonAction::Serve, got {other:?}"),
+            },
+            other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_daemon_query_parses_server_file_attr_and_format() {
+        let args = parse_eval_args(&[
+            "mantle",
+            "eval-daemon",
+            "query",
+            "--server",
+            "127.0.0.1:41234",
+            "--attr",
+            "packages.hello",
+            "--format",
+            "json",
+            "entry.ncl",
+        ])
+        .expect("eval-daemon query must parse");
+        match args.command {
+            Command::EvalDaemon(daemon_args) => match daemon_args.action {
+                eval_daemon_cmd::EvalDaemonAction::Query(query) => {
+                    assert_eq!(query.server, "127.0.0.1:41234".parse().expect("addr"));
+                    assert_eq!(query.file, PathBuf::from("entry.ncl"));
+                    assert_eq!(query.attr.as_deref(), Some("packages.hello"));
+                    assert_eq!(query.format, eval_daemon_cmd::EvalDaemonQueryFormat::Json);
+                }
+                other => panic!("expected EvalDaemonAction::Query, got {other:?}"),
+            },
+            other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
     }
 }

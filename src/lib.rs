@@ -269,6 +269,7 @@ mod elf_local_symbol_core;
 #[allow(tigerstyle::compound_condition, tigerstyle::ignored_result)]
 mod elf_local_symbol_shell;
 pub mod errors;
+pub mod eval_daemon_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(

@@ -172,6 +172,28 @@ impl<T> PersistentRootCache<T> {
     }
 }
 
+impl PersistentRootCache<serde_json::Value> {
+    /// Prepare independent roots directly as canonical JSON values, preserving
+    /// Nickel 1.18 enum variants with payloads identically to
+    /// [`crate::eval_cache::evaluate_to_canonical_json`].
+    pub fn prepare_json(
+        &mut self,
+        root: &Path,
+        import_paths: &[OsString],
+        configuration: &[u8],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<PreparedRoots<serde_json::Value>>, Error> {
+        self.prepare_with(root, import_paths, configuration, cancelled, |label, source, scope, root| {
+            let selector = nickel_lang_core::pretty::ident_quoted(label);
+            let expression = format!("({source}).{selector}");
+            let mut context =
+                Context::new().with_added_import_paths(scope.to_vec()).with_source_name(root.display().to_string());
+            let value = context.eval_deep_for_export(&expression).map_err(Error::Eval)?;
+            crate::eval_cache::expr_to_json_value(&value)
+        })
+    }
+}
+
 impl<T: DeserializeOwned + Serialize> PersistentRootCache<T> {
     /// Unsupported attribution returns None and discards reuse state. The caller
     /// then uses its existing fresh evaluator, with unchanged admission limits.
