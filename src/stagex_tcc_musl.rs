@@ -362,43 +362,17 @@ fn run_smokes(
         &empty_env,
         &smoke.join("positive-link.stderr.txt"),
     )?;
-    require_expected_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-c", "-o", "malformed.o", "malformed.c"],
         &smoke,
         &smoke.join("malformed.stderr.txt"),
+        "musl-linked TinyCC accepted malformed source",
     )?;
     validate_nonempty_file(&object, "musl-linked TinyCC smoke object")?;
     validate_nonempty_file(&binary, "musl-linked TinyCC smoke binary")?;
     assert!(!smoke.join("malformed.o").exists());
     Ok((object, binary))
-}
-
-fn require_expected_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), TccMuslError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(TccMuslError::Materialization("musl-linked TinyCC accepted malformed source".to_string())),
-        Err(error) => Err(TccMuslError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(

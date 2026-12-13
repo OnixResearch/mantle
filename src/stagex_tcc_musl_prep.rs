@@ -376,11 +376,12 @@ fn run_smokes(
         &empty_env,
         &smoke_root.join("positive.stderr.txt"),
     )?;
-    require_expected_compile_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-I", &include, "-c", "-o", "malformed.o", "malformed.c"],
         &smoke_root,
         &smoke_root.join("malformed.stderr.txt"),
+        "TinyCC musl prep accepted malformed smoke source",
     )?;
     let positive = smoke_root.join("positive.o");
     validate_nonempty_file(&positive, "TinyCC musl prep positive object")?;
@@ -392,35 +393,6 @@ fn run_smokes(
     assert!(positive.is_file());
     assert!(!smoke_root.join("malformed.o").exists());
     Ok(positive)
-}
-
-fn require_expected_compile_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), TccMuslPrepError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => {
-            Err(TccMuslPrepError::Materialization("TinyCC musl prep accepted malformed smoke source".to_string()))
-        }
-        Err(error) => Err(TccMuslPrepError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(

@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::FetchUrlArchiveSpec;
+#[cfg(test)]
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GAWK_RECORD_NAME: &str = "gawk-3.0.4-src";
 const GAWK_RECORD_IDENTITY: &str = "fixed-url-26df0c332cbf1ba0f74000fa7384284180e583a84eeec6976e989dee9e869b77";
 const GAWK_SOURCE_OUTPUT_NAME: &str = "gawk-3.0.4";
@@ -223,31 +224,27 @@ pub(crate) fn materialize_authenticated_gawk_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GawkSourceMaterializationReport, StagexGawkError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGawkError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGawkError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGawkError::Materialization(format!("creating Gawk source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GAWK_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path)
-        .map_err(|error| StagexGawkError::Materialization(format!("materializing Gawk source: {error}")))?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::regular_file_unique_match("Gawk", GAWK_RECORD_NAME, GAWK_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let materialization = GawkSourceMaterializationReport {
         format: GAWK_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GAWK_SOURCE_ARTIFACT_ID,
         record_name: GAWK_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GAWK_SOURCE_NON_CLAIM,
     };
     assert_eq!(materialization.record_identity, GAWK_RECORD_IDENTITY);
@@ -255,76 +252,22 @@ pub(crate) fn materialize_authenticated_gawk_source(
     Ok(materialization)
 }
 
-fn validate_bundle_path(path: &Path) -> Result<(), StagexGawkError> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err(StagexGawkError::Materialization(format!(
-            "source bundle must be an absolute regular file: {}",
-            path.display()
-        )));
-    }
-    let bytes_len = path
-        .metadata()
-        .map_err(|error| StagexGawkError::Materialization(format!("reading source-bundle metadata: {error}")))?
-        .len();
-    if bytes_len == 0 {
-        return Err(StagexGawkError::Materialization("source bundle is empty".to_string()));
-    }
-    assert!(path.is_absolute());
-    assert!(bytes_len > 0);
-    Ok(())
-}
-
+#[cfg(test)]
 fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGawkError> {
-    let matches = records
-        .iter()
-        .filter(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GAWK_RECORD_NAME))
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return Err(StagexGawkError::SourceRecordNotFound);
-    }
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str), Some(GAWK_RECORD_NAME));
-    Ok(matches[0])
+    crate::stagex_common::find_source_record(records, GAWK_RECORD_NAME, RecordLookupPolicy::UniqueMatch)
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGawkError> {
-    require_record_fact(record.identity == GAWK_RECORD_IDENTITY, "source record identity")?;
-    require_record_fact(record.kind == SourceRecordKind::FixedUrl, "source record kind")?;
-    require_metadata(record, "builder", "builtin:fetchurl")?;
-    require_metadata(record, "hash", GAWK_RECORD_HASH)?;
-    require_metadata(record, "hash_algo", "sha256")?;
-    require_metadata(record, "hash_mode", "recursive")?;
-    require_metadata(record, "payload_encoding", GAWK_RECORD_PAYLOAD_ENCODING)?;
-    require_metadata(record, "unpack", GAWK_RECORD_UNPACK)?;
-    require_metadata(record, "url", GAWK_RECORD_URL)?;
-    require_record_fact(record.content_blake3 == GAWK_SOURCE_CONTENT_BLAKE3, "source content BLAKE3")?;
-    require_record_fact(record.files.len() == 1, "source record file count")?;
-    let archive = &record.files[0];
-    require_record_fact(archive.path == "archive", "source archive path")?;
-    require_record_fact(archive.file_type == SourceFileType::Regular, "source archive file type")?;
-    require_record_fact(!archive.executable, "source archive mode")?;
-    require_record_fact(archive.size > 0, "source archive size")?;
-    require_record_fact(archive.content_hex.is_some(), "source archive bytes")?;
-    assert_eq!(record.identity, GAWK_RECORD_IDENTITY);
-    assert_eq!(record.files.len(), 1);
-    Ok(())
-}
-
-fn require_record_fact(condition: bool, label: &str) -> Result<(), StagexGawkError> {
-    if !condition {
-        return Err(StagexGawkError::Materialization(format!("unexpected Gawk {label}")));
-    }
-    Ok(())
-}
-
-fn require_metadata(record: &SourceRecord, key: &str, expected: &str) -> Result<(), StagexGawkError> {
-    let observed = record.metadata.get(key).map(String::as_str);
-    if observed != Some(expected) {
-        return Err(StagexGawkError::Materialization(format!(
-            "unexpected Gawk source metadata {key}: expected {expected}, observed {observed:?}"
-        )));
-    }
-    Ok(())
+    const SPEC: FetchUrlArchiveSpec<'static> = FetchUrlArchiveSpec {
+        label: "Gawk",
+        identity: GAWK_RECORD_IDENTITY,
+        hash: GAWK_RECORD_HASH,
+        payload_encoding: GAWK_RECORD_PAYLOAD_ENCODING,
+        unpack: GAWK_RECORD_UNPACK,
+        url: GAWK_RECORD_URL,
+        content_blake3: GAWK_SOURCE_CONTENT_BLAKE3,
+    };
+    crate::stagex_common::validate_fetchurl_archive_record(record, &SPEC)
 }
 
 fn validate_materialized_source(path: &Path) -> Result<(), StagexGawkError> {

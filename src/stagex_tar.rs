@@ -5,13 +5,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
-use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const TAR_RECORD_NAME: &str = "tar-1.12-src";
 const TAR_SOURCE_OUTPUT_NAME: &str = "tar-1.12";
 pub(crate) const TAR_SOURCE_ARTIFACT_ID: &str = "tar-1.12-source";
@@ -171,43 +166,34 @@ pub(crate) fn materialize_authenticated_tar_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<TarSourceMaterializationReport, StagexTarError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexTarError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexTarError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexTarError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexTarError::Materialization(format!("creating GNU tar source scratch: {error}")))?;
-    let output_path = scratch_dir.join(TAR_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexTarError::Materialization(format!("materializing GNU tar source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("src/tar.c").is_file() || !output_path.join("lib/xmalloc.c").is_file() {
-        return Err(StagexTarError::Materialization(
-            "materialized GNU tar tree lacks required source files".to_string(),
-        ));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, TAR_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("GNU tar", TAR_RECORD_NAME, TAR_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexTarError> {
+            crate::stagex_common::validate_fixed_url_archive_record(record, TAR_SOURCE_CONTENT_BLAKE3, "GNU tar")
+        },
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["src/tar.c", "lib/xmalloc.c"],
+                "materialized GNU tar tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, TAR_SOURCE_CONTENT_BLAKE3);
     Ok(TarSourceMaterializationReport {
         format: TAR_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: TAR_SOURCE_ARTIFACT_ID,
         record_name: TAR_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: TAR_SOURCE_NON_CLAIM,
     })
 }
@@ -432,11 +418,12 @@ fn run_tar_smokes(request: &TarInventoryRequest<'_>, source_root: &Path, tar: &P
         &empty_env,
         &request.scratch_dir.join("tar-extract.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         tar,
         &["-xf", "smoke/malformed.tar"],
         source_root,
         &request.scratch_dir.join("tar-malformed.stderr.txt"),
+        "GNU tar accepted malformed archive input",
     )?;
     let observed = fs::read(output_root.join("file.txt"))
         .map_err(|error| StagexTarError::Materialization(format!("reading GNU tar smoke output: {error}")))?;
@@ -446,33 +433,6 @@ fn run_tar_smokes(request: &TarInventoryRequest<'_>, source_root: &Path, tar: &P
     assert_eq!(observed, TAR_SMOKE_INPUT);
     assert!(smoke_root.join("archive.tar").is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexTarError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexTarError::Materialization("GNU tar accepted malformed archive input".to_string())),
-        Err(error) => Err(StagexTarError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(source_root: &Path, tar: &Path) -> Result<Vec<TarOutputReport>, StagexTarError> {
@@ -514,30 +474,6 @@ fn validate_expected_outputs(outputs: &[TarOutputReport]) -> Result<(), StagexTa
     }
     assert_eq!(outputs.len(), TAR_EXPECTED_OUTPUTS.len());
     assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexTarError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(TAR_RECORD_NAME))
-        .ok_or(StagexTarError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexTarError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != TAR_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexTarError::Materialization(format!(
-            "GNU tar source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexTarError::Materialization(
-            "GNU tar source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, TAR_SOURCE_CONTENT_BLAKE3);
     Ok(())
 }
 

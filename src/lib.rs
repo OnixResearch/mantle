@@ -1346,6 +1346,7 @@ mod stagex_bison;
     tigerstyle::too_many_parameters
 )]
 mod stagex_bzip2;
+mod stagex_common;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(

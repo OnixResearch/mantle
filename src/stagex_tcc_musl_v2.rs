@@ -511,11 +511,12 @@ fn run_smokes(
     crate::stagex_tinycc::set_owner_executable(&binary)?;
     let execution = smoke.join("positive-execution.stdout.txt");
     crate::stagex_mes_lib::run_bounded_process(&binary, &[] as &[&str], &smoke, &empty_env, &execution)?;
-    require_expected_failure(
+    crate::stagex_common::require_expected_process_failure(
         compiler,
         &["-c", "-o", "variadic-negative.o", "variadic-negative.c"],
         &smoke,
         &smoke.join("negative.stderr.txt"),
+        "TinyCC musl-v2 accepted malformed source",
     )?;
     validate_nonempty_file(&object, "TinyCC musl-v2 positive object")?;
     validate_nonempty_file(&binary, "TinyCC musl-v2 positive binary")?;
@@ -528,29 +529,6 @@ fn run_smokes(
     assert!(binary.is_file());
     assert!(!smoke.join("variadic-negative.o").exists());
     Ok((object, binary, execution))
-}
-
-fn require_expected_failure(
-    compiler: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), Error> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => Ok(()),
-        Ok(()) => Err(Error::Materialization("TinyCC musl-v2 accepted malformed source".to_string())),
-        Err(error) => Err(Error::Runtime(error)),
-    }
 }
 
 fn collect_outputs(

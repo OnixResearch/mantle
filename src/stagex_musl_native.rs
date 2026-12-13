@@ -1163,7 +1163,13 @@ fn run_smokes(request: &InventoryRequest<'_>, root: &Path, output_root: &Path) -
     crate::stagex_tinycc::set_owner_executable(&binary)?;
     run(request, &binary, &[], &smoke, "native-musl-smoke.stderr.txt")?;
     let diagnostic_compiler = request.predecessor_root.join("bin/tcc-0.9.27-musl-v2");
-    require_expected_compile_failure(request, &diagnostic_compiler, &smoke)?;
+    crate::stagex_common::require_expected_process_failure(
+        &diagnostic_compiler,
+        &["-c", "malformed.c", "-o", "malformed.o"],
+        &smoke,
+        &request.scratch_dir.join("native-musl-malformed.stderr.txt"),
+        "native musl compiler accepted malformed source",
+    )?;
     let validation_receipt = smoke.join("native-musl-validation-receipt.txt");
     crate::stagex_mes_lib::write_create_new(&validation_receipt, VALIDATION_RECEIPT_BYTES)?;
     validate_nonempty_file(&binary, "native musl smoke binary")?;
@@ -1191,33 +1197,6 @@ fn run(
     assert!(executable.is_file());
     assert!(current_dir.is_dir());
     Ok(())
-}
-
-fn require_expected_compile_failure(
-    request: &InventoryRequest<'_>,
-    compiler: &Path,
-    smoke: &Path,
-) -> Result<(), Error> {
-    let args = ["-c", "malformed.c", "-o", "malformed.o"];
-    match crate::stagex_mes_lib::run_bounded_process(
-        compiler,
-        &args,
-        smoke,
-        &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join("native-musl-malformed.stderr.txt"),
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(Error::Materialization("native musl compiler accepted malformed source".to_string())),
-        Err(error) => Err(Error::Runtime(error)),
-    }
 }
 
 fn collect_outputs(

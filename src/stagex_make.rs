@@ -619,11 +619,12 @@ fn run_make_smokes(
         &empty_env,
         &request.scratch_dir.join("make-recipe.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         make,
         &["-f", "smoke/Malformed.mk", "all"],
         make_root,
         &request.scratch_dir.join("make-malformed.stderr.txt"),
+        "GNU Make accepted malformed Makefile",
     )?;
     let observed = fs::read(smoke_root.join("out"))
         .map_err(|error| StagexMakeError::Materialization(format!("reading GNU Make smoke output: {error}")))?;
@@ -636,33 +637,6 @@ fn run_make_smokes(
     assert_eq!(observed, MAKE_POSITIVE_EXPECTED);
     assert!(smoke_root.join("out").is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexMakeError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexMakeError::Materialization("GNU Make accepted malformed Makefile".to_string())),
-        Err(error) => Err(StagexMakeError::Runtime(error)),
-    }
 }
 
 fn collect_make_outputs(

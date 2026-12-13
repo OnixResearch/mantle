@@ -5,13 +5,10 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
-use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const BASH_RECORD_NAME: &str = "bash-2.05b-src";
 const BASH_SOURCE_OUTPUT_NAME: &str = "bash-2.05b";
 pub(crate) const BASH_SOURCE_ARTIFACT_ID: &str = "bash-2.05b-source";
@@ -324,41 +321,34 @@ pub(crate) fn materialize_authenticated_bash_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<BashSourceMaterializationReport, StagexBashError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexBashError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexBashError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexBashError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexBashError::Materialization(format!("creating bash source scratch: {error}")))?;
-    let output_path = scratch_dir.join(BASH_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexBashError::Materialization(format!("materializing bash source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("shell.c").is_file() || !output_path.join("execute_cmd.c").is_file() {
-        return Err(StagexBashError::Materialization("materialized bash tree lacks required source files".to_string()));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, BASH_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("bash", BASH_RECORD_NAME, BASH_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexBashError> {
+            crate::stagex_common::validate_fixed_url_archive_record(record, BASH_SOURCE_CONTENT_BLAKE3, "bash")
+        },
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["shell.c", "execute_cmd.c"],
+                "materialized bash tree lacks required source files",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, BASH_SOURCE_CONTENT_BLAKE3);
     Ok(BashSourceMaterializationReport {
         format: BASH_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: BASH_SOURCE_ARTIFACT_ID,
         record_name: BASH_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: BASH_SOURCE_NON_CLAIM,
     })
 }
@@ -632,11 +622,12 @@ fn run_bash_smokes(
         &empty_env,
         &request.scratch_dir.join("bash-positive.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         bash,
         &["-c", "if"],
         &smoke_root,
         &request.scratch_dir.join("bash-negative.stderr.txt"),
+        "bash accepted malformed command",
     )?;
     let output = smoke_root.join("positive.txt");
     let bytes = fs::read(&output)
@@ -647,33 +638,6 @@ fn run_bash_smokes(
     assert_eq!(bytes, BASH_SMOKE_OUTPUT);
     assert!(output.is_file());
     Ok(output)
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexBashError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexBashError::Materialization("bash accepted malformed command".to_string())),
-        Err(error) => Err(StagexBashError::Runtime(error)),
-    }
 }
 
 fn create_sh_alias(bash: &Path, output_root: &Path) -> Result<PathBuf, StagexBashError> {
@@ -721,30 +685,6 @@ fn validate_expected_outputs(outputs: &[BashOutputReport]) -> Result<(), StagexB
     }
     assert_eq!(outputs.len(), BASH_EXPECTED_OUTPUTS.len());
     assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexBashError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(BASH_RECORD_NAME))
-        .ok_or(StagexBashError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexBashError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != BASH_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexBashError::Materialization(format!(
-            "bash source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexBashError::Materialization(
-            "bash source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, BASH_SOURCE_CONTENT_BLAKE3);
     Ok(())
 }
 

@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::FetchUrlArchiveSpec;
+#[cfg(test)]
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const BINUTILS_RECORD_NAME: &str = "binutils-2.30-src";
 const BINUTILS_RECORD_IDENTITY: &str = "fixed-url-69a9734ff8cf5b25adafed78fba527bac05601a9da4bebafd91c75abe45f512e";
 const BINUTILS_SOURCE_OUTPUT_NAME: &str = "binutils-2.30";
@@ -250,43 +251,37 @@ pub(crate) fn materialize_authenticated_binutils_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<BinutilsSourceMaterializationReport, StagexBinutilsError> {
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec::regular_file_unique_match(
+        "binutils",
+        BINUTILS_RECORD_NAME,
+        BINUTILS_SOURCE_OUTPUT_NAME,
+    );
     validate_source_scratch(scratch_dir)?;
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexBinutilsError::Materialization(format!("reading source bundle: {error}")))?;
-    require_manifest_identity(&manifest.manifest_blake3, expected_manifest_blake3)?;
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexBinutilsError::Materialization(format!("creating binutils source scratch: {error}")))?;
-    let output_path = scratch_dir.join(BINUTILS_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path)
-        .map_err(|error| StagexBinutilsError::Materialization(format!("materializing binutils source: {error}")))?;
-    validate_materialized_source(&output_path)?;
-    let report = source_report(manifest.manifest_blake3, record, output_path);
-    assert_eq!(report.record_identity, BINUTILS_RECORD_IDENTITY);
-    assert!(report.output_path.join("bfd/configure").is_file());
-    Ok(report)
-}
-
-fn source_report(
-    manifest_blake3: String,
-    record: &SourceRecord,
-    output_path: PathBuf,
-) -> BinutilsSourceMaterializationReport {
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let report = BinutilsSourceMaterializationReport {
         format: BINUTILS_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: BINUTILS_SOURCE_ARTIFACT_ID,
         record_name: BINUTILS_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: BINUTILS_SOURCE_NON_CLAIM,
     };
-    assert_eq!(report.artifact_id, BINUTILS_SOURCE_ARTIFACT_ID);
+    assert_eq!(report.record_identity, BINUTILS_RECORD_IDENTITY);
     assert_eq!(report.record_content_blake3, BINUTILS_SOURCE_CONTENT_BLAKE3);
-    report
+    assert!(report.output_path.join("bfd/configure").is_file());
+    Ok(report)
 }
 
 fn validate_source_scratch(path: &Path) -> Result<(), StagexBinutilsError> {
@@ -301,93 +296,22 @@ fn validate_source_scratch(path: &Path) -> Result<(), StagexBinutilsError> {
     Ok(())
 }
 
-fn validate_bundle_path(path: &Path) -> Result<(), StagexBinutilsError> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err(StagexBinutilsError::Materialization(format!(
-            "source bundle must be an absolute regular file: {}",
-            path.display()
-        )));
-    }
-    let bytes_len = path
-        .metadata()
-        .map_err(|error| StagexBinutilsError::Materialization(format!("reading source-bundle metadata: {error}")))?
-        .len();
-    if bytes_len == 0 {
-        return Err(StagexBinutilsError::Materialization("source bundle is empty".to_string()));
-    }
-    assert!(path.is_absolute());
-    assert!(bytes_len > 0);
-    Ok(())
-}
-
-fn require_manifest_identity(observed: &str, expected: &str) -> Result<(), StagexBinutilsError> {
-    if observed != expected {
-        return Err(StagexBinutilsError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected}, observed {observed}"
-        )));
-    }
-    assert_eq!(observed, expected);
-    assert_eq!(observed.len(), BLAKE3_HEX_CHAR_COUNT);
-    Ok(())
-}
-
+#[cfg(test)]
 fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexBinutilsError> {
-    let matches = records
-        .iter()
-        .filter(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(BINUTILS_RECORD_NAME))
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return Err(StagexBinutilsError::SourceRecordNotFound);
-    }
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str), Some(BINUTILS_RECORD_NAME));
-    Ok(matches[0])
+    crate::stagex_common::find_source_record(records, BINUTILS_RECORD_NAME, RecordLookupPolicy::UniqueMatch)
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexBinutilsError> {
-    require_record_fact(record.identity == BINUTILS_RECORD_IDENTITY, "source record identity")?;
-    require_record_fact(record.kind == SourceRecordKind::FixedUrl, "source record kind")?;
-    require_metadata(record, "builder", "builtin:fetchurl")?;
-    require_metadata(record, "hash", BINUTILS_RECORD_HASH)?;
-    require_metadata(record, "hash_algo", "sha256")?;
-    require_metadata(record, "hash_mode", "recursive")?;
-    require_metadata(record, "payload_encoding", BINUTILS_RECORD_PAYLOAD_ENCODING)?;
-    require_metadata(record, "unpack", BINUTILS_RECORD_UNPACK)?;
-    require_metadata(record, "url", BINUTILS_RECORD_URL)?;
-    require_record_fact(record.content_blake3 == BINUTILS_SOURCE_CONTENT_BLAKE3, "source content BLAKE3")?;
-    require_record_fact(record.files.len() == 1, "source record file count")?;
-    validate_archive_record(&record.files[0])?;
-    assert_eq!(record.identity, BINUTILS_RECORD_IDENTITY);
-    assert_eq!(record.files.len(), 1);
-    Ok(())
-}
-
-fn validate_archive_record(archive: &crate::source_bundle::SourceFileEntry) -> Result<(), StagexBinutilsError> {
-    require_record_fact(archive.path == "archive", "source archive path")?;
-    require_record_fact(archive.file_type == SourceFileType::Regular, "source archive file type")?;
-    require_record_fact(!archive.executable, "source archive mode")?;
-    require_record_fact(archive.size > 0, "source archive size")?;
-    require_record_fact(archive.content_hex.is_some(), "source archive bytes")?;
-    assert_eq!(archive.path, "archive");
-    assert!(archive.size > 0);
-    Ok(())
-}
-
-fn require_record_fact(condition: bool, label: &str) -> Result<(), StagexBinutilsError> {
-    if !condition {
-        return Err(StagexBinutilsError::Materialization(format!("unexpected binutils {label}")));
-    }
-    Ok(())
-}
-
-fn require_metadata(record: &SourceRecord, key: &str, expected: &str) -> Result<(), StagexBinutilsError> {
-    let observed = record.metadata.get(key).map(String::as_str);
-    if observed != Some(expected) {
-        return Err(StagexBinutilsError::Materialization(format!(
-            "unexpected binutils source metadata {key}: expected {expected}, observed {observed:?}"
-        )));
-    }
-    Ok(())
+    const SPEC: FetchUrlArchiveSpec<'static> = FetchUrlArchiveSpec {
+        label: "binutils",
+        identity: BINUTILS_RECORD_IDENTITY,
+        hash: BINUTILS_RECORD_HASH,
+        payload_encoding: BINUTILS_RECORD_PAYLOAD_ENCODING,
+        unpack: BINUTILS_RECORD_UNPACK,
+        url: BINUTILS_RECORD_URL,
+        content_blake3: BINUTILS_SOURCE_CONTENT_BLAKE3,
+    };
+    crate::stagex_common::validate_fetchurl_archive_record(record, &SPEC)
 }
 
 fn validate_materialized_source(path: &Path) -> Result<(), StagexBinutilsError> {

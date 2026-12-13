@@ -10,10 +10,12 @@ use serde::Serialize;
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
+#[cfg(test)]
 use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::BundlePathCheck;
+use crate::stagex_common::RecordLookupPolicy;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GREP_RECORD_NAME: &str = "grep-2.4-src";
 const GREP_RECORD_IDENTITY: &str = "fixed-url-55d3b8c817bb1fe5fda738e69dfbc6b2985166f020ab2c5d7ff56e208e96c821";
 const GREP_SOURCE_OUTPUT_NAME: &str = "grep-2.4";
@@ -181,31 +183,33 @@ pub(crate) fn materialize_authenticated_grep_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GrepSourceMaterializationReport, StagexGrepError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGrepError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGrepError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGrepError::Materialization(format!("creating grep source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GREP_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path)
-        .map_err(|error| StagexGrepError::Materialization(format!("materializing grep source: {error}")))?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec {
+        label: "grep",
+        record_name: GREP_RECORD_NAME,
+        output_name: GREP_SOURCE_OUTPUT_NAME,
+        bundle_check: BundlePathCheck::AbsoluteFile,
+        record_lookup: RecordLookupPolicy::FirstMatch,
+        include_identity_in_error: false,
+    };
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let materialization = GrepSourceMaterializationReport {
         format: GREP_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GREP_SOURCE_ARTIFACT_ID,
         record_name: GREP_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GREP_SOURCE_NON_CLAIM,
     };
     assert_eq!(materialization.record_identity, GREP_RECORD_IDENTITY);
@@ -435,18 +439,6 @@ fn validate_inventory_inputs(request: &GrepInventoryRequest<'_>) -> Result<(), S
     Ok(())
 }
 
-fn validate_bundle_path(path: &Path) -> Result<(), StagexGrepError> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err(StagexGrepError::Materialization(format!(
-            "source-bundle path is not an absolute file: {}",
-            path.display()
-        )));
-    }
-    assert!(path.is_absolute());
-    assert!(path.is_file());
-    Ok(())
-}
-
 fn validate_materialized_source(path: &Path) -> Result<(), StagexGrepError> {
     if !path.is_absolute() || !path.join("src/grep.c").is_file() || !path.join("src/dfa.c").is_file() {
         return Err(StagexGrepError::Materialization(format!("grep source lacks required files: {}", path.display())));
@@ -454,13 +446,6 @@ fn validate_materialized_source(path: &Path) -> Result<(), StagexGrepError> {
     assert!(path.join("src/grep.c").is_file());
     assert!(path.join("src/dfa.c").is_file());
     Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGrepError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GREP_RECORD_NAME))
-        .ok_or(StagexGrepError::SourceRecordNotFound)
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGrepError> {

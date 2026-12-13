@@ -7,13 +7,13 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const M4_RECORD_NAME: &str = "m4-1.4.7-src";
 const M4_SOURCE_OUTPUT_NAME: &str = "m4-1.4.7";
 pub(crate) const M4_SOURCE_ARTIFACT_ID: &str = "m4-1.4.7-source";
@@ -223,32 +223,27 @@ pub(crate) fn materialize_authenticated_m4_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<M4SourceMaterializationReport, StagexM4Error> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexM4Error::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexM4Error::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexM4Error::Materialization(format!("creating GNU M4 source scratch: {error}")))?;
-    let output_path = scratch_dir.join(M4_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexM4Error::Materialization(format!("materializing GNU M4 source {}: {error}", record.identity))
-    })?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("GNU M4", M4_RECORD_NAME, M4_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     Ok(M4SourceMaterializationReport {
         format: M4_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: M4_SOURCE_ARTIFACT_ID,
         record_name: M4_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: M4_SOURCE_NON_CLAIM,
     })
 }
@@ -306,18 +301,6 @@ fn write_inventory(scratch_dir: &Path, report: &M4InventoryReport) -> Result<(),
     crate::stagex_mes_lib::write_create_new(&scratch_dir.join("m4-inventory.json"), &bytes)?;
     assert!(!bytes.is_empty());
     assert!(scratch_dir.join("m4-inventory.json").is_file());
-    Ok(())
-}
-
-fn validate_bundle_path(bundle_path: &Path) -> Result<(), StagexM4Error> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexM4Error::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    assert!(bundle_path.is_absolute());
-    assert!(bundle_path.is_file());
     Ok(())
 }
 
@@ -774,28 +757,8 @@ fn validate_expected_outputs(outputs: &[M4OutputReport]) -> Result<(), StagexM4E
     Ok(())
 }
 
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexM4Error> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(M4_RECORD_NAME))
-        .ok_or(StagexM4Error::SourceRecordNotFound)
-}
-
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexM4Error> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != M4_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexM4Error::Materialization(format!(
-            "GNU M4 source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexM4Error::Materialization(
-            "GNU M4 source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, M4_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, M4_SOURCE_CONTENT_BLAKE3, "GNU M4")
 }
 
 pub(crate) fn configured_source_digest_blake3() -> String {

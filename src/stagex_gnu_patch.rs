@@ -5,13 +5,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GNU_PATCH_RECORD_NAME: &str = "patch-2.5.9-src";
 const GNU_PATCH_SOURCE_OUTPUT_NAME: &str = "patch-2.5.9";
 pub(crate) const GNU_PATCH_SOURCE_ARTIFACT_ID: &str = "gnu-patch-2.5.9-source";
@@ -196,39 +192,37 @@ pub(crate) fn materialize_authenticated_gnu_patch_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GnuPatchSourceMaterializationReport, StagexGnuPatchError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexGnuPatchError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGnuPatchError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGnuPatchError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGnuPatchError::Materialization(format!("creating GNU patch source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GNU_PATCH_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexGnuPatchError::Materialization(format!("materializing GNU patch source {}: {error}", record.identity))
-    })?;
-    validate_materialized_source(record, &output_path)?;
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, GNU_PATCH_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec::absolute_file_first_match(
+        "GNU patch",
+        GNU_PATCH_RECORD_NAME,
+        GNU_PATCH_SOURCE_OUTPUT_NAME,
+    );
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexGnuPatchError> {
+            crate::stagex_common::validate_fixed_url_archive_record(
+                record,
+                GNU_PATCH_SOURCE_CONTENT_BLAKE3,
+                "GNU patch",
+            )
+        },
+        |record, output_path| {
+            validate_materialized_source(record, &output_path)?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, GNU_PATCH_SOURCE_CONTENT_BLAKE3);
     Ok(GnuPatchSourceMaterializationReport {
         format: GNU_PATCH_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GNU_PATCH_SOURCE_ARTIFACT_ID,
         record_name: GNU_PATCH_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GNU_PATCH_SOURCE_NON_CLAIM,
     })
 }
@@ -408,11 +402,12 @@ fn run_gnu_patch_smokes(
         &empty_env,
         &request.scratch_dir.join("gnu-patch-smoke.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         patch,
         &["--input=smoke/malformed.diff", "smoke/smoke.txt"],
         source_root,
         &request.scratch_dir.join("gnu-patch-malformed.stderr.txt"),
+        "GNU patch accepted malformed patch input",
     )?;
     let observed = fs::read(smoke_root.join("smoke.txt"))
         .map_err(|error| StagexGnuPatchError::Materialization(format!("reading GNU patch smoke output: {error}")))?;
@@ -425,33 +420,6 @@ fn run_gnu_patch_smokes(
     assert_eq!(observed, GNU_PATCH_POSITIVE_EXPECTED);
     assert!(smoke_root.join("smoke.txt").is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexGnuPatchError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexGnuPatchError::Materialization("GNU patch accepted malformed patch input".to_string())),
-        Err(error) => Err(StagexGnuPatchError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -500,30 +468,6 @@ fn validate_expected_outputs(outputs: &[GnuPatchOutputReport]) -> Result<(), Sta
     }
     assert_eq!(outputs.len(), GNU_PATCH_EXPECTED_OUTPUTS.len());
     assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGnuPatchError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GNU_PATCH_RECORD_NAME))
-        .ok_or(StagexGnuPatchError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGnuPatchError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != GNU_PATCH_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexGnuPatchError::Materialization(format!(
-            "GNU patch source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexGnuPatchError::Materialization(
-            "GNU patch source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, GNU_PATCH_SOURCE_CONTENT_BLAKE3);
     Ok(())
 }
 

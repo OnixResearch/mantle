@@ -5966,32 +5966,68 @@ fn validate_transition_audit(
     let after_mini = &stage0_events[mini_event_count..];
     let (before_binutils, binutils_events) =
         split_binutils_audit_suffix(binutils_runtime, binutils_event_count, after_mini)?;
-    let (before_bash_full, bash_full_events) = split_bash_full_audit_suffix(bash_full_runtime, before_binutils)?;
-    let (before_flex, flex_events) = split_flex_audit_suffix(flex_runtime, before_bash_full)?;
-    let (before_bison, bison_events) = split_bison_audit_suffix(bison_runtime, before_flex)?;
-    let (before_gawk, gawk_events) = split_gawk_audit_suffix(gawk_runtime, before_bison)?;
-    let (before_grep, grep_events) = split_grep_audit_suffix(grep_runtime, before_gawk)?;
-    let (before_diffutils, diffutils_events) = split_diffutils_audit_suffix(diffutils_runtime, before_grep)?;
-    let (before_m4, m4_events) = split_m4_audit_suffix(m4_runtime, before_diffutils)?;
-    let (before_musl_native, musl_native_events) = split_musl_native_audit_suffix(musl_native_runtime, before_m4)?;
-    let (before_tcc_selfhost, tcc_selfhost_events) =
-        split_tcc_selfhost_audit_suffix(tcc_selfhost_runtime, before_musl_native)?;
-    let (before_tcc_musl_v2, tcc_musl_v2_events) =
-        split_tcc_musl_v2_audit_suffix(tcc_musl_v2_runtime, before_tcc_selfhost)?;
-    let (before_musl_pass2, musl_pass2_events) = split_musl_audit_suffix(musl_pass2_runtime, before_tcc_musl_v2)?;
-    let (before_tcc_musl, tcc_musl_events) = split_tcc_musl_audit_suffix(tcc_musl_runtime, before_musl_pass2)?;
-    let (before_musl, musl_events) = split_musl_audit_suffix(musl_runtime, before_tcc_musl)?;
-    let (before_tcc_musl_prep, tcc_musl_prep_events) =
-        split_tcc_musl_prep_audit_suffix(tcc_musl_prep_runtime, before_musl)?;
-    let (before_bash, bash_events) = split_bash_audit_suffix(bash_runtime, before_tcc_musl_prep)?;
-    let (before_oyacc, oyacc_events) = split_oyacc_audit_suffix(oyacc_runtime, before_bash)?;
-    let (before_coreutils, coreutils_events) = split_coreutils_audit_suffix(coreutils_runtime, before_oyacc)?;
-    let (before_bzip2, bzip2_events) = split_bzip2_audit_suffix(bzip2_runtime, before_coreutils)?;
-    let (before_sed, sed_events) = split_sed_audit_suffix(sed_runtime, before_bzip2)?;
-    let (before_tar, tar_events) = split_tar_audit_suffix(tar_runtime, before_sed)?;
-    let (before_gzip, gzip_events) = split_gzip_audit_suffix(gzip_runtime, before_tar)?;
-    let (before_gnu_patch, gnu_patch_events) = split_gnu_patch_audit_suffix(gnu_patch_runtime, before_gzip)?;
-    let (before_make, make_events) = split_make_audit_suffix(make_runtime, before_gnu_patch)?;
+    let (before_bash_full, bash_full_events) =
+        split_optional_audit_suffix(bash_full_runtime, before_binutils, "full Bash", bash_full_expected_event_count)?;
+    let (before_flex, flex_events) =
+        split_optional_audit_suffix(flex_runtime, before_bash_full, "GNU Flex", flex_expected_event_count)?;
+    let (before_bison, bison_events) =
+        split_optional_audit_suffix(bison_runtime, before_flex, "GNU Bison", bison_expected_event_count)?;
+    let (before_gawk, gawk_events) =
+        split_optional_audit_suffix(gawk_runtime, before_bison, "GNU Gawk", gawk_expected_event_count)?;
+    let (before_grep, grep_events) =
+        split_optional_audit_suffix(grep_runtime, before_gawk, "GNU grep", grep_expected_event_count)?;
+    let (before_diffutils, diffutils_events) =
+        split_optional_audit_suffix(diffutils_runtime, before_grep, "GNU diffutils", diffutils_expected_event_count)?;
+    let (before_m4, m4_events) =
+        split_optional_audit_suffix(m4_runtime, before_diffutils, "GNU M4", m4_expected_event_count)?;
+    let (before_musl_native, musl_native_events) =
+        split_optional_audit_suffix(musl_native_runtime, before_m4, "native musl", musl_native_expected_event_count)?;
+    let (before_tcc_selfhost, tcc_selfhost_events) = split_optional_audit_suffix(
+        tcc_selfhost_runtime,
+        before_musl_native,
+        "TinyCC self-host",
+        tcc_selfhost_expected_event_count,
+    )?;
+    let (before_tcc_musl_v2, tcc_musl_v2_events) = split_optional_audit_suffix(
+        tcc_musl_v2_runtime,
+        before_tcc_selfhost,
+        "TinyCC musl-v2",
+        tcc_musl_v2_expected_event_count,
+    )?;
+    let (before_musl_pass2, musl_pass2_events) =
+        split_optional_audit_suffix(musl_pass2_runtime, before_tcc_musl_v2, "musl", musl_expected_event_count)?;
+    let (before_tcc_musl, tcc_musl_events) = split_optional_audit_suffix(
+        tcc_musl_runtime,
+        before_musl_pass2,
+        "musl-linked TinyCC",
+        tcc_musl_expected_event_count,
+    )?;
+    let (before_musl, musl_events) =
+        split_optional_audit_suffix(musl_runtime, before_tcc_musl, "musl", musl_expected_event_count)?;
+    let (before_tcc_musl_prep, tcc_musl_prep_events) = split_optional_audit_suffix(
+        tcc_musl_prep_runtime,
+        before_musl,
+        "TinyCC musl-prep",
+        tcc_musl_prep_expected_event_count,
+    )?;
+    let (before_bash, bash_events) =
+        split_optional_audit_suffix(bash_runtime, before_tcc_musl_prep, "bash", bash_expected_event_count)?;
+    let (before_oyacc, oyacc_events) =
+        split_optional_audit_suffix(oyacc_runtime, before_bash, "oyacc", oyacc_expected_event_count)?;
+    let (before_coreutils, coreutils_events) =
+        split_optional_audit_suffix(coreutils_runtime, before_oyacc, "coreutils", coreutils_expected_event_count)?;
+    let (before_bzip2, bzip2_events) =
+        split_optional_audit_suffix(bzip2_runtime, before_coreutils, "bzip2", bzip2_expected_event_count)?;
+    let (before_sed, sed_events) =
+        split_optional_audit_suffix(sed_runtime, before_bzip2, "GNU sed", sed_expected_event_count)?;
+    let (before_tar, tar_events) =
+        split_optional_audit_suffix(tar_runtime, before_sed, "GNU tar", tar_expected_event_count)?;
+    let (before_gzip, gzip_events) =
+        split_optional_audit_suffix(gzip_runtime, before_tar, "gzip", gzip_expected_event_count)?;
+    let (before_gnu_patch, gnu_patch_events) =
+        split_optional_audit_suffix(gnu_patch_runtime, before_gzip, "GNU patch", gnu_patch_expected_event_count)?;
+    let (before_make, make_events) =
+        split_optional_audit_suffix(make_runtime, before_gnu_patch, "GNU Make", make_expected_event_count)?;
     let predecessor_result = match (mes_m2, mes_runtime, tinycc_runtime, tinycc27_runtime) {
         (Some(mes_report), Some(runtime_report), Some(tinycc_report), tinycc27_report) => {
             validate_mes_and_tinycc_suffix(
@@ -6273,6 +6309,35 @@ fn validate_transition_audit(
     }
 }
 
+fn split_trailing_audit_suffix<'a>(
+    events: &'a [ProtectedSeccompAuditEvent],
+    event_count: usize,
+    label: &str,
+) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
+    let start = events.len().checked_sub(event_count).ok_or_else(|| {
+        StagexTransitionError::Audit(format!(
+            "expected {event_count} trailing {label} events, observed {}",
+            events.len()
+        ))
+    })?;
+    assert_eq!(events.len().saturating_sub(start), event_count);
+    assert!(start <= events.len());
+    Ok((&events[..start], &events[start..]))
+}
+
+fn split_optional_audit_suffix<'a, R>(
+    report: Option<&R>,
+    events: &'a [ProtectedSeccompAuditEvent],
+    label: &str,
+    expected_count: impl FnOnce(&R) -> Result<usize, StagexTransitionError>,
+) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
+    let Some(report) = report else {
+        return Ok((events, &events[events.len()..]));
+    };
+    let event_count = expected_count(report)?;
+    split_trailing_audit_suffix(events, event_count, label)
+}
+
 fn split_binutils_audit_suffix<'a>(
     report: Option<&crate::stagex_binutils::BinutilsInventoryReport>,
     observed_event_count: Option<usize>,
@@ -6293,15 +6358,7 @@ fn split_binutils_audit_suffix<'a>(
             "GNU binutils event count is outside the accepted closure: observed {event_count}"
         )));
     }
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing GNU binutils events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
+    split_trailing_audit_suffix(events, event_count, "GNU binutils")
 }
 
 fn binutils_event_count_within_bounds(count_bounds: [u32; 2], observed_count: usize) -> bool {
@@ -6723,25 +6780,6 @@ fn diffutils_expected_event_count(
     Ok(count)
 }
 
-fn split_diffutils_audit_suffix<'a>(
-    report: Option<&crate::stagex_diffutils::DiffutilsInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = diffutils_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {count} trailing GNU diffutils events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_diffutils_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     report: &crate::stagex_diffutils::DiffutilsInventoryReport,
@@ -6756,11 +6794,12 @@ fn validate_diffutils_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
-    let diff = diffutils_output_path(report, "diffutils-diff-2.7")?;
-    let cmp = diffutils_output_path(report, "diffutils-cmp-2.7")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
+    let diff = report_output_path(report, "diffutils-diff-2.7")?;
+    let cmp = report_output_path(report, "diffutils-cmp-2.7")?;
     for event in &events[..BUILD_EXECUTION_COUNT] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -6800,7 +6839,7 @@ fn validate_diffutils_audit(
         ),
     ];
     for (event, (path, digest, authorization_id)) in events[BUILD_EXECUTION_COUNT..].iter().zip(smoke_authorities) {
-        validate_coreutils_event(event, path, digest, authorization_id)?;
+        validate_stage_event("coreutils", event, path, digest, authorization_id)?;
     }
     if !report.protected_exec_enforced || !report.fallback_events.is_empty() {
         return Err(StagexTransitionError::Audit(
@@ -6837,22 +6876,6 @@ fn grep_expected_event_count(report: &crate::stagex_grep::GrepInventoryReport) -
     Ok(count)
 }
 
-fn split_grep_audit_suffix<'a>(
-    report: Option<&crate::stagex_grep::GrepInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = grep_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {count} trailing GNU grep events, observed {}", events.len()))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_grep_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     report: &crate::stagex_grep::GrepInventoryReport,
@@ -6867,7 +6890,7 @@ fn validate_grep_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
     let grep = report
         .outputs
         .iter()
@@ -6875,7 +6898,8 @@ fn validate_grep_audit(
         .map(|output| output.path.as_path())
         .ok_or_else(|| StagexTransitionError::Audit("GNU grep report lacks its native runner".to_string()))?;
     for event in &events[..BUILD_EXECUTION_COUNT] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -6883,7 +6907,8 @@ fn validate_grep_audit(
         )?;
     }
     for event in &events[BUILD_EXECUTION_COUNT..] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             grep,
             crate::stagex_grep::GREP_RUNNER_BLAKE3,
@@ -6928,22 +6953,6 @@ fn gawk_expected_event_count(report: &crate::stagex_gawk::GawkInventoryReport) -
     Ok(count)
 }
 
-fn split_gawk_audit_suffix<'a>(
-    report: Option<&crate::stagex_gawk::GawkInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = gawk_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {count} trailing GNU Gawk events, observed {}", events.len()))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_gawk_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     report: &crate::stagex_gawk::GawkInventoryReport,
@@ -6958,7 +6967,7 @@ fn validate_gawk_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
     let gawk = report
         .outputs
         .iter()
@@ -6966,7 +6975,8 @@ fn validate_gawk_audit(
         .map(|output| output.path.as_path())
         .ok_or_else(|| StagexTransitionError::Audit("GNU Gawk report lacks its executable".to_string()))?;
     for event in &events[..BUILD_EXECUTION_COUNT] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -6974,7 +6984,13 @@ fn validate_gawk_audit(
         )?;
     }
     for event in &events[BUILD_EXECUTION_COUNT..] {
-        validate_coreutils_event(event, gawk, crate::stagex_gawk::GAWK_BINARY_BLAKE3, GAWK_CANONICAL_AUTHORIZATION_ID)?;
+        validate_stage_event(
+            "coreutils",
+            event,
+            gawk,
+            crate::stagex_gawk::GAWK_BINARY_BLAKE3,
+            GAWK_CANONICAL_AUTHORIZATION_ID,
+        )?;
     }
     if !report.protected_exec_enforced || !report.fallback_events.is_empty() {
         return Err(StagexTransitionError::Audit(
@@ -7020,22 +7036,6 @@ fn bison_expected_event_count(
     Ok(count)
 }
 
-fn split_bison_audit_suffix<'a>(
-    report: Option<&crate::stagex_bison::BisonInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = bison_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {count} trailing GNU Bison events, observed {}", events.len()))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_bison_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     m4_report: &crate::stagex_m4::M4InventoryReport,
@@ -7051,7 +7051,7 @@ fn validate_bison_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
     let bison = report
         .outputs
         .iter()
@@ -7065,7 +7065,8 @@ fn validate_bison_audit(
         .map(|output| output.path.as_path())
         .ok_or_else(|| StagexTransitionError::Audit("GNU M4 report lacks its executable".to_string()))?;
     for event in &events[..BUILD_EXECUTION_COUNT] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7080,7 +7081,7 @@ fn validate_bison_audit(
         (bison, crate::stagex_bison::BISON_BINARY_BLAKE3, BISON_CANONICAL_AUTHORIZATION_ID),
     ];
     for (event, (path, digest, authorization_id)) in smoke.iter().zip(authorities) {
-        validate_coreutils_event(event, path, digest, authorization_id)?;
+        validate_stage_event("coreutils", event, path, digest, authorization_id)?;
     }
     if !report.protected_exec_enforced || !report.fallback_events.is_empty() {
         return Err(StagexTransitionError::Audit(
@@ -7124,22 +7125,6 @@ fn flex_expected_event_count(report: &crate::stagex_flex::FlexInventoryReport) -
     Ok(count)
 }
 
-fn split_flex_audit_suffix<'a>(
-    report: Option<&crate::stagex_flex::FlexInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = flex_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {count} trailing GNU Flex events, observed {}", events.len()))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_flex_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     m4_report: &crate::stagex_m4::M4InventoryReport,
@@ -7155,7 +7140,7 @@ fn validate_flex_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
     let flex = report
         .outputs
         .iter()
@@ -7175,7 +7160,8 @@ fn validate_flex_audit(
         .map(|output| output.path.as_path())
         .ok_or_else(|| StagexTransitionError::Audit("GNU M4 report lacks its executable".to_string()))?;
     for event in &events[..BUILD_EXECUTION_COUNT] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7196,7 +7182,7 @@ fn validate_flex_audit(
         (m4, crate::stagex_m4::M4_FINAL_BLAKE3, M4_CANONICAL_AUTHORIZATION_ID),
     ];
     for (event, (path, digest, authorization_id)) in smoke.iter().zip(authorities) {
-        validate_coreutils_event(event, path, digest, authorization_id)?;
+        validate_stage_event("coreutils", event, path, digest, authorization_id)?;
     }
     if !report.protected_exec_enforced || !report.fallback_events.is_empty() {
         return Err(StagexTransitionError::Audit(
@@ -7245,22 +7231,6 @@ fn bash_full_expected_event_count(
     Ok(count)
 }
 
-fn split_bash_full_audit_suffix<'a>(
-    report: Option<&crate::stagex_bash_full::BashFullInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = bash_full_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {count} trailing full Bash events, observed {}", events.len()))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn bash_full_event_boundaries() -> Result<(usize, usize, usize), StagexTransitionError> {
     const GENERATOR_BUILD_EXECUTION_COUNT: usize = 2;
     const GENERATOR_RUN_EXECUTION_COUNT: usize = 40;
@@ -7291,7 +7261,7 @@ fn validate_bash_full_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
     let bash = report
         .outputs
         .iter()
@@ -7323,7 +7293,7 @@ fn validate_bash_full_audit(
         (bash, crate::stagex_bash_full::BASH_FULL_BINARY_BLAKE3, BASH_FULL_CANONICAL_AUTHORIZATION_ID),
     ];
     for (event, (path, digest, authorization_id)) in events[smoke_start..].iter().zip(authorities) {
-        validate_coreutils_event(event, path, digest, authorization_id)?;
+        validate_stage_event("coreutils", event, path, digest, authorization_id)?;
     }
     if !report.protected_exec_enforced || !report.fallback_events.is_empty() {
         return Err(StagexTransitionError::Audit(
@@ -7344,7 +7314,8 @@ fn validate_bash_full_build_events(
     smoke_start: usize,
 ) -> Result<(), StagexTransitionError> {
     for event in events[..generator_start].iter().chain(events[shell_start..smoke_start].iter()) {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7352,7 +7323,8 @@ fn validate_bash_full_build_events(
         )?;
     }
     for event in &events[generator_start..shell_start] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             generator,
             crate::stagex_bash_full::BASH_FULL_GENERATOR_BLAKE3,
@@ -7386,22 +7358,6 @@ fn m4_expected_event_count(report: &crate::stagex_m4::M4InventoryReport) -> Resu
     Ok(count)
 }
 
-fn split_m4_audit_suffix<'a>(
-    report: Option<&crate::stagex_m4::M4InventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = m4_expected_event_count(report)?;
-    let start = events.len().checked_sub(count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {count} trailing GNU M4 events, observed {}", events.len()))
-    })?;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_m4_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     report: &crate::stagex_m4::M4InventoryReport,
@@ -7416,10 +7372,11 @@ fn validate_m4_audit(
             events.len()
         )));
     }
-    let compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
-    let m4 = m4_output_path(report, "m4-1.4.7")?;
+    let compiler = report_output_path(v2, "tcc-musl-v2")?;
+    let m4 = report_output_path(report, "m4-1.4.7")?;
     for event in &events[..BUILD_EXECUTION_COUNT] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7427,7 +7384,13 @@ fn validate_m4_audit(
         )?;
     }
     for event in &events[BUILD_EXECUTION_COUNT..] {
-        validate_coreutils_event(event, &m4, crate::stagex_m4::M4_FINAL_BLAKE3, M4_CANONICAL_AUTHORIZATION_ID)?;
+        validate_stage_event(
+            "coreutils",
+            event,
+            &m4,
+            crate::stagex_m4::M4_FINAL_BLAKE3,
+            M4_CANONICAL_AUTHORIZATION_ID,
+        )?;
     }
     if !report.protected_exec_enforced || !report.fallback_events.is_empty() {
         return Err(StagexTransitionError::Audit(
@@ -7467,26 +7430,6 @@ fn musl_native_expected_event_count(
     Ok(count)
 }
 
-fn split_musl_native_audit_suffix<'a>(
-    report: Option<&crate::stagex_musl_native::InventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = musl_native_expected_event_count(report)?;
-    if events.len() < count {
-        return Err(StagexTransitionError::Audit(format!(
-            "expected {count} trailing native musl events, observed {}",
-            events.len()
-        )));
-    }
-    let start = events.len() - count;
-    assert_eq!(events[start..].len(), count);
-    assert!(start <= events.len());
-    Ok((&events[..start], &events[start..]))
-}
-
 fn validate_musl_native_audit(
     selfhost: &crate::stagex_tcc_selfhost::InventoryReport,
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
@@ -7506,8 +7449,8 @@ fn validate_musl_native_audit(
             events.len()
         )));
     }
-    let selfhost_path = tcc_selfhost_output_path(selfhost, "tcc-musl-selfhost")?;
-    let predecessor_path = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
+    let selfhost_path = report_output_path(selfhost, "tcc-musl-selfhost")?;
+    let predecessor_path = report_output_path(v2, "tcc-musl-v2")?;
     let selfhost_count = usize::try_from(report.selfhost_compile_count)
         .map_err(|_| StagexTransitionError::Audit("native musl self-host count does not fit usize".to_string()))?;
     let predecessor_count = usize::try_from(report.predecessor_compile_count)
@@ -7519,7 +7462,8 @@ fn validate_musl_native_audit(
     let mut observed_predecessor = 0usize;
     for event in &events[..build_count] {
         if event.executable_path == selfhost_path {
-            validate_coreutils_event(
+            validate_stage_event(
+                "coreutils",
                 event,
                 &selfhost_path,
                 crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
@@ -7527,7 +7471,8 @@ fn validate_musl_native_audit(
             )?;
             observed_selfhost += 1;
         } else if event.executable_path == predecessor_path {
-            validate_coreutils_event(
+            validate_stage_event(
+                "coreutils",
                 event,
                 &predecessor_path,
                 crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7549,7 +7494,8 @@ fn validate_musl_native_audit(
         ));
     }
     let archive_index = build_count;
-    validate_coreutils_event(
+    validate_stage_event(
+        "coreutils",
         &events[archive_index],
         &selfhost_path,
         crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
@@ -7565,20 +7511,23 @@ fn validate_musl_native_audit(
         &events[smoke_start + SMOKE_COMPILE_OFFSET],
         &events[smoke_start + SMOKE_LINK_OFFSET],
     ] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &selfhost_path,
             crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
             "planned:tcc-musl-selfhost-build:exec:tcc-musl-selfhost-smoke:tcc",
         )?;
     }
-    validate_coreutils_event(
+    validate_stage_event(
+        "coreutils",
         &events[smoke_start + SMOKE_EXECUTION_OFFSET],
         &smoke_binary.path,
         &smoke_binary.digest_blake3,
         "planned:musl-native-smoke:exec:musl-native-execution:binary",
     )?;
-    validate_coreutils_event(
+    validate_stage_event(
+        "coreutils",
         &events[smoke_start + SMOKE_NEGATIVE_OFFSET],
         &predecessor_path,
         crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7615,23 +7564,6 @@ fn tcc_selfhost_expected_event_count(
     Ok(count)
 }
 
-fn split_tcc_selfhost_audit_suffix<'a>(
-    report: Option<&crate::stagex_tcc_selfhost::InventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &[]));
-    };
-    let count = tcc_selfhost_expected_event_count(report)?;
-    if events.len() < count {
-        return Err(StagexTransitionError::Audit(format!(
-            "TinyCC self-host expected {count} events but only {} remain",
-            events.len()
-        )));
-    }
-    Ok(events.split_at(events.len() - count))
-}
-
 fn validate_tcc_selfhost_audit(
     v2: &crate::stagex_tcc_musl_v2::InventoryReport,
     tinycc: &crate::stagex_tinycc::TccMesInventoryReport,
@@ -7648,11 +7580,12 @@ fn validate_tcc_selfhost_audit(
             events.len()
         )));
     }
-    let v2_compiler = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
-    let tinycc26 = tinycc_output_path(tinycc, "tinycc-0.9.26")?;
-    let selfhost = tcc_selfhost_output_path(report, "tcc-musl-selfhost")?;
+    let v2_compiler = report_output_path(v2, "tcc-musl-v2")?;
+    let tinycc26 = report_output_path(tinycc, "tinycc-0.9.26")?;
+    let selfhost = report_output_path(report, "tcc-musl-selfhost")?;
     for event in &events[..V2_INITIAL_BUILD_EXECUTIONS] {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &v2_compiler,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -7660,21 +7593,24 @@ fn validate_tcc_selfhost_audit(
         )?;
     }
     let tinycc26_index = V2_INITIAL_BUILD_EXECUTIONS;
-    validate_coreutils_event(
+    validate_stage_event(
+        "coreutils",
         &events[tinycc26_index],
         &tinycc26,
         crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
         "planned:tinycc-final-materialization:exec:tcc-musl-v2-materialization:tinycc26",
     )?;
     let canonical_archive_index = tinycc26_index + TINYCC26_LINK_EXECUTIONS;
-    validate_coreutils_event(
+    validate_stage_event(
+        "coreutils",
         &events[canonical_archive_index],
         &v2_compiler,
         crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
         "planned:tcc-musl-v2-materialization:exec:tcc-musl-v2-smoke:tcc",
     )?;
     let smoke_index = canonical_archive_index + V2_CANONICAL_ARCHIVE_EXECUTIONS;
-    validate_coreutils_event(
+    validate_stage_event(
+        "coreutils",
         &events[smoke_index],
         &selfhost,
         crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
@@ -7688,238 +7624,6 @@ fn validate_tcc_selfhost_audit(
     assert_eq!(events.len(), expected);
     assert!(events.iter().all(|event| event.policy_decision == "allowed"));
     Ok(())
-}
-
-fn split_tcc_musl_v2_audit_suffix<'a>(
-    report: Option<&crate::stagex_tcc_musl_v2::InventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = tcc_musl_v2_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing TinyCC musl-v2 events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_tcc_musl_audit_suffix<'a>(
-    report: Option<&crate::stagex_tcc_musl::TccMuslInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = tcc_musl_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing musl-linked TinyCC events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_musl_audit_suffix<'a>(
-    report: Option<&crate::stagex_musl::MuslInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = musl_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {event_count} trailing musl events, observed {}", events.len()))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_tcc_musl_prep_audit_suffix<'a>(
-    report: Option<&crate::stagex_tcc_musl_prep::TccMuslPrepInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = tcc_musl_prep_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing TinyCC musl-prep events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_bash_audit_suffix<'a>(
-    report: Option<&crate::stagex_bash::BashInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = bash_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {event_count} trailing bash events, observed {}", events.len()))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_oyacc_audit_suffix<'a>(
-    report: Option<&crate::stagex_oyacc::OyaccInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = oyacc_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {event_count} trailing oyacc events, observed {}", events.len()))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_coreutils_audit_suffix<'a>(
-    report: Option<&crate::stagex_coreutils::CoreutilsInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = coreutils_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing coreutils events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_bzip2_audit_suffix<'a>(
-    report: Option<&crate::stagex_bzip2::Bzip2InventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = bzip2_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {event_count} trailing bzip2 events, observed {}", events.len()))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_sed_audit_suffix<'a>(
-    report: Option<&crate::stagex_sed::SedInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = sed_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing GNU sed events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_tar_audit_suffix<'a>(
-    report: Option<&crate::stagex_tar::TarInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = tar_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing GNU tar events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_gzip_audit_suffix<'a>(
-    report: Option<&crate::stagex_gzip::GzipInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = gzip_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!("expected {event_count} trailing gzip events, observed {}", events.len()))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_gnu_patch_audit_suffix<'a>(
-    report: Option<&crate::stagex_gnu_patch::GnuPatchInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let event_count = gnu_patch_expected_event_count(report)?;
-    let start = events.len().checked_sub(event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {event_count} trailing GNU patch events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(start), event_count);
-    assert!(event_count > 0);
-    Ok((&events[..start], &events[start..]))
-}
-
-fn split_make_audit_suffix<'a>(
-    report: Option<&crate::stagex_make::MakeInventoryReport>,
-    events: &'a [ProtectedSeccompAuditEvent],
-) -> Result<(&'a [ProtectedSeccompAuditEvent], &'a [ProtectedSeccompAuditEvent]), StagexTransitionError> {
-    let Some(report) = report else {
-        return Ok((events, &events[events.len()..]));
-    };
-    let make_event_count = make_expected_event_count(report)?;
-    let make_start = events.len().checked_sub(make_event_count).ok_or_else(|| {
-        StagexTransitionError::Audit(format!(
-            "expected {make_event_count} trailing GNU Make events, observed {}",
-            events.len()
-        ))
-    })?;
-    assert_eq!(events.len().saturating_sub(make_start), make_event_count);
-    assert!(make_event_count > 0);
-    Ok((&events[..make_start], &events[make_start..]))
 }
 
 fn mes_m2_event_count(report: &crate::stagex_mes::MesM2InventoryReport) -> Result<usize, StagexTransitionError> {
@@ -8305,12 +8009,12 @@ fn validate_tinycc_audit(
         tinycc.boot0_command_count,
         tinycc.final_command_count,
     )?;
-    validate_tinycc_observed_event_count(expected_event_count, events.len())?;
+    validate_observed_event_count("TinyCC", expected_event_count, events.len())?;
     let stage0_root = stage0.mini.sources_root();
-    let mes_path = report_output_path(&mes_m2.outputs, "mes-m2")?;
-    let tcc_mes_path = tinycc_output_path(tinycc, "tcc-mes")?;
-    let boot0_path = tinycc_output_path(tinycc, "tcc-boot0")?;
-    let final_binary_path = tinycc_output_path(tinycc, "tinycc-0.9.26")?;
+    let mes_path = report_output_path(mes_m2, "mes-m2")?;
+    let tcc_mes_path = report_output_path(tinycc, "tcc-mes")?;
+    let boot0_path = report_output_path(tinycc, "tcc-boot0")?;
+    let final_binary_path = report_output_path(tinycc, "tinycc-0.9.26")?;
     let final_alias_path = final_binary_path
         .parent()
         .ok_or_else(|| StagexTransitionError::Audit("final TinyCC path has no parent".to_string()))?
@@ -8417,12 +8121,12 @@ fn validate_tinycc27_audit(
             events.len()
         )));
     }
-    let tinycc26_binary = tinycc_output_path(tinycc, "tinycc-0.9.26")?;
+    let tinycc26_binary = report_output_path(tinycc, "tinycc-0.9.26")?;
     let tinycc26_alias = tinycc26_binary
         .parent()
         .ok_or_else(|| StagexTransitionError::Audit("TinyCC 0.9.26 path has no parent".to_string()))?
         .join("tcc");
-    let tinycc27_alias = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
+    let tinycc27_alias = report_output_path(tinycc27, "tinycc27-alias")?;
     let predecessor_count = tinycc27_predecessor_event_count(tinycc27)?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < predecessor_count {
@@ -8438,7 +8142,7 @@ fn validate_tinycc27_audit(
                 "planned:tinycc27-materialization:exec:tinycc27-smoke:tinycc27",
             )
         };
-        validate_tinycc27_event(event, path, digest, inventory_id)?;
+        validate_stage_event("TinyCC 0.9.27", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert!(predecessor_count < expected_count);
@@ -8469,13 +8173,19 @@ fn validate_stage_event(
     Ok(())
 }
 
-fn validate_tinycc27_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
+fn validate_observed_event_count(
+    stage_label: &str,
+    expected_count: usize,
+    observed_count: usize,
 ) -> Result<(), StagexTransitionError> {
-    validate_stage_event("TinyCC 0.9.27", event, expected_path, expected_digest, expected_inventory_id)
+    if observed_count != expected_count {
+        return Err(StagexTransitionError::Audit(format!(
+            "{stage_label} protected audit expected {expected_count} events, observed {observed_count}"
+        )));
+    }
+    assert!(expected_count > 0);
+    assert_eq!(observed_count, expected_count);
+    Ok(())
 }
 
 fn tinycc27_predecessor_event_count(
@@ -8517,9 +8227,9 @@ fn validate_tcc_musl_v2_audit(
     let positive_index = build_end
         .checked_add(3)
         .ok_or_else(|| StagexTransitionError::Audit("TinyCC musl-v2 positive index overflow".to_string()))?;
-    let tinycc_path = tinycc_output_path(tinycc, "tinycc-0.9.26")?;
-    let compiler_path = tcc_musl_v2_output_path(v2, "tcc-musl-v2")?;
-    let positive_path = tcc_musl_v2_output_path(v2, "tcc-musl-v2-positive-binary")?;
+    let tinycc_path = report_output_path(tinycc, "tinycc-0.9.26")?;
+    let compiler_path = report_output_path(v2, "tcc-musl-v2")?;
+    let positive_path = report_output_path(v2, "tcc-musl-v2-positive-binary")?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < build_end {
             (
@@ -8540,7 +8250,7 @@ fn validate_tcc_musl_v2_audit(
                 "planned:tcc-musl-v2-materialization:exec:tcc-musl-v2-smoke:tcc",
             )
         };
-        validate_coreutils_event(event, path, digest, inventory_id)?;
+        validate_stage_event("coreutils", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert_eq!(positive_index, 7);
@@ -8577,9 +8287,10 @@ fn validate_musl_pass2_audit(
             events.len()
         )));
     }
-    let compiler_path = tcc_musl_output_path(tcc_musl, "tcc-musl")?;
+    let compiler_path = report_output_path(tcc_musl, "tcc-musl")?;
     for event in events {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &compiler_path,
             crate::stagex_tcc_musl::TCC_MUSL_FINAL_BLAKE3,
@@ -8604,8 +8315,8 @@ fn validate_tcc_musl_audit(
         )));
     }
     let build_end = usize::try_from(tcc_musl.build_command_count).unwrap_or(usize::MAX);
-    let prep_path = tcc_musl_prep_output_path(prep, "tcc-musl-prep")?;
-    let compiler_path = tcc_musl_output_path(tcc_musl, "tcc-musl")?;
+    let prep_path = report_output_path(prep, "tcc-musl-prep")?;
+    let compiler_path = report_output_path(tcc_musl, "tcc-musl")?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < build_end {
             (
@@ -8620,7 +8331,7 @@ fn validate_tcc_musl_audit(
                 "planned:tcc-musl-materialization:exec:tcc-musl-smoke:tcc",
             )
         };
-        validate_coreutils_event(event, path, digest, inventory_id)?;
+        validate_stage_event("coreutils", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert_eq!(build_end, 2);
@@ -8657,9 +8368,10 @@ fn validate_musl_audit(
             events.len()
         )));
     }
-    let prep_path = tcc_musl_prep_output_path(prep, "tcc-musl-prep")?;
+    let prep_path = report_output_path(prep, "tcc-musl-prep")?;
     for event in events {
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             event,
             &prep_path,
             crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_FINAL_BLAKE3,
@@ -8720,8 +8432,8 @@ fn validate_tcc_musl_prep_audit(
         )));
     }
     let build_end = usize::try_from(prep.build_command_count).unwrap_or(usize::MAX);
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let prep_path = tcc_musl_prep_output_path(prep, "tcc-musl-prep")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let prep_path = report_output_path(prep, "tcc-musl-prep")?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < build_end {
             (
@@ -8736,7 +8448,7 @@ fn validate_tcc_musl_prep_audit(
                 "planned:tcc-musl-prep-materialization:exec:tcc-musl-prep-smoke:tcc",
             )
         };
-        validate_coreutils_event(event, path, digest, inventory_id)?;
+        validate_stage_event("coreutils", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert_eq!(build_end, 2);
@@ -8774,8 +8486,8 @@ fn validate_bash_audit(
         )));
     }
     let build_end = usize::try_from(bash.build_command_count).unwrap_or(usize::MAX);
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let bash_path = bash_output_path(bash, "bash-2.05b")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let bash_path = report_output_path(bash, "bash-2.05b")?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < build_end {
             (
@@ -8790,7 +8502,7 @@ fn validate_bash_audit(
                 "planned:bash-materialization:exec:bash-smoke:bash",
             )
         };
-        validate_coreutils_event(event, path, digest, inventory_id)?;
+        validate_stage_event("coreutils", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert_eq!(build_end, 93);
@@ -8835,9 +8547,9 @@ fn validate_oyacc_audit(
     let build_end = patch_end
         .checked_add(usize::try_from(oyacc.build_command_count).unwrap_or(usize::MAX))
         .ok_or_else(|| StagexTransitionError::Audit("oyacc build boundary overflow".to_string()))?;
-    let patch_path = gnu_patch_output_path(patch, "gnu-patch-2.5.9")?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let yacc_path = oyacc_output_path(oyacc, "oyacc-6.6")?;
+    let patch_path = report_output_path(patch, "gnu-patch-2.5.9")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let yacc_path = report_output_path(oyacc, "oyacc-6.6")?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < patch_end {
             (
@@ -8858,7 +8570,7 @@ fn validate_oyacc_audit(
                 "planned:oyacc-materialization:exec:oyacc-smoke:yacc",
             )
         };
-        validate_coreutils_event(event, path, digest, inventory_id)?;
+        validate_stage_event("coreutils", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert!(patch_end < build_end);
@@ -8906,8 +8618,8 @@ fn validate_coreutils_audit(
     let build_end = patch_end
         .checked_add(usize::try_from(coreutils.build_command_count).unwrap_or(usize::MAX))
         .ok_or_else(|| StagexTransitionError::Audit("coreutils build boundary overflow".to_string()))?;
-    let patch_path = gnu_patch_output_path(patch, "gnu-patch-2.5.9")?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
+    let patch_path = report_output_path(patch, "gnu-patch-2.5.9")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
     let smoke = coreutils_smoke_audit_authority(coreutils)?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < patch_end {
@@ -8929,7 +8641,7 @@ fn validate_coreutils_audit(
             })?;
             (path, digest.as_str(), format!("planned:coreutils-materialization:exec:coreutils-smoke:{name}"))
         };
-        validate_coreutils_event(event, path, digest, &inventory_id)?;
+        validate_stage_event("coreutils", event, path, digest, &inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert!(patch_end < build_end);
@@ -8984,15 +8696,6 @@ fn coreutils_smoke_audit_authority(
     Ok(authority)
 }
 
-fn validate_coreutils_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("coreutils", event, expected_path, expected_digest, expected_inventory_id)
-}
-
 fn validate_bzip2_audit(
     tinycc27: &crate::stagex_tinycc27::Tinycc27InventoryReport,
     sed: &crate::stagex_sed::SedInventoryReport,
@@ -9000,15 +8703,15 @@ fn validate_bzip2_audit(
     events: &[ProtectedSeccompAuditEvent],
 ) -> Result<(), StagexTransitionError> {
     let expected_count = bzip2_expected_event_count(bzip2)?;
-    validate_bzip2_observed_event_count(expected_count, events.len())?;
+    validate_observed_event_count("bzip2", expected_count, events.len())?;
     let rewrite_end = usize::try_from(bzip2.rewrite_command_count)
         .map_err(|_| StagexTransitionError::Audit("bzip2 rewrite count does not fit usize".to_string()))?;
     let build_end = rewrite_end
         .checked_add(usize::try_from(bzip2.build_command_count).unwrap_or(usize::MAX))
         .ok_or_else(|| StagexTransitionError::Audit("bzip2 build boundary overflow".to_string()))?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let sed_path = sed_output_path(sed, "sed-4.0.9")?;
-    let bzip2_path = bzip2_output_path(bzip2, "bzip2-1.0.8")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let sed_path = report_output_path(sed, "sed-4.0.9")?;
+    let bzip2_path = report_output_path(bzip2, "bzip2-1.0.8")?;
     for (index, event) in events.iter().enumerate() {
         let (path, digest, inventory_id) = if index < rewrite_end {
             (&sed_path, crate::stagex_sed::SED_FINAL_BLAKE3, "planned:sed-materialization:exec:sed-smoke:sed")
@@ -9025,7 +8728,7 @@ fn validate_bzip2_audit(
                 "planned:bzip2-materialization:exec:bzip2-smoke:bzip2",
             )
         };
-        validate_bzip2_event(event, path, digest, inventory_id)?;
+        validate_stage_event("bzip2", event, path, digest, inventory_id)?;
     }
     assert_eq!(events.len(), expected_count);
     assert!(build_end < expected_count);
@@ -9056,48 +8759,29 @@ fn bzip2_expected_event_count(
     usize::try_from(total).map_err(|_| StagexTransitionError::Audit("bzip2 event count does not fit usize".to_string()))
 }
 
-fn validate_bzip2_observed_event_count(
-    expected_count: usize,
-    observed_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if expected_count == observed_count {
-        return Ok(());
-    }
-    Err(StagexTransitionError::Audit(format!(
-        "bzip2 protected audit expected {expected_count} events, observed {observed_count}"
-    )))
-}
-
-fn validate_bzip2_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("bzip2", event, expected_path, expected_digest, expected_inventory_id)
-}
-
 fn validate_sed_audit(
     tinycc27: &crate::stagex_tinycc27::Tinycc27InventoryReport,
     sed: &crate::stagex_sed::SedInventoryReport,
     events: &[ProtectedSeccompAuditEvent],
 ) -> Result<(), StagexTransitionError> {
     let expected_count = sed_expected_event_count(sed)?;
-    validate_sed_observed_event_count(expected_count, events.len())?;
+    validate_observed_event_count("GNU sed", expected_count, events.len())?;
     let build_count = usize::try_from(sed.build_command_count)
         .map_err(|_| StagexTransitionError::Audit("GNU sed build count does not fit usize".to_string()))?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let sed_path = sed_output_path(sed, "sed-4.0.9")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let sed_path = report_output_path(sed, "sed-4.0.9")?;
     for (index, event) in events.iter().enumerate() {
         if index < build_count {
-            validate_sed_event(
+            validate_stage_event(
+                "GNU sed",
                 event,
                 &tinycc27_path,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
                 "planned:tinycc27-materialization:exec:tinycc27-smoke:tinycc27",
             )?;
         } else {
-            validate_sed_event(
+            validate_stage_event(
+                "GNU sed",
                 event,
                 &sed_path,
                 crate::stagex_sed::SED_FINAL_BLAKE3,
@@ -9133,48 +8817,29 @@ fn sed_expected_event_count(report: &crate::stagex_sed::SedInventoryReport) -> R
         .map_err(|_| StagexTransitionError::Audit("GNU sed event count does not fit usize".to_string()))
 }
 
-fn validate_sed_observed_event_count(
-    expected_count: usize,
-    observed_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if expected_count == observed_count {
-        return Ok(());
-    }
-    Err(StagexTransitionError::Audit(format!(
-        "GNU sed protected audit expected {expected_count} events, observed {observed_count}"
-    )))
-}
-
-fn validate_sed_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("GNU sed", event, expected_path, expected_digest, expected_inventory_id)
-}
-
 fn validate_tar_audit(
     tinycc27: &crate::stagex_tinycc27::Tinycc27InventoryReport,
     tar: &crate::stagex_tar::TarInventoryReport,
     events: &[ProtectedSeccompAuditEvent],
 ) -> Result<(), StagexTransitionError> {
     let expected_count = tar_expected_event_count(tar)?;
-    validate_tar_observed_event_count(expected_count, events.len())?;
+    validate_observed_event_count("GNU tar", expected_count, events.len())?;
     let build_count = usize::try_from(tar.build_command_count)
         .map_err(|_| StagexTransitionError::Audit("GNU tar build count does not fit usize".to_string()))?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let tar_path = tar_output_path(tar, "tar-1.12")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let tar_path = report_output_path(tar, "tar-1.12")?;
     for (index, event) in events.iter().enumerate() {
         if index < build_count {
-            validate_tar_event(
+            validate_stage_event(
+                "GNU tar",
                 event,
                 &tinycc27_path,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
                 "planned:tinycc27-materialization:exec:tinycc27-smoke:tinycc27",
             )?;
         } else {
-            validate_tar_event(
+            validate_stage_event(
+                "GNU tar",
                 event,
                 &tar_path,
                 crate::stagex_tar::TAR_FINAL_BLAKE3,
@@ -9210,34 +8875,13 @@ fn tar_expected_event_count(report: &crate::stagex_tar::TarInventoryReport) -> R
         .map_err(|_| StagexTransitionError::Audit("GNU tar event count does not fit usize".to_string()))
 }
 
-fn validate_tar_observed_event_count(
-    expected_count: usize,
-    observed_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if expected_count == observed_count {
-        return Ok(());
-    }
-    Err(StagexTransitionError::Audit(format!(
-        "GNU tar protected audit expected {expected_count} events, observed {observed_count}"
-    )))
-}
-
-fn validate_tar_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("GNU tar", event, expected_path, expected_digest, expected_inventory_id)
-}
-
 fn validate_gzip_audit(
     tinycc27: &crate::stagex_tinycc27::Tinycc27InventoryReport,
     gzip: &crate::stagex_gzip::GzipInventoryReport,
     events: &[ProtectedSeccompAuditEvent],
 ) -> Result<(), StagexTransitionError> {
     let expected_count = gzip_expected_event_count(gzip)?;
-    validate_gzip_observed_event_count(expected_count, events.len())?;
+    validate_observed_event_count("gzip", expected_count, events.len())?;
     let generator_build_count = usize::try_from(gzip.generator_build_command_count)
         .map_err(|_| StagexTransitionError::Audit("gzip generator build count does not fit usize".to_string()))?;
     let generator_run_end = generator_build_count
@@ -9246,34 +8890,38 @@ fn validate_gzip_audit(
     let build_end = generator_run_end
         .checked_add(usize::try_from(gzip.build_command_count).unwrap_or(usize::MAX))
         .ok_or_else(|| StagexTransitionError::Audit("gzip build boundary overflow".to_string()))?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let makecrc_path = gzip_output_path(gzip, "gzip-makecrc")?;
-    let gzip_path = gzip_output_path(gzip, "gzip-1.2.4")?;
-    let gunzip_path = gzip_output_path(gzip, "gunzip-1.2.4")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let makecrc_path = report_output_path(gzip, "gzip-makecrc")?;
+    let gzip_path = report_output_path(gzip, "gzip-1.2.4")?;
+    let gunzip_path = report_output_path(gzip, "gunzip-1.2.4")?;
     for (index, event) in events.iter().enumerate() {
         if index < generator_build_count || (index >= generator_run_end && index < build_end) {
-            validate_gzip_event(
+            validate_stage_event(
+                "gzip",
                 event,
                 &tinycc27_path,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
                 "planned:tinycc27-materialization:exec:tinycc27-smoke:tinycc27",
             )?;
         } else if index < generator_run_end {
-            validate_gzip_event(
+            validate_stage_event(
+                "gzip",
                 event,
                 &makecrc_path,
                 crate::stagex_gzip::GZIP_MAKECRC_BLAKE3,
                 "planned:gzip-generator-materialization:exec:gzip-generator-execution:makecrc",
             )?;
         } else if index < build_end.saturating_add(GZIP_GZIP_SMOKE_EVENT_COUNT) {
-            validate_gzip_event(
+            validate_stage_event(
+                "gzip",
                 event,
                 &gzip_path,
                 crate::stagex_gzip::GZIP_FINAL_BLAKE3,
                 "planned:gzip-materialization:exec:gzip-smoke:gzip",
             )?;
         } else {
-            validate_gzip_event(
+            validate_stage_event(
+                "gzip",
                 event,
                 &gunzip_path,
                 crate::stagex_gzip::GZIP_FINAL_BLAKE3,
@@ -9313,48 +8961,29 @@ fn gzip_expected_event_count(report: &crate::stagex_gzip::GzipInventoryReport) -
     usize::try_from(total).map_err(|_| StagexTransitionError::Audit("gzip event count does not fit usize".to_string()))
 }
 
-fn validate_gzip_observed_event_count(
-    expected_count: usize,
-    observed_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if expected_count == observed_count {
-        return Ok(());
-    }
-    Err(StagexTransitionError::Audit(format!(
-        "gzip protected audit expected {expected_count} events, observed {observed_count}"
-    )))
-}
-
-fn validate_gzip_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("gzip", event, expected_path, expected_digest, expected_inventory_id)
-}
-
 fn validate_gnu_patch_audit(
     tinycc27: &crate::stagex_tinycc27::Tinycc27InventoryReport,
     patch: &crate::stagex_gnu_patch::GnuPatchInventoryReport,
     events: &[ProtectedSeccompAuditEvent],
 ) -> Result<(), StagexTransitionError> {
     let expected_count = gnu_patch_expected_event_count(patch)?;
-    validate_gnu_patch_observed_event_count(expected_count, events.len())?;
+    validate_observed_event_count("GNU patch", expected_count, events.len())?;
     let build_count = usize::try_from(patch.build_command_count)
         .map_err(|_| StagexTransitionError::Audit("GNU patch build count does not fit usize".to_string()))?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let patch_path = gnu_patch_output_path(patch, "gnu-patch-2.5.9")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let patch_path = report_output_path(patch, "gnu-patch-2.5.9")?;
     for (index, event) in events.iter().enumerate() {
         if index < build_count {
-            validate_gnu_patch_event(
+            validate_stage_event(
+                "GNU patch",
                 event,
                 &tinycc27_path,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
                 "planned:tinycc27-materialization:exec:tinycc27-smoke:tinycc27",
             )?;
         } else {
-            validate_gnu_patch_event(
+            validate_stage_event(
+                "GNU patch",
                 event,
                 &patch_path,
                 crate::stagex_gnu_patch::GNU_PATCH_FINAL_BLAKE3,
@@ -9392,27 +9021,6 @@ fn gnu_patch_expected_event_count(
         .map_err(|_| StagexTransitionError::Audit("GNU patch event count does not fit usize".to_string()))
 }
 
-fn validate_gnu_patch_observed_event_count(
-    expected_count: usize,
-    observed_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if expected_count == observed_count {
-        return Ok(());
-    }
-    Err(StagexTransitionError::Audit(format!(
-        "GNU patch protected audit expected {expected_count} events, observed {observed_count}"
-    )))
-}
-
-fn validate_gnu_patch_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("GNU patch", event, expected_path, expected_digest, expected_inventory_id)
-}
-
 fn validate_make_audit(
     tinycc27: &crate::stagex_tinycc27::Tinycc27InventoryReport,
     make: &crate::stagex_make::MakeInventoryReport,
@@ -9423,14 +9031,15 @@ fn validate_make_audit(
     const RECIPE_RUNNER_OFFSET: usize = 2;
     const MAKE_MALFORMED_OFFSET: usize = 3;
     let expected_count = make_expected_event_count(make)?;
-    validate_make_observed_event_count(expected_count, events.len())?;
+    validate_observed_event_count("GNU Make", expected_count, events.len())?;
     let predecessor_count = make_predecessor_event_count(make)?;
-    let tinycc27_path = tinycc27_output_path(tinycc27, "tinycc27-alias")?;
-    let make_path = make_output_path(make, "make-3.82")?;
-    let runner_path = make_output_path(make, "make-recipe-runner")?;
+    let tinycc27_path = report_output_path(tinycc27, "tinycc27-alias")?;
+    let make_path = report_output_path(make, "make-3.82")?;
+    let runner_path = report_output_path(make, "make-recipe-runner")?;
     for (index, event) in events.iter().enumerate() {
         if index < predecessor_count {
-            validate_make_event(
+            validate_stage_event(
+                "GNU Make",
                 event,
                 &tinycc27_path,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
@@ -9440,13 +9049,15 @@ fn validate_make_audit(
         }
         let smoke_offset = index.saturating_sub(predecessor_count);
         match smoke_offset {
-            MAKE_VERSION_OFFSET | MAKE_RECIPE_OFFSET | MAKE_MALFORMED_OFFSET => validate_make_event(
+            MAKE_VERSION_OFFSET | MAKE_RECIPE_OFFSET | MAKE_MALFORMED_OFFSET => validate_stage_event(
+                "GNU Make",
                 event,
                 &make_path,
                 crate::stagex_make::MAKE_FINAL_BLAKE3,
                 "planned:make-materialization:exec:make-smoke:make",
             )?,
-            RECIPE_RUNNER_OFFSET => validate_make_event(
+            RECIPE_RUNNER_OFFSET => validate_stage_event(
+                "GNU Make",
                 event,
                 &runner_path,
                 crate::stagex_make::MAKE_RECIPE_RUNNER_BLAKE3,
@@ -9462,27 +9073,6 @@ fn validate_make_audit(
     assert_eq!(events.len(), expected_count);
     assert!(predecessor_count < expected_count);
     Ok(())
-}
-
-fn validate_make_observed_event_count(
-    expected_count: usize,
-    observed_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if observed_count == expected_count {
-        return Ok(());
-    }
-    Err(StagexTransitionError::Audit(format!(
-        "GNU Make protected audit expected {expected_count} events, observed {observed_count}"
-    )))
-}
-
-fn validate_make_event(
-    event: &ProtectedSeccompAuditEvent,
-    expected_path: &Path,
-    expected_digest: &str,
-    expected_inventory_id: &str,
-) -> Result<(), StagexTransitionError> {
-    validate_stage_event("GNU Make", event, expected_path, expected_digest, expected_inventory_id)
 }
 
 fn make_predecessor_event_count(
@@ -9535,221 +9125,53 @@ fn tinycc_expected_event_count(
         .ok_or_else(|| StagexTransitionError::Audit("TinyCC expected event count overflow".to_string()))
 }
 
-fn validate_tinycc_observed_event_count(
-    expected_event_count: usize,
-    observed_event_count: usize,
-) -> Result<(), StagexTransitionError> {
-    if observed_event_count != expected_event_count {
-        return Err(StagexTransitionError::Audit(format!(
-            "TinyCC protected audit expected {expected_event_count} events, observed {observed_event_count}"
-        )));
-    }
-    assert!(expected_event_count > 0);
-    assert_eq!(observed_event_count, expected_event_count);
-    Ok(())
+trait StageOutputReport {
+    const REPORT_LABEL: &'static str;
+    fn find_output_path(&self, artifact_id: &str) -> Option<&Path>;
 }
 
-fn report_output_path(
-    outputs: &[crate::stagex_mes::MesM2Output],
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("Mes report lacks output {artifact_id}")))
+macro_rules! impl_stage_output_report {
+    ($(($ty:path, $label:literal)),+ $(,)?) => {
+        $(
+            impl StageOutputReport for $ty {
+                const REPORT_LABEL: &'static str = $label;
+
+                fn find_output_path(&self, artifact_id: &str) -> Option<&Path> {
+                    self.outputs
+                        .iter()
+                        .find(|output| output.artifact_id == artifact_id)
+                        .map(|output| output.path.as_path())
+                }
+            }
+        )+
+    };
 }
 
-fn tinycc_output_path(
-    report: &crate::stagex_tinycc::TccMesInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
+impl_stage_output_report!(
+    (crate::stagex_mes::MesM2InventoryReport, "Mes"),
+    (crate::stagex_tinycc::TccMesInventoryReport, "TinyCC"),
+    (crate::stagex_tinycc27::Tinycc27InventoryReport, "TinyCC 0.9.27"),
+    (crate::stagex_tcc_musl_v2::InventoryReport, "TinyCC musl-v2"),
+    (crate::stagex_tcc_selfhost::InventoryReport, "TinyCC self-host"),
+    (crate::stagex_m4::M4InventoryReport, "GNU M4"),
+    (crate::stagex_diffutils::DiffutilsInventoryReport, "GNU diffutils"),
+    (crate::stagex_tcc_musl::TccMuslInventoryReport, "musl-linked TinyCC"),
+    (crate::stagex_tcc_musl_prep::TccMuslPrepInventoryReport, "TinyCC musl-prep"),
+    (crate::stagex_bash::BashInventoryReport, "bash"),
+    (crate::stagex_oyacc::OyaccInventoryReport, "oyacc"),
+    (crate::stagex_bzip2::Bzip2InventoryReport, "bzip2"),
+    (crate::stagex_sed::SedInventoryReport, "GNU sed"),
+    (crate::stagex_tar::TarInventoryReport, "GNU tar"),
+    (crate::stagex_gzip::GzipInventoryReport, "gzip"),
+    (crate::stagex_gnu_patch::GnuPatchInventoryReport, "GNU patch"),
+    (crate::stagex_make::MakeInventoryReport, "GNU Make"),
+);
+
+fn report_output_path<R: StageOutputReport>(report: &R, artifact_id: &str) -> Result<PathBuf, StagexTransitionError> {
     report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("TinyCC report lacks output {artifact_id}")))
-}
-
-fn tinycc27_output_path(
-    report: &crate::stagex_tinycc27::Tinycc27InventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("TinyCC 0.9.27 report lacks output {artifact_id}")))
-}
-
-fn tcc_musl_v2_output_path(
-    report: &crate::stagex_tcc_musl_v2::InventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("TinyCC musl-v2 report lacks output {artifact_id}")))
-}
-
-fn tcc_selfhost_output_path(
-    report: &crate::stagex_tcc_selfhost::InventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("TinyCC self-host report lacks output {artifact_id}")))
-}
-
-fn m4_output_path(
-    report: &crate::stagex_m4::M4InventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("GNU M4 report lacks output {artifact_id}")))
-}
-
-fn diffutils_output_path(
-    report: &crate::stagex_diffutils::DiffutilsInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("GNU diffutils report lacks output {artifact_id}")))
-}
-
-fn tcc_musl_output_path(
-    report: &crate::stagex_tcc_musl::TccMuslInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("musl-linked TinyCC report lacks output {artifact_id}")))
-}
-
-fn tcc_musl_prep_output_path(
-    report: &crate::stagex_tcc_musl_prep::TccMuslPrepInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("TinyCC musl-prep report lacks output {artifact_id}")))
-}
-
-fn bash_output_path(
-    report: &crate::stagex_bash::BashInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("bash report lacks output {artifact_id}")))
-}
-
-fn oyacc_output_path(
-    report: &crate::stagex_oyacc::OyaccInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("oyacc report lacks output {artifact_id}")))
-}
-
-fn bzip2_output_path(
-    report: &crate::stagex_bzip2::Bzip2InventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("bzip2 report lacks output {artifact_id}")))
-}
-
-fn sed_output_path(
-    report: &crate::stagex_sed::SedInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("GNU sed report lacks output {artifact_id}")))
-}
-
-fn tar_output_path(
-    report: &crate::stagex_tar::TarInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("GNU tar report lacks output {artifact_id}")))
-}
-
-fn gzip_output_path(
-    report: &crate::stagex_gzip::GzipInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("gzip report lacks output {artifact_id}")))
-}
-
-fn gnu_patch_output_path(
-    report: &crate::stagex_gnu_patch::GnuPatchInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("GNU patch report lacks output {artifact_id}")))
-}
-
-fn make_output_path(
-    report: &crate::stagex_make::MakeInventoryReport,
-    artifact_id: &str,
-) -> Result<PathBuf, StagexTransitionError> {
-    report
-        .outputs
-        .iter()
-        .find(|output| output.artifact_id == artifact_id)
-        .map(|output| output.path.clone())
-        .ok_or_else(|| StagexTransitionError::Audit(format!("GNU Make report lacks output {artifact_id}")))
+        .find_output_path(artifact_id)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| StagexTransitionError::Audit(format!("{} report lacks output {artifact_id}", R::REPORT_LABEL)))
 }
 
 fn stage0_artifact_path(root: &Path, artifact_id: &str) -> Result<PathBuf, StagexTransitionError> {
@@ -9967,10 +9389,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expected, EXPECTED_EVENT_COUNT);
-        validate_tinycc_observed_event_count(expected, expected).unwrap();
+        validate_observed_event_count("TinyCC", expected, expected).unwrap();
 
         let missing_event_count = expected.checked_sub(1).unwrap();
-        let error = validate_tinycc_observed_event_count(expected, missing_event_count).unwrap_err();
+        let error = validate_observed_event_count("TinyCC", expected, missing_event_count).unwrap_err();
         assert!(error.to_string().contains("TinyCC protected audit expected"));
         assert!(!error.to_string().is_empty());
     }
@@ -10417,7 +9839,8 @@ mod tests {
             inventory_entry_id: Some(TCC_MUSL_V2_CANONICAL_AUTHORIZATION_ID.to_string()),
             policy_decision: "allowed".to_string(),
         };
-        validate_coreutils_event(
+        validate_stage_event(
+            "coreutils",
             &event,
             &expected_path,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -10425,7 +9848,8 @@ mod tests {
         )
         .unwrap();
         event.inventory_entry_id = Some("planned:substituted-authority".to_string());
-        let error = validate_coreutils_event(
+        let error = validate_stage_event(
+            "coreutils",
             &event,
             &expected_path,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
@@ -10620,12 +10044,12 @@ mod tests {
             policy_decision: "allowed".to_string(),
         };
         let expected_digest = event.digest_hex.clone();
-        validate_coreutils_event(&event, &expected_path, &expected_digest, inventory_id).unwrap();
+        validate_stage_event("coreutils", &event, &expected_path, &expected_digest, inventory_id).unwrap();
         event.policy_decision = "denied".to_string();
-        assert!(validate_coreutils_event(&event, &expected_path, &expected_digest, inventory_id).is_err());
+        assert!(validate_stage_event("coreutils", &event, &expected_path, &expected_digest, inventory_id).is_err());
         event.policy_decision = "allowed".to_string();
         event.digest_hex = "b".repeat(blake3::OUT_LEN * 2);
-        assert!(validate_coreutils_event(&event, &expected_path, &expected_digest, inventory_id).is_err());
+        assert!(validate_stage_event("coreutils", &event, &expected_path, &expected_digest, inventory_id).is_err());
     }
 
     #[test]
@@ -10644,9 +10068,9 @@ mod tests {
             non_claim: "test",
         };
         assert_eq!(bzip2_expected_event_count(&report).unwrap(), EXPECTED_EVENT_COUNT);
-        validate_bzip2_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
-        assert!(validate_bzip2_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT - 1).is_err());
-        assert!(validate_bzip2_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT + 1).is_err());
+        validate_observed_event_count("bzip2", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
+        assert!(validate_observed_event_count("bzip2", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT - 1).is_err());
+        assert!(validate_observed_event_count("bzip2", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT + 1).is_err());
         let mut substituted = report;
         substituted.rewrite_command_count = 2;
         assert!(bzip2_expected_event_count(&substituted).unwrap_err().to_string().contains("substituted"));
@@ -10668,17 +10092,30 @@ mod tests {
             inventory_entry_id: Some(inventory_id.to_string()),
             policy_decision: "allowed".to_string(),
         };
-        validate_bzip2_event(&event, &expected_path, crate::stagex_bzip2::BZIP2_FINAL_BLAKE3, inventory_id).unwrap();
+        validate_stage_event("bzip2", &event, &expected_path, crate::stagex_bzip2::BZIP2_FINAL_BLAKE3, inventory_id)
+            .unwrap();
         event.policy_decision = "denied".to_string();
         assert!(
-            validate_bzip2_event(&event, &expected_path, crate::stagex_bzip2::BZIP2_FINAL_BLAKE3, inventory_id)
-                .is_err()
+            validate_stage_event(
+                "bzip2",
+                &event,
+                &expected_path,
+                crate::stagex_bzip2::BZIP2_FINAL_BLAKE3,
+                inventory_id
+            )
+            .is_err()
         );
         event.policy_decision = "allowed".to_string();
         event.digest_hex = "a".repeat(blake3::OUT_LEN * 2);
         assert!(
-            validate_bzip2_event(&event, &expected_path, crate::stagex_bzip2::BZIP2_FINAL_BLAKE3, inventory_id)
-                .is_err()
+            validate_stage_event(
+                "bzip2",
+                &event,
+                &expected_path,
+                crate::stagex_bzip2::BZIP2_FINAL_BLAKE3,
+                inventory_id
+            )
+            .is_err()
         );
     }
 
@@ -10697,11 +10134,11 @@ mod tests {
             non_claim: "test",
         };
         assert_eq!(sed_expected_event_count(&report).unwrap(), EXPECTED_EVENT_COUNT);
-        validate_sed_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
+        validate_observed_event_count("GNU sed", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
         let missing = EXPECTED_EVENT_COUNT.checked_sub(1).unwrap();
         let extra = EXPECTED_EVENT_COUNT.checked_add(1).unwrap();
-        assert!(validate_sed_observed_event_count(EXPECTED_EVENT_COUNT, missing).is_err());
-        assert!(validate_sed_observed_event_count(EXPECTED_EVENT_COUNT, extra).is_err());
+        assert!(validate_observed_event_count("GNU sed", EXPECTED_EVENT_COUNT, missing).is_err());
+        assert!(validate_observed_event_count("GNU sed", EXPECTED_EVENT_COUNT, extra).is_err());
 
         let mut substituted = report;
         substituted.smoke_command_count = 2;
@@ -10726,13 +10163,20 @@ mod tests {
             inventory_entry_id: Some(inventory_id.to_string()),
             policy_decision: "allowed".to_string(),
         };
-        validate_sed_event(&event, &expected_path, crate::stagex_sed::SED_FINAL_BLAKE3, inventory_id).unwrap();
+        validate_stage_event("GNU sed", &event, &expected_path, crate::stagex_sed::SED_FINAL_BLAKE3, inventory_id)
+            .unwrap();
 
         event.policy_decision = "denied".to_string();
-        assert!(validate_sed_event(&event, &expected_path, crate::stagex_sed::SED_FINAL_BLAKE3, inventory_id).is_err());
+        assert!(
+            validate_stage_event("GNU sed", &event, &expected_path, crate::stagex_sed::SED_FINAL_BLAKE3, inventory_id)
+                .is_err()
+        );
         event.policy_decision = "allowed".to_string();
         event.inventory_entry_id = Some("planned:substituted".to_string());
-        assert!(validate_sed_event(&event, &expected_path, crate::stagex_sed::SED_FINAL_BLAKE3, inventory_id).is_err());
+        assert!(
+            validate_stage_event("GNU sed", &event, &expected_path, crate::stagex_sed::SED_FINAL_BLAKE3, inventory_id)
+                .is_err()
+        );
     }
 
     #[test]
@@ -10750,11 +10194,11 @@ mod tests {
             non_claim: "test",
         };
         assert_eq!(tar_expected_event_count(&report).unwrap(), EXPECTED_EVENT_COUNT);
-        validate_tar_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
+        validate_observed_event_count("GNU tar", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
         let missing = EXPECTED_EVENT_COUNT.checked_sub(1).unwrap();
         let extra = EXPECTED_EVENT_COUNT.checked_add(1).unwrap();
-        assert!(validate_tar_observed_event_count(EXPECTED_EVENT_COUNT, missing).is_err());
-        assert!(validate_tar_observed_event_count(EXPECTED_EVENT_COUNT, extra).is_err());
+        assert!(validate_observed_event_count("GNU tar", EXPECTED_EVENT_COUNT, missing).is_err());
+        assert!(validate_observed_event_count("GNU tar", EXPECTED_EVENT_COUNT, extra).is_err());
 
         let mut substituted = report;
         substituted.build_command_count = 29;
@@ -10780,11 +10224,11 @@ mod tests {
             non_claim: "test",
         };
         assert_eq!(gzip_expected_event_count(&report).unwrap(), EXPECTED_EVENT_COUNT);
-        validate_gzip_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
+        validate_observed_event_count("gzip", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
         let missing = EXPECTED_EVENT_COUNT.checked_sub(1).unwrap();
         let extra = EXPECTED_EVENT_COUNT.checked_add(1).unwrap();
-        assert!(validate_gzip_observed_event_count(EXPECTED_EVENT_COUNT, missing).is_err());
-        assert!(validate_gzip_observed_event_count(EXPECTED_EVENT_COUNT, extra).is_err());
+        assert!(validate_observed_event_count("gzip", EXPECTED_EVENT_COUNT, missing).is_err());
+        assert!(validate_observed_event_count("gzip", EXPECTED_EVENT_COUNT, extra).is_err());
 
         let mut substituted = report;
         substituted.generator_run_command_count = 2;
@@ -10808,11 +10252,11 @@ mod tests {
             non_claim: "test",
         };
         assert_eq!(gnu_patch_expected_event_count(&report).unwrap(), EXPECTED_EVENT_COUNT);
-        validate_gnu_patch_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
+        validate_observed_event_count("GNU patch", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
         let missing = EXPECTED_EVENT_COUNT.checked_sub(1).unwrap();
         let extra = EXPECTED_EVENT_COUNT.checked_add(1).unwrap();
-        assert!(validate_gnu_patch_observed_event_count(EXPECTED_EVENT_COUNT, missing).is_err());
-        assert!(validate_gnu_patch_observed_event_count(EXPECTED_EVENT_COUNT, extra).is_err());
+        assert!(validate_observed_event_count("GNU patch", EXPECTED_EVENT_COUNT, missing).is_err());
+        assert!(validate_observed_event_count("GNU patch", EXPECTED_EVENT_COUNT, extra).is_err());
 
         let mut substituted = report;
         substituted.build_command_count = 19;
@@ -10840,11 +10284,11 @@ mod tests {
         };
         assert_eq!(make_predecessor_event_count(&report).unwrap(), EXPECTED_PREDECESSOR_COUNT);
         assert_eq!(make_expected_event_count(&report).unwrap(), EXPECTED_EVENT_COUNT);
-        validate_make_observed_event_count(EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
+        validate_observed_event_count("GNU Make", EXPECTED_EVENT_COUNT, EXPECTED_EVENT_COUNT).unwrap();
         let missing = EXPECTED_EVENT_COUNT.checked_sub(1).unwrap();
         let extra = EXPECTED_EVENT_COUNT.checked_add(1).unwrap();
-        assert!(validate_make_observed_event_count(EXPECTED_EVENT_COUNT, missing).is_err());
-        assert!(validate_make_observed_event_count(EXPECTED_EVENT_COUNT, extra).is_err());
+        assert!(validate_observed_event_count("GNU Make", EXPECTED_EVENT_COUNT, missing).is_err());
+        assert!(validate_observed_event_count("GNU Make", EXPECTED_EVENT_COUNT, extra).is_err());
 
         let mut substituted = report;
         substituted.smoke_command_count = 2;
@@ -10868,7 +10312,8 @@ mod tests {
             inventory_entry_id: Some("planned:make-materialization:exec:make-smoke:make".to_string()),
             policy_decision: "allowed".to_string(),
         };
-        validate_make_event(
+        validate_stage_event(
+            "GNU Make",
             &event,
             &expected_path,
             crate::stagex_make::MAKE_FINAL_BLAKE3,
@@ -10878,7 +10323,8 @@ mod tests {
 
         event.policy_decision = "denied".to_string();
         assert!(
-            validate_make_event(
+            validate_stage_event(
+                "GNU Make",
                 &event,
                 &expected_path,
                 crate::stagex_make::MAKE_FINAL_BLAKE3,
@@ -10889,7 +10335,8 @@ mod tests {
         event.policy_decision = "allowed".to_string();
         event.executable_path = PathBuf::from("/stagex/substituted-make");
         assert!(
-            validate_make_event(
+            validate_stage_event(
+                "GNU Make",
                 &event,
                 &expected_path,
                 crate::stagex_make::MAKE_FINAL_BLAKE3,

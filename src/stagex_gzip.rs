@@ -5,13 +5,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::source_bundle::SourceFileType;
-use crate::source_bundle::SourceRecord;
-use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
-const SOURCE_RECORD_NAME_KEY: &str = "name";
 const GZIP_RECORD_NAME: &str = "gzip-1.2.4-src";
 const GZIP_SOURCE_OUTPUT_NAME: &str = "gzip-1.2.4";
 pub(crate) const GZIP_SOURCE_ARTIFACT_ID: &str = "gzip-1.2.4-source";
@@ -160,41 +155,34 @@ pub(crate) fn materialize_authenticated_gzip_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<GzipSourceMaterializationReport, StagexGzipError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexGzipError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexGzipError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexGzipError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir)
-        .map_err(|error| StagexGzipError::Materialization(format!("creating gzip source scratch: {error}")))?;
-    let output_path = scratch_dir.join(GZIP_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexGzipError::Materialization(format!("materializing gzip source {}: {error}", record.identity))
-    })?;
-    if !output_path.join("gzip.c").is_file() || !output_path.join("util.c").is_file() {
-        return Err(StagexGzipError::Materialization("materialized gzip tree lacks gzip.c or util.c".to_string()));
-    }
-    assert!(output_path.is_absolute());
-    assert_eq!(record.content_blake3, GZIP_SOURCE_CONTENT_BLAKE3);
+    const SPEC: SourceMaterializationSpec<'static> =
+        SourceMaterializationSpec::absolute_file_first_match("gzip", GZIP_RECORD_NAME, GZIP_SOURCE_OUTPUT_NAME);
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        |record| -> Result<(), StagexGzipError> {
+            crate::stagex_common::validate_fixed_url_archive_record(record, GZIP_SOURCE_CONTENT_BLAKE3, "gzip")
+        },
+        |_record, output_path| {
+            crate::stagex_common::validate_required_source_files(
+                &output_path,
+                &["gzip.c", "util.c"],
+                "materialized gzip tree lacks gzip.c or util.c",
+            )?;
+            Ok(output_path)
+        },
+    )?;
+    assert_eq!(materialized.record_content_blake3, GZIP_SOURCE_CONTENT_BLAKE3);
     Ok(GzipSourceMaterializationReport {
         format: GZIP_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: GZIP_SOURCE_ARTIFACT_ID,
         record_name: GZIP_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: GZIP_SOURCE_NON_CLAIM,
     })
 }
@@ -448,11 +436,12 @@ fn run_gzip_smokes(
         &empty_env,
         &request.scratch_dir.join("gzip-decompress.stderr.txt"),
     )?;
-    require_expected_process_failure(
+    crate::stagex_common::require_expected_process_failure(
         gunzip,
         &["-f", "smoke/malformed.gz"],
         source_root,
         &request.scratch_dir.join("gzip-malformed.stderr.txt"),
+        "gunzip accepted malformed input",
     )?;
     let observed = fs::read(smoke_root.join("smoke.txt"))
         .map_err(|error| StagexGzipError::Materialization(format!("reading gzip smoke output: {error}")))?;
@@ -462,33 +451,6 @@ fn run_gzip_smokes(
     assert_eq!(observed, GZIP_SMOKE_INPUT);
     assert!(smoke_root.join("smoke.txt").is_file());
     Ok(())
-}
-
-fn require_expected_process_failure(
-    executable: &Path,
-    args: &[&str],
-    current_dir: &Path,
-    stderr_path: &Path,
-) -> Result<(), StagexGzipError> {
-    match crate::stagex_mes_lib::run_bounded_process(
-        executable,
-        args,
-        current_dir,
-        &BTreeMap::<String, String>::new(),
-        stderr_path,
-    ) {
-        Err(crate::stagex_mes_lib::MesLibraryPlanError::ProcessFailure {
-            exit_code: Some(exit_code),
-            stderr,
-            ..
-        }) if exit_code != 0 && !stderr.trim().is_empty() => {
-            assert_ne!(exit_code, 0);
-            assert!(!stderr.trim().is_empty());
-            Ok(())
-        }
-        Ok(()) => Err(StagexGzipError::Materialization("gunzip accepted malformed input".to_string())),
-        Err(error) => Err(StagexGzipError::Runtime(error)),
-    }
 }
 
 fn collect_outputs(
@@ -541,30 +503,6 @@ fn validate_expected_outputs(outputs: &[GzipOutputReport]) -> Result<(), StagexG
     }
     assert_eq!(outputs.len(), GZIP_EXPECTED_OUTPUTS.len());
     assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
-}
-
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexGzipError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(GZIP_RECORD_NAME))
-        .ok_or(StagexGzipError::SourceRecordNotFound)
-}
-
-fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGzipError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != GZIP_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexGzipError::Materialization(format!(
-            "gzip source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexGzipError::Materialization(
-            "gzip source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, GZIP_SOURCE_CONTENT_BLAKE3);
     Ok(())
 }
 

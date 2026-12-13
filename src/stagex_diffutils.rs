@@ -6,12 +6,14 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
+#[cfg(test)]
 use crate::source_bundle::SourceRecordKind;
-use crate::source_bundle::materialize_source_record_for_offline_use;
-use crate::source_bundle::read_source_bundle;
+use crate::stagex_common::SourceMaterializationSpec;
 
+#[cfg(test)]
 const SOURCE_RECORD_NAME_KEY: &str = "name";
 const DIFFUTILS_RECORD_NAME: &str = "diffutils-2.7-src";
 const DIFFUTILS_SOURCE_OUTPUT_NAME: &str = "diffutils-2.7";
@@ -196,33 +198,30 @@ pub(crate) fn materialize_authenticated_diffutils_source(
     expected_manifest_blake3: &str,
     scratch_dir: &Path,
 ) -> Result<DiffutilsSourceMaterializationReport, StagexDiffutilsError> {
-    validate_bundle_path(bundle_path)?;
-    let manifest = read_source_bundle(bundle_path)
-        .map_err(|error| StagexDiffutilsError::Materialization(format!("reading source bundle: {error}")))?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "source-bundle manifest mismatch: expected {expected_manifest_blake3}, observed {}",
-            manifest.manifest_blake3
-        )));
-    }
-    let record = find_source_record(&manifest.records)?;
-    validate_source_record(record)?;
-    fs::create_dir(scratch_dir).map_err(|error| {
-        StagexDiffutilsError::Materialization(format!("creating diffutils source scratch: {error}"))
-    })?;
-    let output_path = scratch_dir.join(DIFFUTILS_SOURCE_OUTPUT_NAME);
-    materialize_source_record_for_offline_use(record, &output_path).map_err(|error| {
-        StagexDiffutilsError::Materialization(format!("materializing diffutils source {}: {error}", record.identity))
-    })?;
-    validate_materialized_source(&output_path)?;
+    const SPEC: SourceMaterializationSpec<'static> = SourceMaterializationSpec::absolute_file_first_match(
+        "diffutils",
+        DIFFUTILS_RECORD_NAME,
+        DIFFUTILS_SOURCE_OUTPUT_NAME,
+    );
+    let materialized = crate::stagex_common::materialize_authenticated_source(
+        bundle_path,
+        expected_manifest_blake3,
+        scratch_dir,
+        &SPEC,
+        validate_source_record,
+        |_record, output_path| {
+            validate_materialized_source(&output_path)?;
+            Ok(output_path)
+        },
+    )?;
     let source_materialization = DiffutilsSourceMaterializationReport {
         format: DIFFUTILS_SOURCE_REPORT_FORMAT,
-        source_bundle_manifest_blake3: manifest.manifest_blake3,
+        source_bundle_manifest_blake3: materialized.source_bundle_manifest_blake3,
         artifact_id: DIFFUTILS_SOURCE_ARTIFACT_ID,
         record_name: DIFFUTILS_RECORD_NAME,
-        record_identity: record.identity.clone(),
-        record_content_blake3: record.content_blake3.clone(),
-        output_path,
+        record_identity: materialized.record_identity,
+        record_content_blake3: materialized.record_content_blake3,
+        output_path: materialized.output_path,
         non_claim: DIFFUTILS_SOURCE_NON_CLAIM,
     };
     assert_eq!(source_materialization.record_content_blake3, DIFFUTILS_SOURCE_CONTENT_BLAKE3);
@@ -273,18 +272,6 @@ fn write_inventory(scratch_dir: &Path, report: &DiffutilsInventoryReport) -> Res
     crate::stagex_mes_lib::write_create_new(&scratch_dir.join("diffutils-inventory.json"), &bytes)?;
     assert!(!bytes.is_empty());
     assert!(scratch_dir.join("diffutils-inventory.json").is_file());
-    Ok(())
-}
-
-fn validate_bundle_path(bundle_path: &Path) -> Result<(), StagexDiffutilsError> {
-    if !bundle_path.is_absolute() || !bundle_path.is_file() {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "source bundle is not an absolute file: {}",
-            bundle_path.display()
-        )));
-    }
-    assert!(bundle_path.is_absolute());
-    assert!(bundle_path.is_file());
     Ok(())
 }
 
@@ -686,28 +673,8 @@ fn validate_expected_outputs(outputs: &[DiffutilsOutputReport]) -> Result<(), St
     Ok(())
 }
 
-fn find_source_record(records: &[SourceRecord]) -> Result<&SourceRecord, StagexDiffutilsError> {
-    records
-        .iter()
-        .find(|record| record.metadata.get(SOURCE_RECORD_NAME_KEY).map(String::as_str) == Some(DIFFUTILS_RECORD_NAME))
-        .ok_or(StagexDiffutilsError::SourceRecordNotFound)
-}
-
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexDiffutilsError> {
-    if record.kind != SourceRecordKind::FixedUrl || record.content_blake3 != DIFFUTILS_SOURCE_CONTENT_BLAKE3 {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "diffutils source record {} has substituted kind or content identity",
-            record.identity
-        )));
-    }
-    if record.files.len() != 1 || record.files.iter().any(|entry| entry.file_type != SourceFileType::Regular) {
-        return Err(StagexDiffutilsError::Materialization(
-            "diffutils source record must contain exactly one archive payload".to_string(),
-        ));
-    }
-    assert_eq!(record.kind, SourceRecordKind::FixedUrl);
-    assert_eq!(record.content_blake3, DIFFUTILS_SOURCE_CONTENT_BLAKE3);
-    Ok(())
+    crate::stagex_common::validate_fixed_url_archive_record(record, DIFFUTILS_SOURCE_CONTENT_BLAKE3, "diffutils")
 }
 
 pub(crate) fn configured_source_digest_blake3() -> String {
