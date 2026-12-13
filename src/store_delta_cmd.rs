@@ -22,7 +22,12 @@ use std::net::SocketAddr;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
 use clap::Subcommand;
@@ -52,8 +57,15 @@ use crunch_rust_cache::cas_iroh::connect_quic_alpn_bi;
 use crunch_rust_cache::cas_iroh::connect_quic_alpn_session;
 use crunch_rust_cache_core::cas_http::IROH_DELTA_ALPN;
 use crunch_rust_cache_core::cas_http::parse_iroh_endpoint_hex;
+use futures::StreamExt as _;
+use nix_compat::nixhash::NixHash;
+use nix_compat::store_path::StorePath;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest as _;
+use snix_castore::blobservice::BlobService;
+use snix_castore::directoryservice::DirectoryService;
+use snix_store::pathinfoservice::PathInfoService;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
@@ -101,6 +113,13 @@ const PEER_DELTA_PULL_TIMEOUT_SECS: u64 = 120;
 const QUIC_SERVE_DRAIN_TIMEOUT_SECS: u64 = 2;
 /// Bounded wait timeout when acquiring the local store mutation lock for `--import-store` (ms).
 const STORE_DELTA_LOCK_WAIT_TIMEOUT_MS: u64 = 300_000;
+/// Maximum `PathInfo` records scanned at `serve --from-catalog` startup when indexing
+/// previous-generation basis candidates for same-package FastCDC delta negotiation.
+const MAX_STORE_BASIS_PATHINFO_SCAN: usize = 100_000;
+/// Maximum previous-generation basis store paths retained per catalog package name.
+const MAX_STORE_BASIS_CANDIDATES_PER_PACKAGE: usize = 8;
+/// Cap on initial upfront buffer allocation when exporting a NAR in memory (1 MiB).
+const MAX_NAR_EXPORT_INITIAL_CAPACITY_BYTES: usize = 1024 * 1024;
 
 /// Wire transport for `mantle store delta serve` and `mantle store delta pull`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -177,16 +196,33 @@ pub enum StoreDeltaAction {
         #[arg(long = "max-payload-bytes", value_name = "BYTES")]
         max_payload_bytes: Option<u64>,
     },
-    /// Serve BLAKE3-indexed blobs over TCP or Ed25519-authenticated QUIC using the MPR1/MPD1
-    /// FastCDC peer delta protocol
+    /// Serve BLAKE3-indexed blobs or live Mantle store NARs over TCP or Ed25519-authenticated QUIC
+    /// using the MPR1/MPD1 FastCDC peer delta protocol
     Serve {
         /// Listen address (`HOST:PORT`)
         #[arg(long, value_name = "HOST:PORT")]
         listen: String,
 
-        /// Directory containing BLAKE3-indexed blobs (`<store-dir>/<64-hex>`)
-        #[arg(long = "store-dir", value_name = "DIR")]
-        store_dir: PathBuf,
+        /// Directory containing BLAKE3-indexed blobs (`<store-dir>/<64-hex>`). Required unless
+        /// `--from-catalog` is provided; when combined with `--from-catalog`, checked first as a
+        /// read-only on-disk blob cache before exporting from the live Mantle store.
+        #[arg(long = "store-dir", value_name = "DIR", required_unless_present = "from_catalog")]
+        store_dir: Option<PathBuf>,
+
+        /// Path to an OnixOS/Mantle `CatalogLock` JSON file (`schema_version = 1`) mapping BLAKE3
+        /// digests to local Mantle store paths for live read-only on-demand NAR serving
+        #[arg(
+            long = "from-catalog",
+            value_name = "CATALOG_JSON",
+            required_unless_present = "store_dir"
+        )]
+        from_catalog: Option<PathBuf>,
+
+        /// Optional target architecture (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`,
+        /// `x86_64-darwin`, or canonical Nickel enum tag) that must match the catalog lock's
+        /// `system` field (fail-closed cross-arch guard)
+        #[arg(long = "system", value_name = "SYSTEM", requires = "from_catalog")]
+        system: Option<String>,
 
         /// Wire transport (`tcp` or `quic`; default: `tcp`)
         #[arg(long, value_enum, default_value_t = StoreDeltaTransport::Tcp)]
@@ -341,7 +377,9 @@ pub enum StoreDeltaAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreDeltaServeConfig {
     pub listen: String,
-    pub store_dir: PathBuf,
+    pub store_dir: Option<PathBuf>,
+    pub from_catalog: Option<PathBuf>,
+    pub system: Option<String>,
     pub transport: StoreDeltaTransport,
     pub secret_key_file: Option<PathBuf>,
     pub max_requests: Option<u64>,
@@ -448,6 +486,10 @@ pub struct StoreDeltaServeReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alpn: Option<String>,
     pub store_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_backed_exports: Option<u64>,
     pub accepted_connections: u64,
     pub served_requests: u64,
     pub failed_requests: u64,
@@ -584,6 +626,8 @@ pub async fn run_async_with_store_target(
         StoreDeltaAction::Serve {
             listen,
             store_dir,
+            from_catalog,
+            system,
             transport,
             secret_key_file,
             max_requests,
@@ -593,13 +637,15 @@ pub async fn run_async_with_store_target(
             let config = StoreDeltaServeConfig {
                 listen,
                 store_dir,
+                from_catalog,
+                system,
                 transport,
                 secret_key_file,
                 max_requests,
                 max_payload_bytes,
                 min_savings_bps,
             };
-            let report = execute_serve(&config).await?;
+            let report = execute_serve_with_store_target(&config, store_target).await?;
             render_serve_report(&report, is_json_output)?
         }
         StoreDeltaAction::Pull {
@@ -731,15 +777,28 @@ pub fn bind_quic_delta_server(listen: &str, secret_key_file: Option<&Path>) -> R
 /// Execute `mantle store delta serve`, binding a TCP or Ed25519-authenticated QUIC listener
 /// and serving `MPR1`/`MPD1` peer delta requests.
 pub async fn execute_serve(config: &StoreDeltaServeConfig) -> Result<StoreDeltaServeReport, RunError> {
-    validate_serve_config(config)?;
+    execute_serve_with_store_target(config, None).await
+}
+
+/// Execute `mantle store delta serve` with an optional local Mantle store target used when
+/// `config.from_catalog` is enabled.
+///
+/// Opens `StoreHandle` at most ONCE in strictly read-only mode (never acquiring
+/// `StoreMutationGuard`) before binding the TCP/QUIC listener, and fails closed on invalid
+/// catalogs, unknown digests, oversized NARs, or BLAKE3/SHA-256 verification mismatches.
+pub async fn execute_serve_with_store_target(
+    config: &StoreDeltaServeConfig,
+    store_target: Option<&StoreImportTarget>,
+) -> Result<StoreDeltaServeReport, RunError> {
+    let backing = prepare_serve_backing(config, store_target).await?;
     let report = match config.transport {
         StoreDeltaTransport::Tcp => {
             let listener = bind_delta_listener(&config.listen).await?;
-            serve_on_listener(listener, config).await?
+            serve_on_listener_with_backing(listener, config, backing).await?
         }
         StoreDeltaTransport::Quic => {
             let server = bind_quic_delta_server(&config.listen, config.secret_key_file.as_deref())?;
-            serve_on_quic_server(server, config).await?
+            serve_on_quic_server_with_backing(server, config, backing).await?
         }
     };
     debug_assert_eq!(report.action, "serve");
@@ -752,7 +811,25 @@ pub async fn serve_on_listener(
     listener: TcpListener,
     config: &StoreDeltaServeConfig,
 ) -> Result<StoreDeltaServeReport, RunError> {
-    validate_serve_config(config)?;
+    serve_on_listener_with_store_target(listener, config, None).await
+}
+
+/// Serve `MPR1`/`MPD1` peer delta requests on an already-bound `TcpListener` with an optional
+/// local Mantle store target for `--from-catalog` live NAR serving.
+pub async fn serve_on_listener_with_store_target(
+    listener: TcpListener,
+    config: &StoreDeltaServeConfig,
+    store_target: Option<&StoreImportTarget>,
+) -> Result<StoreDeltaServeReport, RunError> {
+    let backing = prepare_serve_backing(config, store_target).await?;
+    serve_on_listener_with_backing(listener, config, backing).await
+}
+
+async fn serve_on_listener_with_backing(
+    listener: TcpListener,
+    config: &StoreDeltaServeConfig,
+    backing: ServeBackingHandle,
+) -> Result<StoreDeltaServeReport, RunError> {
     let negotiator = build_negotiator(config.max_payload_bytes)?;
     let server_min_savings_bps = config.min_savings_bps.unwrap_or(0);
     let local_addr = listener
@@ -764,7 +841,8 @@ pub async fn serve_on_listener(
         target: "mantle::store_delta",
         transport = "tcp",
         listen_addr = %listen_addr,
-        store_dir = %config.store_dir.display(),
+        store_dir = %backing.store_dir_label,
+        catalog_entries = ?backing.backend.catalog_entries_count(),
         max_requests = ?config.max_requests,
         max_payload_bytes = negotiator.transfer().max_payload_bytes(),
         min_savings_bps = server_min_savings_bps,
@@ -793,7 +871,7 @@ pub async fn serve_on_listener(
         let (stream, peer_addr) =
             accepted.map_err(|err| RunError::Internal(format!("accepting store delta TCP connection: {err}")))?;
 
-        match dispatch_peer_connection(stream, peer_addr, &config.store_dir, negotiator, server_min_savings_bps).await {
+        match dispatch_peer_connection(stream, peer_addr, &backing.backend, negotiator, server_min_savings_bps).await {
             Some(request_report) => {
                 served_count = served_count.saturating_add(1);
                 if requests.len() < MAX_RECORDED_SERVE_REQUESTS {
@@ -806,6 +884,11 @@ pub async fn serve_on_listener(
         }
     }
 
+    let catalog_entries = backing.backend.catalog_entries_count();
+    let store_backed_exports = backing.backend.store_backed_exports_count();
+    let store_dir_label = backing.store_dir_label;
+    drop(backing._store_handle);
+
     debug_assert!(requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
     debug_assert!(u64::try_from(requests.len()).unwrap_or(u64::MAX) <= served_count);
     Ok(StoreDeltaServeReport {
@@ -814,7 +897,9 @@ pub async fn serve_on_listener(
         listen_addr,
         endpoint_id: None,
         alpn: None,
-        store_dir: config.store_dir.display().to_string(),
+        store_dir: store_dir_label,
+        catalog_entries,
+        store_backed_exports,
         accepted_connections: served_count.saturating_add(failed_count),
         served_requests: served_count,
         failed_requests: failed_count,
@@ -848,7 +933,29 @@ pub async fn serve_on_quic_server(
     server: QuicAlpnServer,
     config: &StoreDeltaServeConfig,
 ) -> Result<StoreDeltaServeReport, RunError> {
-    validate_serve_config(config)?;
+    serve_on_quic_server_with_store_target(server, config, None).await
+}
+
+/// Serve `MPR1`/`MPD1` peer delta requests on an already-bound Ed25519-authenticated
+/// [`QuicAlpnServer`] with an optional local Mantle store target for `--from-catalog` live NAR
+/// serving.
+pub async fn serve_on_quic_server_with_store_target(
+    server: QuicAlpnServer,
+    config: &StoreDeltaServeConfig,
+    store_target: Option<&StoreImportTarget>,
+) -> Result<StoreDeltaServeReport, RunError> {
+    if config.transport != StoreDeltaTransport::Quic {
+        return Err(RunError::Internal("serve_on_quic_server requires StoreDeltaTransport::Quic".to_string()));
+    }
+    let backing = prepare_serve_backing(config, store_target).await?;
+    serve_on_quic_server_with_backing(server, config, backing).await
+}
+
+async fn serve_on_quic_server_with_backing(
+    server: QuicAlpnServer,
+    config: &StoreDeltaServeConfig,
+    backing: ServeBackingHandle,
+) -> Result<StoreDeltaServeReport, RunError> {
     if config.transport != StoreDeltaTransport::Quic {
         return Err(RunError::Internal("serve_on_quic_server requires StoreDeltaTransport::Quic".to_string()));
     }
@@ -866,7 +973,8 @@ pub async fn serve_on_quic_server(
         listen_addr = %listen_addr,
         endpoint_id = %endpoint_id_hex,
         alpn = %alpn,
-        store_dir = %config.store_dir.display(),
+        store_dir = %backing.store_dir_label,
+        catalog_entries = ?backing.backend.catalog_entries_count(),
         max_requests = ?config.max_requests,
         max_payload_bytes = negotiator.transfer().max_payload_bytes(),
         min_savings_bps = server_min_savings_bps,
@@ -903,8 +1011,15 @@ pub async fn serve_on_quic_server(
             }
         };
 
-        let shutdown_requested =
-            serve_quic_connection(&conn, config, negotiator, server_min_savings_bps, &mut counters).await;
+        let shutdown_requested = serve_quic_connection(
+            &conn,
+            config.max_requests,
+            &backing.backend,
+            negotiator,
+            server_min_savings_bps,
+            &mut counters,
+        )
+        .await;
         if shutdown_requested {
             break;
         }
@@ -912,6 +1027,11 @@ pub async fn serve_on_quic_server(
 
     let accepted_connections = server.accepted_connections();
     server.close().await;
+
+    let catalog_entries = backing.backend.catalog_entries_count();
+    let store_backed_exports = backing.backend.store_backed_exports_count();
+    let store_dir_label = backing.store_dir_label;
+    drop(backing._store_handle);
 
     debug_assert!(counters.requests.len() <= MAX_RECORDED_SERVE_REQUESTS);
     debug_assert!(u64::try_from(counters.requests.len()).unwrap_or(u64::MAX) <= counters.served_count);
@@ -921,7 +1041,9 @@ pub async fn serve_on_quic_server(
         listen_addr,
         endpoint_id: Some(endpoint_id_hex),
         alpn: Some(alpn),
-        store_dir: config.store_dir.display().to_string(),
+        store_dir: store_dir_label,
+        catalog_entries,
+        store_backed_exports,
         accepted_connections,
         served_requests: counters.served_count,
         failed_requests: counters.failed_count,
@@ -940,12 +1062,13 @@ fn has_reached_request_limit(max_requests: Option<u64>, served_count: u64, faile
 
 async fn serve_quic_connection(
     conn: &QuicAlpnConnection,
-    config: &StoreDeltaServeConfig,
+    max_requests: Option<u64>,
+    backend: &Arc<StoreServeBackend>,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
     counters: &mut QuicServeCounters,
 ) -> bool {
-    assert!(config.store_dir.is_dir());
+    assert!(backend.has_source());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
     let peer_addr = conn.remote_addr();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_QUIC_CONN));
@@ -957,7 +1080,7 @@ async fn serve_quic_connection(
         let in_flight_u64 = u64::try_from(in_flight.len()).unwrap_or(u64::MAX);
         let reached_stream_cap = streams_on_conn >= MAX_STREAMS_PER_QUIC_CONNECTION;
         let reached_request_cap = has_reached_request_limit(
-            config.max_requests,
+            max_requests,
             counters.served_count.saturating_add(in_flight_u64),
             counters.failed_count,
         );
@@ -1009,13 +1132,13 @@ async fn serve_quic_connection(
                 match outcome {
                     QuicStreamAcceptOutcome::Stream(stream) => {
                         streams_on_conn = streams_on_conn.saturating_add(1);
-                        let store_dir = config.store_dir.clone();
+                        let task_backend = Arc::clone(backend);
                         in_flight.spawn(async move {
                             let _permit = permit;
                             dispatch_quic_stream(
                                 stream,
                                 peer_addr,
-                                &store_dir,
+                                &task_backend,
                                 negotiator,
                                 server_min_savings_bps,
                             )
@@ -1185,13 +1308,13 @@ async fn accept_quic_stream_or_ctrl_c(conn: &QuicAlpnConnection) -> QuicStreamAc
 async fn dispatch_peer_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
-    store_dir: &Path,
+    backend: &StoreServeBackend,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
 ) -> Option<StoreDeltaServeRequestReport> {
-    assert!(store_dir.is_dir());
+    assert!(backend.has_source());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
-    let conn_future = handle_peer_delta_connection(&mut stream, store_dir, negotiator, server_min_savings_bps);
+    let conn_future = handle_peer_delta_connection(&mut stream, backend, negotiator, server_min_savings_bps);
     match tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), conn_future).await {
         Ok(Ok(request_report)) => {
             tracing::info!(
@@ -1235,13 +1358,13 @@ async fn dispatch_peer_connection(
 async fn dispatch_quic_stream(
     mut stream: QuicAlpnStream,
     peer_addr: SocketAddr,
-    store_dir: &Path,
+    backend: &StoreServeBackend,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
 ) -> Option<StoreDeltaServeRequestReport> {
-    assert!(store_dir.is_dir());
+    assert!(backend.has_source());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
-    let conn_future = handle_peer_delta_connection(&mut stream, store_dir, negotiator, server_min_savings_bps);
+    let conn_future = handle_peer_delta_connection(&mut stream, backend, negotiator, server_min_savings_bps);
     match tokio::time::timeout(Duration::from_secs(PEER_DELTA_IO_TIMEOUT_SECS), conn_future).await {
         Ok(Ok(request_report)) => {
             let _ = stream.finish_send();
@@ -2455,7 +2578,106 @@ fn build_sync_report(
     }
 }
 
-fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<(), RunError> {
+#[derive(Debug, Clone)]
+struct CatalogServeEntry {
+    store_path: StorePath<String>,
+    expected_nar_sha256: Option<[u8; 32]>,
+    package_names: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CatalogServeIndex {
+    entries: BTreeMap<[u8; 32], CatalogServeEntry>,
+    package_names: BTreeSet<String>,
+}
+
+struct CatalogStoreBackend {
+    entries: BTreeMap<[u8; 32], CatalogServeEntry>,
+    basis_candidates_by_package: BTreeMap<String, Vec<StorePath<String>>>,
+    pathinfo_service: Arc<dyn PathInfoService>,
+    blob_service: Arc<dyn BlobService>,
+    directory_service: Arc<dyn DirectoryService>,
+    store_backed_exports: AtomicU64,
+}
+
+struct StoreServeBackend {
+    /// Optional read-only on-disk BLAKE3 blob directory (`--store-dir`), checked before
+    /// falling back to live `StoreHandle` NAR export when combined with `--from-catalog`.
+    store_dir: Option<PathBuf>,
+    /// Optional live read-only Mantle store catalog index (`--from-catalog`).
+    catalog: Option<Arc<CatalogStoreBackend>>,
+}
+
+impl StoreServeBackend {
+    fn has_source(&self) -> bool {
+        let dir_ok = self.store_dir.as_deref().is_none_or(Path::is_dir);
+        dir_ok && (self.store_dir.is_some() || self.catalog.is_some())
+    }
+
+    fn catalog_entries_count(&self) -> Option<usize> {
+        self.catalog.as_ref().map(|catalog| catalog.entries.len())
+    }
+
+    fn store_backed_exports_count(&self) -> Option<u64> {
+        self.catalog.as_ref().map(|catalog| catalog.store_backed_exports.load(Ordering::Relaxed))
+    }
+}
+
+struct ServeBackingHandle {
+    _store_handle: Option<crunch_store::StoreHandle>,
+    backend: Arc<StoreServeBackend>,
+    store_dir_label: String,
+}
+
+struct BoundedAsyncVecWriter {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedAsyncVecWriter {
+    fn with_limit(expected_size: u64, max_bytes: u64) -> Result<Self, RunError> {
+        assert!(max_bytes > 0);
+        let limit_usize = usize::try_from(max_bytes).map_err(|_| {
+            RunError::Internal(format!("configured --max-payload-bytes ({max_bytes}) exceeds addressable memory"))
+        })?;
+        let initial_cap = usize::try_from(expected_size)
+            .unwrap_or(0)
+            .min(limit_usize)
+            .min(MAX_NAR_EXPORT_INITIAL_CAPACITY_BYTES);
+        Ok(Self {
+            bytes: Vec::with_capacity(initial_cap),
+            max_bytes: limit_usize,
+        })
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl AsyncWrite for BoundedAsyncVecWriter {
+    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let next_len = self.bytes.len().saturating_add(buf.len());
+        if next_len > self.max_bytes {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("exported store NAR exceeds configured --max-payload-bytes bound ({} bytes)", self.max_bytes),
+            )));
+        }
+        self.bytes.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<Option<CatalogSystem>, RunError> {
     if config.listen.trim().is_empty() {
         return Err(RunError::Internal("--listen address must not be empty".to_string()));
     }
@@ -2468,12 +2690,29 @@ fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<(), RunError>
             RunError::Internal(format!("parsing store delta QUIC --listen address '{trimmed}': {err}"))
         })?;
     }
-    if !config.store_dir.is_dir() {
+    if config.store_dir.is_none() && config.from_catalog.is_none() {
+        return Err(RunError::Internal("either --store-dir or --from-catalog is required for serve".to_string()));
+    }
+    if config.system.is_some() && config.from_catalog.is_none() {
+        return Err(RunError::Internal("--system is only valid with --from-catalog".to_string()));
+    }
+    if let Some(store_dir) = config.store_dir.as_deref()
+        && !store_dir.is_dir()
+    {
         return Err(RunError::Internal(format!(
             "store delta --store-dir {} does not exist or is not a directory",
-            config.store_dir.display()
+            store_dir.display()
         )));
     }
+    if let Some(catalog_path) = config.from_catalog.as_deref()
+        && catalog_path.as_os_str().is_empty()
+    {
+        return Err(RunError::Internal("--from-catalog path must not be empty".to_string()));
+    }
+    let expected_system = match config.system.as_deref() {
+        Some(raw_sys) => Some(parse_sync_catalog_system(raw_sys)?),
+        None => None,
+    };
     if config.max_requests == Some(0) {
         return Err(RunError::Internal("--max-requests must be greater than zero".to_string()));
     }
@@ -2481,9 +2720,269 @@ fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<(), RunError>
         validate_min_savings_bps(min_savings_bps)?;
     }
     let _negotiator = build_negotiator(config.max_payload_bytes)?;
-    debug_assert!(config.store_dir.is_dir());
+    debug_assert!(config.store_dir.is_some() || config.from_catalog.is_some());
     debug_assert!(config.max_requests != Some(0));
-    Ok(())
+    Ok(expected_system)
+}
+
+async fn prepare_serve_backing(
+    config: &StoreDeltaServeConfig,
+    store_target: Option<&StoreImportTarget>,
+) -> Result<ServeBackingHandle, RunError> {
+    let expected_system = validate_serve_config(config)?;
+    let Some(catalog_path) = config.from_catalog.as_deref() else {
+        let store_dir = config.store_dir.clone().ok_or_else(|| {
+            RunError::Internal("either --store-dir or --from-catalog is required for serve".to_string())
+        })?;
+        let store_dir_label = store_dir.display().to_string();
+        return Ok(ServeBackingHandle {
+            _store_handle: None,
+            backend: Arc::new(StoreServeBackend {
+                store_dir: Some(store_dir),
+                catalog: None,
+            }),
+            store_dir_label,
+        });
+    };
+
+    let target = store_target.ok_or_else(|| {
+        RunError::Internal(
+            "--from-catalog requires a local Mantle store target (invoke through `mantle store delta serve`)"
+                .to_string(),
+        )
+    })?;
+    if target.store_dir.is_empty() || !Path::new(&target.store_dir).is_absolute() {
+        return Err(RunError::Internal(format!(
+            "logical store directory must be absolute and non-empty: {:?}",
+            target.store_dir
+        )));
+    }
+    if target.state_dir.as_os_str().is_empty() {
+        return Err(RunError::Internal("Mantle store state directory must not be empty".to_string()));
+    }
+    if target.output_dir.as_os_str().is_empty() {
+        return Err(RunError::Internal("Mantle store output directory must not be empty".to_string()));
+    }
+
+    let index = load_catalog_serve_index(catalog_path, expected_system, &target.store_dir)?;
+
+    crunch_store::StoreConfig::preflight_backend_identity_for(
+        target.backend,
+        &target.state_dir,
+        &target.store_dir,
+        &target.base_state_dirs,
+        target.source_admission.as_deref(),
+    )
+    .map_err(|error| RunError::Internal(format!("opening store for serve --from-catalog: {error}")))?;
+
+    // Open StoreHandle ONCE in read-only mode (never acquiring StoreMutationGuard).
+    let store_handle = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+        backend: target.backend,
+        state_dir: target.state_dir.clone(),
+        output_dir: target.output_dir.clone(),
+        remote_cache_urls: Vec::new(),
+        fallback_mode: crunch_store::StoreFallbackMode::Practical,
+        store_dir: target.store_dir.clone(),
+        base_state_dirs: target.base_state_dirs.clone(),
+        source_admission: target.source_admission.clone(),
+    })
+    .await
+    .map_err(|error| RunError::Internal(format!("opening store for serve --from-catalog: {error}")))?;
+
+    let pathinfo_service = store_handle.pathinfo_service();
+    let blob_service = store_handle.blob_service();
+    let directory_service = store_handle.directory_service();
+    let basis_candidates_by_package = index_store_basis_candidates(&pathinfo_service, &index.package_names).await?;
+
+    let store_dir_label = match config.store_dir.as_deref() {
+        Some(dir) => dir.display().to_string(),
+        None => target.store_dir.clone(),
+    };
+    let catalog_backend = Arc::new(CatalogStoreBackend {
+        entries: index.entries,
+        basis_candidates_by_package,
+        pathinfo_service,
+        blob_service,
+        directory_service,
+        store_backed_exports: AtomicU64::new(0),
+    });
+
+    Ok(ServeBackingHandle {
+        _store_handle: Some(store_handle),
+        backend: Arc::new(StoreServeBackend {
+            store_dir: config.store_dir.clone(),
+            catalog: Some(catalog_backend),
+        }),
+        store_dir_label,
+    })
+}
+
+fn parse_catalog_nar_sha256_sri(sri: &str) -> Result<[u8; 32], RunError> {
+    let trimmed = sri.trim();
+    if trimmed.is_empty() {
+        return Err(RunError::Internal("catalog NAR expected SRI hash must not be empty".to_string()));
+    }
+    let parsed = NixHash::from_sri(trimmed)
+        .map_err(|err| RunError::Internal(format!("malformed catalog NAR SRI hash '{trimmed}': {err}")))?;
+    match parsed {
+        NixHash::Sha256(digest) => Ok(digest),
+        other => Err(RunError::Internal(format!(
+            "unsupported catalog NAR SRI hash algorithm '{}' in '{trimmed}'; expected sha256",
+            other.algo()
+        ))),
+    }
+}
+
+fn load_catalog_serve_index(
+    catalog_path: &Path,
+    expected_system: Option<CatalogSystem>,
+    store_dir_prefix: &str,
+) -> Result<CatalogServeIndex, RunError> {
+    assert!(!catalog_path.as_os_str().is_empty());
+    assert!(!store_dir_prefix.is_empty());
+
+    let raw_bytes = read_bounded_file(catalog_path, "serve catalog", MAX_SYNC_CATALOG_BYTES, "maximum serve catalog")?;
+    let raw_text = std::str::from_utf8(&raw_bytes).map_err(|err| {
+        RunError::Internal(format!("serve catalog {} is not valid UTF-8: {err}", catalog_path.display()))
+    })?;
+    let catalog = CatalogLock::from_json_str(raw_text)
+        .map_err(|err| RunError::Internal(format!("parsing serve catalog JSON {}: {err}", catalog_path.display())))?;
+
+    if catalog.packages.is_empty() {
+        return Err(RunError::Internal(format!(
+            "serve catalog {} must contain at least one package entry",
+            catalog_path.display()
+        )));
+    }
+    if catalog.packages.len() > MAX_SYNC_MANIFEST_ITEMS {
+        return Err(RunError::Internal(format!(
+            "serve catalog {} exceeds maximum entry limit ({} > {MAX_SYNC_MANIFEST_ITEMS})",
+            catalog_path.display(),
+            catalog.packages.len()
+        )));
+    }
+    if let Some(required_system) = expected_system
+        && catalog.system != required_system
+    {
+        return Err(RunError::Internal(format!(
+            "serve catalog {} system mismatch: catalog targets '{}' ({}), but --system requires '{}' ({})",
+            catalog_path.display(),
+            catalog.system.as_triple(),
+            catalog.system.as_tag(),
+            required_system.as_triple(),
+            required_system.as_tag(),
+        )));
+    }
+
+    let mut entries: BTreeMap<[u8; 32], CatalogServeEntry> = BTreeMap::new();
+    let mut package_names: BTreeSet<String> = BTreeSet::new();
+
+    for (pkg_name, entry) in &catalog.packages {
+        let blake3_digest = parse_blake3_hex(&entry.blake3).map_err(|err| {
+            RunError::Internal(format!("serve catalog package '{pkg_name}' invalid blake3 '{}': {err}", entry.blake3))
+        })?;
+        let _basename = extract_safe_store_basename(pkg_name, &entry.store_path)?;
+        let store_path =
+            StorePath::<String>::from_absolute_path_with_prefix(entry.store_path.as_bytes(), store_dir_prefix)
+                .map_err(|err| {
+                    RunError::Internal(format!(
+                        "serve catalog package '{pkg_name}' store_path '{}' is invalid for store_dir '{store_dir_prefix}': {err}",
+                        entry.store_path
+                    ))
+                })?;
+        let canonical = store_path.to_absolute_path_with_prefix(store_dir_prefix);
+        if canonical != entry.store_path {
+            return Err(RunError::Internal(format!(
+                "serve catalog package '{pkg_name}' store_path '{}' is not canonical (expected '{canonical}')",
+                entry.store_path
+            )));
+        }
+        let expected_nar_sha256 = match entry.nar_hash.as_deref() {
+            Some(sri) => Some(parse_catalog_nar_sha256_sri(sri).map_err(|err| {
+                RunError::Internal(format!("serve catalog package '{pkg_name}' invalid nar_hash: {err}"))
+            })?),
+            None => None,
+        };
+
+        if let Some(existing) = entries.get_mut(&blake3_digest) {
+            if existing.store_path != store_path {
+                return Err(RunError::Internal(format!(
+                    "serve catalog {} has conflicting duplicate blake3 {} mapping to '{}' and '{}'",
+                    catalog_path.display(),
+                    encode_digest_hex(&blake3_digest),
+                    existing.store_path.to_absolute_path_with_prefix(store_dir_prefix),
+                    canonical,
+                )));
+            }
+            if let (Some(prev_sha256), Some(next_sha256)) = (existing.expected_nar_sha256, expected_nar_sha256)
+                && prev_sha256 != next_sha256
+            {
+                return Err(RunError::Internal(format!(
+                    "serve catalog {} has conflicting nar_hash for duplicate blake3 {} ('{}')",
+                    catalog_path.display(),
+                    encode_digest_hex(&blake3_digest),
+                    canonical,
+                )));
+            }
+            if existing.expected_nar_sha256.is_none() {
+                existing.expected_nar_sha256 = expected_nar_sha256;
+            }
+            existing.package_names.insert(pkg_name.clone());
+        } else {
+            let mut pkg_set = BTreeSet::new();
+            pkg_set.insert(pkg_name.clone());
+            entries.insert(blake3_digest, CatalogServeEntry {
+                store_path,
+                expected_nar_sha256,
+                package_names: pkg_set,
+            });
+        }
+        package_names.insert(pkg_name.clone());
+    }
+
+    debug_assert!(!entries.is_empty());
+    debug_assert!(entries.len() <= MAX_SYNC_MANIFEST_ITEMS);
+    Ok(CatalogServeIndex { entries, package_names })
+}
+
+fn store_path_name_matches_package(store_path_name: &str, package_name: &str) -> bool {
+    !package_name.is_empty()
+        && (store_path_name == package_name
+            || (store_path_name.starts_with(package_name)
+                && store_path_name.as_bytes().get(package_name.len()) == Some(&b'-')))
+}
+
+async fn index_store_basis_candidates(
+    pathinfo_service: &Arc<dyn PathInfoService>,
+    package_names: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<StorePath<String>>>, RunError> {
+    if package_names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut by_package: BTreeMap<String, BTreeSet<StorePath<String>>> = BTreeMap::new();
+    let mut stream = pathinfo_service.list();
+    let mut scanned: usize = 0;
+
+    while let Some(item) = stream.next().await {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_STORE_BASIS_PATHINFO_SCAN {
+            break;
+        }
+        let path_info = item.map_err(|err| {
+            RunError::Internal(format!("scanning store PathInfo index for serve --from-catalog: {err}"))
+        })?;
+        let candidate_name = path_info.store_path.name().as_ref();
+        for pkg_name in package_names {
+            if store_path_name_matches_package(candidate_name, pkg_name) {
+                let bucket = by_package.entry(pkg_name.clone()).or_default();
+                if bucket.len() < MAX_STORE_BASIS_CANDIDATES_PER_PACKAGE {
+                    bucket.insert(path_info.store_path.clone());
+                }
+            }
+        }
+    }
+
+    Ok(by_package.into_iter().map(|(pkg, set)| (pkg, set.into_iter().collect())).collect())
 }
 
 fn validate_min_savings_bps(min_savings_bps: u16) -> Result<(), RunError> {
@@ -2514,14 +3013,14 @@ fn build_negotiator(max_payload_bytes: Option<u64>) -> Result<FastCdcPeerDeltaNe
 
 async fn handle_peer_delta_connection<S>(
     stream: &mut S,
-    store_dir: &Path,
+    backend: &StoreServeBackend,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
 ) -> Result<StoreDeltaServeRequestReport, RunError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    assert!(store_dir.is_dir());
+    assert!(backend.has_source());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
 
     let request = read_peer_delta_request(stream)
@@ -2533,19 +3032,19 @@ where
         .with_max_payload_bytes(effective_max_bytes)
         .with_min_savings_bps(effective_min_savings_bps);
 
-    let target_payload = read_store_dir_blob(store_dir, &effective_request.target_digest, effective_max_bytes)?
-        .ok_or_else(|| {
-            RunError::Internal(format!(
-                "requested target blob {} not found in store directory {}",
-                encode_digest_hex(&effective_request.target_digest),
-                store_dir.display()
-            ))
-        })?;
+    let target_payload =
+        resolve_serve_target_blob(backend, &effective_request.target_digest, effective_max_bytes).await?;
     let target_len_bytes = u64::try_from(target_payload.len()).unwrap_or(u64::MAX);
 
     let base_payload = match effective_request.base_digest {
         Some(base_digest) if base_digest != effective_request.target_digest => {
-            read_store_dir_optional_base(store_dir, &base_digest, effective_max_bytes)?
+            resolve_serve_optional_base_blob(
+                backend,
+                &effective_request.target_digest,
+                &base_digest,
+                effective_max_bytes,
+            )
+            .await?
         }
         _ => None,
     };
@@ -2559,6 +3058,185 @@ where
 
     debug_assert!(framed_wire_bytes > 0);
     Ok(serve_request_report_from_frame(&effective_request, &frame, target_len_bytes, framed_wire_bytes))
+}
+
+async fn resolve_serve_target_blob(
+    backend: &StoreServeBackend,
+    target_digest: &[u8; 32],
+    max_payload_bytes: u64,
+) -> Result<Vec<u8>, RunError> {
+    assert!(max_payload_bytes > 0);
+    if let Some(store_dir) = backend.store_dir.as_deref()
+        && let Some(bytes) = read_store_dir_blob(store_dir, target_digest, max_payload_bytes)?
+    {
+        return Ok(bytes);
+    }
+    if let Some(catalog) = backend.catalog.as_deref() {
+        let Some(entry) = catalog.entries.get(target_digest) else {
+            return Err(RunError::Internal(format!(
+                "requested target blob {} not found in serve catalog",
+                encode_digest_hex(target_digest)
+            )));
+        };
+        return export_verified_catalog_store_nar(catalog, target_digest, entry, max_payload_bytes).await;
+    }
+    let store_dir_display =
+        backend.store_dir.as_deref().map_or_else(|| "<none>".to_string(), |dir| dir.display().to_string());
+    Err(RunError::Internal(format!(
+        "requested target blob {} not found in store directory {}",
+        encode_digest_hex(target_digest),
+        store_dir_display,
+    )))
+}
+
+async fn resolve_serve_optional_base_blob(
+    backend: &StoreServeBackend,
+    target_digest: &[u8; 32],
+    base_digest: &[u8; 32],
+    max_payload_bytes: u64,
+) -> Result<Option<Vec<u8>>, RunError> {
+    assert!(max_payload_bytes > 0);
+    if let Some(store_dir) = backend.store_dir.as_deref()
+        && let Some(bytes) = read_store_dir_optional_base(store_dir, base_digest, max_payload_bytes)?
+    {
+        return Ok(Some(bytes));
+    }
+    let Some(catalog) = backend.catalog.as_deref() else {
+        return Ok(None);
+    };
+
+    if let Some(base_entry) = catalog.entries.get(base_digest) {
+        return match export_verified_catalog_store_nar(catalog, base_digest, base_entry, max_payload_bytes).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.to_string().contains("exceeds configured --max-payload-bytes bound") => Ok(None),
+            Err(other) => Err(other),
+        };
+    }
+
+    let Some(target_entry) = catalog.entries.get(target_digest) else {
+        return Ok(None);
+    };
+
+    let mut checked_digests = BTreeSet::new();
+    checked_digests.insert(*target_entry.store_path.digest());
+    for pkg_name in &target_entry.package_names {
+        let Some(candidates) = catalog.basis_candidates_by_package.get(pkg_name) else {
+            continue;
+        };
+        for candidate_path in candidates {
+            if !checked_digests.insert(*candidate_path.digest()) {
+                continue;
+            }
+            let Ok(Some(path_info)) = catalog.pathinfo_service.get(*candidate_path.digest()).await else {
+                continue;
+            };
+            if path_info.store_path != *candidate_path || path_info.nar_size > max_payload_bytes {
+                continue;
+            }
+            let Ok(nar_bytes) = export_bounded_store_nar_bytes(catalog, &path_info, max_payload_bytes).await else {
+                continue;
+            };
+            if u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX) != path_info.nar_size {
+                continue;
+            }
+            let actual_sha256: [u8; 32] = sha2::Sha256::digest(&nar_bytes).into();
+            if actual_sha256 != path_info.nar_sha256 {
+                continue;
+            }
+            if *blake3::hash(&nar_bytes).as_bytes() == *base_digest {
+                catalog.store_backed_exports.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(nar_bytes));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+async fn export_verified_catalog_store_nar(
+    catalog: &CatalogStoreBackend,
+    expected_blake3: &[u8; 32],
+    entry: &CatalogServeEntry,
+    max_payload_bytes: u64,
+) -> Result<Vec<u8>, RunError> {
+    assert!(max_payload_bytes > 0);
+    let hex_digest = encode_digest_hex(expected_blake3);
+    let path_info = catalog
+        .pathinfo_service
+        .get(*entry.store_path.digest())
+        .await
+        .map_err(|err| RunError::Internal(format!("querying store PathInfo for target {hex_digest}: {err}")))?
+        .ok_or_else(|| {
+            RunError::Internal(format!("catalog target {hex_digest} is not present in the local Mantle store"))
+        })?;
+    if path_info.store_path != entry.store_path {
+        return Err(RunError::Internal(format!("store PathInfo identity mismatch for catalog target {hex_digest}")));
+    }
+    if path_info.nar_size > max_payload_bytes {
+        return Err(RunError::Internal(format!(
+            "store NAR for catalog target {hex_digest} exceeds configured --max-payload-bytes bound ({} > {max_payload_bytes} bytes)",
+            path_info.nar_size
+        )));
+    }
+    if let Some(expected_sha256) = entry.expected_nar_sha256
+        && path_info.nar_sha256 != expected_sha256
+    {
+        return Err(RunError::Internal(format!(
+            "store PathInfo SHA-256 mismatch against catalog nar_hash for target {hex_digest}"
+        )));
+    }
+
+    let nar_bytes = export_bounded_store_nar_bytes(catalog, &path_info, max_payload_bytes).await?;
+    let actual_len = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
+    if actual_len != path_info.nar_size {
+        return Err(RunError::Internal(format!(
+            "exported store NAR length mismatch for target {hex_digest} (expected {} bytes, got {actual_len} bytes)",
+            path_info.nar_size
+        )));
+    }
+
+    let actual_blake3 = *blake3::hash(&nar_bytes).as_bytes();
+    if actual_blake3 != *expected_blake3 {
+        return Err(RunError::Internal(format!(
+            "exported store NAR failed BLAKE3 integrity check for target {hex_digest} (got {})",
+            encode_digest_hex(&actual_blake3)
+        )));
+    }
+
+    let actual_sha256: [u8; 32] = sha2::Sha256::digest(&nar_bytes).into();
+    if actual_sha256 != path_info.nar_sha256 {
+        return Err(RunError::Internal(format!(
+            "exported store NAR failed PathInfo SHA-256 integrity check for target {hex_digest}"
+        )));
+    }
+    if let Some(expected_sha256) = entry.expected_nar_sha256
+        && actual_sha256 != expected_sha256
+    {
+        return Err(RunError::Internal(format!(
+            "exported store NAR failed catalog nar_hash SHA-256 integrity check for target {hex_digest}"
+        )));
+    }
+
+    catalog.store_backed_exports.fetch_add(1, Ordering::Relaxed);
+    debug_assert_eq!(actual_blake3, *expected_blake3);
+    Ok(nar_bytes)
+}
+
+async fn export_bounded_store_nar_bytes(
+    catalog: &CatalogStoreBackend,
+    path_info: &snix_store::pathinfoservice::PathInfo,
+    max_payload_bytes: u64,
+) -> Result<Vec<u8>, RunError> {
+    let mut writer = BoundedAsyncVecWriter::with_limit(path_info.nar_size, max_payload_bytes)?;
+    snix_store::nar::write_nar(
+        &mut writer,
+        &path_info.node,
+        Arc::clone(&catalog.blob_service),
+        Arc::clone(&catalog.directory_service),
+    )
+    .await
+    .map_err(|err| RunError::Internal(format!("exporting canonical NAR from Mantle store: {err}")))?;
+    Ok(writer.into_bytes())
 }
 
 fn read_store_dir_optional_base(
@@ -2786,11 +3464,18 @@ pub fn render_serve_report(report: &StoreDeltaServeReport, is_json_output: bool)
         if let Some(alpn) = report.alpn.as_deref() {
             let _ = write!(out, " alpn={alpn}");
         }
-        let _ = writeln!(
+        let _ = write!(
             out,
             " store_dir={} served_requests={} failed_requests={}",
             report.store_dir, report.served_requests, report.failed_requests,
         );
+        if let Some(catalog_entries) = report.catalog_entries {
+            let _ = write!(out, " catalog_entries={catalog_entries}");
+        }
+        if let Some(store_backed_exports) = report.store_backed_exports {
+            let _ = write!(out, " store_backed_exports={store_backed_exports}");
+        }
+        out.push('\n');
         for req in &report.requests {
             let _ = writeln!(
                 out,
@@ -3687,7 +4372,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Tcp,
             secret_key_file: None,
             max_requests: Some(1),
@@ -3775,7 +4462,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir,
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Tcp,
             secret_key_file: None,
             max_requests: Some(1),
@@ -3836,7 +4525,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir,
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Tcp,
             secret_key_file: None,
             max_requests: Some(2),
@@ -4030,6 +4721,8 @@ mod tests {
                         StoreDeltaAction::Serve {
                             listen,
                             store_dir: parsed_store_dir,
+                            from_catalog: parsed_from_catalog,
+                            system: parsed_system,
                             transport,
                             secret_key_file,
                             max_requests,
@@ -4042,7 +4735,9 @@ mod tests {
             panic!("expected StoreAction::Delta::Serve");
         };
         assert_eq!(listen, "127.0.0.1:0");
-        assert_eq!(parsed_store_dir, store_dir);
+        assert_eq!(parsed_store_dir, Some(store_dir));
+        assert_eq!(parsed_from_catalog, None);
+        assert_eq!(parsed_system, None);
         assert_eq!(transport, StoreDeltaTransport::Tcp);
         assert_eq!(secret_key_file, None);
         assert_eq!(max_requests, Some(1));
@@ -4055,6 +4750,8 @@ mod tests {
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
             store_dir: parsed_store_dir,
+            from_catalog: parsed_from_catalog,
+            system: parsed_system,
             transport,
             secret_key_file,
             max_requests,
@@ -4217,7 +4914,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: Some(key_path),
             max_requests: Some(1),
@@ -4325,7 +5024,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(1),
@@ -4410,7 +5111,9 @@ mod tests {
         // 5. --secret-key-file with --transport tcp fails closed.
         let tcp_key_err = execute_serve(&StoreDeltaServeConfig {
             listen: "127.0.0.1:0".to_string(),
-            store_dir,
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Tcp,
             secret_key_file: Some(dir.path().join("unused.key")),
             max_requests: Some(1),
@@ -4564,6 +5267,8 @@ mod tests {
                         StoreDeltaAction::Serve {
                             listen,
                             store_dir: parsed_store_dir,
+                            from_catalog: parsed_from_catalog,
+                            system: parsed_system,
                             transport,
                             secret_key_file,
                             max_requests,
@@ -4584,6 +5289,8 @@ mod tests {
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
             store_dir: parsed_store_dir,
+            from_catalog: parsed_from_catalog,
+            system: parsed_system,
             transport,
             secret_key_file,
             max_requests,
@@ -4671,6 +5378,8 @@ mod tests {
         assert_eq!(serve_json["alpn"], IROH_DELTA_ALPN);
         assert_eq!(serve_json["served_requests"], 1);
         assert_eq!(serve_json["failed_requests"], 0);
+        assert!(serve_json.get("catalog_entries").is_none());
+        assert!(serve_json.get("store_backed_exports").is_none());
 
         let serve_human = render_serve_report(&serve_report, false).expect("render QUIC serve human");
         assert!(serve_human.starts_with("store delta serve ok: transport=quic "));
@@ -4735,7 +5444,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(3),
@@ -4972,7 +5683,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir,
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(1),
@@ -5269,7 +5982,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(3),
@@ -5486,7 +6201,9 @@ mod tests {
         let endpoint_id_hex = quic_server.endpoint_id_hex();
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir,
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(2),
@@ -6051,7 +6768,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(3),
@@ -6249,7 +6968,9 @@ mod tests {
 
         let serve_cfg = StoreDeltaServeConfig {
             listen: addr.clone(),
-            store_dir: store_dir.clone(),
+            store_dir: Some(store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(6),
@@ -6923,7 +7644,9 @@ mod tests {
         let endpoint1 = quic_server1.endpoint_id_hex();
         let serve_cfg1 = StoreDeltaServeConfig {
             listen: addr1.clone(),
-            store_dir: peer_store_dir.clone(),
+            store_dir: Some(peer_store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(2),
@@ -7026,7 +7749,9 @@ mod tests {
         let endpoint2 = quic_server2.endpoint_id_hex();
         let serve_cfg2 = StoreDeltaServeConfig {
             listen: addr2.clone(),
-            store_dir: peer_store_dir.clone(),
+            store_dir: Some(peer_store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(2),
@@ -7069,7 +7794,9 @@ mod tests {
         let endpoint3 = quic_server3.endpoint_id_hex();
         let serve_cfg3 = StoreDeltaServeConfig {
             listen: addr3.clone(),
-            store_dir: peer_store_dir,
+            store_dir: Some(peer_store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(2),
@@ -7163,7 +7890,9 @@ mod tests {
         let endpoint1 = quic_server1.endpoint_id_hex();
         let serve_cfg1 = StoreDeltaServeConfig {
             listen: addr1.clone(),
-            store_dir: peer_store_dir.clone(),
+            store_dir: Some(peer_store_dir.clone()),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(1),
@@ -7221,7 +7950,9 @@ mod tests {
         let endpoint2 = quic_server2.endpoint_id_hex();
         let serve_cfg2 = StoreDeltaServeConfig {
             listen: addr2.clone(),
-            store_dir: peer_store_dir,
+            store_dir: Some(peer_store_dir),
+            from_catalog: None,
+            system: None,
             transport: StoreDeltaTransport::Quic,
             secret_key_file: None,
             max_requests: Some(1),
@@ -7268,5 +7999,670 @@ mod tests {
         .await
         .expect("open store for verification");
         assert!(verify_store.pathinfo_service().get(*pkg_sp.digest()).await.expect("get").is_none());
+    }
+
+    async fn populate_mantle_store_nars(
+        target: &StoreImportTarget,
+        staging_dir: &Path,
+        entries: &[(&StorePath<String>, &[u8], &str, &str)],
+    ) {
+        fs::create_dir_all(staging_dir).expect("create staging dir");
+        fs::create_dir_all(&target.state_dir).expect("create store state dir");
+        fs::create_dir_all(&target.output_dir).expect("create store output dir");
+
+        let mut import_items = Vec::with_capacity(entries.len());
+        for (idx, (sp, nar_bytes, b3_hex, nar_sri)) in entries.iter().enumerate() {
+            let nar_file = staging_dir.join(format!("seed-{idx}.nar"));
+            fs::write(&nar_file, nar_bytes).expect("write seed nar");
+            import_items.push(crunch_store::CatalogNarImportItem {
+                store_path: sp.to_absolute_path_with_prefix(&target.store_dir),
+                nar_file,
+                expected_blake3_hex: (*b3_hex).to_string(),
+                expected_nar_hash_sri: Some((*nar_sri).to_string()),
+                candidate_store_paths: Vec::new(),
+            });
+        }
+
+        let store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+            backend: target.backend,
+            state_dir: target.state_dir.clone(),
+            output_dir: target.output_dir.clone(),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: crunch_store::StoreFallbackMode::Practical,
+            store_dir: target.store_dir.clone(),
+            base_state_dirs: target.base_state_dirs.clone(),
+            source_admission: target.source_admission.clone(),
+        })
+        .await
+        .expect("open Mantle store to seed NARs");
+        let report = crunch_store::import_verified_catalog_nars(&store, &import_items)
+            .await
+            .expect("seed Mantle store with real catalog NARs");
+        assert_eq!(report.imported_count, u64::try_from(entries.len()).expect("len"));
+        drop(store);
+        // Remove staging directory so zero pre-dumped NARs remain on disk!
+        fs::remove_dir_all(staging_dir).expect("remove temporary staging dir");
+    }
+
+    #[tokio::test]
+    async fn store_delta_serve_from_catalog_cli_parsing_and_validation_rules() {
+        // 1. `serve --from-catalog` WITHOUT `--store-dir` is accepted (with optional `--system`).
+        let catalog_only = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--from-catalog",
+            "/tmp/aspen.catalog.json",
+            "--system",
+            "x86_64-linux",
+            "--transport",
+            "quic",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Serve {
+                            store_dir,
+                            from_catalog,
+                            system,
+                            transport,
+                            ..
+                        },
+                },
+        } = catalog_only.command
+        else {
+            panic!("expected StoreAction::Delta::Serve");
+        };
+        assert_eq!(store_dir, None);
+        assert_eq!(from_catalog, Some(PathBuf::from("/tmp/aspen.catalog.json")));
+        assert_eq!(system.as_deref(), Some("x86_64-linux"));
+        assert_eq!(transport, StoreDeltaTransport::Quic);
+
+        // 2. Hybrid `--store-dir` + `--from-catalog` is accepted.
+        let hybrid = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--store-dir",
+            "/tmp/blob-cache",
+            "--from-catalog",
+            "/tmp/aspen.catalog.json",
+            "--system",
+            "X86_64Linux",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Serve {
+                            store_dir: hybrid_store_dir,
+                            from_catalog: hybrid_catalog,
+                            system: hybrid_system,
+                            ..
+                        },
+                },
+        } = hybrid.command
+        else {
+            panic!("expected StoreAction::Delta::Serve");
+        };
+        assert_eq!(hybrid_store_dir, Some(PathBuf::from("/tmp/blob-cache")));
+        assert_eq!(hybrid_catalog, Some(PathBuf::from("/tmp/aspen.catalog.json")));
+        assert_eq!(hybrid_system.as_deref(), Some("X86_64Linux"));
+
+        // 3. Neither `--store-dir` nor `--from-catalog` is rejected by clap.
+        let neither_err = try_parse_cli(&["mantle", "store", "delta", "serve", "--listen", "127.0.0.1:0"])
+            .expect_err("serve without --store-dir or --from-catalog must be rejected");
+        assert_eq!(neither_err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        // 4. `--system` without `--from-catalog` is rejected by clap.
+        let system_without_catalog_err = try_parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--store-dir",
+            "/tmp/blob-cache",
+            "--system",
+            "x86_64-linux",
+        ])
+        .expect_err("--system without --from-catalog must be rejected");
+        assert_eq!(system_without_catalog_err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        // 5. Startup fail-closed check: duplicate conflicting blake3 entries mapping to different store
+        //    paths must fail closed at index load time before opening store.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sp1 = StorePath::<String>::from_name_and_digest_fixed("dup-a-1.0", [0x11; 20]).expect("sp1");
+        let sp2 = StorePath::<String>::from_name_and_digest_fixed("dup-b-1.0", [0x22; 20]).expect("sp2");
+        let shared_b3 = "ab".repeat(32);
+        let mut dup_pkgs = BTreeMap::new();
+        dup_pkgs.insert(
+            "a".to_string(),
+            sample_catalog_entry(&sp1.to_absolute_path(), &shared_b3, CatalogSystem::X86_64Linux),
+        );
+        dup_pkgs.insert(
+            "b".to_string(),
+            sample_catalog_entry(&sp2.to_absolute_path(), &shared_b3, CatalogSystem::X86_64Linux),
+        );
+        let dup_catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages: dup_pkgs,
+        };
+        let dup_catalog_path = dir.path().join("dup.catalog.json");
+        fs::write(&dup_catalog_path, serde_json::to_vec_pretty(&dup_catalog).expect("encode dup catalog"))
+            .expect("write dup catalog");
+        let dup_err = load_catalog_serve_index(&dup_catalog_path, Some(CatalogSystem::X86_64Linux), "/nix/store")
+            .expect_err("duplicate conflicting blake3 mapping to different store paths must fail closed");
+        assert!(dup_err.to_string().contains("conflicting duplicate blake3"), "unexpected error: {dup_err}");
+
+        // 6. Calling execute_serve with --from-catalog and no StoreImportTarget fails closed.
+        let no_target_err = execute_serve(&StoreDeltaServeConfig {
+            listen: "127.0.0.1:0".to_string(),
+            store_dir: None,
+            from_catalog: Some(dup_catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("execute_serve without store_target must fail closed for --from-catalog");
+        assert!(
+            no_target_err.to_string().contains("requires a local Mantle store target"),
+            "unexpected error: {no_target_err}"
+        );
+
+        // 7. System mismatch fails closed at startup.
+        let sys_err = load_catalog_serve_index(&dup_catalog_path, Some(CatalogSystem::Aarch64Linux), "/nix/store")
+            .expect_err("mismatched --system must fail closed");
+        assert!(sys_err.to_string().contains("system mismatch"), "unexpected error: {sys_err}");
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_serve_from_catalog_live_store_to_store_roundtrip_all_three_modes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Server Mantle store #1 (live source, ZERO pre-dumped .nar files on disk!).
+        let server_target = StoreImportTarget {
+            output_dir: dir.path().join("server-mantle-store"),
+            state_dir: dir.path().join("server-mantle-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+        // Client Mantle store #2 (fresh destination store populated by --import-store!).
+        let client_target = StoreImportTarget {
+            output_dir: dir.path().join("client-mantle-store"),
+            state_dir: dir.path().join("client-mantle-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+        let client_sync_dir = dir.path().join("client-synced-nars");
+        let client_basis_dir = dir.path().join("client-basis");
+        fs::create_dir_all(&client_sync_dir).expect("create client sync dir");
+        fs::create_dir_all(&client_basis_dir).expect("create client basis dir");
+
+        // Build 3 real catalog NARs + 1 previous-version basis NAR for pkgb (1-byte diff in 512 KiB).
+        let pkga_sp = StorePath::<String>::from_name_and_digest_fixed("pkga-1.0", [0x81; 20]).expect("pkga sp");
+        let pkgb_old_sp = StorePath::<String>::from_name_and_digest_fixed("pkgb-1.0", [0x82; 20]).expect("pkgb old sp");
+        let pkgb_new_sp = StorePath::<String>::from_name_and_digest_fixed("pkgb-1.1", [0x83; 20]).expect("pkgb new sp");
+        let pkgc_sp = StorePath::<String>::from_name_and_digest_fixed("pkgc-1.0", [0x84; 20]).expect("pkgc sp");
+
+        let pkga_payload = deterministic_binary(128 * 1024, 0x4401_0000_0000_0001);
+        let (pkga_nar, pkga_sha256, pkga_sri, pkga_b3) =
+            build_real_catalog_nar_bytes(&[("pkga.bin", &pkga_payload, false)]).await;
+
+        let pkgb_old_payload = deterministic_binary(SAMPLE_PAYLOAD_BYTES, 0x4401_0000_0000_0002);
+        let mut pkgb_new_payload = pkgb_old_payload.clone();
+        pkgb_new_payload[SAMPLE_PAYLOAD_BYTES / 2] ^= 0x01;
+        let (pkgb_old_nar, _pkgb_old_sha256, pkgb_old_sri, pkgb_old_b3) =
+            build_real_catalog_nar_bytes(&[("pkgb.bin", &pkgb_old_payload, true)]).await;
+        let (pkgb_new_nar, pkgb_new_sha256, pkgb_new_sri, pkgb_new_b3) =
+            build_real_catalog_nar_bytes(&[("pkgb.bin", &pkgb_new_payload, true)]).await;
+
+        let pkgc_payload = deterministic_binary(64 * 1024, 0x4401_0000_0000_0003);
+        let (pkgc_nar, pkgc_sha256, pkgc_sri, pkgc_b3) =
+            build_real_catalog_nar_bytes(&[("pkgc.bin", &pkgc_payload, false)]).await;
+
+        // Populate server Mantle Store #1 (and delete temporary staging NARs afterwards).
+        populate_mantle_store_nars(&server_target, &dir.path().join("seed-staging"), &[
+            (&pkga_sp, &pkga_nar, &pkga_b3, &pkga_sri),
+            (&pkgb_old_sp, &pkgb_old_nar, &pkgb_old_b3, &pkgb_old_sri),
+            (&pkgb_new_sp, &pkgb_new_nar, &pkgb_new_b3, &pkgb_new_sri),
+            (&pkgc_sp, &pkgc_nar, &pkgc_b3, &pkgc_sri),
+        ])
+        .await;
+
+        // Client basis dir has exact pkga (Identical) and older pkgb-1.0 (VerifiedDelta), no pkgc
+        // (FullBlob).
+        fs::write(client_basis_dir.join(pkga_sp.to_string()), &pkga_nar).expect("write pkga basis");
+        fs::write(client_basis_dir.join(pkgb_old_sp.to_string()), &pkgb_old_nar).expect("write pkgb old basis");
+
+        // Write catalog.lock.json for the 3 target packages (using Nickel-style enum tag too!).
+        let mut packages = BTreeMap::new();
+        packages.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkga_sp.to_absolute_path(),
+            blake3: pkga_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkga_sri.clone()),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgb_new_sp.to_absolute_path(),
+            blake3: pkgb_new_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgb_new_sri.clone()),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgc_sp.to_absolute_path(),
+            blake3: pkgc_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgc_sri.clone()),
+            outputs: Vec::new(),
+        });
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("live-store-catalog.lock.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog")).expect("write catalog");
+
+        // Start QUIC server backed ONLY by live Mantle Store #1 (--from-catalog, NO --store-dir!).
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_target_clone = server_target.clone();
+        let server_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(quic_server, &serve_cfg, Some(&server_target_clone)).await
+        });
+
+        // Client syncs all 3 packages over a single QUIC session (--concurrency 2) and imports into Store
+        // #2!
+        let sync_report = execute_sync_with_store_import(
+            &StoreDeltaSyncConfig {
+                addr,
+                manifest: None,
+                from_catalog: Some(catalog_path.clone()),
+                output_dir: Some(client_sync_dir),
+                basis_dir: Some(client_basis_dir),
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(endpoint_id_hex),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: true,
+            },
+            Some(&client_target),
+        )
+        .await
+        .expect("live Mantle-to-Mantle zero-pre-dump QUIC catalog sync must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join live store QUIC server")
+            .expect("live store QUIC server must exit cleanly after 3 streams");
+
+        // Verify all 3 modes (Identical + VerifiedDelta + FullBlob) over single QUIC session!
+        assert_eq!(sync_report.handshake_count, 1);
+        assert_eq!(sync_report.total_objects, 3);
+        assert_eq!(sync_report.identical_count, 1);
+        assert_eq!(sync_report.delta_count, 1);
+        assert_eq!(sync_report.full_count, 1);
+        assert_eq!(sync_report.items[0].mode, PeerDeltaTransferMode::Identical);
+        assert_eq!(sync_report.items[0].wire_bytes, 0);
+        assert_eq!(sync_report.items[1].mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert!(
+            sync_report.items[1].framed_wire_bytes * 100 < sync_report.items[1].raw_bytes * 3,
+            "expected < 3% framed wire on 512 KiB live-store 1-byte delta, got {} / {}",
+            sync_report.items[1].framed_wire_bytes,
+            sync_report.items[1].raw_bytes,
+        );
+        assert_eq!(sync_report.items[2].mode, PeerDeltaTransferMode::FullBlob);
+
+        // Verify server report telemetry (catalog_entries + store_backed_exports).
+        assert_eq!(serve_report.accepted_connections, 1);
+        assert_eq!(serve_report.served_requests, 3);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(serve_report.catalog_entries, Some(3));
+        assert_eq!(serve_report.store_backed_exports, Some(4)); // 3 target NARs + 1 store-backed basis NAR (pkgb-1.0)
+        assert_eq!(serve_report.store_dir, "/nix/store");
+
+        let serve_json_text = render_serve_report(&serve_report, true).expect("render serve JSON");
+        let serve_json: serde_json::Value = serde_json::from_str(&serve_json_text).expect("parse serve JSON");
+        assert_eq!(serve_json["catalog_entries"], 3);
+        assert_eq!(serve_json["store_backed_exports"], 4);
+        let serve_human = render_serve_report(&serve_report, false).expect("render serve human");
+        assert!(serve_human.contains("catalog_entries=3 store_backed_exports=4"), "{serve_human}");
+
+        // Verify Store #2 has all 3 paths registered in redb AND materialized on disk!
+        let import_report = sync_report.store_import.as_ref().expect("store_import present");
+        assert_eq!(import_report.imported_count, 3);
+        assert_eq!(import_report.skipped_already_present_count, 0);
+
+        let verify_client_store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+            backend: crunch_store::StoreBackend::Snix,
+            state_dir: client_target.state_dir.clone(),
+            output_dir: client_target.output_dir.clone(),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: crunch_store::StoreFallbackMode::Practical,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        })
+        .await
+        .expect("re-open client Mantle Store #2");
+
+        for (sp, expected_sha256, expected_nar, rel_file, expected_file_bytes) in [
+            (&pkga_sp, pkga_sha256, pkga_nar.as_slice(), "pkga.bin", pkga_payload.as_slice()),
+            (&pkgb_new_sp, pkgb_new_sha256, pkgb_new_nar.as_slice(), "pkgb.bin", pkgb_new_payload.as_slice()),
+            (&pkgc_sp, pkgc_sha256, pkgc_nar.as_slice(), "pkgc.bin", pkgc_payload.as_slice()),
+        ] {
+            let pi = verify_client_store
+                .pathinfo_service()
+                .get(*sp.digest())
+                .await
+                .expect("get client PathInfo")
+                .expect("client PathInfo must exist in redb");
+            assert_eq!(pi.store_path, *sp);
+            assert_eq!(pi.nar_sha256, expected_sha256);
+            assert_eq!(pi.nar_size, u64::try_from(expected_nar.len()).expect("len"));
+            assert_eq!(
+                fs::read(client_target.output_dir.join(sp.to_string()).join(rel_file)).expect("read materialized"),
+                expected_file_bytes,
+            );
+        }
+        drop(verify_client_store);
+
+        // Hybrid mode check: --store-dir cache checked first (read-only), live store fallback on miss.
+        let hybrid_cache_dir = dir.path().join("hybrid-blob-cache");
+        fs::create_dir_all(&hybrid_cache_dir).expect("create hybrid cache dir");
+        fs::write(hybrid_cache_dir.join(&pkga_b3), &pkga_nar).expect("seed pkga in hybrid cache");
+
+        let hybrid_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind hybrid QUIC server");
+        let hybrid_addr = hybrid_server.local_addr().to_string();
+        let hybrid_endpoint = hybrid_server.endpoint_id_hex();
+        let hybrid_cfg = StoreDeltaServeConfig {
+            listen: hybrid_addr.clone(),
+            store_dir: Some(hybrid_cache_dir.clone()),
+            from_catalog: Some(catalog_path),
+            system: Some("X86_64Linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(2),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let hybrid_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(hybrid_server, &hybrid_cfg, Some(&server_target)).await
+        });
+
+        let out_hit = dir.path().join("hybrid-hit.nar");
+        let out_miss = dir.path().join("hybrid-miss.nar");
+        execute_pull(&StoreDeltaPullConfig {
+            from: hybrid_addr.clone(),
+            target_digest: pkga_b3,
+            output: out_hit.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(hybrid_endpoint.clone()),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("hybrid cache hit pull must succeed");
+        execute_pull(&StoreDeltaPullConfig {
+            from: hybrid_addr,
+            target_digest: pkgc_b3.clone(),
+            output: out_miss.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(hybrid_endpoint),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("hybrid cache miss -> live store fallback pull must succeed");
+
+        let hybrid_report = hybrid_task.await.expect("join hybrid server").expect("hybrid server ok");
+        assert_eq!(hybrid_report.served_requests, 2);
+        assert_eq!(hybrid_report.failed_requests, 0);
+        assert_eq!(hybrid_report.catalog_entries, Some(3));
+        assert_eq!(hybrid_report.store_backed_exports, Some(1)); // only pkgc exported from store!
+        assert!(!hybrid_cache_dir.join(&pkgc_b3).exists(), "--store-dir cache must remain strictly read-only");
+        assert_eq!(fs::read(&out_hit).expect("read hit"), pkga_nar);
+        assert_eq!(fs::read(&out_miss).expect("read miss"), pkgc_nar);
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_serve_from_catalog_fails_closed_on_unknown_digest_mismatch_and_oversized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server_target = StoreImportTarget {
+            output_dir: dir.path().join("server-store"),
+            state_dir: dir.path().join("server-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+
+        let good_sp = StorePath::<String>::from_name_and_digest_fixed("good-pkg-1.0", [0x91; 20]).expect("good sp");
+        let bad_b3_sp = StorePath::<String>::from_name_and_digest_fixed("bad-b3-1.0", [0x92; 20]).expect("bad b3 sp");
+        let bad_sri_sp =
+            StorePath::<String>::from_name_and_digest_fixed("bad-sri-1.0", [0x93; 20]).expect("bad sri sp");
+
+        let (good_nar, _good_sha, good_sri, good_b3) =
+            build_real_catalog_nar_bytes(&[("good.txt", b"authentic-store-bytes\n", false)]).await;
+        let (bad_b3_nar, _bad_b3_sha, bad_b3_sri, bad_b3_real) =
+            build_real_catalog_nar_bytes(&[("b3.txt", b"actual-nar-bytes-different-from-catalog\n", false)]).await;
+        let (bad_sri_nar, _bad_sri_sha, bad_sri_real, bad_sri_b3) =
+            build_real_catalog_nar_bytes(&[("sri.txt", b"actual-nar-bytes-wrong-sri\n", false)]).await;
+
+        populate_mantle_store_nars(&server_target, &dir.path().join("seed-staging"), &[
+            (&good_sp, &good_nar, &good_b3, &good_sri),
+            (&bad_b3_sp, &bad_b3_nar, &bad_b3_real, &bad_b3_sri),
+            (&bad_sri_sp, &bad_sri_nar, &bad_sri_b3, &bad_sri_real),
+        ])
+        .await;
+
+        // Fabricate a catalog where:
+        // - `good` matches real store NAR
+        // - `wrong_b3` advertises a BLAKE3 that disagrees with `bad_b3_sp`'s actual store NAR
+        // - `wrong_sri` advertises a SHA-256 SRI that disagrees with `bad_sri_sp`'s actual store NAR
+        let claimed_wrong_b3 = blake3::hash(b"mismatched-catalog-blake3-claim").to_hex().to_string();
+        assert_ne!(claimed_wrong_b3, bad_b3_real);
+        let claimed_wrong_sri = NixHash::Sha256([0xEE; 32]).to_sri_string();
+        let unknown_digest = blake3::hash(b"completely-unknown-digest-not-in-catalog").to_hex().to_string();
+
+        let mut packages = BTreeMap::new();
+        packages.insert("good".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: good_sp.to_absolute_path(),
+            blake3: good_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(good_sri),
+            outputs: Vec::new(),
+        });
+        packages.insert("wrong_b3".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: bad_b3_sp.to_absolute_path(),
+            blake3: claimed_wrong_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(bad_b3_sri),
+            outputs: Vec::new(),
+        });
+        packages.insert("wrong_sri".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: bad_sri_sp.to_absolute_path(),
+            blake3: bad_sri_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(claimed_wrong_sri),
+            outputs: Vec::new(),
+        });
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("fail-closed-serve.catalog.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog")).expect("write catalog");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(4),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_target_clone = server_target.clone();
+        let server_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(quic_server, &serve_cfg, Some(&server_target_clone)).await
+        });
+
+        // 1. Unknown BLAKE3 digest fails closed without crashing the server.
+        let out_unknown = dir.path().join("never_unknown.nar");
+        execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: unknown_digest,
+            output: out_unknown.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex.clone()),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("unknown BLAKE3 digest must be rejected fail-closed");
+        assert!(!out_unknown.exists());
+
+        // 2. Catalog blake3 mismatch against actual store NAR bytes fails closed without serving.
+        let out_bad_b3 = dir.path().join("never_bad_b3.nar");
+        execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: claimed_wrong_b3,
+            output: out_bad_b3.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex.clone()),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("catalog blake3 mismatch against store NAR bytes must fail closed");
+        assert!(!out_bad_b3.exists());
+
+        // 3. Catalog nar_hash SRI mismatch against store NAR SHA-256 fails closed without serving.
+        let out_bad_sri = dir.path().join("never_bad_sri.nar");
+        execute_pull(&StoreDeltaPullConfig {
+            from: addr.clone(),
+            target_digest: bad_sri_b3,
+            output: out_bad_sri.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex.clone()),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("catalog nar_hash SRI mismatch must fail closed");
+        assert!(!out_bad_sri.exists());
+
+        // 4. Same server is STILL alive and serves the valid `good` catalog entry cleanly!
+        let out_good = dir.path().join("good.nar");
+        let good_pull = execute_pull(&StoreDeltaPullConfig {
+            from: addr,
+            target_digest: good_b3.clone(),
+            output: out_good.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("server must survive prior fail-closed rejections and serve valid entry");
+        assert_eq!(good_pull.target_blake3, good_b3);
+        assert_eq!(fs::read(&out_good).expect("read good nar"), good_nar);
+
+        let serve_report = server_task.await.expect("join server").expect("server exit cleanly");
+        assert_eq!(serve_report.served_requests, 1);
+        assert_eq!(serve_report.failed_requests, 3);
+        assert_eq!(serve_report.catalog_entries, Some(3));
+        assert_eq!(serve_report.store_backed_exports, Some(1));
+
+        // 5. Oversized NAR (`path_info.nar_size > --max-payload-bytes`) fails closed BEFORE export!
+        let capped_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind capped server");
+        let capped_addr = capped_server.local_addr().to_string();
+        let capped_endpoint = capped_server.endpoint_id_hex();
+        let capped_cfg = StoreDeltaServeConfig {
+            listen: capped_addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path),
+            system: None,
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(1),
+            max_payload_bytes: Some(16), // smaller than good_nar!
+            min_savings_bps: None,
+        };
+        let capped_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(capped_server, &capped_cfg, Some(&server_target)).await
+        });
+        let out_oversized = dir.path().join("never_oversized.nar");
+        execute_pull(&StoreDeltaPullConfig {
+            from: capped_addr,
+            target_digest: good_b3,
+            output: out_oversized.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(capped_endpoint),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("oversized store NAR must fail closed before exporting");
+        assert!(!out_oversized.exists());
+        let capped_report = capped_task.await.expect("join capped server").expect("capped server exit");
+        assert_eq!(capped_report.served_requests, 0);
+        assert_eq!(capped_report.failed_requests, 1);
+        assert_eq!(capped_report.store_backed_exports, Some(0));
     }
 }

@@ -84,6 +84,12 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
             closure: false,
             http: true,
         },
+        Action::Delta {
+            action:
+                crate::store_delta_cmd::StoreDeltaAction::Serve {
+                    from_catalog: Some(_), ..
+                },
+        } => StoreLeaf::List,
         Action::Delta { .. } => {
             return Err(RunError::Internal("store delta does not require a store handle plan".to_string()));
         }
@@ -143,7 +149,14 @@ pub fn cmd_store(
 ) -> Result<(), RunError> {
     crate::command_input::admit_store_action_or_block(&action)?;
     if let crate::StoreAction::Delta { action } = &action
-        && !matches!(action, crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. })
+        && !matches!(
+            action,
+            crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
+                | crate::store_delta_cmd::StoreDeltaAction::Serve {
+                    from_catalog: Some(_),
+                    ..
+                }
+        )
     {
         return crate::store_delta_cmd::run(action.clone(), is_json_output);
     }
@@ -372,18 +385,23 @@ async fn cmd_store_mutation_or_transfer(
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
         crate::StoreAction::Delta { action } => {
-            let import_target =
-                matches!(&action, crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }).then(
-                    || crate::store_delta_cmd::StoreImportTarget {
-                        output_dir: context.output_dir.to_path_buf(),
-                        state_dir: context.state_dir.to_path_buf(),
-                        backend: context.backend,
-                        store_dir: context.store_dir.to_string(),
-                        base_state_dirs: context.base_state_dirs.to_vec(),
-                        source_admission: context.source_admission.cloned(),
-                    },
-                );
-            crate::store_delta_cmd::run_async_with_store_target(action, import_target.as_ref(), context.is_json_output)
+            let store_target = matches!(
+                &action,
+                crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
+                    | crate::store_delta_cmd::StoreDeltaAction::Serve {
+                        from_catalog: Some(_),
+                        ..
+                    }
+            )
+            .then(|| crate::store_delta_cmd::StoreImportTarget {
+                output_dir: context.output_dir.to_path_buf(),
+                state_dir: context.state_dir.to_path_buf(),
+                backend: context.backend,
+                store_dir: context.store_dir.to_string(),
+                base_state_dirs: context.base_state_dirs.to_vec(),
+                source_admission: context.source_admission.cloned(),
+            });
+            crate::store_delta_cmd::run_async_with_store_target(action, store_target.as_ref(), context.is_json_output)
                 .await
         }
         crate::StoreAction::List
@@ -4738,5 +4756,58 @@ mod tests {
             },
         };
         assert!(plan_store_command(&non_import_action).is_err());
+    }
+
+    // r[verify mantle.authority_attenuation.attenuated_store_view]
+    #[tokio::test]
+    async fn restricted_view_refuses_delta_serve_from_catalog_before_opening_store() {
+        let fixture = view_fixture().await;
+        let view: std::sync::Arc<dyn crunch_store::LogicalPathView> =
+            std::sync::Arc::new(ExactPaths(vec![fixture.inside.clone()]));
+        let blocker = fixture.state.path().join("not-a-directory-delta-serve-view");
+        std::fs::write(&blocker, b"not a store").unwrap();
+
+        let catalog_serve_action = crate::StoreAction::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Serve {
+                listen: "127.0.0.1:0".to_string(),
+                store_dir: None,
+                from_catalog: Some(fixture.state.path().join("catalog.json")),
+                system: None,
+                transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
+                secret_key_file: None,
+                max_requests: Some(1),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+            },
+        };
+        let planned = plan_store_command(&catalog_serve_action).expect("delta serve --from-catalog must plan cleanly");
+        assert_eq!(planned.operation, StorePlan::new(StoreLeaf::List));
+        crate::command_input::admit_store_action_or_block(&catalog_serve_action)
+            .expect("delta serve --from-catalog must pass command_input admission");
+
+        let mut context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &catalog_serve_action);
+        context.state_dir = &blocker;
+        let error = cmd_store_async(catalog_serve_action, context)
+            .await
+            .expect_err("restricted view must refuse delta serve --from-catalog before opening store");
+        let message = error.to_string();
+        assert!(message.contains(crunch_store::RESTRICTED_VIEW_DENIED), "{message}");
+        assert!(!message.contains("opening store"), "refusal must precede store open: {message}");
+
+        // Without --from-catalog, plan_store_command retains existing zero-store-open short-circuit.
+        let legacy_serve_action = crate::StoreAction::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Serve {
+                listen: "127.0.0.1:0".to_string(),
+                store_dir: Some(fixture.state.path().join("blobs")),
+                from_catalog: None,
+                system: None,
+                transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
+                secret_key_file: None,
+                max_requests: Some(1),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+            },
+        };
+        assert!(plan_store_command(&legacy_serve_action).is_err());
     }
 }
