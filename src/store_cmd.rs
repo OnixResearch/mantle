@@ -4879,6 +4879,7 @@ mod tests {
                 min_savings_bps: None,
                 nar_cache_mb: crate::store_delta_cmd::DEFAULT_SERVE_NAR_CACHE_MB,
                 max_concurrent_peers: crate::store_delta_cmd::DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
+                stats_interval_secs: Some(30),
             },
         };
         let planned = plan_store_command(&catalog_serve_action).expect("delta serve --from-catalog must plan cleanly");
@@ -4909,6 +4910,7 @@ mod tests {
                 min_savings_bps: None,
                 nar_cache_mb: crate::store_delta_cmd::DEFAULT_SERVE_NAR_CACHE_MB,
                 max_concurrent_peers: crate::store_delta_cmd::DEFAULT_SERVE_MAX_CONCURRENT_PEERS,
+                stats_interval_secs: Some(30),
             },
         };
         assert!(plan_store_command(&legacy_serve_action).is_err());
