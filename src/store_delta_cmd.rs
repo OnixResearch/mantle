@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -18,6 +19,7 @@ use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::net::SocketAddr;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,6 +40,8 @@ use crunch_delta::store_transfer::PeerDeltaTransferMode;
 use crunch_delta::store_transfer::PeerDeltaWireFrame;
 use crunch_delta::store_transfer::read_peer_delta_request;
 use crunch_delta::store_transfer::write_peer_delta_frame;
+use crunch_glue::capabilities::CatalogLock;
+use crunch_glue::capabilities::CatalogSystem;
 use crunch_rust_cache::cas_iroh::QuicAlpnConnection;
 use crunch_rust_cache::cas_iroh::QuicAlpnServer;
 use crunch_rust_cache::cas_iroh::QuicAlpnStream;
@@ -69,8 +73,16 @@ const BLAKE3_DIGEST_BYTES: usize = 32;
 const MAX_RECORDED_SERVE_REQUESTS: usize = 1_024;
 /// Maximum permitted size of a `mantle store delta sync` JSON manifest file (4 MiB).
 const MAX_SYNC_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum permitted number of entries in a single `mantle store delta sync` manifest.
+/// Maximum permitted size of a `mantle store delta sync --from-catalog` JSON file (16 MiB).
+const MAX_SYNC_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum permitted number of entries in a single `mantle store delta sync` manifest or catalog.
 const MAX_SYNC_MANIFEST_ITEMS: usize = 4_096;
+/// Maximum number of entries scanned from `--basis-dir` during catalog-driven delta sync.
+const MAX_BASIS_DIR_ENTRIES: usize = 65_536;
+/// Canonical Nix store path prefix for catalog entries.
+const NIX_STORE_PREFIX: &str = "/nix/store/";
+/// Canonical Mantle store path prefix for catalog entries.
+const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
 /// Maximum sequential bidirectional streams served on a single QUIC peer connection.
 const MAX_STREAMS_PER_QUIC_CONNECTION: u64 = 4_096;
 /// Per-connection I/O timeout for `MPR1`/`MPD1` peer delta requests (seconds).
@@ -223,16 +235,67 @@ pub enum StoreDeltaAction {
         #[arg(long = "min-savings-bps", value_name = "BPS")]
         min_savings_bps: Option<u16>,
     },
-    /// Synchronize a manifest of BLAKE3-indexed blobs over a single Ed25519-authenticated QUIC
-    /// session (or TCP fallback) using MPR1/MPD1 FastCDC delta negotiation
+    /// Synchronize a manifest or OnixOS `CatalogLock` JSON of BLAKE3-indexed blobs over a single
+    /// Ed25519-authenticated QUIC session (or TCP fallback) using MPR1/MPD1 FastCDC delta
+    /// negotiation
     Sync {
         /// Remote peer address (`HOST:PORT`)
         #[arg(long, value_name = "HOST:PORT")]
         addr: String,
 
         /// Path to a JSON array manifest of `{ "object_id", "basis", "output" }` sync entries
-        #[arg(long, value_name = "MANIFEST_JSON")]
-        manifest: PathBuf,
+        #[arg(
+            long,
+            value_name = "MANIFEST_JSON",
+            conflicts_with = "from_catalog",
+            required_unless_present = "from_catalog"
+        )]
+        manifest: Option<PathBuf>,
+
+        /// Path to an OnixOS/Mantle `CatalogLock` JSON file (`schema_version = 1`)
+        #[arg(
+            long = "from-catalog",
+            value_name = "CATALOG_JSON",
+            conflicts_with = "manifest",
+            required_unless_present = "manifest",
+            requires = "output_dir"
+        )]
+        from_catalog: Option<PathBuf>,
+
+        /// Output directory where verified catalog objects are atomically persisted under their
+        /// validated store basename (required with `--from-catalog`)
+        #[arg(
+            long = "output-dir",
+            value_name = "DIR",
+            requires = "from_catalog",
+            conflicts_with = "manifest"
+        )]
+        output_dir: Option<PathBuf>,
+
+        /// Optional directory of local previous/basis files matched by exact store basename or
+        /// `*-<package>` name prefix for FastCDC delta / identical short-circuiting
+        #[arg(
+            long = "basis-dir",
+            value_name = "DIR",
+            requires = "from_catalog",
+            conflicts_with = "manifest"
+        )]
+        basis_dir: Option<PathBuf>,
+
+        /// Optional target architecture triple (`x86_64-linux` or `aarch64-linux`) that must match
+        /// the catalog lock's `system` field (fail-closed cross-arch guard)
+        #[arg(long, value_name = "SYSTEM", requires = "from_catalog", conflicts_with = "manifest")]
+        system: Option<String>,
+
+        /// Optional repeatable package key filter when using `--from-catalog` (fails closed if any
+        /// requested package is absent from the catalog)
+        #[arg(
+            long = "package",
+            value_name = "NAME",
+            requires = "from_catalog",
+            conflicts_with = "manifest"
+        )]
+        packages: Vec<String>,
 
         /// Wire transport (`quic` or `tcp`; default: `quic`)
         #[arg(long, value_enum, default_value_t = StoreDeltaTransport::Quic)]
@@ -282,7 +345,12 @@ pub struct StoreDeltaPullConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreDeltaSyncConfig {
     pub addr: String,
-    pub manifest: PathBuf,
+    pub manifest: Option<PathBuf>,
+    pub from_catalog: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
+    pub basis_dir: Option<PathBuf>,
+    pub system: Option<String>,
+    pub packages: Vec<String>,
     pub transport: StoreDeltaTransport,
     pub endpoint_id: Option<String>,
     pub max_payload_bytes: Option<u64>,
@@ -379,6 +447,8 @@ pub struct StoreDeltaPullReport {
 /// Per-object telemetry item inside [`StoreDeltaSyncReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreDeltaSyncItemReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     pub object_id: String,
     pub mode: PeerDeltaTransferMode,
     pub raw_bytes: u64,
@@ -401,6 +471,10 @@ pub struct StoreDeltaSyncReport {
     pub endpoint_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_packages_selected: Option<usize>,
     pub handshake_count: u64,
     pub total_objects: u64,
     pub identical_count: u64,
@@ -487,6 +561,11 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
         StoreDeltaAction::Sync {
             addr,
             manifest,
+            from_catalog,
+            output_dir,
+            basis_dir,
+            system,
+            packages,
             transport,
             endpoint_id,
             max_payload_bytes,
@@ -495,6 +574,11 @@ pub async fn run_async(action: StoreDeltaAction, is_json_output: bool) -> Result
             let config = StoreDeltaSyncConfig {
                 addr,
                 manifest,
+                from_catalog,
+                output_dir,
+                basis_dir,
+                system,
+                packages,
                 transport,
                 endpoint_id,
                 max_payload_bytes,
@@ -1162,10 +1246,28 @@ pub async fn execute_pull(config: &StoreDeltaPullConfig) -> Result<StoreDeltaPul
 
 #[derive(Debug)]
 struct ValidatedSyncEntry {
+    package: Option<String>,
     object_id: String,
     target_digest: [u8; 32],
     basis: Option<PathBuf>,
     output: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct CatalogSyncMetadata {
+    catalog_system: Option<String>,
+    catalog_packages_selected: Option<usize>,
+}
+
+enum ValidatedSyncSource {
+    Manifest(PathBuf),
+    Catalog {
+        catalog_path: PathBuf,
+        output_dir: PathBuf,
+        basis_dir: Option<PathBuf>,
+        expected_system: Option<CatalogSystem>,
+        package_filter: Vec<String>,
+    },
 }
 
 enum ValidatedSyncTarget {
@@ -1179,15 +1281,34 @@ enum ValidatedSyncTarget {
     },
 }
 
-/// Execute `mantle store delta sync`, syncing a bounded manifest of BLAKE3-indexed blobs
-/// over a single Ed25519-authenticated QUIC session (`handshake_count == 1`) or TCP fallback,
-/// verifying every object's BLAKE3 digest before atomically persisting it.
+/// Execute `mantle store delta sync`, syncing a bounded manifest or OnixOS `CatalogLock` JSON of
+/// BLAKE3-indexed blobs over a single Ed25519-authenticated QUIC session (`handshake_count == 1`)
+/// or TCP fallback, verifying every object's BLAKE3 digest before atomically persisting it.
 pub async fn execute_sync(config: &StoreDeltaSyncConfig) -> Result<StoreDeltaSyncReport, RunError> {
     let target = validate_sync_target(config)?;
+    let source = validate_sync_source(config)?;
     let negotiator = build_negotiator(config.max_payload_bytes)?;
     let min_savings_bps = config.min_savings_bps.unwrap_or(DEFAULT_PEER_DELTA_MIN_SAVINGS_BPS);
     validate_min_savings_bps(min_savings_bps)?;
-    let entries = read_and_validate_sync_manifest(&config.manifest)?;
+
+    let (entries, catalog_meta) = match source {
+        ValidatedSyncSource::Manifest(manifest_path) => {
+            (read_and_validate_sync_manifest(&manifest_path)?, CatalogSyncMetadata::default())
+        }
+        ValidatedSyncSource::Catalog {
+            catalog_path,
+            output_dir,
+            basis_dir,
+            expected_system,
+            package_filter,
+        } => read_and_validate_sync_catalog(
+            &catalog_path,
+            &output_dir,
+            basis_dir.as_deref(),
+            expected_system,
+            &package_filter,
+        )?,
+    };
     assert!(!entries.is_empty());
     assert!(entries.len() <= MAX_SYNC_MANIFEST_ITEMS);
 
@@ -1197,11 +1318,19 @@ pub async fn execute_sync(config: &StoreDeltaSyncConfig) -> Result<StoreDeltaSyn
             expected_endpoint_id,
             endpoint_id_hex,
         } => {
-            execute_sync_quic(peer_sock, expected_endpoint_id, endpoint_id_hex, &entries, negotiator, min_savings_bps)
-                .await?
+            execute_sync_quic(
+                peer_sock,
+                expected_endpoint_id,
+                endpoint_id_hex,
+                &entries,
+                catalog_meta,
+                negotiator,
+                min_savings_bps,
+            )
+            .await?
         }
         ValidatedSyncTarget::Tcp { remote_addr } => {
-            execute_sync_tcp(&remote_addr, &entries, negotiator, min_savings_bps).await?
+            execute_sync_tcp(&remote_addr, &entries, catalog_meta, negotiator, min_savings_bps).await?
         }
     };
 
@@ -1215,15 +1344,13 @@ fn validate_sync_target(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncTa
     if remote_addr.is_empty() {
         return Err(RunError::Internal("--addr must not be empty".to_string()));
     }
-    if config.manifest.as_os_str().is_empty() {
-        return Err(RunError::Internal("--manifest path must not be empty".to_string()));
-    }
     match config.transport {
         StoreDeltaTransport::Tcp => {
             if config.endpoint_id.is_some() {
                 return Err(RunError::Internal("--endpoint-id is only valid with --transport quic".to_string()));
             }
             debug_assert!(!remote_addr.is_empty());
+            debug_assert!(config.endpoint_id.is_none());
             Ok(ValidatedSyncTarget::Tcp {
                 remote_addr: remote_addr.to_string(),
             })
@@ -1240,6 +1367,7 @@ fn validate_sync_target(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncTa
                 RunError::Internal(format!("parsing store delta QUIC --addr address '{remote_addr}': {err}"))
             })?;
             debug_assert_eq!(trimmed_id.len(), BLAKE3_HEX_LEN);
+            debug_assert!(!remote_addr.is_empty());
             Ok(ValidatedSyncTarget::Quic {
                 peer_sock,
                 expected_endpoint_id: parsed_id,
@@ -1247,6 +1375,342 @@ fn validate_sync_target(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncTa
             })
         }
     }
+}
+
+fn validate_sync_source(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncSource, RunError> {
+    match (&config.manifest, &config.from_catalog) {
+        (Some(_), Some(_)) => {
+            Err(RunError::Internal("--manifest and --from-catalog are mutually exclusive".to_string()))
+        }
+        (None, None) => Err(RunError::Internal("either --manifest or --from-catalog is required".to_string())),
+        (Some(manifest_path), None) => {
+            if manifest_path.as_os_str().is_empty() {
+                return Err(RunError::Internal("--manifest path must not be empty".to_string()));
+            }
+            if config.output_dir.is_some() {
+                return Err(RunError::Internal("--output-dir is only valid with --from-catalog".to_string()));
+            }
+            if config.basis_dir.is_some() {
+                return Err(RunError::Internal("--basis-dir is only valid with --from-catalog".to_string()));
+            }
+            if config.system.is_some() {
+                return Err(RunError::Internal("--system is only valid with --from-catalog".to_string()));
+            }
+            if !config.packages.is_empty() {
+                return Err(RunError::Internal("--package is only valid with --from-catalog".to_string()));
+            }
+            debug_assert!(!manifest_path.as_os_str().is_empty());
+            debug_assert!(config.from_catalog.is_none());
+            Ok(ValidatedSyncSource::Manifest(manifest_path.clone()))
+        }
+        (None, Some(catalog_path)) => {
+            if catalog_path.as_os_str().is_empty() {
+                return Err(RunError::Internal("--from-catalog path must not be empty".to_string()));
+            }
+            let output_dir = config.output_dir.clone().ok_or_else(|| {
+                RunError::Internal("--output-dir <DIR> is required when --from-catalog is selected".to_string())
+            })?;
+            if output_dir.as_os_str().is_empty() {
+                return Err(RunError::Internal("--output-dir path must not be empty".to_string()));
+            }
+            if let Some(basis_dir) = config.basis_dir.as_deref()
+                && basis_dir.as_os_str().is_empty()
+            {
+                return Err(RunError::Internal("--basis-dir path must not be empty".to_string()));
+            }
+            let expected_system = match config.system.as_deref() {
+                Some(raw_sys) => Some(parse_sync_catalog_system(raw_sys)?),
+                None => None,
+            };
+            debug_assert!(!catalog_path.as_os_str().is_empty());
+            debug_assert!(!output_dir.as_os_str().is_empty());
+            Ok(ValidatedSyncSource::Catalog {
+                catalog_path: catalog_path.clone(),
+                output_dir,
+                basis_dir: config.basis_dir.clone(),
+                expected_system,
+                package_filter: config.packages.clone(),
+            })
+        }
+    }
+}
+
+fn parse_sync_catalog_system(raw: &str) -> Result<CatalogSystem, RunError> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "x86_64-linux" | "X86_64Linux" => {
+            let parsed = CatalogSystem::X86_64Linux;
+            debug_assert_eq!(parsed.as_triple(), "x86_64-linux");
+            debug_assert_eq!(parsed.as_tag(), "X86_64Linux");
+            Ok(parsed)
+        }
+        "aarch64-linux" | "Aarch64Linux" => {
+            let parsed = CatalogSystem::Aarch64Linux;
+            debug_assert_eq!(parsed.as_triple(), "aarch64-linux");
+            debug_assert_eq!(parsed.as_tag(), "Aarch64Linux");
+            Ok(parsed)
+        }
+        other => Err(RunError::Internal(format!(
+            "unsupported --system '{other}': expected 'x86_64-linux' or 'aarch64-linux'"
+        ))),
+    }
+}
+
+fn read_and_validate_sync_catalog(
+    catalog_path: &Path,
+    output_dir: &Path,
+    basis_dir: Option<&Path>,
+    expected_system: Option<CatalogSystem>,
+    package_filter: &[String],
+) -> Result<(Vec<ValidatedSyncEntry>, CatalogSyncMetadata), RunError> {
+    assert!(!catalog_path.as_os_str().is_empty());
+    assert!(!output_dir.as_os_str().is_empty());
+
+    let raw_bytes = read_bounded_file(catalog_path, "sync catalog", MAX_SYNC_CATALOG_BYTES, "maximum sync catalog")?;
+    let raw_text = std::str::from_utf8(&raw_bytes).map_err(|err| {
+        RunError::Internal(format!("sync catalog {} is not valid UTF-8: {err}", catalog_path.display()))
+    })?;
+    let catalog = CatalogLock::from_json_str(raw_text)
+        .map_err(|err| RunError::Internal(format!("parsing sync catalog JSON {}: {err}", catalog_path.display())))?;
+
+    if catalog.packages.is_empty() {
+        return Err(RunError::Internal(format!(
+            "sync catalog {} must contain at least one package entry",
+            catalog_path.display()
+        )));
+    }
+    if catalog.packages.len() > MAX_SYNC_MANIFEST_ITEMS {
+        return Err(RunError::Internal(format!(
+            "sync catalog {} exceeds maximum entry limit ({} > {MAX_SYNC_MANIFEST_ITEMS})",
+            catalog_path.display(),
+            catalog.packages.len()
+        )));
+    }
+    if let Some(required_system) = expected_system
+        && catalog.system != required_system
+    {
+        return Err(RunError::Internal(format!(
+            "sync catalog {} system mismatch: catalog targets '{}' ({}), but --system requires '{}' ({})",
+            catalog_path.display(),
+            catalog.system.as_triple(),
+            catalog.system.as_tag(),
+            required_system.as_triple(),
+            required_system.as_tag(),
+        )));
+    }
+
+    let selected_names = select_catalog_package_names(&catalog, catalog_path, package_filter)?;
+    let basis_files = match basis_dir {
+        Some(dir) => Some(collect_basis_dir_files(dir)?),
+        None => None,
+    };
+
+    let entries =
+        synthesize_catalog_sync_entries(&catalog, &selected_names, output_dir, basis_dir, basis_files.as_deref())?;
+    let metadata = CatalogSyncMetadata {
+        catalog_system: Some(catalog.system.as_triple().to_string()),
+        catalog_packages_selected: Some(selected_names.len()),
+    };
+    debug_assert!(!entries.is_empty());
+    debug_assert!(entries.len() <= MAX_SYNC_MANIFEST_ITEMS);
+    Ok((entries, metadata))
+}
+
+fn select_catalog_package_names(
+    catalog: &CatalogLock,
+    catalog_path: &Path,
+    package_filter: &[String],
+) -> Result<Vec<String>, RunError> {
+    assert!(!catalog.packages.is_empty());
+    assert!(catalog.packages.len() <= MAX_SYNC_MANIFEST_ITEMS);
+
+    if package_filter.is_empty() {
+        let names: Vec<String> = catalog.packages.keys().cloned().collect();
+        debug_assert_eq!(names.len(), catalog.packages.len());
+        return Ok(names);
+    }
+
+    let mut selected_set = BTreeSet::new();
+    for raw_name in package_filter {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return Err(RunError::Internal("--package name must not be empty".to_string()));
+        }
+        if !catalog.packages.contains_key(trimmed) {
+            return Err(RunError::Internal(format!(
+                "requested --package '{trimmed}' not found in sync catalog {} (system {})",
+                catalog_path.display(),
+                catalog.system.as_triple()
+            )));
+        }
+        selected_set.insert(trimmed.to_string());
+    }
+
+    let names: Vec<String> = selected_set.into_iter().collect();
+    debug_assert!(!names.is_empty());
+    debug_assert!(names.len() <= catalog.packages.len());
+    Ok(names)
+}
+
+fn synthesize_catalog_sync_entries(
+    catalog: &CatalogLock,
+    selected_names: &[String],
+    output_dir: &Path,
+    basis_dir: Option<&Path>,
+    basis_files: Option<&[String]>,
+) -> Result<Vec<ValidatedSyncEntry>, RunError> {
+    assert!(!selected_names.is_empty());
+    assert!(selected_names.len() <= MAX_SYNC_MANIFEST_ITEMS);
+
+    let mut seen_outputs: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
+    let mut entries = Vec::with_capacity(selected_names.len());
+
+    for pkg_name in selected_names {
+        let entry = catalog.packages.get(pkg_name).ok_or_else(|| {
+            RunError::Internal(format!("selected catalog package '{pkg_name}' missing from catalog map"))
+        })?;
+        let target_digest = parse_blake3_hex(&entry.blake3).map_err(|err| {
+            RunError::Internal(format!("catalog package '{pkg_name}' invalid blake3 '{}': {err}", entry.blake3))
+        })?;
+        let store_basename = extract_safe_store_basename(pkg_name, &entry.store_path)?;
+        let output_path = output_dir.join(&store_basename);
+
+        if let Some(existing_digest) = seen_outputs.get(&output_path) {
+            if *existing_digest == target_digest {
+                continue;
+            }
+            return Err(RunError::Internal(format!(
+                "catalog package '{pkg_name}' conflicts on output path {} with different BLAKE3 digest",
+                output_path.display()
+            )));
+        }
+        seen_outputs.insert(output_path.clone(), target_digest);
+
+        let basis = match (basis_dir, basis_files) {
+            (Some(dir), Some(files)) => find_catalog_basis_file(dir, files, &store_basename, pkg_name),
+            _ => None,
+        };
+        entries.push(ValidatedSyncEntry {
+            package: Some(pkg_name.clone()),
+            object_id: encode_digest_hex(&target_digest),
+            target_digest,
+            basis,
+            output: output_path,
+        });
+    }
+
+    debug_assert!(!entries.is_empty());
+    debug_assert!(entries.len() <= selected_names.len());
+    Ok(entries)
+}
+
+fn extract_safe_store_basename(package: &str, store_path: &str) -> Result<String, RunError> {
+    assert!(!package.is_empty());
+    if store_path.contains('\0') {
+        return Err(RunError::Internal(format!("catalog package '{package}' store_path contains forbidden NUL byte")));
+    }
+    if store_path.contains("..") {
+        return Err(RunError::Internal(format!(
+            "catalog package '{package}' store_path '{store_path}' contains forbidden '..' path traversal"
+        )));
+    }
+    let basename = store_path
+        .strip_prefix(NIX_STORE_PREFIX)
+        .or_else(|| store_path.strip_prefix(MANTLE_STORE_PREFIX))
+        .ok_or_else(|| {
+            RunError::Internal(format!(
+                "catalog package '{package}' store_path '{store_path}' must start with '{NIX_STORE_PREFIX}' or '{MANTLE_STORE_PREFIX}'"
+            ))
+        })?;
+    if basename.is_empty()
+        || basename == "."
+        || basename == ".."
+        || basename.contains('/')
+        || basename.contains('\\')
+        || basename.contains("..")
+    {
+        return Err(RunError::Internal(format!(
+            "catalog package '{package}' store_path '{store_path}' has unsafe basename '{basename}'"
+        )));
+    }
+    let mut components = Path::new(basename).components();
+    let is_single_normal = matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if !is_single_normal {
+        return Err(RunError::Internal(format!(
+            "catalog package '{package}' store_path '{store_path}' basename '{basename}' is not a single safe path segment"
+        )));
+    }
+    debug_assert!(!basename.is_empty());
+    debug_assert!(!basename.contains('/'));
+    Ok(basename.to_string())
+}
+
+fn collect_basis_dir_files(basis_dir: &Path) -> Result<Vec<String>, RunError> {
+    assert!(!basis_dir.as_os_str().is_empty());
+    if !basis_dir.is_dir() {
+        return Err(RunError::Internal(format!(
+            "sync --basis-dir {} does not exist or is not a directory",
+            basis_dir.display()
+        )));
+    }
+    let entries = fs::read_dir(basis_dir)
+        .map_err(|err| RunError::Internal(format!("reading sync --basis-dir {}: {err}", basis_dir.display())))?;
+    let mut file_names = Vec::new();
+    let mut scanned_count: usize = 0;
+    for entry_res in entries {
+        scanned_count = scanned_count.saturating_add(1);
+        if scanned_count > MAX_BASIS_DIR_ENTRIES {
+            return Err(RunError::Internal(format!(
+                "sync --basis-dir {} exceeds maximum scanned entry limit ({MAX_BASIS_DIR_ENTRIES})",
+                basis_dir.display()
+            )));
+        }
+        let entry = entry_res
+            .map_err(|err| RunError::Internal(format!("iterating sync --basis-dir {}: {err}", basis_dir.display())))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| RunError::Internal(format!("inspecting basis entry {}: {err}", entry.path().display())))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            file_names.push(name.to_string());
+        }
+    }
+    file_names.sort();
+    debug_assert!(file_names.len() <= MAX_BASIS_DIR_ENTRIES);
+    Ok(file_names)
+}
+
+fn find_catalog_basis_file(
+    basis_dir: &Path,
+    basis_files: &[String],
+    store_basename: &str,
+    pkg_name: &str,
+) -> Option<PathBuf> {
+    assert!(!store_basename.is_empty());
+    assert!(!pkg_name.is_empty());
+
+    if basis_files.binary_search_by(|name| name.as_str().cmp(store_basename)).is_ok() {
+        return Some(basis_dir.join(store_basename));
+    }
+    if let Some(exact_pkg_match) = basis_files.iter().find(|candidate| {
+        candidate
+            .split_once('-')
+            .is_some_and(|(hash_part, name_part)| !hash_part.is_empty() && name_part == pkg_name)
+    }) {
+        return Some(basis_dir.join(exact_pkg_match));
+    }
+    basis_files
+        .iter()
+        .find(|candidate| {
+            candidate.split_once('-').is_some_and(|(hash_part, name_part)| {
+                !hash_part.is_empty()
+                    && name_part.starts_with(pkg_name)
+                    && name_part.as_bytes().get(pkg_name.len()) == Some(&b'-')
+            })
+        })
+        .map(|versioned_match| basis_dir.join(versioned_match))
 }
 
 fn read_and_validate_sync_manifest(manifest_path: &Path) -> Result<Vec<ValidatedSyncEntry>, RunError> {
@@ -1291,6 +1755,7 @@ fn read_and_validate_sync_manifest(manifest_path: &Path) -> Result<Vec<Validated
             )));
         }
         validated.push(ValidatedSyncEntry {
+            package: None,
             object_id: encode_digest_hex(&target_digest),
             target_digest,
             basis: entry.basis,
@@ -1307,6 +1772,7 @@ async fn execute_sync_quic(
     expected_endpoint_id: [u8; 32],
     endpoint_id_hex: String,
     entries: &[ValidatedSyncEntry],
+    catalog_meta: CatalogSyncMetadata,
     negotiator: FastCdcPeerDeltaNegotiator,
     min_savings_bps: u16,
 ) -> Result<StoreDeltaSyncReport, RunError> {
@@ -1365,6 +1831,7 @@ async fn execute_sync_quic(
         StoreDeltaTransport::Quic,
         Some(endpoint_id_hex),
         Some(IROH_DELTA_ALPN.to_string()),
+        catalog_meta,
         handshake_count,
         items,
     ))
@@ -1373,6 +1840,7 @@ async fn execute_sync_quic(
 async fn execute_sync_tcp(
     remote_addr: &str,
     entries: &[ValidatedSyncEntry],
+    catalog_meta: CatalogSyncMetadata,
     negotiator: FastCdcPeerDeltaNegotiator,
     min_savings_bps: u16,
 ) -> Result<StoreDeltaSyncReport, RunError> {
@@ -1400,7 +1868,7 @@ async fn execute_sync_tcp(
     }
 
     debug_assert_eq!(handshake_count, u64::try_from(entries.len()).unwrap_or(u64::MAX));
-    Ok(build_sync_report(StoreDeltaTransport::Tcp, None, None, handshake_count, items))
+    Ok(build_sync_report(StoreDeltaTransport::Tcp, None, None, catalog_meta, handshake_count, items))
 }
 
 async fn sync_single_entry_over_stream<S>(
@@ -1465,6 +1933,7 @@ where
 
     let blake3_hex = encode_digest_hex(&verified_blake3);
     Ok(StoreDeltaSyncItemReport {
+        package: entry.package.clone(),
         object_id: entry.object_id.clone(),
         mode: outcome.telemetry.mode,
         raw_bytes: outcome.telemetry.target_bytes,
@@ -1482,6 +1951,7 @@ fn build_sync_report(
     transport: StoreDeltaTransport,
     endpoint_id: Option<String>,
     alpn: Option<String>,
+    catalog_meta: CatalogSyncMetadata,
     handshake_count: u64,
     items: Vec<StoreDeltaSyncItemReport>,
 ) -> StoreDeltaSyncReport {
@@ -1520,6 +1990,8 @@ fn build_sync_report(
         transport,
         endpoint_id,
         alpn,
+        catalog_system: catalog_meta.catalog_system,
+        catalog_packages_selected: catalog_meta.catalog_packages_selected,
         handshake_count,
         total_objects,
         identical_count,
@@ -1906,6 +2378,12 @@ pub fn render_sync_report(report: &StoreDeltaSyncReport, is_json_output: bool) -
         if let Some(alpn) = report.alpn.as_deref() {
             let _ = write!(out, " alpn={alpn}");
         }
+        if let Some(catalog_system) = report.catalog_system.as_deref() {
+            let _ = write!(out, " catalog_system={catalog_system}");
+        }
+        if let Some(catalog_packages_selected) = report.catalog_packages_selected {
+            let _ = write!(out, " catalog_packages_selected={catalog_packages_selected}");
+        }
         let _ = writeln!(
             out,
             " handshake_count={} total_objects={} identical={} delta={} full={} raw_bytes_total={} wire_bytes_total={} framed_wire_bytes_total={} bytes_saved={} wire_ratio={:.6}",
@@ -1921,9 +2399,13 @@ pub fn render_sync_report(report: &StoreDeltaSyncReport, is_json_output: bool) -
             report.wire_ratio,
         );
         for item in &report.items {
+            let _ = write!(out, "  item");
+            if let Some(package) = item.package.as_deref() {
+                let _ = write!(out, " package={package}");
+            }
             let _ = writeln!(
                 out,
-                "  item object_id={} mode={} raw_bytes={} wire_bytes={} framed_wire_bytes={} blake3={} output={}",
+                " object_id={} mode={} raw_bytes={} wire_bytes={} framed_wire_bytes={} blake3={} output={}",
                 item.object_id,
                 format_transfer_mode(item.mode),
                 item.raw_bytes,
@@ -2034,24 +2516,29 @@ fn envelope_file_limit_bytes(max_payload_bytes: u64) -> u64 {
 }
 
 fn read_bounded_payload_file(path: &Path, label: &str, max_payload_bytes: u64) -> Result<Vec<u8>, RunError> {
+    read_bounded_file(path, label, max_payload_bytes, "configured --max-payload-bytes")
+}
+
+fn read_bounded_file(path: &Path, label: &str, max_bytes: u64, bound_label: &str) -> Result<Vec<u8>, RunError> {
     assert!(!label.is_empty());
-    assert!(max_payload_bytes > 0);
+    assert!(max_bytes > 0);
+    assert!(!bound_label.is_empty());
     let file = fs::File::open(path)
         .map_err(|err| RunError::Internal(format!("opening {label} file {}: {err}", path.display())))?;
-    let read_limit_bytes = max_payload_bytes.saturating_add(1);
+    let read_limit_bytes = max_bytes.saturating_add(1);
     let mut bytes = Vec::new();
     let mut bounded_reader = file.take(read_limit_bytes);
     let _read_count = bounded_reader
         .read_to_end(&mut bytes)
         .map_err(|err| RunError::Internal(format!("reading {label} file {}: {err}", path.display())))?;
     let actual_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if actual_bytes > max_payload_bytes {
+    if actual_bytes > max_bytes {
         return Err(RunError::Internal(format!(
-            "{label} file {} exceeds configured --max-payload-bytes bound ({actual_bytes} > {max_payload_bytes} bytes)",
+            "{label} file {} exceeds {bound_label} bound ({actual_bytes} > {max_bytes} bytes)",
             path.display()
         )));
     }
-    debug_assert!(actual_bytes <= max_payload_bytes);
+    debug_assert!(actual_bytes <= max_bytes);
     Ok(bytes)
 }
 
@@ -2254,14 +2741,18 @@ mod tests {
         out
     }
 
-    fn parse_cli(argv: &[&str]) -> crate::Args {
+    fn try_parse_cli(argv: &[&str]) -> Result<crate::Args, clap::Error> {
         let owned: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
-            .spawn(move || crate::Args::try_parse_from(&owned).expect("clap must parse store delta command"))
+            .spawn(move || crate::Args::try_parse_from(&owned))
             .expect("spawn parser thread")
             .join()
             .expect("join parser thread")
+    }
+
+    fn parse_cli(argv: &[&str]) -> crate::Args {
+        try_parse_cli(argv).expect("clap must parse store delta command")
     }
 
     #[test]
@@ -3816,6 +4307,11 @@ mod tests {
                         StoreDeltaAction::Sync {
                             addr: parsed_addr,
                             manifest: parsed_manifest,
+                            from_catalog: parsed_from_catalog,
+                            output_dir: parsed_output_dir,
+                            basis_dir: parsed_basis_dir,
+                            system: parsed_system,
+                            packages: parsed_packages,
                             transport: parsed_transport,
                             endpoint_id: parsed_endpoint_id,
                             max_payload_bytes,
@@ -3828,10 +4324,20 @@ mod tests {
         };
         assert_eq!(parsed_transport, StoreDeltaTransport::Quic);
         assert_eq!(parsed_endpoint_id.as_deref(), Some(endpoint_id_hex.as_str()));
+        assert_eq!(parsed_from_catalog, None);
+        assert_eq!(parsed_output_dir, None);
+        assert_eq!(parsed_basis_dir, None);
+        assert_eq!(parsed_system, None);
+        assert!(parsed_packages.is_empty());
 
         let sync_report = execute_sync(&StoreDeltaSyncConfig {
             addr: parsed_addr,
             manifest: parsed_manifest,
+            from_catalog: parsed_from_catalog,
+            output_dir: parsed_output_dir,
+            basis_dir: parsed_basis_dir,
+            system: parsed_system,
+            packages: parsed_packages,
             transport: parsed_transport,
             endpoint_id: parsed_endpoint_id,
             max_payload_bytes,
@@ -3945,10 +4451,16 @@ mod tests {
         }
         assert_eq!(obj["handshake_count"], 1);
         assert_eq!(obj["total_objects"], 3);
+        assert!(!obj.contains_key("catalog_system"), "--manifest JSON must omit catalog_system");
+        assert!(
+            !obj.contains_key("catalog_packages_selected"),
+            "--manifest JSON must omit catalog_packages_selected"
+        );
         let items_arr = obj["items"].as_array().expect("items array");
         assert_eq!(items_arr.len(), 3);
         for item_val in items_arr {
             let item_obj = item_val.as_object().expect("item object");
+            assert!(!item_obj.contains_key("package"), "--manifest item JSON must omit package");
             for key in ["object_id", "mode", "raw_bytes", "wire_bytes", "blake3", "output"] {
                 assert!(item_obj.contains_key(key), "missing required sync item JSON key '{key}'");
             }
@@ -4008,7 +4520,12 @@ mod tests {
 
         let mitm_err = execute_sync(&StoreDeltaSyncConfig {
             addr,
-            manifest: manifest_path,
+            manifest: Some(manifest_path),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
             endpoint_id: Some(wrong_endpoint_hex),
             max_payload_bytes: None,
@@ -4113,7 +4630,12 @@ mod tests {
 
         let tamper_err = execute_sync(&StoreDeltaSyncConfig {
             addr: rogue_addr,
-            manifest: manifest_tamper,
+            manifest: Some(manifest_tamper),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
             endpoint_id: Some(rogue_id),
             max_payload_bytes: None,
@@ -4176,7 +4698,12 @@ mod tests {
 
         let trunc_err = execute_sync(&StoreDeltaSyncConfig {
             addr: trunc_addr,
-            manifest: manifest_trunc,
+            manifest: Some(manifest_trunc),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
             endpoint_id: Some(trunc_id),
             max_payload_bytes: None,
@@ -4193,5 +4720,762 @@ mod tests {
         fs::write(&empty_manifest, b"[]").expect("write empty manifest");
         let empty_err = read_and_validate_sync_manifest(&empty_manifest).expect_err("empty manifest must fail closed");
         assert!(empty_err.to_string().contains("at least one object entry"));
+    }
+
+    const SAMPLE_CATALOG_SOURCE_REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn sample_catalog_entry(
+        store_path: &str,
+        blake3: &str,
+        system: CatalogSystem,
+    ) -> crunch_glue::capabilities::CatalogEntry {
+        crunch_glue::capabilities::CatalogEntry {
+            store_path: store_path.to_string(),
+            blake3: blake3.to_string(),
+            system,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_from_catalog_single_session_all_three_modes_and_json_schema() {
+        const ONE_MIB_BYTES: usize = 1024 * 1024;
+        const PKGA_BASENAME: &str = "00000000000000000000000000000000-pkga";
+        const PKGB_OLD_BASENAME: &str = "11111111111111111111111111111111-pkgb";
+        const PKGB_NEW_BASENAME: &str = "22222222222222222222222222222222-pkgb";
+        const PKGC_BASENAME: &str = "33333333333333333333333333333333-pkgc";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        let basis_dir = dir.path().join("basis");
+        let output_dir = dir.path().join("out");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        fs::create_dir_all(&basis_dir).expect("create basis dir");
+
+        // Package A: exact basename present in --basis-dir -> Identical (0 payload wire bytes).
+        let pkga_bytes = deterministic_binary(256 * 1024, 0x3801_0000_0000_0001);
+        let pkga_hex = write_store_blob(&store_dir, &pkga_bytes);
+        fs::write(basis_dir.join(PKGA_BASENAME), &pkga_bytes).expect("write pkga basis");
+
+        // Package B: older version (<oldhash>-pkgb) present in --basis-dir with 1-byte diff
+        // in 1 MiB blob -> auto-matched by package name -> VerifiedDelta (< 2.5% framed wire!).
+        let pkgb_basis_bytes = deterministic_binary(ONE_MIB_BYTES, 0x3802_0000_0000_0002);
+        let mut pkgb_target_bytes = pkgb_basis_bytes.clone();
+        pkgb_target_bytes[ONE_MIB_BYTES / 2] ^= 0x01;
+        let _ = write_store_blob(&store_dir, &pkgb_basis_bytes);
+        let pkgb_hex = write_store_blob(&store_dir, &pkgb_target_bytes);
+        fs::write(basis_dir.join(PKGB_OLD_BASENAME), &pkgb_basis_bytes).expect("write pkgb old basis");
+
+        // Package C: absent from --basis-dir -> FullBlob (128 KiB).
+        let pkgc_bytes = deterministic_binary(128 * 1024, 0x3803_0000_0000_0003);
+        let pkgc_hex = write_store_blob(&store_dir, &pkgc_bytes);
+
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "pkga".to_string(),
+            sample_catalog_entry(&format!("/nix/store/{PKGA_BASENAME}"), &pkga_hex, CatalogSystem::X86_64Linux),
+        );
+        packages.insert(
+            "pkgb".to_string(),
+            sample_catalog_entry(&format!("/nix/store/{PKGB_NEW_BASENAME}"), &pkgb_hex, CatalogSystem::X86_64Linux),
+        );
+        packages.insert(
+            "pkgc".to_string(),
+            sample_catalog_entry(&format!("/nix/store/{PKGC_BASENAME}"), &pkgc_hex, CatalogSystem::X86_64Linux),
+        );
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("aspen-catalog.lock.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog"))
+            .expect("write catalog lock JSON");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC delta server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: store_dir.clone(),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        let sync_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            &addr,
+            "--endpoint-id",
+            &endpoint_id_hex,
+            "--from-catalog",
+            catalog_path.to_str().expect("utf8 catalog"),
+            "--output-dir",
+            output_dir.to_str().expect("utf8 output_dir"),
+            "--basis-dir",
+            basis_dir.to_str().expect("utf8 basis_dir"),
+            "--system",
+            "x86_64-linux",
+            "--json",
+        ]);
+        assert!(sync_args.json);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            addr: parsed_addr,
+                            manifest: parsed_manifest,
+                            from_catalog: parsed_from_catalog,
+                            output_dir: parsed_output_dir,
+                            basis_dir: parsed_basis_dir,
+                            system: parsed_system,
+                            packages: parsed_packages,
+                            transport: parsed_transport,
+                            endpoint_id: parsed_endpoint_id,
+                            max_payload_bytes,
+                            min_savings_bps,
+                        },
+                },
+        } = sync_args.command
+        else {
+            panic!("expected StoreAction::Delta::Sync");
+        };
+        assert_eq!(parsed_manifest, None);
+        assert_eq!(parsed_from_catalog, Some(catalog_path));
+        assert_eq!(parsed_output_dir, Some(output_dir.clone()));
+        assert_eq!(parsed_basis_dir, Some(basis_dir));
+        assert_eq!(parsed_system.as_deref(), Some("x86_64-linux"));
+        assert!(parsed_packages.is_empty());
+        assert_eq!(parsed_transport, StoreDeltaTransport::Quic);
+
+        let sync_report = execute_sync(&StoreDeltaSyncConfig {
+            addr: parsed_addr,
+            manifest: parsed_manifest,
+            from_catalog: parsed_from_catalog,
+            output_dir: parsed_output_dir,
+            basis_dir: parsed_basis_dir,
+            system: parsed_system,
+            packages: parsed_packages,
+            transport: parsed_transport,
+            endpoint_id: parsed_endpoint_id,
+            max_payload_bytes,
+            min_savings_bps,
+        })
+        .await
+        .expect("single-session Ed25519 QUIC --from-catalog sync must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join QUIC serve task")
+            .expect("serve_on_quic_server must exit cleanly after 3 catalog streams");
+
+        let item_a = &sync_report.items[0];
+        let item_b = &sync_report.items[1];
+        let item_c = &sync_report.items[2];
+        let pkgb_framed_pct = (item_b.framed_wire_bytes as f64 / item_b.raw_bytes as f64) * 100.0;
+        println!(
+            "QUIC --from-catalog batch sync: system={:?} selected={:?} handshake_count={} server_accepted_conns={} total_objects={} identical={} delta={} full={} raw_bytes_total={} wire_bytes_total={} framed_wire_bytes_total={} wire_ratio={:.6} bytes_saved={} pkgb_1mib_framed={} ({:.2}%)",
+            sync_report.catalog_system,
+            sync_report.catalog_packages_selected,
+            sync_report.handshake_count,
+            serve_report.accepted_connections,
+            sync_report.total_objects,
+            sync_report.identical_count,
+            sync_report.delta_count,
+            sync_report.full_count,
+            sync_report.raw_bytes_total,
+            sync_report.wire_bytes_total,
+            sync_report.framed_wire_bytes_total,
+            sync_report.wire_ratio,
+            sync_report.bytes_saved,
+            item_b.framed_wire_bytes,
+            pkgb_framed_pct,
+        );
+
+        assert_eq!(sync_report.action, "sync");
+        assert_eq!(sync_report.transport, StoreDeltaTransport::Quic);
+        assert_eq!(sync_report.endpoint_id.as_deref(), Some(endpoint_id_hex.as_str()));
+        assert_eq!(sync_report.alpn.as_deref(), Some(IROH_DELTA_ALPN));
+        assert_eq!(sync_report.catalog_system.as_deref(), Some("x86_64-linux"));
+        assert_eq!(sync_report.catalog_packages_selected, Some(3));
+        assert_eq!(sync_report.handshake_count, 1);
+        assert_eq!(serve_report.accepted_connections, 1);
+        assert_eq!(serve_report.served_requests, 3);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(sync_report.total_objects, 3);
+        assert_eq!(sync_report.identical_count, 1);
+        assert_eq!(sync_report.delta_count, 1);
+        assert_eq!(sync_report.full_count, 1);
+
+        // Package A: exact basename match -> Identical (0 payload wire bytes).
+        let out_a = output_dir.join(PKGA_BASENAME);
+        assert_eq!(item_a.package.as_deref(), Some("pkga"));
+        assert_eq!(item_a.object_id, pkga_hex);
+        assert_eq!(item_a.mode, PeerDeltaTransferMode::Identical);
+        assert_eq!(item_a.wire_bytes, 0);
+        assert_eq!(item_a.output, out_a.display().to_string());
+        assert_eq!(fs::read(&out_a).expect("read pkga output"), pkga_bytes);
+
+        // Package B: auto-matched <oldhash>-pkgb -> VerifiedDelta (< 2.5% framed wire!).
+        let out_b = output_dir.join(PKGB_NEW_BASENAME);
+        assert_eq!(item_b.package.as_deref(), Some("pkgb"));
+        assert_eq!(item_b.object_id, pkgb_hex);
+        assert_eq!(item_b.mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert_eq!(item_b.raw_bytes, ONE_MIB_BYTES as u64);
+        assert!(
+            item_b.framed_wire_bytes * 1_000 < item_b.raw_bytes * 25,
+            "expected < 2.5% framed wire bytes for 1 MiB 1-byte catalog delta, got {} / {} ({:.2}%)",
+            item_b.framed_wire_bytes,
+            item_b.raw_bytes,
+            pkgb_framed_pct,
+        );
+        assert_eq!(item_b.output, out_b.display().to_string());
+        assert_eq!(fs::read(&out_b).expect("read pkgb output"), pkgb_target_bytes);
+
+        // Package C: absent from --basis-dir -> FullBlob.
+        let out_c = output_dir.join(PKGC_BASENAME);
+        assert_eq!(item_c.package.as_deref(), Some("pkgc"));
+        assert_eq!(item_c.object_id, pkgc_hex);
+        assert_eq!(item_c.mode, PeerDeltaTransferMode::FullBlob);
+        assert_eq!(item_c.wire_bytes, pkgc_bytes.len() as u64);
+        assert_eq!(item_c.fallback_reason, Some(PeerDeltaFallbackReason::NoLocalBase));
+        assert_eq!(item_c.output, out_c.display().to_string());
+        assert_eq!(fs::read(&out_c).expect("read pkgc output"), pkgc_bytes);
+
+        // Verify enriched JSON report schema and human output.
+        let json_text = render_sync_report(&sync_report, true).expect("render catalog sync JSON");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_text).expect("valid catalog sync JSON");
+        assert_eq!(parsed_json["catalog_system"], "x86_64-linux");
+        assert_eq!(parsed_json["catalog_packages_selected"], 3);
+        assert_eq!(parsed_json["handshake_count"], 1);
+        assert_eq!(parsed_json["items"][0]["package"], "pkga");
+        assert_eq!(parsed_json["items"][1]["package"], "pkgb");
+        assert_eq!(parsed_json["items"][2]["package"], "pkgc");
+
+        let human_text = render_sync_report(&sync_report, false).expect("render catalog sync human");
+        assert!(human_text.contains("catalog_system=x86_64-linux catalog_packages_selected=3"));
+        assert!(human_text.contains("package=pkgb"));
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_from_catalog_package_filter_subset_and_unknown_fails_closed() {
+        const ALPHA_BASENAME: &str = "00000000000000000000000000000000-alpha";
+        const BETA_BASENAME: &str = "11111111111111111111111111111111-beta";
+        const GAMMA_BASENAME: &str = "22222222222222222222222222222222-gamma";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        let output_dir = dir.path().join("out");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+
+        let alpha_bytes = deterministic_binary(32 * 1024, 0x3810_0000_0000_0001);
+        let beta_bytes = deterministic_binary(32 * 1024, 0x3810_0000_0000_0002);
+        let gamma_bytes = deterministic_binary(32 * 1024, 0x3810_0000_0000_0003);
+        let alpha_hex = write_store_blob(&store_dir, &alpha_bytes);
+        let beta_hex = write_store_blob(&store_dir, &beta_bytes);
+        let gamma_hex = write_store_blob(&store_dir, &gamma_bytes);
+
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "alpha".to_string(),
+            sample_catalog_entry(&format!("/nix/store/{ALPHA_BASENAME}"), &alpha_hex, CatalogSystem::Aarch64Linux),
+        );
+        packages.insert(
+            "beta".to_string(),
+            sample_catalog_entry(&format!("/nix/store/{BETA_BASENAME}"), &beta_hex, CatalogSystem::Aarch64Linux),
+        );
+        packages.insert(
+            "gamma".to_string(),
+            sample_catalog_entry(&format!("/nix/store/{GAMMA_BASENAME}"), &gamma_hex, CatalogSystem::Aarch64Linux),
+        );
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::Aarch64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("aarch64-catalog.lock.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog"))
+            .expect("write catalog JSON");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir,
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(2),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        // Pass --package in unsorted order (gamma, alpha) and verify deterministic sorted sync!
+        let sync_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            &addr,
+            "--endpoint-id",
+            &endpoint_id_hex,
+            "--from-catalog",
+            catalog_path.to_str().expect("utf8 catalog"),
+            "--output-dir",
+            output_dir.to_str().expect("utf8 output_dir"),
+            "--system",
+            "aarch64-linux",
+            "--package",
+            "gamma",
+            "--package",
+            "alpha",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            addr: parsed_addr,
+                            manifest,
+                            from_catalog,
+                            output_dir: parsed_out_dir,
+                            basis_dir,
+                            system,
+                            packages: parsed_packages,
+                            transport,
+                            endpoint_id,
+                            max_payload_bytes,
+                            min_savings_bps,
+                        },
+                },
+        } = sync_args.command
+        else {
+            panic!("expected StoreAction::Delta::Sync");
+        };
+        assert_eq!(parsed_packages, vec!["gamma".to_string(), "alpha".to_string()]);
+
+        let report = execute_sync(&StoreDeltaSyncConfig {
+            addr: parsed_addr,
+            manifest,
+            from_catalog,
+            output_dir: parsed_out_dir,
+            basis_dir,
+            system,
+            packages: parsed_packages,
+            transport,
+            endpoint_id,
+            max_payload_bytes,
+            min_savings_bps,
+        })
+        .await
+        .expect("filtered --package catalog sync must succeed");
+
+        let serve_report = server_task.await.expect("join server").expect("server exit");
+        assert_eq!(report.handshake_count, 1);
+        assert_eq!(serve_report.accepted_connections, 1);
+        assert_eq!(serve_report.served_requests, 2);
+        assert_eq!(report.catalog_system.as_deref(), Some("aarch64-linux"));
+        assert_eq!(report.catalog_packages_selected, Some(2));
+        assert_eq!(report.total_objects, 2);
+        assert_eq!(report.items[0].package.as_deref(), Some("alpha"));
+        assert_eq!(report.items[1].package.as_deref(), Some("gamma"));
+        assert_eq!(fs::read(output_dir.join(ALPHA_BASENAME)).expect("read alpha"), alpha_bytes);
+        assert_eq!(fs::read(output_dir.join(GAMMA_BASENAME)).expect("read gamma"), gamma_bytes);
+        assert!(!output_dir.join(BETA_BASENAME).exists(), "unselected package beta must not be written");
+
+        // Unknown --package fails closed BEFORE dialing!
+        let unknown_out = dir.path().join("unknown_pkg_out");
+        let unknown_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: Some(catalog_path),
+            output_dir: Some(unknown_out.clone()),
+            basis_dir: None,
+            system: Some("aarch64-linux".to_string()),
+            packages: vec!["nonexistent-pkg".to_string()],
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("unknown --package must fail closed before dialing");
+        assert!(
+            unknown_err.to_string().contains("not found in sync catalog"),
+            "unexpected unknown --package error: {unknown_err}"
+        );
+        assert!(!unknown_out.exists(), "output dir must not be created when --package fails closed");
+    }
+
+    #[tokio::test]
+    async fn store_delta_from_catalog_fail_closed_negative_matrix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_blake3 = encode_digest_hex(blake3::hash(b"catalog-negative-test").as_bytes());
+        let dummy_endpoint_id = encode_digest_hex(blake3::hash(b"dummy-ed25519-endpoint").as_bytes());
+        let valid_manifest = dir.path().join("manifest.json");
+        let valid_out_dir = dir.path().join("out");
+        fs::write(&valid_manifest, b"[]").expect("write dummy manifest");
+
+        let mut valid_pkgs = BTreeMap::new();
+        valid_pkgs.insert(
+            "bash".to_string(),
+            sample_catalog_entry(
+                "/nix/store/00000000000000000000000000000000-bash-5.2",
+                &valid_blake3,
+                CatalogSystem::X86_64Linux,
+            ),
+        );
+        let valid_catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages: valid_pkgs,
+        };
+        let valid_catalog_path = dir.path().join("x86_64-catalog.lock.json");
+        fs::write(&valid_catalog_path, serde_json::to_vec_pretty(&valid_catalog).expect("encode valid catalog"))
+            .expect("write valid catalog");
+
+        // 1. --system cross-arch mismatch (aarch64-linux vs x86_64-linux) rejected BEFORE dialing!
+        let cross_arch_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: Some(valid_catalog_path.clone()),
+            output_dir: Some(valid_out_dir.clone()),
+            basis_dir: None,
+            system: Some("aarch64-linux".to_string()),
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("cross-arch --system mismatch must fail closed before dialing");
+        assert!(
+            cross_arch_err.to_string().contains("system mismatch"),
+            "expected system mismatch error, got: {cross_arch_err}"
+        );
+        assert!(!valid_out_dir.exists());
+
+        // 2. Clap & programmatic rejection of mutually exclusive / missing required flags.
+        let manifest_str = valid_manifest.to_str().expect("utf8 manifest");
+        let catalog_str = valid_catalog_path.to_str().expect("utf8 catalog");
+        let out_dir_str = valid_out_dir.to_str().expect("utf8 out_dir");
+
+        // 2a. Both --manifest and --from-catalog rejected by clap and execute_sync.
+        assert!(
+            try_parse_cli(&[
+                "mantle",
+                "store",
+                "delta",
+                "sync",
+                "--addr",
+                "127.0.0.1:1",
+                "--endpoint-id",
+                &dummy_endpoint_id,
+                "--manifest",
+                manifest_str,
+                "--from-catalog",
+                catalog_str,
+                "--output-dir",
+                out_dir_str,
+            ])
+            .is_err(),
+            "clap must reject both --manifest and --from-catalog"
+        );
+        let both_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: Some(valid_manifest.clone()),
+            from_catalog: Some(valid_catalog_path.clone()),
+            output_dir: Some(valid_out_dir.clone()),
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("execute_sync must reject both --manifest and --from-catalog");
+        assert!(both_err.to_string().contains("mutually exclusive"), "got: {both_err}");
+
+        // 2b. Neither --manifest nor --from-catalog rejected by clap and execute_sync.
+        assert!(
+            try_parse_cli(&[
+                "mantle",
+                "store",
+                "delta",
+                "sync",
+                "--addr",
+                "127.0.0.1:1",
+                "--endpoint-id",
+                &dummy_endpoint_id,
+            ])
+            .is_err(),
+            "clap must reject neither --manifest nor --from-catalog"
+        );
+        let neither_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("execute_sync must reject neither --manifest nor --from-catalog");
+        assert!(neither_err.to_string().contains("either --manifest or --from-catalog"), "got: {neither_err}");
+
+        // 2c. --from-catalog without --output-dir rejected by clap and execute_sync.
+        assert!(
+            try_parse_cli(&[
+                "mantle",
+                "store",
+                "delta",
+                "sync",
+                "--addr",
+                "127.0.0.1:1",
+                "--endpoint-id",
+                &dummy_endpoint_id,
+                "--from-catalog",
+                catalog_str,
+            ])
+            .is_err(),
+            "clap must reject --from-catalog without --output-dir"
+        );
+        let missing_out_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: Some(valid_catalog_path.clone()),
+            output_dir: None,
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("execute_sync must reject --from-catalog without --output-dir");
+        assert!(missing_out_err.to_string().contains("--output-dir"), "got: {missing_out_err}");
+
+        // 2d. --manifest with catalog-only flags rejected by clap and execute_sync.
+        assert!(
+            try_parse_cli(&[
+                "mantle",
+                "store",
+                "delta",
+                "sync",
+                "--addr",
+                "127.0.0.1:1",
+                "--endpoint-id",
+                &dummy_endpoint_id,
+                "--manifest",
+                manifest_str,
+                "--output-dir",
+                out_dir_str,
+            ])
+            .is_err(),
+            "clap must reject --output-dir with --manifest"
+        );
+        let manifest_with_sys_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: Some(valid_manifest),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            system: Some("x86_64-linux".to_string()),
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("execute_sync must reject --system with --manifest");
+        assert!(manifest_with_sys_err.to_string().contains("only valid with --from-catalog"));
+
+        // 3. Path traversal in catalog store_path (../escape) rejected BEFORE dialing!
+        let traversal_catalog_path = dir.path().join("traversal-catalog.json");
+        let traversal_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "system": "X86_64Linux",
+  "packages": {{
+    "evil": {{
+      "store_path": "/nix/store/../escape",
+      "blake3": "{valid_blake3}",
+      "system": "X86_64Linux",
+      "source_rev": "{SAMPLE_CATALOG_SOURCE_REV}"
+    }}
+  }}
+}}"#
+        );
+        fs::write(&traversal_catalog_path, traversal_json).expect("write traversal catalog");
+        let traversal_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: Some(traversal_catalog_path),
+            output_dir: Some(valid_out_dir.clone()),
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("store_path with ../escape must fail closed before dialing");
+        assert!(traversal_err.to_string().contains(".."), "expected path traversal rejection, got: {traversal_err}");
+
+        // Also directly verify extract_safe_store_basename fails closed on traversal/slashes/NUL.
+        for bad_path in [
+            "../escape",
+            "/nix/store/../escape",
+            "/nix/store/sub/nested",
+            "/nix/store/nul\0byte",
+            "/nix/store/",
+            "/tmp/00000000000000000000000000000000-foo",
+        ] {
+            assert!(
+                extract_safe_store_basename("evil", bad_path).is_err(),
+                "extract_safe_store_basename must reject '{bad_path}'"
+            );
+        }
+        assert_eq!(
+            extract_safe_store_basename("ok", "/mantle/store/00000000000000000000000000000000-ok")
+                .expect("mantle store prefix allowed"),
+            "00000000000000000000000000000000-ok"
+        );
+
+        // 4. Malformed blake3 in catalog rejected BEFORE dialing!
+        let bad_b3_catalog_path = dir.path().join("bad-blake3-catalog.json");
+        let bad_b3_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "system": "X86_64Linux",
+  "packages": {{
+    "badb3": {{
+      "store_path": "/nix/store/00000000000000000000000000000000-badb3",
+      "blake3": "NOT-A-VALID-BLAKE3-HEX",
+      "system": "X86_64Linux",
+      "source_rev": "{SAMPLE_CATALOG_SOURCE_REV}"
+    }}
+  }}
+}}"#
+        );
+        fs::write(&bad_b3_catalog_path, bad_b3_json).expect("write bad blake3 catalog");
+        let bad_b3_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: Some(bad_b3_catalog_path),
+            output_dir: Some(valid_out_dir.clone()),
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("malformed blake3 must fail closed before dialing");
+        assert!(bad_b3_err.to_string().contains("blake3"), "expected malformed blake3 rejection, got: {bad_b3_err}");
+
+        // 5. Conflicting duplicate output path (same store_path, different blake3) fails closed.
+        let other_blake3 = encode_digest_hex(blake3::hash(b"different-object-digest").as_bytes());
+        let conflict_catalog_path = dir.path().join("conflict-catalog.json");
+        let mut conflict_pkgs = BTreeMap::new();
+        conflict_pkgs.insert(
+            "pkg1".to_string(),
+            sample_catalog_entry(
+                "/nix/store/00000000000000000000000000000000-shared",
+                &valid_blake3,
+                CatalogSystem::X86_64Linux,
+            ),
+        );
+        conflict_pkgs.insert(
+            "pkg2".to_string(),
+            sample_catalog_entry(
+                "/nix/store/00000000000000000000000000000000-shared",
+                &other_blake3,
+                CatalogSystem::X86_64Linux,
+            ),
+        );
+        let conflict_catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages: conflict_pkgs,
+        };
+        fs::write(&conflict_catalog_path, serde_json::to_vec_pretty(&conflict_catalog).expect("encode conflict"))
+            .expect("write conflict catalog");
+        let conflict_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:1".to_string(),
+            manifest: None,
+            from_catalog: Some(conflict_catalog_path),
+            output_dir: Some(valid_out_dir),
+            basis_dir: None,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(dummy_endpoint_id),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("conflicting duplicate output path must fail closed before dialing");
+        assert!(conflict_err.to_string().contains("conflicts on output path"), "got: {conflict_err}");
+
+        // 6. Deterministic lexicographical basis matching (exact, unversioned, versioned, absent).
+        let basis_dir = dir.path().join("basis-lex");
+        fs::create_dir_all(&basis_dir).expect("create basis-lex");
+        for file in [
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-tool",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bash-5.1",
+            "cccccccccccccccccccccccccccccccc-bash-5.2",
+        ] {
+            fs::write(basis_dir.join(file), b"basis").expect("write basis fixture");
+        }
+        let basis_files = collect_basis_dir_files(&basis_dir).expect("collect basis files");
+        // Exact basename wins over lexicographically earlier prefix match.
+        assert_eq!(
+            find_catalog_basis_file(&basis_dir, &basis_files, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-tool", "tool"),
+            Some(basis_dir.join("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-tool"))
+        );
+        // Lexicographically first *-tool selected deterministically when exact basename absent.
+        assert_eq!(
+            find_catalog_basis_file(&basis_dir, &basis_files, "11111111111111111111111111111111-tool", "tool"),
+            Some(basis_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool"))
+        );
+        // Versioned *-<pkg>-<ver> matched deterministically.
+        assert_eq!(
+            find_catalog_basis_file(&basis_dir, &basis_files, "dddddddddddddddddddddddddddddddd-bash-5.3", "bash"),
+            Some(basis_dir.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bash-5.1"))
+        );
+        // Absent package returns None.
+        assert_eq!(
+            find_catalog_basis_file(&basis_dir, &basis_files, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-missing", "missing"),
+            None
+        );
     }
 }
