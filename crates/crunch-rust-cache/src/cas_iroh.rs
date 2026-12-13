@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::thread;
@@ -1455,6 +1457,227 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 
+/// Single bidirectional stream multiplexed over an established Ed25519-authenticated
+/// QUIC/TLS 1.3 connection ([`QuicAlpnConnection`] or [`QuicAlpnClientSession`]).
+///
+/// Unlike [`QuicBiStream`], dropping a `QuicAlpnStream` only finishes/drops that stream
+/// without closing the parent QUIC connection.
+pub struct QuicAlpnStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    remote_addr: SocketAddr,
+}
+
+impl fmt::Debug for QuicAlpnStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicAlpnStream").field("remote_addr", &self.remote_addr).finish()
+    }
+}
+
+impl QuicAlpnStream {
+    const fn new(send: quinn::SendStream, recv: quinn::RecvStream, remote_addr: SocketAddr) -> Self {
+        Self {
+            send,
+            recv,
+            remote_addr,
+        }
+    }
+
+    /// Return the remote UDP socket address of the peer.
+    #[must_use]
+    pub const fn remote_addr(&self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    /// Mark the outgoing half of this bidirectional QUIC stream as finished (`FIN`).
+    pub fn finish_send(&mut self) -> Result<(), CasServerError> {
+        self.send.finish().map_err(|err| CasServerError::Io {
+            context: "finish-quic-alpn-send-stream".to_string(),
+            source: std::io::Error::other(err.to_string()),
+        })
+    }
+
+    /// Abort the outgoing half of this bidirectional QUIC stream with an application error code.
+    pub fn reset_send(&mut self, code: u32) {
+        let _ = self.send.reset(code.into());
+    }
+
+    /// Abort the incoming half of this bidirectional QUIC stream with an application error code.
+    pub fn stop_recv(&mut self, code: u32) {
+        let _ = self.recv.stop(code.into());
+    }
+}
+
+impl AsyncRead for QuicAlpnStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicAlpnStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
+    }
+}
+
+/// Accepted server-side Ed25519-authenticated QUIC/TLS 1.3 connection capable of serving
+/// multiple sequential or bounded bidirectional [`QuicAlpnStream`]s over a single handshake.
+pub struct QuicAlpnConnection {
+    connection: quinn::Connection,
+    remote_addr: SocketAddr,
+}
+
+impl fmt::Debug for QuicAlpnConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicAlpnConnection").field("remote_addr", &self.remote_addr).finish()
+    }
+}
+
+impl QuicAlpnConnection {
+    /// Return the remote UDP socket address of the connected peer.
+    #[must_use]
+    pub const fn remote_addr(&self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    /// Accept the next bidirectional stream opened by the peer on this authenticated connection.
+    ///
+    /// Returns `Ok(None)` when the peer closes the connection cleanly (`ApplicationClosed`) or the
+    /// connection was closed locally.
+    pub async fn accept_bi(&self) -> Result<Option<QuicAlpnStream>, CasServerError> {
+        match self.connection.accept_bi().await {
+            Ok((send, recv)) => Ok(Some(QuicAlpnStream::new(send, recv, self.remote_addr))),
+            Err(quinn::ConnectionError::ApplicationClosed(_) | quinn::ConnectionError::LocallyClosed) => Ok(None),
+            Err(err) => Err(CasServerError::Io {
+                context: format!("quic-alpn-conn-accept-bi:{}", self.remote_addr),
+                source: std::io::Error::other(err.to_string()),
+            }),
+        }
+    }
+
+    /// Wait up to `timeout` for the peer to finish draining and close the connection cleanly.
+    pub async fn wait_closed(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, self.connection.closed()).await;
+    }
+
+    /// Close this QUIC connection with an explicit application error code and reason.
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        self.connection.close(code.into(), reason);
+    }
+}
+
+/// Reusable client-side Ed25519-authenticated QUIC/TLS 1.3 session over a custom ALPN.
+///
+/// Performs exactly one TLS 1.3 / Ed25519 peer-verification handshake upon creation and
+/// allows opening multiple independent bidirectional [`QuicAlpnStream`]s on that single
+/// authenticated connection.
+pub struct QuicAlpnClientSession {
+    connection: quinn::Connection,
+    endpoint: Endpoint,
+    remote_addr: SocketAddrV4,
+    endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
+    alpn: String,
+    handshake_count: u64,
+    streams_opened: u64,
+    closed: bool,
+}
+
+impl fmt::Debug for QuicAlpnClientSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicAlpnClientSession")
+            .field("remote_addr", &self.remote_addr)
+            .field("endpoint_id", &self.endpoint_id_hex())
+            .field("alpn", &self.alpn)
+            .field("handshake_count", &self.handshake_count)
+            .field("streams_opened", &self.streams_opened)
+            .field("closed", &self.closed)
+            .finish()
+    }
+}
+
+impl QuicAlpnClientSession {
+    /// Return the remote UDP socket address of the authenticated peer.
+    #[must_use]
+    pub const fn remote_addr(&self) -> SocketAddr {
+        SocketAddr::V4(self.remote_addr)
+    }
+
+    /// Return the verified 32-byte Ed25519 endpoint ID of the peer.
+    #[must_use]
+    pub const fn endpoint_id(&self) -> [u8; IROH_ENDPOINT_ID_BYTES] {
+        self.endpoint_id
+    }
+
+    /// Return the verified 64-character lowercase hex Ed25519 endpoint ID of the peer.
+    #[must_use]
+    pub fn endpoint_id_hex(&self) -> String {
+        format_endpoint_id_hex(&self.endpoint_id)
+    }
+
+    /// Return the TLS 1.3 ALPN protocol negotiated for this session.
+    #[must_use]
+    pub fn alpn(&self) -> &str {
+        &self.alpn
+    }
+
+    /// Return the number of TLS 1.3 / Ed25519 handshakes performed by this session (always `1`).
+    #[must_use]
+    pub const fn handshake_count(&self) -> u64 {
+        self.handshake_count
+    }
+
+    /// Return the number of bidirectional streams opened on this session.
+    #[must_use]
+    pub const fn streams_opened(&self) -> u64 {
+        self.streams_opened
+    }
+
+    /// Open a fresh bidirectional stream on this established Ed25519-authenticated QUIC session
+    /// without performing any additional TLS 1.3 handshake.
+    pub async fn open_bi(&mut self) -> Result<QuicAlpnStream, CasServerError> {
+        if self.closed {
+            return Err(CasServerError::Io {
+                context: format!("quic-alpn-session-closed:{}", self.remote_addr),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "quic alpn client session already closed",
+                ),
+            });
+        }
+        let (send, recv) = self.connection.open_bi().await.map_err(|err| CasServerError::Io {
+            context: format!("quic-alpn-open-bi:{}", self.remote_addr),
+            source: std::io::Error::other(err.to_string()),
+        })?;
+        self.streams_opened = self.streams_opened.saturating_add(1);
+        debug_assert_eq!(self.handshake_count, 1);
+        debug_assert!(self.streams_opened > 0);
+        Ok(QuicAlpnStream::new(send, recv, SocketAddr::V4(self.remote_addr)))
+    }
+
+    /// Close the QUIC session cleanly with an application code and drain the client UDP endpoint.
+    pub async fn close_gracefully(mut self, code: u32, reason: &[u8]) {
+        self.closed = true;
+        self.connection.close(code.into(), reason);
+        self.endpoint.wait_idle().await;
+    }
+}
+
+impl Drop for QuicAlpnClientSession {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.connection.close(1u32.into(), b"session-dropped");
+        }
+    }
+}
+
 /// Reusable Ed25519-authenticated QUIC/TLS 1.3 listener bound to a single custom ALPN
 /// (e.g., `/onix/mantle-delta/1`).
 pub struct QuicAlpnServer {
@@ -1462,6 +1685,7 @@ pub struct QuicAlpnServer {
     local_addr: SocketAddrV4,
     endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
     alpn: String,
+    accepted_connections: AtomicU64,
 }
 
 impl fmt::Debug for QuicAlpnServer {
@@ -1470,6 +1694,7 @@ impl fmt::Debug for QuicAlpnServer {
             .field("local_addr", &self.local_addr)
             .field("endpoint_id", &self.endpoint_id_hex())
             .field("alpn", &self.alpn)
+            .field("accepted_connections", &self.accepted_connections())
             .finish()
     }
 }
@@ -1511,6 +1736,46 @@ impl QuicAlpnServer {
         &self.alpn
     }
 
+    /// Return the total number of TLS 1.3 / Ed25519 QUIC connections accepted by this server.
+    #[must_use]
+    pub fn accepted_connections(&self) -> u64 {
+        self.accepted_connections.load(Ordering::Relaxed)
+    }
+
+    /// Accept the next incoming authenticated QUIC connection without restricting it to a single
+    /// stream, allowing the caller to accept multiple bidirectional [`QuicAlpnStream`]s on the
+    /// same connection via [`QuicAlpnConnection::accept_bi`].
+    ///
+    /// Returns `None` once the server endpoint has been closed. Handshake failures (such as wrong
+    /// ALPN or peer certificate rejection) and handshake timeouts are returned as `Some(Err(...))`.
+    pub async fn accept_connection(&self) -> Option<Result<QuicAlpnConnection, CasServerError>> {
+        let incoming = self.endpoint.accept().await?;
+        let remote_addr = incoming.remote_address();
+        let accepted = tokio::time::timeout(DEFAULT_IROH_TIMEOUT, async move {
+            let connection = incoming.await.map_err(|err| CasServerError::Io {
+                context: format!("quic-alpn-server-handshake:{remote_addr}"),
+                source: std::io::Error::new(std::io::ErrorKind::ConnectionAborted, err.to_string()),
+            })?;
+            Ok(QuicAlpnConnection {
+                connection,
+                remote_addr,
+            })
+        })
+        .await;
+
+        match accepted {
+            Ok(Ok(conn)) => {
+                let _ = self.accepted_connections.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(conn))
+            }
+            Ok(Err(err)) => Some(Err(err)),
+            Err(_) => Some(Err(CasServerError::Io {
+                context: format!("quic-alpn-server-accept-timeout:{remote_addr}"),
+                source: std::io::Error::new(std::io::ErrorKind::TimedOut, "quic alpn accept timed out"),
+            })),
+        }
+    }
+
     /// Accept the next incoming QUIC connection and its first bidirectional stream.
     ///
     /// Returns `None` once the server endpoint has been closed. Handshake failures
@@ -1533,7 +1798,11 @@ impl QuicAlpnServer {
         .await;
 
         match accepted {
-            Ok(result) => Some(result),
+            Ok(Ok(pair)) => {
+                let _ = self.accepted_connections.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(pair))
+            }
+            Ok(Err(err)) => Some(Err(err)),
             Err(_) => Some(Err(CasServerError::Io {
                 context: format!("quic-alpn-server-accept-timeout:{remote_addr}"),
                 source: std::io::Error::new(std::io::ErrorKind::TimedOut, "quic alpn accept timed out"),
@@ -1585,6 +1854,7 @@ pub fn bind_quic_alpn_server(
         local_addr,
         endpoint_id,
         alpn: alpn.to_string(),
+        accepted_connections: AtomicU64::new(0),
     })
 }
 
@@ -1602,18 +1872,11 @@ pub fn bind_quic_alpn_server_from_key_file(
     bind_quic_alpn_server(listen_addr, Some(signing_key.to_bytes()), alpn)
 }
 
-/// Connect to an Ed25519-authenticated QUIC/TLS 1.3 peer at `peer_addr` over `alpn`,
-/// cryptographically verifying `expected_endpoint_id` during the TLS 1.3 handshake,
-/// and return an open bidirectional [`QuicBiStream`].
-///
-/// Fails closed if `peer_addr` violates private LAN / Tailscale / loopback policy, if
-/// the peer's Ed25519 certificate does not match `expected_endpoint_id`, or if ALPN
-/// negotiation fails.
-pub async fn connect_quic_alpn_bi(
+async fn dial_quic_alpn_connection(
     peer_addr: SocketAddr,
     expected_endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
     alpn: &str,
-) -> Result<QuicBiStream, CasServerError> {
+) -> Result<(quinn::Connection, Endpoint, SocketAddrV4), CasServerError> {
     let validated_peer = validate_iroh_cas_bind_addr(peer_addr)?;
     validate_alpn(alpn)?;
     let client_config = build_quinn_client_config(expected_endpoint_id, alpn)?;
@@ -1634,6 +1897,52 @@ pub async fn connect_quic_alpn_bi(
         context: format!("quic-alpn-ed25519-handshake:{validated_peer}"),
         source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string()),
     })?;
+
+    debug_assert!(validated_peer.port() > 0);
+    Ok((connection, endpoint, validated_peer))
+}
+
+/// Connect to an Ed25519-authenticated QUIC/TLS 1.3 peer at `peer_addr` over `alpn`,
+/// cryptographically verifying `expected_endpoint_id` during the TLS 1.3 handshake,
+/// and return a reusable [`QuicAlpnClientSession`] supporting multiple bidirectional streams
+/// over that single authenticated connection (`handshake_count() == 1`).
+///
+/// Fails closed if `peer_addr` violates private LAN / Tailscale / loopback policy, if
+/// the peer's Ed25519 certificate does not match `expected_endpoint_id`, or if ALPN
+/// negotiation fails.
+pub async fn connect_quic_alpn_session(
+    peer_addr: SocketAddr,
+    expected_endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
+    alpn: &str,
+) -> Result<QuicAlpnClientSession, CasServerError> {
+    let (connection, endpoint, validated_peer) =
+        dial_quic_alpn_connection(peer_addr, expected_endpoint_id, alpn).await?;
+    Ok(QuicAlpnClientSession {
+        connection,
+        endpoint,
+        remote_addr: validated_peer,
+        endpoint_id: expected_endpoint_id,
+        alpn: alpn.to_string(),
+        handshake_count: 1,
+        streams_opened: 0,
+        closed: false,
+    })
+}
+
+/// Connect to an Ed25519-authenticated QUIC/TLS 1.3 peer at `peer_addr` over `alpn`,
+/// cryptographically verifying `expected_endpoint_id` during the TLS 1.3 handshake,
+/// and return an open bidirectional [`QuicBiStream`].
+///
+/// Fails closed if `peer_addr` violates private LAN / Tailscale / loopback policy, if
+/// the peer's Ed25519 certificate does not match `expected_endpoint_id`, or if ALPN
+/// negotiation fails.
+pub async fn connect_quic_alpn_bi(
+    peer_addr: SocketAddr,
+    expected_endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
+    alpn: &str,
+) -> Result<QuicBiStream, CasServerError> {
+    let (connection, endpoint, validated_peer) =
+        dial_quic_alpn_connection(peer_addr, expected_endpoint_id, alpn).await?;
 
     let (send, recv) = connection.open_bi().await.map_err(|err| CasServerError::Io {
         context: format!("quic-alpn-open-bi:{validated_peer}"),
@@ -2252,6 +2561,99 @@ mod tests {
                 bind_quic_alpn_server(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None, "")
                     .expect_err("empty ALPN must fail closed");
             assert!(matches!(empty_alpn_err, CasServerError::Protocol(CasHttpError::TransportPolicyRejected(_))));
+        });
+    }
+
+    #[test]
+    fn quic_alpn_client_session_multiplexes_multiple_streams_over_single_ed25519_handshake() {
+        use crunch_rust_cache_core::cas_http::IROH_DELTA_ALPN;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        fn assert_stream_bounds<T: AsyncRead + AsyncWrite + Unpin + Send>() {}
+        assert_stream_bounds::<QuicAlpnStream>();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+        rt.block_on(async {
+            let server =
+                bind_quic_alpn_server(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None, IROH_DELTA_ALPN)
+                    .expect("bind quic alpn server");
+            let server_addr = server.local_addr();
+            let server_endpoint_id = server.endpoint_id();
+
+            let server_task = tokio::spawn(async move {
+                let conn = server
+                    .accept_connection()
+                    .await
+                    .expect("accept option")
+                    .expect("accept authenticated quic connection");
+                let mut streams_served = 0_u64;
+                while let Some(mut stream) = conn.accept_bi().await.expect("accept next bi stream") {
+                    let mut req = [0_u8; 8];
+                    stream.read_exact(&mut req).await.expect("server read stream");
+                    let mut resp = req;
+                    for byte in &mut resp {
+                        *byte ^= 0x5a;
+                    }
+                    stream.write_all(&resp).await.expect("server write stream");
+                    stream.flush().await.expect("server flush stream");
+                    stream.finish_send().expect("server finish stream");
+                    streams_served += 1;
+                }
+                let accepted_connections = server.accepted_connections();
+                server.close().await;
+                (accepted_connections, streams_served)
+            });
+
+            // Establish ONE Ed25519-authenticated QUIC session and multiplex 4 streams sequentially.
+            let mut session = connect_quic_alpn_session(server_addr, server_endpoint_id, IROH_DELTA_ALPN)
+                .await
+                .expect("connect quic alpn session");
+            assert_eq!(session.handshake_count(), 1);
+            assert_eq!(session.streams_opened(), 0);
+            assert_eq!(session.alpn(), IROH_DELTA_ALPN);
+            assert_eq!(session.endpoint_id(), server_endpoint_id);
+
+            for idx in 0_u8..4 {
+                let mut stream = session.open_bi().await.expect("open bi stream on existing session");
+                let req = [idx, 0x10 + idx, 0x20 + idx, 0x30 + idx, 0x40, 0x50, 0x60, 0x70];
+                stream.write_all(&req).await.expect("client write");
+                stream.flush().await.expect("client flush");
+                stream.finish_send().expect("client finish send");
+                let mut resp = [0_u8; 8];
+                stream.read_exact(&mut resp).await.expect("client read");
+                let expected: [u8; 8] = req.map(|b| b ^ 0x5a);
+                assert_eq!(resp, expected);
+            }
+
+            assert_eq!(session.handshake_count(), 1);
+            assert_eq!(session.streams_opened(), 4);
+            session.close_gracefully(0, b"batch-done").await;
+
+            let (accepted_connections, streams_served) = server_task.await.expect("join server");
+            assert_eq!(accepted_connections, 1);
+            assert_eq!(streams_served, 4);
+
+            // Wrong endpoint ID fails closed before any stream can open.
+            let server2 =
+                bind_quic_alpn_server(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None, IROH_DELTA_ALPN)
+                    .expect("bind quic server 2");
+            let server2_addr = server2.local_addr();
+            let wrong_id = SigningKey::from_bytes(&[0xab_u8; 32]).verifying_key().to_bytes();
+            assert_ne!(wrong_id, server2.endpoint_id());
+            let reject_task = tokio::spawn(async move {
+                let res = server2.accept_connection().await;
+                let accepted = server2.accepted_connections();
+                server2.close().await;
+                (res.is_some_and(|r| r.is_err()), accepted)
+            });
+            let err = connect_quic_alpn_session(server2_addr, wrong_id, IROH_DELTA_ALPN)
+                .await
+                .expect_err("wrong endpoint ID must fail closed at TLS 1.3 handshake");
+            assert!(err.to_string().contains("quic-alpn-ed25519-handshake"), "unexpected error: {err}");
+            let (server_saw_err, accepted) = reject_task.await.expect("join reject server");
+            assert!(server_saw_err);
+            assert_eq!(accepted, 0);
         });
     }
 }
