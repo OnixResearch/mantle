@@ -58,6 +58,12 @@ pub const MAX_CATALOG_PACKAGE_NAME_BYTES: usize = 128;
 pub const MAX_CATALOG_BIN_NAME_BYTES: usize = 128;
 /// Upper bound on byte length of an optional SRI `nar_hash`.
 pub const MAX_NAR_HASH_BYTES: usize = 256;
+/// Upper bound on output names declared in a single `CatalogEntry`.
+pub const MAX_CATALOG_OUTPUTS: usize = 64;
+/// Upper bound on byte length of one output name in a `CatalogEntry`.
+pub const MAX_CATALOG_OUTPUT_NAME_BYTES: usize = 64;
+/// Upper bound on byte length of the optional `<source_name>/` prefix in `source_rev`.
+pub const MAX_CATALOG_SOURCE_NAME_BYTES: usize = 64;
 
 /// Fail-closed validation or policy enforcement failure for `CapabilityProfile`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -129,11 +135,19 @@ pub enum CatalogError {
     #[error("invalid catalog blake3 digest '{digest}': expected 64-char lowercase hex")]
     InvalidBlake3 { digest: String },
 
-    #[error("invalid catalog source_rev '{rev}': expected 40-char SHA-1 or 64-char SHA-256 lowercase hex")]
+    #[error(
+        "invalid catalog source_rev '{rev}': expected 40-char SHA-1 or 64-char SHA-256 lowercase hex, optionally prefixed with '<source_name>/'"
+    )]
     InvalidSourceRev { rev: String },
 
     #[error("invalid catalog nar_hash '{nar_hash}': {reason}")]
     InvalidNarHash { nar_hash: String, reason: String },
+
+    #[error("invalid catalog output name '{output}': {reason}")]
+    InvalidOutputName { output: String, reason: String },
+
+    #[error("invalid catalog outputs list: {0}")]
+    InvalidOutputsList(String),
 
     #[error(
         "cross-arch catalog mismatch for package '{package}': lock targets {lock_system} but entry targets {entry_system}"
@@ -222,11 +236,13 @@ pub struct CapabilityProfile {
     pub vault_secrets: Vec<VaultSecretCap>,
 }
 
-/// Target Linux architecture enum matching OnixOS's `CatalogLock` schema.
+/// Target platform architecture enum matching OnixOS/Mantle `CatalogLock` schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum CatalogSystem {
     X86_64Linux,
     Aarch64Linux,
+    Aarch64Darwin,
+    X86_64Darwin,
 }
 
 impl CatalogSystem {
@@ -235,6 +251,8 @@ impl CatalogSystem {
         match self {
             Self::X86_64Linux => "x86_64-linux",
             Self::Aarch64Linux => "aarch64-linux",
+            Self::Aarch64Darwin => "aarch64-darwin",
+            Self::X86_64Darwin => "x86_64-darwin",
         }
     }
 
@@ -243,7 +261,16 @@ impl CatalogSystem {
         match self {
             Self::X86_64Linux => "X86_64Linux",
             Self::Aarch64Linux => "Aarch64Linux",
+            Self::Aarch64Darwin => "Aarch64Darwin",
+            Self::X86_64Darwin => "X86_64Darwin",
         }
+    }
+
+    /// Parse either a canonical Nickel enum tag (`X86_64Linux`, `Aarch64Linux`,
+    /// `Aarch64Darwin`, `X86_64Darwin`) or standard Nix/JSON target triple
+    /// (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`).
+    pub fn parse_str(value: &str) -> Result<Self, String> {
+        parse_catalog_system(value)
     }
 }
 
@@ -263,6 +290,12 @@ pub struct CatalogEntry {
     pub source_rev: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_bounded_outputs"
+    )]
+    pub outputs: Vec<String>,
 }
 
 /// Closed record matching OnixOS's `CatalogLock` schema (`schema_version = 1`).
@@ -654,7 +687,9 @@ impl<'de> Deserialize<'de> for CatalogSystem {
             type Value = CatalogSystem;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a CatalogSystem enum tag ('X86_64Linux or 'Aarch64Linux)")
+                formatter.write_str(
+                    "a CatalogSystem enum tag ('X86_64Linux, 'Aarch64Linux, 'Aarch64Darwin, 'X86_64Darwin) or Nix target triple",
+                )
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -674,10 +709,46 @@ impl<'de> Deserialize<'de> for CatalogSystem {
 
 fn parse_catalog_system(tag: &str) -> Result<CatalogSystem, String> {
     match tag {
-        "X86_64Linux" => Ok(CatalogSystem::X86_64Linux),
-        "Aarch64Linux" => Ok(CatalogSystem::Aarch64Linux),
-        other => Err(format!("unknown CatalogSystem '{other}'; expected X86_64Linux or Aarch64Linux")),
+        "X86_64Linux" | "x86_64-linux" => Ok(CatalogSystem::X86_64Linux),
+        "Aarch64Linux" | "aarch64-linux" => Ok(CatalogSystem::Aarch64Linux),
+        "Aarch64Darwin" | "aarch64-darwin" => Ok(CatalogSystem::Aarch64Darwin),
+        "X86_64Darwin" | "x86_64-darwin" => Ok(CatalogSystem::X86_64Darwin),
+        other => Err(format!(
+            "unknown CatalogSystem '{other}'; expected X86_64Linux/x86_64-linux, Aarch64Linux/aarch64-linux, Aarch64Darwin/aarch64-darwin, or X86_64Darwin/x86_64-darwin"
+        )),
     }
+}
+
+fn deserialize_bounded_outputs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct OutputsVisitor;
+
+    impl<'de> Visitor<'de> for OutputsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a non-empty array of valid Nix output names")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut outputs = Vec::new();
+            while let Some(output) = seq.next_element::<String>()? {
+                if outputs.len() >= MAX_CATALOG_OUTPUTS {
+                    return Err(de::Error::custom(format!(
+                        "catalog outputs count exceeds maximum of {MAX_CATALOG_OUTPUTS}"
+                    )));
+                }
+                outputs.push(output);
+            }
+            if outputs.is_empty() {
+                return Err(de::Error::custom("catalog outputs list must be non-empty when explicitly present"));
+            }
+            debug_assert!(!outputs.is_empty());
+            debug_assert!(outputs.len() <= MAX_CATALOG_OUTPUTS);
+            Ok(outputs)
+        }
+    }
+
+    deserializer.deserialize_seq(OutputsVisitor)
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,6 +1099,9 @@ impl CatalogEntry {
         if let Some(nar_hash) = &self.nar_hash {
             validate_sri_nar_hash(nar_hash)?;
         }
+        if !self.outputs.is_empty() {
+            validate_catalog_outputs(&self.outputs)?;
+        }
         Ok(())
     }
 }
@@ -1147,12 +1221,85 @@ fn validate_blake3_hex(digest: &str) -> Result<(), CatalogError> {
     }
 }
 
-fn validate_source_rev(rev: &str) -> Result<(), CatalogError> {
-    if (rev.len() == 40 || rev.len() == 64) && is_lower_hex(rev) {
-        Ok(())
-    } else {
-        Err(CatalogError::InvalidSourceRev { rev: rev.to_string() })
+fn is_commit_digest_hex(digest: &str) -> bool {
+    (digest.len() == 40 || digest.len() == 64) && is_lower_hex(digest)
+}
+
+fn is_valid_source_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_CATALOG_SOURCE_NAME_BYTES {
+        return false;
     }
+    if name == "." || name == ".." || name.contains("..") {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    let all_safe = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    debug_assert!(!name.contains('/'));
+    all_safe
+}
+
+fn validate_source_rev(rev: &str) -> Result<(), CatalogError> {
+    if is_commit_digest_hex(rev) {
+        debug_assert!(rev.len() == 40 || rev.len() == 64);
+        debug_assert!(!rev.contains('/'));
+        return Ok(());
+    }
+    if let Some((source_name, digest)) = rev.split_once('/')
+        && is_valid_source_name(source_name)
+        && is_commit_digest_hex(digest)
+    {
+        debug_assert!(!source_name.is_empty());
+        debug_assert!(digest.len() == 40 || digest.len() == 64);
+        return Ok(());
+    }
+    Err(CatalogError::InvalidSourceRev { rev: rev.to_string() })
+}
+
+fn validate_catalog_outputs(outputs: &[String]) -> Result<(), CatalogError> {
+    if outputs.len() > MAX_CATALOG_OUTPUTS {
+        return Err(CatalogError::InvalidOutputsList(format!(
+            "outputs count {} exceeds maximum of {MAX_CATALOG_OUTPUTS}",
+            outputs.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for output in outputs {
+        validate_catalog_output_name(output)?;
+        if !seen.insert(output.as_str()) {
+            return Err(CatalogError::InvalidOutputsList(format!("duplicate output name '{output}'")));
+        }
+    }
+    debug_assert_eq!(seen.len(), outputs.len());
+    debug_assert!(outputs.len() <= MAX_CATALOG_OUTPUTS);
+    Ok(())
+}
+
+fn validate_catalog_output_name(output: &str) -> Result<(), CatalogError> {
+    let reject = |reason: &str| CatalogError::InvalidOutputName {
+        output: output.to_string(),
+        reason: reason.to_string(),
+    };
+    if output.is_empty() || output.len() > MAX_CATALOG_OUTPUT_NAME_BYTES {
+        return Err(reject("output name must be 1..=64 bytes"));
+    }
+    if output.contains("..") || output.contains('/') || output.contains('\\') {
+        return Err(reject("output name must not contain '..', '/', or '\\'"));
+    }
+    let bytes = output.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return Err(reject("output name must start with an ASCII letter"));
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return Err(reject("output name may only contain ASCII alphanumeric characters and '.', '_', '-'"));
+    }
+    debug_assert!(!output.is_empty());
+    debug_assert!(!output.contains('/'));
+    Ok(())
 }
 
 fn validate_sri_nar_hash(nar_hash: &str) -> Result<(), CatalogError> {
@@ -1579,9 +1726,264 @@ mod tests {
             other => panic!("expected Input::Source, got {other:?}"),
         }
 
-        // Round-trip serialization preserves exact CatalogLock.
-        let roundtripped = CatalogLock::from_json_str(&serde_json::to_string(&lock).unwrap()).unwrap();
+        // Round-trip serialization preserves exact CatalogLock and omits empty `outputs`.
+        let serialized = serde_json::to_string(&lock).unwrap();
+        assert!(!serialized.contains("\"outputs\""), "empty outputs must be omitted for backwards compatibility");
+        let roundtripped = CatalogLock::from_json_str(&serialized).unwrap();
         assert_eq!(roundtripped, lock);
+    }
+
+    #[test]
+    fn catalog_lock_parses_nickel_export_onixos_json_shape_and_all_systems() {
+        // Real OnixOS `nickel export` JSON shape with Nix target triple, `outputs`, and prefixed
+        // `source_rev`.
+        let onixos_json = format!(
+            r#"{{
+                "schema_version": 1,
+                "system": "x86_64-linux",
+                "packages": {{
+                    "bash": {{
+                        "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "x86_64-linux",
+                        "source_rev": "nixpkgs/{SAMPLE_SHA1_REV}",
+                        "nar_hash": "{SAMPLE_SHA256_SRI}",
+                        "outputs": ["out"]
+                    }},
+                    "coreutils": {{
+                        "store_path": "{SAMPLE_COREUTILS_STORE_PATH}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "X86_64Linux",
+                        "source_rev": "onix-core/{SAMPLE_SHA256_REV}",
+                        "nar_hash": "{SAMPLE_BLAKE3_SRI}",
+                        "outputs": ["out", "bin", "dev_doc", "lib-1.0"]
+                    }}
+                }}
+            }}"#
+        );
+
+        let lock = CatalogLock::from_json_str(&onixos_json).expect("OnixOS nickel export JSON must parse cleanly");
+        assert_eq!(lock.schema_version, 1);
+        assert_eq!(lock.system, CatalogSystem::X86_64Linux);
+        let bash = lock.resolve("bash").expect("bash resolves");
+        assert_eq!(bash.system, CatalogSystem::X86_64Linux);
+        assert_eq!(bash.source_rev, format!("nixpkgs/{SAMPLE_SHA1_REV}"));
+        assert_eq!(bash.outputs, vec!["out".to_string()]);
+
+        let coreutils = lock.resolve("coreutils").expect("coreutils resolves");
+        assert_eq!(coreutils.source_rev, format!("onix-core/{SAMPLE_SHA256_REV}"));
+        assert_eq!(coreutils.outputs, vec![
+            "out".to_string(),
+            "bin".to_string(),
+            "dev_doc".to_string(),
+            "lib-1.0".to_string(),
+        ]);
+
+        // Round-trip preserves outputs and parses back cleanly.
+        let serialized = serde_json::to_string(&lock).unwrap();
+        assert!(serialized.contains("\"outputs\""));
+        let roundtripped = CatalogLock::from_json_str(&serialized).unwrap();
+        assert_eq!(roundtripped, lock);
+
+        // Verify all 4 target systems in both Nickel enum tag and Nix triple forms,
+        // plus multiple valid prefixed provenance source names.
+        for (tag, triple, expected, source_prefix) in [
+            ("X86_64Linux", "x86_64-linux", CatalogSystem::X86_64Linux, "nixpkgs"),
+            ("Aarch64Linux", "aarch64-linux", CatalogSystem::Aarch64Linux, "aspen"),
+            ("Aarch64Darwin", "aarch64-darwin", CatalogSystem::Aarch64Darwin, "mantle"),
+            ("X86_64Darwin", "x86_64-darwin", CatalogSystem::X86_64Darwin, "herdr-iroh.v1_0"),
+        ] {
+            assert_eq!(expected.as_tag(), tag);
+            assert_eq!(expected.as_triple(), triple);
+            assert_eq!(CatalogSystem::parse_str(tag).unwrap(), expected);
+            assert_eq!(CatalogSystem::parse_str(triple).unwrap(), expected);
+
+            let lock_json = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "system": "{triple}",
+                    "packages": {{
+                        "bash": {{
+                            "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                            "blake3": "{SAMPLE_BLAKE3}",
+                            "system": "{tag}",
+                            "source_rev": "{source_prefix}/{SAMPLE_SHA1_REV}",
+                            "outputs": ["out"]
+                        }}
+                    }}
+                }}"#
+            );
+            let parsed = CatalogLock::from_json_str(&lock_json).expect("valid system/prefix catalog");
+            assert_eq!(parsed.system, expected);
+            assert_eq!(parsed.resolve("bash").unwrap().system, expected);
+        }
+    }
+
+    #[test]
+    fn catalog_lock_rejects_malformed_outputs_prefixed_source_rev_and_unknown_systems_fail_closed() {
+        // Explicit empty outputs array is rejected fail-closed.
+        let empty_outputs = format!(
+            r#"{{
+                "schema_version": 1,
+                "system": "x86_64-linux",
+                "packages": {{
+                    "bash": {{
+                        "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "x86_64-linux",
+                        "source_rev": "nixpkgs/{SAMPLE_SHA1_REV}",
+                        "outputs": []
+                    }}
+                }}
+            }}"#
+        );
+        assert!(matches!(CatalogLock::from_json_str(&empty_outputs).unwrap_err(), CatalogError::Deserialization(_)));
+
+        // Invalid output names (empty, traversal, slash, leading digit, whitespace).
+        for bad_output in [
+            "",
+            "../escape",
+            ".",
+            "..",
+            "out/bin",
+            "out\\bin",
+            "0out",
+            "-out",
+            "out bin",
+            "a..b",
+        ] {
+            let bad_out_json = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "system": "x86_64-linux",
+                    "packages": {{
+                        "bash": {{
+                            "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                            "blake3": "{SAMPLE_BLAKE3}",
+                            "system": "x86_64-linux",
+                            "source_rev": "nixpkgs/{SAMPLE_SHA1_REV}",
+                            "outputs": {outputs_json}
+                        }}
+                    }}
+                }}"#,
+                outputs_json = serde_json::to_string(&vec![bad_output]).unwrap()
+            );
+            assert!(
+                matches!(
+                    CatalogLock::from_json_str(&bad_out_json).unwrap_err(),
+                    CatalogError::InvalidOutputName { .. }
+                ),
+                "expected InvalidOutputName for '{bad_output}'"
+            );
+        }
+
+        // Duplicate outputs rejected fail-closed.
+        let dup_outputs = format!(
+            r#"{{
+                "schema_version": 1,
+                "system": "x86_64-linux",
+                "packages": {{
+                    "bash": {{
+                        "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "x86_64-linux",
+                        "source_rev": "nixpkgs/{SAMPLE_SHA1_REV}",
+                        "outputs": ["out", "out"]
+                    }}
+                }}
+            }}"#
+        );
+        assert!(matches!(CatalogLock::from_json_str(&dup_outputs).unwrap_err(), CatalogError::InvalidOutputsList(_)));
+
+        // Too many outputs rejected during bounded deserialization.
+        let too_many_outputs: Vec<String> = (0..=MAX_CATALOG_OUTPUTS).map(|i| format!("out{i}")).collect();
+        let too_many_json = format!(
+            r#"{{
+                "schema_version": 1,
+                "system": "x86_64-linux",
+                "packages": {{
+                    "bash": {{
+                        "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "x86_64-linux",
+                        "source_rev": "nixpkgs/{SAMPLE_SHA1_REV}",
+                        "outputs": {}
+                    }}
+                }}
+            }}"#,
+            serde_json::to_string(&too_many_outputs).unwrap()
+        );
+        assert!(matches!(CatalogLock::from_json_str(&too_many_json).unwrap_err(), CatalogError::Deserialization(_)));
+
+        // Malformed source_rev values (non-hex, traversal, uppercase, empty, extra slashes).
+        let uppercase_sha1 = SAMPLE_SHA1_REV.to_ascii_uppercase();
+        for bad_rev in [
+            "".to_string(),
+            "nixpkgs/NOTHEX".to_string(),
+            format!("../bad/{SAMPLE_SHA1_REV}"),
+            format!("../{SAMPLE_SHA1_REV}"),
+            format!("foo..bar/{SAMPLE_SHA1_REV}"),
+            format!("nixpkgs/{uppercase_sha1}"),
+            uppercase_sha1.clone(),
+            format!("NIXPKGS/{SAMPLE_SHA1_REV}"),
+            format!("/{SAMPLE_SHA1_REV}"),
+            "nixpkgs/".to_string(),
+            format!("a/b/{SAMPLE_SHA1_REV}"),
+            format!("-bad/{SAMPLE_SHA1_REV}"),
+            format!(".bad/{SAMPLE_SHA1_REV}"),
+            "nixpkgs/deadbeef".to_string(),
+        ] {
+            let bad_rev_json = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "system": "x86_64-linux",
+                    "packages": {{
+                        "bash": {{
+                            "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                            "blake3": "{SAMPLE_BLAKE3}",
+                            "system": "x86_64-linux",
+                            "source_rev": {rev_json}
+                        }}
+                    }}
+                }}"#,
+                rev_json = serde_json::to_string(&bad_rev).unwrap()
+            );
+            assert!(
+                matches!(CatalogLock::from_json_str(&bad_rev_json).unwrap_err(), CatalogError::InvalidSourceRev { .. }),
+                "expected InvalidSourceRev for '{bad_rev}'"
+            );
+        }
+
+        // Unknown / malformed system strings rejected fail-closed.
+        for bad_sys in ["riscv64-linux", "Riscv64Linux", "x86_64-windows", "X86_64-Linux", ""] {
+            let bad_sys_json = format!(r#"{{ "schema_version": 1, "system": "{bad_sys}", "packages": {{}} }}"#);
+            assert!(
+                matches!(CatalogLock::from_json_str(&bad_sys_json).unwrap_err(), CatalogError::Deserialization(_)),
+                "expected Deserialization error for system '{bad_sys}'"
+            );
+        }
+
+        // Cross-arch mismatch using Nix triples fails closed.
+        let cross_arch_triple = format!(
+            r#"{{
+                "schema_version": 1,
+                "system": "x86_64-linux",
+                "packages": {{
+                    "bash": {{
+                        "store_path": "{SAMPLE_BASH_STORE_PATH}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "aarch64-linux",
+                        "source_rev": "nixpkgs/{SAMPLE_SHA1_REV}",
+                        "outputs": ["out"]
+                    }}
+                }}
+            }}"#
+        );
+        assert_eq!(CatalogLock::from_json_str(&cross_arch_triple).unwrap_err(), CatalogError::CrossArchMismatch {
+            package: "bash".to_string(),
+            lock_system: CatalogSystem::X86_64Linux,
+            entry_system: CatalogSystem::Aarch64Linux,
+        });
     }
 
     #[test]
@@ -1859,9 +2261,25 @@ mod tests {
             .unwrap(),
             CatalogSystem::Aarch64Linux
         );
-        assert!(
+        assert_eq!(
+            CatalogSystem::deserialize(FakeNickelEnum {
+                tag: "Aarch64Darwin",
+                payload: None
+            })
+            .unwrap(),
+            CatalogSystem::Aarch64Darwin
+        );
+        assert_eq!(
             CatalogSystem::deserialize(FakeNickelEnum {
                 tag: "X86_64Darwin",
+                payload: None
+            })
+            .unwrap(),
+            CatalogSystem::X86_64Darwin
+        );
+        assert!(
+            CatalogSystem::deserialize(FakeNickelEnum {
+                tag: "Riscv64Linux",
                 payload: None
             })
             .is_err(),

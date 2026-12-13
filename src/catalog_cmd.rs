@@ -270,6 +270,7 @@ pub fn build_catalog_lock_in_store(args: &CatalogLockArgs, physical_store_dir: &
             system,
             source_rev: spec.source_rev,
             nar_hash: spec.nar_hash,
+            outputs: Vec::new(),
         };
         packages.insert(name, entry);
     }

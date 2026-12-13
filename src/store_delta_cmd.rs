@@ -282,8 +282,9 @@ pub enum StoreDeltaAction {
         )]
         basis_dir: Option<PathBuf>,
 
-        /// Optional target architecture triple (`x86_64-linux` or `aarch64-linux`) that must match
-        /// the catalog lock's `system` field (fail-closed cross-arch guard)
+        /// Optional target architecture (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`,
+        /// `x86_64-darwin`, or canonical Nickel enum tag) that must match the catalog lock's
+        /// `system` field (fail-closed cross-arch guard)
         #[arg(long, value_name = "SYSTEM", requires = "from_catalog", conflicts_with = "manifest")]
         system: Option<String>,
 
@@ -1437,23 +1438,14 @@ fn validate_sync_source(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncSo
 
 fn parse_sync_catalog_system(raw: &str) -> Result<CatalogSystem, RunError> {
     let trimmed = raw.trim();
-    match trimmed {
-        "x86_64-linux" | "X86_64Linux" => {
-            let parsed = CatalogSystem::X86_64Linux;
-            debug_assert_eq!(parsed.as_triple(), "x86_64-linux");
-            debug_assert_eq!(parsed.as_tag(), "X86_64Linux");
-            Ok(parsed)
-        }
-        "aarch64-linux" | "Aarch64Linux" => {
-            let parsed = CatalogSystem::Aarch64Linux;
-            debug_assert_eq!(parsed.as_triple(), "aarch64-linux");
-            debug_assert_eq!(parsed.as_tag(), "Aarch64Linux");
-            Ok(parsed)
-        }
-        other => Err(RunError::Internal(format!(
-            "unsupported --system '{other}': expected 'x86_64-linux' or 'aarch64-linux'"
-        ))),
+    if trimmed.is_empty() {
+        return Err(RunError::Internal("--system must not be empty".to_string()));
     }
+    let parsed = CatalogSystem::parse_str(trimmed)
+        .map_err(|reason| RunError::Internal(format!("unsupported --system '{trimmed}': {reason}")))?;
+    debug_assert!(!parsed.as_triple().is_empty());
+    debug_assert!(!parsed.as_tag().is_empty());
+    Ok(parsed)
 }
 
 fn read_and_validate_sync_catalog(
@@ -4735,6 +4727,7 @@ mod tests {
             system,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: None,
+            outputs: Vec::new(),
         }
     }
 
@@ -5477,5 +5470,181 @@ mod tests {
             find_catalog_basis_file(&basis_dir, &basis_files, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-missing", "missing"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_from_catalog_nickel_export_aspen2_shape_single_session() {
+        const BASH_BASENAME: &str = "kwyi4bq5s2qgwbhz6cs4gjy57c2zdxws-bash-interactive-5.3p20";
+        const CORPUS_OLD_BASENAME: &str = "00000000000000000000000000000000-arxiv-corpus";
+        const CORPUS_NEW_BASENAME: &str = "n1rs30fr33hwds504bdsy3dn9qrwj942-arxiv-corpus";
+        const VAULT_BASENAME: &str = "yp05za4z4rpj03k0dir3q6raqvn4pb1z-aspen-vault-0.1.0-834723235";
+        const DELTA_BLOB_BYTES: usize = 512 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        let basis_dir = dir.path().join("basis");
+        let output_dir = dir.path().join("out");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        fs::create_dir_all(&basis_dir).expect("create basis dir");
+
+        // 1. bash: exact basename match in basis_dir -> Identical.
+        let bash_bytes = deterministic_binary(128 * 1024, 0x4002_0000_0000_0001);
+        let bash_hex = write_store_blob(&store_dir, &bash_bytes);
+        fs::write(basis_dir.join(BASH_BASENAME), &bash_bytes).expect("write bash basis");
+
+        // 2. arxiv-corpus: older basis in basis_dir with 1-byte mutation -> VerifiedDelta.
+        let corpus_old_bytes = deterministic_binary(DELTA_BLOB_BYTES, 0x4002_0000_0000_0002);
+        let mut corpus_new_bytes = corpus_old_bytes.clone();
+        corpus_new_bytes[DELTA_BLOB_BYTES / 2] ^= 0x5A;
+        let _ = write_store_blob(&store_dir, &corpus_old_bytes);
+        let corpus_hex = write_store_blob(&store_dir, &corpus_new_bytes);
+        fs::write(basis_dir.join(CORPUS_OLD_BASENAME), &corpus_old_bytes).expect("write corpus basis");
+
+        // 3. aspen-vault: no basis -> FullBlob.
+        let vault_bytes = deterministic_binary(64 * 1024, 0x4002_0000_0000_0003);
+        let vault_hex = write_store_blob(&store_dir, &vault_bytes);
+
+        // Exact OnixOS `nickel export` aspen2-catalog.lock JSON shape:
+        // system = "x86_64-linux", outputs = ["out"], prefixed source_rev = "nixpkgs/<40-hex>" &
+        // "onix-core/<40-hex>".
+        let catalog_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "system": "x86_64-linux",
+  "packages": {{
+    "arxiv-corpus": {{
+      "blake3": "{corpus_hex}",
+      "nar_hash": "sha256-ZXqrRF3XGtyd6h2H5/pd9c0tC3GGvKJqrpY/xNMr3rQ=",
+      "outputs": ["out"],
+      "source_rev": "onix-core/c29db363788f4371c882624333bf990cb2eec69d",
+      "store_path": "/nix/store/{CORPUS_NEW_BASENAME}",
+      "system": "x86_64-linux"
+    }},
+    "aspen-vault": {{
+      "blake3": "{vault_hex}",
+      "nar_hash": "sha256-hos0l3/thjkNi3RRWTHPvDZFarDz61z3KwxhBmcVDck=",
+      "outputs": ["out", "bin"],
+      "source_rev": "834723235d09493f91980fbf51747d6975b34f9f",
+      "store_path": "/nix/store/{VAULT_BASENAME}",
+      "system": "X86_64Linux"
+    }},
+    "bash": {{
+      "blake3": "{bash_hex}",
+      "nar_hash": "sha256-zNlMeOlxfvKTdd2JWQbXPXDxCFUaBEVLh2jkOQoUfTk=",
+      "outputs": ["out"],
+      "source_rev": "nixpkgs/2fbfb1d73d239d2402a8fe03963e37aab15abe8b",
+      "store_path": "/nix/store/{BASH_BASENAME}",
+      "system": "x86_64-linux"
+    }}
+  }}
+}}"#
+        );
+        let catalog_path = dir.path().join("aspen2-catalog.lock.json");
+        fs::write(&catalog_path, catalog_json).expect("write nickel-exported aspen2 catalog JSON");
+
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC delta server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: store_dir.clone(),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
+
+        let sync_report = execute_sync(&StoreDeltaSyncConfig {
+            addr,
+            manifest: None,
+            from_catalog: Some(catalog_path),
+            output_dir: Some(output_dir.clone()),
+            basis_dir: Some(basis_dir),
+            system: Some("x86_64-linux".to_string()),
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(endpoint_id_hex.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect("Ed25519 QUIC --from-catalog sync on Nickel-exported aspen2 JSON must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join QUIC serve task")
+            .expect("serve_on_quic_server must exit cleanly after 3 streams");
+
+        assert_eq!(sync_report.action, "sync");
+        assert_eq!(sync_report.transport, StoreDeltaTransport::Quic);
+        assert_eq!(sync_report.endpoint_id.as_deref(), Some(endpoint_id_hex.as_str()));
+        assert_eq!(sync_report.alpn.as_deref(), Some(IROH_DELTA_ALPN));
+        assert_eq!(sync_report.catalog_system.as_deref(), Some("x86_64-linux"));
+        assert_eq!(sync_report.catalog_packages_selected, Some(3));
+        assert_eq!(sync_report.handshake_count, 1);
+        assert_eq!(serve_report.accepted_connections, 1);
+        assert_eq!(serve_report.served_requests, 3);
+        assert_eq!(serve_report.failed_requests, 0);
+        assert_eq!(sync_report.total_objects, 3);
+        assert_eq!(sync_report.identical_count, 1);
+        assert_eq!(sync_report.delta_count, 1);
+        assert_eq!(sync_report.full_count, 1);
+
+        assert_eq!(fs::read(output_dir.join(BASH_BASENAME)).expect("read bash"), bash_bytes);
+        assert_eq!(fs::read(output_dir.join(CORPUS_NEW_BASENAME)).expect("read arxiv-corpus"), corpus_new_bytes);
+        assert_eq!(fs::read(output_dir.join(VAULT_BASENAME)).expect("read aspen-vault"), vault_bytes);
+
+        // Fail-closed negative check BEFORE dialing: malformed prefixed source_rev and traversal outputs
+        // rejected.
+        for (label, bad_field) in [
+            ("bad_source_rev", r#""source_rev": "nixpkgs/NOTHEX", "outputs": ["out"]"#),
+            (
+                "bad_outputs",
+                r#""source_rev": "nixpkgs/2fbfb1d73d239d2402a8fe03963e37aab15abe8b", "outputs": ["../escape"]"#,
+            ),
+            (
+                "unknown_field",
+                r#""source_rev": "nixpkgs/2fbfb1d73d239d2402a8fe03963e37aab15abe8b", "outputs": ["out"], "bogus": 1"#,
+            ),
+        ] {
+            let bad_path = dir.path().join(format!("{label}.json"));
+            let bad_json = format!(
+                r#"{{
+  "schema_version": 1,
+  "system": "x86_64-linux",
+  "packages": {{
+    "bash": {{
+      "store_path": "/nix/store/{BASH_BASENAME}",
+      "blake3": "{bash_hex}",
+      "system": "x86_64-linux",
+      {bad_field}
+    }}
+  }}
+}}"#
+            );
+            fs::write(&bad_path, bad_json).expect("write negative catalog fixture");
+            let err = execute_sync(&StoreDeltaSyncConfig {
+                addr: "127.0.0.1:1".to_string(),
+                manifest: None,
+                from_catalog: Some(bad_path),
+                output_dir: Some(dir.path().join(format!("out-{label}"))),
+                basis_dir: None,
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(endpoint_id_hex.clone()),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+            })
+            .await
+            .expect_err("malformed Nickel-exported catalog must fail closed before dialing");
+            assert!(
+                err.to_string().contains("parsing sync catalog JSON"),
+                "expected catalog parse/validation error for {label}, got: {err}"
+            );
+        }
     }
 }
