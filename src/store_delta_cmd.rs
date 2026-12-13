@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -24,6 +25,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -120,6 +122,12 @@ const MAX_STORE_BASIS_PATHINFO_SCAN: usize = 100_000;
 const MAX_STORE_BASIS_CANDIDATES_PER_PACKAGE: usize = 8;
 /// Cap on initial upfront buffer allocation when exporting a NAR in memory (1 MiB).
 const MAX_NAR_EXPORT_INITIAL_CAPACITY_BYTES: usize = 1024 * 1024;
+/// Default bounded in-memory verified-NAR LRU cache size in MiB for `mantle store delta serve`.
+pub const DEFAULT_SERVE_NAR_CACHE_MB: u64 = 256;
+/// Maximum permitted in-memory verified-NAR LRU cache size in MiB (`4 GiB`).
+pub const MAX_SERVE_NAR_CACHE_MB: u64 = 4_096;
+/// Bytes per MiB (`1024 * 1024`).
+const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 /// Wire transport for `mantle store delta serve` and `mantle store delta pull`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -244,6 +252,11 @@ pub enum StoreDeltaAction {
         /// Minimum savings floor in basis points (`0..=10000`) required to stream a delta
         #[arg(long = "min-savings-bps", value_name = "BPS")]
         min_savings_bps: Option<u16>,
+
+        /// Bounded in-memory LRU cache budget in MiB for verified NARs/blobs (`0` disables
+        /// caching; default: `256`, max: `4096`)
+        #[arg(long = "nar-cache-mb", value_name = "MIB", default_value_t = DEFAULT_SERVE_NAR_CACHE_MB)]
+        nar_cache_mb: u64,
     },
     /// Pull and cryptographically verify a target blob over TCP or Ed25519-authenticated QUIC using
     /// MPR1/MPD1 FastCDC delta negotiation
@@ -391,6 +404,7 @@ pub struct StoreDeltaServeConfig {
     pub max_requests: Option<u64>,
     pub max_payload_bytes: Option<u64>,
     pub min_savings_bps: Option<u16>,
+    pub nar_cache_mb: u64,
 }
 
 /// Configuration for `mantle store delta pull`.
@@ -497,6 +511,10 @@ pub struct StoreDeltaServeReport {
     pub catalog_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_backed_exports: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nar_cache_hits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nar_cache_evictions: Option<u64>,
     pub accepted_connections: u64,
     pub served_requests: u64,
     pub failed_requests: u64,
@@ -642,6 +660,7 @@ pub async fn run_async_with_store_target(
             max_requests,
             max_payload_bytes,
             min_savings_bps,
+            nar_cache_mb,
         } => {
             let config = StoreDeltaServeConfig {
                 listen,
@@ -653,6 +672,7 @@ pub async fn run_async_with_store_target(
                 max_requests,
                 max_payload_bytes,
                 min_savings_bps,
+                nar_cache_mb,
             };
             let report = execute_serve_with_store_target(&config, store_target).await?;
             render_serve_report(&report, is_json_output)?
@@ -854,6 +874,7 @@ async fn serve_on_listener_with_backing(
         listen_addr = %listen_addr,
         store_dir = %backing.store_dir_label,
         catalog_entries = ?backing.backend.catalog_entries_count(),
+        nar_cache_mb = config.nar_cache_mb,
         max_requests = ?config.max_requests,
         max_payload_bytes = negotiator.transfer().max_payload_bytes(),
         min_savings_bps = server_min_savings_bps,
@@ -897,6 +918,9 @@ async fn serve_on_listener_with_backing(
 
     let catalog_entries = backing.backend.catalog_entries_count();
     let store_backed_exports = backing.backend.store_backed_exports_count();
+    let cache_stats = backing.backend.nar_cache_stats();
+    let nar_cache_hits = cache_stats.map(|stats| stats.hits);
+    let nar_cache_evictions = cache_stats.map(|stats| stats.evictions);
     let store_dir_label = backing.store_dir_label;
     drop(backing._store_handle);
 
@@ -911,6 +935,8 @@ async fn serve_on_listener_with_backing(
         store_dir: store_dir_label,
         catalog_entries,
         store_backed_exports,
+        nar_cache_hits,
+        nar_cache_evictions,
         accepted_connections: served_count.saturating_add(failed_count),
         served_requests: served_count,
         failed_requests: failed_count,
@@ -986,6 +1012,7 @@ async fn serve_on_quic_server_with_backing(
         alpn = %alpn,
         store_dir = %backing.store_dir_label,
         catalog_entries = ?backing.backend.catalog_entries_count(),
+        nar_cache_mb = config.nar_cache_mb,
         max_requests = ?config.max_requests,
         max_payload_bytes = negotiator.transfer().max_payload_bytes(),
         min_savings_bps = server_min_savings_bps,
@@ -1041,6 +1068,9 @@ async fn serve_on_quic_server_with_backing(
 
     let catalog_entries = backing.backend.catalog_entries_count();
     let store_backed_exports = backing.backend.store_backed_exports_count();
+    let cache_stats = backing.backend.nar_cache_stats();
+    let nar_cache_hits = cache_stats.map(|stats| stats.hits);
+    let nar_cache_evictions = cache_stats.map(|stats| stats.evictions);
     let store_dir_label = backing.store_dir_label;
     drop(backing._store_handle);
 
@@ -1055,6 +1085,8 @@ async fn serve_on_quic_server_with_backing(
         store_dir: store_dir_label,
         catalog_entries,
         store_backed_exports,
+        nar_cache_hits,
+        nar_cache_evictions,
         accepted_connections,
         served_requests: counters.served_count,
         failed_requests: counters.failed_count,
@@ -2891,12 +2923,137 @@ struct CatalogStoreBackend {
     store_backed_exports: AtomicU64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct VerifiedNarCacheStats {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    cached_entries: usize,
+    cached_bytes: u64,
+}
+
+struct VerifiedNarCacheEntry {
+    payload: Arc<Vec<u8>>,
+    last_access_tick: u64,
+}
+
+/// Pure, bounded, byte-budgeted in-memory LRU cache keyed by verified 32-byte BLAKE3 digest.
+///
+/// Stores `Arc<Vec<u8>>` for zero-copy sharing across concurrent QUIC/TCP peer delta streams.
+/// Callers MUST only insert payloads whose BLAKE3 digest (and SHA-256 / SRI where applicable) has
+/// already been cryptographically verified.
+struct VerifiedNarLruCache {
+    max_bytes: u64,
+    current_bytes: u64,
+    next_tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    entries: HashMap<[u8; 32], VerifiedNarCacheEntry>,
+    lru_order: BTreeMap<u64, [u8; 32]>,
+}
+
+impl VerifiedNarLruCache {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            next_tick: 1,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            entries: HashMap::new(),
+            lru_order: BTreeMap::new(),
+        }
+    }
+
+    fn from_mib(max_mib: u64) -> Self {
+        Self::new(max_mib.saturating_mul(BYTES_PER_MIB))
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        if self.max_bytes == 0 {
+            self.misses = self.misses.saturating_add(1);
+            return None;
+        }
+        let Some(entry) = self.entries.get_mut(key) else {
+            self.misses = self.misses.saturating_add(1);
+            return None;
+        };
+        let old_tick = entry.last_access_tick;
+        let payload = Arc::clone(&entry.payload);
+        let new_tick = self.next_tick;
+        self.next_tick = self.next_tick.saturating_add(1);
+        entry.last_access_tick = new_tick;
+        let removed = self.lru_order.remove(&old_tick);
+        debug_assert_eq!(removed, Some(*key));
+        self.lru_order.insert(new_tick, *key);
+        self.hits = self.hits.saturating_add(1);
+        debug_assert_eq!(self.entries.len(), self.lru_order.len());
+        Some(payload)
+    }
+
+    fn insert_verified(&mut self, key: [u8; 32], payload: Arc<Vec<u8>>) -> bool {
+        debug_assert_eq!(
+            *blake3::hash(payload.as_slice()).as_bytes(),
+            key,
+            "VerifiedNarLruCache must only cache BLAKE3-verified payloads"
+        );
+        let entry_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        if self.max_bytes == 0 || entry_bytes > self.max_bytes {
+            return false;
+        }
+
+        if let Some(existing) = self.entries.remove(&key) {
+            let removed = self.lru_order.remove(&existing.last_access_tick);
+            debug_assert_eq!(removed, Some(key));
+            let old_bytes = u64::try_from(existing.payload.len()).unwrap_or(u64::MAX);
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+        }
+
+        while self.current_bytes.saturating_add(entry_bytes) > self.max_bytes {
+            let Some((_oldest_tick, oldest_key)) = self.lru_order.pop_first() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                let evicted_bytes = u64::try_from(evicted.payload.len()).unwrap_or(u64::MAX);
+                self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.saturating_add(1);
+        self.lru_order.insert(tick, key);
+        self.entries.insert(key, VerifiedNarCacheEntry {
+            payload,
+            last_access_tick: tick,
+        });
+        self.current_bytes = self.current_bytes.saturating_add(entry_bytes);
+        debug_assert!(self.current_bytes <= self.max_bytes);
+        debug_assert_eq!(self.entries.len(), self.lru_order.len());
+        true
+    }
+
+    fn stats(&self) -> VerifiedNarCacheStats {
+        VerifiedNarCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            cached_entries: self.entries.len(),
+            cached_bytes: self.current_bytes,
+        }
+    }
+}
+
 struct StoreServeBackend {
     /// Optional read-only on-disk BLAKE3 blob directory (`--store-dir`), checked before
     /// falling back to live `StoreHandle` NAR export when combined with `--from-catalog`.
     store_dir: Option<PathBuf>,
     /// Optional live read-only Mantle store catalog index (`--from-catalog`).
     catalog: Option<Arc<CatalogStoreBackend>>,
+    /// Optional bounded in-memory verified-NAR LRU cache (`None` when `--nar-cache-mb 0`).
+    nar_cache: Option<Mutex<VerifiedNarLruCache>>,
 }
 
 impl StoreServeBackend {
@@ -2911,6 +3068,35 @@ impl StoreServeBackend {
 
     fn store_backed_exports_count(&self) -> Option<u64> {
         self.catalog.as_ref().map(|catalog| catalog.store_backed_exports.load(Ordering::Relaxed))
+    }
+
+    fn get_cached_nar(&self, digest: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        let cache = self.nar_cache.as_ref()?;
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(digest)
+    }
+
+    fn insert_verified_nar(&self, digest: [u8; 32], payload: &Arc<Vec<u8>>) {
+        let Some(cache) = self.nar_cache.as_ref() else {
+            return;
+        };
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = guard.insert_verified(digest, Arc::clone(payload));
+    }
+
+    fn nar_cache_stats(&self) -> Option<VerifiedNarCacheStats> {
+        let cache = self.nar_cache.as_ref()?;
+        let guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Some(guard.stats())
     }
 }
 
@@ -3007,12 +3193,19 @@ fn validate_serve_config(config: &StoreDeltaServeConfig) -> Result<Option<Catalo
     if config.max_requests == Some(0) {
         return Err(RunError::Internal("--max-requests must be greater than zero".to_string()));
     }
+    if config.nar_cache_mb > MAX_SERVE_NAR_CACHE_MB {
+        return Err(RunError::Internal(format!(
+            "--nar-cache-mb must be <= {MAX_SERVE_NAR_CACHE_MB} MiB, got {} MiB",
+            config.nar_cache_mb
+        )));
+    }
     if let Some(min_savings_bps) = config.min_savings_bps {
         validate_min_savings_bps(min_savings_bps)?;
     }
     let _negotiator = build_negotiator(config.max_payload_bytes)?;
     debug_assert!(config.store_dir.is_some() || config.from_catalog.is_some());
     debug_assert!(config.max_requests != Some(0));
+    debug_assert!(config.nar_cache_mb <= MAX_SERVE_NAR_CACHE_MB);
     Ok(expected_system)
 }
 
@@ -3021,6 +3214,7 @@ async fn prepare_serve_backing(
     store_target: Option<&StoreImportTarget>,
 ) -> Result<ServeBackingHandle, RunError> {
     let expected_system = validate_serve_config(config)?;
+    let nar_cache = (config.nar_cache_mb > 0).then(|| Mutex::new(VerifiedNarLruCache::from_mib(config.nar_cache_mb)));
     let Some(catalog_path) = config.from_catalog.as_deref() else {
         let store_dir = config.store_dir.clone().ok_or_else(|| {
             RunError::Internal("either --store-dir or --from-catalog is required for serve".to_string())
@@ -3031,6 +3225,7 @@ async fn prepare_serve_backing(
             backend: Arc::new(StoreServeBackend {
                 store_dir: Some(store_dir),
                 catalog: None,
+                nar_cache,
             }),
             store_dir_label,
         });
@@ -3093,6 +3288,7 @@ async fn prepare_serve_backing(
         backend: Arc::new(StoreServeBackend {
             store_dir: config.store_dir.clone(),
             catalog: Some(catalog_backend),
+            nar_cache,
         }),
         store_dir_label,
     })
@@ -3331,7 +3527,7 @@ where
     };
 
     let frame = negotiator
-        .serve_bytes(&effective_request, &target_payload, base_payload.as_deref())
+        .serve_bytes(&effective_request, target_payload.as_slice(), base_payload.as_deref().map(Vec::as_slice))
         .map_err(|err| RunError::Internal(format!("negotiating peer delta frame: {err}")))?;
     let framed_wire_bytes = write_peer_delta_frame(stream, &frame, effective_max_bytes)
         .await
@@ -3341,25 +3537,50 @@ where
     Ok(serve_request_report_from_frame(&effective_request, &frame, target_len_bytes, framed_wire_bytes))
 }
 
+fn store_dir_has_blob_file(store_dir: &Path, digest: &[u8; 32]) -> bool {
+    let hex_digest = encode_digest_hex(digest);
+    debug_assert_eq!(hex_digest.len(), BLAKE3_HEX_LEN);
+    store_dir.join(&hex_digest).is_file()
+        || store_dir.join("objects").join(&hex_digest[..2]).join(&hex_digest).is_file()
+}
+
 async fn resolve_serve_target_blob(
     backend: &StoreServeBackend,
     target_digest: &[u8; 32],
     max_payload_bytes: u64,
-) -> Result<Vec<u8>, RunError> {
+) -> Result<Arc<Vec<u8>>, RunError> {
     assert!(max_payload_bytes > 0);
+    let catalog_entry = backend.catalog.as_deref().and_then(|catalog| catalog.entries.get(target_digest));
+    let is_authorized = catalog_entry.is_some()
+        || backend.store_dir.as_deref().is_some_and(|dir| store_dir_has_blob_file(dir, target_digest));
+    if is_authorized && let Some(cached) = backend.get_cached_nar(target_digest) {
+        let cached_len = u64::try_from(cached.len()).unwrap_or(u64::MAX);
+        if cached_len > max_payload_bytes {
+            return Err(RunError::Internal(format!(
+                "cached blob {} exceeds configured --max-payload-bytes bound ({cached_len} > {max_payload_bytes} bytes)",
+                encode_digest_hex(target_digest)
+            )));
+        }
+        return Ok(cached);
+    }
     if let Some(store_dir) = backend.store_dir.as_deref()
         && let Some(bytes) = read_store_dir_blob(store_dir, target_digest, max_payload_bytes)?
     {
-        return Ok(bytes);
+        let payload = Arc::new(bytes);
+        backend.insert_verified_nar(*target_digest, &payload);
+        return Ok(payload);
     }
     if let Some(catalog) = backend.catalog.as_deref() {
-        let Some(entry) = catalog.entries.get(target_digest) else {
+        let Some(entry) = catalog_entry else {
             return Err(RunError::Internal(format!(
                 "requested target blob {} not found in serve catalog",
                 encode_digest_hex(target_digest)
             )));
         };
-        return export_verified_catalog_store_nar(catalog, target_digest, entry, max_payload_bytes).await;
+        let bytes = export_verified_catalog_store_nar(catalog, target_digest, entry, max_payload_bytes).await?;
+        let payload = Arc::new(bytes);
+        backend.insert_verified_nar(*target_digest, &payload);
+        return Ok(payload);
     }
     let store_dir_display =
         backend.store_dir.as_deref().map_or_else(|| "<none>".to_string(), |dir| dir.display().to_string());
@@ -3375,12 +3596,21 @@ async fn resolve_serve_optional_base_blob(
     target_digest: &[u8; 32],
     base_digest: &[u8; 32],
     max_payload_bytes: u64,
-) -> Result<Option<Vec<u8>>, RunError> {
+) -> Result<Option<Arc<Vec<u8>>>, RunError> {
     assert!(max_payload_bytes > 0);
+    if let Some(cached) = backend.get_cached_nar(base_digest) {
+        let cached_len = u64::try_from(cached.len()).unwrap_or(u64::MAX);
+        if cached_len > max_payload_bytes {
+            return Ok(None);
+        }
+        return Ok(Some(cached));
+    }
     if let Some(store_dir) = backend.store_dir.as_deref()
         && let Some(bytes) = read_store_dir_optional_base(store_dir, base_digest, max_payload_bytes)?
     {
-        return Ok(Some(bytes));
+        let payload = Arc::new(bytes);
+        backend.insert_verified_nar(*base_digest, &payload);
+        return Ok(Some(payload));
     }
     let Some(catalog) = backend.catalog.as_deref() else {
         return Ok(None);
@@ -3388,7 +3618,11 @@ async fn resolve_serve_optional_base_blob(
 
     if let Some(base_entry) = catalog.entries.get(base_digest) {
         return match export_verified_catalog_store_nar(catalog, base_digest, base_entry, max_payload_bytes).await {
-            Ok(bytes) => Ok(Some(bytes)),
+            Ok(bytes) => {
+                let payload = Arc::new(bytes);
+                backend.insert_verified_nar(*base_digest, &payload);
+                Ok(Some(payload))
+            }
             Err(err) if err.to_string().contains("exceeds configured --max-payload-bytes bound") => Ok(None),
             Err(other) => Err(other),
         };
@@ -3426,7 +3660,9 @@ async fn resolve_serve_optional_base_blob(
             }
             if *blake3::hash(&nar_bytes).as_bytes() == *base_digest {
                 catalog.store_backed_exports.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(nar_bytes));
+                let payload = Arc::new(nar_bytes);
+                backend.insert_verified_nar(*base_digest, &payload);
+                return Ok(Some(payload));
             }
         }
     }
@@ -3766,6 +4002,12 @@ pub fn render_serve_report(report: &StoreDeltaServeReport, is_json_output: bool)
         }
         if let Some(store_backed_exports) = report.store_backed_exports {
             let _ = write!(out, " store_backed_exports={store_backed_exports}");
+        }
+        if let Some(nar_cache_hits) = report.nar_cache_hits {
+            let _ = write!(out, " nar_cache_hits={nar_cache_hits}");
+        }
+        if let Some(nar_cache_evictions) = report.nar_cache_evictions {
+            let _ = write!(out, " nar_cache_evictions={nar_cache_evictions}");
         }
         out.push('\n');
         for req in &report.requests {
@@ -4675,6 +4917,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -4765,6 +5008,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -4828,6 +5072,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -5023,6 +5268,7 @@ mod tests {
                             max_requests,
                             max_payload_bytes,
                             min_savings_bps,
+                            nar_cache_mb,
                         },
                 },
         } = serve_args.command
@@ -5052,6 +5298,7 @@ mod tests {
             max_requests,
             max_payload_bytes,
             min_savings_bps,
+            nar_cache_mb,
         };
         let server_task = tokio::spawn(async move { serve_on_listener(listener, &serve_cfg).await });
 
@@ -5217,6 +5464,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -5327,6 +5575,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -5414,6 +5663,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         })
         .await
         .expect_err("--secret-key-file must fail closed on --transport tcp");
@@ -5569,6 +5819,7 @@ mod tests {
                             max_requests,
                             max_payload_bytes,
                             min_savings_bps,
+                            nar_cache_mb,
                         },
                 },
         } = serve_args.command
@@ -5591,6 +5842,7 @@ mod tests {
             max_requests,
             max_payload_bytes,
             min_savings_bps,
+            nar_cache_mb,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -5747,6 +5999,7 @@ mod tests {
             max_requests: Some(3),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -5988,6 +6241,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -6290,6 +6544,7 @@ mod tests {
             max_requests: Some(3),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -6511,6 +6766,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -7089,6 +7345,7 @@ mod tests {
             max_requests: Some(3),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -7291,6 +7548,7 @@ mod tests {
             max_requests: Some(6),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task = tokio::spawn(async move { serve_on_quic_server(quic_server, &serve_cfg).await });
 
@@ -7973,6 +8231,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task1 = tokio::spawn(async move { serve_on_quic_server(quic_server1, &serve_cfg1).await });
 
@@ -8079,6 +8338,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task2 = tokio::spawn(async move { serve_on_quic_server(quic_server2, &serve_cfg2).await });
 
@@ -8125,6 +8385,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task3 = tokio::spawn(async move { serve_on_quic_server(quic_server3, &serve_cfg3).await });
         let report3 = execute_sync(&StoreDeltaSyncConfig {
@@ -8222,6 +8483,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task1 = tokio::spawn(async move { serve_on_quic_server(quic_server1, &serve_cfg1).await });
 
@@ -8283,6 +8545,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task2 = tokio::spawn(async move { serve_on_quic_server(quic_server2, &serve_cfg2).await });
 
@@ -8501,6 +8764,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         })
         .await
         .expect_err("execute_serve without store_target must fail closed for --from-catalog");
@@ -8626,6 +8890,7 @@ mod tests {
             max_requests: Some(3),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_target_clone = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -8750,6 +9015,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let hybrid_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(hybrid_server, &hybrid_cfg, Some(&server_target)).await
@@ -8878,6 +9144,7 @@ mod tests {
             max_requests: Some(4),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_target_clone = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -8969,6 +9236,7 @@ mod tests {
             max_requests: Some(1),
             max_payload_bytes: Some(16), // smaller than good_nar!
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let capped_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(capped_server, &capped_cfg, Some(&server_target)).await
@@ -9295,6 +9563,7 @@ mod tests {
             max_requests: Some(3),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_target_clone = server_target.clone();
         let server_task = tokio::spawn(async move {
@@ -9421,6 +9690,7 @@ mod tests {
             max_requests: Some(3),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let server_task2 = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(quic_server2, &serve_cfg2, Some(&server_target)).await
@@ -9614,6 +9884,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: None,
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let srv_clone = server_target.clone();
         let prec_task = tokio::spawn(async move {
@@ -9706,6 +9977,7 @@ mod tests {
             max_requests: Some(2),
             max_payload_bytes: Some(64 * 1024),
             min_savings_bps: None,
+            nar_cache_mb: DEFAULT_SERVE_NAR_CACHE_MB,
         };
         let fb_task = tokio::spawn(async move {
             serve_on_quic_server_with_store_target(fb_server, &fb_serve_cfg, Some(&server_target)).await
@@ -9755,5 +10027,491 @@ mod tests {
         assert!(omitted_json.get("store_basis_hits").is_none());
         let omitted_human = render_sync_report(&omitted_report, false).expect("render omitted human");
         assert!(!omitted_human.contains("store_basis_hits="), "{omitted_human}");
+    }
+
+    #[test]
+    fn verified_nar_lru_cache_unit_invariants_and_eviction() {
+        let make_blob = |len: usize, seed: u64| -> ([u8; 32], Arc<Vec<u8>>) {
+            let bytes = deterministic_binary(len, seed);
+            let digest = *blake3::hash(&bytes).as_bytes();
+            (digest, Arc::new(bytes))
+        };
+
+        // 1. Disabled mode (`max_bytes == 0`): rejects inserts, records misses, keeps zero entries.
+        let mut disabled = VerifiedNarLruCache::new(0);
+        let (k0, v0) = make_blob(16, 0x4700_0001);
+        assert!(!disabled.insert_verified(k0, Arc::clone(&v0)));
+        assert!(disabled.get(&k0).is_none());
+        assert_eq!(disabled.stats(), VerifiedNarCacheStats {
+            hits: 0,
+            misses: 1,
+            evictions: 0,
+            cached_entries: 0,
+            cached_bytes: 0,
+        });
+
+        // 2. Bounded 100-byte cache: hit/miss accounting, zero-copy Arc sharing, touch promotion, strict
+        //    LRU eviction, and oversized entry rejection without evicting hot entries.
+        let mut cache = VerifiedNarLruCache::new(100);
+        let (ka, va) = make_blob(40, 0x4700_0010);
+        let (kb, vb) = make_blob(40, 0x4700_0020);
+        let (kc, vc) = make_blob(20, 0x4700_0030);
+        let (kd, vd) = make_blob(40, 0x4700_0040);
+        let (ke, ve) = make_blob(70, 0x4700_0050);
+        let (k_oversize, v_oversize) = make_blob(101, 0x4700_0060);
+
+        assert!(cache.get(&ka).is_none());
+        assert!(cache.insert_verified(ka, Arc::clone(&va)));
+        assert!(cache.insert_verified(kb, Arc::clone(&vb)));
+        assert!(cache.insert_verified(kc, Arc::clone(&vc)));
+        assert_eq!(cache.stats(), VerifiedNarCacheStats {
+            hits: 0,
+            misses: 1,
+            evictions: 0,
+            cached_entries: 3,
+            cached_bytes: 100,
+        });
+
+        // Re-inserting an existing key refreshes recency without double-counting bytes or evicting.
+        assert!(cache.insert_verified(ka, Arc::clone(&va)));
+        assert_eq!(cache.stats().cached_entries, 3);
+        assert_eq!(cache.stats().cached_bytes, 100);
+        assert_eq!(cache.stats().evictions, 0);
+
+        // Touch A via `get`: verifies zero-copy Arc sharing and promotes A ahead of B and C.
+        // LRU order is now: B (oldest) < C < A (newest).
+        let got_a = cache.get(&ka).expect("A must hit");
+        assert!(Arc::ptr_eq(&got_a, &va));
+        assert_eq!(cache.stats().hits, 1);
+
+        // Inserting D (40B) into a full 100B cache must evict B (the LRU entry), keeping C, A, D.
+        assert!(cache.insert_verified(kd, Arc::clone(&vd)));
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(cache.stats().cached_entries, 3);
+        assert_eq!(cache.stats().cached_bytes, 100);
+        assert!(cache.get(&kb).is_none(), "LRU entry B must have been evicted");
+        assert!(cache.get(&ka).is_some(), "hot entry A must remain cached");
+        assert!(cache.get(&kc).is_some(), "entry C must remain cached");
+        assert!(cache.get(&kd).is_some(), "newly inserted entry D must be cached");
+
+        // Oversized single entry (> max_bytes) must be skipped cleanly WITHOUT evicting any hot
+        // entries.
+        let stats_before_oversize = cache.stats();
+        assert!(!cache.insert_verified(k_oversize, Arc::clone(&v_oversize)));
+        assert_eq!(cache.stats(), stats_before_oversize);
+        assert!(cache.get(&ka).is_some());
+        assert!(cache.get(&kc).is_some());
+        assert!(cache.get(&kd).is_some());
+
+        // Inserting E (70B) requires evicting multiple older entries until cached_bytes <= 100.
+        // Current LRU order after touches above: A (40B) < C (20B) < D (40B).
+        // Evict A (60B left; 60+70=130 > 100) -> evict C (40B left; 40+70=110 > 100) ->
+        // evict D (0B left; 0+70=70 <= 100) -> insert E (70B).
+        let evictions_before_e = cache.stats().evictions;
+        assert!(cache.insert_verified(ke, Arc::clone(&ve)));
+        assert_eq!(cache.stats().evictions, evictions_before_e + 3);
+        assert_eq!(cache.stats().cached_entries, 1);
+        assert_eq!(cache.stats().cached_bytes, 70);
+        assert!(cache.get(&ka).is_none());
+        assert!(cache.get(&kc).is_none());
+        assert!(cache.get(&kd).is_none());
+        let got_e = cache.get(&ke).expect("E must hit");
+        assert!(Arc::ptr_eq(&got_e, &ve));
+    }
+
+    #[tokio::test]
+    async fn store_delta_serve_nar_cache_mb_cli_parsing_and_fail_closed_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("blobs");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+
+        // 1. Default `--nar-cache-mb` is DEFAULT_SERVE_NAR_CACHE_MB (256 MiB).
+        let default_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--store-dir",
+            store_dir.to_str().expect("utf8 store_dir"),
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action: StoreDeltaAction::Serve { nar_cache_mb, .. },
+                },
+        } = default_args.command
+        else {
+            panic!("expected StoreDeltaAction::Serve");
+        };
+        assert_eq!(nar_cache_mb, DEFAULT_SERVE_NAR_CACHE_MB);
+        assert_eq!(nar_cache_mb, 256);
+
+        // 2. Explicit `0` and `4096` parse and pass serve config validation.
+        for valid_mb in [0u64, MAX_SERVE_NAR_CACHE_MB] {
+            let mb_str = valid_mb.to_string();
+            let parsed = parse_cli(&[
+                "mantle",
+                "store",
+                "delta",
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--store-dir",
+                store_dir.to_str().expect("utf8 store_dir"),
+                "--nar-cache-mb",
+                &mb_str,
+            ]);
+            let crate::Command::Store {
+                action:
+                    crate::StoreAction::Delta {
+                        action:
+                            StoreDeltaAction::Serve {
+                                nar_cache_mb: parsed_mb,
+                                ..
+                            },
+                    },
+            } = parsed.command
+            else {
+                panic!("expected StoreDeltaAction::Serve");
+            };
+            assert_eq!(parsed_mb, valid_mb);
+
+            let cfg = StoreDeltaServeConfig {
+                listen: "127.0.0.1:0".to_string(),
+                store_dir: Some(store_dir.clone()),
+                from_catalog: None,
+                system: None,
+                transport: StoreDeltaTransport::Quic,
+                secret_key_file: None,
+                max_requests: Some(1),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                nar_cache_mb: parsed_mb,
+            };
+            validate_serve_config(&cfg).expect("valid --nar-cache-mb must pass validation");
+        }
+
+        // 3. `--nar-cache-mb 4097` (> MAX_SERVE_NAR_CACHE_MB) fails closed BEFORE binding socket.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied port");
+        let occupied_addr = occupied.local_addr().expect("occupied local addr").to_string();
+        let over_budget_err = execute_serve(&StoreDeltaServeConfig {
+            listen: occupied_addr,
+            store_dir: Some(store_dir),
+            from_catalog: None,
+            system: None,
+            transport: StoreDeltaTransport::Tcp,
+            secret_key_file: None,
+            max_requests: Some(1),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: MAX_SERVE_NAR_CACHE_MB + 1,
+        })
+        .await
+        .expect_err("--nar-cache-mb 4097 must fail closed before binding socket");
+        let err_msg = over_budget_err.to_string();
+        assert!(
+            err_msg.contains("--nar-cache-mb must be <= 4096 MiB"),
+            "expected nar-cache-mb bound error before socket bind, got: {err_msg}"
+        );
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_serve_from_catalog_multi_host_fanout_nar_lru_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let server_target = StoreImportTarget {
+            output_dir: dir.path().join("server-mantle-store"),
+            state_dir: dir.path().join("server-mantle-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+
+        // Build 3 real catalog NARs + 1 previous-generation basis NAR for pkgb.
+        let pkga_sp = StorePath::<String>::from_name_and_digest_fixed("pkga-1.0", [0x91; 20]).expect("pkga sp");
+        let pkgb_old_sp = StorePath::<String>::from_name_and_digest_fixed("pkgb-1.0", [0x92; 20]).expect("pkgb old sp");
+        let pkgb_new_sp = StorePath::<String>::from_name_and_digest_fixed("pkgb-1.1", [0x93; 20]).expect("pkgb new sp");
+        let pkgc_sp = StorePath::<String>::from_name_and_digest_fixed("pkgc-1.0", [0x94; 20]).expect("pkgc sp");
+
+        let pkga_payload = deterministic_binary(128 * 1024, 0x4701_0000_0000_0001);
+        let (pkga_nar, _pkga_sha256, pkga_sri, pkga_b3) =
+            build_real_catalog_nar_bytes(&[("pkga.bin", &pkga_payload, false)]).await;
+
+        let pkgb_old_payload = deterministic_binary(SAMPLE_PAYLOAD_BYTES, 0x4701_0000_0000_0002);
+        let mut pkgb_new_payload = pkgb_old_payload.clone();
+        pkgb_new_payload[SAMPLE_PAYLOAD_BYTES / 2] ^= 0x01;
+        let (pkgb_old_nar, _pkgb_old_sha256, pkgb_old_sri, pkgb_old_b3) =
+            build_real_catalog_nar_bytes(&[("pkgb.bin", &pkgb_old_payload, true)]).await;
+        let (pkgb_new_nar, _pkgb_new_sha256, pkgb_new_sri, pkgb_new_b3) =
+            build_real_catalog_nar_bytes(&[("pkgb.bin", &pkgb_new_payload, true)]).await;
+
+        let pkgc_payload = deterministic_binary(96 * 1024, 0x4701_0000_0000_0003);
+        let (pkgc_nar, _pkgc_sha256, pkgc_sri, pkgc_b3) =
+            build_real_catalog_nar_bytes(&[("pkgc.bin", &pkgc_payload, false)]).await;
+
+        populate_mantle_store_nars(&server_target, &dir.path().join("seed-staging"), &[
+            (&pkga_sp, &pkga_nar, &pkga_b3, &pkga_sri),
+            (&pkgb_old_sp, &pkgb_old_nar, &pkgb_old_b3, &pkgb_old_sri),
+            (&pkgb_new_sp, &pkgb_new_nar, &pkgb_new_b3, &pkgb_new_sri),
+            (&pkgc_sp, &pkgc_nar, &pkgc_b3, &pkgc_sri),
+        ])
+        .await;
+
+        let mut packages = BTreeMap::new();
+        packages.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkga_sp.to_absolute_path(),
+            blake3: pkga_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkga_sri.clone()),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgb_new_sp.to_absolute_path(),
+            blake3: pkgb_new_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgb_new_sri.clone()),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgc_sp.to_absolute_path(),
+            blake3: pkgc_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgc_sri.clone()),
+            outputs: Vec::new(),
+        });
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("fanout-catalog.lock.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog")).expect("write catalog");
+
+        // Part A: `--nar-cache-mb 64 --max-requests 6` — Host 1 warms cache (3 exports), Host 2
+        // pulls all 3 directly from RAM (ZERO re-exports, nar_cache_hits == 3)!
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind cached QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let cached_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(6),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: 64,
+        };
+        let server_target_a = server_target.clone();
+        let server_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(quic_server, &cached_cfg, Some(&server_target_a)).await
+        });
+
+        let host1_out = dir.path().join("host1-out");
+        let host2_out = dir.path().join("host2-out");
+        fs::create_dir_all(&host1_out).expect("create host1 out");
+        fs::create_dir_all(&host2_out).expect("create host2 out");
+
+        for out_dir in [&host1_out, &host2_out] {
+            let sync_report = execute_sync(&StoreDeltaSyncConfig {
+                addr: addr.clone(),
+                manifest: None,
+                from_catalog: Some(catalog_path.clone()),
+                output_dir: Some(out_dir.clone()),
+                basis_dir: None,
+                basis_from_store: false,
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(endpoint_id_hex.clone()),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: false,
+            })
+            .await
+            .expect("host sync must succeed");
+            assert_eq!(sync_report.total_objects, 3);
+            assert_eq!(fs::read(out_dir.join(pkga_sp.to_string())).expect("read pkga"), pkga_nar);
+            assert_eq!(fs::read(out_dir.join(pkgb_new_sp.to_string())).expect("read pkgb"), pkgb_new_nar);
+            assert_eq!(fs::read(out_dir.join(pkgc_sp.to_string())).expect("read pkgc"), pkgc_nar);
+        }
+
+        let cached_report = server_task
+            .await
+            .expect("join cached QUIC server")
+            .expect("cached QUIC server must exit cleanly after 6 requests");
+        assert_eq!(cached_report.accepted_connections, 2);
+        assert_eq!(cached_report.served_requests, 6);
+        assert_eq!(cached_report.failed_requests, 0);
+        assert_eq!(cached_report.catalog_entries, Some(3));
+        assert_eq!(cached_report.store_backed_exports, Some(3));
+        assert_eq!(cached_report.nar_cache_hits, Some(3));
+        assert_eq!(cached_report.nar_cache_evictions, Some(0));
+
+        let cached_json: serde_json::Value =
+            serde_json::from_str(&render_serve_report(&cached_report, true).expect("render cached JSON"))
+                .expect("parse cached JSON");
+        assert_eq!(cached_json["store_backed_exports"], 3);
+        assert_eq!(cached_json["nar_cache_hits"], 3);
+        assert_eq!(cached_json["nar_cache_evictions"], 0);
+
+        let cached_human = render_serve_report(&cached_report, false).expect("render cached human");
+        assert!(cached_human.contains("catalog_entries=3 store_backed_exports=3"), "{cached_human}");
+        assert!(cached_human.contains("nar_cache_hits=3 nar_cache_evictions=0"), "{cached_human}");
+
+        // Part B: Previous-generation basis NARs are also cached across delta-syncing hosts, AND
+        // a cached basis NAR that is NOT in `catalog.entries` MUST still be refused if requested
+        // directly as a target!
+        let delta_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind delta cached QUIC server");
+        let delta_addr = delta_server.local_addr().to_string();
+        let delta_ep = delta_server.endpoint_id_hex();
+        let delta_cfg = StoreDeltaServeConfig {
+            listen: delta_addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: 64,
+        };
+        let server_target_b = server_target.clone();
+        let delta_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(delta_server, &delta_cfg, Some(&server_target_b)).await
+        });
+
+        let basis_dir = dir.path().join("delta-basis");
+        fs::create_dir_all(&basis_dir).expect("create delta basis dir");
+        fs::write(basis_dir.join(pkgb_old_sp.to_string()), &pkgb_old_nar).expect("write pkgb old basis");
+
+        for idx in 0..2usize {
+            let out_dir = dir.path().join(format!("delta-host-{idx}"));
+            fs::create_dir_all(&out_dir).expect("create delta host out");
+            let rep = execute_sync(&StoreDeltaSyncConfig {
+                addr: delta_addr.clone(),
+                manifest: None,
+                from_catalog: Some(catalog_path.clone()),
+                output_dir: Some(out_dir.clone()),
+                basis_dir: Some(basis_dir.clone()),
+                basis_from_store: false,
+                system: Some("x86_64-linux".to_string()),
+                packages: vec!["pkgb".to_string()],
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(delta_ep.clone()),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 1,
+                import_store: false,
+            })
+            .await
+            .expect("delta host sync must succeed");
+            assert_eq!(rep.delta_count, 1);
+            assert_eq!(fs::read(out_dir.join(pkgb_new_sp.to_string())).expect("read pkgb delta"), pkgb_new_nar);
+        }
+
+        // Unsolicited pull targeting the cached basis digest (`pkgb_old_b3`) must fail closed.
+        let unauth_out = dir.path().join("unauth-basis-pull.nar");
+        let _unauth_err = execute_pull(&StoreDeltaPullConfig {
+            from: delta_addr,
+            target_digest: pkgb_old_b3,
+            output: unauth_out.clone(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(delta_ep),
+            base: None,
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        })
+        .await
+        .expect_err("cached previous-generation basis NAR not in catalog must be refused as target");
+        assert!(!unauth_out.exists());
+
+        let delta_report =
+            delta_task.await.expect("join delta cached server").expect("delta cached server must exit cleanly");
+        assert_eq!(delta_report.served_requests, 2);
+        assert_eq!(delta_report.failed_requests, 1);
+        assert_eq!(delta_report.store_backed_exports, Some(2)); // 1 target (pkgb-1.1) + 1 basis (pkgb-1.0)
+        assert_eq!(delta_report.nar_cache_hits, Some(2)); // Host 2 hit BOTH target & basis in RAM!
+
+        // Part C: `--nar-cache-mb 0` cleanly disables in-memory caching (`store_backed_exports == 6`,
+        // `nar_cache_hits == None`, `nar_cache_evictions == None`).
+        let uncached_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind uncached QUIC server");
+        let uncached_addr = uncached_server.local_addr().to_string();
+        let uncached_ep = uncached_server.endpoint_id_hex();
+        let uncached_cfg = StoreDeltaServeConfig {
+            listen: uncached_addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(6),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            nar_cache_mb: 0,
+        };
+        let uncached_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(uncached_server, &uncached_cfg, Some(&server_target)).await
+        });
+
+        let host3_out = dir.path().join("host3-out");
+        let host4_out = dir.path().join("host4-out");
+        fs::create_dir_all(&host3_out).expect("create host3 out");
+        fs::create_dir_all(&host4_out).expect("create host4 out");
+
+        for out_dir in [&host3_out, &host4_out] {
+            let sync_report = execute_sync(&StoreDeltaSyncConfig {
+                addr: uncached_addr.clone(),
+                manifest: None,
+                from_catalog: Some(catalog_path.clone()),
+                output_dir: Some(out_dir.clone()),
+                basis_dir: None,
+                basis_from_store: false,
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(uncached_ep.clone()),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: false,
+            })
+            .await
+            .expect("uncached host sync must succeed");
+            assert_eq!(sync_report.total_objects, 3);
+        }
+
+        let uncached_report = uncached_task
+            .await
+            .expect("join uncached QUIC server")
+            .expect("uncached QUIC server must exit cleanly after 6 requests");
+        assert_eq!(uncached_report.accepted_connections, 2);
+        assert_eq!(uncached_report.served_requests, 6);
+        assert_eq!(uncached_report.failed_requests, 0);
+        assert_eq!(uncached_report.store_backed_exports, Some(6));
+        assert_eq!(uncached_report.nar_cache_hits, None);
+        assert_eq!(uncached_report.nar_cache_evictions, None);
+
+        let uncached_json: serde_json::Value =
+            serde_json::from_str(&render_serve_report(&uncached_report, true).expect("render uncached JSON"))
+                .expect("parse uncached JSON");
+        assert_eq!(uncached_json["store_backed_exports"], 6);
+        assert!(uncached_json.get("nar_cache_hits").is_none());
+        assert!(uncached_json.get("nar_cache_evictions").is_none());
+
+        let uncached_human = render_serve_report(&uncached_report, false).expect("render uncached human");
+        assert!(!uncached_human.contains("nar_cache_hits="), "{uncached_human}");
+        assert!(!uncached_human.contains("nar_cache_evictions="), "{uncached_human}");
     }
 }

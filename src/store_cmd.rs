@@ -4877,6 +4877,7 @@ mod tests {
                 max_requests: Some(1),
                 max_payload_bytes: None,
                 min_savings_bps: None,
+                nar_cache_mb: crate::store_delta_cmd::DEFAULT_SERVE_NAR_CACHE_MB,
             },
         };
         let planned = plan_store_command(&catalog_serve_action).expect("delta serve --from-catalog must plan cleanly");
@@ -4905,6 +4906,7 @@ mod tests {
                 max_requests: Some(1),
                 max_payload_bytes: None,
                 min_savings_bps: None,
+                nar_cache_mb: crate::store_delta_cmd::DEFAULT_SERVE_NAR_CACHE_MB,
             },
         };
         assert!(plan_store_command(&legacy_serve_action).is_err());
