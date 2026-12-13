@@ -328,6 +328,12 @@ pub enum StoreDeltaAction {
         )]
         basis_dir: Option<PathBuf>,
 
+        /// Automatically discover exact or same-package previous-generation basis NARs from the
+        /// local Mantle store (read-only pre-network scan; `--basis-dir` takes precedence if both
+        /// are specified)
+        #[arg(long = "basis-from-store", requires = "from_catalog", conflicts_with = "manifest")]
+        basis_from_store: bool,
+
         /// Optional target architecture (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`,
         /// `x86_64-darwin`, or canonical Nickel enum tag) that must match the catalog lock's
         /// `system` field (fail-closed cross-arch guard)
@@ -408,6 +414,7 @@ pub struct StoreDeltaSyncConfig {
     pub from_catalog: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
     pub basis_dir: Option<PathBuf>,
+    pub basis_from_store: bool,
     pub system: Option<String>,
     pub packages: Vec<String>,
     pub transport: StoreDeltaTransport,
@@ -573,6 +580,8 @@ pub struct StoreDeltaSyncReport {
     pub wire_ratio: f64,
     pub wire_ratio_ppm: u64,
     pub bytes_saved: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_basis_hits: Option<u64>,
     pub items: Vec<StoreDeltaSyncItemReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_import: Option<StoreDeltaImportReport>,
@@ -677,6 +686,7 @@ pub async fn run_async_with_store_target(
             from_catalog,
             output_dir,
             basis_dir,
+            basis_from_store,
             system,
             packages,
             transport,
@@ -692,6 +702,7 @@ pub async fn run_async_with_store_target(
                 from_catalog,
                 output_dir,
                 basis_dir,
+                basis_from_store,
                 system,
                 packages,
                 transport,
@@ -1609,12 +1620,16 @@ pub async fn execute_sync(config: &StoreDeltaSyncConfig) -> Result<StoreDeltaSyn
 }
 
 /// Execute `mantle store delta sync` with an optional local Mantle store target used when
-/// `config.import_store == true`.
+/// `config.basis_from_store == true` and/or `config.import_store == true`.
 ///
-/// All QUIC/TCP delta sync transfers finish FIRST (holding no store or `redb` lock during
-/// network I/O). Only after every synced item verifies BLAKE3/Merkle integrity does this open
-/// `StoreHandle` once under `StoreMutationGuard` to batch-import and materialize every synced
-/// catalog NAR.
+/// Lock hygiene across phases:
+/// 1. Phase 1 (Pre-network, read-only, only if `config.basis_from_store`): open `StoreHandle`
+///    without `StoreMutationGuard`, scan bounded same-package `PathInfo` candidates, export
+///    SHA-256-verified basis NARs into an isolated temporary directory, and DROP `StoreHandle`
+///    before any network I/O begins.
+/// 2. Phase 2 (Network I/O): run pipelined QUIC/TCP delta sync with ZERO `redb` lock held.
+/// 3. Phase 3 (Post-network, only if `config.import_store`): acquire `StoreMutationGuard` and open
+///    writable `StoreHandle` once to batch-import and materialize every verified catalog NAR.
 pub async fn execute_sync_with_store_import(
     config: &StoreDeltaSyncConfig,
     store_target: Option<&StoreImportTarget>,
@@ -1622,12 +1637,13 @@ pub async fn execute_sync_with_store_import(
     let concurrency = validate_sync_concurrency(config.concurrency, config.transport)?;
     let target = validate_sync_target(config)?;
     let source = validate_sync_source(config)?;
+    let validated_basis_target = validate_sync_store_basis_target(config.basis_from_store, &source, store_target)?;
     let validated_import_target = validate_sync_store_import_target(config.import_store, &source, store_target)?;
     let negotiator = build_negotiator(config.max_payload_bytes)?;
     let min_savings_bps = config.min_savings_bps.unwrap_or(DEFAULT_PEER_DELTA_MIN_SAVINGS_BPS);
     validate_min_savings_bps(min_savings_bps)?;
 
-    let (entries, catalog_meta) = match source {
+    let (mut entries, catalog_meta) = match source {
         ValidatedSyncSource::Manifest(manifest_path) => {
             (read_and_validate_sync_manifest(&manifest_path)?, CatalogSyncMetadata::default())
         }
@@ -1647,6 +1663,16 @@ pub async fn execute_sync_with_store_import(
     };
     assert!(!entries.is_empty());
     assert!(entries.len() <= MAX_SYNC_MANIFEST_ITEMS);
+
+    let (store_basis_tempdir, store_basis_hits) = match validated_basis_target {
+        Some(basis_target) => {
+            let (tempdir, hits) =
+                discover_store_basis_for_entries(basis_target, &mut entries, negotiator.transfer().max_payload_bytes())
+                    .await?;
+            (tempdir, Some(hits))
+        }
+        None => (None, None),
+    };
 
     let candidate_store_paths = catalog_meta.candidate_store_paths.clone();
     let mut report = match target {
@@ -1671,6 +1697,8 @@ pub async fn execute_sync_with_store_import(
             execute_sync_tcp(&remote_addr, &entries, catalog_meta, negotiator, min_savings_bps, concurrency).await?
         }
     };
+    report.store_basis_hits = store_basis_hits;
+    drop(store_basis_tempdir);
 
     if let Some(import_target) = validated_import_target {
         let import_report = import_synced_catalog_into_store(import_target, &entries, &candidate_store_paths).await?;
@@ -1680,8 +1708,46 @@ pub async fn execute_sync_with_store_import(
     debug_assert_eq!(report.action, "sync");
     debug_assert_eq!(report.concurrency, concurrency);
     debug_assert_eq!(report.total_objects, u64::try_from(entries.len()).unwrap_or(u64::MAX));
+    debug_assert_eq!(report.store_basis_hits.is_some(), config.basis_from_store);
     debug_assert_eq!(report.store_import.is_some(), config.import_store);
     Ok(report)
+}
+
+fn validate_store_target_dirs(target: &StoreImportTarget) -> Result<(), RunError> {
+    if target.store_dir.is_empty() || !Path::new(&target.store_dir).is_absolute() {
+        return Err(RunError::Internal(format!(
+            "logical store directory must be absolute and non-empty: {:?}",
+            target.store_dir
+        )));
+    }
+    if target.output_dir.as_os_str().is_empty() {
+        return Err(RunError::Internal("Mantle store output directory must not be empty".to_string()));
+    }
+    if target.state_dir.as_os_str().is_empty() {
+        return Err(RunError::Internal("Mantle store state directory must not be empty".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_sync_store_basis_target<'a>(
+    basis_from_store: bool,
+    source: &ValidatedSyncSource,
+    store_target: Option<&'a StoreImportTarget>,
+) -> Result<Option<&'a StoreImportTarget>, RunError> {
+    if !basis_from_store {
+        return Ok(None);
+    }
+    if !matches!(source, ValidatedSyncSource::Catalog { .. }) {
+        return Err(RunError::Internal("--basis-from-store is only valid with --from-catalog".to_string()));
+    }
+    let target = store_target.ok_or_else(|| {
+        RunError::Internal(
+            "--basis-from-store requires a local Mantle store target (invoke through `mantle store delta sync`)"
+                .to_string(),
+        )
+    })?;
+    validate_store_target_dirs(target)?;
+    Ok(Some(target))
 }
 
 fn validate_sync_store_import_target<'a>(
@@ -1705,18 +1771,7 @@ fn validate_sync_store_import_target<'a>(
                 .to_string(),
         )
     })?;
-    if target.store_dir.is_empty() || !Path::new(&target.store_dir).is_absolute() {
-        return Err(RunError::Internal(format!(
-            "logical store directory must be absolute and non-empty: {:?}",
-            target.store_dir
-        )));
-    }
-    if target.output_dir.as_os_str().is_empty() {
-        return Err(RunError::Internal("Mantle store output directory must not be empty".to_string()));
-    }
-    if target.state_dir.as_os_str().is_empty() {
-        return Err(RunError::Internal("Mantle store state directory must not be empty".to_string()));
-    }
+    validate_store_target_dirs(target)?;
     let same_dir = match (fs::canonicalize(sync_output_dir), fs::canonicalize(&target.output_dir)) {
         (Ok(left), Ok(right)) => left == right,
         _ => sync_output_dir == &target.output_dir,
@@ -1729,6 +1784,238 @@ fn validate_sync_store_import_target<'a>(
         )));
     }
     Ok(Some(target))
+}
+
+async fn discover_store_basis_for_entries(
+    target: &StoreImportTarget,
+    entries: &mut [ValidatedSyncEntry],
+    max_payload_bytes: u64,
+) -> Result<(Option<tempfile::TempDir>, u64), RunError> {
+    assert!(!entries.is_empty());
+    assert!(max_payload_bytes > 0);
+    assert!(!target.store_dir.is_empty());
+
+    let mut needed_packages: BTreeSet<String> = BTreeSet::new();
+    let mut needs_discovery = false;
+    for entry in entries.iter() {
+        if entry.basis.is_none() {
+            needs_discovery = true;
+            if let Some(pkg_name) = entry.package.as_deref() {
+                needed_packages.insert(pkg_name.to_string());
+            }
+        }
+    }
+    if !needs_discovery {
+        return Ok((None, 0));
+    }
+
+    crunch_store::StoreConfig::preflight_backend_identity_for(
+        target.backend,
+        &target.state_dir,
+        &target.store_dir,
+        &target.base_state_dirs,
+        target.source_admission.as_deref(),
+    )
+    .map_err(|error| RunError::Internal(format!("opening store for sync --basis-from-store: {error}")))?;
+
+    // Phase 1 (Pre-network, strictly read-only): open StoreHandle WITHOUT StoreMutationGuard,
+    // export verified basis NARs, and drop the handle + all services before returning!
+    let store_handle = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+        backend: target.backend,
+        state_dir: target.state_dir.clone(),
+        output_dir: target.output_dir.clone(),
+        remote_cache_urls: Vec::new(),
+        fallback_mode: crunch_store::StoreFallbackMode::Practical,
+        store_dir: target.store_dir.clone(),
+        base_state_dirs: target.base_state_dirs.clone(),
+        source_admission: target.source_admission.clone(),
+    })
+    .await
+    .map_err(|error| RunError::Internal(format!("opening store for sync --basis-from-store: {error}")))?;
+
+    let pathinfo_service = store_handle.pathinfo_service();
+    let blob_service = store_handle.blob_service();
+    let directory_service = store_handle.directory_service();
+    let basis_candidates_by_package =
+        index_store_basis_candidates(&pathinfo_service, &needed_packages, "sync --basis-from-store").await?;
+
+    let mut basis_tempdir: Option<tempfile::TempDir> = None;
+    let mut exported_by_digest: BTreeMap<[u8; 20], PathBuf> = BTreeMap::new();
+    let mut store_basis_hits: u64 = 0;
+
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if entry.basis.is_some() {
+            continue;
+        }
+        let exact_target = entry
+            .store_path
+            .as_deref()
+            .and_then(|sp| StorePath::<String>::from_absolute_path_with_prefix(sp.as_bytes(), &target.store_dir).ok());
+        let pkg_name = entry.package.as_deref().unwrap_or("");
+        let pkg_candidates = basis_candidates_by_package.get(pkg_name).map_or(&[][..], Vec::as_slice);
+        let ordered_candidates = order_store_basis_candidates(exact_target.as_ref(), pkg_name, pkg_candidates);
+
+        for candidate in ordered_candidates {
+            let candidate_digest = *candidate.digest();
+            if let Some(existing_path) = exported_by_digest.get(&candidate_digest) {
+                entry.basis = Some(existing_path.clone());
+                store_basis_hits = store_basis_hits.saturating_add(1);
+                break;
+            }
+            let Some(nar_bytes) = try_export_verified_store_basis_nar(
+                &pathinfo_service,
+                &blob_service,
+                &directory_service,
+                &candidate,
+                max_payload_bytes,
+            )
+            .await
+            else {
+                continue;
+            };
+            let tempdir = match basis_tempdir.as_ref() {
+                Some(dir) => dir,
+                None => {
+                    let created =
+                        tempfile::Builder::new().prefix("mantle-delta-store-basis-").tempdir().map_err(|err| {
+                            RunError::Internal(format!(
+                                "creating temporary basis directory for sync --basis-from-store: {err}"
+                            ))
+                        })?;
+                    basis_tempdir.insert(created)
+                }
+            };
+            let nar_blake3 = *blake3::hash(&nar_bytes).as_bytes();
+            let basis_file = tempdir.path().join(format!("basis-{index:04}-{}.nar", encode_digest_hex(&nar_blake3)));
+            fs::write(&basis_file, &nar_bytes).map_err(|err| {
+                RunError::Internal(format!("writing exported store basis NAR {}: {err}", basis_file.display()))
+            })?;
+            exported_by_digest.insert(candidate_digest, basis_file.clone());
+            entry.basis = Some(basis_file);
+            store_basis_hits = store_basis_hits.saturating_add(1);
+            break;
+        }
+    }
+
+    drop(pathinfo_service);
+    drop(blob_service);
+    drop(directory_service);
+    drop(store_handle);
+
+    debug_assert!(store_basis_hits <= u64::try_from(entries.len()).unwrap_or(u64::MAX));
+    Ok((basis_tempdir, store_basis_hits))
+}
+
+fn basis_candidate_rank(candidate_name: &str, exact_target_name: Option<&str>, pkg_name: &str) -> u8 {
+    if exact_target_name == Some(candidate_name) {
+        0
+    } else if !pkg_name.is_empty() && candidate_name == pkg_name {
+        1
+    } else {
+        2
+    }
+}
+
+fn order_store_basis_candidates(
+    exact_target: Option<&StorePath<String>>,
+    pkg_name: &str,
+    candidates: &[StorePath<String>],
+) -> Vec<StorePath<String>> {
+    let mut ordered = Vec::with_capacity(candidates.len().saturating_add(usize::from(exact_target.is_some())));
+    let mut seen_digests = BTreeSet::new();
+    if let Some(exact) = exact_target {
+        seen_digests.insert(*exact.digest());
+        ordered.push(exact.clone());
+    }
+    let exact_target_name = exact_target.map(|sp| sp.name().as_str());
+    let mut remaining: Vec<StorePath<String>> =
+        candidates.iter().filter(|candidate| seen_digests.insert(*candidate.digest())).cloned().collect();
+    remaining.sort_by(|left, right| {
+        let left_rank = basis_candidate_rank(left.name().as_str(), exact_target_name, pkg_name);
+        let right_rank = basis_candidate_rank(right.name().as_str(), exact_target_name, pkg_name);
+        left_rank
+            .cmp(&right_rank)
+            .then_with(|| right.name().as_str().cmp(left.name().as_str()))
+            .then_with(|| left.digest().cmp(right.digest()))
+    });
+    ordered.extend(remaining);
+    ordered
+}
+
+async fn try_export_verified_store_basis_nar(
+    pathinfo_service: &Arc<dyn PathInfoService>,
+    blob_service: &Arc<dyn BlobService>,
+    directory_service: &Arc<dyn DirectoryService>,
+    candidate_path: &StorePath<String>,
+    max_payload_bytes: u64,
+) -> Option<Vec<u8>> {
+    assert!(max_payload_bytes > 0);
+    let path_info = match pathinfo_service.get(*candidate_path.digest()).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                store_path = %candidate_path,
+                error = %err,
+                "skipping local store basis candidate: failed to query PathInfo"
+            );
+            return None;
+        }
+    };
+    if path_info.store_path != *candidate_path {
+        tracing::warn!(
+            target: "mantle::store_delta",
+            expected = %candidate_path,
+            actual = %path_info.store_path,
+            "skipping local store basis candidate: PathInfo store path mismatch"
+        );
+        return None;
+    }
+    if path_info.nar_size > max_payload_bytes {
+        tracing::warn!(
+            target: "mantle::store_delta",
+            store_path = %candidate_path,
+            nar_size = path_info.nar_size,
+            max_payload_bytes,
+            "skipping local store basis candidate: NAR size exceeds --max-payload-bytes bound"
+        );
+        return None;
+    }
+    let nar_bytes = match export_store_nar_bounded(blob_service, directory_service, &path_info, max_payload_bytes).await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(
+                target: "mantle::store_delta",
+                store_path = %candidate_path,
+                error = %err,
+                "skipping local store basis candidate: bounded NAR export failed"
+            );
+            return None;
+        }
+    };
+    let actual_len = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
+    if actual_len != path_info.nar_size {
+        tracing::warn!(
+            target: "mantle::store_delta",
+            store_path = %candidate_path,
+            expected_bytes = path_info.nar_size,
+            actual_bytes = actual_len,
+            "skipping local store basis candidate: exported NAR length mismatch"
+        );
+        return None;
+    }
+    let actual_sha256: [u8; 32] = sha2::Sha256::digest(&nar_bytes).into();
+    if actual_sha256 != path_info.nar_sha256 {
+        tracing::warn!(
+            target: "mantle::store_delta",
+            store_path = %candidate_path,
+            "skipping local store basis candidate: exported NAR failed PathInfo SHA-256 verification"
+        );
+        return None;
+    }
+    Some(nar_bytes)
 }
 
 async fn import_synced_catalog_into_store(
@@ -1887,6 +2174,9 @@ fn validate_sync_source(config: &StoreDeltaSyncConfig) -> Result<ValidatedSyncSo
             }
             if config.basis_dir.is_some() {
                 return Err(RunError::Internal("--basis-dir is only valid with --from-catalog".to_string()));
+            }
+            if config.basis_from_store {
+                return Err(RunError::Internal("--basis-from-store is only valid with --from-catalog".to_string()));
             }
             if config.system.is_some() {
                 return Err(RunError::Internal("--system is only valid with --from-catalog".to_string()));
@@ -2573,6 +2863,7 @@ fn build_sync_report(
         wire_ratio,
         wire_ratio_ppm,
         bytes_saved,
+        store_basis_hits: None,
         items,
         store_import: None,
     }
@@ -2751,18 +3042,7 @@ async fn prepare_serve_backing(
                 .to_string(),
         )
     })?;
-    if target.store_dir.is_empty() || !Path::new(&target.store_dir).is_absolute() {
-        return Err(RunError::Internal(format!(
-            "logical store directory must be absolute and non-empty: {:?}",
-            target.store_dir
-        )));
-    }
-    if target.state_dir.as_os_str().is_empty() {
-        return Err(RunError::Internal("Mantle store state directory must not be empty".to_string()));
-    }
-    if target.output_dir.as_os_str().is_empty() {
-        return Err(RunError::Internal("Mantle store output directory must not be empty".to_string()));
-    }
+    validate_store_target_dirs(target)?;
 
     let index = load_catalog_serve_index(catalog_path, expected_system, &target.store_dir)?;
 
@@ -2792,7 +3072,8 @@ async fn prepare_serve_backing(
     let pathinfo_service = store_handle.pathinfo_service();
     let blob_service = store_handle.blob_service();
     let directory_service = store_handle.directory_service();
-    let basis_candidates_by_package = index_store_basis_candidates(&pathinfo_service, &index.package_names).await?;
+    let basis_candidates_by_package =
+        index_store_basis_candidates(&pathinfo_service, &index.package_names, "serve --from-catalog").await?;
 
     let store_dir_label = match config.store_dir.as_deref() {
         Some(dir) => dir.display().to_string(),
@@ -2955,6 +3236,7 @@ fn store_path_name_matches_package(store_path_name: &str, package_name: &str) ->
 async fn index_store_basis_candidates(
     pathinfo_service: &Arc<dyn PathInfoService>,
     package_names: &BTreeSet<String>,
+    context_label: &str,
 ) -> Result<BTreeMap<String, Vec<StorePath<String>>>, RunError> {
     if package_names.is_empty() {
         return Ok(BTreeMap::new());
@@ -2968,9 +3250,8 @@ async fn index_store_basis_candidates(
         if scanned > MAX_STORE_BASIS_PATHINFO_SCAN {
             break;
         }
-        let path_info = item.map_err(|err| {
-            RunError::Internal(format!("scanning store PathInfo index for serve --from-catalog: {err}"))
-        })?;
+        let path_info = item
+            .map_err(|err| RunError::Internal(format!("scanning store PathInfo index for {context_label}: {err}")))?;
         let candidate_name = path_info.store_path.name().as_ref();
         for pkg_name in package_names {
             if store_path_name_matches_package(candidate_name, pkg_name) {
@@ -3227,15 +3508,26 @@ async fn export_bounded_store_nar_bytes(
     path_info: &snix_store::pathinfoservice::PathInfo,
     max_payload_bytes: u64,
 ) -> Result<Vec<u8>, RunError> {
+    export_store_nar_bounded(&catalog.blob_service, &catalog.directory_service, path_info, max_payload_bytes).await
+}
+
+async fn export_store_nar_bounded(
+    blob_service: &Arc<dyn BlobService>,
+    directory_service: &Arc<dyn DirectoryService>,
+    path_info: &snix_store::pathinfoservice::PathInfo,
+    max_payload_bytes: u64,
+) -> Result<Vec<u8>, RunError> {
+    assert!(max_payload_bytes > 0);
+    if path_info.nar_size > max_payload_bytes {
+        return Err(RunError::Internal(format!(
+            "store NAR for {} exceeds configured --max-payload-bytes bound ({} > {max_payload_bytes} bytes)",
+            path_info.store_path, path_info.nar_size
+        )));
+    }
     let mut writer = BoundedAsyncVecWriter::with_limit(path_info.nar_size, max_payload_bytes)?;
-    snix_store::nar::write_nar(
-        &mut writer,
-        &path_info.node,
-        Arc::clone(&catalog.blob_service),
-        Arc::clone(&catalog.directory_service),
-    )
-    .await
-    .map_err(|err| RunError::Internal(format!("exporting canonical NAR from Mantle store: {err}")))?;
+    snix_store::nar::write_nar(&mut writer, &path_info.node, Arc::clone(blob_service), Arc::clone(directory_service))
+        .await
+        .map_err(|err| RunError::Internal(format!("exporting canonical NAR from Mantle store: {err}")))?;
     Ok(writer.into_bytes())
 }
 
@@ -3532,6 +3824,9 @@ pub fn render_sync_report(report: &StoreDeltaSyncReport, is_json_output: bool) -
             report.bytes_saved,
             report.wire_ratio,
         );
+        if let Some(store_basis_hits) = report.store_basis_hits {
+            let _ = writeln!(out, "  store_basis_hits={store_basis_hits}");
+        }
         if let Some(store_import) = report.store_import.as_ref() {
             let _ = writeln!(
                 out,
@@ -5480,6 +5775,7 @@ mod tests {
                             from_catalog: parsed_from_catalog,
                             output_dir: parsed_output_dir,
                             basis_dir: parsed_basis_dir,
+                            basis_from_store: parsed_basis_from_store,
                             system: parsed_system,
                             packages: parsed_packages,
                             transport: parsed_transport,
@@ -5508,6 +5804,7 @@ mod tests {
             from_catalog: parsed_from_catalog,
             output_dir: parsed_output_dir,
             basis_dir: parsed_basis_dir,
+            basis_from_store: parsed_basis_from_store,
             system: parsed_system,
             packages: parsed_packages,
             transport: parsed_transport,
@@ -5700,6 +5997,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -5812,6 +6110,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -5882,6 +6181,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6023,6 +6323,7 @@ mod tests {
                             from_catalog: parsed_from_catalog,
                             output_dir: parsed_output_dir,
                             basis_dir: parsed_basis_dir,
+                            basis_from_store: parsed_basis_from_store,
                             system: parsed_system,
                             packages: parsed_packages,
                             transport: parsed_transport,
@@ -6051,6 +6352,7 @@ mod tests {
             from_catalog: parsed_from_catalog,
             output_dir: parsed_output_dir,
             basis_dir: parsed_basis_dir,
+            basis_from_store: parsed_basis_from_store,
             system: parsed_system,
             packages: parsed_packages,
             transport: parsed_transport,
@@ -6243,6 +6545,7 @@ mod tests {
                             from_catalog,
                             output_dir: parsed_out_dir,
                             basis_dir,
+                            basis_from_store,
                             system,
                             packages: parsed_packages,
                             transport,
@@ -6265,6 +6568,7 @@ mod tests {
             from_catalog,
             output_dir: parsed_out_dir,
             basis_dir,
+            basis_from_store,
             system,
             packages: parsed_packages,
             transport,
@@ -6298,6 +6602,7 @@ mod tests {
             from_catalog: Some(catalog_path),
             output_dir: Some(unknown_out.clone()),
             basis_dir: None,
+            basis_from_store: false,
             system: Some("aarch64-linux".to_string()),
             packages: vec!["nonexistent-pkg".to_string()],
             transport: StoreDeltaTransport::Quic,
@@ -6350,6 +6655,7 @@ mod tests {
             from_catalog: Some(valid_catalog_path.clone()),
             output_dir: Some(valid_out_dir.clone()),
             basis_dir: None,
+            basis_from_store: false,
             system: Some("aarch64-linux".to_string()),
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6399,6 +6705,7 @@ mod tests {
             from_catalog: Some(valid_catalog_path.clone()),
             output_dir: Some(valid_out_dir.clone()),
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6433,6 +6740,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6469,6 +6777,7 @@ mod tests {
             from_catalog: Some(valid_catalog_path.clone()),
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6507,6 +6816,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: Some("x86_64-linux".to_string()),
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6543,6 +6853,7 @@ mod tests {
             from_catalog: Some(traversal_catalog_path),
             output_dir: Some(valid_out_dir.clone()),
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6599,6 +6910,7 @@ mod tests {
             from_catalog: Some(bad_b3_catalog_path),
             output_dir: Some(valid_out_dir.clone()),
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6645,6 +6957,7 @@ mod tests {
             from_catalog: Some(conflict_catalog_path),
             output_dir: Some(valid_out_dir),
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6785,6 +7098,7 @@ mod tests {
             from_catalog: Some(catalog_path),
             output_dir: Some(output_dir.clone()),
             basis_dir: Some(basis_dir),
+            basis_from_store: false,
             system: Some("x86_64-linux".to_string()),
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -6856,6 +7170,7 @@ mod tests {
                 from_catalog: Some(bad_path),
                 output_dir: Some(dir.path().join(format!("out-{label}"))),
                 basis_dir: None,
+                basis_from_store: false,
                 system: Some("x86_64-linux".to_string()),
                 packages: Vec::new(),
                 transport: StoreDeltaTransport::Quic,
@@ -7005,6 +7320,7 @@ mod tests {
                             from_catalog,
                             output_dir,
                             basis_dir,
+                            basis_from_store,
                             system,
                             packages,
                             transport,
@@ -7028,6 +7344,7 @@ mod tests {
             from_catalog,
             output_dir,
             basis_dir,
+            basis_from_store,
             system,
             packages,
             transport,
@@ -7145,6 +7462,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -7169,6 +7487,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -7193,6 +7512,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Tcp,
@@ -7391,6 +7711,7 @@ mod tests {
             from_catalog: None,
             output_dir: None,
             basis_dir: None,
+            basis_from_store: false,
             system: None,
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -7662,6 +7983,7 @@ mod tests {
                 from_catalog: Some(catalog_path.clone()),
                 output_dir: Some(sync_output_dir.clone()),
                 basis_dir: None,
+                basis_from_store: false,
                 system: Some("x86_64-linux".to_string()),
                 packages: Vec::new(),
                 transport: StoreDeltaTransport::Quic,
@@ -7767,6 +8089,7 @@ mod tests {
                 from_catalog: Some(catalog_path.clone()),
                 output_dir: Some(sync_output_dir.clone()),
                 basis_dir: Some(sync_output_dir.clone()),
+                basis_from_store: false,
                 system: Some("x86_64-linux".to_string()),
                 packages: Vec::new(),
                 transport: StoreDeltaTransport::Quic,
@@ -7810,6 +8133,7 @@ mod tests {
             from_catalog: Some(catalog_path),
             output_dir: Some(sync_output_dir.clone()),
             basis_dir: Some(sync_output_dir),
+            basis_from_store: false,
             system: Some("x86_64-linux".to_string()),
             packages: Vec::new(),
             transport: StoreDeltaTransport::Quic,
@@ -7908,6 +8232,7 @@ mod tests {
                 from_catalog: Some(wrong_sri_catalog_path),
                 output_dir: Some(sync_output_dir.clone()),
                 basis_dir: None,
+                basis_from_store: false,
                 system: None,
                 packages: Vec::new(),
                 transport: StoreDeltaTransport::Quic,
@@ -7968,6 +8293,7 @@ mod tests {
                 from_catalog: Some(corrupt_catalog_path),
                 output_dir: Some(sync_output_dir),
                 basis_dir: None,
+                basis_from_store: false,
                 system: None,
                 packages: Vec::new(),
                 transport: StoreDeltaTransport::Quic,
@@ -8315,6 +8641,7 @@ mod tests {
                 from_catalog: Some(catalog_path.clone()),
                 output_dir: Some(client_sync_dir),
                 basis_dir: Some(client_basis_dir),
+                basis_from_store: false,
                 system: Some("x86_64-linux".to_string()),
                 packages: Vec::new(),
                 transport: StoreDeltaTransport::Quic,
@@ -8664,5 +8991,769 @@ mod tests {
         assert_eq!(capped_report.served_requests, 0);
         assert_eq!(capped_report.failed_requests, 1);
         assert_eq!(capped_report.store_backed_exports, Some(0));
+    }
+
+    #[tokio::test]
+    async fn store_delta_sync_basis_from_store_cli_parsing_and_validation_rules() {
+        let ep_hex = "ab".repeat(32);
+
+        // 1. Default without --basis-from-store has basis_from_store == false.
+        let default_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            "127.0.0.1:9000",
+            "--endpoint-id",
+            &ep_hex,
+            "--from-catalog",
+            "/tmp/aspen.catalog.json",
+            "--output-dir",
+            "/tmp/out-nars",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            basis_from_store: default_flag,
+                            basis_dir: default_basis_dir,
+                            import_store: default_import,
+                            ..
+                        },
+                },
+        } = default_args.command
+        else {
+            panic!("expected StoreAction::Delta::Sync");
+        };
+        assert!(!default_flag);
+        assert_eq!(default_basis_dir, None);
+        assert!(!default_import);
+
+        // 2. --basis-from-store accepted with --from-catalog WITHOUT --import-store or --basis-dir.
+        let readonly_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            "127.0.0.1:9000",
+            "--endpoint-id",
+            &ep_hex,
+            "--from-catalog",
+            "/tmp/aspen.catalog.json",
+            "--output-dir",
+            "/tmp/out-nars",
+            "--basis-from-store",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            basis_from_store: readonly_flag,
+                            basis_dir: readonly_basis_dir,
+                            import_store: readonly_import,
+                            ..
+                        },
+                },
+        } = readonly_args.command
+        else {
+            panic!("expected StoreAction::Delta::Sync");
+        };
+        assert!(readonly_flag);
+        assert_eq!(readonly_basis_dir, None);
+        assert!(!readonly_import);
+
+        // 3. --basis-from-store composes with BOTH --basis-dir AND --import-store.
+        let composed_args = parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            "127.0.0.1:9000",
+            "--endpoint-id",
+            &ep_hex,
+            "--from-catalog",
+            "/tmp/aspen.catalog.json",
+            "--output-dir",
+            "/tmp/out-nars",
+            "--basis-dir",
+            "/tmp/explicit-basis",
+            "--basis-from-store",
+            "--import-store",
+            "--concurrency",
+            "2",
+        ]);
+        let crate::Command::Store {
+            action:
+                crate::StoreAction::Delta {
+                    action:
+                        StoreDeltaAction::Sync {
+                            basis_from_store: composed_flag,
+                            basis_dir: composed_basis_dir,
+                            import_store: composed_import,
+                            concurrency: composed_concurrency,
+                            ..
+                        },
+                },
+        } = composed_args.command
+        else {
+            panic!("expected StoreAction::Delta::Sync");
+        };
+        assert!(composed_flag);
+        assert_eq!(composed_basis_dir, Some(PathBuf::from("/tmp/explicit-basis")));
+        assert!(composed_import);
+        assert_eq!(composed_concurrency, 2);
+
+        // 4. --basis-from-store rejected with --manifest by clap.
+        let manifest_err = try_parse_cli(&[
+            "mantle",
+            "store",
+            "delta",
+            "sync",
+            "--addr",
+            "127.0.0.1:9000",
+            "--endpoint-id",
+            &ep_hex,
+            "--manifest",
+            "/tmp/sync.manifest.json",
+            "--basis-from-store",
+        ])
+        .expect_err("--basis-from-store with --manifest must be rejected by clap");
+        assert!(
+            matches!(
+                manifest_err.kind(),
+                clap::error::ErrorKind::ArgumentConflict | clap::error::ErrorKind::MissingRequiredArgument
+            ),
+            "unexpected clap error kind: {:?}",
+            manifest_err.kind()
+        );
+
+        // 5. Direct API: --basis-from-store with --manifest fails closed.
+        let api_manifest_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:9000".to_string(),
+            manifest: Some(PathBuf::from("/tmp/sync.manifest.json")),
+            from_catalog: None,
+            output_dir: None,
+            basis_dir: None,
+            basis_from_store: true,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(ep_hex.clone()),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: 1,
+            import_store: false,
+        })
+        .await
+        .expect_err("basis_from_store with manifest must fail closed");
+        assert!(
+            api_manifest_err.to_string().contains("--basis-from-store is only valid with --from-catalog"),
+            "unexpected error: {api_manifest_err}"
+        );
+
+        // 6. Direct API: --basis-from-store without a StoreImportTarget fails closed.
+        let no_target_err = execute_sync(&StoreDeltaSyncConfig {
+            addr: "127.0.0.1:9000".to_string(),
+            manifest: None,
+            from_catalog: Some(PathBuf::from("/tmp/aspen.catalog.json")),
+            output_dir: Some(PathBuf::from("/tmp/out-nars")),
+            basis_dir: None,
+            basis_from_store: true,
+            system: None,
+            packages: Vec::new(),
+            transport: StoreDeltaTransport::Quic,
+            endpoint_id: Some(ep_hex),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+            concurrency: 1,
+            import_store: false,
+        })
+        .await
+        .expect_err("basis_from_store without store_target must fail closed");
+        assert!(
+            no_target_err.to_string().contains("requires a local Mantle store target"),
+            "unexpected error: {no_target_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_delta_quic_zero_setup_mantle_to_mantle_basis_from_store_e2e() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Store A (server): live Mantle store served with `serve --from-catalog` (ZERO pre-dumped
+        // `.nar` files!).
+        let server_target = StoreImportTarget {
+            output_dir: dir.path().join("store-a-mantle-store"),
+            state_dir: dir.path().join("store-a-mantle-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+        // Store B (client): ALREADY contains v1 of `pkg-delta` + identical `pkg-same` in its local
+        // redb+castore (NO `--basis-dir` passed at all!).
+        let client_target = StoreImportTarget {
+            output_dir: dir.path().join("store-b-mantle-store"),
+            state_dir: dir.path().join("store-b-mantle-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+        let client_sync_dir = dir.path().join("client-synced-nars");
+        fs::create_dir_all(&client_sync_dir).expect("create client sync dir");
+
+        let pkg_delta_v1_sp = StorePath::<String>::from_name_and_digest_fixed("pkg-delta-1.0", [0xA1; 20]).expect("sp");
+        let pkg_delta_v2_sp = StorePath::<String>::from_name_and_digest_fixed("pkg-delta-2.0", [0xA2; 20]).expect("sp");
+        let pkg_same_sp = StorePath::<String>::from_name_and_digest_fixed("pkg-same-1.0", [0xA3; 20]).expect("sp");
+        let pkg_full_sp = StorePath::<String>::from_name_and_digest_fixed("pkg-full-1.0", [0xA4; 20]).expect("sp");
+
+        let delta_v1_payload = deterministic_binary(SAMPLE_PAYLOAD_BYTES, 0x4502_0000_0000_0001);
+        let mut delta_v2_payload = delta_v1_payload.clone();
+        delta_v2_payload[SAMPLE_PAYLOAD_BYTES / 2] ^= 0x01;
+        let (delta_v1_nar, _delta_v1_sha, delta_v1_sri, delta_v1_b3) =
+            build_real_catalog_nar_bytes(&[("delta.bin", &delta_v1_payload, true)]).await;
+        let (delta_v2_nar, delta_v2_sha, delta_v2_sri, delta_v2_b3) =
+            build_real_catalog_nar_bytes(&[("delta.bin", &delta_v2_payload, true)]).await;
+
+        let same_payload = deterministic_binary(128 * 1024, 0x4502_0000_0000_0002);
+        let (same_nar, same_sha, same_sri, same_b3) =
+            build_real_catalog_nar_bytes(&[("same.bin", &same_payload, false)]).await;
+
+        let full_payload = deterministic_binary(64 * 1024, 0x4502_0000_0000_0003);
+        let (full_nar, full_sha, full_sri, full_b3) =
+            build_real_catalog_nar_bytes(&[("full.bin", &full_payload, false)]).await;
+
+        // Seed Store A (server): v1 + v2 of pkg-delta, pkg-same, pkg-full.
+        populate_mantle_store_nars(&server_target, &dir.path().join("seed-store-a"), &[
+            (&pkg_delta_v1_sp, &delta_v1_nar, &delta_v1_b3, &delta_v1_sri),
+            (&pkg_delta_v2_sp, &delta_v2_nar, &delta_v2_b3, &delta_v2_sri),
+            (&pkg_same_sp, &same_nar, &same_b3, &same_sri),
+            (&pkg_full_sp, &full_nar, &full_b3, &full_sri),
+        ])
+        .await;
+
+        // Seed Store B (client): ONLY v1 of pkg-delta + identical pkg-same (NO pkg-full, NO
+        // pkg-delta v2, NO --basis-dir!).
+        populate_mantle_store_nars(&client_target, &dir.path().join("seed-store-b"), &[
+            (&pkg_delta_v1_sp, &delta_v1_nar, &delta_v1_b3, &delta_v1_sri),
+            (&pkg_same_sp, &same_nar, &same_b3, &same_sri),
+        ])
+        .await;
+
+        // Write v2 catalog lock covering the 3 target packages (alphabetical: pkg-delta, pkg-full,
+        // pkg-same).
+        let mut packages = BTreeMap::new();
+        packages.insert("pkg-delta".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkg_delta_v2_sp.to_absolute_path(),
+            blake3: delta_v2_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(delta_v2_sri),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkg-full".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkg_full_sp.to_absolute_path(),
+            blake3: full_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(full_sri),
+            outputs: Vec::new(),
+        });
+        packages.insert("pkg-same".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkg_same_sp.to_absolute_path(),
+            blake3: same_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(same_sri),
+            outputs: Vec::new(),
+        });
+        let catalog = CatalogLock {
+            schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+            system: CatalogSystem::X86_64Linux,
+            packages,
+        };
+        let catalog_path = dir.path().join("zero-setup-catalog.lock.json");
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).expect("encode catalog")).expect("write catalog");
+
+        // Start QUIC server backed purely by Store A (`serve --from-catalog`).
+        let quic_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC server");
+        let addr = quic_server.local_addr().to_string();
+        let endpoint_id_hex = quic_server.endpoint_id_hex();
+        let serve_cfg = StoreDeltaServeConfig {
+            listen: addr.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_target_clone = server_target.clone();
+        let server_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(quic_server, &serve_cfg, Some(&server_target_clone)).await
+        });
+
+        // Client syncs with `--basis-from-store --import-store --concurrency 2` and NO `--basis-dir`!
+        let sync_report = execute_sync_with_store_import(
+            &StoreDeltaSyncConfig {
+                addr,
+                manifest: None,
+                from_catalog: Some(catalog_path.clone()),
+                output_dir: Some(client_sync_dir.clone()),
+                basis_dir: None,
+                basis_from_store: true,
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(endpoint_id_hex),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: true,
+            },
+            Some(&client_target),
+        )
+        .await
+        .expect("zero-setup Mantle-to-Mantle --basis-from-store --import-store sync must succeed");
+
+        let serve_report = server_task
+            .await
+            .expect("join Store A server")
+            .expect("Store A server must exit cleanly after 3 streams");
+
+        // Verify telemetry & modes across all 3 items (order: pkg-delta, pkg-full, pkg-same).
+        assert_eq!(sync_report.handshake_count, 1);
+        assert_eq!(sync_report.total_objects, 3);
+        assert_eq!(sync_report.store_basis_hits, Some(2));
+        assert_eq!(sync_report.identical_count, 1);
+        assert_eq!(sync_report.delta_count, 1);
+        assert_eq!(sync_report.full_count, 1);
+
+        let delta_item = &sync_report.items[0];
+        let full_item = &sync_report.items[1];
+        let same_item = &sync_report.items[2];
+        assert_eq!(delta_item.package.as_deref(), Some("pkg-delta"));
+        assert_eq!(delta_item.mode, PeerDeltaTransferMode::VerifiedDelta);
+        assert!(
+            delta_item.framed_wire_bytes * 100 < delta_item.raw_bytes * 3,
+            "expected < 3% framed wire on 512 KiB 1-byte delta via --basis-from-store, got {} / {}",
+            delta_item.framed_wire_bytes,
+            delta_item.raw_bytes
+        );
+        assert_eq!(full_item.package.as_deref(), Some("pkg-full"));
+        assert_eq!(full_item.mode, PeerDeltaTransferMode::FullBlob);
+        assert_eq!(same_item.package.as_deref(), Some("pkg-same"));
+        assert_eq!(same_item.mode, PeerDeltaTransferMode::Identical);
+        assert_eq!(same_item.wire_bytes, 0);
+
+        assert_eq!(serve_report.accepted_connections, 1);
+        assert_eq!(serve_report.served_requests, 3);
+        assert_eq!(serve_report.failed_requests, 0);
+
+        // Verify JSON and human rendering expose store_basis_hits cleanly.
+        let sync_json_text = render_sync_report(&sync_report, true).expect("render sync JSON");
+        let sync_json: serde_json::Value = serde_json::from_str(&sync_json_text).expect("parse sync JSON");
+        assert_eq!(sync_json["store_basis_hits"], 2);
+        let sync_human = render_sync_report(&sync_report, false).expect("render sync human");
+        assert!(sync_human.contains("store_basis_hits=2"), "{sync_human}");
+
+        // Verify store_import imported pkg-delta (v2) + pkg-full and skipped already-present pkg-same.
+        let import_report = sync_report.store_import.as_ref().expect("store_import present");
+        assert_eq!(import_report.imported_count, 2);
+        assert_eq!(import_report.skipped_already_present_count, 1);
+        assert_eq!(import_report.imported_store_paths.len(), 2);
+
+        // Re-open Store B and confirm all 3 v2 packages exist in redb AND are materialized on disk!
+        let verify_store_b = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+            backend: crunch_store::StoreBackend::Snix,
+            state_dir: client_target.state_dir.clone(),
+            output_dir: client_target.output_dir.clone(),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: crunch_store::StoreFallbackMode::Practical,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        })
+        .await
+        .expect("re-open Store B for verification");
+
+        for (sp, expected_sha256, expected_nar, rel_file, expected_file_bytes) in [
+            (&pkg_delta_v2_sp, delta_v2_sha, delta_v2_nar.as_slice(), "delta.bin", delta_v2_payload.as_slice()),
+            (&pkg_same_sp, same_sha, same_nar.as_slice(), "same.bin", same_payload.as_slice()),
+            (&pkg_full_sp, full_sha, full_nar.as_slice(), "full.bin", full_payload.as_slice()),
+        ] {
+            let pi = verify_store_b
+                .pathinfo_service()
+                .get(*sp.digest())
+                .await
+                .expect("get Store B PathInfo")
+                .expect("Store B PathInfo must exist in redb");
+            assert_eq!(pi.store_path, *sp);
+            assert_eq!(pi.nar_sha256, expected_sha256);
+            assert_eq!(pi.nar_size, u64::try_from(expected_nar.len()).expect("len"));
+            assert_eq!(
+                fs::read(client_target.output_dir.join(sp.to_string()).join(rel_file)).expect("read materialized"),
+                expected_file_bytes,
+            );
+        }
+        drop(verify_store_b);
+
+        // Repeat sync WITHOUT `--import-store` (read-only `--basis-from-store` only):
+        // all 3 packages now hit exact store bases -> 3/3 Identical (`wire_bytes_total == 0`)!
+        let quic_server2 = bind_quic_delta_server("127.0.0.1:0", None).expect("bind QUIC server 2");
+        let addr2 = quic_server2.local_addr().to_string();
+        let endpoint2 = quic_server2.endpoint_id_hex();
+        let serve_cfg2 = StoreDeltaServeConfig {
+            listen: addr2.clone(),
+            store_dir: None,
+            from_catalog: Some(catalog_path.clone()),
+            system: Some("x86_64-linux".to_string()),
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(3),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let server_task2 = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(quic_server2, &serve_cfg2, Some(&server_target)).await
+        });
+
+        let repeat_out_dir = dir.path().join("client-repeat-nars");
+        fs::create_dir_all(&repeat_out_dir).expect("create repeat out dir");
+        let repeat_report = execute_sync_with_store_import(
+            &StoreDeltaSyncConfig {
+                addr: addr2,
+                manifest: None,
+                from_catalog: Some(catalog_path),
+                output_dir: Some(repeat_out_dir),
+                basis_dir: None,
+                basis_from_store: true,
+                system: Some("x86_64-linux".to_string()),
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(endpoint2),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: false,
+            },
+            Some(&client_target),
+        )
+        .await
+        .expect("read-only --basis-from-store repeat sync must succeed");
+        let _ = server_task2.await.expect("join server 2").expect("server 2 exit cleanly");
+        assert_eq!(repeat_report.store_basis_hits, Some(3));
+        assert_eq!(repeat_report.identical_count, 3);
+        assert_eq!(repeat_report.wire_bytes_total, 0);
+        assert!(repeat_report.store_import.is_none());
+    }
+
+    #[tokio::test]
+    async fn store_delta_sync_basis_from_store_precedence_and_fail_closed_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let server_target = StoreImportTarget {
+            output_dir: dir.path().join("srv-store"),
+            state_dir: dir.path().join("srv-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+        let client_target = StoreImportTarget {
+            output_dir: dir.path().join("cli-store"),
+            state_dir: dir.path().join("cli-state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        };
+
+        // 1. Precedence: `--basis-dir` has exact pkga v2 (`Identical`) while local store has older pkga v1;
+        //    `--basis-dir` has NO pkgb while local store has older pkgb v1 (`VerifiedDelta`).
+        let pkga_v1_sp = StorePath::<String>::from_name_and_digest_fixed("pkga-1.0", [0xB1; 20]).expect("sp");
+        let pkga_v2_sp = StorePath::<String>::from_name_and_digest_fixed("pkga-2.0", [0xB2; 20]).expect("sp");
+        let pkgb_v1_sp = StorePath::<String>::from_name_and_digest_fixed("pkgb-1.0", [0xB3; 20]).expect("sp");
+        let pkgb_v2_sp = StorePath::<String>::from_name_and_digest_fixed("pkgb-2.0", [0xB4; 20]).expect("sp");
+
+        let pkga_v1_payload = deterministic_binary(128 * 1024, 0x4503_0000_0000_0001);
+        let mut pkga_v2_payload = pkga_v1_payload.clone();
+        pkga_v2_payload[64 * 1024] ^= 0x01;
+        let (pkga_v1_nar, _, pkga_v1_sri, pkga_v1_b3) =
+            build_real_catalog_nar_bytes(&[("a.bin", &pkga_v1_payload, false)]).await;
+        let (pkga_v2_nar, _, pkga_v2_sri, pkga_v2_b3) =
+            build_real_catalog_nar_bytes(&[("a.bin", &pkga_v2_payload, false)]).await;
+
+        let pkgb_v1_payload = deterministic_binary(SAMPLE_PAYLOAD_BYTES, 0x4503_0000_0000_0002);
+        let mut pkgb_v2_payload = pkgb_v1_payload.clone();
+        pkgb_v2_payload[SAMPLE_PAYLOAD_BYTES / 2] ^= 0x01;
+        let (pkgb_v1_nar, _, pkgb_v1_sri, pkgb_v1_b3) =
+            build_real_catalog_nar_bytes(&[("b.bin", &pkgb_v1_payload, false)]).await;
+        let (pkgb_v2_nar, _, pkgb_v2_sri, pkgb_v2_b3) =
+            build_real_catalog_nar_bytes(&[("b.bin", &pkgb_v2_payload, false)]).await;
+
+        // Corrupted-basis package & oversized-basis package for fail-closed fallback tests.
+        let pkg_corrupt_v1_sp = StorePath::<String>::from_name_and_digest_fixed("pkgc-1.0", [0xB5; 20]).expect("sp");
+        let pkg_corrupt_v2_sp = StorePath::<String>::from_name_and_digest_fixed("pkgc-2.0", [0xB6; 20]).expect("sp");
+        let pkg_oversize_v1_sp = StorePath::<String>::from_name_and_digest_fixed("pkgd-1.0", [0xB7; 20]).expect("sp");
+        let pkg_oversize_v2_sp = StorePath::<String>::from_name_and_digest_fixed("pkgd-2.0", [0xB8; 20]).expect("sp");
+
+        let corrupt_v1_payload = deterministic_binary(32 * 1024, 0x4503_0000_0000_0003);
+        let corrupt_v2_payload = deterministic_binary(16 * 1024, 0x4503_0000_0000_0004);
+        let (corrupt_v1_nar, _, corrupt_v1_sri, corrupt_v1_b3) =
+            build_real_catalog_nar_bytes(&[("c.bin", &corrupt_v1_payload, false)]).await;
+        let (corrupt_v2_nar, _, corrupt_v2_sri, corrupt_v2_b3) =
+            build_real_catalog_nar_bytes(&[("c.bin", &corrupt_v2_payload, false)]).await;
+
+        let oversize_v1_payload = deterministic_binary(128 * 1024, 0x4503_0000_0000_0005);
+        let oversize_v2_payload = deterministic_binary(16 * 1024, 0x4503_0000_0000_0006);
+        let (oversize_v1_nar, _, oversize_v1_sri, oversize_v1_b3) =
+            build_real_catalog_nar_bytes(&[("d.bin", &oversize_v1_payload, false)]).await;
+        let (oversize_v2_nar, _, oversize_v2_sri, oversize_v2_b3) =
+            build_real_catalog_nar_bytes(&[("d.bin", &oversize_v2_payload, false)]).await;
+
+        populate_mantle_store_nars(&server_target, &dir.path().join("seed-srv"), &[
+            (&pkga_v1_sp, &pkga_v1_nar, &pkga_v1_b3, &pkga_v1_sri),
+            (&pkga_v2_sp, &pkga_v2_nar, &pkga_v2_b3, &pkga_v2_sri),
+            (&pkgb_v1_sp, &pkgb_v1_nar, &pkgb_v1_b3, &pkgb_v1_sri),
+            (&pkgb_v2_sp, &pkgb_v2_nar, &pkgb_v2_b3, &pkgb_v2_sri),
+            (&pkg_corrupt_v2_sp, &corrupt_v2_nar, &corrupt_v2_b3, &corrupt_v2_sri),
+            (&pkg_oversize_v2_sp, &oversize_v2_nar, &oversize_v2_b3, &oversize_v2_sri),
+        ])
+        .await;
+
+        populate_mantle_store_nars(&client_target, &dir.path().join("seed-cli"), &[
+            (&pkga_v1_sp, &pkga_v1_nar, &pkga_v1_b3, &pkga_v1_sri),
+            (&pkgb_v1_sp, &pkgb_v1_nar, &pkgb_v1_b3, &pkgb_v1_sri),
+            (&pkg_corrupt_v1_sp, &corrupt_v1_nar, &corrupt_v1_b3, &corrupt_v1_sri),
+            (&pkg_oversize_v1_sp, &oversize_v1_nar, &oversize_v1_b3, &oversize_v1_sri),
+        ])
+        .await;
+
+        // Tamper with `pkg_corrupt_v1_sp`'s PathInfo `nar_sha256` inside client local store so
+        // SHA-256 verification fails during Phase 1!
+        {
+            let client_store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+                backend: crunch_store::StoreBackend::Snix,
+                state_dir: client_target.state_dir.clone(),
+                output_dir: client_target.output_dir.clone(),
+                remote_cache_urls: Vec::new(),
+                fallback_mode: crunch_store::StoreFallbackMode::Practical,
+                store_dir: "/nix/store".to_string(),
+                base_state_dirs: Vec::new(),
+                source_admission: None,
+            })
+            .await
+            .expect("open client store to corrupt one basis PathInfo");
+            let mut corrupt_pi = client_store
+                .pathinfo_service()
+                .get(*pkg_corrupt_v1_sp.digest())
+                .await
+                .expect("get pkgc v1 PathInfo")
+                .expect("pkgc v1 PathInfo present");
+            corrupt_pi.nar_sha256[0] ^= 0xFF;
+            client_store.pathinfo_service().put(corrupt_pi).await.expect("overwrite tampered PathInfo");
+            drop(client_store);
+        }
+
+        // Write catalog for precedence test (pkga + pkgb).
+        let mut prec_pkgs = BTreeMap::new();
+        prec_pkgs.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkga_v2_sp.to_absolute_path(),
+            blake3: pkga_v2_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkga_v2_sri),
+            outputs: Vec::new(),
+        });
+        prec_pkgs.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkgb_v2_sp.to_absolute_path(),
+            blake3: pkgb_v2_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(pkgb_v2_sri),
+            outputs: Vec::new(),
+        });
+        let prec_catalog_path = dir.path().join("prec.catalog.json");
+        fs::write(
+            &prec_catalog_path,
+            serde_json::to_vec_pretty(&CatalogLock {
+                schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+                system: CatalogSystem::X86_64Linux,
+                packages: prec_pkgs,
+            })
+            .expect("encode prec catalog"),
+        )
+        .expect("write prec catalog");
+
+        let explicit_basis_dir = dir.path().join("explicit-basis");
+        let prec_out_dir = dir.path().join("prec-out");
+        fs::create_dir_all(&explicit_basis_dir).expect("create explicit basis dir");
+        fs::create_dir_all(&prec_out_dir).expect("create prec out dir");
+        // Put exact pkga v2 in --basis-dir (should beat local store's pkga v1!).
+        fs::write(explicit_basis_dir.join(pkga_v2_sp.to_string()), &pkga_v2_nar).expect("write explicit pkga basis");
+
+        let prec_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind prec server");
+        let prec_addr = prec_server.local_addr().to_string();
+        let prec_ep = prec_server.endpoint_id_hex();
+        let prec_serve_cfg = StoreDeltaServeConfig {
+            listen: prec_addr.clone(),
+            store_dir: None,
+            from_catalog: Some(prec_catalog_path.clone()),
+            system: None,
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(2),
+            max_payload_bytes: None,
+            min_savings_bps: None,
+        };
+        let srv_clone = server_target.clone();
+        let prec_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(prec_server, &prec_serve_cfg, Some(&srv_clone)).await
+        });
+
+        let prec_report = execute_sync_with_store_import(
+            &StoreDeltaSyncConfig {
+                addr: prec_addr,
+                manifest: None,
+                from_catalog: Some(prec_catalog_path),
+                output_dir: Some(prec_out_dir),
+                basis_dir: Some(explicit_basis_dir),
+                basis_from_store: true,
+                system: None,
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(prec_ep),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: false,
+            },
+            Some(&client_target),
+        )
+        .await
+        .expect("combined --basis-dir + --basis-from-store sync must succeed");
+        let _ = prec_task.await.expect("join prec server").expect("prec server exit");
+
+        assert_eq!(prec_report.store_basis_hits, Some(1), "only pkgb should hit local store basis");
+        assert_eq!(prec_report.items[0].package.as_deref(), Some("pkga"));
+        assert_eq!(
+            prec_report.items[0].mode,
+            PeerDeltaTransferMode::Identical,
+            "--basis-dir exact v2 must take precedence over local store v1"
+        );
+        assert_eq!(prec_report.items[0].wire_bytes, 0);
+        assert_eq!(prec_report.items[1].package.as_deref(), Some("pkgb"));
+        assert_eq!(
+            prec_report.items[1].mode,
+            PeerDeltaTransferMode::VerifiedDelta,
+            "pkgb must fall back to local store v1 basis"
+        );
+
+        // 2. Fail-closed fallback: corrupted SHA-256 local store basis (pkgc) AND oversized local store
+        //    basis (pkgd: 128 KiB > 64 KiB max_payload_bytes) must NEVER crash sync and must fall back
+        //    cleanly to verified FullBlob!
+        let mut fallback_pkgs = BTreeMap::new();
+        fallback_pkgs.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkg_corrupt_v2_sp.to_absolute_path(),
+            blake3: corrupt_v2_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(corrupt_v2_sri),
+            outputs: Vec::new(),
+        });
+        fallback_pkgs.insert("pkgd".to_string(), crunch_glue::capabilities::CatalogEntry {
+            store_path: pkg_oversize_v2_sp.to_absolute_path(),
+            blake3: oversize_v2_b3.clone(),
+            system: CatalogSystem::X86_64Linux,
+            source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
+            nar_hash: Some(oversize_v2_sri),
+            outputs: Vec::new(),
+        });
+        let fallback_catalog_path = dir.path().join("fallback.catalog.json");
+        fs::write(
+            &fallback_catalog_path,
+            serde_json::to_vec_pretty(&CatalogLock {
+                schema_version: crunch_glue::capabilities::CATALOG_SCHEMA_VERSION,
+                system: CatalogSystem::X86_64Linux,
+                packages: fallback_pkgs,
+            })
+            .expect("encode fallback catalog"),
+        )
+        .expect("write fallback catalog");
+
+        let fallback_out_dir = dir.path().join("fallback-out");
+        fs::create_dir_all(&fallback_out_dir).expect("create fallback out dir");
+
+        let fb_server = bind_quic_delta_server("127.0.0.1:0", None).expect("bind fallback server");
+        let fb_addr = fb_server.local_addr().to_string();
+        let fb_ep = fb_server.endpoint_id_hex();
+        let fb_serve_cfg = StoreDeltaServeConfig {
+            listen: fb_addr.clone(),
+            store_dir: None,
+            from_catalog: Some(fallback_catalog_path.clone()),
+            system: None,
+            transport: StoreDeltaTransport::Quic,
+            secret_key_file: None,
+            max_requests: Some(2),
+            max_payload_bytes: Some(64 * 1024),
+            min_savings_bps: None,
+        };
+        let fb_task = tokio::spawn(async move {
+            serve_on_quic_server_with_store_target(fb_server, &fb_serve_cfg, Some(&server_target)).await
+        });
+
+        let fb_report = execute_sync_with_store_import(
+            &StoreDeltaSyncConfig {
+                addr: fb_addr,
+                manifest: None,
+                from_catalog: Some(fallback_catalog_path),
+                output_dir: Some(fallback_out_dir.clone()),
+                basis_dir: None,
+                basis_from_store: true,
+                system: None,
+                packages: Vec::new(),
+                transport: StoreDeltaTransport::Quic,
+                endpoint_id: Some(fb_ep),
+                max_payload_bytes: Some(64 * 1024),
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: false,
+            },
+            Some(&client_target),
+        )
+        .await
+        .expect("corrupted and oversized local store bases must fall back safely to FullBlob");
+        let _ = fb_task.await.expect("join fallback server").expect("fallback server exit");
+
+        assert_eq!(fb_report.store_basis_hits, Some(0));
+        assert_eq!(fb_report.full_count, 2);
+        assert_eq!(fb_report.items[0].mode, PeerDeltaTransferMode::FullBlob);
+        assert_eq!(fb_report.items[0].blake3, corrupt_v2_b3);
+        assert_eq!(fb_report.items[1].mode, PeerDeltaTransferMode::FullBlob);
+        assert_eq!(fb_report.items[1].blake3, oversize_v2_b3);
+        assert_eq!(fs::read(fallback_out_dir.join(pkg_corrupt_v2_sp.to_string())).expect("read pkgc"), corrupt_v2_nar);
+        assert_eq!(
+            fs::read(fallback_out_dir.join(pkg_oversize_v2_sp.to_string())).expect("read pkgd"),
+            oversize_v2_nar
+        );
+
+        // Also confirm JSON omits store_basis_hits when basis_from_store == false.
+        let mut omitted_report = fb_report;
+        omitted_report.store_basis_hits = None;
+        let omitted_json: serde_json::Value =
+            serde_json::from_str(&render_sync_report(&omitted_report, true).expect("render omitted JSON"))
+                .expect("parse omitted JSON");
+        assert!(omitted_json.get("store_basis_hits").is_none());
+        let omitted_human = render_sync_report(&omitted_report, false).expect("render omitted human");
+        assert!(!omitted_human.contains("store_basis_hits="), "{omitted_human}");
     }
 }

@@ -86,7 +86,10 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         },
         Action::Delta {
             action:
-                crate::store_delta_cmd::StoreDeltaAction::Serve {
+                crate::store_delta_cmd::StoreDeltaAction::Sync {
+                    basis_from_store: true, ..
+                }
+                | crate::store_delta_cmd::StoreDeltaAction::Serve {
                     from_catalog: Some(_), ..
                 },
         } => StoreLeaf::List,
@@ -152,6 +155,10 @@ pub fn cmd_store(
         && !matches!(
             action,
             crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
+                | crate::store_delta_cmd::StoreDeltaAction::Sync {
+                    basis_from_store: true,
+                    ..
+                }
                 | crate::store_delta_cmd::StoreDeltaAction::Serve {
                     from_catalog: Some(_),
                     ..
@@ -388,6 +395,10 @@ async fn cmd_store_mutation_or_transfer(
             let store_target = matches!(
                 &action,
                 crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
+                    | crate::store_delta_cmd::StoreDeltaAction::Sync {
+                        basis_from_store: true,
+                        ..
+                    }
                     | crate::store_delta_cmd::StoreDeltaAction::Serve {
                         from_catalog: Some(_),
                         ..
@@ -4707,6 +4718,7 @@ mod tests {
                 from_catalog: Some(fixture.state.path().join("catalog.json")),
                 output_dir: Some(fixture.state.path().join("nars")),
                 basis_dir: None,
+                basis_from_store: false,
                 system: None,
                 packages: Vec::new(),
                 transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
@@ -4745,6 +4757,7 @@ mod tests {
                 from_catalog: Some(fixture.state.path().join("catalog.json")),
                 output_dir: Some(fixture.state.path().join("nars")),
                 basis_dir: None,
+                basis_from_store: false,
                 system: None,
                 packages: Vec::new(),
                 transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
@@ -4756,6 +4769,92 @@ mod tests {
             },
         };
         assert!(plan_store_command(&non_import_action).is_err());
+    }
+
+    // r[verify mantle.authority_attenuation.attenuated_store_view]
+    #[tokio::test]
+    async fn restricted_view_refuses_delta_sync_basis_from_store_before_opening_store() {
+        let fixture = view_fixture().await;
+        let view: std::sync::Arc<dyn crunch_store::LogicalPathView> =
+            std::sync::Arc::new(ExactPaths(vec![fixture.inside.clone()]));
+        let blocker = fixture.state.path().join("not-a-directory-delta-sync-basis-view");
+        std::fs::write(&blocker, b"not a store").unwrap();
+
+        // 1. --basis-from-store without --import-store plans as read-only StoreLeaf::List and is refused
+        //    under a restricted view BEFORE opening the store.
+        let basis_only_action = crate::StoreAction::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Sync {
+                addr: "127.0.0.1:9".to_string(),
+                manifest: None,
+                from_catalog: Some(fixture.state.path().join("catalog.json")),
+                output_dir: Some(fixture.state.path().join("nars")),
+                basis_dir: None,
+                basis_from_store: true,
+                system: None,
+                packages: Vec::new(),
+                transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
+                endpoint_id: Some("0".repeat(64)),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 1,
+                import_store: false,
+            },
+        };
+        let planned_readonly =
+            plan_store_command(&basis_only_action).expect("delta sync --basis-from-store must plan cleanly");
+        assert_eq!(planned_readonly.operation, StorePlan::new(StoreLeaf::List));
+        crate::command_input::admit_store_action_or_block(&basis_only_action)
+            .expect("delta sync --basis-from-store must pass command_input admission");
+
+        let mut context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &basis_only_action);
+        context.state_dir = &blocker;
+        let error = cmd_store_async(basis_only_action, context)
+            .await
+            .expect_err("restricted view must refuse delta sync --basis-from-store before opening store");
+        let message = error.to_string();
+        assert!(message.contains(crunch_store::RESTRICTED_VIEW_DENIED), "{message}");
+        assert!(!message.contains("opening store"), "refusal must precede store open: {message}");
+
+        // 2. --basis-from-store composed with --import-store plans as StoreLeaf::Pull and is likewise
+        //    refused under a restricted view BEFORE opening the store.
+        let combined_action = crate::StoreAction::Delta {
+            action: crate::store_delta_cmd::StoreDeltaAction::Sync {
+                addr: "127.0.0.1:9".to_string(),
+                manifest: None,
+                from_catalog: Some(fixture.state.path().join("catalog.json")),
+                output_dir: Some(fixture.state.path().join("nars")),
+                basis_dir: None,
+                basis_from_store: true,
+                system: None,
+                packages: Vec::new(),
+                transport: crate::store_delta_cmd::StoreDeltaTransport::Quic,
+                endpoint_id: Some("0".repeat(64)),
+                max_payload_bytes: None,
+                min_savings_bps: None,
+                concurrency: 2,
+                import_store: true,
+            },
+        };
+        let planned_combined = plan_store_command(&combined_action)
+            .expect("delta sync --basis-from-store --import-store must plan cleanly");
+        assert_eq!(
+            planned_combined.operation,
+            StorePlan::new(StoreLeaf::Pull {
+                closure: false,
+                http: true
+            })
+        );
+        crate::command_input::admit_store_action_or_block(&combined_action)
+            .expect("delta sync --basis-from-store --import-store must pass command_input admission");
+
+        let mut combined_context = view_context(&fixture, VIEW_STORE_DIR, Some(&view), &combined_action);
+        combined_context.state_dir = &blocker;
+        let combined_error = cmd_store_async(combined_action, combined_context)
+            .await
+            .expect_err("restricted view must refuse combined delta sync before opening store");
+        let combined_message = combined_error.to_string();
+        assert!(combined_message.contains(crunch_store::RESTRICTED_VIEW_DENIED), "{combined_message}");
+        assert!(!combined_message.contains("opening store"), "refusal must precede store open: {combined_message}");
     }
 
     // r[verify mantle.authority_attenuation.attenuated_store_view]
