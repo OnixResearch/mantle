@@ -24,6 +24,42 @@ pub(crate) trait SourceMaterializationError {
     fn source_record_not_found() -> Self;
 }
 
+pub(crate) trait ExpectedOutputEntry {
+    fn artifact_id(&self) -> &'static str;
+    fn digest_blake3(&self) -> &'static str;
+}
+
+pub(crate) trait OutputReportEntry {
+    fn artifact_id(&self) -> &str;
+    fn digest_blake3(&self) -> &str;
+    fn bytes_len(&self) -> u64;
+}
+
+pub(crate) trait OutputValidationError {
+    fn materialization(message: String) -> Self;
+}
+
+macro_rules! impl_output_validation {
+    ($($module:ident => $expected:ident, $report:ident, $err:ident;)+) => {
+        $(
+            impl ExpectedOutputEntry for crate::$module::$expected {
+                fn artifact_id(&self) -> &'static str { self.artifact_id }
+                fn digest_blake3(&self) -> &'static str { self.digest_blake3 }
+            }
+
+            impl OutputReportEntry for crate::$module::$report {
+                fn artifact_id(&self) -> &str { &self.artifact_id }
+                fn digest_blake3(&self) -> &str { &self.digest_blake3 }
+                fn bytes_len(&self) -> u64 { self.bytes_len }
+            }
+
+            impl OutputValidationError for crate::$module::$err {
+                fn materialization(message: String) -> Self { Self::Materialization(message) }
+            }
+        )+
+    };
+}
+
 macro_rules! impl_expected_failure_error {
     ($($ty:path),+ $(,)?) => {
         $(
@@ -97,6 +133,29 @@ impl_source_materialization_error!(
     crate::stagex_sed::StagexSedError,
     crate::stagex_tar::StagexTarError,
 );
+
+impl_output_validation! {
+    stagex_bash => BashExpectedOutput, BashOutputReport, StagexBashError;
+    stagex_bison => BisonExpectedOutput, BisonOutputReport, StagexBisonError;
+    stagex_bzip2 => Bzip2ExpectedOutput, Bzip2OutputReport, StagexBzip2Error;
+    stagex_coreutils => CoreutilsExpectedOutput, CoreutilsOutputReport, StagexCoreutilsError;
+    stagex_diffutils => DiffutilsExpectedOutput, DiffutilsOutputReport, StagexDiffutilsError;
+    stagex_flex => FlexExpectedOutput, FlexOutputReport, StagexFlexError;
+    stagex_gawk => GawkExpectedOutput, GawkOutputReport, StagexGawkError;
+    stagex_gnu_patch => GnuPatchExpectedOutput, GnuPatchOutputReport, StagexGnuPatchError;
+    stagex_grep => GrepExpectedOutput, GrepOutputReport, StagexGrepError;
+    stagex_gzip => GzipExpectedOutput, GzipOutputReport, StagexGzipError;
+    stagex_m4 => M4ExpectedOutput, M4OutputReport, StagexM4Error;
+    stagex_musl => MuslExpectedOutput, MuslOutputReport, StagexMuslError;
+    stagex_musl_native => ExpectedOutput, OutputReport, Error;
+    stagex_oyacc => OyaccExpectedOutput, OyaccOutputReport, StagexOyaccError;
+    stagex_sed => SedExpectedOutput, SedOutputReport, StagexSedError;
+    stagex_tar => TarExpectedOutput, TarOutputReport, StagexTarError;
+    stagex_tcc_musl => TccMuslExpectedOutput, TccMuslOutputReport, TccMuslError;
+    stagex_tcc_musl_prep => TccMuslPrepExpectedOutput, TccMuslPrepOutputReport, TccMuslPrepError;
+    stagex_tcc_musl_v2 => ExpectedOutput, OutputReport, Error;
+    stagex_tcc_selfhost => ExpectedOutput, OutputReport, Error;
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum BundlePathCheck {
@@ -362,4 +421,219 @@ where
         record_content_blake3: record.content_blake3.clone(),
         output_path,
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputCountCheck {
+    None,
+    LabelPrefix,
+    ExpectedFirst,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MissingOutputStyle {
+    OutputIsMissing,
+    OutputIsMissingColon,
+    ReportLacks,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputMismatchMode {
+    FailFast {
+        missing_style: MissingOutputStyle,
+    },
+    CollectAll {
+        missing_style: Option<MissingOutputStyle>,
+        separator: &'static str,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputPostCheck {
+    OutputCountOnly,
+    ObservedCountOnly,
+    NonEmptyBytes,
+    Blake3HexLen,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExpectedOutputsValidationSpec<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) count_check: OutputCountCheck,
+    pub(crate) mismatch_mode: OutputMismatchMode,
+    pub(crate) post_check: OutputPostCheck,
+}
+
+impl<'a> ExpectedOutputsValidationSpec<'a> {
+    pub(crate) const fn fail_fast_non_empty(label: &'a str) -> Self {
+        Self {
+            label,
+            count_check: OutputCountCheck::LabelPrefix,
+            mismatch_mode: OutputMismatchMode::FailFast {
+                missing_style: MissingOutputStyle::OutputIsMissing,
+            },
+            post_check: OutputPostCheck::NonEmptyBytes,
+        }
+    }
+
+    pub(crate) const fn fail_fast_blake3_hex(label: &'a str) -> Self {
+        Self {
+            label,
+            count_check: OutputCountCheck::ExpectedFirst,
+            mismatch_mode: OutputMismatchMode::FailFast {
+                missing_style: MissingOutputStyle::OutputIsMissingColon,
+            },
+            post_check: OutputPostCheck::Blake3HexLen,
+        }
+    }
+
+    pub(crate) const fn collect_report_lacks(label: &'a str) -> Self {
+        Self::collect_missing_immediate(label, OutputCountCheck::None, MissingOutputStyle::ReportLacks)
+    }
+
+    pub(crate) const fn collect_missing_immediate(
+        label: &'a str,
+        count_check: OutputCountCheck,
+        missing_style: MissingOutputStyle,
+    ) -> Self {
+        Self {
+            label,
+            count_check,
+            mismatch_mode: OutputMismatchMode::CollectAll {
+                missing_style: Some(missing_style),
+                separator: ",",
+            },
+            post_check: OutputPostCheck::Blake3HexLen,
+        }
+    }
+
+    pub(crate) const fn collect_map_mismatches(
+        label: &'a str,
+        count_check: OutputCountCheck,
+        separator: &'static str,
+        post_check: OutputPostCheck,
+    ) -> Self {
+        Self {
+            label,
+            count_check,
+            mismatch_mode: OutputMismatchMode::CollectAll {
+                missing_style: None,
+                separator,
+            },
+            post_check,
+        }
+    }
+}
+
+fn missing_output_message(label: &str, artifact_id: &str, style: MissingOutputStyle) -> String {
+    match style {
+        MissingOutputStyle::OutputIsMissing => format!("{label} output {artifact_id} is missing"),
+        MissingOutputStyle::OutputIsMissingColon => format!("{label} output is missing: {artifact_id}"),
+        MissingOutputStyle::ReportLacks => format!("{label} report lacks {artifact_id}"),
+    }
+}
+
+pub(crate) fn validate_expected_outputs<TExpected, TReport, E>(
+    outputs: &[TReport],
+    expected: &[TExpected],
+    spec: ExpectedOutputsValidationSpec<'_>,
+) -> Result<(), E>
+where
+    TExpected: ExpectedOutputEntry,
+    TReport: OutputReportEntry,
+    E: OutputValidationError,
+{
+    if outputs.len() != expected.len() {
+        match spec.count_check {
+            OutputCountCheck::None => {}
+            OutputCountCheck::LabelPrefix => {
+                return Err(E::materialization(format!(
+                    "{} output count mismatch: expected {}, observed {}",
+                    spec.label,
+                    expected.len(),
+                    outputs.len()
+                )));
+            }
+            OutputCountCheck::ExpectedFirst => {
+                return Err(E::materialization(format!(
+                    "expected {} {} outputs, observed {}",
+                    expected.len(),
+                    spec.label,
+                    outputs.len()
+                )));
+            }
+        }
+    }
+    match spec.mismatch_mode {
+        OutputMismatchMode::FailFast { missing_style } => {
+            for item in expected {
+                let observed =
+                    outputs.iter().find(|output| output.artifact_id() == item.artifact_id()).ok_or_else(|| {
+                        E::materialization(missing_output_message(spec.label, item.artifact_id(), missing_style))
+                    })?;
+                if observed.digest_blake3() != item.digest_blake3() {
+                    return Err(E::materialization(format!(
+                        "{} output {} BLAKE3 mismatch: expected {}, observed {}",
+                        spec.label,
+                        item.artifact_id(),
+                        item.digest_blake3(),
+                        observed.digest_blake3()
+                    )));
+                }
+            }
+        }
+        OutputMismatchMode::CollectAll {
+            missing_style,
+            separator,
+        } => {
+            let mut mismatches = Vec::new();
+            let mut observed_unique = 0usize;
+            if let Some(style) = missing_style {
+                for item in expected {
+                    let observed =
+                        outputs.iter().find(|output| output.artifact_id() == item.artifact_id()).ok_or_else(|| {
+                            E::materialization(missing_output_message(spec.label, item.artifact_id(), style))
+                        })?;
+                    if observed.digest_blake3() != item.digest_blake3() {
+                        mismatches.push(format!("{}={}", item.artifact_id(), observed.digest_blake3()));
+                    }
+                }
+            } else {
+                let observed = outputs
+                    .iter()
+                    .map(|output| (output.artifact_id(), output.digest_blake3()))
+                    .collect::<BTreeMap<_, _>>();
+                observed_unique = observed.len();
+                for item in expected {
+                    let actual = observed.get(item.artifact_id()).copied().unwrap_or("missing");
+                    if actual != item.digest_blake3() {
+                        mismatches.push(format!("{}={actual}", item.artifact_id()));
+                    }
+                }
+            }
+            if !mismatches.is_empty() {
+                return Err(E::materialization(format!(
+                    "{} output BLAKE3 mismatches: {}",
+                    spec.label,
+                    mismatches.join(separator)
+                )));
+            }
+            if matches!(spec.post_check, OutputPostCheck::ObservedCountOnly) {
+                assert_eq!(observed_unique, expected.len());
+            }
+        }
+    }
+    match spec.post_check {
+        OutputPostCheck::OutputCountOnly => assert_eq!(outputs.len(), expected.len()),
+        OutputPostCheck::ObservedCountOnly => {}
+        OutputPostCheck::NonEmptyBytes => {
+            assert_eq!(outputs.len(), expected.len());
+            assert!(outputs.iter().all(|output| output.bytes_len() > 0));
+        }
+        OutputPostCheck::Blake3HexLen => {
+            assert_eq!(outputs.len(), expected.len());
+            assert!(outputs.iter().all(|output| output.digest_blake3().len() == blake3::OUT_LEN * 2));
+        }
+    }
+    Ok(())
 }

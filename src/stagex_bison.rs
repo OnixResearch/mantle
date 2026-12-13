@@ -886,27 +886,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[BisonOutputReport]) -> Result<(), StagexBisonError> {
-    if outputs.len() != BISON_EXPECTED_OUTPUTS.len() {
-        return Err(StagexBisonError::Materialization(format!(
-            "expected {} Bison outputs, observed {}",
-            BISON_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in BISON_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexBisonError::Materialization(format!("Bison output is missing: {}", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexBisonError::Materialization(format!(
-                "Bison output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, observed.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), BISON_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == BLAKE3_HEX_CHAR_COUNT));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &BISON_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_blake3_hex("Bison"),
+    )
 }
 
 fn output_report(artifact_id: &str, path: &Path, is_tree: bool) -> Result<BisonOutputReport, StagexBisonError> {

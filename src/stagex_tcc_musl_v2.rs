@@ -577,25 +577,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[OutputReport]) -> Result<(), Error> {
-    let mut mismatches = Vec::new();
-    for expected in EXPECTED_OUTPUTS {
-        let output = outputs
-            .iter()
-            .find(|output| output.artifact_id == expected.artifact_id)
-            .ok_or_else(|| Error::Materialization(format!("TinyCC musl-v2 report lacks {}", expected.artifact_id)))?;
-        if output.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, output.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(Error::Materialization(format!(
-            "TinyCC musl-v2 output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_report_lacks("TinyCC musl-v2"),
+    )
 }
 
 fn configured_source_digest_blake3() -> String {

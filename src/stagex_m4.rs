@@ -735,26 +735,16 @@ fn collect_outputs(m4: &Path, observations: &M4SmokeObservations) -> Result<Vec<
 }
 
 fn validate_expected_outputs(outputs: &[M4OutputReport]) -> Result<(), StagexM4Error> {
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = M4_EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(StagexM4Error::Materialization(format!(
-            "GNU M4 output BLAKE3 mismatches: {}",
-            mismatches.join(", ")
-        )));
-    }
-    assert_eq!(outputs.len(), M4_EXPECTED_OUTPUTS.len());
-    assert!(mismatches.is_empty());
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &M4_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "GNU M4",
+            crate::stagex_common::OutputCountCheck::None,
+            ", ",
+            crate::stagex_common::OutputPostCheck::OutputCountOnly,
+        ),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexM4Error> {

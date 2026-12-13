@@ -7,6 +7,7 @@
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -597,7 +598,7 @@ struct RustSourceProviderFirstStageBoundary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RustSourceProviderRustcStage1Boundary {
+struct RustSourceProviderRustcStageBoundary {
     route_plan_path: PathBuf,
     route_plan_digest_blake3: String,
     route_policy_digest_blake3: String,
@@ -629,6 +630,9 @@ struct RustSourceProviderRustcStage1Boundary {
     provider_candidate_smoke_work_dir: PathBuf,
     full_source_context: Option<FullSourceRustExecutionContext>,
 }
+
+type RustSourceProviderRustcStage1Boundary = RustSourceProviderRustcStageBoundary;
+type RustSourceProviderRustcFinalBoundary = RustSourceProviderRustcStageBoundary;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct RustSourceProviderFirstStageSourceAcquisition {
@@ -737,40 +741,6 @@ struct RustSourceProviderRustcStage1ProviderCandidateRun {
     boundary: RustSourceProviderRustcStage1Boundary,
     candidate: RustSourceProviderRustcStage1ProviderCandidate,
     smoke: RustSourceProviderSmokeEvidence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RustSourceProviderRustcFinalBoundary {
-    route_plan_path: PathBuf,
-    route_plan_digest_blake3: String,
-    route_policy_digest_blake3: String,
-    stage_id: String,
-    stage_kind: RustSourceProviderBootstrapStageKind,
-    bootstrap_stage_id: String,
-    rust_version: String,
-    host_triple: String,
-    target_triple: String,
-    source_ids: Vec<String>,
-    sources: Vec<RustSourceProviderBootstrapSource>,
-    expected_outputs: Vec<RustSourceProviderBootstrapOutput>,
-    bootstrap_provider_candidate_dir: PathBuf,
-    bootstrap_provider_metadata_digest_blake3: String,
-    bootstrap_provider_policy_digest_blake3: String,
-    archive_dir: PathBuf,
-    source_dir: PathBuf,
-    build_dir: PathBuf,
-    stage_output_dir: PathBuf,
-    output_dir: PathBuf,
-    plan_path: PathBuf,
-    sources_manifest_path: PathBuf,
-    build_manifest_path: PathBuf,
-    build_log_path: PathBuf,
-    script_path: PathBuf,
-    provider_candidate_dir: PathBuf,
-    provider_candidate_manifest_path: PathBuf,
-    provider_candidate_smoke_dir: PathBuf,
-    provider_candidate_smoke_work_dir: PathBuf,
-    full_source_context: Option<FullSourceRustExecutionContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -2118,30 +2088,28 @@ fn run_rustc_final_provider_candidate(
     })
 }
 
-fn validate_rustc_stage1_outputs(stage: &RustSourceProviderBootstrapStage) -> Result<(), RustSourceProviderError> {
-    for role in REQUIRED_RUSTC_STAGE1_OUTPUT_ROLES {
-        if stage.outputs.contains(&role) {
-            continue;
+fn validate_rustc_stage_outputs(
+    stage: &RustSourceProviderBootstrapStage,
+    label: &str,
+    required_roles: &[RustProviderRole],
+) -> Result<(), RustSourceProviderError> {
+    for &role in required_roles {
+        if !stage.outputs.contains(&role) {
+            return Err(RustSourceProviderError::Validate(format!(
+                "{label} '{}' lacks output role {role:?}",
+                stage.id
+            )));
         }
-        return Err(RustSourceProviderError::Validate(format!(
-            "rustc stage1 '{}' lacks output role {role:?}",
-            stage.id
-        )));
     }
     Ok(())
 }
 
+fn validate_rustc_stage1_outputs(stage: &RustSourceProviderBootstrapStage) -> Result<(), RustSourceProviderError> {
+    validate_rustc_stage_outputs(stage, "rustc stage1", &REQUIRED_RUSTC_STAGE1_OUTPUT_ROLES)
+}
+
 fn validate_rustc_final_outputs(stage: &RustSourceProviderBootstrapStage) -> Result<(), RustSourceProviderError> {
-    for role in REQUIRED_RUSTC_FINAL_STAGE_OUTPUT_ROLES {
-        if stage.outputs.contains(&role) {
-            continue;
-        }
-        return Err(RustSourceProviderError::Validate(format!(
-            "rustc final '{}' lacks output role {role:?}",
-            stage.id
-        )));
-    }
-    Ok(())
+    validate_rustc_stage_outputs(stage, "rustc final", &REQUIRED_RUSTC_FINAL_STAGE_OUTPUT_ROLES)
 }
 
 fn sources_for_stage(
@@ -2201,33 +2169,34 @@ fn write_first_stage_boundary(
     Ok(script_digest)
 }
 
-fn write_rustc_stage1_boundary(
-    boundary: &RustSourceProviderRustcStage1Boundary,
+fn write_rustc_stage_boundary_files(
+    boundary: &RustSourceProviderRustcStageBoundary,
+    stage_label: &str,
+    manifest: &serde_json::Value,
+    script: &str,
 ) -> Result<blake3::Hash, RustSourceProviderError> {
-    fs::create_dir_all(&boundary.archive_dir)
-        .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", boundary.archive_dir.display())))?;
-    fs::create_dir_all(&boundary.source_dir)
-        .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", boundary.source_dir.display())))?;
-    fs::create_dir_all(&boundary.build_dir)
-        .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", boundary.build_dir.display())))?;
-    let patch_plan = rustc_stage1_patch_plan(boundary)?;
-    let manifest = rustc_stage1_boundary_manifest(boundary, &patch_plan);
-    write_json_pretty(&boundary.plan_path, &manifest, "rustc stage1 plan")?;
-    let script = rustc_stage1_boundary_script(boundary)?;
+    for dir in [&boundary.archive_dir, &boundary.source_dir, &boundary.build_dir] {
+        fs::create_dir_all(dir)
+            .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", dir.display())))?;
+    }
+    let plan_label = format!("{stage_label} plan");
+    write_json_pretty(&boundary.plan_path, manifest, &plan_label)?;
     let script_digest = blake3::hash(script.as_bytes());
     fs::write(&boundary.script_path, script).map_err(|err| {
-        RustSourceProviderError::Read(format!("write rustc stage1 script {}: {err}", boundary.script_path.display()))
+        RustSourceProviderError::Read(format!("write {stage_label} script {}: {err}", boundary.script_path.display()))
     })?;
     make_executable(&boundary.script_path)?;
     Ok(script_digest)
 }
 
-fn rustc_stage1_boundary_manifest(
-    boundary: &RustSourceProviderRustcStage1Boundary,
+fn rustc_stage_boundary_manifest(
+    boundary: &RustSourceProviderRustcStageBoundary,
     patch_plan: &RustBootstrapPatchPlan,
+    schema: &str,
+    candidate_only: bool,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "schema": RUSTC_STAGE1_PLAN_SCHEMA,
+    let mut manifest = serde_json::json!({
+        "schema": schema,
         "full_source_execution": full_source_context_manifest(boundary.full_source_context.as_ref()),
         "route_plan": {
             "path": boundary.route_plan_path.display().to_string(),
@@ -2263,199 +2232,221 @@ fn rustc_stage1_boundary_manifest(
             "build_log": boundary.build_log_path.display().to_string(),
         },
         "next_blocked_reason": RUST_SOURCE_PROVIDER_BLOCKED_REASON,
-    })
+    });
+    if candidate_only && let Some(map) = manifest.as_object_mut() {
+        map.insert("candidate_only".to_string(), serde_json::Value::Bool(true));
+    }
+    manifest
+}
+
+struct RustcStageScriptSpec<'a> {
+    stage_label: &'a str,
+    shell_program: &'a str,
+    source_build_script: &'a str,
+    generated_script: &'a str,
+    goals: &'a str,
+    bootstrap_tools_json: &'a str,
+    require_rustdoc: bool,
+}
+
+fn build_rustc_stage_boundary_script(
+    boundary: &RustSourceProviderRustcStageBoundary,
+    stage: &RustcStageScriptSpec<'_>,
+    patch_plan: &RustBootstrapPatchPlan,
+) -> Result<String, RustSourceProviderError> {
+    let inputs = rustc_stage_script_inputs(
+        stage.stage_label,
+        &boundary.stage_id,
+        &boundary.source_dir,
+        &boundary.sources,
+        stage.source_build_script,
+    )?;
+    let full_source_context = boundary.full_source_context.as_ref();
+    let mut script = String::new();
+    push_generated_script_shebang(&mut script, full_source_context)?;
+    push_rustc_stage_script_header(&mut script, boundary, stage.shell_program, &inputs);
+    if let Some(context) = full_source_context {
+        push_full_source_tool_bindings(&mut script, context)?;
+    }
+    push_generated_scratch_temp_environment(&mut script);
+    push_rustc_stage_script_input_checks(
+        &mut script,
+        stage.stage_label,
+        stage.generated_script,
+        patch_plan,
+        full_source_context,
+    )?;
+    push_rustc_stage_script_build_commands(
+        &mut script,
+        stage.stage_label,
+        stage.goals,
+        stage.bootstrap_tools_json,
+        stage.require_rustdoc,
+    );
+    Ok(script)
+}
+
+fn write_rustc_stage1_boundary(
+    boundary: &RustSourceProviderRustcStage1Boundary,
+) -> Result<blake3::Hash, RustSourceProviderError> {
+    let patch_plan = rustc_stage1_patch_plan(boundary)?;
+    let manifest = rustc_stage_boundary_manifest(boundary, &patch_plan, RUSTC_STAGE1_PLAN_SCHEMA, false);
+    let script = rustc_stage1_boundary_script(boundary)?;
+    write_rustc_stage_boundary_files(boundary, "rustc stage1", &manifest, &script)
 }
 
 fn rustc_stage1_boundary_script(
     boundary: &RustSourceProviderRustcStage1Boundary,
 ) -> Result<String, RustSourceProviderError> {
-    let inputs = rustc_stage1_script_inputs(boundary)?;
     let patch_plan = rustc_stage1_patch_plan(boundary)?;
-    let mut script = String::new();
-    push_generated_script_shebang(&mut script, boundary.full_source_context.as_ref())?;
-    push_rustc_stage1_script_header(&mut script, boundary, &inputs);
-    if let Some(context) = boundary.full_source_context.as_ref() {
-        push_full_source_tool_bindings(&mut script, context)?;
-    }
-    push_generated_scratch_temp_environment(&mut script);
-    push_rustc_stage1_script_input_checks(&mut script, &patch_plan, boundary.full_source_context.as_ref())?;
-    push_rustc_stage1_script_build_commands(&mut script);
-    Ok(script)
+    build_rustc_stage_boundary_script(
+        boundary,
+        &RustcStageScriptSpec {
+            stage_label: "rustc stage1",
+            shell_program: RUSTC_STAGE1_SHELL_PROGRAM,
+            source_build_script: RUSTC_STAGE1_SOURCE_BUILD_SCRIPT,
+            generated_script: RUSTC_STAGE1_GENERATED_BUILD_SCRIPT,
+            goals: RUSTC_STAGE1_XPY_GOALS,
+            bootstrap_tools_json: RUSTC_STAGE1_BOOTSTRAP_TOOLS_JSON,
+            require_rustdoc: false,
+        },
+        &patch_plan,
+    )
 }
 
 fn write_rustc_final_boundary(
     boundary: &RustSourceProviderRustcFinalBoundary,
 ) -> Result<blake3::Hash, RustSourceProviderError> {
-    fs::create_dir_all(&boundary.archive_dir)
-        .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", boundary.archive_dir.display())))?;
-    fs::create_dir_all(&boundary.source_dir)
-        .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", boundary.source_dir.display())))?;
-    fs::create_dir_all(&boundary.build_dir)
-        .map_err(|err| RustSourceProviderError::Read(format!("create {}: {err}", boundary.build_dir.display())))?;
     let patch_plan = rustc_final_patch_plan(boundary)?;
-    let manifest = rustc_final_boundary_manifest(boundary, &patch_plan);
-    write_json_pretty(&boundary.plan_path, &manifest, "rustc final plan")?;
+    let manifest = rustc_stage_boundary_manifest(boundary, &patch_plan, RUSTC_FINAL_PLAN_SCHEMA, true);
     let script = rustc_final_boundary_script(boundary)?;
-    let script_digest = blake3::hash(script.as_bytes());
-    fs::write(&boundary.script_path, script).map_err(|err| {
-        RustSourceProviderError::Read(format!("write rustc final script {}: {err}", boundary.script_path.display()))
-    })?;
-    make_executable(&boundary.script_path)?;
-    Ok(script_digest)
-}
-
-fn rustc_final_boundary_manifest(
-    boundary: &RustSourceProviderRustcFinalBoundary,
-    patch_plan: &RustBootstrapPatchPlan,
-) -> serde_json::Value {
-    serde_json::json!({
-        "schema": RUSTC_FINAL_PLAN_SCHEMA,
-        "full_source_execution": full_source_context_manifest(boundary.full_source_context.as_ref()),
-        "route_plan": {
-            "path": boundary.route_plan_path.display().to_string(),
-            "digest_blake3": &boundary.route_plan_digest_blake3,
-            "policy_digest_blake3": &boundary.route_policy_digest_blake3,
-        },
-        "stage": {
-            "id": &boundary.stage_id,
-            "kind": boundary.stage_kind,
-            "bootstrap_stage_id": &boundary.bootstrap_stage_id,
-            "rust_version": &boundary.rust_version,
-            "host_triple": &boundary.host_triple,
-            "target_triple": &boundary.target_triple,
-            "source_ids": &boundary.source_ids,
-            "expected_outputs": &boundary.expected_outputs,
-        },
-        "bootstrap_provider_candidate": {
-            "path": boundary.bootstrap_provider_candidate_dir.display().to_string(),
-            "metadata_digest_blake3": &boundary.bootstrap_provider_metadata_digest_blake3,
-            "policy_digest_blake3": &boundary.bootstrap_provider_policy_digest_blake3,
-        },
-        "patch_plan": patch_plan,
-        "sources": &boundary.sources,
-        "paths": {
-            "archive_dir": boundary.archive_dir.display().to_string(),
-            "source_dir": boundary.source_dir.display().to_string(),
-            "build_dir": boundary.build_dir.display().to_string(),
-            "stage_output_dir": boundary.stage_output_dir.display().to_string(),
-            "output_dir": boundary.output_dir.display().to_string(),
-            "script": boundary.script_path.display().to_string(),
-            "source_manifest": boundary.sources_manifest_path.display().to_string(),
-            "build_manifest": boundary.build_manifest_path.display().to_string(),
-            "build_log": boundary.build_log_path.display().to_string(),
-        },
-        "candidate_only": true,
-        "next_blocked_reason": RUST_SOURCE_PROVIDER_BLOCKED_REASON,
-    })
+    write_rustc_stage_boundary_files(boundary, "rustc final", &manifest, &script)
 }
 
 fn rustc_final_boundary_script(
     boundary: &RustSourceProviderRustcFinalBoundary,
 ) -> Result<String, RustSourceProviderError> {
-    let inputs = rustc_final_script_inputs(boundary)?;
     let patch_plan = rustc_final_patch_plan(boundary)?;
-    let mut script = String::new();
-    push_generated_script_shebang(&mut script, boundary.full_source_context.as_ref())?;
-    push_rustc_final_script_header(&mut script, boundary, &inputs);
-    if let Some(context) = boundary.full_source_context.as_ref() {
-        push_full_source_tool_bindings(&mut script, context)?;
+    build_rustc_stage_boundary_script(
+        boundary,
+        &RustcStageScriptSpec {
+            stage_label: "rustc final",
+            shell_program: RUSTC_FINAL_SHELL_PROGRAM,
+            source_build_script: RUSTC_FINAL_SOURCE_BUILD_SCRIPT,
+            generated_script: RUSTC_FINAL_GENERATED_BUILD_SCRIPT,
+            goals: RUSTC_FINAL_XPY_GOALS,
+            bootstrap_tools_json: RUSTC_FINAL_BOOTSTRAP_TOOLS_JSON,
+            require_rustdoc: true,
+        },
+        &patch_plan,
+    )
+}
+
+struct RustcStageScriptInputs {
+    source_id: String,
+    source_path: PathBuf,
+    build_script_path: PathBuf,
+}
+
+fn rustc_stage_build_source<'a>(
+    stage_label: &str,
+    stage_id: &str,
+    sources: &'a [RustSourceProviderBootstrapSource],
+) -> Result<&'a RustSourceProviderBootstrapSource, RustSourceProviderError> {
+    let mut matches = sources.iter().filter(|source| source.id.starts_with(FIRST_STAGE_RUST_SOURCE_PREFIX));
+    let Some(source) = matches.next() else {
+        return Err(RustSourceProviderError::Build(format!("{stage_label} '{stage_id}' has no Rust source")));
+    };
+    if matches.next().is_none() {
+        return Ok(source);
     }
-    push_generated_scratch_temp_environment(&mut script);
-    push_rustc_final_script_input_checks(&mut script, &patch_plan, boundary.full_source_context.as_ref())?;
-    push_rustc_final_script_build_commands(&mut script);
-    Ok(script)
+    Err(RustSourceProviderError::Build(format!("{stage_label} '{stage_id}' has multiple Rust sources")))
 }
 
-struct RustSourceProviderRustcStage1ScriptInputs {
-    source_id: String,
-    source_path: PathBuf,
-    build_script_path: PathBuf,
-}
-
-fn rustc_stage1_script_inputs(
-    boundary: &RustSourceProviderRustcStage1Boundary,
-) -> Result<RustSourceProviderRustcStage1ScriptInputs, RustSourceProviderError> {
-    let source = rustc_stage1_build_source(boundary)?;
+fn rustc_stage_script_inputs(
+    stage_label: &str,
+    stage_id: &str,
+    source_dir: &Path,
+    sources: &[RustSourceProviderBootstrapSource],
+    build_script_name: &str,
+) -> Result<RustcStageScriptInputs, RustSourceProviderError> {
+    let source = rustc_stage_build_source(stage_label, stage_id, sources)?;
     let source_component = safe_source_component(&source.id)?;
-    let source_path = boundary.source_dir.join(&source_component);
-    let build_script_path = source_path.join(RUSTC_STAGE1_SOURCE_BUILD_SCRIPT);
-    Ok(RustSourceProviderRustcStage1ScriptInputs {
+    let source_path = source_dir.join(&source_component);
+    let build_script_path = source_path.join(build_script_name);
+    Ok(RustcStageScriptInputs {
         source_id: source.id.clone(),
         source_path,
         build_script_path,
     })
 }
 
-struct RustSourceProviderRustcFinalScriptInputs {
-    source_id: String,
-    source_path: PathBuf,
-    build_script_path: PathBuf,
-}
-
-fn rustc_final_script_inputs(
-    boundary: &RustSourceProviderRustcFinalBoundary,
-) -> Result<RustSourceProviderRustcFinalScriptInputs, RustSourceProviderError> {
-    let source = rustc_final_build_source(boundary)?;
-    let source_component = safe_source_component(&source.id)?;
-    let source_path = boundary.source_dir.join(&source_component);
-    let build_script_path = source_path.join(RUSTC_FINAL_SOURCE_BUILD_SCRIPT);
-    Ok(RustSourceProviderRustcFinalScriptInputs {
-        source_id: source.id.clone(),
-        source_path,
-        build_script_path,
-    })
-}
-
-fn push_rustc_stage1_script_header(
+fn push_rustc_stage_script_header(
     script: &mut String,
-    boundary: &RustSourceProviderRustcStage1Boundary,
-    inputs: &RustSourceProviderRustcStage1ScriptInputs,
+    boundary: &RustSourceProviderRustcStageBoundary,
+    shell_program: &str,
+    inputs: &RustcStageScriptInputs,
 ) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("set -eu\n");
-    script.push_str(&format!("STAGE_ID={}\n", shell_quote(&boundary.stage_id)));
-    script.push_str(&format!("RUSTC_VERSION={}\n", shell_quote(&boundary.rust_version)));
-    script.push_str(&format!("HOST_TRIPLE={}\n", shell_quote(&boundary.host_triple)));
-    script.push_str(&format!("TARGET_TRIPLE={}\n", shell_quote(&boundary.target_triple)));
-    script
-        .push_str(&format!("SOURCE_MANIFEST={}\n", shell_quote(&boundary.sources_manifest_path.display().to_string())));
-    script.push_str(&format!("RUST_SOURCE_ID={}\n", shell_quote(&inputs.source_id)));
-    script.push_str(&format!("RUST_SOURCE={}\n", shell_quote(&inputs.source_path.display().to_string())));
-    script.push_str(&format!("BUILD_SCRIPT={}\n", shell_quote(&inputs.build_script_path.display().to_string())));
-    script.push_str(&format!(
-        "BOOTSTRAP_PROVIDER={}\n",
-        shell_quote(&boundary.bootstrap_provider_candidate_dir.display().to_string())
-    ));
-    script.push_str(&format!("BUILD_DIR={}\n", shell_quote(&boundary.build_dir.display().to_string())));
-    script.push_str(&format!("STAGE_OUTPUT={}\n", shell_quote(&boundary.stage_output_dir.display().to_string())));
-    script.push_str(&format!("SHELL_PROGRAM={}\n", shell_quote(RUSTC_STAGE1_SHELL_PROGRAM)));
+    let stage_id = shell_quote(&boundary.stage_id);
+    let rust_version = shell_quote(&boundary.rust_version);
+    let host_triple = shell_quote(&boundary.host_triple);
+    let target_triple = shell_quote(&boundary.target_triple);
+    let sources_manifest = shell_quote(&boundary.sources_manifest_path.display().to_string());
+    let source_id = shell_quote(&inputs.source_id);
+    let source_path = shell_quote(&inputs.source_path.display().to_string());
+    let build_script = shell_quote(&inputs.build_script_path.display().to_string());
+    let bootstrap_provider = shell_quote(&boundary.bootstrap_provider_candidate_dir.display().to_string());
+    let build_dir = shell_quote(&boundary.build_dir.display().to_string());
+    let stage_output = shell_quote(&boundary.stage_output_dir.display().to_string());
+    let shell_program = shell_quote(shell_program);
+    push_fmt(
+        script,
+        format_args!(
+            r#"set -eu
+STAGE_ID={stage_id}
+RUSTC_VERSION={rust_version}
+HOST_TRIPLE={host_triple}
+TARGET_TRIPLE={target_triple}
+SOURCE_MANIFEST={sources_manifest}
+RUST_SOURCE_ID={source_id}
+RUST_SOURCE={source_path}
+BUILD_SCRIPT={build_script}
+BOOTSTRAP_PROVIDER={bootstrap_provider}
+BUILD_DIR={build_dir}
+STAGE_OUTPUT={stage_output}
+SHELL_PROGRAM={shell_program}
+"#
+        ),
+    );
 }
 
-fn push_rustc_stage1_script_input_checks(
+fn push_rustc_stage_script_input_checks(
     script: &mut String,
+    stage_label: &str,
+    generated_script: &str,
     patch_plan: &RustBootstrapPatchPlan,
     full_source_context: Option<&FullSourceRustExecutionContext>,
 ) -> Result<(), RustSourceProviderError> {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("printf '%s\\n' \"mantle rustc stage1: $STAGE_ID\"\n");
+    push_fmt(script, format_args!("printf '%s\\n' \"mantle {stage_label}: $STAGE_ID\"\n"));
+    let missing_manifest = format!("missing {stage_label} source manifest");
+    let missing_source = format!("missing verified {stage_label} source");
+    let missing_script = format!("{stage_label} source has no build script or x.py");
     push_required_shell_var_file_check(
         script,
         "SOURCE_MANIFEST",
-        "missing rustc stage1 source manifest",
+        missing_manifest.as_str(),
         FIRST_STAGE_MISSING_SOURCE_EXIT_CODE,
     );
     push_required_shell_var_dir_check(
         script,
         "RUST_SOURCE",
-        "missing verified rustc stage1 source",
+        missing_source.as_str(),
         FIRST_STAGE_MISSING_SOURCE_EXIT_CODE,
     );
     push_rustc_source_build_script_resolution(
         script,
-        "rustc stage1 source has no build script or x.py",
-        RUSTC_STAGE1_GENERATED_BUILD_SCRIPT,
+        missing_script.as_str(),
+        generated_script,
         patch_plan,
         full_source_context,
     )?;
@@ -2478,14 +2469,16 @@ fn push_rustc_stage1_script_input_checks(
         RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
     );
     if full_source_context.is_some() {
+        let msg = format!("receipt-bound shell is required for {stage_label}");
         push_required_shell_path_file_check(
             script,
             "\"$SHELL_PROGRAM\"",
-            "receipt-bound shell is required for rustc stage1",
+            msg.as_str(),
             RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
         );
     } else {
-        push_required_shell_command_check(script, "SHELL_PROGRAM", "sh is required for rustc stage1");
+        let msg = format!("sh is required for {stage_label}");
+        push_required_shell_command_check(script, "SHELL_PROGRAM", msg.as_str());
     }
     Ok(())
 }
@@ -2679,42 +2672,66 @@ fn push_rustc_source_patch_plan_operation(
     Ok(())
 }
 
-fn push_rustc_source_musl_rustc_driver_rlib_patch(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(&format!("if [ \"$MANTLE_HOST_TRIPLE\" = \"{FIRST_STAGE_MUSL_TRIPLE}\" ]; then\n"));
-    script.push_str(
-        "  printf '%s\\n' 'normalizing Rust bootstrap rustc_driver crate type for static musl compiler host'\n",
+struct MuslRustcDriverRlibPatchSpec<'a> {
+    host_var: &'a str,
+    indent: &'a str,
+    label_prefix: &'a str,
+    manifest_expr: &'a str,
+    tmp_expr: &'a str,
+    exit_code: i32,
+    commit_cmd: &'a str,
+}
+
+fn push_musl_rustc_driver_rlib_patch(script: &mut String, spec: &MuslRustcDriverRlibPatchSpec<'_>) {
+    let i = spec.indent;
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "if [ \"${host_var}\" = \"{triple}\" ]; then\n",
+                "{i}printf '%s\\n' 'normalizing {label}rustc_driver crate type for static musl compiler host'\n",
+                "{i}rustc_driver_manifest={manifest}\n",
+                "{i}if [ ! -f \"$rustc_driver_manifest\" ]; then printf '%s\\n' '{label}rustc_driver manifest missing before musl host normalization' >&2; exit {exit}; fi\n",
+                "{i}rustc_driver_manifest_tmp={tmp}\n",
+                "{i}rustc_driver_replaced=false\n",
+                "{i}rustc_driver_seen_rlib=false\n",
+                "{i}: > \"$rustc_driver_manifest_tmp\"\n",
+                "{i}while IFS= read -r line || [ -n \"$line\" ]; do\n",
+                "{i}  case \"$line\" in\n",
+                "{i}    {dylib}) printf '%s\\n' {rlib} >> \"$rustc_driver_manifest_tmp\"; rustc_driver_replaced=true ;;\n",
+                "{i}    {rlib}) printf '%s\\n' \"$line\" >> \"$rustc_driver_manifest_tmp\"; rustc_driver_seen_rlib=true ;;\n",
+                "{i}    *) printf '%s\\n' \"$line\" >> \"$rustc_driver_manifest_tmp\" ;;\n",
+                "{i}  esac\n",
+                "{i}done < \"$rustc_driver_manifest\"\n",
+                "{i}if [ \"$rustc_driver_replaced\" = false ] && [ \"$rustc_driver_seen_rlib\" = false ]; then printf '%s\\n' '{label}rustc_driver manifest lacks expected crate-type line for musl host normalization' >&2; exit {exit}; fi\n",
+                "{commit}",
+                "fi\n",
+            ),
+            host_var = spec.host_var,
+            triple = FIRST_STAGE_MUSL_TRIPLE,
+            i = i,
+            label = spec.label_prefix,
+            manifest = spec.manifest_expr,
+            exit = spec.exit_code,
+            tmp = spec.tmp_expr,
+            dylib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_DYLIB_CRATE_TYPE_LINE),
+            rlib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_RLIB_CRATE_TYPE_LINE),
+            commit = spec.commit_cmd,
+        ),
     );
-    script.push_str("  rustc_driver_manifest=\"$MANTLE_RUST_SOURCE/");
-    script.push_str(RUSTC_SOURCE_RUSTC_DRIVER_MANIFEST);
-    script.push_str("\"\n");
-    script.push_str(&format!(
-        "  if [ ! -f \"$rustc_driver_manifest\" ]; then printf '%s\\n' 'Rust bootstrap rustc_driver manifest missing before musl host normalization' >&2; exit {RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("  rustc_driver_manifest_tmp=\"$MANTLE_BUILD_DIR/rust-bootstrap-rustc-driver-Cargo.toml\"\n");
-    script.push_str("  rustc_driver_replaced=false\n");
-    script.push_str("  rustc_driver_seen_rlib=false\n");
-    script.push_str("  : > \"$rustc_driver_manifest_tmp\"\n");
-    script.push_str("  while IFS= read -r line || [ -n \"$line\" ]; do\n");
-    script.push_str("    case \"$line\" in\n");
-    script.push_str(&format!(
-        "      {dylib}) printf '%s\\n' {rlib} >> \"$rustc_driver_manifest_tmp\"; rustc_driver_replaced=true ;;\n",
-        dylib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_DYLIB_CRATE_TYPE_LINE),
-        rlib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_RLIB_CRATE_TYPE_LINE),
-    ));
-    script.push_str(&format!(
-        "      {rlib}) printf '%s\\n' \"$line\" >> \"$rustc_driver_manifest_tmp\"; rustc_driver_seen_rlib=true ;;\n",
-        rlib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_RLIB_CRATE_TYPE_LINE),
-    ));
-    script.push_str("      *) printf '%s\\n' \"$line\" >> \"$rustc_driver_manifest_tmp\" ;;\n");
-    script.push_str("    esac\n");
-    script.push_str("  done < \"$rustc_driver_manifest\"\n");
-    script.push_str(&format!(
-        "  if [ \"$rustc_driver_replaced\" = false ] && [ \"$rustc_driver_seen_rlib\" = false ]; then printf '%s\\n' 'Rust bootstrap rustc_driver manifest lacks expected crate-type line for musl host normalization' >&2; exit {RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("  mv \"$rustc_driver_manifest_tmp\" \"$rustc_driver_manifest\"\n");
-    script.push_str("fi\n");
+}
+
+fn push_rustc_source_musl_rustc_driver_rlib_patch(script: &mut String) {
+    let manifest_expr = format!("\"$MANTLE_RUST_SOURCE/{RUSTC_SOURCE_RUSTC_DRIVER_MANIFEST}\"");
+    push_musl_rustc_driver_rlib_patch(script, &MuslRustcDriverRlibPatchSpec {
+        host_var: "MANTLE_HOST_TRIPLE",
+        indent: "  ",
+        label_prefix: "Rust bootstrap ",
+        manifest_expr: &manifest_expr,
+        tmp_expr: "\"$MANTLE_BUILD_DIR/rust-bootstrap-rustc-driver-Cargo.toml\"",
+        exit_code: RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+        commit_cmd: "  mv \"$rustc_driver_manifest_tmp\" \"$rustc_driver_manifest\"\n",
+    });
 }
 
 fn push_rustc_source_musl_sysroot_env_fallback_patch(script: &mut String) {
@@ -2839,115 +2856,121 @@ fn push_rustc_source_build_env_scrub(script: &mut String) {
     script.push_str("export RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER\n");
 }
 
-fn push_rustc_source_target_toolchain_root_preference(script: &mut String) {
+fn push_fmt(script: &mut String, args: std::fmt::Arguments<'_>) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("=${");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str(":-${");
-    script.push_str(FIRST_STAGE_SOURCE_ROOT_VAR);
-    script.push_str(":-}}\n");
-    script.push_str("if [ -n \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=\n");
-    script.push_str("  for candidate_name in ");
-    script.push_str(&musl_target_tool_program_candidates_shell_words("gcc"));
-    script.push_str("; do\n");
-    script.push_str("    if [ -x \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("/bin/$candidate_name\" ]; then ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=\"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("/bin/$candidate_name\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("  if [ -z \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ]; then printf '%s\\n' ");
-    script.push_str(&shell_quote(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_GCC_MISSING));
-    script.push_str(" >&2; exit ");
-    script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("  printf '%s\\n' \"using explicit Rust bootstrap source-root musl target toolchain: $");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("\"\n");
-    script.push_str("fi\n");
+    let _ = script.write_fmt(args);
+}
+
+struct TargetToolchainRootPreferenceSpec<'a> {
+    root_var: &'a str,
+    cc_var: &'a str,
+    candidates_expr: &'a str,
+    exit_code: i32,
+    log_label: &'a str,
+}
+
+fn push_target_toolchain_root_preference(script: &mut String, spec: &TargetToolchainRootPreferenceSpec<'_>) {
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{root}=${{{root_env}:-${{{source_root}:-}}}}\n",
+                "if [ -n \"${root}\" ]; then\n",
+                "  {cc}=\n",
+                "  for candidate_name in {candidates}; do\n",
+                "    if [ -x \"${root}/bin/$candidate_name\" ]; then {cc}=\"${root}/bin/$candidate_name\"; break; fi\n",
+                "  done\n",
+                "  if [ -z \"${cc}\" ]; then printf '%s\\n' {missing} >&2; exit {exit}; fi\n",
+                "  printf '%s\\n' \"using explicit {label}source-root musl target toolchain: ${root}\"\n",
+                "fi\n",
+            ),
+            root = spec.root_var,
+            root_env = FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR,
+            source_root = FIRST_STAGE_SOURCE_ROOT_VAR,
+            cc = spec.cc_var,
+            candidates = spec.candidates_expr,
+            missing = shell_quote(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_GCC_MISSING),
+            exit = spec.exit_code,
+            label = spec.log_label,
+        ),
+    );
+}
+
+struct TargetToolchainRootValidationSpec<'a> {
+    indent: &'a str,
+    root_var: &'a str,
+    required_tools: &'a str,
+    sysroot_var: &'a str,
+    exit_code: i32,
+}
+
+fn push_target_toolchain_root_validation(script: &mut String, spec: &TargetToolchainRootValidationSpec<'_>) {
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{i}if [ -n \"${root}\" ]; then\n",
+                "{i}  for target_required_tool in {tools}; do\n",
+                "{i}    if [ ! -x \"$target_required_tool\" ]; then printf '%s\\n' \"{incomplete}: $target_required_tool\" >&2; exit {exit}; fi\n",
+                "{i}  done\n",
+                "{i}  for target_required_file in \"${root}/${sysroot}/lib/libc.so\" \"${root}/${sysroot}/lib/libgcc_s.so.1\"; do\n",
+                "{i}    if [ ! -f \"$target_required_file\" ]; then printf '%s\\n' \"{incomplete}: $target_required_file\" >&2; exit {exit}; fi\n",
+                "{i}  done\n",
+                "{i}fi\n",
+            ),
+            i = spec.indent,
+            root = spec.root_var,
+            tools = spec.required_tools,
+            sysroot = spec.sysroot_var,
+            incomplete = FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE,
+            exit = spec.exit_code,
+        ),
+    );
+}
+
+fn push_rustc_source_target_toolchain_root_preference(script: &mut String) {
+    let candidates = musl_target_tool_program_candidates_shell_words("gcc");
+    push_target_toolchain_root_preference(script, &TargetToolchainRootPreferenceSpec {
+        root_var: FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR,
+        cc_var: RUSTC_SOURCE_TARGET_CC_VAR,
+        candidates_expr: &candidates,
+        exit_code: RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+        log_label: "Rust bootstrap ",
+    });
 }
 
 fn push_rustc_source_target_toolchain_root_validation(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("  if [ -n \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("    for target_required_tool in \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("\" \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("\" \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("\" \"$target_tool_dir/$target_tool_prefix-objcopy\"; do\n");
-    script.push_str("      if [ ! -x \"$target_required_tool\" ]; then printf '%s\\n' \"");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE);
-    script.push_str(": $target_required_tool\" >&2; exit ");
-    script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("    done\n");
-    script.push_str("    for target_required_file in \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib/libc.so\" \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib/libgcc_s.so.1\"; do\n");
-    script.push_str("      if [ ! -f \"$target_required_file\" ]; then printf '%s\\n' \"");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE);
-    script.push_str(": $target_required_file\" >&2; exit ");
-    script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("    done\n");
-    script.push_str("  fi\n");
+    let required_tools = format!(
+        "\"${RUSTC_SOURCE_TARGET_CXX_VAR}\" \"${RUSTC_SOURCE_TARGET_AR_VAR}\" \"${RUSTC_SOURCE_TARGET_RANLIB_VAR}\" \"$target_tool_dir/$target_tool_prefix-objcopy\""
+    );
+    push_target_toolchain_root_validation(script, &TargetToolchainRootValidationSpec {
+        indent: "  ",
+        root_var: FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR,
+        required_tools: &required_tools,
+        sysroot_var: "MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT",
+        exit_code: RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+    });
 }
 
 fn push_first_stage_target_toolchain_root_preference(script: &mut String) {
-    script.push_str("target_toolchain_root=${");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str(":-${");
-    script.push_str(FIRST_STAGE_SOURCE_ROOT_VAR);
-    script.push_str(":-}}\n");
-    script.push_str("if [ -n \"$target_toolchain_root\" ]; then\n");
-    script.push_str("  TARGET_CC_PROGRAM=\n");
-    script.push_str("  for candidate_name in $TARGET_CC_PROGRAM_CANDIDATES; do\n");
-    script.push_str("    if [ -x \"$target_toolchain_root/bin/$candidate_name\" ]; then TARGET_CC_PROGRAM=\"$target_toolchain_root/bin/$candidate_name\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("  if [ -z \"$TARGET_CC_PROGRAM\" ]; then printf '%s\\n' ");
-    script.push_str(&shell_quote(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_GCC_MISSING));
-    script.push_str(" >&2; exit ");
-    script.push_str(&FIRST_STAGE_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("  printf '%s\\n' \"using explicit source-root musl target toolchain: $target_toolchain_root\"\n");
-    script.push_str("fi\n");
+    push_target_toolchain_root_preference(script, &TargetToolchainRootPreferenceSpec {
+        root_var: "target_toolchain_root",
+        cc_var: "TARGET_CC_PROGRAM",
+        candidates_expr: "$TARGET_CC_PROGRAM_CANDIDATES",
+        exit_code: FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+        log_label: "",
+    });
 }
 
 fn push_first_stage_target_toolchain_root_validation(script: &mut String) {
-    script.push_str("if [ -n \"$target_toolchain_root\" ]; then\n");
-    script.push_str("  for target_required_tool in \"$target_tool_dir/$target_cxx_program\" \"$target_tool_dir/$target_ar_program\" \"$target_tool_dir/$target_ranlib_program\" \"$target_tool_dir/$target_objcopy_program\"; do\n");
-    script.push_str("    if [ ! -x \"$target_required_tool\" ]; then printf '%s\\n' \"");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE);
-    script.push_str(": $target_required_tool\" >&2; exit ");
-    script.push_str(&FIRST_STAGE_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("  done\n");
-    script.push_str("  for target_required_file in \"$target_toolchain_root/$TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib/libc.so\" \"$target_toolchain_root/$TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib/libgcc_s.so.1\"; do\n");
-    script.push_str("    if [ ! -f \"$target_required_file\" ]; then printf '%s\\n' \"");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE);
-    script.push_str(": $target_required_file\" >&2; exit ");
-    script.push_str(&FIRST_STAGE_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("  done\n");
-    script.push_str("fi\n");
+    push_target_toolchain_root_validation(script, &TargetToolchainRootValidationSpec {
+        indent: "",
+        root_var: "target_toolchain_root",
+        required_tools: "\"$target_tool_dir/$target_cxx_program\" \"$target_tool_dir/$target_ar_program\" \"$target_tool_dir/$target_ranlib_program\" \"$target_tool_dir/$target_objcopy_program\"",
+        sysroot_var: "TARGET_MUSL_SOURCE_ROOT_SYSROOT",
+        exit_code: FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+    });
 }
 
 fn push_rustc_source_build_tool_discovery(
@@ -2990,247 +3013,328 @@ fn push_rustc_source_explicit_target_compiler(script: &mut String) {
 }
 
 fn push_rustc_source_make_and_cmake_discovery(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("MAKE_PROGRAM=${MAKE_PROGRAM:-");
-    script.push_str(FIRST_STAGE_MAKE_PROGRAM);
-    script.push_str("}\n");
-    script.push_str("make_path=$(command -v \"$MAKE_PROGRAM\" 2>/dev/null || true)\n");
-    script.push_str("if [ -z \"$make_path\" ]; then\n");
-    script.push_str("  for candidate in ");
-    script.push_str(FIRST_STAGE_MAKE_FALLBACK_GLOB);
-    script.push_str("; do\n");
-    script.push_str("    if [ -x \"$candidate\" ]; then make_path=\"$candidate\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("fi\n");
-    script.push_str("if [ -n \"$make_path\" ]; then\n");
-    script.push_str("  MAKE_PROGRAM=\"$make_path\"\n");
-    script.push_str("  make_dir=${make_path%/*}\n");
-    script.push_str("  PATH=\"$make_dir:$PATH\"\n");
-    script.push_str("  export MAKE_PROGRAM PATH\n");
-    script.push_str("  printf '%s\\n' \"using Rust bootstrap make: $make_path\"\n");
-    script.push_str("else\n");
-    script.push_str("  printf '%s\\n' 'Rust bootstrap make was not found in PATH or fallback store paths' >&2\n");
-    script.push_str("fi\n");
-    script.push_str("CMAKE_PROGRAM=${CMAKE_PROGRAM:-");
-    script.push_str(FIRST_STAGE_CMAKE_PROGRAM);
-    script.push_str("}\n");
-    script.push_str("cmake_path=$(command -v \"$CMAKE_PROGRAM\" 2>/dev/null || true)\n");
-    script.push_str("if [ -z \"$cmake_path\" ]; then\n");
-    script.push_str("  for candidate in ");
-    script.push_str(FIRST_STAGE_CMAKE_FALLBACK_GLOB);
-    script.push_str("; do\n");
-    script.push_str("    if [ -x \"$candidate\" ]; then cmake_path=\"$candidate\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("fi\n");
-    script.push_str("if [ -n \"$cmake_path\" ]; then\n");
-    script.push_str("  CMAKE_PROGRAM=\"$cmake_path\"\n");
-    script.push_str("  cmake_dir=${cmake_path%/*}\n");
-    script.push_str("  PATH=\"$cmake_dir:$PATH\"\n");
-    script.push_str("  export CMAKE_PROGRAM PATH\n");
-    script.push_str("  printf '%s\\n' \"using Rust bootstrap cmake: $cmake_path\"\n");
-    script.push_str("else\n");
-    script.push_str("  printf '%s\\n' 'Rust bootstrap cmake was not found in PATH or fallback store paths' >&2\n");
-    script.push_str("fi\n");
+    for (env_var, default_program, path_var, dir_var, fallback_glob, label) in [
+        (
+            "MAKE_PROGRAM",
+            FIRST_STAGE_MAKE_PROGRAM,
+            "make_path",
+            "make_dir",
+            FIRST_STAGE_MAKE_FALLBACK_GLOB,
+            "make",
+        ),
+        (
+            "CMAKE_PROGRAM",
+            FIRST_STAGE_CMAKE_PROGRAM,
+            "cmake_path",
+            "cmake_dir",
+            FIRST_STAGE_CMAKE_FALLBACK_GLOB,
+            "cmake",
+        ),
+    ] {
+        push_fmt(
+            script,
+            format_args!(
+                concat!(
+                    "{env}=${{{env}:-{default}}}\n",
+                    "{path}=$(command -v \"${env}\" 2>/dev/null || true)\n",
+                    "if [ -z \"${path}\" ]; then\n",
+                    "  for candidate in {glob}; do\n",
+                    "    if [ -x \"$candidate\" ]; then {path}=\"$candidate\"; break; fi\n",
+                    "  done\n",
+                    "fi\n",
+                    "if [ -n \"${path}\" ]; then\n",
+                    "  {env}=\"${path}\"\n",
+                    "  {dir}=${{{path}%/*}}\n",
+                    "  PATH=\"${dir}:$PATH\"\n",
+                    "  export {env} PATH\n",
+                    "  printf '%s\\n' \"using Rust bootstrap {label}: ${path}\"\n",
+                    "else\n",
+                    "  printf '%s\\n' 'Rust bootstrap {label} was not found in PATH or fallback store paths' >&2\n",
+                    "fi\n",
+                ),
+                env = env_var,
+                default = default_program,
+                path = path_var,
+                dir = dir_var,
+                glob = fallback_glob,
+                label = label,
+            ),
+        );
+    }
 }
 
 fn push_rustc_source_target_compiler_discovery(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=${");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str(":-}\n");
-    script.push_str("MANTLE_TARGET_MUSL_MACHINE_ALIASES=");
-    script.push_str(&shell_quote(&musl_target_machine_aliases_shell_words()));
-    script.push('\n');
-    script.push_str("MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT=");
-    script.push_str(&shell_quote(FIRST_STAGE_SOURCE_ROOT_MUSL_PREFIX));
-    script.push('\n');
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{cc}=${{{cc}:-}}\n",
+                "MANTLE_TARGET_MUSL_MACHINE_ALIASES={aliases}\n",
+                "MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT={sysroot}\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            aliases = shell_quote(&musl_target_machine_aliases_shell_words()),
+            sysroot = shell_quote(FIRST_STAGE_SOURCE_ROOT_MUSL_PREFIX),
+        ),
+    );
     push_rustc_source_target_toolchain_root_preference(script);
-    script.push_str("if [ -z \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  for candidate_name in ");
-    script.push_str(&musl_target_tool_program_candidates_shell_words("gcc"));
-    script.push_str("; do\n");
-    script.push_str("    if command -v \"$candidate_name\" >/dev/null 2>&1; then ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=\"$(command -v \"$candidate_name\")\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("fi\n");
-    script.push_str("if [ -z \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  for candidate in ");
-    script.push_str(FIRST_STAGE_TARGET_MUSL_GCC_FALLBACK_GLOB);
-    script.push_str("; do\n");
-    script.push_str("    if [ -x \"$candidate\" ]; then ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=\"$candidate\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("fi\n");
-    script.push_str("if [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  target_tool_dir=${");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("%/*}\n");
-    script.push_str("  target_cc_basename=${");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("##*/}\n");
-    script.push_str("  target_cc_machine=$(\"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" -dumpmachine 2>/dev/null || true)\n");
-    script.push_str("  case \" $MANTLE_TARGET_MUSL_MACHINE_ALIASES \" in *\" $target_cc_machine \"*) ;; *) printf '%s\\n' \"Rust bootstrap target gcc machine expected one of: $MANTLE_TARGET_MUSL_MACHINE_ALIASES; got $target_cc_machine\" >&2; if [ -n \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("\" ]; then exit ");
-    script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; else ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=; fi ;; esac\n");
-    script.push_str("fi\n");
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "if [ -z \"${cc}\" ]; then\n",
+                "  for candidate_name in {candidates}; do\n",
+                "    if command -v \"$candidate_name\" >/dev/null 2>&1; then {cc}=\"$(command -v \"$candidate_name\")\"; break; fi\n",
+                "  done\n",
+                "fi\n",
+                "if [ -z \"${cc}\" ]; then\n",
+                "  for candidate in {glob}; do\n",
+                "    if [ -x \"$candidate\" ]; then {cc}=\"$candidate\"; break; fi\n",
+                "  done\n",
+                "fi\n",
+                "if [ -n \"${cc}\" ]; then\n",
+                "  target_tool_dir=${{{cc}%/*}}\n",
+                "  target_cc_basename=${{{cc}##*/}}\n",
+                "  target_cc_machine=$(\"${cc}\" -dumpmachine 2>/dev/null || true)\n",
+                "  case \" $MANTLE_TARGET_MUSL_MACHINE_ALIASES \" in *\" $target_cc_machine \"*) ;; *) printf '%s\\n' \"Rust bootstrap target gcc machine expected one of: $MANTLE_TARGET_MUSL_MACHINE_ALIASES; got $target_cc_machine\" >&2; if [ -n \"${root_env}\" ]; then exit {exit}; else {cc}=; fi ;; esac\n",
+                "fi\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            candidates = musl_target_tool_program_candidates_shell_words("gcc"),
+            glob = FIRST_STAGE_TARGET_MUSL_GCC_FALLBACK_GLOB,
+            root_env = FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR,
+            exit = RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+        ),
+    );
 }
 
 fn push_rustc_source_target_tool_prefix(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("if [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  case \"$target_cc_basename\" in *-gcc) target_tool_prefix=${target_cc_basename%-gcc} ;; *) target_tool_prefix= ;; esac\n");
-    script.push_str("  if [ -z \"$target_tool_prefix\" ]; then if [ -n \"$");
-    script.push_str(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR);
-    script.push_str("\" ]; then printf '%s\\n' ");
-    script.push_str(&shell_quote(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE));
-    script.push_str(" >&2; exit ");
-    script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; else ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=; fi; fi\n");
-    script.push_str("fi\n");
-    script.push_str("if [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  ");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("=\"$target_tool_dir/$target_tool_prefix-g++\"\n");
-    script.push_str("  ");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("=\"$target_tool_dir/$target_tool_prefix-ar\"\n");
-    script.push_str("  ");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("=\"$target_tool_dir/$target_tool_prefix-ranlib\"\n");
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "if [ -n \"${cc}\" ]; then\n",
+                "  case \"$target_cc_basename\" in *-gcc) target_tool_prefix=${{target_cc_basename%-gcc}} ;; *) target_tool_prefix= ;; esac\n",
+                "  if [ -z \"$target_tool_prefix\" ]; then if [ -n \"${root_env}\" ]; then printf '%s\\n' {incomplete} >&2; exit {exit}; else {cc}=; fi; fi\n",
+                "fi\n",
+                "if [ -n \"${cc}\" ]; then\n",
+                "  {cxx}=\"$target_tool_dir/$target_tool_prefix-g++\"\n",
+                "  {ar}=\"$target_tool_dir/$target_tool_prefix-ar\"\n",
+                "  {ranlib}=\"$target_tool_dir/$target_tool_prefix-ranlib\"\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            root_env = FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_VAR,
+            incomplete = shell_quote(FIRST_STAGE_TARGET_TOOLCHAIN_ROOT_INCOMPLETE),
+            exit = RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+            cxx = RUSTC_SOURCE_TARGET_CXX_VAR,
+            ar = RUSTC_SOURCE_TARGET_AR_VAR,
+            ranlib = RUSTC_SOURCE_TARGET_RANLIB_VAR,
+        ),
+    );
     push_rustc_source_target_toolchain_root_validation(script);
 }
 
 fn push_rustc_source_target_runtime_config(script: &mut String, allow_nix_host_fallback: bool) {
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "  target_wrapper_root=${{target_tool_dir%/*}}\n",
+                "  {musl}=\n",
+                "  if [ -f \"$target_wrapper_root/{support}/{orig_libc}\" ]; then\n",
+                "    IFS= read -r {musl} < \"$target_wrapper_root/{support}/{orig_libc}\" || true\n",
+                "  fi\n",
+                "  if [ -z \"${musl}\" ] && [ -f \"$target_wrapper_root/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib/libc.a\" ]; then\n",
+                "    {musl}=\"$target_wrapper_root/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT\"\n",
+                "  fi\n",
+                "  if [ -x \"${cxx}\" ] && [ -x \"${ar}\" ] && [ -x \"${ranlib}\" ] && [ -n \"${musl}\" ] && [ -f \"${musl}/lib/libc.a\" ] && [ -f \"${musl}/lib/crt1.o\" ] && [ -f \"${musl}/lib/rcrt1.o\" ]; then\n",
+            ),
+            musl = RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR,
+            support = FIRST_STAGE_TARGET_NIX_SUPPORT_DIR,
+            orig_libc = FIRST_STAGE_TARGET_NIX_ORIG_LIBC_FILE,
+            cxx = RUSTC_SOURCE_TARGET_CXX_VAR,
+            ar = RUSTC_SOURCE_TARGET_AR_VAR,
+            ranlib = RUSTC_SOURCE_TARGET_RANLIB_VAR,
+        ),
+    );
+    push_rustc_source_target_linker_wrapper(script);
+    script.push_str(concat!(
+        "    if [ \"$MANTLE_HOST_TRIPLE\" = \"$MANTLE_TARGET_TRIPLE\" ]; then\n",
+        "      PATH=\"$target_alias_dir:$target_tool_dir:$PATH\"\n",
+        "    else\n",
+        "      host_cc_path=$(command -v cc 2>/dev/null || true)\n",
+        "      host_cc_machine=\n",
+        "      if [ -n \"$host_cc_path\" ]; then host_cc_machine=$(\"$host_cc_path\" -dumpmachine 2>/dev/null || true); fi\n",
+        "      case \"$host_cc_machine\" in \"$MANTLE_HOST_TRIPLE\"|x86_64-linux-gnu) ;; *) host_cc_path= ;; esac\n",
+    ));
+    if allow_nix_host_fallback {
+        script.push_str(concat!(
+            "      if [ -z \"$host_cc_path\" ]; then\n",
+            "        for candidate in /nix/store/*-bootstrap-stage*-gcc-wrapper-*/bin/cc /nix/store/*-gcc-wrapper-*/bin/cc; do\n",
+            "          if [ ! -x \"$candidate\" ]; then continue; fi\n",
+            "          host_cc_machine=$(\"$candidate\" -dumpmachine 2>/dev/null || true)\n",
+            "          case \"$host_cc_machine\" in \"$MANTLE_HOST_TRIPLE\"|x86_64-linux-gnu) host_cc_path=\"$candidate\"; break ;; esac\n",
+            "        done\n",
+            "      fi\n",
+        ));
+    }
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "      if [ -z \"$host_cc_path\" ]; then printf '%s\\n' 'GNU host cc is required for Rust bootstrap host builds' >&2; exit 3; fi\n",
+                "      host_cc_dir=${{host_cc_path%/*}}\n",
+                "      PATH=\"$host_cc_dir:$target_tool_dir:$PATH\"\n",
+                "      if [ \"$(cc -dumpmachine 2>/dev/null || true)\" != \"$host_cc_machine\" ]; then printf '%s\\n' 'Rust bootstrap host PATH did not select the verified GNU cc' >&2; exit 3; fi\n",
+                "      printf '%s\\n' \"using Rust bootstrap host compiler: $host_cc_path ($host_cc_machine)\"\n",
+                "    fi\n",
+                "    export {cc} {cxx} {ar} {ranlib} {musl} PATH\n",
+                "    printf '%s\\n' \"using Rust bootstrap target linker wrapper: $target_alias_dir/cc -> $target_cc_path; runtime CRT/unwind dir: $target_runtime_dir\"\n",
+                "  else\n",
+                "    printf '%s\\n' \"Rust bootstrap target tool directory is incomplete: $target_tool_dir\" >&2\n",
+                "    {cc}=\n",
+                "  fi\n",
+                "else\n",
+                "  printf '%s\\n' 'Rust bootstrap target musl compiler was not found in PATH or fallback store paths' >&2\n",
+                "fi\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            cxx = RUSTC_SOURCE_TARGET_CXX_VAR,
+            ar = RUSTC_SOURCE_TARGET_AR_VAR,
+            ranlib = RUSTC_SOURCE_TARGET_RANLIB_VAR,
+            musl = RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR,
+        ),
+    );
+}
+
+fn push_target_libgcc_shared_copy(
+    script: &mut String,
+    indent: &str,
+    musl_lib_dir: &str,
+    sysroot_var: &str,
+    copy_cmd: &str,
+) {
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{i}for target_libgcc_shared_name in {shared} {versioned}; do\n",
+                "{i}  for target_libgcc_shared_dir in {musl_lib} \"$target_orig_cc_root/${sysroot}/lib\" \"$target_gcc_crt_dir\"; do\n",
+                "{i}    if [ -f \"$target_libgcc_shared_dir/$target_libgcc_shared_name\" ]; then {cp} \"$target_libgcc_shared_dir/$target_libgcc_shared_name\" \"$target_runtime_dir/$target_libgcc_shared_name\"; break; fi\n",
+                "{i}  done\n",
+                "{i}done\n",
+            ),
+            i = indent,
+            shared = FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT,
+            versioned = FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT,
+            musl_lib = musl_lib_dir,
+            sysroot = sysroot_var,
+            cp = copy_cmd,
+        ),
+    );
+}
+
+struct TargetCrtStagingSpec<'a> {
+    indent: &'a str,
+    copy_cmd: &'a str,
+    musl_lib_prefix: &'a str,
+    pre_objcopy_check: Option<&'a str>,
+}
+
+fn push_target_crt_and_unwind_staging(script: &mut String, spec: &TargetCrtStagingSpec<'_>) {
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{i}mkdir -p \"$target_alias_dir\" \"$target_runtime_dir\"\n",
+                "{i}for crt_name in crt1.o {pie_crt} rcrt1.o crti.o crtn.o; do rm -f \"$target_runtime_dir/$crt_name\"; {cp} \"{musl_lib}/$crt_name\" \"$target_runtime_dir/$crt_name\"; done\n",
+                "{i}for crt_name in crtbeginS.o crtendS.o; do rm -f \"$target_runtime_dir/$crt_name\"; {cp} \"$target_gcc_crt_dir/$crt_name\" \"$target_runtime_dir/$crt_name\"; done\n",
+            ),
+            i = spec.indent,
+            pie_crt = FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT,
+            cp = spec.copy_cmd,
+            musl_lib = spec.musl_lib_prefix,
+        ),
+    );
+    if let Some(check) = spec.pre_objcopy_check {
+        script.push_str(check);
+    }
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{i}target_crtbegin_no_frame_init=\"$target_runtime_dir/crtbeginS.o.no-frame-init\"\n",
+                "{i}rm -f \"$target_crtbegin_no_frame_init\"\n",
+                "{i}\"$target_tool_dir/$target_objcopy_program\" --remove-section .init_array --remove-section .rela.init_array --remove-section .fini_array --remove-section .rela.fini_array \"$target_runtime_dir/crtbeginS.o\" \"$target_crtbegin_no_frame_init\"\n",
+                "{i}rm -f \"$target_runtime_dir/crtbeginS.o\"\n",
+                "{i}{cp} \"$target_crtbegin_no_frame_init\" \"$target_runtime_dir/crtbeginS.o\"\n",
+                "{i}rm -f \"$target_crtbegin_no_frame_init\"\n",
+                "{i}target_unwind_archive=\"$target_gcc_crt_dir/libgcc_eh.a\"\n",
+                "{i}if [ ! -f \"$target_unwind_archive\" ]; then target_unwind_archive=\"$target_gcc_crt_dir/libgcc.a\"; fi\n",
+                "{i}rm -f \"$target_runtime_dir/libunwind.a\"; {cp} \"$target_unwind_archive\" \"$target_runtime_dir/libunwind.a\"\n",
+            ),
+            i = spec.indent,
+            cp = spec.copy_cmd,
+        ),
+    );
+}
+
+fn push_printf_script_file(script: &mut String, indent: &str, target_expr: &str, shebang_expr: &str, lines: &[&str]) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str("  target_wrapper_root=${target_tool_dir%/*}\n");
-    script.push_str("  ");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("=\n");
-    script.push_str("  if [ -f \"$target_wrapper_root/");
-    script.push_str(FIRST_STAGE_TARGET_NIX_SUPPORT_DIR);
-    script.push('/');
-    script.push_str(FIRST_STAGE_TARGET_NIX_ORIG_LIBC_FILE);
-    script.push_str("\" ]; then\n");
-    script.push_str("    IFS= read -r ");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str(" < \"$target_wrapper_root/");
-    script.push_str(FIRST_STAGE_TARGET_NIX_SUPPORT_DIR);
-    script.push('/');
-    script.push_str(FIRST_STAGE_TARGET_NIX_ORIG_LIBC_FILE);
-    script.push_str("\" || true\n");
-    script.push_str("  fi\n");
-    script.push_str("  if [ -z \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script
-        .push_str("\" ] && [ -f \"$target_wrapper_root/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib/libc.a\" ]; then\n");
-    script.push_str("    ");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("=\"$target_wrapper_root/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT\"\n");
-    script.push_str("  fi\n");
-    script.push_str("  if [ -x \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("\" ] && [ -x \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("\" ] && [ -x \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("\" ] && [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("\" ] && [ -f \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("/lib/libc.a\" ] && [ -f \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("/lib/crt1.o\" ] && [ -f \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("/lib/rcrt1.o\" ]; then\n");
-    push_rustc_source_target_linker_wrapper(script);
-    script.push_str("    if [ \"$MANTLE_HOST_TRIPLE\" = \"$MANTLE_TARGET_TRIPLE\" ]; then\n");
-    script.push_str("      PATH=\"$target_alias_dir:$target_tool_dir:$PATH\"\n");
-    script.push_str("    else\n");
-    script.push_str("      host_cc_path=$(command -v cc 2>/dev/null || true)\n");
-    script.push_str("      host_cc_machine=\n");
-    script.push_str("      if [ -n \"$host_cc_path\" ]; then host_cc_machine=$(\"$host_cc_path\" -dumpmachine 2>/dev/null || true); fi\n");
-    script.push_str(
-        "      case \"$host_cc_machine\" in \"$MANTLE_HOST_TRIPLE\"|x86_64-linux-gnu) ;; *) host_cc_path= ;; esac\n",
-    );
-    if allow_nix_host_fallback {
-        script.push_str("      if [ -z \"$host_cc_path\" ]; then\n");
-        script.push_str("        for candidate in /nix/store/*-bootstrap-stage*-gcc-wrapper-*/bin/cc /nix/store/*-gcc-wrapper-*/bin/cc; do\n");
-        script.push_str("          if [ ! -x \"$candidate\" ]; then continue; fi\n");
-        script.push_str("          host_cc_machine=$(\"$candidate\" -dumpmachine 2>/dev/null || true)\n");
-        script.push_str("          case \"$host_cc_machine\" in \"$MANTLE_HOST_TRIPLE\"|x86_64-linux-gnu) host_cc_path=\"$candidate\"; break ;; esac\n");
-        script.push_str("        done\n");
-        script.push_str("      fi\n");
+    push_fmt(script, format_args!("{indent}printf '%s\\n' {shebang_expr} > {target_expr}\n"));
+    for line in lines {
+        push_fmt(script, format_args!("{indent}printf '%s\\n' {line} >> {target_expr}\n"));
     }
-    script.push_str("      if [ -z \"$host_cc_path\" ]; then printf '%s\\n' 'GNU host cc is required for Rust bootstrap host builds' >&2; exit 3; fi\n");
-    script.push_str("      host_cc_dir=${host_cc_path%/*}\n");
-    script.push_str("      PATH=\"$host_cc_dir:$target_tool_dir:$PATH\"\n");
-    script.push_str("      if [ \"$(cc -dumpmachine 2>/dev/null || true)\" != \"$host_cc_machine\" ]; then printf '%s\\n' 'Rust bootstrap host PATH did not select the verified GNU cc' >&2; exit 3; fi\n");
-    script.push_str("      printf '%s\\n' \"using Rust bootstrap host compiler: $host_cc_path ($host_cc_machine)\"\n");
-    script.push_str("    fi\n");
-    script.push_str("    export ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push(' ');
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push(' ');
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push(' ');
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push(' ');
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str(" PATH\n");
-    script.push_str("    printf '%s\\n' \"using Rust bootstrap target linker wrapper: $target_alias_dir/cc -> $target_cc_path; runtime CRT/unwind dir: $target_runtime_dir\"\n");
-    script.push_str("  else\n");
-    script
-        .push_str("    printf '%s\\n' \"Rust bootstrap target tool directory is incomplete: $target_tool_dir\" >&2\n");
-    script.push_str("    ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=\n");
-    script.push_str("  fi\n");
-    script.push_str("else\n");
-    script.push_str(
-        "  printf '%s\\n' 'Rust bootstrap target musl compiler was not found in PATH or fallback store paths' >&2\n",
+    push_fmt(script, format_args!("{indent}chmod +x {target_expr}\n"));
+}
+
+fn push_target_cc_wrapper(
+    script: &mut String,
+    indent: &str,
+    shebang_expr: &str,
+    arg_scan_lines: &[&str],
+    static_remap_lines: &[&str],
+    link_phase_lines: &[&str],
+) {
+    let crt_remap_line = format!(
+        "'    crt1.o|*/crt1.o|{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|*/{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|crti.o|*/crti.o|crtn.o|*/crtn.o|crtbeginS.o|*/crtbeginS.o|crtendS.o|*/crtendS.o) mapped_arg=\"$target_runtime_dir/${{arg##*/}}\" ;;'"
     );
-    script.push_str("fi\n");
+    let exec_line = format!(
+        "'exec \"$target_cc_path\" -D{FIRST_STAGE_TARGET_LARGEFILE64_FEATURE_DEFINE} {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -B\"$target_runtime_dir/\" -L\"$target_runtime_dir\" \"$@\"'"
+    );
+    let mut lines: Vec<&str> =
+        Vec::with_capacity(arg_scan_lines.len() + static_remap_lines.len() + link_phase_lines.len() + 16);
+    lines.extend_from_slice(&[
+        "'set -eu'",
+        "\"target_cc_path=\\\"\\${MANTLE_TARGET_CC_PATH:-$target_cc_path}\\\"\"",
+        "\"target_runtime_dir=\\\"$target_runtime_dir\\\"\"",
+    ]);
+    lines.extend_from_slice(arg_scan_lines);
+    lines.extend_from_slice(&[
+        "'mapped_args_set=false'",
+        "'for arg in \"$@\"; do'",
+        "'  case \"$arg\" in'",
+        "'    rcrt1.o|*/rcrt1.o) mapped_arg=\"$target_runtime_dir/crt1.o\" ;;'",
+        &crt_remap_line,
+    ]);
+    lines.extend_from_slice(static_remap_lines);
+    lines.extend_from_slice(&[
+        "'    -static-pie) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"-static\"; fi ;;'",
+        "'    *) mapped_arg=\"$arg\" ;;'",
+        "'  esac'",
+        "'  if [ \"$mapped_args_set\" = false ]; then set -- \"$mapped_arg\"; mapped_args_set=true; else set -- \"$@\" \"$mapped_arg\"; fi'",
+        "'done'",
+        "'if [ \"$mapped_args_set\" = false ]; then set --; fi'",
+    ]);
+    lines.extend_from_slice(link_phase_lines);
+    lines.push(&exec_line);
+    push_printf_script_file(script, indent, "\"$target_alias_dir/cc\"", shebang_expr, &lines);
 }
 
 fn push_rustc_source_target_libgcc_shared_copy(script: &mut String) {
-    script.push_str(&format!(
-        "    for target_libgcc_shared_name in {FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT} {FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT}; do\n"
-    ));
-    script.push_str("      for target_libgcc_shared_dir in ");
-    script.push_str("\"${");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("}/lib\" ");
-    script.push_str("\"$target_orig_cc_root/$MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib\" ");
-    script.push_str("\"$target_gcc_crt_dir\"; do\n");
-    script.push_str("        if [ -f \"$target_libgcc_shared_dir/$target_libgcc_shared_name\" ]; then cp \"$target_libgcc_shared_dir/$target_libgcc_shared_name\" \"$target_runtime_dir/$target_libgcc_shared_name\"; break; fi\n");
-    script.push_str("      done\n");
-    script.push_str("    done\n");
+    let musl_lib_dir = format!("\"${{{RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}}}/lib\"");
+    push_target_libgcc_shared_copy(script, "    ", &musl_lib_dir, "MANTLE_TARGET_MUSL_SOURCE_ROOT_SYSROOT", "cp");
 }
 
 fn push_rustc_source_target_linker_wrapper(script: &mut String) {
@@ -3242,237 +3346,195 @@ fn push_rustc_source_target_linker_wrapper(script: &mut String) {
 }
 
 fn push_rustc_source_target_linker_runtime(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("    target_cc_path=\"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\"\n");
-    script.push_str("    target_cxx_path=\"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("\"\n");
-    script.push_str("    target_ar_path=\"$");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("\"\n");
-    script.push_str("    target_ranlib_path=\"$");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("\"\n");
-    script.push_str("    target_objcopy_program=$target_tool_prefix-objcopy\n");
-    script.push_str("    target_orig_cc_root=\"$target_wrapper_root\"\n");
-    script.push_str("    if [ -f \"$target_wrapper_root/");
-    script.push_str(FIRST_STAGE_TARGET_NIX_SUPPORT_DIR);
-    script.push('/');
-    script.push_str(FIRST_STAGE_TARGET_NIX_ORIG_CC_FILE);
-    script.push_str("\" ]; then\n");
-    script.push_str("      IFS= read -r target_orig_cc_root < \"$target_wrapper_root/");
-    script.push_str(FIRST_STAGE_TARGET_NIX_SUPPORT_DIR);
-    script.push('/');
-    script.push_str(FIRST_STAGE_TARGET_NIX_ORIG_CC_FILE);
-    script.push_str("\" || true\n");
-    script.push_str("    fi\n");
-    script.push_str("    target_gcc_crt_machine=$target_cc_machine\n");
-    script.push_str("    target_gcc_version=$(\"$target_cc_path\" -dumpfullversion 2>/dev/null || \"$target_cc_path\" -dumpversion 2>/dev/null || true)\n");
-    script.push_str(
-        "    target_gcc_crt_dir=\"$target_orig_cc_root/lib/gcc/$target_gcc_crt_machine/$target_gcc_version\"\n",
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "    target_cc_path=\"${cc}\"\n",
+                "    target_cxx_path=\"${cxx}\"\n",
+                "    target_ar_path=\"${ar}\"\n",
+                "    target_ranlib_path=\"${ranlib}\"\n",
+                "    target_objcopy_program=$target_tool_prefix-objcopy\n",
+                "    target_orig_cc_root=\"$target_wrapper_root\"\n",
+                "    if [ -f \"$target_wrapper_root/{support}/{orig_cc}\" ]; then\n",
+                "      IFS= read -r target_orig_cc_root < \"$target_wrapper_root/{support}/{orig_cc}\" || true\n",
+                "    fi\n",
+                "    target_gcc_crt_machine=$target_cc_machine\n",
+                "    target_gcc_version=$(\"$target_cc_path\" -dumpfullversion 2>/dev/null || \"$target_cc_path\" -dumpversion 2>/dev/null || true)\n",
+                "    target_gcc_crt_dir=\"$target_orig_cc_root/lib/gcc/$target_gcc_crt_machine/$target_gcc_version\"\n",
+                "    if [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ]; then for candidate_dir in \"$target_orig_cc_root\"/lib/gcc/\"$target_gcc_crt_machine\"/*; do if [ -f \"$candidate_dir/crtbeginS.o\" ]; then target_gcc_crt_dir=\"$candidate_dir\"; break; fi; done; fi\n",
+                "    if [ ! -f \"${musl}/lib/crt1.o\" ] || [ ! -f \"${musl}/lib/{pie_crt}\" ] || [ ! -f \"${musl}/lib/rcrt1.o\" ] || [ ! -f \"${musl}/lib/crti.o\" ] || [ ! -f \"${musl}/lib/crtn.o\" ] || [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ] || [ ! -f \"$target_gcc_crt_dir/crtendS.o\" ] || [ ! -f \"$target_gcc_crt_dir/libgcc.a\" ] || [ ! -x \"$target_tool_dir/$target_objcopy_program\" ]; then printf '%s\\n' 'Rust bootstrap target toolchain does not expose musl/gcc CRT, unwinder, and objcopy objects' >&2; exit {exit}; fi\n",
+                "    target_alias_dir=\"$MANTLE_BUILD_DIR/{alias_dir}\"\n",
+                "    target_runtime_dir=\"$MANTLE_BUILD_DIR/{runtime_dir}\"\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            cxx = RUSTC_SOURCE_TARGET_CXX_VAR,
+            ar = RUSTC_SOURCE_TARGET_AR_VAR,
+            ranlib = RUSTC_SOURCE_TARGET_RANLIB_VAR,
+            support = FIRST_STAGE_TARGET_NIX_SUPPORT_DIR,
+            orig_cc = FIRST_STAGE_TARGET_NIX_ORIG_CC_FILE,
+            musl = RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR,
+            pie_crt = FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT,
+            exit = RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+            alias_dir = RUSTC_SOURCE_TARGET_LINKER_ALIAS_DIR,
+            runtime_dir = RUSTC_SOURCE_TARGET_LINKER_RUNTIME_DIR,
+        ),
     );
-    script.push_str("    if [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ]; then for candidate_dir in \"$target_orig_cc_root\"/lib/gcc/\"$target_gcc_crt_machine\"/*; do if [ -f \"$candidate_dir/crtbeginS.o\" ]; then target_gcc_crt_dir=\"$candidate_dir\"; break; fi; done; fi\n");
-    script.push_str(&format!(
-        "    if [ ! -f \"${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib/crt1.o\" ] || [ ! -f \"${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib/{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}\" ] || [ ! -f \"${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib/rcrt1.o\" ] || [ ! -f \"${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib/crti.o\" ] || [ ! -f \"${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib/crtn.o\" ] || [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ] || [ ! -f \"$target_gcc_crt_dir/crtendS.o\" ] || [ ! -f \"$target_gcc_crt_dir/libgcc.a\" ] || [ ! -x \"$target_tool_dir/$target_objcopy_program\" ]; then printf '%s\\n' 'Rust bootstrap target toolchain does not expose musl/gcc CRT, unwinder, and objcopy objects' >&2; exit {RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str(&format!("    target_alias_dir=\"$MANTLE_BUILD_DIR/{RUSTC_SOURCE_TARGET_LINKER_ALIAS_DIR}\"\n"));
-    script
-        .push_str(&format!("    target_runtime_dir=\"$MANTLE_BUILD_DIR/{RUSTC_SOURCE_TARGET_LINKER_RUNTIME_DIR}\"\n"));
-    script.push_str("    mkdir -p \"$target_alias_dir\" \"$target_runtime_dir\"\n");
-    script.push_str(&format!(
-        "    for crt_name in crt1.o {FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT} rcrt1.o crti.o crtn.o; do rm -f \"$target_runtime_dir/$crt_name\"; cp \"${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib/$crt_name\" \"$target_runtime_dir/$crt_name\"; done\n"
-    ));
-    script.push_str("    for crt_name in crtbeginS.o crtendS.o; do rm -f \"$target_runtime_dir/$crt_name\"; cp \"$target_gcc_crt_dir/$crt_name\" \"$target_runtime_dir/$crt_name\"; done\n");
-    script.push_str("    target_crtbegin_no_frame_init=\"$target_runtime_dir/crtbeginS.o.no-frame-init\"\n");
-    script.push_str("    rm -f \"$target_crtbegin_no_frame_init\"\n");
-    script.push_str("    \"$target_tool_dir/$target_objcopy_program\" --remove-section .init_array --remove-section .rela.init_array --remove-section .fini_array --remove-section .rela.fini_array \"$target_runtime_dir/crtbeginS.o\" \"$target_crtbegin_no_frame_init\"\n");
-    script.push_str("    rm -f \"$target_runtime_dir/crtbeginS.o\"\n");
-    script.push_str("    cp \"$target_crtbegin_no_frame_init\" \"$target_runtime_dir/crtbeginS.o\"\n");
-    script.push_str("    rm -f \"$target_crtbegin_no_frame_init\"\n");
-    script.push_str("    target_unwind_archive=\"$target_gcc_crt_dir/libgcc_eh.a\"\n");
-    script.push_str(
-        "    if [ ! -f \"$target_unwind_archive\" ]; then target_unwind_archive=\"$target_gcc_crt_dir/libgcc.a\"; fi\n",
+    let musl_lib = format!("${RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}/lib");
+    push_target_crt_and_unwind_staging(script, &TargetCrtStagingSpec {
+        indent: "    ",
+        copy_cmd: "cp",
+        musl_lib_prefix: &musl_lib,
+        pre_objcopy_check: None,
+    });
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "    if [ ! -f \"${{{musl}}}/lib/{libc_so}\" ]; then printf '%s\\n' 'Rust bootstrap target musl libc.so missing for dynamic compiler host links' >&2; exit {exit}; fi\n",
+                "    rm -f \"$target_runtime_dir/{libc_so}\"; cp \"${{{musl}}}/lib/{libc_so}\" \"$target_runtime_dir/{libc_so}\"\n",
+                "    rm -f \"$target_runtime_dir/libgcc.a\"; cp \"$target_gcc_crt_dir/libgcc.a\" \"$target_runtime_dir/libgcc.a\"\n",
+                "    rm -f \"$target_runtime_dir/{libgcc_so}\" \"$target_runtime_dir/{libgcc_so1}\"\n",
+            ),
+            musl = RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR,
+            libc_so = FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT,
+            exit = RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+            libgcc_so = FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT,
+            libgcc_so1 = FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT,
+        ),
     );
-    script.push_str("    rm -f \"$target_runtime_dir/libunwind.a\"; cp \"$target_unwind_archive\" \"$target_runtime_dir/libunwind.a\"\n");
-    script.push_str(&format!(
-        "    if [ ! -f \"${{{RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}}}/lib/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" ]; then printf '%s\\n' 'Rust bootstrap target musl libc.so missing for dynamic compiler host links' >&2; exit {RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str(&format!(
-        "    rm -f \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\"; cp \"${{{RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR}}}/lib/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\"\n"
-    ));
-    script.push_str("    rm -f \"$target_runtime_dir/libgcc.a\"; cp \"$target_gcc_crt_dir/libgcc.a\" \"$target_runtime_dir/libgcc.a\"\n");
-    script.push_str(&format!(
-        "    rm -f \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT}\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT}\"\n"
-    ));
     push_rustc_source_target_libgcc_shared_copy(script);
 }
 
 pub(crate) fn push_rustc_source_target_cc_wrapper(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("    printf '%s\\n' '#!/bin/sh' > \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'set -eu' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' \"target_cc_path=\\\"\\${MANTLE_TARGET_CC_PATH:-$target_cc_path}\\\"\" >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "    printf '%s\\n' \"target_runtime_dir=\\\"$target_runtime_dir\\\"\" >> \"$target_alias_dir/cc\"\n",
+    let link_dispatch_line = format!(
+        "'if [ \"$link_command\" = true ] && [ \"$shared_link\" = true ]; then set -- \"$@\" -Wl,-Bstatic -lunwind -lgcc -Wl,-Bdynamic; elif [ \"$link_command\" = true ] && {{ [ \"$dynamic_rustc_link\" = true ] || [ \"$dynamic_executable_link\" = true ]; }}; then set -- \"$@\" -no-pie -Wl,-Bdynamic \"-Wl,-dynamic-linker,$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; elif [ \"$link_command\" = true ] && [ \"$static_support_link\" = true ]; then set -- \"$@\" -static -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; fi'"
     );
-    script.push_str("    printf '%s\\n' 'output_path=' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'previous_arg=' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  if [ \"$previous_arg\" = \"-o\" ]; then output_path=\"$arg\"; previous_arg=; continue; fi' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  if [ \"$arg\" = \"-o\" ]; then previous_arg=-o; continue; fi' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'dynamic_rustc_link=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'case \"$output_path\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  */stage1/bin/rustc|stage1/bin/rustc|*/stage2/bin/rustc|stage2/bin/rustc) dynamic_rustc_link=true ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'shared_link=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  case \"$arg\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '    -shared|-dynamiclib) shared_link=true ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'mapped_args_set=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  case \"$arg\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '    rcrt1.o|*/rcrt1.o) mapped_arg=\"$target_runtime_dir/crt1.o\" ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(&format!(
-        "    printf '%s\\n' '    crt1.o|*/crt1.o|{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|*/{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|crti.o|*/crti.o|crtn.o|*/crtn.o|crtbeginS.o|*/crtbeginS.o|crtendS.o|*/crtendS.o) mapped_arg=\"$target_runtime_dir/${{arg##*/}}\" ;;' >> \"$target_alias_dir/cc\"\n"
-    ));
-    script.push_str("    printf '%s\\n' '    -lgcc_s) continue ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "    printf '%s\\n' '    -static) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;' >> \"$target_alias_dir/cc\"\n",
+    push_target_cc_wrapper(
+        script,
+        "    ",
+        "'#!/bin/sh'",
+        &[
+            "'output_path='",
+            "'previous_arg='",
+            "'for arg in \"$@\"; do'",
+            "'  if [ \"$previous_arg\" = \"-o\" ]; then output_path=\"$arg\"; previous_arg=; continue; fi'",
+            "'  if [ \"$arg\" = \"-o\" ]; then previous_arg=-o; continue; fi'",
+            "'done'",
+            "'dynamic_rustc_link=false'",
+            "'case \"$output_path\" in'",
+            "'  */stage1/bin/rustc|stage1/bin/rustc|*/stage2/bin/rustc|stage2/bin/rustc) dynamic_rustc_link=true ;;'",
+            "'esac'",
+            "'shared_link=false'",
+            "'for arg in \"$@\"; do'",
+            "'  case \"$arg\" in'",
+            "'    -shared|-dynamiclib) shared_link=true ;;'",
+            "'  esac'",
+            "'done'",
+        ],
+        &[
+            "'    -lgcc_s) continue ;;'",
+            "'    -static) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;'",
+        ],
+        &[
+            "'link_command=true'",
+            "'static_support_link=true'",
+            "'dynamic_executable_link=false'",
+            "'shared_link=false'",
+            "'for arg in \"$@\"; do'",
+            "'  case \"$arg\" in'",
+            "'    -c|-S|-E) link_command=false ;;'",
+            "'    -pie) static_support_link=false; dynamic_executable_link=true ;;'",
+            "'    -shared|-dynamiclib) static_support_link=false; shared_link=true ;;'",
+            "'  esac'",
+            "'done'",
+            &link_dispatch_line,
+        ],
     );
-    script.push_str(
-        "    printf '%s\\n' '    -static-pie) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"-static\"; fi ;;' >> \"$target_alias_dir/cc\"\n",
-    );
-    script.push_str("    printf '%s\\n' '    *) mapped_arg=\"$arg\" ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  if [ \"$mapped_args_set\" = false ]; then set -- \"$mapped_arg\"; mapped_args_set=true; else set -- \"$@\" \"$mapped_arg\"; fi' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "    printf '%s\\n' 'if [ \"$mapped_args_set\" = false ]; then set --; fi' >> \"$target_alias_dir/cc\"\n",
-    );
-    script.push_str("    printf '%s\\n' 'link_command=true' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'static_support_link=true' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'dynamic_executable_link=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'shared_link=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '  case \"$arg\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '    -c|-S|-E) link_command=false ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' '    -pie) static_support_link=false; dynamic_executable_link=true ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "    printf '%s\\n' '    -shared|-dynamiclib) static_support_link=false; shared_link=true ;;' >> \"$target_alias_dir/cc\"\n",
-    );
-    script.push_str("    printf '%s\\n' '  esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("    printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(&format!(
-        "    printf '%s\\n' 'if [ \"$link_command\" = true ] && [ \"$shared_link\" = true ]; then set -- \"$@\" -Wl,-Bstatic -lunwind -lgcc -Wl,-Bdynamic; elif [ \"$link_command\" = true ] && {{ [ \"$dynamic_rustc_link\" = true ] || [ \"$dynamic_executable_link\" = true ]; }}; then set -- \"$@\" -no-pie -Wl,-Bdynamic \"-Wl,-dynamic-linker,$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; elif [ \"$link_command\" = true ] && [ \"$static_support_link\" = true ]; then set -- \"$@\" -static -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; fi' >> \"$target_alias_dir/cc\"\n"
-    ));
-    script.push_str(&format!(
-        "    printf '%s\\n' 'exec \"$target_cc_path\" -D{FIRST_STAGE_TARGET_LARGEFILE64_FEATURE_DEFINE} {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -B\"$target_runtime_dir/\" -L\"$target_runtime_dir\" \"$@\"' >> \"$target_alias_dir/cc\"\n"
-    ));
-    script.push_str("    chmod +x \"$target_alias_dir/cc\"\n");
 }
 
 fn push_rustc_source_target_companion_wrappers(script: &mut String) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str("    printf '%s\\n' '#!/bin/sh' > \"$target_alias_dir/c++\"\n");
-    script.push_str("    printf '%s\\n' 'set -eu' >> \"$target_alias_dir/c++\"\n");
-    script.push_str(
-        "    printf '%s\\n' \"MANTLE_TARGET_CC_PATH=\\\"$target_cxx_path\\\"\" >> \"$target_alias_dir/c++\"\n",
-    );
-    script.push_str("    printf '%s\\n' 'export MANTLE_TARGET_CC_PATH' >> \"$target_alias_dir/c++\"\n");
-    script.push_str(
-        "    printf '%s\\n' \"exec \\\"$target_alias_dir/cc\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/c++\"\n",
-    );
-    script.push_str("    chmod +x \"$target_alias_dir/c++\"\n");
+    push_printf_script_file(script, "    ", "\"$target_alias_dir/c++\"", "'#!/bin/sh'", &[
+        "'set -eu'",
+        "\"MANTLE_TARGET_CC_PATH=\\\"$target_cxx_path\\\"\"",
+        "'export MANTLE_TARGET_CC_PATH'",
+        "\"exec \\\"$target_alias_dir/cc\\\" \\\"\\$@\\\"\"",
+    ]);
     script.push_str("    for target_tool in ar ranlib; do case \"$target_tool\" in ar) target_program=\"$target_ar_path\" ;; ranlib) target_program=\"$target_ranlib_path\" ;; esac; printf '%s\\n' '#!/bin/sh' > \"$target_alias_dir/$target_tool\"; printf '%s\\n' \"exec \\\"$target_program\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/$target_tool\"; chmod +x \"$target_alias_dir/$target_tool\"; done\n");
     push_first_stage_target_musl_libatomic_shim(script);
-    script.push_str("    ");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("=\"$target_alias_dir/cc\"\n");
-    script.push_str("    ");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("=\"$target_alias_dir/c++\"\n");
-    script.push_str("    ");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("=\"$target_alias_dir/ar\"\n");
-    script.push_str("    ");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("=\"$target_alias_dir/ranlib\"\n");
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "    {cc}=\"$target_alias_dir/cc\"\n",
+                "    {cxx}=\"$target_alias_dir/c++\"\n",
+                "    {ar}=\"$target_alias_dir/ar\"\n",
+                "    {ranlib}=\"$target_alias_dir/ranlib\"\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            cxx = RUSTC_SOURCE_TARGET_CXX_VAR,
+            ar = RUSTC_SOURCE_TARGET_AR_VAR,
+            ranlib = RUSTC_SOURCE_TARGET_RANLIB_VAR,
+        ),
+    );
 }
 
 fn push_rustc_source_build_target_tool_config(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("if [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\" ] && [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("\" ] && [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("\" ] && [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("\" ] && [ -n \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("\" ]; then\n");
-    script.push_str("  cat >> \"$CONFIG\" <<MANTLE_RUST_TARGET_CONFIG\n");
-    script.push_str("[target.$MANTLE_TARGET_TRIPLE]\n");
-    script.push_str("cc = \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\"\n");
-    script.push_str("cxx = \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CXX_VAR);
-    script.push_str("\"\n");
-    script.push_str("ar = \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_AR_VAR);
-    script.push_str("\"\n");
-    script.push_str("ranlib = \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_RANLIB_VAR);
-    script.push_str("\"\n");
-    script.push_str("linker = \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_CC_VAR);
-    script.push_str("\"\n");
-    script.push_str("musl-root = \"$");
-    script.push_str(RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR);
-    script.push_str("\"\n");
-    script.push_str("crt-static = false\n");
-    script.push_str("MANTLE_RUST_TARGET_CONFIG\n");
-    script.push_str("fi\n");
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "if [ -n \"${cc}\" ] && [ -n \"${cxx}\" ] && [ -n \"${ar}\" ] && [ -n \"${ranlib}\" ] && [ -n \"${musl}\" ]; then\n",
+                "  cat >> \"$CONFIG\" <<MANTLE_RUST_TARGET_CONFIG\n",
+                "[target.$MANTLE_TARGET_TRIPLE]\n",
+                "cc = \"${cc}\"\n",
+                "cxx = \"${cxx}\"\n",
+                "ar = \"${ar}\"\n",
+                "ranlib = \"${ranlib}\"\n",
+                "linker = \"${cc}\"\n",
+                "musl-root = \"${musl}\"\n",
+                "crt-static = false\n",
+                "MANTLE_RUST_TARGET_CONFIG\n",
+                "fi\n",
+            ),
+            cc = RUSTC_SOURCE_TARGET_CC_VAR,
+            cxx = RUSTC_SOURCE_TARGET_CXX_VAR,
+            ar = RUSTC_SOURCE_TARGET_AR_VAR,
+            ranlib = RUSTC_SOURCE_TARGET_RANLIB_VAR,
+            musl = RUSTC_SOURCE_TARGET_MUSL_ROOT_VAR,
+        ),
+    );
 }
 
 fn push_rustc_source_bootstrap_workspace_isolation(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("BOOTSTRAP_MANIFEST=\"$MANTLE_RUST_SOURCE/");
-    script.push_str(RUSTC_SOURCE_BOOTSTRAP_MANIFEST);
-    script.push_str("\"\n");
-    script.push_str("if [ ! -f \"$BOOTSTRAP_MANIFEST\" ]; then\n");
-    script.push_str("  printf '%s\\n' 'Rust bootstrap manifest missing for workspace isolation' >&2\n");
-    script.push_str("  exit 4\n");
-    script.push_str("fi\n");
-    script.push_str("for workspace_boundary_manifest in \"$BOOTSTRAP_MANIFEST\" \"$MANTLE_RUST_SOURCE/");
-    script.push_str(RUSTC_SOURCE_CRANELIFT_MANIFEST);
-    script.push_str("\" \"$MANTLE_RUST_SOURCE/");
-    script.push_str(RUSTC_SOURCE_CODEGEN_GCC_MANIFEST);
-    script.push_str("\"; do\n");
-    script.push_str("  if [ ! -f \"$workspace_boundary_manifest\" ]; then continue; fi\n");
-    script.push_str("  workspace_boundary_seen=0\n");
-    script.push_str("  while IFS= read -r workspace_boundary_line; do\n");
-    script.push_str(
-        "    if [ \"$workspace_boundary_line\" = '[workspace]' ]; then workspace_boundary_seen=1; break; fi\n",
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "BOOTSTRAP_MANIFEST=\"$MANTLE_RUST_SOURCE/{bootstrap}\"\n",
+                "if [ ! -f \"$BOOTSTRAP_MANIFEST\" ]; then\n",
+                "  printf '%s\\n' 'Rust bootstrap manifest missing for workspace isolation' >&2\n",
+                "  exit 4\n",
+                "fi\n",
+                "for workspace_boundary_manifest in \"$BOOTSTRAP_MANIFEST\" \"$MANTLE_RUST_SOURCE/{cranelift}\" \"$MANTLE_RUST_SOURCE/{gcc}\"; do\n",
+                "  if [ ! -f \"$workspace_boundary_manifest\" ]; then continue; fi\n",
+                "  workspace_boundary_seen=0\n",
+                "  while IFS= read -r workspace_boundary_line; do\n",
+                "    if [ \"$workspace_boundary_line\" = '[workspace]' ]; then workspace_boundary_seen=1; break; fi\n",
+                "  done < \"$workspace_boundary_manifest\"\n",
+                "  if [ \"$workspace_boundary_seen\" = 0 ]; then\n",
+                "    printf '\\n[workspace]\\n' >> \"$workspace_boundary_manifest\"\n",
+                "    printf '%s\\n' \"isolated Rust Cargo workspace: $workspace_boundary_manifest\"\n",
+                "  fi\n",
+                "done\n",
+            ),
+            bootstrap = RUSTC_SOURCE_BOOTSTRAP_MANIFEST,
+            cranelift = RUSTC_SOURCE_CRANELIFT_MANIFEST,
+            gcc = RUSTC_SOURCE_CODEGEN_GCC_MANIFEST,
+        ),
     );
-    script.push_str("  done < \"$workspace_boundary_manifest\"\n");
-    script.push_str("  if [ \"$workspace_boundary_seen\" = 0 ]; then\n");
-    script.push_str("    printf '\\n[workspace]\\n' >> \"$workspace_boundary_manifest\"\n");
-    script.push_str("    printf '%s\\n' \"isolated Rust Cargo workspace: $workspace_boundary_manifest\"\n");
-    script.push_str("  fi\n");
-    script.push_str("done\n");
 }
 
 struct RustBuildGoals<'a>(&'a str);
@@ -3509,190 +3571,39 @@ fn push_rustc_source_build_script_launch<'a>(
     );
 }
 
-fn push_rustc_stage1_script_build_commands(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("mkdir -p \"$BUILD_DIR\" \"$STAGE_OUTPUT\"\n");
-    push_rustc_source_build_script_launch(script, RUSTC_STAGE1_XPY_GOALS, RUSTC_STAGE1_BOOTSTRAP_TOOLS_JSON);
-    push_required_shell_path_file_check(
-        script,
-        "\"$STAGE_OUTPUT/bin/rustc\"",
-        "rustc stage1 build did not produce bin/rustc",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_file_check(
-        script,
-        "\"$STAGE_OUTPUT/bin/cargo\"",
-        "rustc stage1 build did not produce bin/cargo",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_dir_check(
-        script,
-        "\"$STAGE_OUTPUT/lib/rustlib/$HOST_TRIPLE/lib\"",
-        "rustc stage1 build did not produce host rustlib",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_dir_check(
-        script,
-        "\"$STAGE_OUTPUT/lib/rustlib/$TARGET_TRIPLE/lib\"",
-        "rustc stage1 build did not produce target rustlib",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    script.push_str("printf '%s\\n' \"rustc stage1 products ready\"\n");
-}
-
-fn push_rustc_final_script_header(
+fn push_rustc_stage_script_build_commands(
     script: &mut String,
-    boundary: &RustSourceProviderRustcFinalBoundary,
-    inputs: &RustSourceProviderRustcFinalScriptInputs,
+    stage_label: &str,
+    goals: &str,
+    bootstrap_tools_json: &str,
+    require_rustdoc: bool,
 ) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("set -eu\n");
-    script.push_str(&format!("STAGE_ID={}\n", shell_quote(&boundary.stage_id)));
-    script.push_str(&format!("RUSTC_VERSION={}\n", shell_quote(&boundary.rust_version)));
-    script.push_str(&format!("HOST_TRIPLE={}\n", shell_quote(&boundary.host_triple)));
-    script.push_str(&format!("TARGET_TRIPLE={}\n", shell_quote(&boundary.target_triple)));
-    script
-        .push_str(&format!("SOURCE_MANIFEST={}\n", shell_quote(&boundary.sources_manifest_path.display().to_string())));
-    script.push_str(&format!("RUST_SOURCE_ID={}\n", shell_quote(&inputs.source_id)));
-    script.push_str(&format!("RUST_SOURCE={}\n", shell_quote(&inputs.source_path.display().to_string())));
-    script.push_str(&format!("BUILD_SCRIPT={}\n", shell_quote(&inputs.build_script_path.display().to_string())));
-    script.push_str(&format!(
-        "BOOTSTRAP_PROVIDER={}\n",
-        shell_quote(&boundary.bootstrap_provider_candidate_dir.display().to_string())
-    ));
-    script.push_str(&format!("BUILD_DIR={}\n", shell_quote(&boundary.build_dir.display().to_string())));
-    script.push_str(&format!("STAGE_OUTPUT={}\n", shell_quote(&boundary.stage_output_dir.display().to_string())));
-    script.push_str(&format!("SHELL_PROGRAM={}\n", shell_quote(RUSTC_FINAL_SHELL_PROGRAM)));
-}
-
-fn push_rustc_final_script_input_checks(
-    script: &mut String,
-    patch_plan: &RustBootstrapPatchPlan,
-    full_source_context: Option<&FullSourceRustExecutionContext>,
-) -> Result<(), RustSourceProviderError> {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("printf '%s\\n' \"mantle rustc final: $STAGE_ID\"\n");
-    push_required_shell_var_file_check(
-        script,
-        "SOURCE_MANIFEST",
-        "missing rustc final source manifest",
-        FIRST_STAGE_MISSING_SOURCE_EXIT_CODE,
-    );
-    push_required_shell_var_dir_check(
-        script,
-        "RUST_SOURCE",
-        "missing verified rustc final source",
-        FIRST_STAGE_MISSING_SOURCE_EXIT_CODE,
-    );
-    push_rustc_source_build_script_resolution(
-        script,
-        "rustc final source has no build script or x.py",
-        RUSTC_FINAL_GENERATED_BUILD_SCRIPT,
-        patch_plan,
-        full_source_context,
-    )?;
-    push_required_shell_path_file_check(
-        script,
-        "\"$BOOTSTRAP_PROVIDER/bin/rustc\"",
-        "bootstrap provider candidate has no rustc",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_file_check(
-        script,
-        "\"$BOOTSTRAP_PROVIDER/bin/cargo\"",
-        "bootstrap provider candidate has no cargo",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_dir_check(
-        script,
-        "\"$BOOTSTRAP_PROVIDER/lib/rustlib/$TARGET_TRIPLE/lib\"",
-        "bootstrap provider candidate has no target rustlib",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    if full_source_context.is_some() {
+    script.push_str("mkdir -p \"$BUILD_DIR\" \"$STAGE_OUTPUT\"\n");
+    push_rustc_source_build_script_launch(script, goals, bootstrap_tools_json);
+    for (path_expr, product) in [
+        ("\"$STAGE_OUTPUT/bin/rustc\"", "bin/rustc"),
+        ("\"$STAGE_OUTPUT/bin/cargo\"", "bin/cargo"),
+    ] {
+        let msg = format!("{stage_label} build did not produce {product}");
+        push_required_shell_path_file_check(script, path_expr, msg.as_str(), RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE);
+    }
+    if require_rustdoc {
+        let msg = format!("{stage_label} build did not produce bin/rustdoc");
         push_required_shell_path_file_check(
             script,
-            "\"$SHELL_PROGRAM\"",
-            "receipt-bound shell is required for rustc final",
+            "\"$STAGE_OUTPUT/bin/rustdoc\"",
+            msg.as_str(),
             RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
         );
-    } else {
-        push_required_shell_command_check(script, "SHELL_PROGRAM", "sh is required for rustc final");
     }
-    Ok(())
-}
-
-fn push_rustc_final_script_build_commands(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("mkdir -p \"$BUILD_DIR\" \"$STAGE_OUTPUT\"\n");
-    push_rustc_source_build_script_launch(script, RUSTC_FINAL_XPY_GOALS, RUSTC_FINAL_BOOTSTRAP_TOOLS_JSON);
-    push_required_shell_path_file_check(
-        script,
-        "\"$STAGE_OUTPUT/bin/rustc\"",
-        "rustc final build did not produce bin/rustc",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_file_check(
-        script,
-        "\"$STAGE_OUTPUT/bin/cargo\"",
-        "rustc final build did not produce bin/cargo",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_file_check(
-        script,
-        "\"$STAGE_OUTPUT/bin/rustdoc\"",
-        "rustc final build did not produce bin/rustdoc",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_dir_check(
-        script,
-        "\"$STAGE_OUTPUT/lib/rustlib/$HOST_TRIPLE/lib\"",
-        "rustc final build did not produce host rustlib",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    push_required_shell_path_dir_check(
-        script,
-        "\"$STAGE_OUTPUT/lib/rustlib/$TARGET_TRIPLE/lib\"",
-        "rustc final build did not produce target rustlib",
-        RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
-    );
-    script.push_str("printf '%s\\n' \"rustc final products ready\"\n");
-}
-
-fn rustc_stage1_build_source(
-    boundary: &RustSourceProviderRustcStage1Boundary,
-) -> Result<&RustSourceProviderBootstrapSource, RustSourceProviderError> {
-    let mut matches = boundary.sources.iter().filter(|source| source.id.starts_with(FIRST_STAGE_RUST_SOURCE_PREFIX));
-    let Some(source) = matches.next() else {
-        return Err(RustSourceProviderError::Build(format!("rustc stage1 '{}' has no Rust source", boundary.stage_id)));
-    };
-    if matches.next().is_none() {
-        return Ok(source);
+    for (dir_expr, product) in [
+        ("\"$STAGE_OUTPUT/lib/rustlib/$HOST_TRIPLE/lib\"", "host rustlib"),
+        ("\"$STAGE_OUTPUT/lib/rustlib/$TARGET_TRIPLE/lib\"", "target rustlib"),
+    ] {
+        let msg = format!("{stage_label} build did not produce {product}");
+        push_required_shell_path_dir_check(script, dir_expr, msg.as_str(), RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE);
     }
-    Err(RustSourceProviderError::Build(format!(
-        "rustc stage1 '{}' has multiple Rust sources",
-        boundary.stage_id
-    )))
-}
-
-fn rustc_final_build_source(
-    boundary: &RustSourceProviderRustcFinalBoundary,
-) -> Result<&RustSourceProviderBootstrapSource, RustSourceProviderError> {
-    let mut matches = boundary.sources.iter().filter(|source| source.id.starts_with(FIRST_STAGE_RUST_SOURCE_PREFIX));
-    let Some(source) = matches.next() else {
-        return Err(RustSourceProviderError::Build(format!("rustc final '{}' has no Rust source", boundary.stage_id)));
-    };
-    if matches.next().is_none() {
-        return Ok(source);
-    }
-    Err(RustSourceProviderError::Build(format!(
-        "rustc final '{}' has multiple Rust sources",
-        boundary.stage_id
-    )))
+    push_fmt(script, format_args!("printf '%s\\n' \"{stage_label} products ready\"\n"));
 }
 
 fn full_source_context_manifest(context: Option<&FullSourceRustExecutionContext>) -> serde_json::Value {
@@ -3898,17 +3809,20 @@ fn write_first_stage_sources_manifest(
     write_json_pretty(&boundary.sources_manifest_path, &manifest, "first stage sources manifest")
 }
 
-fn write_rustc_stage1_sources_manifest(
-    boundary: &RustSourceProviderRustcStage1Boundary,
+fn write_rustc_stage_sources_manifest(
+    boundary: &RustSourceProviderRustcStageBoundary,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
+    stage_label: &str,
+    schema: &str,
+    candidate_only: bool,
 ) -> Result<(), RustSourceProviderError> {
     if sources.len() != boundary.sources.len() {
-        return Err(RustSourceProviderError::Fetch("rustc stage1 sources manifest count mismatch".to_string()));
+        return Err(RustSourceProviderError::Fetch(format!("{stage_label} sources manifest count mismatch")));
     }
     debug_assert_eq!(sources.len(), boundary.sources.len());
     debug_assert!(!boundary.stage_id.is_empty());
-    let manifest = serde_json::json!({
-        "schema": RUSTC_STAGE1_SOURCES_MANIFEST_SCHEMA,
+    let mut manifest = serde_json::json!({
+        "schema": schema,
         "stage_id": boundary.stage_id,
         "bootstrap_stage_id": boundary.bootstrap_stage_id,
         "route_plan_digest_blake3": boundary.route_plan_digest_blake3,
@@ -3922,35 +3836,25 @@ fn write_rustc_stage1_sources_manifest(
         },
         "next_blocked_reason": RUST_SOURCE_PROVIDER_BLOCKED_REASON,
     });
-    write_json_pretty(&boundary.sources_manifest_path, &manifest, "rustc stage1 sources manifest")
+    if candidate_only && let Some(map) = manifest.as_object_mut() {
+        map.insert("candidate_only".to_string(), serde_json::Value::Bool(true));
+    }
+    let label = format!("{stage_label} sources manifest");
+    write_json_pretty(&boundary.sources_manifest_path, &manifest, &label)
+}
+
+fn write_rustc_stage1_sources_manifest(
+    boundary: &RustSourceProviderRustcStage1Boundary,
+    sources: &[RustSourceProviderFirstStageSourceAcquisition],
+) -> Result<(), RustSourceProviderError> {
+    write_rustc_stage_sources_manifest(boundary, sources, "rustc stage1", RUSTC_STAGE1_SOURCES_MANIFEST_SCHEMA, false)
 }
 
 fn write_rustc_final_sources_manifest(
     boundary: &RustSourceProviderRustcFinalBoundary,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
 ) -> Result<(), RustSourceProviderError> {
-    if sources.len() != boundary.sources.len() {
-        return Err(RustSourceProviderError::Fetch("rustc final sources manifest count mismatch".to_string()));
-    }
-    debug_assert_eq!(sources.len(), boundary.sources.len());
-    debug_assert!(!boundary.stage_id.is_empty());
-    let manifest = serde_json::json!({
-        "schema": RUSTC_FINAL_SOURCES_MANIFEST_SCHEMA,
-        "stage_id": boundary.stage_id,
-        "bootstrap_stage_id": boundary.bootstrap_stage_id,
-        "route_plan_digest_blake3": boundary.route_plan_digest_blake3,
-        "route_policy_digest_blake3": boundary.route_policy_digest_blake3,
-        "source_count": sources.len(),
-        "sources": sources,
-        "bootstrap_provider_candidate": {
-            "path": boundary.bootstrap_provider_candidate_dir.display().to_string(),
-            "metadata_digest_blake3": boundary.bootstrap_provider_metadata_digest_blake3,
-            "policy_digest_blake3": boundary.bootstrap_provider_policy_digest_blake3,
-        },
-        "candidate_only": true,
-        "next_blocked_reason": RUST_SOURCE_PROVIDER_BLOCKED_REASON,
-    });
-    write_json_pretty(&boundary.sources_manifest_path, &manifest, "rustc final sources manifest")
+    write_rustc_stage_sources_manifest(boundary, sources, "rustc final", RUSTC_FINAL_SOURCES_MANIFEST_SCHEMA, true)
 }
 
 fn should_retry_generated_script_launch(error: &std::io::Error, attempt: u32) -> bool {
@@ -4064,16 +3968,25 @@ fn run_generated_script_with_log(
     )))
 }
 
-fn run_rustc_stage1_build(
-    boundary: &RustSourceProviderRustcStage1Boundary,
+fn execute_rustc_stage_build(
+    boundary: &RustSourceProviderRustcStageBoundary,
+    stage_label: &str,
+    log_prefix: &str,
     expected_script_digest_blake3: &blake3::Hash,
     verbose: bool,
-) -> Result<RustSourceProviderRustcStage1Build, RustSourceProviderError> {
-    rust_capability(BootstrapEffect::ReadInput, || validate_rustc_stage1_build_inputs(boundary))?;
+) -> Result<(), RustSourceProviderError> {
+    rust_capability(BootstrapEffect::ReadInput, || {
+        validate_rustc_stage_build_inputs(
+            stage_label,
+            &boundary.script_path,
+            &boundary.sources_manifest_path,
+            &boundary.bootstrap_provider_candidate_dir,
+        )
+    })?;
     rust_capability(BootstrapEffect::WriteOutput, || prepare_empty_provider_candidate_dir(&boundary.stage_output_dir))?;
     if verbose {
-        eprintln!("  rustc_stage1_build_script: {}", boundary.script_path.display());
-        eprintln!("  rustc_stage1_build_log: {}", boundary.build_log_path.display());
+        eprintln!("  {log_prefix}_build_script: {}", boundary.script_path.display());
+        eprintln!("  {log_prefix}_build_log: {}", boundary.build_log_path.display());
     }
     let status = run_generated_script_with_log(
         &boundary.script_path,
@@ -4086,36 +3999,48 @@ fn run_rustc_stage1_build(
             .map(|bytes| bounded_output_text(&bytes))
             .unwrap_or_else(|err| format!("<failed to read build log: {err}>"));
         return Err(RustSourceProviderError::Build(format!(
-            "rustc stage1 build failed with status {status}; log={}; tail={log_tail:?}",
+            "{stage_label} build failed with status {status}; log={}; tail={log_tail:?}",
             boundary.build_log_path.display()
         )));
     }
+    Ok(())
+}
+
+fn run_rustc_stage1_build(
+    boundary: &RustSourceProviderRustcStage1Boundary,
+    expected_script_digest_blake3: &blake3::Hash,
+    verbose: bool,
+) -> Result<RustSourceProviderRustcStage1Build, RustSourceProviderError> {
+    execute_rustc_stage_build(boundary, "rustc stage1", "rustc_stage1", expected_script_digest_blake3, verbose)?;
     rustc_stage1_build_from_outputs(boundary)
 }
 
-fn validate_rustc_stage1_build_inputs(
-    boundary: &RustSourceProviderRustcStage1Boundary,
+fn validate_rustc_stage_build_inputs(
+    stage_label: &str,
+    script_path: &Path,
+    sources_manifest_path: &Path,
+    bootstrap_provider_candidate_dir: &Path,
 ) -> Result<(), RustSourceProviderError> {
-    if !boundary.script_path.is_file() {
+    if !script_path.is_file() {
         return Err(RustSourceProviderError::Build(format!(
-            "rustc stage1 script {} is missing",
-            boundary.script_path.display()
+            "{stage_label} script {} is missing",
+            script_path.display()
         )));
     }
-    if !boundary.sources_manifest_path.is_file() {
+    if !sources_manifest_path.is_file() {
         return Err(RustSourceProviderError::Build(format!(
-            "rustc stage1 source manifest {} is missing",
-            boundary.sources_manifest_path.display()
+            "{stage_label} source manifest {} is missing",
+            sources_manifest_path.display()
         )));
     }
-    if !boundary.bootstrap_provider_candidate_dir.join(RUST_SOURCE_PROVIDER_METADATA_PATH).is_file() {
+    if !bootstrap_provider_candidate_dir.join(RUST_SOURCE_PROVIDER_METADATA_PATH).is_file() {
         return Err(RustSourceProviderError::Build(format!(
             "bootstrap provider candidate metadata is missing under {}",
-            boundary.bootstrap_provider_candidate_dir.display()
+            bootstrap_provider_candidate_dir.display()
         )));
     }
-    debug_assert!(boundary.script_path.is_file());
-    debug_assert!(boundary.sources_manifest_path.is_file());
+    debug_assert!(script_path.is_file());
+    debug_assert!(sources_manifest_path.is_file());
     Ok(())
 }
 
@@ -4124,54 +4049,8 @@ fn run_rustc_final_build(
     expected_script_digest_blake3: &blake3::Hash,
     verbose: bool,
 ) -> Result<RustSourceProviderRustcFinalBuild, RustSourceProviderError> {
-    rust_capability(BootstrapEffect::ReadInput, || validate_rustc_final_build_inputs(boundary))?;
-    rust_capability(BootstrapEffect::WriteOutput, || prepare_empty_provider_candidate_dir(&boundary.stage_output_dir))?;
-    if verbose {
-        eprintln!("  rustc_final_build_script: {}", boundary.script_path.display());
-        eprintln!("  rustc_final_build_log: {}", boundary.build_log_path.display());
-    }
-    let status = run_generated_script_with_log(
-        &boundary.script_path,
-        &boundary.build_log_path,
-        boundary.full_source_context.as_ref(),
-        expected_script_digest_blake3,
-    )?;
-    if !status.success() {
-        let log_tail = fs::read(&boundary.build_log_path)
-            .map(|bytes| bounded_output_text(&bytes))
-            .unwrap_or_else(|err| format!("<failed to read build log: {err}>"));
-        return Err(RustSourceProviderError::Build(format!(
-            "rustc final build failed with status {status}; log={}; tail={log_tail:?}",
-            boundary.build_log_path.display()
-        )));
-    }
+    execute_rustc_stage_build(boundary, "rustc final", "rustc_final", expected_script_digest_blake3, verbose)?;
     rustc_final_build_from_outputs(boundary)
-}
-
-fn validate_rustc_final_build_inputs(
-    boundary: &RustSourceProviderRustcFinalBoundary,
-) -> Result<(), RustSourceProviderError> {
-    if !boundary.script_path.is_file() {
-        return Err(RustSourceProviderError::Build(format!(
-            "rustc final script {} is missing",
-            boundary.script_path.display()
-        )));
-    }
-    if !boundary.sources_manifest_path.is_file() {
-        return Err(RustSourceProviderError::Build(format!(
-            "rustc final source manifest {} is missing",
-            boundary.sources_manifest_path.display()
-        )));
-    }
-    if !boundary.bootstrap_provider_candidate_dir.join(RUST_SOURCE_PROVIDER_METADATA_PATH).is_file() {
-        return Err(RustSourceProviderError::Build(format!(
-            "bootstrap provider candidate metadata is missing under {}",
-            boundary.bootstrap_provider_candidate_dir.display()
-        )));
-    }
-    debug_assert!(boundary.script_path.is_file());
-    debug_assert!(boundary.sources_manifest_path.is_file());
-    Ok(())
 }
 
 fn rustc_stage1_build_from_outputs(
@@ -4763,9 +4642,10 @@ fn validate_rustc_stage1_candidate_request(
     validate_first_stage_build_product(&build.stage_output_dir, RUSTC_STAGE1_OUTPUT_DIR)
 }
 
-fn rustc_stage1_provider_source_identities(
-    boundary: &RustSourceProviderRustcStage1Boundary,
+fn rustc_stage_provider_source_identities(
+    boundary: &RustSourceProviderRustcStageBoundary,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
+    stage_label: &str,
 ) -> Result<Vec<RustProviderSourceIdentity>, RustSourceProviderError> {
     debug_assert!(boundary.sources.len() <= DIRECTORY_DIGEST_MAX_ENTRIES);
     debug_assert!(!boundary.stage_id.is_empty());
@@ -4773,7 +4653,7 @@ fn rustc_stage1_provider_source_identities(
     for source in &boundary.sources {
         let acquired = sources.iter().find(|acquired| acquired.id == source.id).ok_or_else(|| {
             RustSourceProviderError::Validate(format!(
-                "rustc stage1 candidate lacks source acquisition '{}'",
+                "{stage_label} candidate lacks source acquisition '{}'",
                 source.id
             ))
         })?;
@@ -4793,10 +4673,17 @@ fn rustc_stage1_provider_source_identities(
     Ok(identities)
 }
 
+fn rustc_stage1_provider_source_identities(
+    boundary: &RustSourceProviderRustcStage1Boundary,
+    sources: &[RustSourceProviderFirstStageSourceAcquisition],
+) -> Result<Vec<RustProviderSourceIdentity>, RustSourceProviderError> {
+    rustc_stage_provider_source_identities(boundary, sources, "rustc stage1")
+}
+
 fn rustc_stage1_artifact_source_id(
     boundary: &RustSourceProviderRustcStage1Boundary,
 ) -> Result<String, RustSourceProviderError> {
-    Ok(rustc_stage1_build_source(boundary)?.id.clone())
+    Ok(rustc_stage_build_source("rustc stage1", &boundary.stage_id, &boundary.sources)?.id.clone())
 }
 
 fn rustc_stage1_provider_receipt_artifacts(
@@ -5084,33 +4971,13 @@ fn rustc_final_provider_source_identities(
     boundary: &RustSourceProviderRustcFinalBoundary,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
 ) -> Result<Vec<RustProviderSourceIdentity>, RustSourceProviderError> {
-    debug_assert!(boundary.sources.len() <= DIRECTORY_DIGEST_MAX_ENTRIES);
-    debug_assert!(!boundary.stage_id.is_empty());
-    let mut identities = Vec::with_capacity(boundary.sources.len().saturating_add(1));
-    for source in &boundary.sources {
-        let acquired = sources.iter().find(|acquired| acquired.id == source.id).ok_or_else(|| {
-            RustSourceProviderError::Validate(format!("rustc final candidate lacks source acquisition '{}'", source.id))
-        })?;
-        identities.push(RustProviderSourceIdentity {
-            id: source.id.clone(),
-            kind: source.kind,
-            name: source.name.clone(),
-            digest_blake3: acquired.extracted_digest_blake3.clone(),
-        });
-    }
-    identities.push(RustProviderSourceIdentity {
-        id: format!("{}-bootstrap-provider", boundary.stage_id),
-        kind: ToolchainSourceKind::Generated,
-        name: "bootstrap-provider-candidate".to_string(),
-        digest_blake3: boundary.bootstrap_provider_metadata_digest_blake3.clone(),
-    });
-    Ok(identities)
+    rustc_stage_provider_source_identities(boundary, sources, "rustc final")
 }
 
 fn rustc_final_artifact_source_id(
     boundary: &RustSourceProviderRustcFinalBoundary,
 ) -> Result<String, RustSourceProviderError> {
-    Ok(rustc_final_build_source(boundary)?.id.clone())
+    Ok(rustc_stage_build_source("rustc final", &boundary.stage_id, &boundary.sources)?.id.clone())
 }
 
 fn rustc_final_provider_receipt_artifacts(
@@ -6861,24 +6728,24 @@ fn push_first_stage_gcc_toolchain(script: &mut String) {
 fn push_first_stage_zlib_flags(script: &mut String) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str("ZLIB_CFLAGS=\n");
-    script.push_str("ZLIB_LIBS=\n");
-    script.push_str("if command -v \"$PKG_CONFIG_PROGRAM\" >/dev/null 2>&1; then\n");
-    script.push_str("  if ! \"$PKG_CONFIG_PROGRAM\" --exists zlib >/dev/null 2>&1; then\n");
-    script.push_str(
+    script.push_str(concat!(
+        "ZLIB_CFLAGS=\n",
+        "ZLIB_LIBS=\n",
+        "if command -v \"$PKG_CONFIG_PROGRAM\" >/dev/null 2>&1; then\n",
+        "  if ! \"$PKG_CONFIG_PROGRAM\" --exists zlib >/dev/null 2>&1; then\n",
         "    for pc_dir in $ZLIB_PKG_CONFIG_FALLBACK_GLOB; do if [ -f \"$pc_dir/zlib.pc\" ]; then PKG_CONFIG_PATH=\"${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$pc_dir\"; export PKG_CONFIG_PATH; break; fi; done\n",
-    );
-    script.push_str("  fi\n");
-    script.push_str("  if \"$PKG_CONFIG_PROGRAM\" --exists zlib >/dev/null 2>&1; then\n");
-    script.push_str("    ZLIB_CFLAGS=$(\"$PKG_CONFIG_PROGRAM\" --cflags zlib)\n");
-    script.push_str("    ZLIB_LIBS=$(\"$PKG_CONFIG_PROGRAM\" --libs zlib)\n");
-    script.push_str("    printf '%s\\n' \"using zlib pkg-config flags: $ZLIB_CFLAGS $ZLIB_LIBS\"\n");
-    script.push_str("  else\n");
-    script.push_str("    printf '%s\\n' 'zlib pkg-config metadata not found; continuing without zlib flags'\n");
-    script.push_str("  fi\n");
-    script.push_str("else\n");
-    script.push_str("  printf '%s\\n' 'pkg-config not found; continuing without zlib flags'\n");
-    script.push_str("fi\n");
+        "  fi\n",
+        "  if \"$PKG_CONFIG_PROGRAM\" --exists zlib >/dev/null 2>&1; then\n",
+        "    ZLIB_CFLAGS=$(\"$PKG_CONFIG_PROGRAM\" --cflags zlib)\n",
+        "    ZLIB_LIBS=$(\"$PKG_CONFIG_PROGRAM\" --libs zlib)\n",
+        "    printf '%s\\n' \"using zlib pkg-config flags: $ZLIB_CFLAGS $ZLIB_LIBS\"\n",
+        "  else\n",
+        "    printf '%s\\n' 'zlib pkg-config metadata not found; continuing without zlib flags'\n",
+        "  fi\n",
+        "else\n",
+        "  printf '%s\\n' 'pkg-config not found; continuing without zlib flags'\n",
+        "fi\n",
+    ));
 }
 
 fn push_first_stage_minicargo_workspace_boundary(script: &mut String) {
@@ -6896,29 +6763,58 @@ fn push_first_stage_minicargo_workspace_boundary(script: &mut String) {
     ));
 }
 
-fn push_first_stage_target_musl_lfs_compat(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    push_first_stage_target_musl_lfs_compat_preamble(script);
-    script.push_str(FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_HEADER_TEXT);
-    script.push_str(&format!(
-        "#define MANTLE_PTHREAD_TLS_KEY_CAPACITY {}u\n\n",
-        FIRST_STAGE_TARGET_MUSL_TLS_KEY_CAPACITY
-    ));
-    script.push_str(FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_BODY_TEXT);
-    push_first_stage_target_musl_lfs_compat_compile(script);
+fn push_target_runtime_c_source_heredoc(
+    script: &mut String,
+    source_var: &str,
+    source_file: &str,
+    object_var: &str,
+    object_file: &str,
+    heredoc_tag: &str,
+    body_segments: &[&str],
+) {
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "{src_var}=\"$target_runtime_dir/{src_file}\"\n",
+                "{obj_var}=\"$target_runtime_dir/{obj_file}\"\n",
+                "cat > \"${src_var}\" <<'{tag}'\n",
+            ),
+            src_var = source_var,
+            src_file = source_file,
+            obj_var = object_var,
+            obj_file = object_file,
+            tag = heredoc_tag,
+        ),
+    );
+    for segment in body_segments {
+        script.push_str(segment);
+    }
+    push_fmt(script, format_args!("{heredoc_tag}\n"));
 }
 
-fn push_first_stage_target_musl_lfs_compat_preamble(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(&format!(
-        "target_lfs_compat_source=\"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_SOURCE}\"\n"
-    ));
-    script.push_str(&format!(
-        "target_lfs_compat_object=\"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\"\n"
-    ));
-    script.push_str("cat > \"$target_lfs_compat_source\" <<'MANTLE_MUSL_LFS_COMPAT_C'\n");
+fn push_first_stage_target_musl_lfs_compat(script: &mut String) {
+    let tls_define =
+        format!("#define MANTLE_PTHREAD_TLS_KEY_CAPACITY {}u\n\n", FIRST_STAGE_TARGET_MUSL_TLS_KEY_CAPACITY);
+    push_target_runtime_c_source_heredoc(
+        script,
+        "target_lfs_compat_source",
+        FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_SOURCE,
+        "target_lfs_compat_object",
+        FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT,
+        "MANTLE_MUSL_LFS_COMPAT_C",
+        &[
+            FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_HEADER_TEXT,
+            &tls_define,
+            FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_BODY_TEXT,
+        ],
+    );
+    push_fmt(
+        script,
+        format_args!(
+            "\"$target_cc_path\" -D{FIRST_STAGE_TARGET_LARGEFILE64_FEATURE_DEFINE} {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -fPIC -c \"$target_lfs_compat_source\" -o \"$target_lfs_compat_object\"\n"
+        ),
+    );
 }
 
 const FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_HEADER_TEXT: &str = r#"#define _LARGEFILE64_SOURCE 1
@@ -7130,33 +7026,28 @@ int stat64(const char *pathname, struct stat *buf) {
 }
 "#;
 
-fn push_first_stage_target_musl_lfs_compat_compile(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("MANTLE_MUSL_LFS_COMPAT_C\n");
-    script.push_str(&format!(
-        "\"$target_cc_path\" -D{FIRST_STAGE_TARGET_LARGEFILE64_FEATURE_DEFINE} {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -fPIC -c \"$target_lfs_compat_source\" -o \"$target_lfs_compat_object\"\n"
-    ));
-}
-
 fn push_first_stage_target_musl_libatomic_shim(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    push_first_stage_target_musl_libatomic_preamble(script);
-    script.push_str(FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SOURCE_TEXT);
-    push_first_stage_target_musl_libatomic_compile(script);
-}
-
-fn push_first_stage_target_musl_libatomic_preamble(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(&format!(
-        "target_libatomic_source=\"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_SOURCE}\"\n"
-    ));
-    script.push_str(&format!(
-        "target_libatomic_object=\"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_OBJECT}\"\n"
-    ));
-    script.push_str("cat > \"$target_libatomic_source\" <<'MANTLE_MUSL_LIBATOMIC_C'\n");
+    push_target_runtime_c_source_heredoc(
+        script,
+        "target_libatomic_source",
+        FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_SOURCE,
+        "target_libatomic_object",
+        FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_OBJECT,
+        "MANTLE_MUSL_LIBATOMIC_C",
+        &[FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SOURCE_TEXT],
+    );
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "\"$target_cc_path\" -fPIC {no_unwind} -c \"$target_libatomic_source\" -o \"$target_libatomic_object\"\n",
+                "rm -f \"$target_runtime_dir/{archive}\"; \"$target_alias_dir/ar\" rcs \"$target_runtime_dir/{archive}\" \"$target_libatomic_object\"\n",
+                "\"$target_alias_dir/ranlib\" \"$target_runtime_dir/{archive}\"\n",
+            ),
+            no_unwind = FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG,
+            archive = FIRST_STAGE_TARGET_MUSL_LIBATOMIC_STATIC_ARCHIVE,
+        ),
+    );
 }
 
 const FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SOURCE_TEXT: &str = r#"typedef unsigned char mantle_atomic_u8;
@@ -7217,29 +7108,14 @@ _Bool __atomic_compare_exchange_16(
 }
 "#;
 
-fn push_first_stage_target_musl_libatomic_compile(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("MANTLE_MUSL_LIBATOMIC_C\n");
-    script.push_str(&format!(
-        "\"$target_cc_path\" -fPIC {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -c \"$target_libatomic_source\" -o \"$target_libatomic_object\"\n"
-    ));
-    script.push_str(&format!(
-        "rm -f \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBATOMIC_STATIC_ARCHIVE}\"; \"$target_alias_dir/ar\" rcs \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBATOMIC_STATIC_ARCHIVE}\" \"$target_libatomic_object\"\n"
-    ));
-    script.push_str(&format!(
-        "\"$target_alias_dir/ranlib\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBATOMIC_STATIC_ARCHIVE}\"\n"
-    ));
-}
-
 fn push_first_stage_target_libgcc_shared_copy(script: &mut String) {
-    script.push_str(&format!(
-        "for target_libgcc_shared_name in {FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT} {FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT}; do\n"
-    ));
-    script.push_str("  for target_libgcc_shared_dir in \"$target_musl_crt_dir\" \"$target_orig_cc_root/$TARGET_MUSL_SOURCE_ROOT_SYSROOT/lib\" \"$target_gcc_crt_dir\"; do\n");
-    script.push_str("    if [ -f \"$target_libgcc_shared_dir/$target_libgcc_shared_name\" ]; then $COPY_PROGRAM \"$target_libgcc_shared_dir/$target_libgcc_shared_name\" \"$target_runtime_dir/$target_libgcc_shared_name\"; break; fi\n");
-    script.push_str("  done\n");
-    script.push_str("done\n");
+    push_target_libgcc_shared_copy(
+        script,
+        "",
+        "\"$target_musl_crt_dir\"",
+        "TARGET_MUSL_SOURCE_ROOT_SYSROOT",
+        "$COPY_PROGRAM",
+    );
 }
 
 fn push_first_stage_target_linker_wrapper(script: &mut String, full_source_bound: bool) {
@@ -7252,202 +7128,212 @@ fn push_first_stage_target_linker_wrapper(script: &mut String, full_source_bound
 }
 
 fn push_first_stage_target_linker_discovery(script: &mut String, full_source_bound: bool) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(&format!(
-        "if [ \"$RUSTC_TARGET\" = \"$RUSTC_PROVIDER_TARGET_TRIPLE\" ] && [ \"$RUSTC_TARGET\" = \"{FIRST_STAGE_MUSL_TRIPLE}\" ]; then\n"
-    ));
+    push_fmt(
+        script,
+        format_args!(
+            "if [ \"$RUSTC_TARGET\" = \"$RUSTC_PROVIDER_TARGET_TRIPLE\" ] && [ \"$RUSTC_TARGET\" = \"{FIRST_STAGE_MUSL_TRIPLE}\" ]; then\n"
+        ),
+    );
     if full_source_bound {
-        script.push_str(&format!(
-            "if [ ! -x \"$TARGET_CC_PROGRAM\" ]; then printf '%s\\n' 'receipt-bound x86_64 musl target gcc is missing' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-        ));
-        script.push_str("target_cc_path=\"$TARGET_CC_PROGRAM\"\n");
-        script.push_str("target_toolchain_root=\"$MANTLE_TARGET_TOOLCHAIN_ROOT\"\n");
+        push_fmt(
+            script,
+            format_args!(
+                concat!(
+                    "if [ ! -x \"$TARGET_CC_PROGRAM\" ]; then printf '%s\\n' 'receipt-bound x86_64 musl target gcc is missing' >&2; exit {exit}; fi\n",
+                    "target_cc_path=\"$TARGET_CC_PROGRAM\"\n",
+                    "target_toolchain_root=\"$MANTLE_TARGET_TOOLCHAIN_ROOT\"\n",
+                ),
+                exit = FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+            ),
+        );
     } else {
         push_first_stage_target_toolchain_root_preference(script);
-        script.push_str("if ! command -v \"$TARGET_CC_PROGRAM\" >/dev/null 2>&1; then for candidate_name in $TARGET_CC_PROGRAM_CANDIDATES; do if command -v \"$candidate_name\" >/dev/null 2>&1; then TARGET_CC_PROGRAM=\"$candidate_name\"; break; fi; done; fi\n");
-        script.push_str("if ! command -v \"$TARGET_CC_PROGRAM\" >/dev/null 2>&1; then for candidate in $TARGET_MUSL_GCC_FALLBACK_GLOB; do if [ -x \"$candidate\" ]; then TARGET_CC_PROGRAM=\"$candidate\"; break; fi; done; fi\n");
-        script.push_str(&format!(
-            "if ! command -v \"$TARGET_CC_PROGRAM\" >/dev/null 2>&1; then printf '%s\\n' 'x86_64 musl target gcc is required for run_rustc target linking' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-        ));
-        script.push_str("target_cc_path=$(command -v \"$TARGET_CC_PROGRAM\")\n");
+        push_fmt(
+            script,
+            format_args!(
+                concat!(
+                    "if ! command -v \"$TARGET_CC_PROGRAM\" >/dev/null 2>&1; then for candidate_name in $TARGET_CC_PROGRAM_CANDIDATES; do if command -v \"$candidate_name\" >/dev/null 2>&1; then TARGET_CC_PROGRAM=\"$candidate_name\"; break; fi; done; fi\n",
+                    "if ! command -v \"$TARGET_CC_PROGRAM\" >/dev/null 2>&1; then for candidate in $TARGET_MUSL_GCC_FALLBACK_GLOB; do if [ -x \"$candidate\" ]; then TARGET_CC_PROGRAM=\"$candidate\"; break; fi; done; fi\n",
+                    "if ! command -v \"$TARGET_CC_PROGRAM\" >/dev/null 2>&1; then printf '%s\\n' 'x86_64 musl target gcc is required for run_rustc target linking' >&2; exit {exit}; fi\n",
+                    "target_cc_path=$(command -v \"$TARGET_CC_PROGRAM\")\n",
+                ),
+                exit = FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+            ),
+        );
     }
-    script.push_str("target_cc_machine=$(\"$target_cc_path\" -dumpmachine 2>/dev/null || true)\n");
-    script.push_str("case \" $TARGET_MUSL_MACHINE_ALIASES \" in *\" $target_cc_machine \"*) ;; *) printf '%s\\n' \"target gcc machine expected one of: $TARGET_MUSL_MACHINE_ALIASES; got $target_cc_machine\" >&2; exit ");
-    script.push_str(&FIRST_STAGE_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str(" ;; esac\n");
-    script.push_str("target_tool_dir=$(dirname \"$target_cc_path\")\n");
-    script.push_str("target_wrapper_root=$(dirname \"$target_tool_dir\")\n");
-    script.push_str("target_cc_basename=${target_cc_path##*/}\n");
-    script.push_str("case \"$target_cc_basename\" in *-gcc) target_tool_prefix=${target_cc_basename%-gcc} ;; *) target_tool_prefix= ;; esac\n");
-    script.push_str("if [ -z \"$target_tool_prefix\" ]; then printf '%s\\n' \"target gcc name does not end in -gcc: $target_cc_basename\" >&2; exit ");
-    script.push_str(&FIRST_STAGE_BUILD_FAILED_EXIT_CODE.to_string());
-    script.push_str("; fi\n");
-    script.push_str("target_cxx_program=$target_tool_prefix-g++\n");
-    script.push_str("target_ar_program=$target_tool_prefix-ar\n");
-    script.push_str("target_ranlib_program=$target_tool_prefix-ranlib\n");
-    script.push_str("target_objcopy_program=$target_tool_prefix-objcopy\n");
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "target_cc_machine=$(\"$target_cc_path\" -dumpmachine 2>/dev/null || true)\n",
+                "case \" $TARGET_MUSL_MACHINE_ALIASES \" in *\" $target_cc_machine \"*) ;; *) printf '%s\\n' \"target gcc machine expected one of: $TARGET_MUSL_MACHINE_ALIASES; got $target_cc_machine\" >&2; exit {exit} ;; esac\n",
+                "target_tool_dir=$(dirname \"$target_cc_path\")\n",
+                "target_wrapper_root=$(dirname \"$target_tool_dir\")\n",
+                "target_cc_basename=${{target_cc_path##*/}}\n",
+                "case \"$target_cc_basename\" in *-gcc) target_tool_prefix=${{target_cc_basename%-gcc}} ;; *) target_tool_prefix= ;; esac\n",
+                "if [ -z \"$target_tool_prefix\" ]; then printf '%s\\n' \"target gcc name does not end in -gcc: $target_cc_basename\" >&2; exit {exit}; fi\n",
+                "target_cxx_program=$target_tool_prefix-g++\n",
+                "target_ar_program=$target_tool_prefix-ar\n",
+                "target_ranlib_program=$target_tool_prefix-ranlib\n",
+                "target_objcopy_program=$target_tool_prefix-objcopy\n",
+            ),
+            exit = FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+        ),
+    );
     push_first_stage_target_toolchain_root_validation(script);
-    script.push_str(&format!("target_nix_support=\"$target_wrapper_root/{FIRST_STAGE_TARGET_NIX_SUPPORT_DIR}\"\n"));
-    script
-        .push_str(&format!("target_orig_libc_file=\"$target_nix_support/{FIRST_STAGE_TARGET_NIX_ORIG_LIBC_FILE}\"\n"));
-    script.push_str(&format!("target_orig_cc_file=\"$target_nix_support/{FIRST_STAGE_TARGET_NIX_ORIG_CC_FILE}\"\n"));
-    script.push_str("if [ -f \"$target_orig_libc_file\" ] && [ -f \"$target_orig_cc_file\" ]; then\n");
-    script.push_str("  target_libc_root=$(cat \"$target_orig_libc_file\")\n");
-    script.push_str("  target_orig_cc_root=$(cat \"$target_orig_cc_file\")\n");
-    script.push_str("  target_gcc_crt_machine=$RUSTC_TARGET\n");
-    script.push_str("else\n");
-    script.push_str("  target_libc_root=\"$target_wrapper_root/$TARGET_MUSL_SOURCE_ROOT_SYSROOT\"\n");
-    script.push_str("  target_orig_cc_root=\"$target_wrapper_root\"\n");
-    script.push_str("  target_gcc_crt_machine=$target_cc_machine\n");
-    script.push_str("fi\n");
-    script.push_str("target_musl_crt_dir=\"$target_libc_root/lib\"\n");
-    script.push_str("target_gcc_version=$(\"$target_cc_path\" -dumpfullversion 2>/dev/null || \"$target_cc_path\" -dumpversion 2>/dev/null || true)\n");
-    script
-        .push_str("target_gcc_crt_dir=\"$target_orig_cc_root/lib/gcc/$target_gcc_crt_machine/$target_gcc_version\"\n");
-    script.push_str("if [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ]; then for candidate_dir in \"$target_orig_cc_root\"/lib/gcc/\"$target_gcc_crt_machine\"/*; do if [ -f \"$candidate_dir/crtbeginS.o\" ]; then target_gcc_crt_dir=\"$candidate_dir\"; break; fi; done; fi\n");
-    script.push_str(&format!(
-        "if [ ! -f \"$target_musl_crt_dir/crt1.o\" ] || [ ! -f \"$target_musl_crt_dir/{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}\" ] || [ ! -f \"$target_musl_crt_dir/rcrt1.o\" ] || [ ! -f \"$target_musl_crt_dir/crti.o\" ] || [ ! -f \"$target_musl_crt_dir/crtn.o\" ] || [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ] || [ ! -f \"$target_gcc_crt_dir/libgcc.a\" ]; then printf '%s\\n' 'target gcc toolchain does not expose musl/gcc CRT and unwinder objects' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "target_nix_support=\"$target_wrapper_root/{support}\"\n",
+                "target_orig_libc_file=\"$target_nix_support/{orig_libc}\"\n",
+                "target_orig_cc_file=\"$target_nix_support/{orig_cc}\"\n",
+                "if [ -f \"$target_orig_libc_file\" ] && [ -f \"$target_orig_cc_file\" ]; then\n",
+                "  target_libc_root=$(cat \"$target_orig_libc_file\")\n",
+                "  target_orig_cc_root=$(cat \"$target_orig_cc_file\")\n",
+                "  target_gcc_crt_machine=$RUSTC_TARGET\n",
+                "else\n",
+                "  target_libc_root=\"$target_wrapper_root/$TARGET_MUSL_SOURCE_ROOT_SYSROOT\"\n",
+                "  target_orig_cc_root=\"$target_wrapper_root\"\n",
+                "  target_gcc_crt_machine=$target_cc_machine\n",
+                "fi\n",
+                "target_musl_crt_dir=\"$target_libc_root/lib\"\n",
+                "target_gcc_version=$(\"$target_cc_path\" -dumpfullversion 2>/dev/null || \"$target_cc_path\" -dumpversion 2>/dev/null || true)\n",
+                "target_gcc_crt_dir=\"$target_orig_cc_root/lib/gcc/$target_gcc_crt_machine/$target_gcc_version\"\n",
+                "if [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ]; then for candidate_dir in \"$target_orig_cc_root\"/lib/gcc/\"$target_gcc_crt_machine\"/*; do if [ -f \"$candidate_dir/crtbeginS.o\" ]; then target_gcc_crt_dir=\"$candidate_dir\"; break; fi; done; fi\n",
+                "if [ ! -f \"$target_musl_crt_dir/crt1.o\" ] || [ ! -f \"$target_musl_crt_dir/{pie_crt}\" ] || [ ! -f \"$target_musl_crt_dir/rcrt1.o\" ] || [ ! -f \"$target_musl_crt_dir/crti.o\" ] || [ ! -f \"$target_musl_crt_dir/crtn.o\" ] || [ ! -f \"$target_gcc_crt_dir/crtbeginS.o\" ] || [ ! -f \"$target_gcc_crt_dir/libgcc.a\" ]; then printf '%s\\n' 'target gcc toolchain does not expose musl/gcc CRT and unwinder objects' >&2; exit {exit}; fi\n",
+            ),
+            support = FIRST_STAGE_TARGET_NIX_SUPPORT_DIR,
+            orig_libc = FIRST_STAGE_TARGET_NIX_ORIG_LIBC_FILE,
+            orig_cc = FIRST_STAGE_TARGET_NIX_ORIG_CC_FILE,
+            pie_crt = FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT,
+            exit = FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+        ),
+    );
 }
 
 fn push_first_stage_target_linker_runtime(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(&format!("export {FIRST_STAGE_TARGET_NIX_CC_WRAPPER_HOST_ROLE_VAR}=1\n"));
-    script.push_str("export COPY_PROGRAM\n");
-    script.push_str(&format!("target_alias_dir=\"$BUILD_DIR/{FIRST_STAGE_TARGET_LINKER_ALIAS_DIR}\"\n"));
-    script.push_str(&format!("target_runtime_dir=\"$BUILD_DIR/{FIRST_STAGE_TARGET_LINKER_RUNTIME_DIR}\"\n"));
-    script.push_str("mkdir -p \"$target_alias_dir\" \"$target_runtime_dir\"\n");
-    script.push_str(&format!(
-        "for crt_name in crt1.o {FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT} rcrt1.o crti.o crtn.o; do rm -f \"$target_runtime_dir/$crt_name\"; $COPY_PROGRAM \"$target_musl_crt_dir/$crt_name\" \"$target_runtime_dir/$crt_name\"; done\n"
-    ));
-    script.push_str("for crt_name in crtbeginS.o crtendS.o; do rm -f \"$target_runtime_dir/$crt_name\"; $COPY_PROGRAM \"$target_gcc_crt_dir/$crt_name\" \"$target_runtime_dir/$crt_name\"; done\n");
-    script.push_str(&format!(
-        "if [ ! -x \"$target_tool_dir/$target_objcopy_program\" ]; then printf '%s\\n' 'target gcc toolchain does not expose objcopy for CRT normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("target_crtbegin_no_frame_init=\"$target_runtime_dir/crtbeginS.o.no-frame-init\"\n");
-    script.push_str("rm -f \"$target_crtbegin_no_frame_init\"\n");
-    script.push_str("\"$target_tool_dir/$target_objcopy_program\" --remove-section .init_array --remove-section .rela.init_array --remove-section .fini_array --remove-section .rela.fini_array \"$target_runtime_dir/crtbeginS.o\" \"$target_crtbegin_no_frame_init\"\n");
-    script.push_str("rm -f \"$target_runtime_dir/crtbeginS.o\"\n");
-    script.push_str("$COPY_PROGRAM \"$target_crtbegin_no_frame_init\" \"$target_runtime_dir/crtbeginS.o\"\n");
-    script.push_str("rm -f \"$target_crtbegin_no_frame_init\"\n");
-    script.push_str("target_unwind_archive=\"$target_gcc_crt_dir/libgcc_eh.a\"\n");
-    script.push_str(
-        "if [ ! -f \"$target_unwind_archive\" ]; then target_unwind_archive=\"$target_gcc_crt_dir/libgcc.a\"; fi\n",
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "export {host_role}=1\n",
+                "export COPY_PROGRAM\n",
+                "target_alias_dir=\"$BUILD_DIR/{alias_dir}\"\n",
+                "target_runtime_dir=\"$BUILD_DIR/{runtime_dir}\"\n",
+            ),
+            host_role = FIRST_STAGE_TARGET_NIX_CC_WRAPPER_HOST_ROLE_VAR,
+            alias_dir = FIRST_STAGE_TARGET_LINKER_ALIAS_DIR,
+            runtime_dir = FIRST_STAGE_TARGET_LINKER_RUNTIME_DIR,
+        ),
     );
-    script.push_str("rm -f \"$target_runtime_dir/libunwind.a\"; $COPY_PROGRAM \"$target_unwind_archive\" \"$target_runtime_dir/libunwind.a\"\n");
-    script.push_str("rm -f \"$target_runtime_dir/libgcc.a\"; $COPY_PROGRAM \"$target_gcc_crt_dir/libgcc.a\" \"$target_runtime_dir/libgcc.a\"\n");
-    script.push_str(&format!(
-        "rm -f \"$target_runtime_dir/libgcc_s.a\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT}\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT}\"\n"
-    ));
-    script.push_str("$COPY_PROGRAM \"$target_gcc_crt_dir/libgcc.a\" \"$target_runtime_dir/libgcc_s.a\"\n");
+    let objcopy_check = format!(
+        "if [ ! -x \"$target_tool_dir/$target_objcopy_program\" ]; then printf '%s\\n' 'target gcc toolchain does not expose objcopy for CRT normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
+    );
+    push_target_crt_and_unwind_staging(script, &TargetCrtStagingSpec {
+        indent: "",
+        copy_cmd: "$COPY_PROGRAM",
+        musl_lib_prefix: "$target_musl_crt_dir",
+        pre_objcopy_check: Some(&objcopy_check),
+    });
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "rm -f \"$target_runtime_dir/libgcc.a\"; $COPY_PROGRAM \"$target_gcc_crt_dir/libgcc.a\" \"$target_runtime_dir/libgcc.a\"\n",
+                "rm -f \"$target_runtime_dir/libgcc_s.a\" \"$target_runtime_dir/{libgcc_so}\" \"$target_runtime_dir/{libgcc_so1}\"\n",
+                "$COPY_PROGRAM \"$target_gcc_crt_dir/libgcc.a\" \"$target_runtime_dir/libgcc_s.a\"\n",
+            ),
+            libgcc_so = FIRST_STAGE_TARGET_MUSL_LIBGCC_SHARED_OBJECT,
+            libgcc_so1 = FIRST_STAGE_TARGET_MUSL_LIBGCC_VERSIONED_SHARED_OBJECT,
+        ),
+    );
     push_first_stage_target_libgcc_shared_copy(script);
     push_first_stage_target_musl_lfs_compat(script);
 }
 
 pub(crate) fn push_first_stage_target_cc_wrapper(script: &mut String, full_source_bound: bool) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    if full_source_bound {
-        script.push_str("printf '%s\\n' \"#!$SHELL_PROGRAM\" > \"$target_alias_dir/cc\"\n");
+    let shebang = if full_source_bound {
+        "\"#!$SHELL_PROGRAM\""
     } else {
-        script.push_str("printf '%s\\n' '#!/bin/sh' > \"$target_alias_dir/cc\"\n");
-    }
-    script.push_str("printf '%s\\n' 'set -eu' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' \"target_cc_path=\\\"\\${MANTLE_TARGET_CC_PATH:-$target_cc_path}\\\"\" >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' \"target_runtime_dir=\\\"$target_runtime_dir\\\"\" >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'static_pie_normalized=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'output_path=' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'previous_arg=' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'rustc_main_response_file=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'shared_link=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  if [ \"$previous_arg\" = \"-o\" ]; then output_path=\"$arg\"; previous_arg=; continue; fi' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  case \"$arg\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '    -static-pie) static_pie_normalized=true ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '    -shared|-dynamiclib) shared_link=true ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '    -o) previous_arg=-o ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '    @*/output/rustc-build/rustc_main_cmd.txt|@output/rustc-build/rustc_main_cmd.txt) rustc_main_response_file=true ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'dynamic_rustc_link=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'if [ \"$rustc_main_response_file\" = true ]; then dynamic_rustc_link=true; fi' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'case \"$output_path\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "printf '%s\\n' '  */output/rustc|output/rustc|*/output/rustc-build/rustc_main|output/rustc-build/rustc_main) dynamic_rustc_link=true ;;' >> \"$target_alias_dir/cc\"\n",
+        "'#!/bin/sh'"
+    };
+    let link_dispatch_line = format!(
+        "'if [ \"$link_command\" = true ] && [ \"$dynamic_rustc_link\" = true ]; then set -- \"$@\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\" -no-pie -Wl,-Bdynamic \"-Wl,-dynamic-linker,$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" {FIRST_STAGE_TARGET_MUSL_PTHREAD_TLS_WRAP_FLAGS} -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; elif [ \"$link_command\" = true ] && [ \"$static_support_link\" = true ]; then set -- \"$@\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\" -static {FIRST_STAGE_TARGET_MUSL_PTHREAD_TLS_WRAP_FLAGS} -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; fi'"
     );
-    script.push_str("printf '%s\\n' 'esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'mapped_args_set=false' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  case \"$arg\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "printf '%s\\n' '    rcrt1.o|*/rcrt1.o) mapped_arg=\"$target_runtime_dir/crt1.o\" ;;' >> \"$target_alias_dir/cc\"\n",
+    push_target_cc_wrapper(
+        script,
+        "",
+        shebang,
+        &[
+            "'static_pie_normalized=false'",
+            "'output_path='",
+            "'previous_arg='",
+            "'rustc_main_response_file=false'",
+            "'shared_link=false'",
+            "'for arg in \"$@\"; do'",
+            "'  if [ \"$previous_arg\" = \"-o\" ]; then output_path=\"$arg\"; previous_arg=; continue; fi'",
+            "'  case \"$arg\" in'",
+            "'    -static-pie) static_pie_normalized=true ;;'",
+            "'    -shared|-dynamiclib) shared_link=true ;;'",
+            "'    -o) previous_arg=-o ;;'",
+            "'    @*/output/rustc-build/rustc_main_cmd.txt|@output/rustc-build/rustc_main_cmd.txt) rustc_main_response_file=true ;;'",
+            "'  esac'",
+            "'done'",
+            "'dynamic_rustc_link=false'",
+            "'if [ \"$rustc_main_response_file\" = true ]; then dynamic_rustc_link=true; fi'",
+            "'case \"$output_path\" in'",
+            "'  */output/rustc|output/rustc|*/output/rustc-build/rustc_main|output/rustc-build/rustc_main) dynamic_rustc_link=true ;;'",
+            "'esac'",
+        ],
+        &["'    -static) if [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;'"],
+        &[
+            "'link_command=true'",
+            "'static_support_link=true'",
+            "'for arg in \"$@\"; do'",
+            "'  case \"$arg\" in'",
+            "'    -c|-S|-E) link_command=false ;;'",
+            "'    -shared|-dynamiclib) static_support_link=false ;;'",
+            "'  esac'",
+            "'done'",
+            &link_dispatch_line,
+        ],
     );
-    script.push_str(&format!(
-        "printf '%s\\n' '    crt1.o|*/crt1.o|{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|*/{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|crti.o|*/crti.o|crtn.o|*/crtn.o|crtbeginS.o|*/crtbeginS.o|crtendS.o|*/crtendS.o) mapped_arg=\"$target_runtime_dir/${{arg##*/}}\" ;;' >> \"$target_alias_dir/cc\"\n"
-    ));
-    script.push_str(
-        "printf '%s\\n' '    -static) if [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;' >> \"$target_alias_dir/cc\"\n",
-    );
-    script.push_str("printf '%s\\n' '    -static-pie) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"-static\"; fi ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '    *) mapped_arg=\"$arg\" ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  if [ \"$mapped_args_set\" = false ]; then set -- \"$mapped_arg\"; mapped_args_set=true; else set -- \"$@\" \"$mapped_arg\"; fi' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "printf '%s\\n' 'if [ \"$mapped_args_set\" = false ]; then set --; fi' >> \"$target_alias_dir/cc\"\n",
-    );
-    script.push_str("printf '%s\\n' 'link_command=true' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'static_support_link=true' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'for arg in \"$@\"; do' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '  case \"$arg\" in' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' '    -c|-S|-E) link_command=false ;;' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(
-        "printf '%s\\n' '    -shared|-dynamiclib) static_support_link=false ;;' >> \"$target_alias_dir/cc\"\n",
-    );
-    script.push_str("printf '%s\\n' '  esac' >> \"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' 'done' >> \"$target_alias_dir/cc\"\n");
-    script.push_str(&format!(
-        "printf '%s\\n' 'if [ \"$link_command\" = true ] && [ \"$dynamic_rustc_link\" = true ]; then set -- \"$@\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\" -no-pie -Wl,-Bdynamic \"-Wl,-dynamic-linker,$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" {FIRST_STAGE_TARGET_MUSL_PTHREAD_TLS_WRAP_FLAGS} -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; elif [ \"$link_command\" = true ] && [ \"$static_support_link\" = true ]; then set -- \"$@\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\" -static {FIRST_STAGE_TARGET_MUSL_PTHREAD_TLS_WRAP_FLAGS} -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; fi' >> \"$target_alias_dir/cc\"\n"
-    ));
-    script.push_str(&format!(
-        "printf '%s\\n' 'exec \"$target_cc_path\" -D{FIRST_STAGE_TARGET_LARGEFILE64_FEATURE_DEFINE} {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -B\"$target_runtime_dir/\" -L\"$target_runtime_dir\" \"$@\"' >> \"$target_alias_dir/cc\"\n"
-    ));
-    script.push_str("chmod +x \"$target_alias_dir/cc\"\n");
 }
 
 fn push_first_stage_target_companion_wrappers(script: &mut String, full_source_bound: bool) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    if full_source_bound {
-        script.push_str("if [ -x \"$target_tool_dir/$target_cxx_program\" ]; then printf '%s\\n' \"#!$SHELL_PROGRAM\" > \"$target_alias_dir/c++\"; printf '%s\\n' 'set -eu' >> \"$target_alias_dir/c++\"; printf '%s\\n' \"MANTLE_TARGET_CC_PATH=\\\"$target_tool_dir/$target_cxx_program\\\"\" >> \"$target_alias_dir/c++\"; printf '%s\\n' 'export MANTLE_TARGET_CC_PATH' >> \"$target_alias_dir/c++\"; printf '%s\\n' \"exec \\\"$target_alias_dir/cc\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/c++\"; chmod +x \"$target_alias_dir/c++\"; fi\n");
+    let shebang = if full_source_bound {
+        "\"#!$SHELL_PROGRAM\""
     } else {
-        script.push_str("if [ -x \"$target_tool_dir/$target_cxx_program\" ]; then printf '%s\\n' '#!/bin/sh' > \"$target_alias_dir/c++\"; printf '%s\\n' 'set -eu' >> \"$target_alias_dir/c++\"; printf '%s\\n' \"MANTLE_TARGET_CC_PATH=\\\"$target_tool_dir/$target_cxx_program\\\"\" >> \"$target_alias_dir/c++\"; printf '%s\\n' 'export MANTLE_TARGET_CC_PATH' >> \"$target_alias_dir/c++\"; printf '%s\\n' \"exec \\\"$target_alias_dir/cc\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/c++\"; chmod +x \"$target_alias_dir/c++\"; fi\n");
-    }
-    script.push_str("PATH=\"$target_alias_dir:$PATH\"\n");
-    script.push_str("export PATH\n");
-    if full_source_bound {
-        script.push_str("for target_tool in ar ranlib; do case \"$target_tool\" in ar) target_program=\"$target_ar_program\" ;; ranlib) target_program=\"$target_ranlib_program\" ;; esac; if [ -x \"$target_tool_dir/$target_program\" ]; then printf '%s\\n' \"#!$SHELL_PROGRAM\" > \"$target_alias_dir/$target_tool\"; printf '%s\\n' \"exec \\\"$target_tool_dir/$target_program\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/$target_tool\"; chmod +x \"$target_alias_dir/$target_tool\"; fi; done\n");
-    } else {
-        script.push_str("for target_tool in ar ranlib; do case \"$target_tool\" in ar) target_program=\"$target_ar_program\" ;; ranlib) target_program=\"$target_ranlib_program\" ;; esac; if [ -x \"$target_tool_dir/$target_program\" ]; then printf '%s\\n' '#!/bin/sh' > \"$target_alias_dir/$target_tool\"; printf '%s\\n' \"exec \\\"$target_tool_dir/$target_program\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/$target_tool\"; chmod +x \"$target_alias_dir/$target_tool\"; fi; done\n");
-    }
-    script.push_str(&format!("export {FIRST_STAGE_TARGET_MRUSTC_CC_ENV_VAR}=\"$target_alias_dir/cc\"\n"));
-    script.push_str(&format!("export {FIRST_STAGE_TARGET_CARGO_CC_ENV_VAR}=\"$target_alias_dir/cc\"\n"));
-    script.push_str(&format!(
-        "if [ -x \"$target_alias_dir/c++\" ]; then export {FIRST_STAGE_TARGET_CARGO_CXX_ENV_VAR}=\"$target_alias_dir/c++\"; fi\n"
-    ));
-    script.push_str(&format!(
-        "if [ -x \"$target_alias_dir/ar\" ]; then export {FIRST_STAGE_TARGET_CARGO_AR_ENV_VAR}=\"$target_alias_dir/ar\"; fi\n"
-    ));
-    script.push_str(&format!(
-        "if [ -x \"$target_alias_dir/ranlib\" ]; then export {FIRST_STAGE_TARGET_CARGO_RANLIB_ENV_VAR}=\"$target_alias_dir/ranlib\"; fi\n"
-    ));
-    script.push_str("export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=\"$target_alias_dir/cc\"\n");
-    script.push_str("printf '%s\\n' \"using target linker wrapper: $target_alias_dir/cc -> $target_cc_path ($target_cc_machine); runtime CRT/unwind dir: $target_runtime_dir\"\n");
-    script.push_str("else\n");
-    script.push_str("  printf '%s\\n' \"using compiler-host linker for $RUSTC_TARGET; target sysroot remains $RUSTC_PROVIDER_TARGET_TRIPLE\"\n");
-    script.push_str("fi\n");
+        "'#!/bin/sh'"
+    };
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "if [ -x \"$target_tool_dir/$target_cxx_program\" ]; then printf '%s\\n' {shebang} > \"$target_alias_dir/c++\"; printf '%s\\n' 'set -eu' >> \"$target_alias_dir/c++\"; printf '%s\\n' \"MANTLE_TARGET_CC_PATH=\\\"$target_tool_dir/$target_cxx_program\\\"\" >> \"$target_alias_dir/c++\"; printf '%s\\n' 'export MANTLE_TARGET_CC_PATH' >> \"$target_alias_dir/c++\"; printf '%s\\n' \"exec \\\"$target_alias_dir/cc\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/c++\"; chmod +x \"$target_alias_dir/c++\"; fi\n",
+                "PATH=\"$target_alias_dir:$PATH\"\n",
+                "export PATH\n",
+                "for target_tool in ar ranlib; do case \"$target_tool\" in ar) target_program=\"$target_ar_program\" ;; ranlib) target_program=\"$target_ranlib_program\" ;; esac; if [ -x \"$target_tool_dir/$target_program\" ]; then printf '%s\\n' {shebang} > \"$target_alias_dir/$target_tool\"; printf '%s\\n' \"exec \\\"$target_tool_dir/$target_program\\\" \\\"\\$@\\\"\" >> \"$target_alias_dir/$target_tool\"; chmod +x \"$target_alias_dir/$target_tool\"; fi; done\n",
+                "export {mrustc_cc}=\"$target_alias_dir/cc\"\n",
+                "export {cargo_cc}=\"$target_alias_dir/cc\"\n",
+                "if [ -x \"$target_alias_dir/c++\" ]; then export {cargo_cxx}=\"$target_alias_dir/c++\"; fi\n",
+                "if [ -x \"$target_alias_dir/ar\" ]; then export {cargo_ar}=\"$target_alias_dir/ar\"; fi\n",
+                "if [ -x \"$target_alias_dir/ranlib\" ]; then export {cargo_ranlib}=\"$target_alias_dir/ranlib\"; fi\n",
+                "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=\"$target_alias_dir/cc\"\n",
+                "printf '%s\\n' \"using target linker wrapper: $target_alias_dir/cc -> $target_cc_path ($target_cc_machine); runtime CRT/unwind dir: $target_runtime_dir\"\n",
+                "else\n",
+                "  printf '%s\\n' \"using compiler-host linker for $RUSTC_TARGET; target sysroot remains $RUSTC_PROVIDER_TARGET_TRIPLE\"\n",
+                "fi\n",
+            ),
+            shebang = shebang,
+            mrustc_cc = FIRST_STAGE_TARGET_MRUSTC_CC_ENV_VAR,
+            cargo_cc = FIRST_STAGE_TARGET_CARGO_CC_ENV_VAR,
+            cargo_cxx = FIRST_STAGE_TARGET_CARGO_CXX_ENV_VAR,
+            cargo_ar = FIRST_STAGE_TARGET_CARGO_AR_ENV_VAR,
+            cargo_ranlib = FIRST_STAGE_TARGET_CARGO_RANLIB_ENV_VAR,
+        ),
+    );
 }
 
 fn push_first_stage_musl_host_llvm_runtime(script: &mut String, full_source_bound: bool) {
@@ -7676,26 +7562,29 @@ fn push_first_stage_build_pipeline(
 }
 
 fn push_first_stage_busybox_patch_normalization(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str("mrustc_patch_file=rustc-${RUSTC_VERSION}-src.patch\n");
-    script.push_str("mrustc_patch_tmp=\"$BUILD_DIR/rustc-source-busybox.patch\"\n");
-    script.push_str("mrustc_patch_skip=false\nmrustc_patch_skipped=0\n");
-    script.push_str(": > \"$mrustc_patch_tmp\"\n");
-    script.push_str("while IFS= read -r line || [ -n \"$line\" ]; do\n");
-    script.push_str("  case \"$line\" in\n");
-    script.push_str("    '--- compiler/rustc_errors/src/lib.rs'|'--- compiler/rustc_middle/src/ty/sty.rs') mrustc_patch_skip=true; mrustc_patch_skipped=$((mrustc_patch_skipped + 1)) ;;\n");
-    script.push_str("    '--- '*) mrustc_patch_skip=false; printf '%s\\n' \"$line\" >> \"$mrustc_patch_tmp\" ;;\n");
-    script.push_str(
-        "    *) if [ \"$mrustc_patch_skip\" = false ]; then printf '%s\\n' \"$line\" >> \"$mrustc_patch_tmp\"; fi ;;\n",
+    push_fmt(
+        script,
+        format_args!(
+            concat!(
+                "mrustc_patch_file=rustc-${{RUSTC_VERSION}}-src.patch\n",
+                "mrustc_patch_tmp=\"$BUILD_DIR/rustc-source-busybox.patch\"\n",
+                "mrustc_patch_skip=false\nmrustc_patch_skipped=0\n",
+                ": > \"$mrustc_patch_tmp\"\n",
+                "while IFS= read -r line || [ -n \"$line\" ]; do\n",
+                "  case \"$line\" in\n",
+                "    '--- compiler/rustc_errors/src/lib.rs'|'--- compiler/rustc_middle/src/ty/sty.rs') mrustc_patch_skip=true; mrustc_patch_skipped=$((mrustc_patch_skipped + 1)) ;;\n",
+                "    '--- '*) mrustc_patch_skip=false; printf '%s\\n' \"$line\" >> \"$mrustc_patch_tmp\" ;;\n",
+                "    *) if [ \"$mrustc_patch_skip\" = false ]; then printf '%s\\n' \"$line\" >> \"$mrustc_patch_tmp\"; fi ;;\n",
+                "  esac\n",
+                "done < \"$mrustc_patch_file\"\n",
+                "if [ \"$mrustc_patch_skipped\" -ne {skipped} ]; then printf '%s\\n' 'mrustc Rust patch lacks the exact BusyBox-incompatible section set' >&2; exit {exit}; fi\n",
+                "$COPY_PROGRAM \"$mrustc_patch_tmp\" \"$mrustc_patch_file\"\n",
+                "rm -f \"$mrustc_patch_tmp\"\n",
+            ),
+            skipped = FIRST_STAGE_BUSYBOX_PATCH_SKIPPED_SECTION_COUNT,
+            exit = FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+        ),
     );
-    script.push_str("  esac\n");
-    script.push_str("done < \"$mrustc_patch_file\"\n");
-    script.push_str(&format!(
-        "if [ \"$mrustc_patch_skipped\" -ne {FIRST_STAGE_BUSYBOX_PATCH_SKIPPED_SECTION_COUNT} ]; then printf '%s\\n' 'mrustc Rust patch lacks the exact BusyBox-incompatible section set' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("$COPY_PROGRAM \"$mrustc_patch_tmp\" \"$mrustc_patch_file\"\n");
-    script.push_str("rm -f \"$mrustc_patch_tmp\"\n");
 }
 
 fn push_first_stage_busybox_patch_replacements(script: &mut String) {
@@ -8052,38 +7941,15 @@ fn push_first_stage_rustc_explicit_sysroot_patch(script: &mut String) {
 }
 
 fn push_first_stage_musl_rustc_driver_rlib_patch(script: &mut String) {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
-    script.push_str(&format!("if [ \"$RUSTC_HOST_TRIPLE\" = \"{FIRST_STAGE_MUSL_TRIPLE}\" ]; then\n"));
-    script.push_str("printf '%s\\n' 'normalizing rustc_driver crate type for static musl compiler host'\n");
-    script.push_str(&format!("rustc_driver_manifest={FIRST_STAGE_RUSTC_DRIVER_MANIFEST}\n"));
-    script.push_str(&format!(
-        "if [ ! -f \"$rustc_driver_manifest\" ]; then printf '%s\\n' 'rustc_driver manifest missing before musl host normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("rustc_driver_manifest_tmp=\"$BUILD_DIR/rustc-driver-Cargo.toml\"\n");
-    script.push_str("rustc_driver_replaced=false\n");
-    script.push_str("rustc_driver_seen_rlib=false\n");
-    script.push_str(": > \"$rustc_driver_manifest_tmp\"\n");
-    script.push_str("while IFS= read -r line || [ -n \"$line\" ]; do\n");
-    script.push_str("  case \"$line\" in\n");
-    script.push_str(&format!(
-        "    {dylib}) printf '%s\\n' {rlib} >> \"$rustc_driver_manifest_tmp\"; rustc_driver_replaced=true ;;\n",
-        dylib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_DYLIB_CRATE_TYPE_LINE),
-        rlib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_RLIB_CRATE_TYPE_LINE),
-    ));
-    script.push_str(&format!(
-        "    {rlib}) printf '%s\\n' \"$line\" >> \"$rustc_driver_manifest_tmp\"; rustc_driver_seen_rlib=true ;;\n",
-        rlib = shell_quote(FIRST_STAGE_RUSTC_DRIVER_RLIB_CRATE_TYPE_LINE),
-    ));
-    script.push_str("    *) printf '%s\\n' \"$line\" >> \"$rustc_driver_manifest_tmp\" ;;\n");
-    script.push_str("  esac\n");
-    script.push_str("done < \"$rustc_driver_manifest\"\n");
-    script.push_str(&format!(
-        "if [ \"$rustc_driver_replaced\" = false ] && [ \"$rustc_driver_seen_rlib\" = false ]; then printf '%s\\n' 'rustc_driver manifest lacks expected crate-type line for musl host normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("$COPY_PROGRAM \"$rustc_driver_manifest_tmp\" \"$rustc_driver_manifest\"\n");
-    script.push_str("rm -f \"$rustc_driver_manifest_tmp\"\n");
-    script.push_str("fi\n");
+    push_musl_rustc_driver_rlib_patch(script, &MuslRustcDriverRlibPatchSpec {
+        host_var: "RUSTC_HOST_TRIPLE",
+        indent: "",
+        label_prefix: "",
+        manifest_expr: FIRST_STAGE_RUSTC_DRIVER_MANIFEST,
+        tmp_expr: "\"$BUILD_DIR/rustc-driver-Cargo.toml\"",
+        exit_code: FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
+        commit_cmd: "$COPY_PROGRAM \"$rustc_driver_manifest_tmp\" \"$rustc_driver_manifest\"\nrm -f \"$rustc_driver_manifest_tmp\"\n",
+    });
 }
 
 fn push_first_stage_run_rustc_host(script: &mut String, full_source_bound: bool) {
@@ -8149,44 +8015,64 @@ fn push_first_stage_musl_proc_macro_runtime_setup(script: &mut String) {
     script.push_str("run_rustc_final_seen_prefix2=false\n");
 }
 
+fn push_first_stage_replaced_or_seen_guards(script: &mut String, guards: &[(&str, &str, &str)]) {
+    for &(replaced_var, seen_var, message) in guards {
+        push_fmt(
+            script,
+            format_args!(
+                "if [ \"${replaced_var}\" = false ] && [ \"${seen_var}\" = false ]; then printf '%s\\n' '{message}' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
+            ),
+        );
+    }
+}
+
 fn push_first_stage_musl_proc_macro_runtime_patch(script: &mut String) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str(": > \"$run_rustc_ld_tmp\"\n");
-    script.push_str("while IFS= read -r line || [ -n \"$line\" ]; do\n");
-    script.push_str("  if [ \"$line\" = \"$run_rustc_ld_original_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_ld_runtime_line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("    run_rustc_ld_replaced=true\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_ld_runtime_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("    run_rustc_ld_seen_runtime=true\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_stage2_original_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_stage2_runtime_line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("    run_rustc_stage2_replaced=true\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_stage2_runtime_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("    run_rustc_stage2_seen_runtime=true\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_final_original_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_final_prefix2_line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("    run_rustc_final_replaced=true\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_final_prefix2_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("    run_rustc_final_seen_prefix2=true\n");
-    script.push_str("  else\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n");
-    script.push_str("  fi\n");
-    script.push_str("done < \"$run_rustc_makefile\"\n");
-    script.push_str(&format!(
-        "if [ \"$run_rustc_ld_replaced\" = false ] && [ \"$run_rustc_ld_seen_runtime\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected LD_LIBRARY_PATH line for proc-macro runtime normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
+    script.push_str(concat!(
+        ": > \"$run_rustc_ld_tmp\"\n",
+        "while IFS= read -r line || [ -n \"$line\" ]; do\n",
+        "  if [ \"$line\" = \"$run_rustc_ld_original_line\" ]; then\n",
+        "    printf '%s\\n' \"$run_rustc_ld_runtime_line\" >> \"$run_rustc_ld_tmp\"\n",
+        "    run_rustc_ld_replaced=true\n",
+        "  elif [ \"$line\" = \"$run_rustc_ld_runtime_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n",
+        "    run_rustc_ld_seen_runtime=true\n",
+        "  elif [ \"$line\" = \"$run_rustc_stage2_original_line\" ]; then\n",
+        "    printf '%s\\n' \"$run_rustc_stage2_runtime_line\" >> \"$run_rustc_ld_tmp\"\n",
+        "    run_rustc_stage2_replaced=true\n",
+        "  elif [ \"$line\" = \"$run_rustc_stage2_runtime_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n",
+        "    run_rustc_stage2_seen_runtime=true\n",
+        "  elif [ \"$line\" = \"$run_rustc_final_original_line\" ]; then\n",
+        "    printf '%s\\n' \"$run_rustc_final_prefix2_line\" >> \"$run_rustc_ld_tmp\"\n",
+        "    run_rustc_final_replaced=true\n",
+        "  elif [ \"$line\" = \"$run_rustc_final_prefix2_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n",
+        "    run_rustc_final_seen_prefix2=true\n",
+        "  else\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_ld_tmp\"\n",
+        "  fi\n",
+        "done < \"$run_rustc_makefile\"\n",
     ));
-    script.push_str(&format!(
-        "if [ \"$run_rustc_stage2_replaced\" = false ] && [ \"$run_rustc_stage2_seen_runtime\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected stage2 Cargo env line for runtime normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str(&format!(
-        "if [ \"$run_rustc_final_replaced\" = false ] && [ \"$run_rustc_final_seen_prefix2\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected final rustc Cargo env line for prefix-2 host normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("$COPY_PROGRAM \"$run_rustc_ld_tmp\" \"$run_rustc_makefile\"\n");
-    script.push_str("rm -f \"$run_rustc_ld_tmp\"\n");
+    push_first_stage_replaced_or_seen_guards(script, &[
+        (
+            "run_rustc_ld_replaced",
+            "run_rustc_ld_seen_runtime",
+            "mrustc run_rustc Makefile lacks expected LD_LIBRARY_PATH line for proc-macro runtime normalization",
+        ),
+        (
+            "run_rustc_stage2_replaced",
+            "run_rustc_stage2_seen_runtime",
+            "mrustc run_rustc Makefile lacks expected stage2 Cargo env line for runtime normalization",
+        ),
+        (
+            "run_rustc_final_replaced",
+            "run_rustc_final_seen_prefix2",
+            "mrustc run_rustc Makefile lacks expected final rustc Cargo env line for prefix-2 host normalization",
+        ),
+    ]);
+    script.push_str("$COPY_PROGRAM \"$run_rustc_ld_tmp\" \"$run_rustc_makefile\"\nrm -f \"$run_rustc_ld_tmp\"\n");
     push_first_stage_run_rustc_static_sysroot_patch(script);
     push_first_stage_run_rustc_cargo_all_static_patch(script);
     script.push_str("fi\n");
@@ -8270,69 +8156,79 @@ fn push_first_stage_run_rustc_static_sysroot_setup(script: &mut String) {
 fn push_first_stage_run_rustc_static_sysroot_rewrite(script: &mut String) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str("while IFS= read -r line || [ -n \"$line\" ]; do\n");
-    script.push_str("  if [ \"$line\" = \"$run_rustc_stage1_rule\" ]; then\n");
-    script.push_str("    run_rustc_rule_context=stage1\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_stage2_rule\" ]; then\n");
-    script.push_str("    run_rustc_rule_context=stage2\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str(
+    script.push_str(concat!(
+        "while IFS= read -r line || [ -n \"$line\" ]; do\n",
+        "  if [ \"$line\" = \"$run_rustc_stage1_rule\" ]; then\n",
+        "    run_rustc_rule_context=stage1\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "  elif [ \"$line\" = \"$run_rustc_stage2_rule\" ]; then\n",
+        "    run_rustc_rule_context=stage2\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
         "  elif [ \"$line\" = \"$run_rustc_copy_line\" ] && [ \"$run_rustc_rule_context\" = stage1 ]; then\n",
-    );
-    script.push_str("    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_stage1_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_stage1_wrapper_replaced=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str(
+        "    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    printf '%s\\n' \"$run_rustc_stage1_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_stage1_wrapper_replaced=true\n",
+        "    run_rustc_rule_context=\n",
         "  elif [ \"$line\" = \"$run_rustc_copy_line\" ] && [ \"$run_rustc_rule_context\" = stage2 ]; then\n",
+        "    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    printf '%s\\n' \"$run_rustc_stage2_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_stage2_wrapper_replaced=true\n",
+        "    run_rustc_rule_context=\n",
+        "  elif [ \"$line\" = \"$run_rustc_stage1_wrapper_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_stage1_wrapper_seen=true\n",
+        "    run_rustc_rule_context=\n",
+        "  elif [ \"$line\" = \"$run_rustc_stage2_wrapper_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_stage2_wrapper_seen=true\n",
+        "    run_rustc_rule_context=\n",
+        "  elif [ \"$line\" = \"$run_rustc_final_wrapper_line\" ]; then\n",
+        "    printf '%s\\n' \"$run_rustc_final_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    printf '%s\\n' \"$run_rustc_final_sysroot_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_final_symlink_seen=true\n",
+        "    run_rustc_final_wrapper_replaced=true\n",
+        "    run_rustc_rule_context=\n",
+        "  elif [ \"$line\" = \"$run_rustc_final_symlink_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_final_symlink_seen=true\n",
+        "    run_rustc_rule_context=\n",
+        "  elif [ \"$line\" = \"$run_rustc_final_sysroot_wrapper_line\" ]; then\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "    run_rustc_final_wrapper_seen=true\n",
+        "    run_rustc_rule_context=\n",
+        "  else\n",
+        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+        "  fi\n",
+        "done < \"$run_rustc_makefile\"\n",
+    ));
+    push_first_stage_replaced_or_seen_guards(script, &[
+        (
+            "run_rustc_stage1_wrapper_replaced",
+            "run_rustc_stage1_wrapper_seen",
+            "mrustc run_rustc Makefile lacks expected stage1 rustc copy rule for sysroot normalization",
+        ),
+        (
+            "run_rustc_stage2_wrapper_replaced",
+            "run_rustc_stage2_wrapper_seen",
+            "mrustc run_rustc Makefile lacks expected stage2 rustc copy rule for sysroot normalization",
+        ),
+    ]);
+    push_fmt(
+        script,
+        format_args!(
+            "if [ \"$run_rustc_final_symlink_seen\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected final rustc symlink rule for sysroot normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
+        ),
     );
-    script.push_str("    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_stage2_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_stage2_wrapper_replaced=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_stage1_wrapper_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_stage1_wrapper_seen=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_stage2_wrapper_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_stage2_wrapper_seen=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_final_wrapper_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_final_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    printf '%s\\n' \"$run_rustc_final_sysroot_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_final_symlink_seen=true\n");
-    script.push_str("    run_rustc_final_wrapper_replaced=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_final_symlink_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_final_symlink_seen=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str("  elif [ \"$line\" = \"$run_rustc_final_sysroot_wrapper_line\" ]; then\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("    run_rustc_final_wrapper_seen=true\n");
-    script.push_str("    run_rustc_rule_context=\n");
-    script.push_str("  else\n");
-    script.push_str("    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n");
-    script.push_str("  fi\n");
-    script.push_str("done < \"$run_rustc_makefile\"\n");
-    script.push_str(&format!(
-        "if [ \"$run_rustc_stage1_wrapper_replaced\" = false ] && [ \"$run_rustc_stage1_wrapper_seen\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected stage1 rustc copy rule for sysroot normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str(&format!(
-        "if [ \"$run_rustc_stage2_wrapper_replaced\" = false ] && [ \"$run_rustc_stage2_wrapper_seen\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected stage2 rustc copy rule for sysroot normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str(&format!(
-        "if [ \"$run_rustc_final_symlink_seen\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected final rustc symlink rule for sysroot normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str(&format!(
-        "if [ \"$run_rustc_final_wrapper_replaced\" = false ] && [ \"$run_rustc_final_wrapper_seen\" = false ]; then printf '%s\\n' 'mrustc run_rustc Makefile lacks expected final rustc wrapper for sysroot normalization' >&2; exit {FIRST_STAGE_BUILD_FAILED_EXIT_CODE}; fi\n"
-    ));
-    script.push_str("$COPY_PROGRAM \"$run_rustc_sysroot_tmp\" \"$run_rustc_makefile\"\n");
-    script.push_str("rm -f \"$run_rustc_sysroot_tmp\"\n");
+    push_first_stage_replaced_or_seen_guards(script, &[(
+        "run_rustc_final_wrapper_replaced",
+        "run_rustc_final_wrapper_seen",
+        "mrustc run_rustc Makefile lacks expected final rustc wrapper for sysroot normalization",
+    )]);
+    script.push_str(
+        "$COPY_PROGRAM \"$run_rustc_sysroot_tmp\" \"$run_rustc_makefile\"\nrm -f \"$run_rustc_sysroot_tmp\"\n",
+    );
 }
 
 fn push_first_stage_run_rustc_target(script: &mut String, full_source_bound: bool) {

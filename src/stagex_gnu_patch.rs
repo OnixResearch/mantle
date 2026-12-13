@@ -445,30 +445,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[GnuPatchOutputReport]) -> Result<(), StagexGnuPatchError> {
-    if outputs.len() != GNU_PATCH_EXPECTED_OUTPUTS.len() {
-        return Err(StagexGnuPatchError::Materialization(format!(
-            "GNU patch output count mismatch: expected {}, observed {}",
-            GNU_PATCH_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in GNU_PATCH_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexGnuPatchError::Materialization(format!(
-                "GNU patch output {} is missing",
-                expected.artifact_id
-            )));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexGnuPatchError::Materialization(format!(
-                "GNU patch output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), GNU_PATCH_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &GNU_PATCH_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("GNU patch"),
+    )
 }
 
 fn validate_materialized_source(record: &SourceRecord, output_path: &Path) -> Result<(), StagexGnuPatchError> {

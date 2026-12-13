@@ -968,27 +968,54 @@ impl EvidenceState {
     fn load() -> Self {
         Self {
             binutils_tcc_tool_smoke_checked: checked_binutils_tcc_tool_smoke(),
-            gcc40_placeholder_inventory_checked: checked_gcc40_placeholder_inventory(),
-            gcc40_native_boundary_checked: checked_gcc40_native_boundary(),
-            gcc40_configure_preprocess_bridge_checked: checked_gcc40_configure_preprocess_bridge(),
-            gcc40_native_cc1_build_frontier_checked: checked_gcc40_native_cc1_build_frontier(),
-            tcc_musl_contracts_checked: checked_tcc_musl_contracts(),
-            sed409_musl_bridge_boundary_checked: checked_sed409_musl_bridge_boundary(),
-            m4_147_musl_bridge_boundary_checked: checked_m4_147_musl_bridge_boundary(),
-            bzip2_108_musl_runtime_boundary_checked: checked_bzip2_108_musl_runtime_boundary(),
-            bzip2_tcc_archive_bypass_boundary_checked: checked_bzip2_tcc_archive_bypass_boundary(),
-            bwrap_seed_header_boundary_checked: checked_bwrap_seed_header_boundary(),
-            busybox_static_musl_link_boundary_checked: checked_busybox_static_musl_link_boundary(),
-            grep_24_musl_bridge_boundary_checked: checked_grep_24_musl_bridge_boundary(),
-            musl_1124_tcc_musl_bridge_boundary_checked: checked_musl_1124_tcc_musl_bridge_boundary(),
-            musl_1124_tcc_archive_boundary_checked: checked_musl_1124_tcc_archive_boundary(),
-            tcc_musl_handoff_bridge_boundaries_checked: checked_tcc_musl_handoff_bridge_boundaries(),
-            stagex_transition_lineage_checked: checked_stagex_transition_lineage(),
-            tinycc_0927_mes_handoff_boundary_checked: checked_tinycc_0927_mes_handoff_boundary(),
-            diagnostic_derivation_boundary_inventory_checked: checked_diagnostic_derivation_boundary_inventory(),
+            gcc40_placeholder_inventory_checked: checked_file_requirements(GCC40_PLACEHOLDER_INVENTORY_CHECKS),
+            gcc40_native_boundary_checked: checked_file_requirements(GCC40_NATIVE_BOUNDARY_CHECKS),
+            gcc40_configure_preprocess_bridge_checked: checked_file_requirements(
+                GCC40_CONFIGURE_PREPROCESS_BRIDGE_CHECKS,
+            ),
+            gcc40_native_cc1_build_frontier_checked: checked_file_requirements(GCC40_NATIVE_CC1_BUILD_FRONTIER_CHECKS),
+            tcc_musl_contracts_checked: checked_file_requirements(TCC_MUSL_CONTRACTS_CHECKS),
+            sed409_musl_bridge_boundary_checked: checked_file_requirements(SED409_MUSL_BRIDGE_BOUNDARY_CHECKS),
+            m4_147_musl_bridge_boundary_checked: checked_file_requirements(M4_147_MUSL_BRIDGE_BOUNDARY_CHECKS),
+            bzip2_108_musl_runtime_boundary_checked: checked_file_requirements(BZIP2_108_MUSL_RUNTIME_BOUNDARY_CHECKS),
+            bzip2_tcc_archive_bypass_boundary_checked: checked_file_requirements(
+                BZIP2_TCC_ARCHIVE_BYPASS_BOUNDARY_CHECKS,
+            ),
+            bwrap_seed_header_boundary_checked: checked_file_requirements(BWRAP_SEED_HEADER_BOUNDARY_CHECKS),
+            busybox_static_musl_link_boundary_checked: checked_file_requirements(
+                BUSYBOX_STATIC_MUSL_LINK_BOUNDARY_CHECKS,
+            ),
+            grep_24_musl_bridge_boundary_checked: checked_file_requirements(GREP_24_MUSL_BRIDGE_BOUNDARY_CHECKS),
+            musl_1124_tcc_musl_bridge_boundary_checked: checked_file_requirements(
+                MUSL_1124_TCC_MUSL_BRIDGE_BOUNDARY_CHECKS,
+            ),
+            musl_1124_tcc_archive_boundary_checked: checked_file_requirements(MUSL_1124_TCC_ARCHIVE_BOUNDARY_CHECKS),
+            tcc_musl_handoff_bridge_boundaries_checked: checked_file_requirements(
+                TCC_MUSL_HANDOFF_BRIDGE_BOUNDARIES_CHECKS,
+            ),
+            stagex_transition_lineage_checked: checked_file_requirements(STAGEX_TRANSITION_LINEAGE_CHECKS),
+            tinycc_0927_mes_handoff_boundary_checked: checked_file_requirements(
+                TINYCC_0927_MES_HANDOFF_BOUNDARY_CHECKS,
+            ),
+            diagnostic_derivation_boundary_inventory_checked: checked_file_requirements(
+                DIAGNOSTIC_DERIVATION_BOUNDARY_INVENTORY_CHECKS,
+            ),
             full_source_provider_fixed_point_checked: checked_full_source_provider_fixed_point(),
         }
     }
+}
+
+struct FileNeedleRequirement {
+    path: &'static str,
+    needles: &'static [&'static str],
+}
+
+const fn file_req(path: &'static str, needles: &'static [&'static str]) -> FileNeedleRequirement {
+    FileNeedleRequirement { path, needles }
+}
+
+fn checked_file_requirements(requirements: &[FileNeedleRequirement]) -> bool {
+    requirements.iter().all(|req| checked_evidence_file(req.path, req.needles).is_some())
 }
 
 fn checked_evidence_file(path: &str, needles: &[&str]) -> Option<String> {
@@ -1141,8 +1168,8 @@ fn checked_binutils_tcc_tool_smoke() -> bool {
     content.matches("\"exit_status\": 0").count() >= 6
 }
 
-fn checked_gcc40_placeholder_inventory() -> bool {
-    checked_evidence_file("bootstrap/evidence/gcc-4.0-placeholder-inventory.json", &[
+const GCC40_PLACEHOLDER_INVENTORY_CHECKS: &[FileNeedleRequirement] =
+    &[file_req("bootstrap/evidence/gcc-4.0-placeholder-inventory.json", &[
         "\"schema\": \"mantle-gcc40-placeholder-inventory-v1\"",
         "\"derivation\": \"bootstrap/gcc-4.0.ncl\"",
         "\"status\": \"inventory-only\"",
@@ -1153,12 +1180,11 @@ fn checked_gcc40_placeholder_inventory() -> bool {
         "\"line\": 1724",
         "\"classification\": \"checked placeholder/frontier marker debt\"",
         "inventory only; does not prove native GCC 4.0 correctness",
-    ])
-    .is_some()
-}
+    ])];
 
-fn checked_gcc40_native_cc1_build_frontier() -> bool {
-    checked_evidence_file("bootstrap/evidence/gcc-4.0-native-cc1-build-frontier.json", &[
+const GCC40_NATIVE_CC1_BUILD_FRONTIER_CHECKS: &[FileNeedleRequirement] = &[file_req(
+    "bootstrap/evidence/gcc-4.0-native-cc1-build-frontier.json",
+    &[
         "\"schema\": \"mantle-gcc40-native-cc1-build-frontier-v1\"",
         "\"derivation\": \"bootstrap/gcc-4.0.ncl\"",
         "\"status\": \"frontier-only\"",
@@ -1170,12 +1196,12 @@ fn checked_gcc40_native_cc1_build_frontier() -> bool {
         "through TinyCC/Mes diagnostics and segfault; seed the same inert files",
         "frontier-only receipt; does not prove native GCC 4.0 compiler correctness",
         "evidence-backed partial; does not prove native/full GCC 4.0 correctness",
-    ])
-    .is_some()
-}
+    ],
+)];
 
-fn checked_gcc40_configure_preprocess_bridge() -> bool {
-    checked_evidence_file("bootstrap/evidence/gcc-4.0-configure-preprocess-bridge.json", &[
+const GCC40_CONFIGURE_PREPROCESS_BRIDGE_CHECKS: &[FileNeedleRequirement] = &[file_req(
+    "bootstrap/evidence/gcc-4.0-configure-preprocess-bridge.json",
+    &[
         "\"schema\": \"mantle-gcc40-configure-preprocess-bridge-v1\"",
         "\"derivation\": \"bootstrap/gcc-4.0-native.ncl\"",
         "\"status\": \"bounded-provisional\"",
@@ -1184,12 +1210,11 @@ fn checked_gcc40_configure_preprocess_bridge() -> bool {
         "\"provider_eligible\": false",
         "\"general preprocessing correctness\"",
         "\"native GCC 4.0 correctness\"",
-    ])
-    .is_some()
-}
+    ],
+)];
 
-fn checked_gcc40_native_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/gcc-4.0-native-boundary.json", &[
+const GCC40_NATIVE_BOUNDARY_CHECKS: &[FileNeedleRequirement] =
+    &[file_req("bootstrap/evidence/gcc-4.0-native-boundary.json", &[
         "\"schema\": \"mantle-gcc40-native-boundary-v1\"",
         "\"derivation\": \"bootstrap/gcc-4.0.ncl\"",
         "\"status\": \"boundary-only\"",
@@ -1200,38 +1225,34 @@ fn checked_gcc40_native_boundary() -> bool {
         "under the c-parse flags deterministically segfaults TinyCC after that",
         "the validated TinyCC handoff. This remains a bridge until native cc1 builds.",
         "\"parity_effect\": \"evidence-backed partial; does not prove native gcc.4.0 correctness\"",
-    ])
-    .is_some()
-}
+    ])];
 
-fn checked_source_file(path: &str, needles: &[&str]) -> bool {
-    checked_evidence_file(path, needles).is_some()
-}
-
-fn checked_tcc_musl_contracts() -> bool {
-    checked_source_file("bootstrap/tcc-musl-prep.ncl", &[
+const TCC_MUSL_CONTRACTS_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/tcc-musl-prep.ncl", &[
         "name = \"tcc-0.9.27-musl-prep\"",
         "tcc-musl-prep: compile object",
         "tcc-musl-prep: link executable",
         "test -x \"$out/bin/tcc\"",
         "\"$out/bin/tcc\" -v",
-    ]) && checked_source_file("bootstrap/tcc-musl.ncl", &[
+    ]),
+    file_req("bootstrap/tcc-musl.ncl", &[
         "name = \"tcc-0.9.27-musl\"",
         "tcc-musl: verify output contract",
         "tcc-musl: smoke compile",
         "test \"$smoke_rc\" -eq 0",
         "test -s smoke.o",
-    ]) && checked_source_file("bootstrap/tcc-musl-v2.ncl", &[
+    ]),
+    file_req("bootstrap/tcc-musl-v2.ncl", &[
         "name = \"tcc-0.9.27-musl-v2\"",
         "tcc-musl: verify output contract",
         "tcc-musl: smoke compile",
         "test \"$smoke_rc\" -eq 0",
         "test -s smoke.o",
-    ])
-}
+    ]),
+];
 
-fn checked_tinycc_0927_mes_handoff_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/tinycc-0927-mes-handoff-boundary.json", &[
+const TINYCC_0927_MES_HANDOFF_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/tinycc-0927-mes-handoff-boundary.json", &[
         "\"schema\": \"mantle-tinycc-0927-mes-handoff-boundary-v1\"",
         "\"derivation\": \"bootstrap/tinycc.ncl\"",
         "\"status\": \"bridge-boundary-only\"",
@@ -1240,20 +1261,19 @@ fn checked_tinycc_0927_mes_handoff_boundary() -> bool {
         "063c1494190a22b684d7fe0d5ea50d96aa85d5bfc6a77755e9d1e4425076ccc7",
         "tcc version 0.9.27 (x86_64 Linux)",
         "does not prove full TinyCC 0.9.27 source correctness",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/tinycc.ncl", &[
-            "This derivation mirrors the live-bootstrap part boundary",
-            "arguments instead of printing literal `%s:%d` placeholders.",
-            "compile objects but segfault in the executable/DLL output path.",
-            "varargs/path diagnostics and can corrupt the final static link.",
-            "\"$out/bin/tcc\" -version",
-            "test -s \"$out/lib/mes/libc.a\"",
-        ])
-}
+    ]),
+    file_req("bootstrap/tinycc.ncl", &[
+        "This derivation mirrors the live-bootstrap part boundary",
+        "arguments instead of printing literal `%s:%d` placeholders.",
+        "compile objects but segfault in the executable/DLL output path.",
+        "varargs/path diagnostics and can corrupt the final static link.",
+        "\"$out/bin/tcc\" -version",
+        "test -s \"$out/lib/mes/libc.a\"",
+    ]),
+];
 
-fn checked_sed409_musl_bridge_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/sed-4.0.9-musl-bridge-boundary.json", &[
+const SED409_MUSL_BRIDGE_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/sed-4.0.9-musl-bridge-boundary.json", &[
         "\"schema\": \"mantle-sed409-musl-bridge-boundary-v1\"",
         "\"derivation\": \"bootstrap/sed-4.0.9-musl.ncl\"",
         "\"status\": \"bridge-boundary-only\"",
@@ -1262,19 +1282,18 @@ fn checked_sed409_musl_bridge_boundary() -> bool {
         "sed-tcc bridge input missing",
         "sed bridge copy missing",
         "sed409-musl-bridge-ok",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/sed-4.0.9-musl.ncl", &[
-            "This TinyCC/musl handoff currently segfaults while compiling the GNU",
-            "sed 4.0.9 getline replacement",
-            "sed-tcc bridge input missing",
-            "sed bridge copy missing",
-            "sed409-musl-bridge-ok",
-        ])
-}
+    ]),
+    file_req("bootstrap/sed-4.0.9-musl.ncl", &[
+        "This TinyCC/musl handoff currently segfaults while compiling the GNU",
+        "sed 4.0.9 getline replacement",
+        "sed-tcc bridge input missing",
+        "sed bridge copy missing",
+        "sed409-musl-bridge-ok",
+    ]),
+];
 
-fn checked_m4_147_musl_bridge_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/m4-1.4.7-musl-bridge-boundary.json", &[
+const M4_147_MUSL_BRIDGE_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/m4-1.4.7-musl-bridge-boundary.json", &[
         "\"schema\": \"mantle-m4-147-musl-provider-frontier-v2\"",
         "\"derivation\": \"bootstrap/m4-1.4.7-musl.ncl\"",
         "\"status\": \"diagnostic-source-build\"",
@@ -1282,17 +1301,16 @@ fn checked_m4_147_musl_bridge_boundary() -> bool {
         "\"awk_macro_bridge\": false",
         "consumer_build",
         "non_claims",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/m4-1.4.7-musl.ncl", &[
-            "Build genuine GNU M4 1.4.7 with the source-built TinyCC compiler shell",
-            "macro bridge, or ambient tool discovery participates in the provider",
-            "tcc-musl-v2",
-        ])
-}
+    ]),
+    file_req("bootstrap/m4-1.4.7-musl.ncl", &[
+        "Build genuine GNU M4 1.4.7 with the source-built TinyCC compiler shell",
+        "macro bridge, or ambient tool discovery participates in the provider",
+        "tcc-musl-v2",
+    ]),
+];
 
-fn checked_bzip2_108_musl_runtime_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/bzip2-1.0.8-musl-runtime-boundary.json", &[
+const BZIP2_108_MUSL_RUNTIME_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/bzip2-1.0.8-musl-runtime-boundary.json", &[
         "\"schema\": \"mantle-bzip2-108-musl-runtime-boundary-v1\"",
         "\"derivation\": \"bootstrap/bzip2-1.0.8-musl.ncl\"",
         "\"status\": \"runtime-boundary-only\"",
@@ -1301,18 +1319,17 @@ fn checked_bzip2_108_musl_runtime_boundary() -> bool {
         "crunch-start.o bzip2.o",
         "\"observed_exit_status\": 139",
         "segmentation fault before help output",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/bzip2-1.0.8-musl.ncl", &[
-            "The Mes-linked tcc-musl-v2 bridge can still hit its fragile library",
-            "compile objects, then link with declared musl",
-            "crunch-start.o bzip2.o",
-            "\"$TCC/lib/tcc/libtcc1.a\" \"$MUSL/lib/libc.a\"",
-        ])
-}
+    ]),
+    file_req("bootstrap/bzip2-1.0.8-musl.ncl", &[
+        "The Mes-linked tcc-musl-v2 bridge can still hit its fragile library",
+        "compile objects, then link with declared musl",
+        "crunch-start.o bzip2.o",
+        "\"$TCC/lib/tcc/libtcc1.a\" \"$MUSL/lib/libc.a\"",
+    ]),
+];
 
-fn checked_bzip2_tcc_archive_bypass_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/bzip2-tcc-archive-bypass-boundary.json", &[
+const BZIP2_TCC_ARCHIVE_BYPASS_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/bzip2-tcc-archive-bypass-boundary.json", &[
         "\"schema\": \"mantle-bzip2-tcc-archive-bypass-boundary-v1\"",
         "\"derivation\": \"bootstrap/bzip2-tcc.ncl\"",
         "\"status\": \"source-boundary-only\"",
@@ -1321,19 +1338,18 @@ fn checked_bzip2_tcc_archive_bypass_boundary() -> bool {
         "libbz2.a, so link the objects directly instead of using `tcc -ar`.",
         "tcc: ar: can't open file",
         "does not prove bzip2-tcc archive or runtime correctness",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/bzip2-tcc.ncl", &[
-            "Compile library objects. This part installs only executables, not",
-            "libbz2.a, so link the objects directly instead of using `tcc -ar`.",
-            "The Mes-built TinyCC ar path can segfault after emitting only",
-            "tcc: ar: can't open file",
-            "tcc -static bzip2.o $BZLIB_OBJS -o bzip2",
-        ])
-}
+    ]),
+    file_req("bootstrap/bzip2-tcc.ncl", &[
+        "Compile library objects. This part installs only executables, not",
+        "libbz2.a, so link the objects directly instead of using `tcc -ar`.",
+        "The Mes-built TinyCC ar path can segfault after emitting only",
+        "tcc: ar: can't open file",
+        "tcc -static bzip2.o $BZLIB_OBJS -o bzip2",
+    ]),
+];
 
-fn checked_bwrap_seed_header_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/bwrap-seed-header-boundary.json", &[
+const BWRAP_SEED_HEADER_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/bwrap-seed-header-boundary.json", &[
         "\"schema\": \"mantle-bwrap-seed-header-boundary-v1\"",
         "\"derivation\": \"bootstrap/bwrap.ncl\"",
         "\"status\": \"source-boundary-only\"",
@@ -1341,19 +1357,18 @@ fn checked_bwrap_seed_header_boundary() -> bool {
         "\"expected_complete\": false",
         "The normalized seed contract puts those headers in the target sysroot.",
         "does not prove full bwrap source/runtime correctness",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/bwrap.ncl", &[
-            "Find the bootstrap seed toolchain for kernel headers.",
-            "raw kernel headers like <linux/capability.h> and <linux/loop.h>.",
-            "The normalized seed contract puts those headers in the target sysroot.",
-            "SEED_INC=\"-I$SEED_ROOT/%{seed_target}/include\"",
-            "gcc -static -Os -pipe",
-        ])
-}
+    ]),
+    file_req("bootstrap/bwrap.ncl", &[
+        "Find the bootstrap seed toolchain for kernel headers.",
+        "raw kernel headers like <linux/capability.h> and <linux/loop.h>.",
+        "The normalized seed contract puts those headers in the target sysroot.",
+        "SEED_INC=\"-I$SEED_ROOT/%{seed_target}/include\"",
+        "gcc -static -Os -pipe",
+    ]),
+];
 
-fn checked_busybox_static_musl_link_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/busybox-static-musl-link-boundary.json", &[
+const BUSYBOX_STATIC_MUSL_LINK_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/busybox-static-musl-link-boundary.json", &[
         "\"schema\": \"mantle-busybox-static-musl-link-boundary-v1\"",
         "\"derivation\": \"bootstrap/busybox.ncl\"",
         "\"status\": \"source-boundary-only\"",
@@ -1361,20 +1376,19 @@ fn checked_busybox_static_musl_link_boundary() -> bool {
         "\"expected_complete\": false",
         "The bootstrap GCC targets musl, so -static links against musl libc.",
         "does not prove full busybox source/runtime correctness",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/busybox.ncl", &[
-            "Set up musl library paths for GCC.",
-            "The bootstrap GCC targets musl, so -static links against musl libc.",
-            "export LIBRARY_PATH=\"$GCC_LIB:${LIBRARY_PATH:-}\"",
-            "export HOSTCC=\"gcc -static\"",
-            "LDFLAGS=\"-static\"",
-            "Busybox build complete: $out/bin/busybox",
-        ])
-}
+    ]),
+    file_req("bootstrap/busybox.ncl", &[
+        "Set up musl library paths for GCC.",
+        "The bootstrap GCC targets musl, so -static links against musl libc.",
+        "export LIBRARY_PATH=\"$GCC_LIB:${LIBRARY_PATH:-}\"",
+        "export HOSTCC=\"gcc -static\"",
+        "LDFLAGS=\"-static\"",
+        "Busybox build complete: $out/bin/busybox",
+    ]),
+];
 
-fn checked_grep_24_musl_bridge_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/grep-2.4-musl-bridge-boundary.json", &[
+const GREP_24_MUSL_BRIDGE_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/grep-2.4-musl-bridge-boundary.json", &[
         "\"schema\": \"mantle-grep-24-musl-bridge-boundary-v1\"",
         "\"derivation\": \"bootstrap/grep-2.4-musl.ncl\"",
         "\"status\": \"bridge-boundary-only\"",
@@ -1383,18 +1397,17 @@ fn checked_grep_24_musl_bridge_boundary() -> bool {
         "small grep-compatible bootstrap bridge",
         "\"--version reports GNU grep 2.4\"",
         "literal match, quiet match, inverted match",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/grep-2.4-musl.ncl", &[
-            "upstream grep 2.4 driver trips this TinyCC handoff while compiling",
-            "src/grep.c",
-            "small grep-compatible bootstrap bridge",
-            "-q/-v/-i/-n/-e/-E/-F option subset",
-        ])
-}
+    ]),
+    file_req("bootstrap/grep-2.4-musl.ncl", &[
+        "upstream grep 2.4 driver trips this TinyCC handoff while compiling",
+        "src/grep.c",
+        "small grep-compatible bootstrap bridge",
+        "-q/-v/-i/-n/-e/-E/-F option subset",
+    ]),
+];
 
-fn checked_musl_1124_tcc_musl_bridge_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/musl-1.1.24-tcc-musl-bridge-boundary.json", &[
+const MUSL_1124_TCC_MUSL_BRIDGE_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/musl-1.1.24-tcc-musl-bridge-boundary.json", &[
         "\"schema\": \"mantle-musl-1124-tcc-musl-bridge-boundary-v1\"",
         "\"derivation\": \"bootstrap/musl-1.1.24-tcc-musl.ncl\"",
         "\"status\": \"bridge-boundary-only\"",
@@ -1403,18 +1416,17 @@ fn checked_musl_1124_tcc_musl_bridge_boundary() -> bool {
         "first-stage source compatibility bridge",
         "CRUNCH bridge TinyCC builtin va_list",
         "installed lib/libc.a exists",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/musl-1.1.24-tcc-musl.ncl", &[
-            "first-stage source compatibility bridge",
-            "CRUNCH bridge TinyCC builtin va_list",
-            "Verify the first-musl output contract",
-            "test -f \"$out/lib/libc.a\"",
-        ])
-}
+    ]),
+    file_req("bootstrap/musl-1.1.24-tcc-musl.ncl", &[
+        "first-stage source compatibility bridge",
+        "CRUNCH bridge TinyCC builtin va_list",
+        "Verify the first-musl output contract",
+        "test -f \"$out/lib/libc.a\"",
+    ]),
+];
 
-fn checked_musl_1124_tcc_archive_boundary() -> bool {
-    checked_evidence_file("bootstrap/evidence/musl-1.1.24-tcc-archive-boundary.json", &[
+const MUSL_1124_TCC_ARCHIVE_BOUNDARY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/musl-1.1.24-tcc-archive-boundary.json", &[
         "\"schema\": \"mantle-musl-1124-tcc-archive-boundary-v1\"",
         "\"derivation\": \"bootstrap/musl-1.1.24-tcc.ncl\"",
         "\"status\": \"archive-boundary-only\"",
@@ -1423,39 +1435,31 @@ fn checked_musl_1124_tcc_archive_boundary() -> bool {
         "CRUNCH bridge TinyCC builtin va_list",
         "installed lib/libc.a exists and has ar magic",
         "truncated or malformed",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/musl-1.1.24-tcc.ncl", &[
-            "Build musl 1.1.24 using the tcc-musl-prep compiler",
-            "This is the first real libc in the chain",
-            "CRUNCH bridge TinyCC builtin va_list",
-        ])
-}
+    ]),
+    file_req("bootstrap/musl-1.1.24-tcc.ncl", &[
+        "Build musl 1.1.24 using the tcc-musl-prep compiler",
+        "This is the first real libc in the chain",
+        "CRUNCH bridge TinyCC builtin va_list",
+    ]),
+];
 
-fn checked_stagex_transition_lineage() -> bool {
-    checked_evidence_file(
-        "bootstrap/stagex-transition-lineage.json",
-        &[
-            "\"environment_assumptions\"",
-            "\"generated_artifacts\"",
-            "\"grep-2.4-bridge-script\"",
-            "native runner for the checked GNU grep 2.4 bridge subset",
-        ],
-    )
-        .is_some()
-        && checked_source_file(
-            "bootstrap/stagex-transition-lineage.ncl",
-            &[
-                "grep-2.4-bridge-runner-source",
-                "bounded native runner for the checked GNU grep bridge subset",
-                "bootstrap/stagex-grep-bridge-runner.c",
-                "tcc-musl-prep-recipe-source",
-            ],
-        )
-}
+const STAGEX_TRANSITION_LINEAGE_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/stagex-transition-lineage.json", &[
+        "\"environment_assumptions\"",
+        "\"generated_artifacts\"",
+        "\"grep-2.4-bridge-script\"",
+        "native runner for the checked GNU grep 2.4 bridge subset",
+    ]),
+    file_req("bootstrap/stagex-transition-lineage.ncl", &[
+        "grep-2.4-bridge-runner-source",
+        "bounded native runner for the checked GNU grep bridge subset",
+        "bootstrap/stagex-grep-bridge-runner.c",
+        "tcc-musl-prep-recipe-source",
+    ]),
+];
 
-fn checked_tcc_musl_handoff_bridge_boundaries() -> bool {
-    checked_evidence_file("bootstrap/evidence/tcc-musl-handoff-bridge-boundaries.json", &[
+const TCC_MUSL_HANDOFF_BRIDGE_BOUNDARIES_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/tcc-musl-handoff-bridge-boundaries.json", &[
         "\"schema\": \"mantle-tcc-musl-handoff-bridge-boundaries-v1\"",
         "\"status\": \"bridge-boundary-only\"",
         "\"derivation\": \"bootstrap/tcc-musl-prep.ncl\"",
@@ -1467,22 +1471,21 @@ fn checked_tcc_musl_handoff_bridge_boundaries() -> bool {
         "\"binary_blake3\": \"21807fb8fac564638e6859e25c8b8e2aea62f4dc642ad18690df53123b1dbba6\"",
         "tcc -v reports 0.9.27",
         "tcc -c compiles a trivial object",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/tcc-musl-prep.ncl", &[
-            "It is the bridge compiler that builds the first musl",
-            "tcc-musl-prep: compile object",
-            "tcc-musl-prep: link executable",
-        ])
-        && checked_source_file("bootstrap/tcc-musl-v2.ncl", &[
-            "Reuse the validated bridge build shape from tcc-musl",
-            "hosted by the TinyCC 0.9.26 Mes compiler",
-            "tcc-musl: positive variadic compile and execution smoke",
-        ])
-}
+    ]),
+    file_req("bootstrap/tcc-musl-prep.ncl", &[
+        "It is the bridge compiler that builds the first musl",
+        "tcc-musl-prep: compile object",
+        "tcc-musl-prep: link executable",
+    ]),
+    file_req("bootstrap/tcc-musl-v2.ncl", &[
+        "Reuse the validated bridge build shape from tcc-musl",
+        "hosted by the TinyCC 0.9.26 Mes compiler",
+        "tcc-musl: positive variadic compile and execution smoke",
+    ]),
+];
 
-fn checked_diagnostic_derivation_boundary_inventory() -> bool {
-    checked_evidence_file("bootstrap/evidence/diagnostic-derivation-boundary-inventory.json", &[
+const DIAGNOSTIC_DERIVATION_BOUNDARY_INVENTORY_CHECKS: &[FileNeedleRequirement] = &[
+    file_req("bootstrap/evidence/diagnostic-derivation-boundary-inventory.json", &[
         "\"schema\": \"mantle-diagnostic-derivation-boundary-inventory-v1\"",
         "\"status\": \"inventory-only\"",
         "\"expected_complete\": false",
@@ -1497,41 +1500,40 @@ fn checked_diagnostic_derivation_boundary_inventory() -> bool {
         "i386 Mes runtime and TinyCC 0.9.27 object handoff, then records the first",
         "diag: patch generated auto-host.h ssize_t seam and run focused c-parse boundary",
         "diagnostic metadata classification only",
-    ])
-    .is_some()
-        && checked_source_file("bootstrap/diag-tcc27-warning-format.ncl", &[
-            "Diagnostic: reduce TinyCC 0.9.27/Mes warning-format corruption",
-            "literal warning placeholders remain",
-        ])
-        && checked_source_file("bootstrap/diag-tcc27-static-runtime.ncl", &[
-            "Diagnostic: exercise TinyCC 0.9.27/Mes static executable runtime behavior",
-            "segfault class",
-        ])
-        && checked_source_file("bootstrap/diag-i386-tinycc26-emission.ncl", &[
-            "Diagnostic proof: split i386-targeting TinyCC 0.9.26 output generation",
-            "intentionally diagnostic-only",
-        ])
-        && checked_source_file("bootstrap/diag-musl-startup-boundary.ncl", &[
-            "Diagnostic: isolate the predecessor TCC + musl static startup boundary",
-            "diag-musl-startup-run",
-        ])
-        && checked_source_file("bootstrap/diag-gcc40-c-parse-boundary.ncl", &[
-            "Diagnostic: reproduce GCC 4.0.4 c-parse TinyCC boundary",
-            "intentionally stops at c-parse.o",
-            "diag: patch generated auto-host.h ssize_t seam and run focused c-parse boundary",
-            "make_cparse_plain_exact_with_compiler",
-        ])
-        && checked_source_file("bootstrap/spike-i386-mes-runtime-layout.ncl", &[
-            "Spike proof: create an i386 Mes runtime/header layout",
-            "intentionally a sibling diagnostic derivation",
-            "no-libc i386 TinyCC 0.9.26 handoff and emits the validated Mes runtime plus",
-        ])
-        && checked_source_file("bootstrap/spike-i386-tcc27-make-pass1.ncl", &[
-            "Spike proof: try the i386 live-bootstrap sequence",
-            "intentionally a sibling diagnostic derivation",
-            "i386 Mes runtime and TinyCC 0.9.27 object handoff, then records the first",
-        ])
-}
+    ]),
+    file_req("bootstrap/diag-tcc27-warning-format.ncl", &[
+        "Diagnostic: reduce TinyCC 0.9.27/Mes warning-format corruption",
+        "literal warning placeholders remain",
+    ]),
+    file_req("bootstrap/diag-tcc27-static-runtime.ncl", &[
+        "Diagnostic: exercise TinyCC 0.9.27/Mes static executable runtime behavior",
+        "segfault class",
+    ]),
+    file_req("bootstrap/diag-i386-tinycc26-emission.ncl", &[
+        "Diagnostic proof: split i386-targeting TinyCC 0.9.26 output generation",
+        "intentionally diagnostic-only",
+    ]),
+    file_req("bootstrap/diag-musl-startup-boundary.ncl", &[
+        "Diagnostic: isolate the predecessor TCC + musl static startup boundary",
+        "diag-musl-startup-run",
+    ]),
+    file_req("bootstrap/diag-gcc40-c-parse-boundary.ncl", &[
+        "Diagnostic: reproduce GCC 4.0.4 c-parse TinyCC boundary",
+        "intentionally stops at c-parse.o",
+        "diag: patch generated auto-host.h ssize_t seam and run focused c-parse boundary",
+        "make_cparse_plain_exact_with_compiler",
+    ]),
+    file_req("bootstrap/spike-i386-mes-runtime-layout.ncl", &[
+        "Spike proof: create an i386 Mes runtime/header layout",
+        "intentionally a sibling diagnostic derivation",
+        "no-libc i386 TinyCC 0.9.26 handoff and emits the validated Mes runtime plus",
+    ]),
+    file_req("bootstrap/spike-i386-tcc27-make-pass1.ncl", &[
+        "Spike proof: try the i386 live-bootstrap sequence",
+        "intentionally a sibling diagnostic derivation",
+        "i386 Mes runtime and TinyCC 0.9.27 object handoff, then records the first",
+    ]),
+];
 
 fn source_marker_suppression_reason(
     path: &Path,
@@ -1551,7 +1553,9 @@ fn source_marker_suppression_reason(
             || lower_line.contains("for applet in")
             || (lower_line.contains("negative") && lower_line.contains("rejected")))
     {
-        return Some("bounded busybox timeout tool probe; deliberate fail-fast wrapper, not an observed crash boundary");
+        return Some(
+            "bounded busybox timeout tool probe; deliberate fail-fast wrapper, not an observed crash boundary",
+        );
     }
     // The stagex transition lineage receipt records checked, receipted bounded bridge
     // runners; the lineage receipt is itself the boundary evidence.
@@ -1562,7 +1566,9 @@ fn source_marker_suppression_reason(
         && (marker.id == "bridge-output"
             || (marker.id == "compiler-runtime-crash-boundary" && lower_line.contains("smoke")))
     {
-        return Some("stagex transition lineage and provider receipt record checked, receipted bounded bridge runners and smokes; the lineage receipt is the boundary evidence");
+        return Some(
+            "stagex transition lineage and provider receipt record checked, receipted bounded bridge runners and smokes; the lineage receipt is the boundary evidence",
+        );
     }
     // Evidence receipts whose fields record `false` for bridge, fallback, or
     // predecessor delegation are anti-bridge evidence, not open blockers.
@@ -1574,7 +1580,9 @@ fn source_marker_suppression_reason(
             || lower_line.contains("host_tool_execution")
             || lower_line.contains("predecessor_delegation"))
     {
-        return Some("evidence receipt records the absence of bridge or fallback use; anti-bridge evidence, not a blocker");
+        return Some(
+            "evidence receipt records the absence of bridge or fallback use; anti-bridge evidence, not a blocker",
+        );
     }
     // The checked tcc-musl handoff receipt documents the bounded bridge; its own
     // wording cannot be an additional open blocker.
@@ -1582,7 +1590,9 @@ fn source_marker_suppression_reason(
         && path_s.ends_with("bootstrap/evidence/tcc-musl-handoff-bridge-boundaries.json")
         && evidence.tcc_musl_handoff_bridge_boundaries_checked
     {
-        return Some("checked tcc-musl handoff bridge-boundary receipt documents the bounded handoff; not an open blocker");
+        return Some(
+            "checked tcc-musl handoff bridge-boundary receipt documents the bounded handoff; not an open blocker",
+        );
     }
     // Known TinyCC/Mes handoff limitation comments in the tcc-musl family are
     // covered by the checked handoff bridge-boundary receipt.
@@ -1618,7 +1628,9 @@ fn source_marker_suppression_reason(
         && path_s.ends_with("bootstrap/flex-2.6.4-musl.ncl")
         && lower_line.contains("bison_bridge_")
     {
-        return Some("upstream bison-bridge generator field names; the bounded Bison 2.3 handoff is documented in the flex derivation");
+        return Some(
+            "upstream bison-bridge generator field names; the bounded Bison 2.3 handoff is documented in the flex derivation",
+        );
     }
     if marker.id == "compiler-runtime-crash-boundary"
         && matches!(
@@ -1694,7 +1706,7 @@ fn suppression_reason(path: &Path, line: usize, marker: MarkerClass, evidence: &
     }
     if matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
         && path_s.ends_with("bootstrap/evidence/gcc-4.0-native-cc1-build-frontier.json")
-        && checked_gcc40_native_cc1_build_frontier()
+        && checked_file_requirements(GCC40_NATIVE_CC1_BUILD_FRONTIER_CHECKS)
     {
         return Some(
             "gcc-4.0 native cc1 build-frontier receipt is checked frontier metadata, not an additional bridge/crash blocker",
@@ -1759,29 +1771,6 @@ fn suppression_reason(path: &Path, line: usize, marker: MarkerClass, evidence: &
             "tcc-musl handoff note documents checked source-normalization coverage; stage-level bridge blockers remain counted",
         );
     }
-    if evidence.tcc_musl_handoff_bridge_boundaries_checked
-        && (path_s.ends_with("bootstrap/tcc-musl-prep.ncl") || path_s.ends_with("bootstrap/tcc-musl-v2.ncl"))
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
-            "tcc musl handoff bridge boundary is explicitly checked; it remains partial until Mes-linked bridge hosting is retired",
-        );
-    }
-    if evidence.tcc_musl_handoff_bridge_boundaries_checked
-        && path_s.ends_with("bootstrap/evidence/tcc-musl-handoff-bridge-boundaries.json")
-    {
-        return Some("tcc musl handoff bridge-boundary receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.tinycc_0927_mes_handoff_boundary_checked && path_s.ends_with("bootstrap/tinycc.ncl") {
-        return Some(
-            "tinycc 0.9.27 Mes handoff boundary is explicitly checked; it remains partial until full TinyCC source/runtime correctness is proven",
-        );
-    }
-    if evidence.tinycc_0927_mes_handoff_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/tinycc-0927-mes-handoff-boundary.json")
-    {
-        return Some("tinycc 0.9.27 Mes handoff receipt is checked metadata, not an additional blocker");
-    }
     if evidence.diagnostic_derivation_boundary_inventory_checked && is_diagnostic_derivation_path(&path_s) {
         return Some(
             "diagnostic derivation boundary is classified as diagnostic metadata; production bootstrap blockers remain counted",
@@ -1792,113 +1781,108 @@ fn suppression_reason(path: &Path, line: usize, marker: MarkerClass, evidence: &
     {
         return Some("diagnostic derivation boundary inventory receipt is checked metadata, not an additional blocker");
     }
-    if evidence.sed409_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/sed-4.0.9-musl.ncl")
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
+    let boundary_rules: &[(bool, &[&str], bool, &'static str, &'static str, &'static str)] = &[
+        (
+            evidence.tcc_musl_handoff_bridge_boundaries_checked,
+            &["bootstrap/tcc-musl-prep.ncl", "bootstrap/tcc-musl-v2.ncl"],
+            true,
+            "tcc musl handoff bridge boundary is explicitly checked; it remains partial until Mes-linked bridge hosting is retired",
+            "bootstrap/evidence/tcc-musl-handoff-bridge-boundaries.json",
+            "tcc musl handoff bridge-boundary receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.tinycc_0927_mes_handoff_boundary_checked,
+            &["bootstrap/tinycc.ncl"],
+            false,
+            "tinycc 0.9.27 Mes handoff boundary is explicitly checked; it remains partial until full TinyCC source/runtime correctness is proven",
+            "bootstrap/evidence/tinycc-0927-mes-handoff-boundary.json",
+            "tinycc 0.9.27 Mes handoff receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.sed409_musl_bridge_boundary_checked,
+            &["bootstrap/sed-4.0.9-musl.ncl"],
+            true,
             "sed 4.0.9 musl bridge boundary is explicitly checked; it remains partial until source compile is repaired",
-        );
-    }
-    if evidence.sed409_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/sed-4.0.9-musl-bridge-boundary.json")
-    {
-        return Some("sed 4.0.9 musl bridge-boundary receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.m4_147_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/m4-1.4.7-musl.ncl")
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
+            "bootstrap/evidence/sed-4.0.9-musl-bridge-boundary.json",
+            "sed 4.0.9 musl bridge-boundary receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.m4_147_musl_bridge_boundary_checked,
+            &["bootstrap/m4-1.4.7-musl.ncl"],
+            true,
             "m4 1.4.7 musl bridge boundary is explicitly checked; it remains partial until source link is repaired",
-        );
-    }
-    if evidence.m4_147_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/m4-1.4.7-musl-bridge-boundary.json")
-    {
-        return Some("m4 1.4.7 musl bridge-boundary receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.bzip2_108_musl_runtime_boundary_checked
-        && path_s.ends_with("bootstrap/bzip2-1.0.8-musl.ncl")
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
+            "bootstrap/evidence/m4-1.4.7-musl-bridge-boundary.json",
+            "m4 1.4.7 musl bridge-boundary receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.bzip2_108_musl_runtime_boundary_checked,
+            &["bootstrap/bzip2-1.0.8-musl.ncl"],
+            true,
             "bzip2 1.0.8 musl runtime boundary is explicitly checked; it remains partial until runtime smoke is repaired",
-        );
-    }
-    if evidence.bzip2_108_musl_runtime_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/bzip2-1.0.8-musl-runtime-boundary.json")
-    {
-        return Some("bzip2 1.0.8 musl runtime-boundary receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.bzip2_tcc_archive_bypass_boundary_checked && path_s.ends_with("bootstrap/bzip2-tcc.ncl") {
-        return Some(
+            "bootstrap/evidence/bzip2-1.0.8-musl-runtime-boundary.json",
+            "bzip2 1.0.8 musl runtime-boundary receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.bzip2_tcc_archive_bypass_boundary_checked,
+            &["bootstrap/bzip2-tcc.ncl"],
+            false,
             "bzip2 tcc archive bypass boundary is explicitly checked; it remains partial until TinyCC ar is repaired",
-        );
-    }
-    if evidence.bzip2_tcc_archive_bypass_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/bzip2-tcc-archive-bypass-boundary.json")
-    {
-        return Some("bzip2 tcc archive-bypass receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.bwrap_seed_header_boundary_checked && path_s.ends_with("bootstrap/bwrap.ncl") {
-        return Some(
+            "bootstrap/evidence/bzip2-tcc-archive-bypass-boundary.json",
+            "bzip2 tcc archive-bypass receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.bwrap_seed_header_boundary_checked,
+            &["bootstrap/bwrap.ncl"],
+            false,
             "bwrap seed-header source boundary is explicitly checked; it remains partial until full bwrap input provenance is promoted",
-        );
-    }
-    if evidence.bwrap_seed_header_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/bwrap-seed-header-boundary.json")
-    {
-        return Some("bwrap seed-header receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.busybox_static_musl_link_boundary_checked && path_s.ends_with("bootstrap/busybox.ncl") {
-        return Some(
+            "bootstrap/evidence/bwrap-seed-header-boundary.json",
+            "bwrap seed-header receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.busybox_static_musl_link_boundary_checked,
+            &["bootstrap/busybox.ncl"],
+            false,
             "busybox static-musl link boundary is explicitly checked; it remains partial until full busybox runtime proof exists",
-        );
-    }
-    if evidence.busybox_static_musl_link_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/busybox-static-musl-link-boundary.json")
-    {
-        return Some("busybox static-musl link receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.grep_24_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/grep-2.4-musl.ncl")
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
+            "bootstrap/evidence/busybox-static-musl-link-boundary.json",
+            "busybox static-musl link receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.grep_24_musl_bridge_boundary_checked,
+            &["bootstrap/grep-2.4-musl.ncl"],
+            true,
             "grep 2.4 musl bridge boundary is explicitly checked; it remains partial until source compile is repaired",
-        );
-    }
-    if evidence.grep_24_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/grep-2.4-musl-bridge-boundary.json")
-    {
-        return Some("grep 2.4 musl bridge-boundary receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.musl_1124_tcc_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/musl-1.1.24-tcc-musl.ncl")
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
+            "bootstrap/evidence/grep-2.4-musl-bridge-boundary.json",
+            "grep 2.4 musl bridge-boundary receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.musl_1124_tcc_musl_bridge_boundary_checked,
+            &["bootstrap/musl-1.1.24-tcc-musl.ncl"],
+            true,
             "musl 1.1.24 tcc-musl bridge boundary is explicitly checked; it remains partial until the source-compatibility bridge is retired",
-        );
-    }
-    if evidence.musl_1124_tcc_musl_bridge_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/musl-1.1.24-tcc-musl-bridge-boundary.json")
-    {
-        return Some("musl 1.1.24 tcc-musl bridge-boundary receipt is checked metadata, not an additional blocker");
-    }
-    if evidence.musl_1124_tcc_archive_boundary_checked
-        && path_s.ends_with("bootstrap/musl-1.1.24-tcc.ncl")
-        && matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary")
-    {
-        return Some(
+            "bootstrap/evidence/musl-1.1.24-tcc-musl-bridge-boundary.json",
+            "musl 1.1.24 tcc-musl bridge-boundary receipt is checked metadata, not an additional blocker",
+        ),
+        (
+            evidence.musl_1124_tcc_archive_boundary_checked,
+            &["bootstrap/musl-1.1.24-tcc.ncl"],
+            true,
             "musl 1.1.24 tcc archive boundary is explicitly checked; it remains partial until libc.a is standard-readable and the bridge patch is retired",
-        );
-    }
-    if evidence.musl_1124_tcc_archive_boundary_checked
-        && path_s.ends_with("bootstrap/evidence/musl-1.1.24-tcc-archive-boundary.json")
-    {
-        return Some("musl 1.1.24 tcc archive-boundary receipt is checked metadata, not an additional blocker");
+            "bootstrap/evidence/musl-1.1.24-tcc-archive-boundary.json",
+            "musl 1.1.24 tcc archive-boundary receipt is checked metadata, not an additional blocker",
+        ),
+    ];
+    for &(checked, source_paths, bridge_or_crash_only, source_reason, receipt_path, receipt_reason) in boundary_rules {
+        if !checked {
+            continue;
+        }
+        if source_paths.iter().any(|suffix| path_s.ends_with(suffix))
+            && (!bridge_or_crash_only || matches!(marker.id, "bridge-output" | "compiler-runtime-crash-boundary"))
+        {
+            return Some(source_reason);
+        }
+        if path_s.ends_with(receipt_path) {
+            return Some(receipt_reason);
+        }
     }
     None
 }

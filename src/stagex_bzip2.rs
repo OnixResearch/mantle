@@ -477,27 +477,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[Bzip2OutputReport]) -> Result<(), StagexBzip2Error> {
-    if outputs.len() != BZIP2_EXPECTED_OUTPUTS.len() {
-        return Err(StagexBzip2Error::Materialization(format!(
-            "bzip2 output count mismatch: expected {}, observed {}",
-            BZIP2_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in BZIP2_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexBzip2Error::Materialization(format!("bzip2 output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexBzip2Error::Materialization(format!(
-                "bzip2 output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), BZIP2_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &BZIP2_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("bzip2"),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexBzip2Error> {

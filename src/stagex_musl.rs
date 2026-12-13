@@ -1306,26 +1306,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[MuslOutputReport], profile: MuslProfile) -> Result<(), StagexMuslError> {
-    let expected_outputs = profile.expected_outputs();
-    let mut mismatches = Vec::new();
-    for expected in expected_outputs {
-        let output = outputs
-            .iter()
-            .find(|output| output.artifact_id == expected.artifact_id)
-            .ok_or_else(|| StagexMuslError::Materialization(format!("musl report lacks {}", expected.artifact_id)))?;
-        if output.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, output.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(StagexMuslError::Materialization(format!(
-            "musl output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), expected_outputs.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        profile.expected_outputs(),
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_report_lacks("musl"),
+    )
 }
 
 fn configured_source_digest(

@@ -428,24 +428,15 @@ fn collect_outputs(yacc: &Path, smoke_output: &Path) -> Result<Vec<OyaccOutputRe
 }
 
 fn validate_expected_outputs(outputs: &[OyaccOutputReport]) -> Result<(), StagexOyaccError> {
-    let mut mismatches = Vec::new();
-    for expected in OYACC_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexOyaccError::Materialization(format!("oyacc output {} is missing", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, observed.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(StagexOyaccError::Materialization(format!(
-            "oyacc output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), OYACC_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &OYACC_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_missing_immediate(
+            "oyacc",
+            crate::stagex_common::OutputCountCheck::None,
+            crate::stagex_common::MissingOutputStyle::OutputIsMissing,
+        ),
+    )
 }
 
 fn configured_source_digest_blake3() -> String {

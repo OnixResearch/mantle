@@ -1253,21 +1253,15 @@ fn output_identity(path: &Path, tree: bool) -> Result<(u64, String), Error> {
 }
 
 fn validate_expected_outputs(outputs: &[OutputReport]) -> Result<(), Error> {
-    let mut mismatches = Vec::new();
-    for expected in EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            Error::Materialization(format!("native musl output is missing: {}", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, observed.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(Error::Materialization(format!("native musl output BLAKE3 mismatches: {}", mismatches.join(","))));
-    }
-    assert_eq!(outputs.len(), EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_missing_immediate(
+            "native musl",
+            crate::stagex_common::OutputCountCheck::None,
+            crate::stagex_common::MissingOutputStyle::OutputIsMissingColon,
+        ),
+    )
 }
 
 fn validate_file_digest(path: &Path, expected: &str, label: &str) -> Result<(), Error> {

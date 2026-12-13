@@ -644,33 +644,16 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[DiffutilsOutputReport]) -> Result<(), StagexDiffutilsError> {
-    if outputs.len() != DIFFUTILS_EXPECTED_OUTPUTS.len() {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "expected {} diffutils outputs, observed {}",
-            DIFFUTILS_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = DIFFUTILS_EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(StagexDiffutilsError::Materialization(format!(
-            "diffutils output BLAKE3 mismatches: {}",
-            mismatches.join(", ")
-        )));
-    }
-    assert_eq!(outputs.len(), DIFFUTILS_EXPECTED_OUTPUTS.len());
-    assert!(mismatches.is_empty());
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &DIFFUTILS_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "diffutils",
+            crate::stagex_common::OutputCountCheck::ExpectedFirst,
+            ", ",
+            crate::stagex_common::OutputPostCheck::OutputCountOnly,
+        ),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexDiffutilsError> {

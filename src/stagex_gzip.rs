@@ -483,27 +483,11 @@ fn collect_outputs(
 }
 
 fn validate_expected_outputs(outputs: &[GzipOutputReport]) -> Result<(), StagexGzipError> {
-    if outputs.len() != GZIP_EXPECTED_OUTPUTS.len() {
-        return Err(StagexGzipError::Materialization(format!(
-            "gzip output count mismatch: expected {}, observed {}",
-            GZIP_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in GZIP_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexGzipError::Materialization(format!("gzip output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexGzipError::Materialization(format!(
-                "gzip output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), GZIP_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &GZIP_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("gzip"),
+    )
 }
 
 fn configured_source_digest_blake3(source_root: &Path) -> Result<String, StagexGzipError> {

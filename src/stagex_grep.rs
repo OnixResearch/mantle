@@ -564,33 +564,16 @@ pub(crate) fn configured_source_digest_blake3() -> Result<String, StagexGrepErro
 }
 
 fn validate_expected_outputs(outputs: &[GrepOutputReport]) -> Result<(), StagexGrepError> {
-    if outputs.len() != GREP_EXPECTED_OUTPUTS.len() {
-        return Err(StagexGrepError::Materialization(format!(
-            "expected {} grep outputs, observed {}",
-            GREP_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    let observed = outputs
-        .iter()
-        .map(|output| (output.artifact_id.as_str(), output.digest_blake3.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mismatches = GREP_EXPECTED_OUTPUTS
-        .iter()
-        .filter_map(|expected| {
-            let actual = observed.get(expected.artifact_id).copied().unwrap_or("missing");
-            (actual != expected.digest_blake3).then(|| format!("{}={actual}", expected.artifact_id))
-        })
-        .collect::<Vec<_>>();
-    if !mismatches.is_empty() {
-        return Err(StagexGrepError::Materialization(format!(
-            "grep output BLAKE3 mismatches: {}",
-            mismatches.join(", ")
-        )));
-    }
-    assert!(mismatches.is_empty());
-    assert_eq!(outputs.len(), GREP_OUTPUT_COUNT);
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &GREP_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_map_mismatches(
+            "grep",
+            crate::stagex_common::OutputCountCheck::ExpectedFirst,
+            ", ",
+            crate::stagex_common::OutputPostCheck::OutputCountOnly,
+        ),
+    )
 }
 
 fn output_report(artifact_id: &str, path: &Path) -> Result<GrepOutputReport, StagexGrepError> {

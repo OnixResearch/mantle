@@ -930,31 +930,15 @@ fn push_output(
 }
 
 fn validate_expected_outputs(outputs: &[CoreutilsOutputReport]) -> Result<(), StagexCoreutilsError> {
-    if outputs.len() != COREUTILS_EXPECTED_OUTPUTS.len() {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "coreutils output count mismatch: expected {}, observed {}",
-            COREUTILS_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    let mut mismatches = Vec::new();
-    for expected in COREUTILS_EXPECTED_OUTPUTS {
-        let observed = outputs.iter().find(|output| output.artifact_id == expected.artifact_id).ok_or_else(|| {
-            StagexCoreutilsError::Materialization(format!("coreutils output {} is missing", expected.artifact_id))
-        })?;
-        if observed.digest_blake3 != expected.digest_blake3 {
-            mismatches.push(format!("{}={}", expected.artifact_id, observed.digest_blake3));
-        }
-    }
-    if !mismatches.is_empty() {
-        return Err(StagexCoreutilsError::Materialization(format!(
-            "coreutils output BLAKE3 mismatches: {}",
-            mismatches.join(",")
-        )));
-    }
-    assert_eq!(outputs.len(), COREUTILS_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.digest_blake3.len() == blake3::OUT_LEN * 2));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &COREUTILS_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::collect_missing_immediate(
+            "coreutils",
+            crate::stagex_common::OutputCountCheck::LabelPrefix,
+            crate::stagex_common::MissingOutputStyle::OutputIsMissing,
+        ),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexCoreutilsError> {

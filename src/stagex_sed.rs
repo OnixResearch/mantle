@@ -431,27 +431,11 @@ fn collect_outputs(source_root: &Path, sed: &Path) -> Result<Vec<SedOutputReport
 }
 
 fn validate_expected_outputs(outputs: &[SedOutputReport]) -> Result<(), StagexSedError> {
-    if outputs.len() != SED_EXPECTED_OUTPUTS.len() {
-        return Err(StagexSedError::Materialization(format!(
-            "GNU sed output count mismatch: expected {}, observed {}",
-            SED_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in SED_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexSedError::Materialization(format!("GNU sed output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexSedError::Materialization(format!(
-                "GNU sed output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), SED_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &SED_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("GNU sed"),
+    )
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), StagexSedError> {

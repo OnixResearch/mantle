@@ -454,27 +454,11 @@ fn collect_outputs(source_root: &Path, tar: &Path) -> Result<Vec<TarOutputReport
 }
 
 fn validate_expected_outputs(outputs: &[TarOutputReport]) -> Result<(), StagexTarError> {
-    if outputs.len() != TAR_EXPECTED_OUTPUTS.len() {
-        return Err(StagexTarError::Materialization(format!(
-            "GNU tar output count mismatch: expected {}, observed {}",
-            TAR_EXPECTED_OUTPUTS.len(),
-            outputs.len()
-        )));
-    }
-    for expected in TAR_EXPECTED_OUTPUTS {
-        let Some(output) = outputs.iter().find(|output| output.artifact_id == expected.artifact_id) else {
-            return Err(StagexTarError::Materialization(format!("GNU tar output {} is missing", expected.artifact_id)));
-        };
-        if output.digest_blake3 != expected.digest_blake3 {
-            return Err(StagexTarError::Materialization(format!(
-                "GNU tar output {} BLAKE3 mismatch: expected {}, observed {}",
-                expected.artifact_id, expected.digest_blake3, output.digest_blake3
-            )));
-        }
-    }
-    assert_eq!(outputs.len(), TAR_EXPECTED_OUTPUTS.len());
-    assert!(outputs.iter().all(|output| output.bytes_len > 0));
-    Ok(())
+    crate::stagex_common::validate_expected_outputs(
+        outputs,
+        &TAR_EXPECTED_OUTPUTS,
+        crate::stagex_common::ExpectedOutputsValidationSpec::fail_fast_non_empty("GNU tar"),
+    )
 }
 
 fn configured_source_digest_blake3() -> String {
