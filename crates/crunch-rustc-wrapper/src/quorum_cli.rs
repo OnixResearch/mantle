@@ -28,6 +28,9 @@ use crunch_rust_cache::quorum::read_quorum_policy_bounded;
 use crunch_rust_cache::quorum::sign_builder_attestation;
 use crunch_rust_cache::quorum::validate_blake3_hex;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
+use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
+use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::repro_diff::EntropyScanReport;
 use crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES;
 use crunch_rust_cache_core::repro_diff::MAX_FORBIDDEN_PATTERNS;
@@ -76,6 +79,16 @@ pub enum QuorumCommand {
     Status(StatusArgs),
     Diff(DiffArgs),
     ReproProbe(ReproProbeArgs),
+    RemapPlan(RemapPlanArgs),
+}
+
+/// Arguments for `mantle-rust-cache-quorum remap-plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemapPlanArgs {
+    pub work_dir: String,
+    pub stage_dir: String,
+    pub input_roots: Vec<String>,
+    pub compiler_path: Option<String>,
 }
 
 /// Arguments for `mantle-rust-cache-quorum diff`.
@@ -231,6 +244,7 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "status" => parse_status_args(tail).map(QuorumCommand::Status),
         "diff" => parse_diff_args(tail).map(QuorumCommand::Diff),
         "repro-probe" => parse_repro_probe_args(tail).map(QuorumCommand::ReproProbe),
+        "remap-plan" => parse_remap_plan_args(tail).map(QuorumCommand::RemapPlan),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -300,6 +314,10 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
                 };
                 serialize_divergent_json(&report, detail)
             }
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::RemapPlan(args) => match run_remap_plan(&args) {
+            Ok(plan) => serialize_ok_json(&plan),
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
     }
@@ -560,6 +578,20 @@ pub fn run_repro_probe(args: &ReproProbeArgs) -> Result<ReproProbeOutput, Error>
             Ok(ReproProbeOutput::Diff(classify_artifact_divergence(&left_bytes, &right_bytes, &options)))
         }
     }
+}
+
+/// Plan canonical `rustc` `--remap-path-prefix` arguments for a build layout.
+pub fn run_remap_plan(args: &RemapPlanArgs) -> Result<CanonicalRemapPlan, Error> {
+    let input_root_refs: Vec<&str> = args.input_roots.iter().map(String::as_str).collect();
+    plan_canonical_rustc_remap_args(&CanonicalRemapInput {
+        compiler_path: args.compiler_path.as_deref(),
+        working_directory: &args.work_dir,
+        stage_root: &args.stage_dir,
+        declared_host_roots: &input_root_refs,
+        existing_arguments: &[],
+        custom_rules: &[],
+    })
+    .map_err(|error| Error::Core(String::from(error.code())))
 }
 
 /// Read an artifact file using strictly bounded, portable non-symlink I/O.
@@ -986,6 +1018,17 @@ fn parse_repro_probe_args(arguments: &[String]) -> Result<ReproProbeArgs, String
     })
 }
 
+fn parse_remap_plan_args(arguments: &[String]) -> Result<RemapPlanArgs, String> {
+    let (flags, input_roots) =
+        parse_flags_with_repeatable(arguments, &["--work-dir", "--stage-dir", "--compiler"], "--input-root")?;
+    Ok(RemapPlanArgs {
+        work_dir: required_flag(&flags, "--work-dir")?,
+        stage_dir: required_flag(&flags, "--stage-dir")?,
+        input_roots,
+        compiler_path: flags.get("--compiler").cloned(),
+    })
+}
+
 /// Canonical CLI usage string.
 #[must_use]
 pub fn usage() -> String {
@@ -995,7 +1038,8 @@ pub fn usage() -> String {
      verify --state-dir DIR --policy JSON --action-digest HEX | \
      status --state-dir DIR --policy JSON --action-digest HEX | \
      diff --left PATH --right PATH [--left-root STR] [--right-root STR] [--forbidden STR]... | \
-     repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]..."
+     repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]... | \
+     remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH]"
         .to_string()
 }
 

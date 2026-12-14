@@ -10,6 +10,8 @@ use crunch_rust_cache::quorum::QuorumPromotionPolicy;
 use crunch_rust_cache::quorum::QuorumPromotionReceipt;
 use crunch_rust_cache::quorum::TrustedBuilderKey;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::canonical_remap::CANONICAL_REMAP_PLAN_SCHEMA;
+use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
 use crunch_rust_cache_core::repro_diff::DivergenceCategory;
 use crunch_rust_cache_core::repro_diff::EntropyLeakCategory;
 use crunch_rust_cache_core::repro_diff::EntropyScanReport;
@@ -1099,4 +1101,42 @@ fn end_to_end_repro_probe_enforces_entropy_leak_scanning_and_diff_gates() {
         clean_path.to_str().expect("utf8"),
     ]);
     assert_eq!(conflict.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_remap_plan_cli_emits_deterministic_longest_prefix_first_json() {
+    let out = run_quorum(&[
+        "remap-plan",
+        "--work-dir",
+        "/tmp/tree-alpha/work",
+        "--stage-dir",
+        "/tmp/tree-alpha/work/.stage-001",
+        "--input-root",
+        "/home/alice/deps",
+        "--input-root",
+        "/tmp/extra-inputs",
+    ]);
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let plan: CanonicalRemapPlan = serde_json::from_slice(&out.stdout).expect("parse remap plan");
+    assert_eq!(plan.schema, CANONICAL_REMAP_PLAN_SCHEMA);
+    assert!(plan.applicable);
+    assert_eq!(plan.rules.len(), 4);
+    assert_eq!(plan.rules[0].from_prefix, "/tmp/tree-alpha/work/.stage-001");
+    assert_eq!(plan.rules[0].to_prefix, "/build/out");
+    assert_eq!(plan.rules[1].from_prefix, "/tmp/tree-alpha/work");
+    assert_eq!(plan.rules[1].to_prefix, "/build/work");
+    assert_eq!(plan.rules[2].from_prefix, "/tmp/extra-inputs");
+    assert_eq!(plan.rules[2].to_prefix, "/build/in/1");
+    assert_eq!(plan.rules[3].from_prefix, "/home/alice/deps");
+    assert_eq!(plan.rules[3].to_prefix, "/build/in/0");
+
+    // Traversal source path fails closed (non-zero exit).
+    let bad = run_quorum(&[
+        "remap-plan",
+        "--work-dir",
+        "/tmp/../escape",
+        "--stage-dir",
+        "/tmp/stage",
+    ]);
+    assert!(!bad.status.success(), "traversal source path must be rejected");
 }

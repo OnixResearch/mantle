@@ -263,6 +263,14 @@ pub struct WrapperPublicationPolicy {
     pub signing_key_path: Option<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_entropy_gate_disabled(policy: &crate::canonical_remap::ArtifactEntropyGatePolicy) -> bool {
+    policy.is_disabled()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WrapperDaemonPolicy {
@@ -290,6 +298,10 @@ pub struct WrapperDaemonPolicy {
     pub shared_reads_enabled: bool,
     pub shared_writes_enabled: bool,
     pub redact_environment_values: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canonical_remap_enabled: bool,
+    #[serde(default, skip_serializing_if = "is_entropy_gate_disabled")]
+    pub entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1472,9 +1484,24 @@ mod tests {
             shared_reads_enabled: false,
             shared_writes_enabled: false,
             redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled,
         };
         validate_wrapper_policy(&policy).unwrap();
         policy
+    }
+
+    #[test]
+    fn legacy_policy_json_without_remap_or_entropy_gate_fields_deserializes_with_defaults() {
+        let baseline = policy(WrapperFailureMode::FailClosed);
+        let mut value = serde_json::to_value(&baseline).unwrap();
+        let object = value.as_object_mut().unwrap();
+        assert!(!object.contains_key("canonical_remap_enabled"));
+        assert!(!object.contains_key("entropy_gate_policy"));
+        let decoded: WrapperDaemonPolicy = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, baseline);
+        assert!(!decoded.canonical_remap_enabled);
+        assert_eq!(decoded.entropy_gate_policy, crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled);
     }
 
     fn valid_facts() -> CurrentManifestFacts {

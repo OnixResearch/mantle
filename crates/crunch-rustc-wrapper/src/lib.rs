@@ -57,6 +57,14 @@ use crunch_rust_cache::shared::SharedPublishRequest;
 use crunch_rust_cache::shared::SharedRestoreRequest;
 use crunch_rust_cache::shared::SharedRustCachePolicy;
 use crunch_rust_cache_core::LocalCachePolicy;
+use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE;
+use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_LEAK_REASON_CODE;
+use crunch_rust_cache_core::canonical_remap::ArtifactEntropyCandidate;
+use crunch_rust_cache_core::canonical_remap::ArtifactEntropyGateOutcome;
+use crunch_rust_cache_core::canonical_remap::ArtifactEntropyGatePolicy;
+use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
+use crunch_rust_cache_core::canonical_remap::evaluate_artifact_entropy_gate;
+use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::shared::RustResultProducerIdentity;
 use crunch_rust_cache_core::wrapper::CurrentManifestFacts;
 use crunch_rust_cache_core::wrapper::DeclaredInput;
@@ -1075,6 +1083,28 @@ fn start_compiler(
             return Ok(ShellStep::Respond(response));
         }
     };
+    let arguments = if context.policy.canonical_remap_enabled {
+        match apply_canonical_remap_args(
+            &request.input.real_compiler_path,
+            &request.input.working_directory,
+            stage_root,
+            &manifest.input.declared_inputs,
+            &arguments,
+        ) {
+            Ok(arguments) => arguments,
+            Err(_error) => {
+                let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                    class: WrapperBypassClass::PolicyRejected,
+                    observed_compiler_status: 0,
+                    compiler_executed: false,
+                    reason: "canonical-remap-planning-failed",
+                })?;
+                return Ok(ShellStep::Respond(response));
+            }
+        }
+    } else {
+        arguments
+    };
     let output = match execute_compiler(context, request, &manifest.input.declared_inputs, stage_root, &arguments) {
         Ok(output) => output,
         Err(_error) => {
@@ -1216,6 +1246,11 @@ fn publish_local_compile(
     manifest: &WrapperInvocationManifest,
     input: LocalCompileInput<'_>,
 ) -> Result<ShellStep<LocalPublication>, Error> {
+    if let Some(rejection) =
+        enforce_post_compile_entropy_gate(context, request, manifest, input.stage_root, input.output)?
+    {
+        return Ok(ShellStep::Respond(rejection));
+    }
     if !context.local_policy.writes_enabled {
         return Ok(ShellStep::Continue(LocalPublication {
             result_ref: None,
@@ -1415,6 +1450,11 @@ fn is_casita_integrity_reason(reason: &str) -> bool {
     matches!(reason, CASITA_ENVELOPE_INVALID | CASITA_ROOT_MISSING)
 }
 
+fn is_fail_closed_gate_reason(reason: &str) -> bool {
+    is_casita_integrity_reason(reason)
+        || matches!(reason, ARTIFACT_ENTROPY_LEAK_REASON_CODE | ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE)
+}
+
 fn runtime_failure_response(
     context: &DaemonContext,
     request: &WrapperRequest,
@@ -1423,7 +1463,7 @@ fn runtime_failure_response(
 ) -> Result<WrapperResponse, Error> {
     assert!(!input.reason.is_empty());
     assert!(!manifest.manifest_ref.is_empty());
-    let decision = if is_casita_integrity_reason(input.reason) {
+    let decision = if is_fail_closed_gate_reason(input.reason) {
         WrapperDecision::Reject(input.class)
     } else {
         crunch_rust_cache_core::wrapper::failure_decision(context.policy.failure_mode, input.class)
@@ -1459,7 +1499,7 @@ fn runtime_failure_response(
         reason_codes: vec![input.reason.to_string()],
         compiler_status: response_status,
         stdout: Vec::new(),
-        stderr: if is_casita_integrity_reason(input.reason) {
+        stderr: if is_fail_closed_gate_reason(input.reason) {
             format!("mantle-rustc-wrapper:rejected:{}\n", input.reason).into_bytes()
         } else {
             Vec::new()
@@ -1757,6 +1797,167 @@ fn rewrite_output_arguments(
     }
     assert_eq!(rewritten.len(), arguments.len());
     Ok(rewritten)
+}
+
+/// Append deterministic, deduplicated, longest-prefix-first `--remap-path-prefix`
+/// arguments for real `rustc` invocations. Non-`rustc` compilers and mock scripts
+/// are preserved untouched.
+pub fn apply_canonical_remap_args(
+    compiler_path: &str,
+    working_directory: &str,
+    stage_root: &Path,
+    declared_inputs: &[DeclaredInput],
+    arguments: &[String],
+) -> Result<Vec<String>, Error> {
+    let stage_text =
+        stage_root.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-stage-path-not-utf8".to_string()))?;
+    let host_roots = collect_declared_host_roots(working_directory, stage_text, declared_inputs);
+    let host_root_refs = host_roots.iter().map(String::as_str).collect::<Vec<_>>();
+    let plan = plan_canonical_rustc_remap_args(&CanonicalRemapInput {
+        compiler_path: Some(compiler_path),
+        working_directory,
+        stage_root: stage_text,
+        declared_host_roots: &host_root_refs,
+        existing_arguments: arguments,
+        custom_rules: &[],
+    })
+    .map_err(|error| Error::Core(String::from(error.code())))?;
+    if !plan.applicable || plan.rustc_args.is_empty() {
+        return Ok(arguments.to_vec());
+    }
+    let mut combined = Vec::with_capacity(arguments.len().saturating_add(plan.rustc_args.len()));
+    combined.extend_from_slice(arguments);
+    combined.extend(plan.rustc_args);
+    Ok(combined)
+}
+
+/// Evaluate staged compiler outputs against [`ArtifactEntropyGatePolicy`] using
+/// bounded non-symlink reads and the pure `#![no_std]` entropy gate evaluator.
+pub fn evaluate_staged_outputs_entropy_gate(
+    policy: ArtifactEntropyGatePolicy,
+    stage_root: &Path,
+    contracts: &[WrapperOutputContract],
+    forbidden_prefixes: &[&str],
+) -> Result<ArtifactEntropyGateOutcome, Error> {
+    if policy == ArtifactEntropyGatePolicy::Disabled {
+        return Ok(evaluate_artifact_entropy_gate(policy, &[], forbidden_prefixes));
+    }
+    let max_scan_bytes = u64::try_from(crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES)
+        .map_err(|_| Error::Bound("rustc-wrapper-entropy-scan-limit-unrepresentable".to_string()))?;
+    let mut loaded = Vec::with_capacity(contracts.len());
+    for contract in contracts {
+        let staged_path = stage_root.join(&contract.staged_relative_path);
+        let limit = contract.max_bytes.min(max_scan_bytes);
+        let bytes = read_file_bounded(&staged_path, limit, "entropy-gate-staged-output")?;
+        loaded.push((contract.staged_relative_path.as_str(), bytes));
+    }
+    let candidates = loaded
+        .iter()
+        .map(|(relative_path, bytes)| ArtifactEntropyCandidate {
+            relative_path,
+            bytes: bytes.as_slice(),
+        })
+        .collect::<Vec<_>>();
+    Ok(evaluate_artifact_entropy_gate(policy, &candidates, forbidden_prefixes))
+}
+
+fn enforce_post_compile_entropy_gate(
+    context: &DaemonContext,
+    request: &WrapperRequest,
+    manifest: &WrapperInvocationManifest,
+    stage_root: &Path,
+    output: &CompilerOutput,
+) -> Result<Option<WrapperResponse>, Error> {
+    let policy = context.policy.entropy_gate_policy;
+    if policy == ArtifactEntropyGatePolicy::Disabled {
+        return Ok(None);
+    }
+    let stage_text =
+        stage_root.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-stage-path-not-utf8".to_string()))?;
+    let extra_roots =
+        collect_declared_host_roots(&request.input.working_directory, stage_text, &manifest.input.declared_inputs);
+    let mut forbidden = Vec::with_capacity(extra_roots.len().saturating_add(2));
+    forbidden.push(request.input.working_directory.as_str());
+    forbidden.push(stage_text);
+    for root in &extra_roots {
+        forbidden.push(root.as_str());
+    }
+    let outcome =
+        match evaluate_staged_outputs_entropy_gate(policy, stage_root, &manifest.input.output_contracts, &forbidden) {
+            Ok(outcome) => outcome,
+            Err(_error) => {
+                if policy == ArtifactEntropyGatePolicy::FailClosed {
+                    let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                        class: WrapperBypassClass::PolicyRejected,
+                        observed_compiler_status: output.status,
+                        compiler_executed: true,
+                        reason: ARTIFACT_ENTROPY_LEAK_REASON_CODE,
+                    })?;
+                    return Ok(Some(response));
+                }
+                return Ok(None);
+            }
+        };
+    if outcome.is_blocked() {
+        let reason = outcome.reason_code.as_deref().unwrap_or(ARTIFACT_ENTROPY_LEAK_REASON_CODE);
+        let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+            class: WrapperBypassClass::PolicyRejected,
+            observed_compiler_status: output.status,
+            compiler_executed: true,
+            reason,
+        })?;
+        return Ok(Some(response));
+    }
+    if !outcome.is_clean() {
+        eprintln!(
+            "mantle-rust-cache-daemon:advisory:{ARTIFACT_ENTROPY_LEAK_REASON_CODE}:findings={}",
+            outcome.total_finding_count
+        );
+    }
+    Ok(None)
+}
+
+fn collect_declared_host_roots(
+    working_directory: &str,
+    stage_root: &str,
+    declared_inputs: &[DeclaredInput],
+) -> Vec<String> {
+    let normalized_work = working_directory.trim_end_matches('/');
+    let normalized_stage = stage_root.trim_end_matches('/');
+    let mut roots = BTreeSet::new();
+    for input in declared_inputs {
+        let candidate = match input.kind {
+            DeclaredInputKind::Directory => input.path.as_str(),
+            DeclaredInputKind::File => Path::new(&input.path).parent().and_then(Path::to_str).unwrap_or(""),
+        };
+        let normalized = candidate.trim_end_matches('/');
+        if normalized.is_empty() || normalized == "/" {
+            continue;
+        }
+        if is_deterministic_store_path(normalized) {
+            continue;
+        }
+        // Skip paths already covered by working_directory or stage_root, and
+        // skip strict ancestors of either so /build/in/<idx> never shadows
+        // /build/work or /build/out.
+        if path_contains_or_equals(normalized_work, normalized)
+            || path_contains_or_equals(normalized_stage, normalized)
+            || path_contains_or_equals(normalized, normalized_work)
+            || path_contains_or_equals(normalized, normalized_stage)
+        {
+            continue;
+        }
+        roots.insert(normalized.to_string());
+    }
+    roots.into_iter().collect()
+}
+
+fn is_deterministic_store_path(path: &str) -> bool {
+    path_contains_or_equals("/nix/store", path) || path_contains_or_equals(STORE_PREFIX, path)
+}
+
+fn path_contains_or_equals(parent: &str, child: &str) -> bool {
+    child == parent || child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn verify_manifest_runtime(
@@ -2205,7 +2406,7 @@ fn finish_client_response(
     })?;
     if response.disposition == WrapperDisposition::Rejected
         && policy.failure_mode == WrapperFailureMode::FailOpen
-        && !response.reason_codes.iter().any(|reason| is_casita_integrity_reason(reason))
+        && !response.reason_codes.iter().any(|reason| is_fail_closed_gate_reason(reason))
     {
         return run_direct_compiler_strings(compiler, &request.input.arguments);
     }
@@ -3414,6 +3615,8 @@ mod tests {
             shared_reads_enabled: false,
             shared_writes_enabled: false,
             redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
         };
         validate_wrapper_policy(&policy).unwrap();
         let compiler_script = format!(
@@ -3554,6 +3757,8 @@ mod tests {
             shared_reads_enabled: false,
             shared_writes_enabled: false,
             redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -3767,6 +3972,8 @@ mod tests {
             shared_reads_enabled: false,
             shared_writes_enabled: false,
             redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
         };
         validate_wrapper_policy(&policy).unwrap();
         let arguments = vec![input_text.clone(), output_text.clone()];
@@ -4295,6 +4502,8 @@ mod tests {
             shared_reads_enabled: false,
             shared_writes_enabled: false,
             redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4513,6 +4722,8 @@ mod tests {
                 shared_reads_enabled: false,
                 shared_writes_enabled: false,
                 redact_environment_values: true,
+                canonical_remap_enabled: false,
+                entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             };
             validate_wrapper_policy(&policy).unwrap();
 
@@ -5273,5 +5484,341 @@ mod tests {
         fs::write(&path, serde_json::to_vec(policy).unwrap()).unwrap();
         assert!(path.is_file());
         path
+    }
+
+    #[test]
+    fn real_rustc_canonical_bwrap_remap_produces_bit_identical_rlib_and_rmeta_across_host_paths() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+        const EXECUTABLE_LIMIT_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+        const ELAPSED_LIMIT_MILLIS: u64 = 30_000;
+        const STREAM_LIMIT_BYTES: u64 = 65_536;
+        const SAMPLE_CRATE_SRC: &str = concat!(
+            "pub fn source_file_path() -> &'static str { file!() }\n",
+            "pub fn module_and_line() -> (&'static str, u32) { (file!(), line!()) }\n",
+            "pub fn deterministic_sum(a: u64, b: u64) -> u64 { a.wrapping_add(b).wrapping_mul(31) }\n",
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let bwrap_path = find_test_executable(BWRAP_BASENAME);
+        let bwrap_text = bwrap_path.to_str().unwrap().to_string();
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let rustc_path = fs::canonicalize(find_test_executable("rustc")).unwrap();
+        let rustc_text = rustc_path.to_str().unwrap().to_string();
+        let rustc_digest = hash_file_bounded(&rustc_path, EXECUTABLE_LIMIT_BYTES).unwrap();
+
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        readable_roots.sort();
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "bwrap-cross-path-remap-repro-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::Off,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text.clone()],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: ELAPSED_LIMIT_MILLIS,
+                stdout_bytes: STREAM_LIMIT_BYTES,
+                stderr_bytes: STREAM_LIMIT_BYTES,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_text,
+            sandbox_program_blake3: bwrap_digest.clone(),
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: false,
+            local_writes_enabled: false,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: true,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::FailClosed,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+
+        let compile_in_tree = |tree_rel: &str,
+                               enable_remap: bool|
+         -> (PathBuf, PathBuf, String, String, Vec<u8>, Vec<u8>) {
+            let tree_root = root.path().join(tree_rel);
+            let work_dir = tree_root.join("work");
+            let src_dir = work_dir.join("src");
+            let stage_dir = tree_root.join("stage");
+            fs::create_dir_all(&src_dir).unwrap();
+            fs::create_dir_all(&stage_dir).unwrap();
+            let src_path = src_dir.join("lib.rs");
+            fs::write(&src_path, SAMPLE_CRATE_SRC).unwrap();
+            let src_digest = hash_file_bounded(&src_path, ARTIFACT_LIMIT_BYTES).unwrap();
+
+            let work_text = work_dir.to_str().unwrap().to_string();
+            let stage_text = stage_dir.to_str().unwrap().to_string();
+            let src_text = src_path.to_str().unwrap().to_string();
+            let base_args = vec![
+                "--crate-name".to_string(),
+                "repro_demo".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--emit=link,metadata".to_string(),
+                "-C".to_string(),
+                "debuginfo=2".to_string(),
+                "--out-dir".to_string(),
+                stage_text.clone(),
+                src_text.clone(),
+            ];
+            let declared_inputs = vec![
+                DeclaredInput {
+                    role: "compiler".to_string(),
+                    path: rustc_text.clone(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: rustc_digest.clone(),
+                },
+                DeclaredInput {
+                    role: "source".to_string(),
+                    path: src_text,
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: src_digest,
+                },
+                DeclaredInput {
+                    role: "sysroot".to_string(),
+                    path: "/nix/store".to_string(),
+                    kind: DeclaredInputKind::Directory,
+                    digest_blake3: bwrap_digest.clone(),
+                },
+            ];
+            let final_args = if enable_remap {
+                apply_canonical_remap_args(&rustc_text, &work_text, &stage_dir, &declared_inputs, &base_args).unwrap()
+            } else {
+                base_args
+            };
+
+            let rlib_path = stage_dir.join("librepro_demo.rlib");
+            let rmeta_path = stage_dir.join("librepro_demo.rmeta");
+            let request = seal_wrapper_request(WrapperRequestInput {
+                manifest_path: None,
+                expected_manifest_ref: None,
+                real_compiler_path: rustc_text.clone(),
+                arguments: final_args.clone(),
+                admitted_environment: BTreeMap::new(),
+                working_directory: work_text.clone(),
+                output_contracts: vec![WrapperOutputContract {
+                    staged_relative_path: "librepro_demo.rlib".to_string(),
+                    destination_path: rlib_path.display().to_string(),
+                    kind: WrapperArtifactKind::File,
+                    max_bytes: ARTIFACT_LIMIT_BYTES,
+                    executable: false,
+                }],
+            })
+            .unwrap();
+
+            let output = execute_compiler(&context, &request, &declared_inputs, &stage_dir, &final_args).unwrap();
+            assert_eq!(output.status, 0, "rustc in bwrap failed: {}", String::from_utf8_lossy(&output.stderr));
+            let rlib_bytes = fs::read(&rlib_path).unwrap();
+            let rmeta_bytes = fs::read(&rmeta_path).unwrap();
+            assert!(!rlib_bytes.is_empty());
+            assert!(!rmeta_bytes.is_empty());
+            (work_dir, stage_dir, work_text, stage_text, rlib_bytes, rmeta_bytes)
+        };
+
+        // Build identical crate in TWO completely different host directory trees with canonical remap +
+        // bwrap.
+        let (_work_a, _stage_a, work_a_text, stage_a_text, rlib_a, rmeta_a) = compile_in_tree("tree-alpha-short", true);
+        let (_work_b, _stage_b, work_b_text, stage_b_text, rlib_b, rmeta_b) =
+            compile_in_tree("tree-beta-much-longer-path/nested/deep", true);
+
+        let rlib_a_digest = blake3::hash(&rlib_a).to_hex().to_string();
+        let rlib_b_digest = blake3::hash(&rlib_b).to_hex().to_string();
+        let rmeta_a_digest = blake3::hash(&rmeta_a).to_hex().to_string();
+        let rmeta_b_digest = blake3::hash(&rmeta_b).to_hex().to_string();
+
+        assert_eq!(rlib_a_digest, rlib_b_digest, "remapped .rlib BLAKE3 MUST be 100% bit-for-bit identical");
+        assert_eq!(rlib_a, rlib_b, "remapped .rlib bytes MUST be identical");
+        assert_eq!(rmeta_a_digest, rmeta_b_digest, "remapped .rmeta BLAKE3 MUST be 100% bit-for-bit identical");
+        assert_eq!(rmeta_a, rmeta_b, "remapped .rmeta bytes MUST be identical");
+
+        // Both trees pass FailClosed entropy gate with ZERO leaks.
+        for (label, work_text, stage_text, rlib, rmeta) in [
+            ("tree-alpha-short", &work_a_text, &stage_a_text, &rlib_a, &rmeta_a),
+            ("tree-beta-much-longer-path", &work_b_text, &stage_b_text, &rlib_b, &rmeta_b),
+        ] {
+            let candidates = [
+                ArtifactEntropyCandidate {
+                    relative_path: "librepro_demo.rlib",
+                    bytes: rlib.as_slice(),
+                },
+                ArtifactEntropyCandidate {
+                    relative_path: "librepro_demo.rmeta",
+                    bytes: rmeta.as_slice(),
+                },
+            ];
+            let forbidden = [root_text.as_str(), work_text.as_str(), stage_text.as_str()];
+            let outcome =
+                evaluate_artifact_entropy_gate(ArtifactEntropyGatePolicy::FailClosed, &candidates, &forbidden);
+            assert!(
+                outcome.allow_cache_publication && outcome.is_clean(),
+                "{label} must pass FailClosed entropy gate with zero leaks: {outcome:?}"
+            );
+            assert_eq!(outcome.total_finding_count, 0);
+            assert_eq!(outcome.reason_code, None);
+            assert!(outcome.artifact_reports.is_empty());
+        }
+
+        // Compile WITHOUT --remap-path-prefix -> FailClosed entropy gate MUST catch host path leak and
+        // reject.
+        let (_work_u, _stage_u, work_u_text, stage_u_text, rlib_u, rmeta_u) =
+            compile_in_tree("tree-unremapped-leak", false);
+        let unremapped_candidates = [
+            ArtifactEntropyCandidate {
+                relative_path: "librepro_demo.rlib",
+                bytes: rlib_u.as_slice(),
+            },
+            ArtifactEntropyCandidate {
+                relative_path: "librepro_demo.rmeta",
+                bytes: rmeta_u.as_slice(),
+            },
+        ];
+        let unremapped_forbidden = [root_text.as_str(), work_u_text.as_str(), stage_u_text.as_str()];
+        let leak_outcome = evaluate_artifact_entropy_gate(
+            ArtifactEntropyGatePolicy::FailClosed,
+            &unremapped_candidates,
+            &unremapped_forbidden,
+        );
+        assert!(!leak_outcome.allow_cache_publication, "unremapped build MUST be blocked by FailClosed gate");
+        assert!(leak_outcome.is_blocked());
+        assert_eq!(leak_outcome.reason_code.as_deref(), Some(ARTIFACT_ENTROPY_LEAK_REASON_CODE));
+        assert!(leak_outcome.total_finding_count > 0);
+        assert!(!leak_outcome.artifact_reports.is_empty());
+    }
+
+    #[test]
+    fn daemon_entropy_gate_rejects_unremapped_cache_admission_and_allows_canonical_remap() {
+        const LEAKY_CRATE_SRC: &str = concat!(
+            "pub fn embedded_host_path() -> &'static str { file!() }\n",
+            "pub fn compute(x: i32) -> i32 { x.wrapping_mul(7) }\n",
+        );
+
+        let run_case = |case_id: &str,
+                        canonical_remap_enabled: bool,
+                        entropy_gate_policy: ArtifactEntropyGatePolicy|
+         -> (
+            EarlyCutoffDaemonHarness,
+            WrapperInvocationManifest,
+            WrapperRequest,
+            WrapperResponse,
+            PathBuf,
+        ) {
+            let mut harness = EarlyCutoffDaemonHarness::new(case_id);
+            harness.policy.canonical_remap_enabled = canonical_remap_enabled;
+            harness.policy.entropy_gate_policy = entropy_gate_policy;
+            validate_wrapper_policy(&harness.policy).unwrap();
+            harness.options.policy_path = write_policy_fixture(harness.root.path(), &harness.policy);
+            harness.context.policy.canonical_remap_enabled = canonical_remap_enabled;
+            harness.context.policy.entropy_gate_policy = entropy_gate_policy;
+
+            let dep_src = harness.root.path().join("dep.rs");
+            let app_src = harness.root.path().join("app.rs");
+            let dep_out = harness.root.path().join("dep-out");
+            let app_out = harness.root.path().join("app-out");
+            fs::write(&dep_src, "pub fn dep_fn(x: i32) -> i32 { x + 1 }\n").unwrap();
+            fs::write(&app_src, LEAKY_CRATE_SRC).unwrap();
+            let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+            let (manifest, request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+                crate_name: "gate_demo",
+                crate_type: "lib",
+                target_kind: "lib",
+                emit: "link",
+                extra_args: &["-C", "debuginfo=2"],
+                src_path: &app_src,
+                dep_extern_path: &dep_rlib,
+                out_dir: &app_out,
+                output_filename: "libgate_demo.rlib",
+                executable: false,
+            });
+            let response = handle_request(&harness.context, &request).unwrap();
+            let artifact_path = app_out.join("libgate_demo.rlib");
+            (harness, manifest, request, response, artifact_path)
+        };
+
+        // 1. FailClosed without canonical remap: rejects cache admission with explicit reason code.
+        let (fail_harness, fail_manifest, _fail_req, fail_resp, fail_artifact) =
+            run_case("entropy-gate-fail-closed-reject-v1", false, ArtifactEntropyGatePolicy::FailClosed);
+        assert_eq!(fail_resp.disposition, WrapperDisposition::Rejected, "{fail_resp:?}");
+        assert_eq!(fail_resp.bypass_class, Some(WrapperBypassClass::PolicyRejected));
+        assert_eq!(fail_resp.reason_codes, vec![ARTIFACT_ENTROPY_LEAK_REASON_CODE.to_string()]);
+        assert_eq!(fail_resp.compiler_status, EXIT_PROTOCOL_FAILURE);
+        assert!(!fail_resp.artifact_commit_complete);
+        assert!(!fail_artifact.exists(), "rejected leaky artifact MUST NOT be committed");
+
+        let probe_stage = fail_harness.root.path().join("probe-miss");
+        let cache_probe = fail_harness
+            .context
+            .cache
+            .restore_blocking(&fail_manifest.input.action, &probe_stage, &fail_harness.context.local_policy)
+            .unwrap();
+        assert_ne!(
+            cache_probe.disposition,
+            crunch_rust_cache::CACHE_DISPOSITION_HIT,
+            "rejected leaky artifact MUST NOT be admitted to local cache"
+        );
+
+        // 2. Advisory without canonical remap: allows legacy build and publishes normally.
+        let (_adv_harness, _adv_manifest, _adv_req, adv_resp, adv_artifact) =
+            run_case("entropy-gate-advisory-allow-v1", false, ArtifactEntropyGatePolicy::Advisory);
+        assert_eq!(adv_resp.disposition, WrapperDisposition::Compiled, "{adv_resp:?}");
+        assert_eq!(adv_resp.compiler_status, 0);
+        assert!(adv_resp.artifact_commit_complete);
+        assert!(adv_artifact.is_file());
+
+        // 3. FailClosed WITH canonical remap enabled: passes entropy gate, publishes, and serves cache hit.
+        let (pass_harness, _pass_manifest, pass_req, pass_resp, pass_artifact) =
+            run_case("entropy-gate-fail-closed-remapped-v1", true, ArtifactEntropyGatePolicy::FailClosed);
+        assert_eq!(pass_resp.disposition, WrapperDisposition::Compiled, "{pass_resp:?}");
+        assert_eq!(pass_resp.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&pass_resp.stderr));
+        assert!(pass_resp.artifact_commit_complete);
+        assert!(pass_artifact.is_file());
+        assert_eq!(pass_harness.rustc_invocation_count(), 1);
+        let compiled_bytes = fs::read(&pass_artifact).unwrap();
+
+        fs::remove_file(&pass_artifact).unwrap();
+        let hit_resp = handle_request(&pass_harness.context, &pass_req).unwrap();
+        assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");
+        assert_eq!(hit_resp.compiler_status, 0);
+        assert!(hit_resp.artifact_commit_complete);
+        assert_eq!(pass_harness.rustc_invocation_count(), 1, "LocalHit MUST NOT re-invoke rustc");
+        assert_eq!(fs::read(&pass_artifact).unwrap(), compiled_bytes);
+
+        // Non-rustc compiler / mock script is preserved untouched by apply_canonical_remap_args.
+        let mock_args = vec!["input.txt".to_string(), "output.bin".to_string()];
+        let preserved =
+            apply_canonical_remap_args("/tmp/mock-compiler", "/tmp/work", Path::new("/tmp/stage"), &[], &mock_args)
+                .unwrap();
+        assert_eq!(preserved, mock_args);
     }
 }
