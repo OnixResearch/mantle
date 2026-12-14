@@ -58,11 +58,11 @@ pub const EVAL_DAEMON_RESPONSE_SCHEMA: &str = "mantle.eval-daemon.response.v1";
 pub const EVAL_DAEMON_PING_SCHEMA: &str = "mantle.eval-daemon.ping.v1";
 
 /// Default maximum warm incremental evaluation sessions held in memory.
-pub const DEFAULT_MAX_SESSIONS: usize = 32;
+pub const DEFAULT_MAX_SESSIONS: usize = 256;
 /// Minimum allowed `--max-sessions` bound.
 pub const MIN_MAX_SESSIONS: usize = 1;
 /// Maximum allowed `--max-sessions` bound.
-pub const MAX_MAX_SESSIONS: usize = 256;
+pub const MAX_MAX_SESSIONS: usize = 1_024;
 /// Maximum allowed `--prewarm` entries on daemon startup.
 pub const MAX_PREWARM_FILES: usize = 32;
 /// Strict upper bound on any single newline-delimited JSON wire frame (16 MiB).
@@ -116,7 +116,7 @@ pub struct EvalDaemonServeArgs {
     #[arg(long = "max-requests")]
     pub max_requests: Option<u64>,
 
-    /// Maximum warm incremental evaluation sessions retained in memory (1..=256, LRU eviction).
+    /// Maximum warm incremental evaluation sessions retained in memory (1..=1024, LRU eviction).
     #[arg(long = "max-sessions", default_value_t = DEFAULT_MAX_SESSIONS)]
     pub max_sessions: usize,
 
@@ -328,25 +328,43 @@ struct CachedEvalSnapshot {
     last_roots: Vec<String>,
 }
 
-struct WarmSession {
-    last_used_seq: u64,
+#[derive(Default)]
+struct SessionSlot {
     has_completed_eval: bool,
     root_cache: PersistentRootCache<serde_json::Value>,
     cached: Option<CachedEvalSnapshot>,
 }
 
+struct SessionTableEntry {
+    last_used_seq: u64,
+    slot: Arc<Mutex<SessionSlot>>,
+}
+
 #[derive(Default)]
-struct DaemonStats {
-    total_queries: u64,
-    warm_hits: u64,
-    cold_evals: u64,
-    incremental_re_evals: u64,
-    failed_queries: u64,
-    sessions_evicted: u64,
-    prewarmed_sessions: u64,
-    prewarm_duration_us: u64,
-    warm_hit_total_us: u64,
-    warm_hit_samples_us: Vec<u64>,
+struct SessionTable {
+    slots: BTreeMap<SessionKey, SessionTableEntry>,
+    access_seq: u64,
+}
+
+impl SessionTable {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.access_seq
+    }
+}
+
+#[derive(Default)]
+struct DaemonMetrics {
+    total_queries: AtomicU64,
+    warm_hits: AtomicU64,
+    cold_evals: AtomicU64,
+    incremental_re_evals: AtomicU64,
+    failed_queries: AtomicU64,
+    sessions_evicted: AtomicU64,
+    prewarmed_sessions: AtomicU64,
+    prewarm_duration_us: AtomicU64,
+    warm_hit_total_us: AtomicU64,
+    warm_hit_samples_us: Mutex<Vec<u64>>,
 }
 
 struct FreshEvalOutput {
@@ -533,7 +551,7 @@ pub async fn serve_on_listener_with_engine(
     let local_addr = listener
         .local_addr()
         .map_err(|error| RunError::Internal(format!("reading listener address: {error}")))?;
-    let engine = Arc::new(Mutex::new(engine));
+    let engine = Arc::new(engine);
     let reserved_requests = Arc::new(AtomicU64::new(0));
     let max_requests_hit = Arc::new(Notify::new());
     let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -589,10 +607,7 @@ pub async fn serve_on_listener_with_engine(
 
     while tasks.join_next().await.is_some() {}
 
-    let guard = engine
-        .lock()
-        .map_err(|_| RunError::Internal("eval-daemon engine lock poisoned during shutdown".to_string()))?;
-    Ok(guard.summary(local_addr))
+    Ok(engine.summary(local_addr))
 }
 
 fn try_reserve_request_slot(counter: &AtomicU64, max_requests: Option<u64>) -> bool {
@@ -652,7 +667,7 @@ fn parse_wire_request(frame_bytes: &[u8]) -> Result<ParsedWireRequest, String> {
 async fn handle_connection(
     stream: TcpStream,
     local_addr: SocketAddr,
-    engine: Arc<Mutex<EvalDaemonEngine>>,
+    engine: Arc<EvalDaemonEngine>,
     reserved_requests: Arc<AtomicU64>,
     max_requests: Option<u64>,
     max_requests_hit: Arc<Notify>,
@@ -678,9 +693,7 @@ async fn handle_connection(
                     FrameReadError::Malformed(detail) => format!("malformed request frame: {detail}"),
                     FrameReadError::Io(err) => format!("reading request frame: {err}"),
                 };
-                if let Ok(mut guard) = engine.lock() {
-                    guard.record_failed_frame();
-                }
+                engine.record_failed_frame();
                 let response = EvalDaemonResponse::error_response(error_message, 0, Vec::new());
                 let _ =
                     tokio::time::timeout(timeout, write_bounded_json_line(&mut write_half, &response, MAX_FRAME_BYTES))
@@ -710,39 +723,12 @@ async fn handle_connection(
         if let Ok(ParsedWireRequest::Ping { schema }) = &parsed
             && schema == EVAL_DAEMON_REQUEST_SCHEMA
         {
-            let engine_for_ping = Arc::clone(&engine);
-            let ping_result = tokio::task::spawn_blocking(move || {
-                let guard = engine_for_ping.lock().map_err(|_| "eval-daemon engine lock poisoned".to_string())?;
-                Ok::<EvalDaemonPingResponse, String>(guard.ping_status(local_addr))
-            })
+            let ping_response = engine.ping_status(local_addr);
+            let write_result = tokio::time::timeout(
+                timeout,
+                write_bounded_json_line(&mut write_half, &ping_response, MAX_FRAME_BYTES),
+            )
             .await;
-
-            let write_result = match ping_result {
-                Ok(Ok(ping_response)) => {
-                    tokio::time::timeout(
-                        timeout,
-                        write_bounded_json_line(&mut write_half, &ping_response, MAX_FRAME_BYTES),
-                    )
-                    .await
-                }
-                Ok(Err(message)) => {
-                    let error_response = EvalDaemonResponse::error_response(message, 0, Vec::new());
-                    tokio::time::timeout(
-                        timeout,
-                        write_bounded_json_line(&mut write_half, &error_response, MAX_FRAME_BYTES),
-                    )
-                    .await
-                }
-                Err(join_err) => {
-                    let error_response =
-                        EvalDaemonResponse::error_response(format!("ping worker failed: {join_err}"), 0, Vec::new());
-                    tokio::time::timeout(
-                        timeout,
-                        write_bounded_json_line(&mut write_half, &error_response, MAX_FRAME_BYTES),
-                    )
-                    .await
-                }
-            };
 
             if !matches!(write_result, Ok(Ok(()))) {
                 break;
@@ -758,24 +744,15 @@ async fn handle_connection(
         let response = match parsed {
             Ok(ParsedWireRequest::Eval(request)) => {
                 let engine_for_eval = Arc::clone(&engine);
-                match tokio::task::spawn_blocking(move || {
-                    let mut guard =
-                        engine_for_eval.lock().map_err(|_| "eval-daemon engine lock poisoned".to_string())?;
-                    Ok::<EvalDaemonResponse, String>(guard.evaluate_request(&request))
-                })
-                .await
-                {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(message)) => EvalDaemonResponse::error_response(message, 0, Vec::new()),
+                match tokio::task::spawn_blocking(move || engine_for_eval.evaluate_request(&request)).await {
+                    Ok(resp) => resp,
                     Err(join_err) => {
                         EvalDaemonResponse::error_response(format!("eval worker failed: {join_err}"), 0, Vec::new())
                     }
                 }
             }
             Ok(ParsedWireRequest::Ping { schema }) => {
-                if let Ok(mut guard) = engine.lock() {
-                    guard.record_failed_frame();
-                }
+                engine.record_failed_frame();
                 EvalDaemonResponse::error_response(
                     format!("unsupported request schema '{schema}', expected '{EVAL_DAEMON_REQUEST_SCHEMA}'"),
                     0,
@@ -783,9 +760,7 @@ async fn handle_connection(
                 )
             }
             Err(error_message) => {
-                if let Ok(mut guard) = engine.lock() {
-                    guard.record_failed_frame();
-                }
+                engine.record_failed_frame();
                 EvalDaemonResponse::error_response(error_message, 0, Vec::new())
             }
         };
@@ -1006,13 +981,27 @@ impl EvalDaemonResponse {
 }
 
 /// Bounded in-memory LRU incremental Nickel evaluation engine.
+///
+/// Uses a microsecond-held session table lock for lookup/LRU tracking and
+/// per-[`SessionKey`] locks around evaluation so queries for distinct Nickel
+/// files evaluate concurrently across CPU cores while duplicate queries for the
+/// same key coalesce cleanly.
 pub struct EvalDaemonEngine {
     max_sessions: usize,
     default_import_paths: Vec<PathBuf>,
-    sessions: BTreeMap<SessionKey, WarmSession>,
-    access_seq: u64,
+    table: Mutex<SessionTable>,
     started_at: Instant,
-    stats: DaemonStats,
+    metrics: DaemonMetrics,
+}
+
+struct ColdEvalContext<'a> {
+    key: &'a SessionKey,
+    search_dirs: &'a [OsString],
+    attr_segments: Option<&'a [String]>,
+    current_stdlib_fp: String,
+    invalidated_files: Vec<String>,
+    was_previously_cached: bool,
+    started: Instant,
 }
 
 impl EvalDaemonEngine {
@@ -1026,21 +1015,68 @@ impl EvalDaemonEngine {
         Ok(Self {
             max_sessions,
             default_import_paths,
-            sessions: BTreeMap::new(),
-            access_seq: 0,
+            table: Mutex::new(SessionTable::default()),
             started_at: Instant::now(),
-            stats: DaemonStats::default(),
+            metrics: DaemonMetrics::default(),
         })
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.access_seq = self.access_seq.saturating_add(1);
-        self.access_seq
+    fn record_failed_frame(&self) {
+        self.metrics.total_queries.fetch_add(1, Ordering::AcqRel);
+        self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn record_failed_frame(&mut self) {
-        self.stats.total_queries = self.stats.total_queries.saturating_add(1);
-        self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+    fn record_warm_hit(&self, eval_us: u64) {
+        self.metrics.warm_hits.fetch_add(1, Ordering::AcqRel);
+        self.metrics.warm_hit_total_us.fetch_add(eval_us, Ordering::AcqRel);
+        if let Ok(mut samples) = self.metrics.warm_hit_samples_us.lock()
+            && samples.len() < MAX_RECORDED_WARM_LATENCIES
+        {
+            samples.push(eval_us);
+        }
+    }
+
+    fn active_session_count(&self) -> usize {
+        self.table.lock().map(|table| table.slots.len()).unwrap_or(0)
+    }
+
+    fn median_warm_hit_us(&self) -> Option<u64> {
+        self.metrics.warm_hit_samples_us.lock().ok().and_then(|samples| compute_median_us(&samples))
+    }
+
+    /// Acquire or insert the per-session slot under the brief session table lock,
+    /// updating LRU ordering and evicting the least-recently-used entry if full.
+    fn acquire_or_insert_slot(&self, key: &SessionKey) -> Result<Arc<Mutex<SessionSlot>>, String> {
+        let mut table = self.table.lock().map_err(|_| "eval-daemon session table lock poisoned".to_string())?;
+        let next_seq = table.next_seq();
+        if let Some(entry) = table.slots.get_mut(key) {
+            entry.last_used_seq = next_seq;
+            return Ok(Arc::clone(&entry.slot));
+        }
+
+        let evicted = evict_lru_if_full(&mut table, self.max_sessions);
+        if evicted > 0 {
+            self.metrics.sessions_evicted.fetch_add(evicted, Ordering::AcqRel);
+        }
+
+        let slot = Arc::new(Mutex::new(SessionSlot::default()));
+        table.slots.insert(key.clone(), SessionTableEntry {
+            last_used_seq: next_seq,
+            slot: Arc::clone(&slot),
+        });
+        debug_assert!(table.slots.len() <= self.max_sessions);
+        Ok(slot)
+    }
+
+    /// Remove a never-completed slot from the session table after a failed initial eval.
+    ///
+    /// Preserves the strict lock order `slot -> table` (`table` never locks a `slot`).
+    fn remove_uncompleted_slot(&self, key: &SessionKey, slot: &Arc<Mutex<SessionSlot>>) {
+        if let Ok(mut table) = self.table.lock()
+            && table.slots.get(key).is_some_and(|entry| Arc::ptr_eq(&entry.slot, slot))
+        {
+            table.slots.remove(key);
+        }
     }
 
     /// Pre-evaluate `--prewarm` Nickel files into warm incremental sessions before
@@ -1072,8 +1108,8 @@ impl EvalDaemonEngine {
             None => None,
         };
         if entries.is_empty() {
-            self.stats.prewarmed_sessions = 0;
-            self.stats.prewarm_duration_us = 0;
+            self.metrics.prewarmed_sessions.store(0, Ordering::Release);
+            self.metrics.prewarm_duration_us.store(0, Ordering::Release);
             return Ok(());
         }
 
@@ -1091,8 +1127,14 @@ impl EvalDaemonEngine {
                 canonical_import_paths: combined_imports.clone(),
                 attr: prewarm_attr.map(ToString::to_string),
             };
-            if self.sessions.contains_key(&key) {
-                continue;
+            {
+                let table = self
+                    .table
+                    .lock()
+                    .map_err(|_| RunError::Internal("eval-daemon session table lock poisoned".to_string()))?;
+                if table.slots.contains_key(&key) {
+                    continue;
+                }
             }
 
             let pre_fingerprints =
@@ -1138,20 +1180,29 @@ impl EvalDaemonEngine {
                 last_roots: all_roots,
             };
 
-            let next_seq = self.next_seq();
-            self.evict_lru_if_full();
-            self.sessions.insert(key, WarmSession {
+            let mut table = self
+                .table
+                .lock()
+                .map_err(|_| RunError::Internal("eval-daemon session table lock poisoned".to_string()))?;
+            let evicted = evict_lru_if_full(&mut table, self.max_sessions);
+            if evicted > 0 {
+                self.metrics.sessions_evicted.fetch_add(evicted, Ordering::AcqRel);
+            }
+            let next_seq = table.next_seq();
+            table.slots.insert(key, SessionTableEntry {
                 last_used_seq: next_seq,
-                has_completed_eval: true,
-                root_cache: updated_root_cache,
-                cached: Some(cached_snapshot),
+                slot: Arc::new(Mutex::new(SessionSlot {
+                    has_completed_eval: true,
+                    root_cache: updated_root_cache,
+                    cached: Some(cached_snapshot),
+                })),
             });
-            debug_assert!(self.sessions.len() <= self.max_sessions);
+            debug_assert!(table.slots.len() <= self.max_sessions);
             warmed_count = warmed_count.saturating_add(1);
         }
 
-        self.stats.prewarmed_sessions = self.stats.prewarmed_sessions.saturating_add(warmed_count);
-        self.stats.prewarm_duration_us = self.stats.prewarm_duration_us.saturating_add(elapsed_us(started));
+        self.metrics.prewarmed_sessions.fetch_add(warmed_count, Ordering::AcqRel);
+        self.metrics.prewarm_duration_us.fetch_add(elapsed_us(started), Ordering::AcqRel);
         Ok(())
     }
 
@@ -1162,32 +1213,34 @@ impl EvalDaemonEngine {
             listen: listen.to_string(),
             max_sessions: self.max_sessions,
             max_requests,
-            prewarmed_sessions: self.stats.prewarmed_sessions,
-            prewarm_duration_us: self.stats.prewarm_duration_us,
+            prewarmed_sessions: self.metrics.prewarmed_sessions.load(Ordering::Acquire),
+            prewarm_duration_us: self.metrics.prewarm_duration_us.load(Ordering::Acquire),
         }
     }
 
     /// Snapshot live health and cache telemetry for `mantle eval-daemon ping` without
-    /// mutating query counters or session LRU state.
+    /// mutating query counters, session LRU state, or waiting on active evaluations.
     pub fn ping_status(&self, listen: SocketAddr) -> EvalDaemonPingResponse {
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let warm_hit_rate_bps = compute_warm_hit_rate_bps(self.stats.warm_hits, self.stats.total_queries);
+        let total_queries = self.metrics.total_queries.load(Ordering::Acquire);
+        let warm_hits = self.metrics.warm_hits.load(Ordering::Acquire);
+        let warm_hit_rate_bps = compute_warm_hit_rate_bps(warm_hits, total_queries);
         EvalDaemonPingResponse {
             schema: EVAL_DAEMON_PING_SCHEMA.to_string(),
             ok: true,
             listen: listen.to_string(),
             uptime_ms,
-            total_queries: self.stats.total_queries,
-            warm_hits: self.stats.warm_hits,
-            cold_evals: self.stats.cold_evals,
-            incremental_re_evals: self.stats.incremental_re_evals,
-            failed_queries: self.stats.failed_queries,
-            active_sessions: self.sessions.len(),
+            total_queries,
+            warm_hits,
+            cold_evals: self.metrics.cold_evals.load(Ordering::Acquire),
+            incremental_re_evals: self.metrics.incremental_re_evals.load(Ordering::Acquire),
+            failed_queries: self.metrics.failed_queries.load(Ordering::Acquire),
+            active_sessions: self.active_session_count(),
             max_sessions: self.max_sessions,
-            sessions_evicted: self.stats.sessions_evicted,
-            median_warm_hit_us: compute_median_us(&self.stats.warm_hit_samples_us),
-            prewarmed_sessions: self.stats.prewarmed_sessions,
-            prewarm_duration_us: self.stats.prewarm_duration_us,
+            sessions_evicted: self.metrics.sessions_evicted.load(Ordering::Acquire),
+            median_warm_hit_us: self.median_warm_hit_us(),
+            prewarmed_sessions: self.metrics.prewarmed_sessions.load(Ordering::Acquire),
+            prewarm_duration_us: self.metrics.prewarm_duration_us.load(Ordering::Acquire),
             warm_hit_rate_bps,
         }
     }
@@ -1195,33 +1248,39 @@ impl EvalDaemonEngine {
     /// Snapshot cumulative telemetry for daemon shutdown reporting.
     pub fn summary(&self, listen: SocketAddr) -> EvalDaemonSummary {
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let warm_hit_rate_bps = compute_warm_hit_rate_bps(self.stats.warm_hits, self.stats.total_queries);
+        let total_queries = self.metrics.total_queries.load(Ordering::Acquire);
+        let warm_hits = self.metrics.warm_hits.load(Ordering::Acquire);
+        let warm_hit_rate_bps = compute_warm_hit_rate_bps(warm_hits, total_queries);
         EvalDaemonSummary {
             schema: EVAL_DAEMON_SUMMARY_SCHEMA.to_string(),
             listen: listen.to_string(),
             uptime_ms,
-            total_queries: self.stats.total_queries,
-            warm_hits: self.stats.warm_hits,
-            cold_evals: self.stats.cold_evals,
-            incremental_re_evals: self.stats.incremental_re_evals,
-            failed_queries: self.stats.failed_queries,
-            sessions_evicted: self.stats.sessions_evicted,
-            active_sessions: self.sessions.len(),
-            warm_hit_total_us: self.stats.warm_hit_total_us,
-            median_warm_hit_us: compute_median_us(&self.stats.warm_hit_samples_us),
-            prewarmed_sessions: self.stats.prewarmed_sessions,
-            prewarm_duration_us: self.stats.prewarm_duration_us,
+            total_queries,
+            warm_hits,
+            cold_evals: self.metrics.cold_evals.load(Ordering::Acquire),
+            incremental_re_evals: self.metrics.incremental_re_evals.load(Ordering::Acquire),
+            failed_queries: self.metrics.failed_queries.load(Ordering::Acquire),
+            sessions_evicted: self.metrics.sessions_evicted.load(Ordering::Acquire),
+            active_sessions: self.active_session_count(),
+            warm_hit_total_us: self.metrics.warm_hit_total_us.load(Ordering::Acquire),
+            median_warm_hit_us: self.median_warm_hit_us(),
+            prewarmed_sessions: self.metrics.prewarmed_sessions.load(Ordering::Acquire),
+            prewarm_duration_us: self.metrics.prewarm_duration_us.load(Ordering::Acquire),
             warm_hit_rate_bps,
         }
     }
 
     /// Evaluate a single request against warm sessions, invalidating only affected state.
-    pub fn evaluate_request(&mut self, request: &EvalDaemonRequest) -> EvalDaemonResponse {
+    ///
+    /// Distinct [`SessionKey`]s execute in parallel across CPU cores; duplicate
+    /// concurrent requests for the same key serialize on that key's slot and
+    /// coalesce onto the cached warm result.
+    pub fn evaluate_request(&self, request: &EvalDaemonRequest) -> EvalDaemonResponse {
         let started = Instant::now();
-        self.stats.total_queries = self.stats.total_queries.saturating_add(1);
+        self.metrics.total_queries.fetch_add(1, Ordering::AcqRel);
 
         if request.schema != EVAL_DAEMON_REQUEST_SCHEMA {
-            self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+            self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
             return EvalDaemonResponse::error_response(
                 format!("unsupported request schema '{}', expected '{EVAL_DAEMON_REQUEST_SCHEMA}'", request.schema),
                 elapsed_us(started),
@@ -1229,7 +1288,7 @@ impl EvalDaemonEngine {
             );
         }
         if request.import_paths.len() > MAX_IMPORT_PATHS_PER_QUERY {
-            self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+            self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
             return EvalDaemonResponse::error_response(
                 format!(
                     "too many import_paths in request ({} > {MAX_IMPORT_PATHS_PER_QUERY})",
@@ -1244,7 +1303,7 @@ impl EvalDaemonEngine {
             Some(attr) => match parse_attr_segments(attr) {
                 Ok(segments) => Some(segments),
                 Err(message) => {
-                    self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+                    self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
                     return EvalDaemonResponse::error_response(message, elapsed_us(started), Vec::new());
                 }
             },
@@ -1254,7 +1313,7 @@ impl EvalDaemonEngine {
         let canonical_entry = match std::fs::canonicalize(&request.entry) {
             Ok(path) => path,
             Err(error) => {
-                self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+                self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
                 return EvalDaemonResponse::error_response(
                     format!("resolving entry '{}': {error}", request.entry.display()),
                     elapsed_us(started),
@@ -1271,142 +1330,110 @@ impl EvalDaemonEngine {
         };
         let current_stdlib_fp = stdlib_fingerprint();
 
-        let (invalidated_files, was_previously_cached) = match self.try_warm_hit(&key, &current_stdlib_fp, started) {
-            WarmCheckOutcome::Hit(response) => return response,
-            WarmCheckOutcome::Invalidated {
-                invalidated_files,
-                had_previous_eval,
-            } => (invalidated_files, had_previous_eval),
+        let slot = match self.acquire_or_insert_slot(&key) {
+            Ok(slot) => slot,
+            Err(message) => {
+                self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
+                return EvalDaemonResponse::error_response(message, elapsed_us(started), Vec::new());
+            }
         };
+
+        let mut slot_guard = match slot.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
+                return EvalDaemonResponse::error_response(
+                    "eval-daemon session slot lock poisoned".to_string(),
+                    elapsed_us(started),
+                    Vec::new(),
+                );
+            }
+        };
+
+        let (invalidated_files, was_previously_cached) =
+            match try_warm_hit_in_slot(&slot_guard, &key, &current_stdlib_fp, started) {
+                WarmCheckOutcome::Hit(response) => {
+                    drop(slot_guard);
+                    self.record_warm_hit(response.eval_us);
+                    return response;
+                }
+                WarmCheckOutcome::Invalidated {
+                    invalidated_files,
+                    had_previous_eval,
+                } => (invalidated_files, had_previous_eval),
+            };
 
         let search_dirs = match crate::build_cmd::build_import_paths(&key.canonical_import_paths) {
             Ok(dirs) => dirs,
             Err(error) => {
-                self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+                if !slot_guard.has_completed_eval {
+                    self.remove_uncompleted_slot(&key, &slot);
+                }
+                drop(slot_guard);
+                self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
                 return EvalDaemonResponse::error_response(error.to_string(), elapsed_us(started), invalidated_files);
             }
         };
 
-        self.evaluate_cold_or_incremental(
-            key,
-            &search_dirs,
-            attr_segments.as_deref(),
+        let ctx = ColdEvalContext {
+            key: &key,
+            search_dirs: &search_dirs,
+            attr_segments: attr_segments.as_deref(),
             current_stdlib_fp,
             invalidated_files,
             was_previously_cached,
             started,
-        )
+        };
+        self.evaluate_slot_cold_or_incremental(&slot, &mut slot_guard, ctx)
     }
 
-    fn try_warm_hit(&mut self, key: &SessionKey, current_stdlib_fp: &str, started: Instant) -> WarmCheckOutcome {
-        let Some(session) = self.sessions.get(key) else {
-            return WarmCheckOutcome::Invalidated {
-                invalidated_files: Vec::new(),
-                had_previous_eval: false,
-            };
-        };
-        let had_previous_eval = session.has_completed_eval;
-        let Some(cached) = &session.cached else {
-            return WarmCheckOutcome::Invalidated {
-                invalidated_files: Vec::new(),
-                had_previous_eval,
-            };
-        };
-
-        let stdlib_changed = cached.stdlib_fingerprint != current_stdlib_fp;
-        let shadowed = has_shadowed_import(&key.canonical_entry, &cached.fingerprints);
-        let invalidated_files = find_invalidated_files(&cached.fingerprints);
-        if !stdlib_changed && !shadowed && invalidated_files.is_empty() {
-            let eval_us = elapsed_us(started);
-            let output_json = cached.output_json.clone();
-            let output_blake3 = cached.output_blake3.clone();
-            let tracked_files = cached.fingerprints.len();
-            let reused_roots = cached.last_roots.clone();
-
-            let next_seq = self.next_seq();
-            if let Some(session_mut) = self.sessions.get_mut(key) {
-                session_mut.last_used_seq = next_seq;
-            }
-            self.stats.warm_hits = self.stats.warm_hits.saturating_add(1);
-            self.stats.warm_hit_total_us = self.stats.warm_hit_total_us.saturating_add(eval_us);
-            if self.stats.warm_hit_samples_us.len() < MAX_RECORDED_WARM_LATENCIES {
-                self.stats.warm_hit_samples_us.push(eval_us);
-            }
-            return WarmCheckOutcome::Hit(EvalDaemonResponse {
-                schema: EVAL_DAEMON_RESPONSE_SCHEMA.to_string(),
-                ok: true,
-                cache_hit: true,
-                re_evaluated: false,
-                output_json: Some(output_json),
-                output_blake3: Some(output_blake3),
-                eval_us,
-                eval_ms: eval_us / 1_000,
-                tracked_files,
-                invalidated_files: Vec::new(),
-                reused_roots,
-                executed_roots: Vec::new(),
-                error: None,
-            });
-        }
-
-        WarmCheckOutcome::Invalidated {
-            invalidated_files,
-            had_previous_eval,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_cold_or_incremental(
-        &mut self,
-        key: SessionKey,
-        search_dirs: &[OsString],
-        attr_segments: Option<&[String]>,
-        current_stdlib_fp: String,
-        invalidated_files: Vec<String>,
-        was_previously_cached: bool,
-        started: Instant,
+    fn evaluate_slot_cold_or_incremental(
+        &self,
+        slot: &Arc<Mutex<SessionSlot>>,
+        slot_guard: &mut SessionSlot,
+        ctx: ColdEvalContext<'_>,
     ) -> EvalDaemonResponse {
-        let pre_fingerprints = capture_transitive_fingerprints(&key.canonical_entry, search_dirs).ok();
-
-        let existing_root_cache = self
-            .sessions
-            .get_mut(&key)
-            .map(|session| std::mem::take(&mut session.root_cache))
-            .unwrap_or_default();
+        let pre_fingerprints = capture_transitive_fingerprints(&ctx.key.canonical_entry, ctx.search_dirs).ok();
+        let existing_root_cache = std::mem::take(&mut slot_guard.root_cache);
 
         let (eval_result, updated_root_cache) = run_nickel_evaluation(
-            &key.canonical_entry,
-            search_dirs,
-            attr_segments,
-            &current_stdlib_fp,
+            &ctx.key.canonical_entry,
+            ctx.search_dirs,
+            ctx.attr_segments,
+            &ctx.current_stdlib_fp,
             existing_root_cache,
         );
 
         let fresh = match eval_result {
             Ok(output) => output,
             Err(error_message) => {
-                if let Some(session) = self.sessions.get_mut(&key) {
-                    session.cached = None;
-                    session.root_cache = updated_root_cache;
-                    session.root_cache.clear();
+                slot_guard.cached = None;
+                slot_guard.root_cache = updated_root_cache;
+                slot_guard.root_cache.clear();
+                if !slot_guard.has_completed_eval {
+                    self.remove_uncompleted_slot(ctx.key, slot);
                 }
-                self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
+                self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
                 let mut resp =
-                    EvalDaemonResponse::error_response(error_message, elapsed_us(started), invalidated_files);
+                    EvalDaemonResponse::error_response(error_message, elapsed_us(ctx.started), ctx.invalidated_files);
                 resp.re_evaluated = true;
                 return resp;
             }
         };
 
         if let Err(verify_err) = crate::evaluation_cmd::verify_json(&fresh.output_json) {
-            if let Some(session) = self.sessions.get_mut(&key) {
-                session.cached = None;
-                session.root_cache = updated_root_cache;
-                session.root_cache.clear();
+            slot_guard.cached = None;
+            slot_guard.root_cache = updated_root_cache;
+            slot_guard.root_cache.clear();
+            if !slot_guard.has_completed_eval {
+                self.remove_uncompleted_slot(ctx.key, slot);
             }
-            self.stats.failed_queries = self.stats.failed_queries.saturating_add(1);
-            let mut resp =
-                EvalDaemonResponse::error_response(verify_err.to_string(), elapsed_us(started), invalidated_files);
+            self.metrics.failed_queries.fetch_add(1, Ordering::AcqRel);
+            let mut resp = EvalDaemonResponse::error_response(
+                verify_err.to_string(),
+                elapsed_us(ctx.started),
+                ctx.invalidated_files,
+            );
             resp.re_evaluated = true;
             return resp;
         }
@@ -1415,7 +1442,7 @@ impl EvalDaemonEngine {
 
         // Admit into warm session cache only if post-eval fingerprints still match pre-eval.
         let stable_fingerprints = pre_fingerprints.and_then(|pre| {
-            let post = capture_transitive_fingerprints(&key.canonical_entry, search_dirs).ok()?;
+            let post = capture_transitive_fingerprints(&ctx.key.canonical_entry, ctx.search_dirs).ok()?;
             (post == pre).then_some(post)
         });
         let tracked_files = stable_fingerprints.as_ref().map_or(0, BTreeMap::len);
@@ -1428,30 +1455,22 @@ impl EvalDaemonEngine {
         let cached_snapshot = stable_fingerprints.map(|fingerprints| CachedEvalSnapshot {
             output_json: fresh.output_json.clone(),
             output_blake3: output_blake3.clone(),
-            stdlib_fingerprint: current_stdlib_fp,
+            stdlib_fingerprint: ctx.current_stdlib_fp,
             fingerprints,
             last_roots: all_roots,
         });
 
-        let next_seq = self.next_seq();
-        if !self.sessions.contains_key(&key) {
-            self.evict_lru_if_full();
-        }
-        self.sessions.insert(key, WarmSession {
-            last_used_seq: next_seq,
-            has_completed_eval: true,
-            root_cache: updated_root_cache,
-            cached: cached_snapshot,
-        });
-        debug_assert!(self.sessions.len() <= self.max_sessions);
+        slot_guard.has_completed_eval = true;
+        slot_guard.root_cache = updated_root_cache;
+        slot_guard.cached = cached_snapshot;
 
-        if was_previously_cached {
-            self.stats.incremental_re_evals = self.stats.incremental_re_evals.saturating_add(1);
+        if ctx.was_previously_cached {
+            self.metrics.incremental_re_evals.fetch_add(1, Ordering::AcqRel);
         } else {
-            self.stats.cold_evals = self.stats.cold_evals.saturating_add(1);
+            self.metrics.cold_evals.fetch_add(1, Ordering::AcqRel);
         }
 
-        let eval_us = elapsed_us(started);
+        let eval_us = elapsed_us(ctx.started);
         EvalDaemonResponse {
             schema: EVAL_DAEMON_RESPONSE_SCHEMA.to_string(),
             ok: true,
@@ -1462,25 +1481,68 @@ impl EvalDaemonEngine {
             eval_us,
             eval_ms: eval_us / 1_000,
             tracked_files,
-            invalidated_files,
+            invalidated_files: ctx.invalidated_files,
             reused_roots: fresh.reused_roots,
             executed_roots: fresh.executed_roots,
             error: None,
         }
     }
+}
 
-    fn evict_lru_if_full(&mut self) {
-        assert!(self.max_sessions >= MIN_MAX_SESSIONS, "max_sessions must be >= 1");
-        while self.sessions.len() >= self.max_sessions {
-            let lru_key =
-                self.sessions.iter().min_by_key(|(_, session)| session.last_used_seq).map(|(key, _)| key.clone());
-            let Some(victim) = lru_key else {
-                break;
-            };
-            self.sessions.remove(&victim);
-            self.stats.sessions_evicted = self.stats.sessions_evicted.saturating_add(1);
-        }
-        debug_assert!(self.sessions.len() < self.max_sessions);
+fn evict_lru_if_full(table: &mut SessionTable, max_sessions: usize) -> u64 {
+    assert!(max_sessions >= MIN_MAX_SESSIONS, "max_sessions must be >= 1");
+    let mut evicted = 0_u64;
+    while table.slots.len() >= max_sessions {
+        let lru_key = table.slots.iter().min_by_key(|(_, entry)| entry.last_used_seq).map(|(key, _)| key.clone());
+        let Some(victim) = lru_key else {
+            break;
+        };
+        table.slots.remove(&victim);
+        evicted = evicted.saturating_add(1);
+    }
+    debug_assert!(table.slots.len() < max_sessions);
+    evicted
+}
+
+fn try_warm_hit_in_slot(
+    slot: &SessionSlot,
+    key: &SessionKey,
+    current_stdlib_fp: &str,
+    started: Instant,
+) -> WarmCheckOutcome {
+    let had_previous_eval = slot.has_completed_eval;
+    let Some(cached) = &slot.cached else {
+        return WarmCheckOutcome::Invalidated {
+            invalidated_files: Vec::new(),
+            had_previous_eval,
+        };
+    };
+
+    let stdlib_changed = cached.stdlib_fingerprint != current_stdlib_fp;
+    let shadowed = has_shadowed_import(&key.canonical_entry, &cached.fingerprints);
+    let invalidated_files = find_invalidated_files(&cached.fingerprints);
+    if !stdlib_changed && !shadowed && invalidated_files.is_empty() {
+        let eval_us = elapsed_us(started);
+        return WarmCheckOutcome::Hit(EvalDaemonResponse {
+            schema: EVAL_DAEMON_RESPONSE_SCHEMA.to_string(),
+            ok: true,
+            cache_hit: true,
+            re_evaluated: false,
+            output_json: Some(cached.output_json.clone()),
+            output_blake3: Some(cached.output_blake3.clone()),
+            eval_us,
+            eval_ms: eval_us / 1_000,
+            tracked_files: cached.fingerprints.len(),
+            invalidated_files: Vec::new(),
+            reused_roots: cached.last_roots.clone(),
+            executed_roots: Vec::new(),
+            error: None,
+        });
+    }
+
+    WarmCheckOutcome::Invalidated {
+        invalidated_files,
+        had_previous_eval,
     }
 }
 
@@ -2438,5 +2500,141 @@ mod tests {
             broken_err.to_string().contains("broken.ncl"),
             "error should name failing prewarm file: {broken_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_concurrent_distinct_queries_evaluate_in_parallel_and_coalesce_duplicates() {
+        assert_eq!(DEFAULT_MAX_SESSIONS, 256);
+        assert_eq!(MAX_MAX_SESSIONS, 1_024);
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let shared = dir.path().join("shared.ncl");
+        std::fs::write(&shared, "{ base = 100 }\n").expect("write shared");
+
+        const DISTINCT_CLIENTS: usize = 8;
+        const DUPLICATE_COALESCE_CLIENTS: usize = 4;
+        let mut entries = Vec::with_capacity(DISTINCT_CLIENTS);
+        for idx in 0..DISTINCT_CLIENTS {
+            let path = dir.path().join(format!("unit_{idx}.ncl"));
+            std::fs::write(
+                &path,
+                format!("let s = import \"shared.ncl\" in {{ id = {idx}, answer = s.base + {} }}\n", idx * 10),
+            )
+            .expect("write unit file");
+            entries.push(path);
+        }
+        let coalesced_entry = dir.path().join("coalesced.ncl");
+        std::fs::write(
+            &coalesced_entry,
+            "let s = import \"shared.ncl\" in { tag = \"coalesced\", answer = s.base + 77 }\n",
+        )
+        .expect("write coalesced file");
+
+        let total_expected_requests =
+            u64::try_from(DISTINCT_CLIENTS * 2 + DUPLICATE_COALESCE_CLIENTS).expect("request count fits u64");
+        let args = serve_args_loopback(DEFAULT_MAX_SESSIONS, Some(total_expected_requests));
+        let listener = bind_eval_daemon_listener(&args).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(serve_on_listener(listener, args, None));
+
+        // Wave 1: 8 distinct files queried concurrently over loopback TCP.
+        let mut wave1_tasks = JoinSet::new();
+        for (idx, path) in entries.iter().cloned().enumerate() {
+            wave1_tasks.spawn(async move {
+                let resp = send_query_request(addr, &make_query(&path, None)).await.expect("wave1 query");
+                (idx, resp)
+            });
+        }
+        let mut wave1_results: BTreeMap<usize, EvalDaemonResponse> = BTreeMap::new();
+        while let Some(joined) = wave1_tasks.join_next().await {
+            let (idx, resp) = joined.expect("wave1 task join");
+            assert!(resp.ok, "wave1 unit_{idx} failed: {:?}", resp.error);
+            assert!(!resp.cache_hit, "wave1 unit_{idx} must be cold");
+            assert!(resp.re_evaluated, "wave1 unit_{idx} must re_evaluated");
+            let parsed: serde_json::Value =
+                serde_json::from_str(resp.output_json.as_deref().expect("wave1 output_json")).expect("valid json");
+            assert_eq!(parsed["id"], idx);
+            assert_eq!(parsed["answer"], 100 + idx * 10);
+            assert_eq!(resp.output_blake3.as_deref().map(str::len), Some(64));
+            wave1_results.insert(idx, resp);
+        }
+        assert_eq!(wave1_results.len(), DISTINCT_CLIENTS);
+
+        // Live ping sees all 8 distinct warm sessions without eviction.
+        let mid_ping = send_ping_request(addr).await.expect("mid ping");
+        assert!(mid_ping.ok);
+        assert_eq!(mid_ping.active_sessions, DISTINCT_CLIENTS);
+        assert_eq!(mid_ping.max_sessions, DEFAULT_MAX_SESSIONS);
+        assert_eq!(mid_ping.cold_evals, u64::try_from(DISTINCT_CLIENTS).expect("fits u64"));
+        assert_eq!(mid_ping.warm_hits, 0);
+        assert_eq!(mid_ping.sessions_evicted, 0);
+
+        // Wave 2: all 8 distinct files queried concurrently again -> 100% warm hits with bit-identical
+        // results.
+        let mut wave2_tasks = JoinSet::new();
+        for (idx, path) in entries.iter().cloned().enumerate() {
+            wave2_tasks.spawn(async move {
+                let resp = send_query_request(addr, &make_query(&path, None)).await.expect("wave2 query");
+                (idx, resp)
+            });
+        }
+        while let Some(joined) = wave2_tasks.join_next().await {
+            let (idx, resp) = joined.expect("wave2 task join");
+            assert!(resp.ok, "wave2 unit_{idx} failed: {:?}", resp.error);
+            assert!(resp.cache_hit, "wave2 unit_{idx} must be a warm hit");
+            assert!(!resp.re_evaluated, "wave2 unit_{idx} must not re-evaluate");
+            let cold = &wave1_results[&idx];
+            assert_eq!(resp.output_json, cold.output_json);
+            assert_eq!(resp.output_blake3, cold.output_blake3);
+        }
+
+        // Wave 3: 4 concurrent queries for the same fresh SessionKey coalesce cleanly (1 cold + 3 warm
+        // hits).
+        let mut wave3_tasks = JoinSet::new();
+        for _ in 0..DUPLICATE_COALESCE_CLIENTS {
+            let path = coalesced_entry.clone();
+            wave3_tasks
+                .spawn(async move { send_query_request(addr, &make_query(&path, None)).await.expect("wave3 query") });
+        }
+        let mut coalesced_cold = 0_usize;
+        let mut coalesced_warm = 0_usize;
+        let mut expected_blake3: Option<String> = None;
+        while let Some(joined) = wave3_tasks.join_next().await {
+            let resp = joined.expect("wave3 task join");
+            assert!(resp.ok, "wave3 coalesced query failed: {:?}", resp.error);
+            let parsed: serde_json::Value =
+                serde_json::from_str(resp.output_json.as_deref().expect("wave3 output_json")).expect("valid json");
+            assert_eq!(parsed["tag"], "coalesced");
+            assert_eq!(parsed["answer"], 177);
+            let digest = resp.output_blake3.clone().expect("wave3 blake3");
+            if let Some(prev) = &expected_blake3 {
+                assert_eq!(&digest, prev);
+            } else {
+                expected_blake3 = Some(digest);
+            }
+            if resp.cache_hit {
+                coalesced_warm += 1;
+            } else {
+                coalesced_cold += 1;
+            }
+        }
+        assert_eq!(coalesced_cold, 1, "concurrent identical key must cold-eval exactly once");
+        assert_eq!(
+            coalesced_warm,
+            DUPLICATE_COALESCE_CLIENTS - 1,
+            "duplicate concurrent queries must coalesce onto warm cache hits"
+        );
+
+        let summary = server_task.await.expect("server join").expect("server clean exit");
+        assert_eq!(summary.total_queries, total_expected_requests);
+        assert_eq!(summary.active_sessions, DISTINCT_CLIENTS + 1);
+        assert_eq!(summary.cold_evals, u64::try_from(DISTINCT_CLIENTS + 1).expect("fits u64"));
+        assert_eq!(
+            summary.warm_hits,
+            u64::try_from(DISTINCT_CLIENTS + DUPLICATE_COALESCE_CLIENTS - 1).expect("fits u64")
+        );
+        assert_eq!(summary.failed_queries, 0);
+        assert_eq!(summary.sessions_evicted, 0);
+        assert!(summary.median_warm_hit_us.is_some());
     }
 }

@@ -13892,6 +13892,33 @@ mod eval_cache_cli_tests {
 
     #[test]
     fn eval_daemon_serve_parses_defaults_and_overrides() {
+        let default_args =
+            parse_eval_args(&["mantle", "eval-daemon", "serve"]).expect("eval-daemon serve defaults must parse");
+        match default_args.command {
+            Command::EvalDaemon(daemon_args) => match daemon_args.action {
+                eval_daemon_cmd::EvalDaemonAction::Serve(serve) => {
+                    assert_eq!(serve.max_sessions, eval_daemon_cmd::DEFAULT_MAX_SESSIONS);
+                    assert_eq!(serve.max_sessions, 256);
+                    assert!(eval_daemon_cmd::validate_serve_args(&serve).is_ok());
+                }
+                other => panic!("expected EvalDaemonAction::Serve, got {other:?}"),
+            },
+            other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
+
+        let max_args = parse_eval_args(&["mantle", "eval-daemon", "serve", "--max-sessions", "1024"])
+            .expect("eval-daemon serve max sessions must parse");
+        match max_args.command {
+            Command::EvalDaemon(daemon_args) => match daemon_args.action {
+                eval_daemon_cmd::EvalDaemonAction::Serve(serve) => {
+                    assert_eq!(serve.max_sessions, eval_daemon_cmd::MAX_MAX_SESSIONS);
+                    assert!(eval_daemon_cmd::validate_serve_args(&serve).is_ok());
+                }
+                other => panic!("expected EvalDaemonAction::Serve, got {other:?}"),
+            },
+            other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
+
         let args = parse_eval_args(&[
             "mantle",
             "eval-daemon",
