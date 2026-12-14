@@ -7,12 +7,15 @@
 //! [`crunch_rust_cache::quorum`].
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
 
 use crunch_rust_cache::RustCache;
 use crunch_rust_cache::quorum::BuilderAttestationPayload;
@@ -34,10 +37,16 @@ use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::repro_diff::EntropyScanReport;
 use crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES;
 use crunch_rust_cache_core::repro_diff::MAX_FORBIDDEN_PATTERNS;
+use crunch_rust_cache_core::repro_diff::PerturbCheckEvalInput;
+use crunch_rust_cache_core::repro_diff::PerturbCheckReport;
+use crunch_rust_cache_core::repro_diff::PerturbCheckVerdict;
+use crunch_rust_cache_core::repro_diff::PerturbationProfile;
 use crunch_rust_cache_core::repro_diff::ReproDiffOptions;
 use crunch_rust_cache_core::repro_diff::ReproDiffReport;
 use crunch_rust_cache_core::repro_diff::build_entropy_scan_report;
 use crunch_rust_cache_core::repro_diff::classify_artifact_divergence;
+use crunch_rust_cache_core::repro_diff::default_adversarial_perturbation_pair;
+use crunch_rust_cache_core::repro_diff::evaluate_perturb_check_results;
 use data_encoding::HEXLOWER;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use ed25519_dalek::SigningKey;
@@ -68,7 +77,14 @@ pub const QUORUM_PROMOTION_POLICY_FILENAME: &str = "quorum-promotion-policy.json
 const DIVERGENCE_ERROR_CODE: &str = "rust-quorum-reproducibility-divergence";
 const DEFAULT_RUSTC_VERSION_SEED: &[u8] = b"mantle.rust-cache-quorum.default-rustc-version.v1";
 const MAX_SIGNING_KEY_FILE_BYTES: u64 = 128;
-const MAX_CLI_ARGUMENTS: usize = 64;
+const MAX_CLI_ARGUMENTS: usize = 256;
+const MAX_PERTURB_COPY_DEPTH: usize = 32;
+const MAX_PERTURB_COPY_ENTRIES: usize = 4_096;
+const MAX_PERTURB_COPY_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_COMPILER_STDERR_SNIPPET_BYTES: usize = 1_024;
+const PERTURB_BWRAP_BASENAME: &str = "bwrap";
+const PERTURB_SRC_PLACEHOLDER: &str = "{SRC}";
+const PERTURB_OUT_PLACEHOLDER: &str = "{OUT}";
 
 /// Parsed subcommand for `mantle-rust-cache-quorum`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +96,20 @@ pub enum QuorumCommand {
     Diff(DiffArgs),
     ReproProbe(ReproProbeArgs),
     RemapPlan(RemapPlanArgs),
+    PerturbCheck(PerturbCheckArgs),
+}
+
+/// Arguments for `mantle-rust-cache-quorum perturb-check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerturbCheckArgs {
+    pub source_dir: PathBuf,
+    pub compiler: PathBuf,
+    pub output_name: String,
+    pub bwrap: Option<PathBuf>,
+    pub canonical_remap: bool,
+    pub no_canonical_sandbox: bool,
+    pub allow_entropy_leaks: bool,
+    pub compiler_args: Vec<String>,
 }
 
 /// Arguments for `mantle-rust-cache-quorum remap-plan`.
@@ -245,6 +275,7 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "diff" => parse_diff_args(tail).map(QuorumCommand::Diff),
         "repro-probe" => parse_repro_probe_args(tail).map(QuorumCommand::ReproProbe),
         "remap-plan" => parse_remap_plan_args(tail).map(QuorumCommand::RemapPlan),
+        "perturb-check" => parse_perturb_check_args(tail).map(QuorumCommand::PerturbCheck),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -318,6 +349,24 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
         },
         QuorumCommand::RemapPlan(args) => match run_remap_plan(&args) {
             Ok(plan) => serialize_ok_json(&plan),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::PerturbCheck(args) => match run_perturb_check(&args) {
+            Ok(report) if report.verdict == PerturbCheckVerdict::ReproducibleBitForBit => serialize_ok_json(&report),
+            Ok(report) => {
+                let detail = match report.verdict {
+                    PerturbCheckVerdict::ReproducibleBitForBit => unreachable!("handled above"),
+                    PerturbCheckVerdict::NonReproducibleDivergence => {
+                        format!("perturb-check-divergence:{}", report.diff_report.primary_category)
+                    }
+                    PerturbCheckVerdict::EntropyLeakDetected => format!(
+                        "perturb-check-entropy-leak:a={},b={}",
+                        report.entropy_leaks_a.len(),
+                        report.entropy_leaks_b.len()
+                    ),
+                };
+                serialize_divergent_json(&report, detail)
+            }
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
     }
@@ -592,6 +641,419 @@ pub fn run_remap_plan(args: &RemapPlanArgs) -> Result<CanonicalRemapPlan, Error>
         custom_rules: &[],
     })
     .map_err(|error| Error::Core(String::from(error.code())))
+}
+
+struct PerturbRunContext<'a> {
+    source_dir: &'a Path,
+    scratch_root: &'a Path,
+    compiler_str: &'a str,
+    bwrap_path: Option<&'a Path>,
+    output_name: &'a str,
+    canonical_remap: bool,
+    compiler_args: &'a [String],
+}
+
+struct PerturbRunLayout {
+    work_dir: PathBuf,
+    work_dir_str: String,
+    src_dir_str: String,
+    out_dir_str: String,
+    output_artifact_path: PathBuf,
+}
+
+struct PerturbedBuildOutcome {
+    work_dir_str: String,
+    src_dir_str: String,
+    out_dir_str: String,
+    artifact_bytes: Vec<u8>,
+    elapsed_ms: u64,
+}
+
+struct CopyBudget {
+    entries: usize,
+    total_bytes: u64,
+}
+
+/// Execute the adversarial reproducibility perturbation oracle:
+/// copies `args.source_dir` into two opposing scratch layouts, invokes
+/// `args.compiler` twice (under canonical `bwrap` isolation when `--bwrap` is
+/// supplied without `--no-canonical-sandbox`, or directly under opposing raw
+/// host perturbation profiles otherwise), and evaluates both artifacts via the
+/// pure `#![no_std]` [`evaluate_perturb_check_results`] classifier.
+pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, Error> {
+    validate_source_directory(&args.source_dir)?;
+    let resolved_compiler = resolve_existing_executable(&args.compiler, "perturb-compiler")?;
+    let compiler_str = path_to_utf8(&resolved_compiler, "perturb-compiler-path-not-utf8")?;
+
+    let resolved_bwrap = match (&args.bwrap, args.no_canonical_sandbox) {
+        (Some(bwrap_path), false) => {
+            let resolved = resolve_existing_executable(bwrap_path, "perturb-bwrap")?;
+            let is_bwrap = resolved.file_name().and_then(|name| name.to_str()) == Some(PERTURB_BWRAP_BASENAME);
+            if !is_bwrap {
+                return Err(Error::Policy(format!("perturb-bwrap-basename-invalid:{}", resolved.display())));
+            }
+            Some(resolved)
+        }
+        _ => None,
+    };
+    let canonical_sandbox_enforced = resolved_bwrap.is_some();
+
+    let scratch_dir = Builder::new().prefix("mantle-perturb-").tempdir().map_err(|source| Error::Io {
+        context: "create-perturb-scratch-dir".to_string(),
+        source,
+    })?;
+    let scratch_root = fs::canonicalize(scratch_dir.path()).map_err(|source| Error::Io {
+        context: format!("canonicalize-perturb-scratch:{}", scratch_dir.path().display()),
+        source,
+    })?;
+    let scratch_root_str = path_to_utf8(&scratch_root, "perturb-scratch-path-not-utf8")?;
+    let source_dir_str = path_to_utf8(&args.source_dir, "perturb-source-path-not-utf8")?;
+
+    let (profile_a, profile_b) = default_adversarial_perturbation_pair();
+    let run_ctx = PerturbRunContext {
+        source_dir: &args.source_dir,
+        scratch_root: &scratch_root,
+        compiler_str: &compiler_str,
+        bwrap_path: resolved_bwrap.as_deref(),
+        output_name: &args.output_name,
+        canonical_remap: args.canonical_remap,
+        compiler_args: &args.compiler_args,
+    };
+
+    let outcome_a = execute_perturbed_build(&run_ctx, &profile_a)?;
+    let outcome_b = execute_perturbed_build(&run_ctx, &profile_b)?;
+
+    let profile_b_hostname = profile_b.hostname.clone();
+    let extra_forbidden = [
+        scratch_root_str.as_str(),
+        outcome_a.src_dir_str.as_str(),
+        outcome_a.out_dir_str.as_str(),
+        outcome_b.src_dir_str.as_str(),
+        outcome_b.out_dir_str.as_str(),
+        source_dir_str.as_str(),
+        profile_b_hostname.as_str(),
+    ];
+
+    Ok(evaluate_perturb_check_results(PerturbCheckEvalInput {
+        profile_a,
+        profile_b,
+        artifact_a: &outcome_a.artifact_bytes,
+        artifact_b: &outcome_b.artifact_bytes,
+        root_a: Some(&outcome_a.work_dir_str),
+        root_b: Some(&outcome_b.work_dir_str),
+        extra_forbidden_literals: &extra_forbidden,
+        canonical_sandbox_enforced,
+        canonical_remap_enabled: args.canonical_remap,
+        allow_entropy_leaks: args.allow_entropy_leaks,
+        elapsed_a_ms: outcome_a.elapsed_ms,
+        elapsed_b_ms: outcome_b.elapsed_ms,
+    }))
+}
+
+fn execute_perturbed_build(
+    ctx: &PerturbRunContext<'_>,
+    profile: &PerturbationProfile,
+) -> Result<PerturbedBuildOutcome, Error> {
+    let layout = prepare_perturbed_layout(ctx, profile)?;
+    let expanded_args: Vec<String> = ctx
+        .compiler_args
+        .iter()
+        .map(|arg| {
+            arg.replace(PERTURB_SRC_PLACEHOLDER, &layout.src_dir_str)
+                .replace(PERTURB_OUT_PLACEHOLDER, &layout.out_dir_str)
+        })
+        .collect();
+
+    let final_args = if ctx.canonical_remap {
+        let declared_roots = [layout.src_dir_str.as_str()];
+        let plan = plan_canonical_rustc_remap_args(&CanonicalRemapInput {
+            compiler_path: Some(ctx.compiler_str),
+            working_directory: &layout.work_dir_str,
+            stage_root: &layout.out_dir_str,
+            declared_host_roots: &declared_roots,
+            existing_arguments: &expanded_args,
+            custom_rules: &[],
+        })
+        .map_err(|error| Error::Core(String::from(error.code())))?;
+        let mut combined = expanded_args;
+        combined.extend(plan.rustc_args);
+        combined
+    } else {
+        expanded_args
+    };
+
+    let mut command = build_perturbed_compiler_command(ctx, profile, &layout, &final_args);
+    let started = Instant::now();
+    let output = command.output().map_err(|source| Error::Io {
+        context: format!("spawn-perturb-compiler:{}", profile.name),
+        source,
+    })?;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    if !output.status.success() {
+        let stderr_bytes = &output.stderr[..output.stderr.len().min(MAX_COMPILER_STDERR_SNIPPET_BYTES)];
+        let stderr_snippet = String::from_utf8_lossy(stderr_bytes);
+        return Err(Error::Process(format!(
+            "perturb-check-compiler-failed:{}:status={:?}:{}",
+            profile.name,
+            output.status.code(),
+            stderr_snippet.trim()
+        )));
+    }
+
+    let artifact_bytes = read_artifact_bounded(&layout.output_artifact_path)?;
+    Ok(PerturbedBuildOutcome {
+        work_dir_str: layout.work_dir_str,
+        src_dir_str: layout.src_dir_str,
+        out_dir_str: layout.out_dir_str,
+        artifact_bytes,
+        elapsed_ms,
+    })
+}
+
+fn prepare_perturbed_layout(
+    ctx: &PerturbRunContext<'_>,
+    profile: &PerturbationProfile,
+) -> Result<PerturbRunLayout, Error> {
+    let work_dir = ctx.scratch_root.join(&profile.relative_work_subdir);
+    let src_dir = work_dir.join("src");
+    let out_dir = ctx.scratch_root.join(&profile.relative_out_subdir);
+    fs::create_dir_all(&src_dir).map_err(|source| Error::Io {
+        context: format!("create-perturb-src:{}", src_dir.display()),
+        source,
+    })?;
+    fs::create_dir_all(&out_dir).map_err(|source| Error::Io {
+        context: format!("create-perturb-out:{}", out_dir.display()),
+        source,
+    })?;
+    copy_directory_bounded(ctx.source_dir, &src_dir)?;
+
+    let work_dir_str = path_to_utf8(&work_dir, "perturb-work-path-not-utf8")?;
+    let src_dir_str = path_to_utf8(&src_dir, "perturb-src-path-not-utf8")?;
+    let out_dir_str = path_to_utf8(&out_dir, "perturb-out-path-not-utf8")?;
+    let output_artifact_path = out_dir.join(ctx.output_name);
+
+    Ok(PerturbRunLayout {
+        work_dir,
+        work_dir_str,
+        src_dir_str,
+        out_dir_str,
+        output_artifact_path,
+    })
+}
+
+fn build_perturbed_compiler_command(
+    ctx: &PerturbRunContext<'_>,
+    profile: &PerturbationProfile,
+    layout: &PerturbRunLayout,
+    final_args: &[String],
+) -> Command {
+    if let Some(bwrap_path) = ctx.bwrap_path {
+        let mut command = Command::new(bwrap_path);
+        command.env_clear();
+        for &(name, default_value) in crate::CANONICAL_SANDBOX_ENV_DEFAULTS {
+            command.env(name, default_value);
+        }
+        command.args([
+            "--die-with-parent",
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--unshare-uts",
+            "--hostname",
+            crate::CANONICAL_SANDBOX_HOSTNAME,
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-net",
+            "--new-session",
+            "--tmpfs",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+        ]);
+        command.args(["--dir", "/tmp"]);
+        command.args(["--dir", &layout.work_dir_str]);
+
+        let mut bound_ro = BTreeSet::new();
+        if Path::new("/nix/store").exists() && bound_ro.insert("/nix/store".to_string()) {
+            command.args(["--ro-bind", "/nix/store", "/nix/store"]);
+        }
+        if !ctx.compiler_str.starts_with("/nix/store/") {
+            for sys_dir in ["/usr", "/lib", "/lib64", "/bin"] {
+                if Path::new(sys_dir).exists() && bound_ro.insert(sys_dir.to_string()) {
+                    command.args(["--ro-bind", sys_dir, sys_dir]);
+                }
+            }
+            if bound_ro.insert(ctx.compiler_str.to_string()) {
+                command.args(["--ro-bind", ctx.compiler_str, ctx.compiler_str]);
+            }
+        }
+        if bound_ro.insert(layout.src_dir_str.clone()) {
+            command.args(["--ro-bind", &layout.src_dir_str, &layout.src_dir_str]);
+        }
+        command.args(["--bind", &layout.out_dir_str, &layout.out_dir_str]);
+        command.args(["--chdir", &layout.work_dir_str, "--", ctx.compiler_str]);
+        command.args(final_args);
+        command
+    } else {
+        let mut command = Command::new(ctx.compiler_str);
+        command.env_clear();
+        if let Ok(path_env) = std::env::var("PATH") {
+            command.env("PATH", path_env);
+        }
+        command.env("TZ", &profile.tz);
+        command.env("LC_ALL", &profile.lc_all);
+        command.env("LANG", &profile.lang);
+        command.env("SOURCE_DATE_EPOCH", &profile.source_date_epoch);
+        command.env("HOSTNAME", &profile.hostname);
+        command.current_dir(&layout.work_dir);
+        command.args(final_args);
+        command
+    }
+}
+
+fn validate_source_directory(path: &Path) -> Result<(), Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Policy("perturb-source-dir-empty".to_string()));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|source| Error::Io {
+        context: format!("stat-perturb-source-dir:{}", path.display()),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Policy(format!("perturb-source-dir-is-symlink:{}", path.display())));
+    }
+    if !metadata.is_dir() {
+        return Err(Error::Policy(format!("perturb-source-dir-not-directory:{}", path.display())));
+    }
+    Ok(())
+}
+
+fn resolve_existing_executable(path: &Path, context: &str) -> Result<PathBuf, Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Policy(format!("{context}-path-empty")));
+    }
+    let canonical = fs::canonicalize(path).map_err(|source| Error::Io {
+        context: format!("canonicalize-{context}:{}", path.display()),
+        source,
+    })?;
+    let metadata = fs::metadata(&canonical).map_err(|source| Error::Io {
+        context: format!("stat-{context}:{}", canonical.display()),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(Error::Policy(format!("{context}-not-regular-file:{}", canonical.display())));
+    }
+    Ok(canonical)
+}
+
+fn path_to_utf8(path: &Path, code: &str) -> Result<String, Error> {
+    path.to_str().map(str::to_string).ok_or_else(|| Error::Policy(format!("{code}:{}", path.display())))
+}
+
+/// Portable, non-symlink, strictly bounded recursive directory copy used by
+/// `perturb-check` to duplicate source trees into opposing scratch profiles.
+fn copy_directory_bounded(source_dir: &Path, dest_dir: &Path) -> Result<(), Error> {
+    let mut budget = CopyBudget {
+        entries: 0,
+        total_bytes: 0,
+    };
+    copy_directory_recursive(source_dir, dest_dir, 0, &mut budget)
+}
+
+fn copy_directory_recursive(
+    source_dir: &Path,
+    dest_dir: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> Result<(), Error> {
+    if depth > MAX_PERTURB_COPY_DEPTH {
+        return Err(Error::Bound(format!("perturb-source-depth-exceeded:{depth}>{MAX_PERTURB_COPY_DEPTH}")));
+    }
+    let read_dir = fs::read_dir(source_dir).map_err(|source| Error::Io {
+        context: format!("read-perturb-source-dir:{}", source_dir.display()),
+        source,
+    })?;
+    let mut names = Vec::new();
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|source| Error::Io {
+            context: format!("entry-perturb-source-dir:{}", source_dir.display()),
+            source,
+        })?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+
+    for name in names {
+        budget.entries = budget.entries.saturating_add(1);
+        if budget.entries > MAX_PERTURB_COPY_ENTRIES {
+            return Err(Error::Bound(format!(
+                "perturb-source-entry-limit-exceeded:{}>{MAX_PERTURB_COPY_ENTRIES}",
+                budget.entries
+            )));
+        }
+        let src_path = source_dir.join(&name);
+        let dst_path = dest_dir.join(&name);
+        let metadata = fs::symlink_metadata(&src_path).map_err(|source| Error::Io {
+            context: format!("stat-perturb-source-entry:{}", src_path.display()),
+            source,
+        })?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(Error::Policy(format!("perturb-source-symlink-rejected:{}", src_path.display())));
+        }
+        if file_type.is_dir() {
+            fs::create_dir_all(&dst_path).map_err(|source| Error::Io {
+                context: format!("create-perturb-dest-dir:{}", dst_path.display()),
+                source,
+            })?;
+            copy_directory_recursive(&src_path, &dst_path, depth.saturating_add(1), budget)?;
+        } else if file_type.is_file() {
+            copy_regular_file_bounded(&src_path, &dst_path, metadata.len(), budget)?;
+        } else {
+            return Err(Error::Policy(format!("perturb-source-unsupported-file-type:{}", src_path.display())));
+        }
+    }
+    Ok(())
+}
+
+fn copy_regular_file_bounded(
+    src_path: &Path,
+    dst_path: &Path,
+    expected_len: u64,
+    budget: &mut CopyBudget,
+) -> Result<(), Error> {
+    let remaining = MAX_PERTURB_COPY_TOTAL_BYTES
+        .checked_sub(budget.total_bytes)
+        .ok_or_else(|| Error::Bound(format!("perturb-source-byte-limit-exceeded:{MAX_PERTURB_COPY_TOTAL_BYTES}")))?;
+    if expected_len > remaining {
+        return Err(Error::Bound(format!(
+            "perturb-source-byte-limit-exceeded:{}>{MAX_PERTURB_COPY_TOTAL_BYTES}",
+            budget.total_bytes.saturating_add(expected_len)
+        )));
+    }
+    let src_file = File::open(src_path).map_err(|source| Error::Io {
+        context: format!("open-perturb-source-file:{}", src_path.display()),
+        source,
+    })?;
+    let mut dst_file = File::create(dst_path).map_err(|source| Error::Io {
+        context: format!("create-perturb-dest-file:{}", dst_path.display()),
+        source,
+    })?;
+    let mut limited = src_file.take(remaining.saturating_add(1));
+    let copied = std::io::copy(&mut limited, &mut dst_file).map_err(|source| Error::Io {
+        context: format!("copy-perturb-source-file:{}", src_path.display()),
+        source,
+    })?;
+    if copied > remaining {
+        return Err(Error::Bound(format!("perturb-source-byte-limit-exceeded:{MAX_PERTURB_COPY_TOTAL_BYTES}")));
+    }
+    budget.total_bytes = budget.total_bytes.saturating_add(copied);
+    Ok(())
 }
 
 /// Read an artifact file using strictly bounded, portable non-symlink I/O.
@@ -1029,6 +1491,89 @@ fn parse_remap_plan_args(arguments: &[String]) -> Result<RemapPlanArgs, String> 
     })
 }
 
+fn validate_relative_output_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.bytes().any(|byte| byte.is_ascii_control())
+        || name.split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err(format!("invalid-output-name:{name}:{}", usage()));
+    }
+    Ok(())
+}
+
+fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, String> {
+    let Some(separator_idx) = arguments.iter().position(|arg| arg == "--") else {
+        return Err(format!("missing-compiler-args-separator:--:{}", usage()));
+    };
+    let option_args = &arguments[..separator_idx];
+    let compiler_args = arguments[separator_idx.saturating_add(1)..].to_vec();
+    if compiler_args.is_empty() {
+        return Err(format!("missing-compiler-args:{}", usage()));
+    }
+
+    let mut value_flags = BTreeMap::<String, String>::new();
+    let mut canonical_remap = false;
+    let mut no_canonical_sandbox = false;
+    let mut allow_entropy_leaks = false;
+
+    let mut index = 0usize;
+    while index < option_args.len() {
+        let flag = option_args[index].as_str();
+        match flag {
+            "--source-dir" | "--compiler" | "--output-name" | "--bwrap" => {
+                let Some(value) = option_args.get(index.saturating_add(1)) else {
+                    return Err(format!("missing-option-value:{flag}:{}", usage()));
+                };
+                if value.is_empty() {
+                    return Err(format!("empty-option-value:{flag}:{}", usage()));
+                }
+                if value_flags.insert(flag.to_string(), value.clone()).is_some() {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                index = index.saturating_add(2);
+            }
+            "--canonical-remap" => {
+                if canonical_remap {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                canonical_remap = true;
+                index = index.saturating_add(1);
+            }
+            "--no-canonical-sandbox" => {
+                if no_canonical_sandbox {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                no_canonical_sandbox = true;
+                index = index.saturating_add(1);
+            }
+            "--allow-entropy-leaks" => {
+                if allow_entropy_leaks {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                allow_entropy_leaks = true;
+                index = index.saturating_add(1);
+            }
+            _ => return Err(format!("unknown-option:{flag}:{}", usage())),
+        }
+    }
+
+    let output_name = required_flag(&value_flags, "--output-name")?;
+    validate_relative_output_name(&output_name)?;
+
+    Ok(PerturbCheckArgs {
+        source_dir: PathBuf::from(required_flag(&value_flags, "--source-dir")?),
+        compiler: PathBuf::from(required_flag(&value_flags, "--compiler")?),
+        output_name,
+        bwrap: value_flags.get("--bwrap").map(PathBuf::from),
+        canonical_remap,
+        no_canonical_sandbox,
+        allow_entropy_leaks,
+        compiler_args,
+    })
+}
+
 /// Canonical CLI usage string.
 #[must_use]
 pub fn usage() -> String {
@@ -1039,7 +1584,8 @@ pub fn usage() -> String {
      status --state-dir DIR --policy JSON --action-digest HEX | \
      diff --left PATH --right PATH [--left-root STR] [--right-root STR] [--forbidden STR]... | \
      repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]... | \
-     remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH]"
+     remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH] | \
+     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...>"
         .to_string()
 }
 
@@ -1081,5 +1627,78 @@ mod tests {
         assert_eq!(execution.exit_code, EXIT_USAGE);
         assert!(execution.stdout.is_empty());
         assert!(execution.stderr.as_deref().unwrap_or_default().contains("usage:"));
+    }
+
+    #[test]
+    fn parse_perturb_check_args_accepts_valid_and_rejects_invalid() {
+        let parsed = parse_args(&[
+            "perturb-check".to_string(),
+            "--source-dir".to_string(),
+            "/tmp/src".to_string(),
+            "--compiler".to_string(),
+            "/nix/store/x/bin/rustc".to_string(),
+            "--output-name".to_string(),
+            "libdemo.rlib".to_string(),
+            "--bwrap".to_string(),
+            "/nix/store/y/bin/bwrap".to_string(),
+            "--canonical-remap".to_string(),
+            "--".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            "{OUT}".to_string(),
+            "{SRC}/lib.rs".to_string(),
+        ])
+        .expect("valid perturb-check args");
+        assert_eq!(
+            parsed,
+            QuorumCommand::PerturbCheck(PerturbCheckArgs {
+                source_dir: PathBuf::from("/tmp/src"),
+                compiler: PathBuf::from("/nix/store/x/bin/rustc"),
+                output_name: "libdemo.rlib".to_string(),
+                bwrap: Some(PathBuf::from("/nix/store/y/bin/bwrap")),
+                canonical_remap: true,
+                no_canonical_sandbox: false,
+                allow_entropy_leaks: false,
+                compiler_args: vec![
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--out-dir".to_string(),
+                    "{OUT}".to_string(),
+                    "{SRC}/lib.rs".to_string(),
+                ],
+            })
+        );
+
+        // Missing `--` separator, empty compiler args, or traversal `--output-name` must fail with
+        // usage.
+        assert!(parse_args(&["perturb-check".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "perturb-check".to_string(),
+                "--source-dir".to_string(),
+                "/tmp/src".to_string(),
+                "--compiler".to_string(),
+                "/bin/rustc".to_string(),
+                "--output-name".to_string(),
+                "lib.rlib".to_string(),
+                "--".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "perturb-check".to_string(),
+                "--source-dir".to_string(),
+                "/tmp/src".to_string(),
+                "--compiler".to_string(),
+                "/bin/rustc".to_string(),
+                "--output-name".to_string(),
+                "../escape.rlib".to_string(),
+                "--".to_string(),
+                "{SRC}/lib.rs".to_string(),
+            ])
+            .is_err()
+        );
     }
 }

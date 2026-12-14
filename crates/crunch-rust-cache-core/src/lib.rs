@@ -19,6 +19,14 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 pub use error::RustCacheError;
+pub use repro_diff::PERTURB_CHECK_REPORT_SCHEMA;
+pub use repro_diff::PerturbCheckEvalInput;
+pub use repro_diff::PerturbCheckReport;
+pub use repro_diff::PerturbCheckVerdict;
+pub use repro_diff::PerturbationAxis;
+pub use repro_diff::PerturbationProfile;
+pub use repro_diff::default_adversarial_perturbation_pair;
+pub use repro_diff::evaluate_perturb_check_results;
 use serde::Deserialize;
 use serde::Serialize;
 

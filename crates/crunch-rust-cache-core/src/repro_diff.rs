@@ -26,6 +26,9 @@ pub const REPRO_DIFF_REPORT_SCHEMA: &str = "mantle.rust-repro-diff-report.v1";
 /// Schema identifier for canonical JSON single-artifact entropy leak scan reports.
 pub const ENTROPY_SCAN_REPORT_SCHEMA: &str = "mantle.rust-entropy-scan-report.v1";
 
+/// Schema identifier for canonical JSON adversarial perturbation reproducibility reports.
+pub const PERTURB_CHECK_REPORT_SCHEMA: &str = "mantle.rust-cache.perturb-check.v1";
+
 /// Maximum artifact byte size accepted by bounded CLI readers (64 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -287,6 +290,236 @@ pub struct ReproDiffReport {
     pub ar_member_deltas: Vec<ArMemberDelta>,
     pub elf_section_deltas: Vec<ElfSectionDelta>,
     pub entropy_leaks: Vec<EntropyLeakFinding>,
+}
+
+/// Independent environmental or filesystem axis perturbed by the adversarial
+/// reproducibility oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerturbationAxis {
+    BuildPathLength,
+    Timezone,
+    Locale,
+    SourceDateEpoch,
+    Hostname,
+}
+
+impl PerturbationAxis {
+    /// All adversarial perturbation axes in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::BuildPathLength,
+        Self::Timezone,
+        Self::Locale,
+        Self::SourceDateEpoch,
+        Self::Hostname,
+    ];
+
+    /// Stable kebab-case identifier for diagnostics and serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuildPathLength => "build-path-length",
+            Self::Timezone => "timezone",
+            Self::Locale => "locale",
+            Self::SourceDateEpoch => "source-date-epoch",
+            Self::Hostname => "hostname",
+        }
+    }
+}
+
+impl fmt::Display for PerturbationAxis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Declarative environment and directory-layout profile for one side of an
+/// adversarial reproducibility perturbation check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerturbationProfile {
+    pub name: String,
+    pub relative_work_subdir: String,
+    pub relative_out_subdir: String,
+    pub tz: String,
+    pub lc_all: String,
+    pub lang: String,
+    pub source_date_epoch: String,
+    pub hostname: String,
+}
+
+impl PerturbationProfile {
+    /// Return the sorted set of [`PerturbationAxis`] dimensions along which
+    /// `self` and `other` intentionally differ.
+    #[must_use]
+    pub fn perturbed_axes_against(&self, other: &Self) -> Vec<PerturbationAxis> {
+        let mut axes = Vec::new();
+        if self.relative_work_subdir != other.relative_work_subdir
+            || self.relative_out_subdir != other.relative_out_subdir
+        {
+            axes.push(PerturbationAxis::BuildPathLength);
+        }
+        if self.tz != other.tz {
+            axes.push(PerturbationAxis::Timezone);
+        }
+        if self.lc_all != other.lc_all || self.lang != other.lang {
+            axes.push(PerturbationAxis::Locale);
+        }
+        if self.source_date_epoch != other.source_date_epoch {
+            axes.push(PerturbationAxis::SourceDateEpoch);
+        }
+        if self.hostname != other.hostname {
+            axes.push(PerturbationAxis::Hostname);
+        }
+        axes
+    }
+}
+
+/// Fail-closed verdict emitted by the adversarial reproducibility perturbation
+/// oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerturbCheckVerdict {
+    ReproducibleBitForBit,
+    NonReproducibleDivergence,
+    EntropyLeakDetected,
+}
+
+impl PerturbCheckVerdict {
+    /// Stable kebab-case identifier for diagnostics and serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReproducibleBitForBit => "reproducible-bit-for-bit",
+            Self::NonReproducibleDivergence => "non-reproducible-divergence",
+            Self::EntropyLeakDetected => "entropy-leak-detected",
+        }
+    }
+}
+
+impl fmt::Display for PerturbCheckVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Pure input bundle for [`evaluate_perturb_check_results`].
+#[derive(Debug, Clone)]
+pub struct PerturbCheckEvalInput<'a> {
+    pub profile_a: PerturbationProfile,
+    pub profile_b: PerturbationProfile,
+    pub artifact_a: &'a [u8],
+    pub artifact_b: &'a [u8],
+    pub root_a: Option<&'a str>,
+    pub root_b: Option<&'a str>,
+    pub extra_forbidden_literals: &'a [&'a str],
+    pub canonical_sandbox_enforced: bool,
+    pub canonical_remap_enabled: bool,
+    pub allow_entropy_leaks: bool,
+    pub elapsed_a_ms: u64,
+    pub elapsed_b_ms: u64,
+}
+
+/// Canonical JSON report emitted by `mantle-rust-cache-quorum perturb-check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerturbCheckReport {
+    pub schema: String,
+    pub verdict: PerturbCheckVerdict,
+    pub canonical_sandbox_enforced: bool,
+    pub canonical_remap_enabled: bool,
+    pub profile_a: PerturbationProfile,
+    pub profile_b: PerturbationProfile,
+    pub artifact_a_blake3: String,
+    pub artifact_b_blake3: String,
+    pub diff_report: ReproDiffReport,
+    pub entropy_leaks_a: Vec<EntropyLeakFinding>,
+    pub entropy_leaks_b: Vec<EntropyLeakFinding>,
+    pub elapsed_a_ms: u64,
+    pub elapsed_b_ms: u64,
+}
+
+/// Return the default opposing adversarial perturbation profile pair covering
+/// all five [`PerturbationAxis`] dimensions (path length/nesting, timezone,
+/// locale, `SOURCE_DATE_EPOCH`, and hostname).
+#[must_use]
+pub fn default_adversarial_perturbation_pair() -> (PerturbationProfile, PerturbationProfile) {
+    let profile_a = PerturbationProfile {
+        name: "baseline-short-utc".to_string(),
+        relative_work_subdir: "a".to_string(),
+        relative_out_subdir: "a/out".to_string(),
+        tz: "UTC".to_string(),
+        lc_all: "C".to_string(),
+        lang: "C".to_string(),
+        source_date_epoch: "1".to_string(),
+        hostname: "mantle-build".to_string(),
+    };
+    let profile_b = PerturbationProfile {
+        name: "perturbed-nested-tokyo".to_string(),
+        relative_work_subdir: "b-perturbed-long-path/nested/deep".to_string(),
+        relative_out_subdir: "b-perturbed-long-path/nested/deep/out".to_string(),
+        tz: "Asia/Tokyo".to_string(),
+        lc_all: "en_US.UTF-8".to_string(),
+        lang: "en_US.UTF-8".to_string(),
+        source_date_epoch: "1900000000".to_string(),
+        hostname: "mantle-perturb".to_string(),
+    };
+    assert_eq!(profile_a.perturbed_axes_against(&profile_b).len(), PerturbationAxis::ALL.len());
+    (profile_a, profile_b)
+}
+
+/// Pure `#![no_std]` evaluator that combines structural divergence
+/// classification ([`classify_artifact_divergence`]) and ambient entropy leak
+/// scanning ([`scan_artifact_entropy_leaks`]) across two perturbed build
+/// artifacts so any 1-byte divergence or ambient path leak fails closed with
+/// exact structural blame.
+#[must_use]
+pub fn evaluate_perturb_check_results(input: PerturbCheckEvalInput<'_>) -> PerturbCheckReport {
+    let diff_options = ReproDiffOptions {
+        left_root: input.root_a,
+        right_root: input.root_b,
+        extra_forbidden_literals: input.extra_forbidden_literals,
+    };
+    let diff_report = classify_artifact_divergence(input.artifact_a, input.artifact_b, &diff_options);
+
+    let forbidden = collect_forbidden_literals(&diff_options);
+    let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+    let entropy_leaks_a = scan_artifact_entropy_leaks(input.artifact_a, &forbidden_refs);
+    let entropy_leaks_b = scan_artifact_entropy_leaks(input.artifact_b, &forbidden_refs);
+
+    let verdict = if !diff_report.identical {
+        PerturbCheckVerdict::NonReproducibleDivergence
+    } else if !input.allow_entropy_leaks && (!entropy_leaks_a.is_empty() || !entropy_leaks_b.is_empty()) {
+        PerturbCheckVerdict::EntropyLeakDetected
+    } else {
+        PerturbCheckVerdict::ReproducibleBitForBit
+    };
+
+    let artifact_a_blake3 = diff_report.left_blake3.clone();
+    let artifact_b_blake3 = diff_report.right_blake3.clone();
+
+    if verdict == PerturbCheckVerdict::ReproducibleBitForBit {
+        assert!(diff_report.identical);
+        assert_eq!(artifact_a_blake3, artifact_b_blake3);
+    } else if !diff_report.identical {
+        assert_eq!(verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+    }
+
+    PerturbCheckReport {
+        schema: PERTURB_CHECK_REPORT_SCHEMA.to_string(),
+        verdict,
+        canonical_sandbox_enforced: input.canonical_sandbox_enforced,
+        canonical_remap_enabled: input.canonical_remap_enabled,
+        profile_a: input.profile_a,
+        profile_b: input.profile_b,
+        artifact_a_blake3,
+        artifact_b_blake3,
+        diff_report,
+        entropy_leaks_a,
+        entropy_leaks_b,
+        elapsed_a_ms: input.elapsed_a_ms,
+        elapsed_b_ms: input.elapsed_b_ms,
+    }
 }
 
 struct ParsedArMember<'a> {
@@ -1876,5 +2109,236 @@ mod tests {
         // Truncated/malformed headers must never panic.
         assert!(parse_gnu_ar_members(b"!<arch>\ntruncated").is_none());
         assert!(parse_elf64_le_sections(b"\x7fELF\x02\x01truncated").is_none());
+    }
+
+    #[test]
+    fn default_adversarial_perturbation_pair_perturbs_all_five_axes() {
+        let (profile_a, profile_b) = default_adversarial_perturbation_pair();
+
+        assert_eq!(profile_a.name, "baseline-short-utc");
+        assert_eq!(profile_a.relative_work_subdir, "a");
+        assert_eq!(profile_a.relative_out_subdir, "a/out");
+        assert_eq!(profile_a.tz, "UTC");
+        assert_eq!(profile_a.lc_all, "C");
+        assert_eq!(profile_a.lang, "C");
+        assert_eq!(profile_a.source_date_epoch, "1");
+        assert_eq!(profile_a.hostname, "mantle-build");
+
+        assert_eq!(profile_b.name, "perturbed-nested-tokyo");
+        assert_eq!(profile_b.relative_work_subdir, "b-perturbed-long-path/nested/deep");
+        assert_eq!(profile_b.relative_out_subdir, "b-perturbed-long-path/nested/deep/out");
+        assert_eq!(profile_b.tz, "Asia/Tokyo");
+        assert_eq!(profile_b.lc_all, "en_US.UTF-8");
+        assert_eq!(profile_b.lang, "en_US.UTF-8");
+        assert_eq!(profile_b.source_date_epoch, "1900000000");
+        assert_eq!(profile_b.hostname, "mantle-perturb");
+
+        let axes = profile_a.perturbed_axes_against(&profile_b);
+        assert_eq!(axes, PerturbationAxis::ALL.to_vec());
+        assert!(profile_b.relative_work_subdir.len() > profile_a.relative_work_subdir.len());
+    }
+
+    #[test]
+    fn evaluate_perturb_check_reproducible_clean_reports_bit_for_bit() {
+        let (profile_a, profile_b) = default_adversarial_perturbation_pair();
+        let clean_ar = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"canonical-/build/work/src/lib.rs-object",
+        }]);
+
+        let report = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a: profile_a.clone(),
+            profile_b: profile_b.clone(),
+            artifact_a: &clean_ar,
+            artifact_b: &clean_ar,
+            root_a: Some("/tmp/scratch/a"),
+            root_b: Some("/tmp/scratch/b-perturbed-long-path/nested/deep"),
+            extra_forbidden_literals: &["/tmp/scratch"],
+            canonical_sandbox_enforced: true,
+            canonical_remap_enabled: true,
+            allow_entropy_leaks: false,
+            elapsed_a_ms: 42,
+            elapsed_b_ms: 45,
+        });
+
+        assert_eq!(report.schema, PERTURB_CHECK_REPORT_SCHEMA);
+        assert_eq!(report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+        assert!(report.canonical_sandbox_enforced);
+        assert!(report.canonical_remap_enabled);
+        assert_eq!(report.artifact_a_blake3, report.artifact_b_blake3);
+        assert!(report.diff_report.identical);
+        assert_eq!(report.diff_report.primary_category, DivergenceCategory::Identical);
+        assert!(report.entropy_leaks_a.is_empty());
+        assert!(report.entropy_leaks_b.is_empty());
+        assert_eq!(report.elapsed_a_ms, 42);
+        assert_eq!(report.elapsed_b_ms, 45);
+
+        let encoded = serde_json::to_string(&report).expect("serialize perturb-check report");
+        assert!(encoded.contains("\"reproducible-bit-for-bit\""));
+        assert!(encoded.contains("\"mantle.rust-cache.perturb-check.v1\""));
+        let decoded: PerturbCheckReport = serde_json::from_str(&encoded).expect("deserialize perturb-check report");
+        assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn evaluate_perturb_check_classifies_path_timestamp_and_codegen_divergences() {
+        let (profile_a, profile_b) = default_adversarial_perturbation_pair();
+
+        // 1. PathLeak divergence.
+        let path_a = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"dbg:/tmp/scratch/a/src/lib.rs\0",
+        }]);
+        let path_b = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"dbg:/tmp/scratch/b-perturbed-long-path/nested/deep/src/lib.rs\0",
+        }]);
+        let path_report = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a: profile_a.clone(),
+            profile_b: profile_b.clone(),
+            artifact_a: &path_a,
+            artifact_b: &path_b,
+            root_a: Some("/tmp/scratch/a"),
+            root_b: Some("/tmp/scratch/b-perturbed-long-path/nested/deep"),
+            extra_forbidden_literals: &[],
+            canonical_sandbox_enforced: true,
+            canonical_remap_enabled: false,
+            allow_entropy_leaks: false,
+            elapsed_a_ms: 10,
+            elapsed_b_ms: 11,
+        });
+        assert_eq!(path_report.verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+        assert_ne!(path_report.artifact_a_blake3, path_report.artifact_b_blake3);
+        assert!(!path_report.diff_report.identical);
+        assert_eq!(path_report.diff_report.primary_category, DivergenceCategory::PathLeak);
+        assert!(!path_report.entropy_leaks_a.is_empty());
+        assert!(!path_report.entropy_leaks_b.is_empty());
+
+        // 2. TimestampLeak divergence.
+        let ts_a = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"deterministic-payload",
+        }]);
+        let ts_b = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1_900_000_000,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"deterministic-payload",
+        }]);
+        let ts_report = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a: profile_a.clone(),
+            profile_b: profile_b.clone(),
+            artifact_a: &ts_a,
+            artifact_b: &ts_b,
+            root_a: None,
+            root_b: None,
+            extra_forbidden_literals: &[],
+            canonical_sandbox_enforced: false,
+            canonical_remap_enabled: true,
+            allow_entropy_leaks: false,
+            elapsed_a_ms: 12,
+            elapsed_b_ms: 13,
+        });
+        assert_eq!(ts_report.verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+        assert_eq!(ts_report.diff_report.primary_category, DivergenceCategory::TimestampLeak);
+
+        // 3. CodegenNondeterminism divergence.
+        let cg_a = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"codegen-variant-alpha-00001111",
+        }]);
+        let cg_b = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"codegen-variant-omega-99998888",
+        }]);
+        let cg_report = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a,
+            profile_b,
+            artifact_a: &cg_a,
+            artifact_b: &cg_b,
+            root_a: None,
+            root_b: None,
+            extra_forbidden_literals: &[],
+            canonical_sandbox_enforced: true,
+            canonical_remap_enabled: true,
+            allow_entropy_leaks: false,
+            elapsed_a_ms: 14,
+            elapsed_b_ms: 15,
+        });
+        assert_eq!(cg_report.verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+        assert_eq!(cg_report.diff_report.primary_category, DivergenceCategory::CodegenNondeterminism);
+    }
+
+    #[test]
+    fn evaluate_perturb_check_flags_identical_artifact_with_ambient_home_leak() {
+        let (profile_a, profile_b) = default_adversarial_perturbation_pair();
+        let leaky_identical = b"ELF-mock-/home/alice/secret-checkout/src/lib.rs\0";
+
+        let strict = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a: profile_a.clone(),
+            profile_b: profile_b.clone(),
+            artifact_a: leaky_identical,
+            artifact_b: leaky_identical,
+            root_a: Some("/tmp/scratch/a"),
+            root_b: Some("/tmp/scratch/b-perturbed-long-path/nested/deep"),
+            extra_forbidden_literals: &[],
+            canonical_sandbox_enforced: true,
+            canonical_remap_enabled: true,
+            allow_entropy_leaks: false,
+            elapsed_a_ms: 5,
+            elapsed_b_ms: 6,
+        });
+        assert_eq!(strict.verdict, PerturbCheckVerdict::EntropyLeakDetected);
+        assert!(strict.diff_report.identical);
+        assert_eq!(strict.artifact_a_blake3, strict.artifact_b_blake3);
+        assert_eq!(strict.entropy_leaks_a.len(), 1);
+        assert_eq!(strict.entropy_leaks_a[0].category, EntropyLeakCategory::HomeDirectoryPath);
+        assert_eq!(strict.entropy_leaks_b.len(), 1);
+
+        // When --allow-entropy-leaks is explicitly enabled, identical leaky artifacts pass while still
+        // reporting findings.
+        let allowed = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a,
+            profile_b,
+            artifact_a: leaky_identical,
+            artifact_b: leaky_identical,
+            root_a: Some("/tmp/scratch/a"),
+            root_b: Some("/tmp/scratch/b-perturbed-long-path/nested/deep"),
+            extra_forbidden_literals: &[],
+            canonical_sandbox_enforced: true,
+            canonical_remap_enabled: true,
+            allow_entropy_leaks: true,
+            elapsed_a_ms: 5,
+            elapsed_b_ms: 6,
+        });
+        assert_eq!(allowed.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+        assert_eq!(allowed.entropy_leaks_a.len(), 1);
+        assert_eq!(allowed.entropy_leaks_b.len(), 1);
     }
 }

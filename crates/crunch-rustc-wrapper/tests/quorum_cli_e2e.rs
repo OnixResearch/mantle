@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 use crunch_rust_cache::RustCache;
@@ -9,6 +10,9 @@ use crunch_rust_cache::quorum::QUORUM_RECEIPTS_DIRECTORY;
 use crunch_rust_cache::quorum::QuorumPromotionPolicy;
 use crunch_rust_cache::quorum::QuorumPromotionReceipt;
 use crunch_rust_cache::quorum::TrustedBuilderKey;
+use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
+use crunch_rust_cache_core::PerturbCheckReport;
+use crunch_rust_cache_core::PerturbCheckVerdict;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::canonical_remap::CANONICAL_REMAP_PLAN_SCHEMA;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
@@ -1139,4 +1143,257 @@ fn end_to_end_remap_plan_cli_emits_deterministic_longest_prefix_first_json() {
         "/tmp/stage",
     ]);
     assert!(!bad.status.success(), "traversal source path must be rejected");
+}
+
+fn find_executable_in_path(name: &str) -> PathBuf {
+    let path_var = std::env::var_os("PATH").expect("PATH environment variable must be set");
+    for entry in std::env::split_paths(&path_var) {
+        let candidate = entry.join(name);
+        if candidate.is_file() {
+            return fs::canonicalize(&candidate).unwrap_or(candidate);
+        }
+    }
+    panic!("required executable '{name}' not found in PATH");
+}
+
+#[test]
+fn end_to_end_perturb_check_real_rustc_and_bwrap_proves_bit_for_bit_repro_and_catches_path_leak() {
+    let rustc_path = find_executable_in_path("rustc");
+    let bwrap_path = find_executable_in_path("bwrap");
+    let rustc_str = rustc_path.to_str().expect("utf8 rustc");
+    let bwrap_str = bwrap_path.to_str().expect("utf8 bwrap");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("crate-src");
+    fs::create_dir_all(&src_dir).expect("create crate-src");
+    fs::write(
+        src_dir.join("lib.rs"),
+        concat!(
+            "pub fn source_file() -> &'static str { file!() }\n",
+            "pub fn file_and_line() -> (&'static str, u32) { (file!(), line!()) }\n",
+            "pub fn mix(x: u64, y: u64) -> u64 { x.wrapping_add(y).wrapping_mul(0x9e37_79b9) }\n",
+        ),
+    )
+    .expect("write lib.rs");
+    let src_str = src_dir.to_str().expect("utf8 src_dir");
+
+    // 1. Real rustc + real bwrap + --canonical-remap with file!() & -C debuginfo=2 -> exit 0, verdict =
+    //    "reproducible-bit-for-bit", byte-identical BLAKE3, 0 entropy leaks!
+    let clean_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libperturb_demo.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--",
+        "--crate-name",
+        "perturb_demo",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "-C",
+        "debuginfo=2",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert!(
+        clean_out.status.success(),
+        "perturb-check with bwrap + canonical-remap must succeed: code={:?} stderr={} stdout={}",
+        clean_out.status.code(),
+        String::from_utf8_lossy(&clean_out.stderr),
+        String::from_utf8_lossy(&clean_out.stdout)
+    );
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_out.stdout).expect("parse json value");
+    assert_eq!(clean_json["schema"], PERTURB_CHECK_REPORT_SCHEMA);
+    assert_eq!(clean_json["verdict"], "reproducible-bit-for-bit");
+
+    let clean_report: PerturbCheckReport = serde_json::from_slice(&clean_out.stdout).expect("parse clean report");
+    assert_eq!(clean_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(clean_report.canonical_sandbox_enforced);
+    assert!(clean_report.canonical_remap_enabled);
+    assert_eq!(clean_report.profile_a.name, "baseline-short-utc");
+    assert_eq!(clean_report.profile_b.name, "perturbed-nested-tokyo");
+    assert_eq!(clean_report.artifact_a_blake3, clean_report.artifact_b_blake3);
+    assert_eq!(clean_report.artifact_a_blake3.len(), 64);
+    assert!(clean_report.diff_report.identical);
+    assert_eq!(clean_report.diff_report.primary_category, DivergenceCategory::Identical);
+    assert!(clean_report.entropy_leaks_a.is_empty(), "expected 0 leaks in A: {:?}", clean_report.entropy_leaks_a);
+    assert!(clean_report.entropy_leaks_b.is_empty(), "expected 0 leaks in B: {:?}", clean_report.entropy_leaks_b);
+
+    // 2. Exact same crate run WITHOUT --canonical-remap -> exit 2, verdict =
+    //    "non-reproducible-divergence", primary_category = "path-leak"!
+    let leaky_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libperturb_demo.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--",
+        "--crate-name",
+        "perturb_demo",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "-C",
+        "debuginfo=2",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert_eq!(
+        leaky_out.status.code(),
+        Some(EXIT_REPRODUCIBILITY_DIVERGENCE),
+        "unremapped build must fail with exit 2: stderr={}",
+        String::from_utf8_lossy(&leaky_out.stderr)
+    );
+    let leaky_json: serde_json::Value = serde_json::from_slice(&leaky_out.stdout).expect("parse leaky json");
+    assert_eq!(leaky_json["verdict"], "non-reproducible-divergence");
+    assert_eq!(leaky_json["diff_report"]["primary_category"], "path-leak");
+
+    let leaky_report: PerturbCheckReport = serde_json::from_slice(&leaky_out.stdout).expect("parse leaky report");
+    assert_eq!(leaky_report.verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+    assert!(leaky_report.canonical_sandbox_enforced);
+    assert!(!leaky_report.canonical_remap_enabled);
+    assert_ne!(leaky_report.artifact_a_blake3, leaky_report.artifact_b_blake3);
+    assert!(!leaky_report.diff_report.identical);
+    assert_eq!(leaky_report.diff_report.primary_category, DivergenceCategory::PathLeak);
+    assert!(!leaky_report.entropy_leaks_a.is_empty());
+    assert!(!leaky_report.entropy_leaks_b.is_empty());
+}
+
+#[test]
+fn end_to_end_perturb_check_catches_epoch_divergence_without_sandbox_and_neutralizes_with_bwrap() {
+    let rustc_path = find_executable_in_path("rustc");
+    let bwrap_path = find_executable_in_path("bwrap");
+    let rustc_str = rustc_path.to_str().expect("utf8 rustc");
+    let bwrap_str = bwrap_path.to_str().expect("utf8 bwrap");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("epoch-src");
+    fs::create_dir_all(&src_dir).expect("create epoch-src");
+    fs::write(
+        src_dir.join("lib.rs"),
+        concat!(
+            "pub fn build_epoch() -> &'static str { option_env!(\"SOURCE_DATE_EPOCH\").unwrap_or(\"unset\") }\n",
+            "pub fn build_tz() -> &'static str { option_env!(\"TZ\").unwrap_or(\"unset\") }\n",
+        ),
+    )
+    .expect("write lib.rs");
+    let src_str = src_dir.to_str().expect("utf8 src_dir");
+
+    // 1. With --no-canonical-sandbox (even with --canonical-remap so paths don't mask the env leak):
+    //    Profile A (SOURCE_DATE_EPOCH=1, TZ=UTC) vs Profile B (SOURCE_DATE_EPOCH=1900000000,
+    //    TZ=Asia/Tokyo) -> exit 2 (catches epoch/env divergence!).
+    let unisolated = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libepoch_demo.rlib",
+        "--no-canonical-sandbox",
+        "--canonical-remap",
+        "--",
+        "--crate-name",
+        "epoch_demo",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "-C",
+        "debuginfo=0",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert_eq!(
+        unisolated.status.code(),
+        Some(EXIT_REPRODUCIBILITY_DIVERGENCE),
+        "unisolated epoch build must exit 2: stderr={}",
+        String::from_utf8_lossy(&unisolated.stderr)
+    );
+    let unisolated_report: PerturbCheckReport =
+        serde_json::from_slice(&unisolated.stdout).expect("parse unisolated report");
+    assert_eq!(unisolated_report.verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+    assert!(!unisolated_report.canonical_sandbox_enforced);
+    assert!(unisolated_report.canonical_remap_enabled);
+    assert!(!unisolated_report.diff_report.identical);
+    assert_ne!(unisolated_report.artifact_a_blake3, unisolated_report.artifact_b_blake3);
+
+    // 2. Same crate with --bwrap <bwrap> --canonical-remap: canonical bwrap sandbox pins
+    //    SOURCE_DATE_EPOCH=1, TZ=UTC, LC_ALL=C, LANG=C, hostname=mantle-build -> exit 0!
+    let sandboxed = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libepoch_demo.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--",
+        "--crate-name",
+        "epoch_demo",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "-C",
+        "debuginfo=0",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert!(
+        sandboxed.status.success(),
+        "bwrap-sandboxed epoch build must exit 0: code={:?} stderr={}",
+        sandboxed.status.code(),
+        String::from_utf8_lossy(&sandboxed.stderr)
+    );
+    let sandboxed_report: PerturbCheckReport =
+        serde_json::from_slice(&sandboxed.stdout).expect("parse sandboxed report");
+    assert_eq!(sandboxed_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(sandboxed_report.canonical_sandbox_enforced);
+    assert!(sandboxed_report.canonical_remap_enabled);
+    assert!(sandboxed_report.diff_report.identical);
+    assert_eq!(sandboxed_report.artifact_a_blake3, sandboxed_report.artifact_b_blake3);
+    assert!(sandboxed_report.entropy_leaks_a.is_empty());
+    assert!(sandboxed_report.entropy_leaks_b.is_empty());
+
+    // 3. Symlink inside --source-dir fails closed; invalid CLI args exit 64.
+    let target = dir.path().join("outside.rs");
+    fs::write(&target, b"pub fn nope() {}\n").expect("write outside.rs");
+    create_symlink(&target, &src_dir.join("escape.rs"));
+    let sym_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libepoch_demo.rlib",
+        "--no-canonical-sandbox",
+        "--",
+        "--crate-type",
+        "rlib",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert_eq!(sym_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&sym_out.stderr).contains("perturb-source-symlink-rejected"));
+
+    let bad_args = run_quorum(&["perturb-check", "--source-dir", src_str]);
+    assert_eq!(bad_args.status.code(), Some(EXIT_USAGE));
 }
