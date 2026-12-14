@@ -34,11 +34,15 @@ use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeReport;
 use crunch_rust_cache_core::canonical_ar::canonicalize_ar_archive;
+use crunch_rust_cache_core::canonical_gzip::GzipCanonicalizeReport;
+use crunch_rust_cache_core::canonical_gzip::canonicalize_gzip_stream;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
 use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::canonical_tar::TarCanonicalizeReport;
 use crunch_rust_cache_core::canonical_tar::canonicalize_ustar_tar;
+use crunch_rust_cache_core::canonical_zip::ZipCanonicalizeReport;
+use crunch_rust_cache_core::canonical_zip::canonicalize_zip_archive;
 use crunch_rust_cache_core::repro_diff::EntropyScanReport;
 use crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES;
 use crunch_rust_cache_core::repro_diff::MAX_FORBIDDEN_PATTERNS;
@@ -104,6 +108,8 @@ pub enum QuorumCommand {
     PerturbCheck(PerturbCheckArgs),
     CanonicalizeAr(CanonicalizeArArgs),
     CanonicalizeTar(CanonicalizeTarArgs),
+    CanonicalizeZip(CanonicalizeZipArgs),
+    CanonicalizeGz(CanonicalizeGzArgs),
 }
 
 /// Arguments for `mantle-rust-cache-quorum canonicalize-ar`.
@@ -117,6 +123,20 @@ pub struct CanonicalizeArArgs {
 /// Arguments for `mantle-rust-cache-quorum canonicalize-tar`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalizeTarArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
+/// Arguments for `mantle-rust-cache-quorum canonicalize-zip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalizeZipArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
+/// Arguments for `mantle-rust-cache-quorum canonicalize-gz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalizeGzArgs {
     pub input: PathBuf,
     pub output: PathBuf,
 }
@@ -301,6 +321,8 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "perturb-check" => parse_perturb_check_args(tail).map(QuorumCommand::PerturbCheck),
         "canonicalize-ar" => parse_canonicalize_ar_args(tail).map(QuorumCommand::CanonicalizeAr),
         "canonicalize-tar" => parse_canonicalize_tar_args(tail).map(QuorumCommand::CanonicalizeTar),
+        "canonicalize-zip" => parse_canonicalize_zip_args(tail).map(QuorumCommand::CanonicalizeZip),
+        "canonicalize-gz" => parse_canonicalize_gz_args(tail).map(QuorumCommand::CanonicalizeGz),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -399,6 +421,14 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
         QuorumCommand::CanonicalizeTar(args) => match run_canonicalize_tar(&args) {
+            Ok(report) => serialize_ok_json(&report),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::CanonicalizeZip(args) => match run_canonicalize_zip(&args) {
+            Ok(report) => serialize_ok_json(&report),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::CanonicalizeGz(args) => match run_canonicalize_gz(&args) {
             Ok(report) => serialize_ok_json(&report),
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
@@ -716,6 +746,48 @@ pub fn run_canonicalize_tar(args: &CanonicalizeTarArgs) -> Result<TarCanonicaliz
         ".canonical-tar-",
         "canonical-tar",
         "canonicalize-tar-output-path",
+    )?;
+    Ok(report)
+}
+
+/// Read a ZIP/Wheel/JAR archive (`--input`) via bounded non-symlink I/O,
+/// canonicalize it via [`canonicalize_zip_archive`], and atomically persist
+/// the canonical archive to `--output` without clobbering existing files or
+/// symlinks.
+pub fn run_canonicalize_zip(args: &CanonicalizeZipArgs) -> Result<ZipCanonicalizeReport, Error> {
+    let parent = prepare_noclobber_output(&args.output, "canonicalize-zip-output")?;
+    let input_bytes = read_artifact_bounded(&args.input)?;
+    let (canonical_bytes, report) =
+        canonicalize_zip_archive(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
+
+    persist_artifact_atomic_noclobber(
+        parent,
+        &args.output,
+        &canonical_bytes,
+        ".canonical-zip-",
+        "canonical-zip",
+        "canonicalize-zip-output-path",
+    )?;
+    Ok(report)
+}
+
+/// Read an RFC-1952 `.gz` stream (`--input`) via bounded non-symlink I/O,
+/// canonicalize its header via [`canonicalize_gzip_stream`], and atomically
+/// persist the canonical stream to `--output` without clobbering existing files
+/// or symlinks.
+pub fn run_canonicalize_gz(args: &CanonicalizeGzArgs) -> Result<GzipCanonicalizeReport, Error> {
+    let parent = prepare_noclobber_output(&args.output, "canonicalize-gz-output")?;
+    let input_bytes = read_artifact_bounded(&args.input)?;
+    let (canonical_bytes, report) =
+        canonicalize_gzip_stream(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
+
+    persist_artifact_atomic_noclobber(
+        parent,
+        &args.output,
+        &canonical_bytes,
+        ".canonical-gz-",
+        "canonical-gz",
+        "canonicalize-gz-output-path",
     )?;
     Ok(report)
 }
@@ -1772,6 +1844,22 @@ fn parse_canonicalize_tar_args(arguments: &[String]) -> Result<CanonicalizeTarAr
     })
 }
 
+fn parse_canonicalize_zip_args(arguments: &[String]) -> Result<CanonicalizeZipArgs, String> {
+    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
+    Ok(CanonicalizeZipArgs {
+        input: PathBuf::from(required_flag(&flags, "--input")?),
+        output: PathBuf::from(required_flag(&flags, "--output")?),
+    })
+}
+
+fn parse_canonicalize_gz_args(arguments: &[String]) -> Result<CanonicalizeGzArgs, String> {
+    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
+    Ok(CanonicalizeGzArgs {
+        input: PathBuf::from(required_flag(&flags, "--input")?),
+        output: PathBuf::from(required_flag(&flags, "--output")?),
+    })
+}
+
 /// Canonical CLI usage string.
 #[must_use]
 pub fn usage() -> String {
@@ -1785,7 +1873,9 @@ pub fn usage() -> String {
      remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH] | \
      perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--canonicalize-ar] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...> | \
      canonicalize-ar --input PATH --output PATH [--sort-members] | \
-     canonicalize-tar --input PATH --output PATH"
+     canonicalize-tar --input PATH --output PATH | \
+     canonicalize-zip --input PATH --output PATH | \
+     canonicalize-gz --input PATH --output PATH"
         .to_string()
 }
 
@@ -2018,6 +2108,60 @@ mod tests {
                 "/tmp/canonical.tar".to_string(),
                 "--unknown".to_string(),
                 "1".to_string(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_canonicalize_zip_and_gz_args_accept_valid_and_reject_invalid() {
+        let zip_parsed = parse_args(&[
+            "canonicalize-zip".to_string(),
+            "--input".to_string(),
+            "/tmp/source.whl".to_string(),
+            "--output".to_string(),
+            "/tmp/canonical.whl".to_string(),
+        ])
+        .expect("valid canonicalize-zip args");
+        assert_eq!(
+            zip_parsed,
+            QuorumCommand::CanonicalizeZip(CanonicalizeZipArgs {
+                input: PathBuf::from("/tmp/source.whl"),
+                output: PathBuf::from("/tmp/canonical.whl"),
+            })
+        );
+
+        let gz_parsed = parse_args(&[
+            "canonicalize-gz".to_string(),
+            "--input".to_string(),
+            "/tmp/source.tar.gz".to_string(),
+            "--output".to_string(),
+            "/tmp/canonical.tar.gz".to_string(),
+        ])
+        .expect("valid canonicalize-gz args");
+        assert_eq!(
+            gz_parsed,
+            QuorumCommand::CanonicalizeGz(CanonicalizeGzArgs {
+                input: PathBuf::from("/tmp/source.tar.gz"),
+                output: PathBuf::from("/tmp/canonical.tar.gz"),
+            })
+        );
+
+        assert!(parse_args(&["canonicalize-zip".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "canonicalize-zip".to_string(),
+                "--input".to_string(),
+                "/tmp/a.zip".to_string()
+            ])
+            .is_err()
+        );
+        assert!(parse_args(&["canonicalize-gz".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "canonicalize-gz".to_string(),
+                "--output".to_string(),
+                "/tmp/a.gz".to_string()
             ])
             .is_err()
         );

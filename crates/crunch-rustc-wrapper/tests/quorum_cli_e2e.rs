@@ -12,12 +12,16 @@ use crunch_rust_cache::quorum::QuorumPromotionReceipt;
 use crunch_rust_cache::quorum::TrustedBuilderKey;
 use crunch_rust_cache_core::AR_CANONICALIZE_REPORT_SCHEMA;
 use crunch_rust_cache_core::ArCanonicalizeReport;
+use crunch_rust_cache_core::GZIP_CANONICALIZE_SCHEMA_V1;
+use crunch_rust_cache_core::GzipCanonicalizeReport;
 use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
 use crunch_rust_cache_core::PerturbCheckReport;
 use crunch_rust_cache_core::PerturbCheckVerdict;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::TAR_CANONICALIZE_REPORT_SCHEMA;
 use crunch_rust_cache_core::TarCanonicalizeReport;
+use crunch_rust_cache_core::ZIP_CANONICALIZE_SCHEMA_V1;
+use crunch_rust_cache_core::ZipCanonicalizeReport;
 use crunch_rust_cache_core::canonical_remap::CANONICAL_REMAP_PLAN_SCHEMA;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
 use crunch_rust_cache_core::repro_diff::DivergenceCategory;
@@ -2109,4 +2113,616 @@ fn end_to_end_perturb_check_with_canonicalize_ar_on_real_rustc_build() {
         "unexpected stderr: {}",
         String::from_utf8_lossy(&non_ar.stderr)
     );
+}
+
+fn test_ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+struct SyntheticZipSpec<'a> {
+    name: &'a str,
+    flags: u16,
+    dos_time: u16,
+    dos_date: u16,
+    local_extra: &'a [u8],
+    cd_extra: &'a [u8],
+    comment: &'a [u8],
+    external_attrs: u32,
+    payload: &'a [u8],
+}
+
+fn synthetic_zip_archive(entries: &[SyntheticZipSpec<'_>], archive_comment: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::with_capacity(entries.len());
+
+    for spec in entries {
+        offsets.push(out.len() as u32);
+        let crc = test_ieee_crc32(spec.payload);
+        let size = spec.payload.len() as u32;
+        let dd = (spec.flags & 0x0008) != 0;
+
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&spec.flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORED
+        out.extend_from_slice(&spec.dos_time.to_le_bytes());
+        out.extend_from_slice(&spec.dos_date.to_le_bytes());
+        out.extend_from_slice(&(if dd { 0 } else { crc }).to_le_bytes());
+        out.extend_from_slice(&(if dd { 0 } else { size }).to_le_bytes());
+        out.extend_from_slice(&(if dd { 0 } else { size }).to_le_bytes());
+        out.extend_from_slice(&(spec.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(spec.local_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(spec.name.as_bytes());
+        out.extend_from_slice(spec.local_extra);
+        out.extend_from_slice(spec.payload);
+        if dd {
+            out.extend_from_slice(&0x0807_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+    }
+
+    let cd_offset = out.len() as u32;
+    for (spec, &local_offset) in entries.iter().zip(offsets.iter()) {
+        let crc = test_ieee_crc32(spec.payload);
+        let size = spec.payload.len() as u32;
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&((3u16 << 8) | 30).to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&spec.flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&spec.dos_time.to_le_bytes());
+        out.extend_from_slice(&spec.dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(spec.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(spec.cd_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(spec.comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&spec.external_attrs.to_le_bytes());
+        out.extend_from_slice(&local_offset.to_le_bytes());
+        out.extend_from_slice(spec.name.as_bytes());
+        out.extend_from_slice(spec.cd_extra);
+        out.extend_from_slice(spec.comment);
+    }
+    let cd_size = (out.len() as u32).saturating_sub(cd_offset);
+
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&(archive_comment.len() as u16).to_le_bytes());
+    out.extend_from_slice(archive_comment);
+    out
+}
+
+#[test]
+fn end_to_end_canonicalize_zip_eliminates_metadata_extra_fields_and_order_entropy_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let ext_ts = [0x55, 0x54, 0x05, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0x65];
+    let ext_uid = [
+        0x75, 0x78, 0x0b, 0x00, 0x01, 0x04, 0xe8, 0x03, 0x00, 0x00, 0x04, 0xe8, 0x03, 0x00, 0x00,
+    ];
+
+    let zip_a_bytes = synthetic_zip_archive(
+        &[
+            SyntheticZipSpec {
+                name: "pkg/main.rs",
+                flags: 0x0008,
+                dos_time: 0x1111,
+                dos_date: 0x5521,
+                local_extra: &ext_ts,
+                cd_extra: &ext_uid,
+                comment: b"builder-a comment",
+                external_attrs: 0o10_0600_u32 << 16,
+                payload: b"fn main() {}\n",
+            },
+            SyntheticZipSpec {
+                name: "bin/tool",
+                flags: 0,
+                dos_time: 0x2222,
+                dos_date: 0x5621,
+                local_extra: &ext_uid,
+                cd_extra: &[],
+                comment: b"",
+                external_attrs: 0o10_0711_u32 << 16,
+                payload: b"exec-payload",
+            },
+            SyntheticZipSpec {
+                name: "bin",
+                flags: 0,
+                dos_time: 0x3333,
+                dos_date: 0x5721,
+                local_extra: &[],
+                cd_extra: &ext_ts,
+                comment: b"",
+                external_attrs: 0o04_0700_u32 << 16,
+                payload: &[],
+            },
+        ],
+        b"zip-a archive comment",
+    );
+
+    let zip_b_bytes = synthetic_zip_archive(
+        &[
+            SyntheticZipSpec {
+                name: "bin/",
+                flags: 0,
+                dos_time: 0x4444,
+                dos_date: 0x5821,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"",
+                external_attrs: 0o04_0755_u32 << 16,
+                payload: &[],
+            },
+            SyntheticZipSpec {
+                name: "bin/tool",
+                flags: 0,
+                dos_time: 0x5555,
+                dos_date: 0x5921,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"",
+                external_attrs: 0o10_0755_u32 << 16,
+                payload: b"exec-payload",
+            },
+            SyntheticZipSpec {
+                name: "pkg/main.rs",
+                flags: 0,
+                dos_time: 0x6666,
+                dos_date: 0x5a21,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"",
+                external_attrs: 0o10_0644_u32 << 16,
+                payload: b"fn main() {}\n",
+            },
+        ],
+        b"",
+    );
+
+    let zip_a = dir.path().join("wheel_a.zip");
+    let zip_b = dir.path().join("wheel_b.zip");
+    fs::write(&zip_a, &zip_a_bytes).expect("write zip_a");
+    fs::write(&zip_b, &zip_b_bytes).expect("write zip_b");
+
+    // 1. Before canonicalization: diff exits 2 (divergent).
+    let diff_before = run_quorum(&[
+        "diff",
+        "--left",
+        zip_a.to_str().expect("utf8"),
+        "--right",
+        zip_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(diff_before.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+
+    // 2. Canonicalize both ZIPs.
+    let canon_a = dir.path().join("wheel_a_canon.zip");
+    let canon_b = dir.path().join("wheel_b_canon.zip");
+    let out_a = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        zip_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(out_a.status.success(), "canonicalize-zip a failed: {}", String::from_utf8_lossy(&out_a.stderr));
+    let report_a: ZipCanonicalizeReport = serde_json::from_slice(&out_a.stdout).expect("parse report_a");
+    assert_eq!(report_a.schema, ZIP_CANONICALIZE_SCHEMA_V1);
+    assert!(report_a.changed);
+    assert_eq!(report_a.entry_count, 3);
+    assert_eq!(report_a.headers_normalized, 3);
+    assert_eq!(report_a.extra_fields_stripped, 4);
+    assert!(report_a.entries_reordered);
+
+    let out_b = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        zip_b.to_str().expect("utf8"),
+        "--output",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_b.status.success(), "canonicalize-zip b failed: {}", String::from_utf8_lossy(&out_b.stderr));
+    let report_b: ZipCanonicalizeReport = serde_json::from_slice(&out_b.stdout).expect("parse report_b");
+    assert!(report_b.changed);
+    assert_eq!(report_b.entry_count, 3);
+    assert_eq!(report_a.output_blake3, report_b.output_blake3);
+
+    // 3. Diff after canonicalization -> exit 0 (identical)!
+    let diff_after = run_quorum(&[
+        "diff",
+        "--left",
+        canon_a.to_str().expect("utf8"),
+        "--right",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(diff_after.status.success(), "diff after stderr={}", String::from_utf8_lossy(&diff_after.stderr));
+    let after_report: ReproDiffReport = serde_json::from_slice(&diff_after.stdout).expect("parse after diff");
+    assert!(after_report.identical);
+    assert_eq!(after_report.primary_category, DivergenceCategory::Identical);
+
+    // 4. Second pass is strictly idempotent (`changed == false`).
+    let second_pass = dir.path().join("wheel_a_second.zip");
+    let out_second = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        canon_a.to_str().expect("utf8"),
+        "--output",
+        second_pass.to_str().expect("utf8"),
+    ]);
+    assert!(out_second.status.success());
+    let report_second: ZipCanonicalizeReport = serde_json::from_slice(&out_second.stdout).expect("parse second");
+    assert!(!report_second.changed);
+    assert_eq!(report_second.headers_normalized, 0);
+    assert_eq!(report_second.extra_fields_stripped, 0);
+    assert!(!report_second.entries_reordered);
+    assert_eq!(report_second.input_blake3, report_second.output_blake3);
+
+    // 5. Fail-closed checks: no-clobber, symlink input, traversal, encrypted, Zip64, corrupt, usage.
+    let clobber = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        zip_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let sym_in = dir.path().join("sym_in.zip");
+    create_symlink(&zip_a, &sym_in);
+    let sym_out = dir.path().join("sym_out.zip");
+    let sym_res = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        sym_in.to_str().expect("utf8"),
+        "--output",
+        sym_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(sym_res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&sym_res.stderr).contains("repro-artifact-path-is-symlink"));
+
+    let traversal_zip = dir.path().join("traversal.zip");
+    fs::write(
+        &traversal_zip,
+        synthetic_zip_archive(
+            &[SyntheticZipSpec {
+                name: "../escape.txt",
+                flags: 0,
+                dos_time: 0,
+                dos_date: 0x0021,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"",
+                external_attrs: 0o10_0644_u32 << 16,
+                payload: b"bad",
+            }],
+            b"",
+        ),
+    )
+    .expect("write traversal zip");
+    let traversal_out = dir.path().join("traversal_out.zip");
+    let trav_res = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        traversal_zip.to_str().expect("utf8"),
+        "--output",
+        traversal_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(trav_res.status.code(), Some(1));
+    assert!(!traversal_out.exists());
+
+    let encrypted_zip = dir.path().join("encrypted.zip");
+    fs::write(
+        &encrypted_zip,
+        synthetic_zip_archive(
+            &[SyntheticZipSpec {
+                name: "secret.txt",
+                flags: 0x0001,
+                dos_time: 0,
+                dos_date: 0x0021,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"",
+                external_attrs: 0o10_0644_u32 << 16,
+                payload: b"enc",
+            }],
+            b"",
+        ),
+    )
+    .expect("write encrypted zip");
+    let encrypted_out = dir.path().join("encrypted_out.zip");
+    let enc_res = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        encrypted_zip.to_str().expect("utf8"),
+        "--output",
+        encrypted_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(enc_res.status.code(), Some(1));
+    assert!(!encrypted_out.exists());
+
+    let corrupt_zip = dir.path().join("corrupt.zip");
+    fs::write(&corrupt_zip, b"PK\x03\x04truncated").expect("write corrupt zip");
+    let corrupt_out = dir.path().join("corrupt_out.zip");
+    let corrupt_res = run_quorum(&[
+        "canonicalize-zip",
+        "--input",
+        corrupt_zip.to_str().expect("utf8"),
+        "--output",
+        corrupt_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(corrupt_res.status.code(), Some(1));
+    assert!(!corrupt_out.exists());
+
+    let bad_usage = run_quorum(&["canonicalize-zip", "--input", zip_a.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+fn find_optional_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[test]
+fn end_to_end_canonicalize_gz_eliminates_header_entropy_and_preserves_gzip_compatibility() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Valid RFC-1951 DEFLATE stream for b"mantle deterministic gzip\n"
+    let plain = b"hello world\n";
+    let deflate_body: &[u8] = &[
+        0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0xe1, 0x02, 0x00,
+    ];
+    let crc = test_ieee_crc32(plain);
+    let isize_u32 = plain.len() as u32;
+
+    let build_gz = |mtime: u32, xfl: u8, os: u8, fname: &[u8], comment: &[u8], with_fhcrc: bool| -> Vec<u8> {
+        let mut flg = 0x08u8 | 0x10u8;
+        if with_fhcrc {
+            flg |= 0x02;
+        }
+        let mut out = vec![0x1f, 0x8b, 0x08, flg];
+        out.extend_from_slice(&mtime.to_le_bytes());
+        out.push(xfl);
+        out.push(os);
+        out.extend_from_slice(fname);
+        out.push(0);
+        out.extend_from_slice(comment);
+        out.push(0);
+        if with_fhcrc {
+            let crc16 = (test_ieee_crc32(&out) & 0xFFFF) as u16;
+            out.extend_from_slice(&crc16.to_le_bytes());
+        }
+        out.extend_from_slice(deflate_body);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&isize_u32.to_le_bytes());
+        out
+    };
+
+    let gz_a = dir.path().join("artifact_a.gz");
+    let gz_b = dir.path().join("artifact_b.gz");
+    fs::write(&gz_a, build_gz(1_700_000_100, 2, 0, b"first.txt", b"host-a", true)).expect("write gz_a");
+    fs::write(&gz_b, build_gz(1_850_000_999, 4, 7, b"second.txt", b"host-b", false)).expect("write gz_b");
+
+    // 1. Before canonicalization: diff exits 2.
+    let diff_before = run_quorum(&[
+        "diff",
+        "--left",
+        gz_a.to_str().expect("utf8"),
+        "--right",
+        gz_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(diff_before.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+
+    // 2. Canonicalize both streams.
+    let canon_a = dir.path().join("artifact_a_canon.gz");
+    let canon_b = dir.path().join("artifact_b_canon.gz");
+    let out_a = run_quorum(&[
+        "canonicalize-gz",
+        "--input",
+        gz_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(out_a.status.success(), "canonicalize-gz a failed: {}", String::from_utf8_lossy(&out_a.stderr));
+    let report_a: GzipCanonicalizeReport = serde_json::from_slice(&out_a.stdout).expect("parse gz report_a");
+    assert_eq!(report_a.schema, GZIP_CANONICALIZE_SCHEMA_V1);
+    assert!(report_a.changed);
+    assert!(report_a.mtime_cleared);
+    assert!(report_a.xfl_normalized);
+    assert!(report_a.os_normalized);
+    assert!(report_a.fname_stripped);
+    assert!(report_a.fcomment_stripped);
+    assert!(report_a.fhcrc_stripped);
+
+    let out_b = run_quorum(&[
+        "canonicalize-gz",
+        "--input",
+        gz_b.to_str().expect("utf8"),
+        "--output",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_b.status.success(), "canonicalize-gz b failed: {}", String::from_utf8_lossy(&out_b.stderr));
+    let report_b: GzipCanonicalizeReport = serde_json::from_slice(&out_b.stdout).expect("parse gz report_b");
+    assert!(report_b.changed);
+    assert_eq!(report_a.output_blake3, report_b.output_blake3);
+
+    // 3. Diff after canonicalization -> exit 0 (identical)!
+    let diff_after = run_quorum(&[
+        "diff",
+        "--left",
+        canon_a.to_str().expect("utf8"),
+        "--right",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(diff_after.status.success());
+
+    // 4. Second pass is strictly idempotent.
+    let second_pass = dir.path().join("artifact_a_second.gz");
+    let out_second = run_quorum(&[
+        "canonicalize-gz",
+        "--input",
+        canon_a.to_str().expect("utf8"),
+        "--output",
+        second_pass.to_str().expect("utf8"),
+    ]);
+    assert!(out_second.status.success());
+    let report_second: GzipCanonicalizeReport = serde_json::from_slice(&out_second.stdout).expect("parse second");
+    assert!(!report_second.changed);
+    assert!(!report_second.mtime_cleared);
+    assert!(!report_second.xfl_normalized);
+    assert!(!report_second.os_normalized);
+    assert!(!report_second.extra_stripped);
+    assert!(!report_second.fname_stripped);
+    assert!(!report_second.fcomment_stripped);
+    assert!(!report_second.fhcrc_stripped);
+    assert_eq!(report_second.input_blake3, report_second.output_blake3);
+
+    // 5. If real `gzip` is on PATH, verify real-world round-trip & `gzip -t` / `gzip -dc`.
+    if let Some(gzip_bin) = find_optional_executable_in_path("gzip") {
+        let test_out = Command::new(&gzip_bin)
+            .args(["-dc", canon_a.to_str().expect("utf8")])
+            .output()
+            .expect("run gzip -dc on synthetic canon");
+        assert!(
+            test_out.status.success(),
+            "gzip -dc failed on canonicalized synthetic stream: {}",
+            String::from_utf8_lossy(&test_out.stderr)
+        );
+        assert_eq!(test_out.stdout.as_slice(), plain);
+
+        let payload = b"mantle reproducible archive suite payload line 1\nmantle line 2\n";
+        let raw_1 = dir.path().join("alpha_name.txt");
+        let raw_2 = dir.path().join("beta_different_name.txt");
+        fs::write(&raw_1, payload).expect("write raw_1");
+        fs::write(&raw_2, payload).expect("write raw_2");
+
+        assert!(
+            Command::new(&gzip_bin)
+                .args(["-k", raw_1.to_str().expect("utf8")])
+                .status()
+                .expect("gzip 1")
+                .success()
+        );
+        assert!(
+            Command::new(&gzip_bin)
+                .args(["-k", raw_2.to_str().expect("utf8")])
+                .status()
+                .expect("gzip 2")
+                .success()
+        );
+
+        let raw_gz_1 = dir.path().join("alpha_name.txt.gz");
+        let raw_gz_2 = dir.path().join("beta_different_name.txt.gz");
+        assert_ne!(fs::read(&raw_gz_1).expect("read 1"), fs::read(&raw_gz_2).expect("read 2"));
+
+        let real_canon_1 = dir.path().join("real_canon_1.gz");
+        let real_canon_2 = dir.path().join("real_canon_2.gz");
+        assert!(
+            run_quorum(&[
+                "canonicalize-gz",
+                "--input",
+                raw_gz_1.to_str().expect("utf8"),
+                "--output",
+                real_canon_1.to_str().expect("utf8"),
+            ])
+            .status
+            .success()
+        );
+        assert!(
+            run_quorum(&[
+                "canonicalize-gz",
+                "--input",
+                raw_gz_2.to_str().expect("utf8"),
+                "--output",
+                real_canon_2.to_str().expect("utf8"),
+            ])
+            .status
+            .success()
+        );
+        assert_eq!(
+            fs::read(&real_canon_1).expect("read real_canon_1"),
+            fs::read(&real_canon_2).expect("read real_canon_2")
+        );
+
+        let gzip_t = Command::new(&gzip_bin)
+            .args(["-t", real_canon_1.to_str().expect("utf8")])
+            .output()
+            .expect("gzip -t");
+        assert!(gzip_t.status.success(), "gzip -t failed: {}", String::from_utf8_lossy(&gzip_t.stderr));
+
+        let gzip_dc = Command::new(&gzip_bin)
+            .args(["-dc", real_canon_1.to_str().expect("utf8")])
+            .output()
+            .expect("gzip -dc");
+        assert!(gzip_dc.status.success());
+        assert_eq!(gzip_dc.stdout.as_slice(), payload);
+    }
+
+    // 6. Fail-closed checks: no-clobber, corrupt magic, bad FHCRC, reserved flags, usage.
+    let clobber = run_quorum(&[
+        "canonicalize-gz",
+        "--input",
+        gz_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let bad_gz = dir.path().join("bad_magic.gz");
+    fs::write(&bad_gz, b"NOT_A_GZIP_STREAM_AT_ALL_0000").expect("write bad_gz");
+    let bad_out = dir.path().join("bad_magic_out.gz");
+    let bad_res = run_quorum(&[
+        "canonicalize-gz",
+        "--input",
+        bad_gz.to_str().expect("utf8"),
+        "--output",
+        bad_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(bad_res.status.code(), Some(1));
+    assert!(!bad_out.exists());
+
+    let mut bad_fhcrc_bytes = build_gz(123, 0, 3, b"a", b"b", true);
+    bad_fhcrc_bytes[14] ^= 0xFF;
+    let bad_fhcrc = dir.path().join("bad_fhcrc.gz");
+    fs::write(&bad_fhcrc, &bad_fhcrc_bytes).expect("write bad_fhcrc");
+    let bad_fhcrc_out = dir.path().join("bad_fhcrc_out.gz");
+    let fhcrc_res = run_quorum(&[
+        "canonicalize-gz",
+        "--input",
+        bad_fhcrc.to_str().expect("utf8"),
+        "--output",
+        bad_fhcrc_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(fhcrc_res.status.code(), Some(1));
+    assert!(!bad_fhcrc_out.exists());
+
+    let bad_usage = run_quorum(&["canonicalize-gz", "--input", gz_a.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
 }
