@@ -59,9 +59,15 @@ use crunch_rust_cache::shared::SharedRustCachePolicy;
 use crunch_rust_cache_core::LocalCachePolicy;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
 use crunch_rust_cache_core::canonical_archive::ARCHIVE_DETECT_PREFIX_BYTES;
+#[cfg(test)]
 use crunch_rust_cache_core::canonical_archive::ArchiveFormat;
+use crunch_rust_cache_core::canonical_archive::ArtifactFormat;
 use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_archive;
+use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_artifact;
 use crunch_rust_cache_core::canonical_archive::detect_archive_format;
+use crunch_rust_cache_core::canonical_archive::detect_artifact_format;
+use crunch_rust_cache_core::canonical_elf::canonicalize_elf64_le_build_id;
+use crunch_rust_cache_core::canonical_elf::has_elf64_le_header;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_LEAK_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ArtifactEntropyCandidate;
@@ -146,6 +152,7 @@ const CASITA_ENVELOPE_INVALID: &str = "casita-envelope-invalid";
 const CASITA_ROOT_MISSING: &str = "casita-root-missing";
 const AR_CANONICALIZATION_FAILED_REASON_CODE: &str = "ar-canonicalization-failed";
 const ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE: &str = "archive-canonicalization-failed";
+const ELF_CANONICALIZATION_FAILED_REASON_CODE: &str = "elf-canonicalization-failed";
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1479,6 +1486,7 @@ fn is_fail_closed_gate_reason(reason: &str) -> bool {
                 | ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE
                 | AR_CANONICALIZATION_FAILED_REASON_CODE
                 | ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE
+                | ELF_CANONICALIZATION_FAILED_REASON_CODE
         )
 }
 
@@ -1895,22 +1903,45 @@ fn canonicalize_staged_archive_outputs_if_enabled(
     stage_root: &Path,
     output: &CompilerOutput,
 ) -> Result<ShellStep<Option<VerifiedArtifacts>>, Error> {
-    if !context.policy.auto_archive_canonicalization_enabled() {
+    if !context.policy.auto_artifact_canonicalization_enabled() {
         return Ok(ShellStep::Continue(None));
     }
-    let failure_reason = if context.policy.canonicalize_archive_outputs {
+    let archives_enabled = context.policy.auto_archive_canonicalization_enabled();
+    let elf_enabled = context.policy.canonicalize_elf_outputs;
+    let archive_failure_reason = if context.policy.canonicalize_archive_outputs {
         ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE
     } else {
         AR_CANONICALIZATION_FAILED_REASON_CODE
     };
-    let any_changed = match canonicalize_staged_archive_outputs(stage_root, &manifest.input.output_contracts) {
-        Ok(any_changed) => any_changed,
-        Err(_error) => {
+    let (any_changed, failure_reason) = match canonicalize_staged_outputs(
+        stage_root,
+        &manifest.input.output_contracts,
+        archives_enabled,
+        elf_enabled,
+    ) {
+        Ok(any_changed) => (
+            any_changed,
+            if archives_enabled {
+                archive_failure_reason
+            } else {
+                ELF_CANONICALIZATION_FAILED_REASON_CODE
+            },
+        ),
+        Err(StagedCanonicalizeFailure::Elf) => {
             let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
                 class: WrapperBypassClass::PolicyRejected,
                 observed_compiler_status: output.status,
                 compiler_executed: true,
-                reason: failure_reason,
+                reason: ELF_CANONICALIZATION_FAILED_REASON_CODE,
+            })?;
+            return Ok(ShellStep::Respond(response));
+        }
+        Err(StagedCanonicalizeFailure::Archive) => {
+            let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                class: WrapperBypassClass::PolicyRejected,
+                observed_compiler_status: output.status,
+                compiler_executed: true,
+                reason: archive_failure_reason,
             })?;
             return Ok(ShellStep::Respond(response));
         }
@@ -1933,46 +1964,110 @@ fn canonicalize_staged_archive_outputs_if_enabled(
     Ok(ShellStep::Continue(Some(reverified)))
 }
 
+#[derive(Debug)]
+enum StagedCanonicalizeFailure {
+    Archive,
+    Elf,
+}
+
+#[cfg(test)]
 fn canonicalize_staged_archive_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<bool, Error> {
-    let max_archive_bytes = u64::try_from(crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES)
-        .map_err(|_| Error::Bound("canonicalize-archive-limit-unrepresentable".to_string()))?;
+    canonicalize_staged_outputs(stage_root, contracts, true, false)
+        .map_err(|_| Error::Core(ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE.to_string()))
+}
+
+#[cfg(test)]
+fn canonicalize_staged_elf_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<bool, Error> {
+    canonicalize_staged_outputs(stage_root, contracts, false, true)
+        .map_err(|_| Error::Core(ELF_CANONICALIZATION_FAILED_REASON_CODE.to_string()))
+}
+
+fn canonicalize_staged_outputs(
+    stage_root: &Path,
+    contracts: &[WrapperOutputContract],
+    archives_enabled: bool,
+    elf_enabled: bool,
+) -> Result<bool, StagedCanonicalizeFailure> {
+    let default_failure = || {
+        if archives_enabled {
+            StagedCanonicalizeFailure::Archive
+        } else {
+            StagedCanonicalizeFailure::Elf
+        }
+    };
+    let max_artifact_bytes =
+        u64::try_from(crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES).map_err(|_| default_failure())?;
     let mut any_changed = false;
     for contract in contracts {
         let staged_path = stage_root.join(&contract.staged_relative_path);
-        let metadata = fs::symlink_metadata(&staged_path).map_err(|source| Error::Io {
-            context: "stat-canonicalize-archive-staged-output".to_string(),
-            source,
-        })?;
+        let metadata = fs::symlink_metadata(&staged_path).map_err(|_| default_failure())?;
         if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-            return Err(Error::Policy("canonicalize-archive-staged-output-not-regular-file".to_string()));
+            return Err(default_failure());
         }
-        if staged_file_archive_format(&staged_path)?.is_none() {
-            continue;
-        }
-        let limit = contract.max_bytes.min(max_archive_bytes);
-        let bytes = read_file_bounded(&staged_path, limit, "canonicalize-archive-staged-output")?;
-        let Some((canonical_bytes, report)) = canonicalize_if_known_archive(&bytes, ArCanonicalizeOptions {
-            sort_regular_members: true,
-        })
-        .map_err(|error| Error::Core(error.to_string()))?
-        else {
+        let prefix = read_staged_file_prefix(&staged_path).map_err(|_| default_failure())?;
+        let detected = match (archives_enabled, elf_enabled) {
+            (true, true) => detect_artifact_format(&prefix),
+            (true, false) => detect_archive_format(&prefix).map(|format| match format {
+                crunch_rust_cache_core::canonical_archive::ArchiveFormat::Ar => ArtifactFormat::Ar,
+                crunch_rust_cache_core::canonical_archive::ArchiveFormat::UstarTar => ArtifactFormat::UstarTar,
+                crunch_rust_cache_core::canonical_archive::ArchiveFormat::Zip => ArtifactFormat::Zip,
+                crunch_rust_cache_core::canonical_archive::ArchiveFormat::Gzip => ArtifactFormat::Gzip,
+            }),
+            (false, true) => has_elf64_le_header(&prefix).then_some(ArtifactFormat::Elf64Le),
+            (false, false) => None,
+        };
+        let Some(format) = detected else {
             continue;
         };
-        if !report.changed {
+        let format_failure = || match format {
+            ArtifactFormat::Elf64Le => StagedCanonicalizeFailure::Elf,
+            _ => StagedCanonicalizeFailure::Archive,
+        };
+        let limit = contract.max_bytes.min(max_artifact_bytes);
+        let bytes = read_file_bounded(&staged_path, limit, "canonicalize-archive-staged-output")
+            .map_err(|_| format_failure())?;
+        let (canonical_bytes, changed) = match (archives_enabled, elf_enabled) {
+            (true, true) => {
+                let Some((out, report)) = canonicalize_if_known_artifact(&bytes, ArCanonicalizeOptions {
+                    sort_regular_members: true,
+                })
+                .map_err(|_| format_failure())?
+                else {
+                    continue;
+                };
+                (out, report.changed)
+            }
+            (true, false) => {
+                let Some((out, report)) = canonicalize_if_known_archive(&bytes, ArCanonicalizeOptions {
+                    sort_regular_members: true,
+                })
+                .map_err(|_| format_failure())?
+                else {
+                    continue;
+                };
+                (out, report.changed)
+            }
+            (false, true) => {
+                let (out, report) = canonicalize_elf64_le_build_id(&bytes).map_err(|_| format_failure())?;
+                (out, report.changed)
+            }
+            (false, false) => continue,
+        };
+        if !changed {
             continue;
         }
-        let canonical_len = u64::try_from(canonical_bytes.len())
-            .map_err(|_| Error::Bound("canonicalize-archive-output-size-unrepresentable".to_string()))?;
+        let canonical_len = u64::try_from(canonical_bytes.len()).map_err(|_| format_failure())?;
         if canonical_len > contract.max_bytes {
-            return Err(Error::Bound("canonicalize-archive-output-limit-exceeded".to_string()));
+            return Err(format_failure());
         }
-        replace_staged_file_atomic(&staged_path, &canonical_bytes, metadata.permissions())?;
+        replace_staged_file_atomic(&staged_path, &canonical_bytes, metadata.permissions())
+            .map_err(|_| format_failure())?;
         any_changed = true;
     }
     Ok(any_changed)
 }
 
-fn staged_file_archive_format(path: &Path) -> Result<Option<ArchiveFormat>, Error> {
+fn read_staged_file_prefix(path: &Path) -> Result<Vec<u8>, Error> {
     let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(
         |source| Error::Io {
             context: "open-canonicalize-archive-magic".to_string(),
@@ -1991,7 +2086,7 @@ fn staged_file_archive_format(path: &Path) -> Result<Option<ArchiveFormat>, Erro
         }
         filled = filled.saturating_add(count);
     }
-    Ok(detect_archive_format(&prefix[..filled]))
+    Ok(prefix[..filled].to_vec())
 }
 
 fn replace_staged_file_atomic(staged_path: &Path, bytes: &[u8], permissions: fs::Permissions) -> Result<(), Error> {
@@ -3779,6 +3874,7 @@ mod tests {
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let compiler_script = format!(
@@ -3923,6 +4019,7 @@ mod tests {
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4140,6 +4237,7 @@ mod tests {
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let arguments = vec![input_text.clone(), output_text.clone()];
@@ -4672,6 +4770,7 @@ mod tests {
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4894,6 +4993,7 @@ mod tests {
                 entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
                 canonicalize_ar_outputs: false,
                 canonicalize_archive_outputs: false,
+                canonicalize_elf_outputs: false,
             };
             validate_wrapper_policy(&policy).unwrap();
 
@@ -5723,6 +5823,7 @@ mod tests {
             entropy_gate_policy: ArtifactEntropyGatePolicy::FailClosed,
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -6224,5 +6325,178 @@ mod tests {
         assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");
         assert_eq!(harness.rustc_invocation_count(), 1);
         assert_eq!(fs::read(&rlib_path).unwrap(), rlib_bytes);
+    }
+
+    #[test]
+    fn canonicalize_staged_elf_outputs_normalizes_build_id_preserves_exec_mode_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path();
+
+        let make_elf = |build_id: &[u8]| -> Vec<u8> {
+            let mut note = Vec::new();
+            note.extend_from_slice(&4u32.to_le_bytes());
+            note.extend_from_slice(&u32::try_from(build_id.len()).unwrap().to_le_bytes());
+            note.extend_from_slice(&3u32.to_le_bytes());
+            note.extend_from_slice(b"GNU\0");
+            note.extend_from_slice(build_id);
+            while !note.len().is_multiple_of(4) {
+                note.push(0);
+            }
+            let shstrtab = b"\0.note.gnu.build-id\0.shstrtab\0";
+            let mut img = vec![0u8; 64];
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            let note_off = u64::try_from(img.len()).unwrap();
+            img.extend_from_slice(&note);
+            let str_off = u64::try_from(img.len()).unwrap();
+            img.extend_from_slice(shstrtab);
+            while !img.len().is_multiple_of(8) {
+                img.push(0);
+            }
+            let shoff = u64::try_from(img.len()).unwrap();
+            img[40..48].copy_from_slice(&shoff.to_le_bytes());
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&3u16.to_le_bytes());
+            img[62..64].copy_from_slice(&2u16.to_le_bytes());
+            img.extend_from_slice(&[0u8; 64]);
+            let mut nhdr = [0u8; 64];
+            nhdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+            nhdr[4..8].copy_from_slice(&7u32.to_le_bytes());
+            nhdr[24..32].copy_from_slice(&note_off.to_le_bytes());
+            nhdr[32..40].copy_from_slice(&u64::try_from(note.len()).unwrap().to_le_bytes());
+            nhdr[48..56].copy_from_slice(&4u64.to_le_bytes());
+            img.extend_from_slice(&nhdr);
+            let mut shdr = [0u8; 64];
+            shdr[0..4].copy_from_slice(&20u32.to_le_bytes());
+            shdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+            shdr[24..32].copy_from_slice(&str_off.to_le_bytes());
+            shdr[32..40].copy_from_slice(&u64::try_from(shstrtab.len()).unwrap().to_le_bytes());
+            shdr[48..56].copy_from_slice(&1u64.to_le_bytes());
+            img.extend_from_slice(&shdr);
+            img
+        };
+
+        let bin_a = stage.join("app_a");
+        let bin_b = stage.join("app_b");
+        let plain = stage.join("dep.d");
+        fs::write(&bin_a, make_elf(&[0x11; 20])).unwrap();
+        fs::write(&bin_b, make_elf(&[0x22; 20])).unwrap();
+        fs::write(&plain, b"dep: src/main.rs\n").unwrap();
+        fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let contracts = vec![
+            WrapperOutputContract {
+                staged_relative_path: "app_a".to_string(),
+                destination_path: "/out/app_a".to_string(),
+                kind: WrapperArtifactKind::File,
+                executable: true,
+                max_bytes: 1_048_576,
+            },
+            WrapperOutputContract {
+                staged_relative_path: "app_b".to_string(),
+                destination_path: "/out/app_b".to_string(),
+                kind: WrapperArtifactKind::File,
+                executable: true,
+                max_bytes: 1_048_576,
+            },
+            WrapperOutputContract {
+                staged_relative_path: "dep.d".to_string(),
+                destination_path: "/out/dep.d".to_string(),
+                kind: WrapperArtifactKind::File,
+                executable: false,
+                max_bytes: 1_048_576,
+            },
+        ];
+
+        assert!(canonicalize_staged_elf_outputs(stage, &contracts).unwrap());
+        // Pass 2 must be strictly idempotent.
+        assert!(!canonicalize_staged_elf_outputs(stage, &contracts).unwrap());
+        // Different build-IDs normalized to byte-identical outputs while preserving 0o755 mode.
+        assert_eq!(fs::read(&bin_a).unwrap(), fs::read(&bin_b).unwrap());
+        assert_eq!(fs::metadata(&bin_a).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&plain).unwrap().as_slice(), b"dep: src/main.rs\n");
+
+        // Corrupt ELF64 LE must fail closed.
+        let mut corrupt_elf = vec![0u8; 64];
+        corrupt_elf[0..4].copy_from_slice(b"\x7fELF");
+        corrupt_elf[4] = 2;
+        corrupt_elf[5] = 1;
+        corrupt_elf[6] = 1;
+        fs::write(stage.join("corrupt.elf"), &corrupt_elf).unwrap();
+        let corrupt_contracts = vec![WrapperOutputContract {
+            staged_relative_path: "corrupt.elf".to_string(),
+            destination_path: "/out/corrupt.elf".to_string(),
+            kind: WrapperArtifactKind::File,
+            executable: true,
+            max_bytes: 1_048_576,
+        }];
+        assert!(canonicalize_staged_elf_outputs(stage, &corrupt_contracts).is_err());
+    }
+
+    #[test]
+    fn daemon_opt_in_canonicalize_elf_outputs_normalizes_binary_executes_and_serves_local_hit() {
+        let mut harness = EarlyCutoffDaemonHarness::new("canonicalize-elf-outputs-v1");
+        harness.policy.canonical_remap_enabled = true;
+        harness.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.policy.canonicalize_elf_outputs = true;
+        validate_wrapper_policy(&harness.policy).unwrap();
+        harness.options.policy_path = write_policy_fixture(harness.root.path(), &harness.policy);
+        harness.context.policy.canonical_remap_enabled = true;
+        harness.context.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.context.policy.canonicalize_elf_outputs = true;
+
+        let dep_src = harness.root.path().join("dep.rs");
+        let app_src = harness.root.path().join("main.rs");
+        let dep_out = harness.root.path().join("dep-out");
+        let app_out = harness.root.path().join("app-out");
+        fs::write(&dep_src, "pub fn dep_val() -> i32 { 42 }\n").unwrap();
+        fs::write(&app_src, "fn main() { println!(\"mantle-daemon-elf-ok:{}\", dep::dep_val()); }\n").unwrap();
+        let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+        let (_manifest, request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "canon_elf_demo",
+            crate_type: "bin",
+            target_kind: "bin",
+            emit: "link",
+            extra_args: &[
+                "-C",
+                "link-arg=-Wl,--build-id=0x1111111111111111111111111111111111111111",
+            ],
+            src_path: &app_src,
+            dep_extern_path: &dep_rlib,
+            out_dir: &app_out,
+            output_filename: "canon_elf_demo",
+            executable: true,
+        });
+
+        let compile_resp = handle_request(&harness.context, &request).unwrap();
+        assert_eq!(compile_resp.disposition, WrapperDisposition::Compiled, "{compile_resp:?}");
+        assert!(compile_resp.artifact_commit_complete);
+
+        let bin_path = app_out.join("canon_elf_demo");
+        let bin_bytes = fs::read(&bin_path).unwrap();
+        let (_, report) = canonicalize_elf64_le_build_id(&bin_bytes).expect("committed elf must parse");
+        assert!(!report.changed, "committed elf must already be canonical: {report:?}");
+        assert!(report.build_id_present);
+        assert!(!report.build_id_normalized);
+        assert_ne!(report.canonical_build_id_hex.as_deref(), Some("1111111111111111111111111111111111111111"));
+
+        let run_out = Command::new(&bin_path).output().expect("execute canonicalized daemon binary");
+        assert!(run_out.status.success(), "daemon binary failed: {}", String::from_utf8_lossy(&run_out.stderr));
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "mantle-daemon-elf-ok:42");
+
+        fs::remove_file(&bin_path).unwrap();
+        let hit_resp = handle_request(&harness.context, &request).unwrap();
+        assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");
+        assert_eq!(harness.rustc_invocation_count(), 1);
+        assert_eq!(fs::read(&bin_path).unwrap(), bin_bytes);
+
+        let hit_run = Command::new(&bin_path).output().expect("execute restored local-hit binary");
+        assert!(hit_run.status.success());
+        assert_eq!(String::from_utf8_lossy(&hit_run.stdout).trim(), "mantle-daemon-elf-ok:42");
     }
 }

@@ -432,6 +432,7 @@ pub struct PerturbCheckEvalInput<'a> {
     pub canonical_remap_enabled: bool,
     pub canonicalize_ar_enabled: bool,
     pub canonicalize_archives_enabled: bool,
+    pub canonicalize_elf_enabled: bool,
     pub allow_entropy_leaks: bool,
     pub elapsed_a_ms: u64,
     pub elapsed_b_ms: u64,
@@ -449,6 +450,8 @@ pub struct PerturbCheckReport {
     pub canonicalize_ar_enabled: bool,
     #[serde(default)]
     pub canonicalize_archives_enabled: bool,
+    #[serde(default)]
+    pub canonicalize_elf_enabled: bool,
     pub profile_a: PerturbationProfile,
     pub profile_b: PerturbationProfile,
     pub artifact_a_blake3: String,
@@ -533,6 +536,7 @@ pub fn evaluate_perturb_check_results(input: PerturbCheckEvalInput<'_>) -> Pertu
         canonical_remap_enabled: input.canonical_remap_enabled,
         canonicalize_ar_enabled: input.canonicalize_ar_enabled,
         canonicalize_archives_enabled: input.canonicalize_archives_enabled,
+        canonicalize_elf_enabled: input.canonicalize_elf_enabled,
         profile_a: input.profile_a,
         profile_b: input.profile_b,
         artifact_a_blake3,
@@ -2414,6 +2418,7 @@ mod tests {
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: true,
             canonicalize_archives_enabled: true,
+            canonicalize_elf_enabled: true,
             allow_entropy_leaks: false,
             elapsed_a_ms: 42,
             elapsed_b_ms: 45,
@@ -2425,6 +2430,7 @@ mod tests {
         assert!(report.canonical_remap_enabled);
         assert!(report.canonicalize_ar_enabled);
         assert!(report.canonicalize_archives_enabled);
+        assert!(report.canonicalize_elf_enabled);
         assert_eq!(report.artifact_a_blake3, report.artifact_b_blake3);
         assert!(report.diff_report.identical);
         assert_eq!(report.diff_report.primary_category, DivergenceCategory::Identical);
@@ -2438,6 +2444,7 @@ mod tests {
         assert!(encoded.contains("\"mantle.rust-cache.perturb-check.v1\""));
         assert!(encoded.contains("\"canonicalize_ar_enabled\":true"));
         assert!(encoded.contains("\"canonicalize_archives_enabled\":true"));
+        assert!(encoded.contains("\"canonicalize_elf_enabled\":true"));
         let decoded: PerturbCheckReport = serde_json::from_str(&encoded).expect("deserialize perturb-check report");
         assert_eq!(decoded, report);
     }
@@ -2475,6 +2482,7 @@ mod tests {
             canonical_remap_enabled: false,
             canonicalize_ar_enabled: false,
             canonicalize_archives_enabled: false,
+            canonicalize_elf_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 10,
             elapsed_b_ms: 11,
@@ -2515,6 +2523,7 @@ mod tests {
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
             canonicalize_archives_enabled: false,
+            canonicalize_elf_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 12,
             elapsed_b_ms: 13,
@@ -2551,6 +2560,7 @@ mod tests {
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
             canonicalize_archives_enabled: false,
+            canonicalize_elf_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 14,
             elapsed_b_ms: 15,
@@ -2576,6 +2586,7 @@ mod tests {
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
             canonicalize_archives_enabled: false,
+            canonicalize_elf_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 5,
             elapsed_b_ms: 6,
@@ -2601,6 +2612,7 @@ mod tests {
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
             canonicalize_archives_enabled: false,
+            canonicalize_elf_enabled: false,
             allow_entropy_leaks: true,
             elapsed_a_ms: 5,
             elapsed_b_ms: 6,

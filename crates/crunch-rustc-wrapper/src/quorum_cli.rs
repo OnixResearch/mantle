@@ -36,7 +36,10 @@ use crunch_rust_cache_core::canonical_ar::ArCanonicalizeReport;
 use crunch_rust_cache_core::canonical_ar::canonicalize_ar_archive;
 use crunch_rust_cache_core::canonical_archive::ArchiveCanonicalizeReport;
 use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_archive;
+use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_artifact;
 use crunch_rust_cache_core::canonical_archive::canonicalize_known_archive;
+use crunch_rust_cache_core::canonical_elf::ElfCanonicalizeReport;
+use crunch_rust_cache_core::canonical_elf::canonicalize_elf64_le_build_id;
 use crunch_rust_cache_core::canonical_gzip::GzipCanonicalizeReport;
 use crunch_rust_cache_core::canonical_gzip::canonicalize_gzip_stream;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
@@ -113,6 +116,7 @@ pub enum QuorumCommand {
     CanonicalizeTar(CanonicalizeTarArgs),
     CanonicalizeZip(CanonicalizeZipArgs),
     CanonicalizeGz(CanonicalizeGzArgs),
+    CanonicalizeElf(CanonicalizeElfArgs),
     CanonicalizeAuto(CanonicalizeAutoArgs),
 }
 
@@ -145,6 +149,13 @@ pub struct CanonicalizeGzArgs {
     pub output: PathBuf,
 }
 
+/// Arguments for `mantle-rust-cache-quorum canonicalize-elf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalizeElfArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
 /// Arguments for `mantle-rust-cache-quorum canonicalize-auto`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalizeAutoArgs {
@@ -162,6 +173,7 @@ pub struct PerturbCheckArgs {
     pub canonical_remap: bool,
     pub canonicalize_ar: bool,
     pub canonicalize_archives: bool,
+    pub canonicalize_elf: bool,
     pub no_canonical_sandbox: bool,
     pub allow_entropy_leaks: bool,
     pub compiler_args: Vec<String>,
@@ -335,6 +347,7 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "canonicalize-tar" => parse_canonicalize_tar_args(tail).map(QuorumCommand::CanonicalizeTar),
         "canonicalize-zip" => parse_canonicalize_zip_args(tail).map(QuorumCommand::CanonicalizeZip),
         "canonicalize-gz" => parse_canonicalize_gz_args(tail).map(QuorumCommand::CanonicalizeGz),
+        "canonicalize-elf" => parse_canonicalize_elf_args(tail).map(QuorumCommand::CanonicalizeElf),
         "canonicalize-auto" => parse_canonicalize_auto_args(tail).map(QuorumCommand::CanonicalizeAuto),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
@@ -442,6 +455,10 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
         QuorumCommand::CanonicalizeGz(args) => match run_canonicalize_gz(&args) {
+            Ok(report) => serialize_ok_json(&report),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::CanonicalizeElf(args) => match run_canonicalize_elf(&args) {
             Ok(report) => serialize_ok_json(&report),
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
@@ -809,6 +826,30 @@ pub fn run_canonicalize_gz(args: &CanonicalizeGzArgs) -> Result<GzipCanonicalize
     Ok(report)
 }
 
+/// Read a 64-bit little-endian ELF artifact (`--input`) via bounded
+/// non-symlink I/O, canonicalize its `.note.gnu.build-id` descriptor in place
+/// via [`canonicalize_elf64_le_build_id`], and atomically persist the
+/// canonical binary to `--output` without clobbering existing files or
+/// symlinks while preserving input file permissions (including executable
+/// bits).
+pub fn run_canonicalize_elf(args: &CanonicalizeElfArgs) -> Result<ElfCanonicalizeReport, Error> {
+    let parent = prepare_noclobber_output(&args.output, "canonicalize-elf-output")?;
+    let (input_bytes, input_permissions) = read_artifact_bounded_with_permissions(&args.input)?;
+    let (canonical_bytes, report) =
+        canonicalize_elf64_le_build_id(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
+
+    persist_artifact_atomic_noclobber_with_permissions(
+        parent,
+        &args.output,
+        &canonical_bytes,
+        Some(input_permissions),
+        ".canonical-elf-",
+        "canonical-elf",
+        "canonicalize-elf-output-path",
+    )?;
+    Ok(report)
+}
+
 /// Read an archive (`--input`) via bounded non-symlink I/O, auto-detect its
 /// container format (`ar`, `ustar`, `zip`, or `gzip`), canonicalize it via
 /// [`canonicalize_known_archive`], and atomically persist the canonical output
@@ -858,6 +899,26 @@ fn persist_artifact_atomic_noclobber(
     io_label: &str,
     path_error_prefix: &str,
 ) -> Result<(), Error> {
+    persist_artifact_atomic_noclobber_with_permissions(
+        parent,
+        output,
+        bytes,
+        None,
+        temp_prefix,
+        io_label,
+        path_error_prefix,
+    )
+}
+
+fn persist_artifact_atomic_noclobber_with_permissions(
+    parent: &Path,
+    output: &Path,
+    bytes: &[u8],
+    permissions: Option<fs::Permissions>,
+    temp_prefix: &str,
+    io_label: &str,
+    path_error_prefix: &str,
+) -> Result<(), Error> {
     let mut temp = Builder::new().prefix(temp_prefix).tempfile_in(parent).map_err(|source| Error::Io {
         context: format!("create-{io_label}-temp:{}", parent.display()),
         source,
@@ -870,6 +931,12 @@ fn persist_artifact_atomic_noclobber(
         context: format!("sync-{io_label}-temp:{}", output.display()),
         source,
     })?;
+    if let Some(perms) = permissions {
+        fs::set_permissions(temp.path(), perms).map_err(|source| Error::Io {
+            context: format!("chmod-{io_label}-temp:{}", output.display()),
+            source,
+        })?;
+    }
     temp.persist_noclobber(output).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             Error::Policy(format!("{path_error_prefix}-already-exists:{}", output.display()))
@@ -922,6 +989,12 @@ struct CopyBudget {
 /// host perturbation profiles otherwise), and evaluates both artifacts via the
 /// pure `#![no_std]` [`evaluate_perturb_check_results`] classifier.
 pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, Error> {
+    if args.canonicalize_ar && args.canonicalize_archives {
+        return Err(Error::Policy("conflicting-options:--canonicalize-ar:--canonicalize-archives".to_string()));
+    }
+    if args.canonicalize_ar && args.canonicalize_elf {
+        return Err(Error::Policy("conflicting-options:--canonicalize-ar:--canonicalize-elf".to_string()));
+    }
     validate_source_directory(&args.source_dir)?;
     let resolved_compiler = resolve_existing_executable(&args.compiler, "perturb-compiler")?;
     let compiler_str = path_to_utf8(&resolved_compiler, "perturb-compiler-path-not-utf8")?;
@@ -973,6 +1046,17 @@ pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, 
         let (canon_b, _) = canonicalize_ar_archive(&outcome_b.artifact_bytes, options)
             .map_err(|error| Error::Core(format!("perturb-check-canonicalize-ar-b:{error}")))?;
         (canon_a, canon_b)
+    } else if args.canonicalize_archives && args.canonicalize_elf {
+        let options = ArCanonicalizeOptions {
+            sort_regular_members: true,
+        };
+        let canon_a = canonicalize_if_known_artifact(&outcome_a.artifact_bytes, options)
+            .map_err(|error| Error::Core(format!("perturb-check-canonicalize-artifact-a:{error}")))?
+            .map_or(outcome_a.artifact_bytes, |(bytes, _)| bytes);
+        let canon_b = canonicalize_if_known_artifact(&outcome_b.artifact_bytes, options)
+            .map_err(|error| Error::Core(format!("perturb-check-canonicalize-artifact-b:{error}")))?
+            .map_or(outcome_b.artifact_bytes, |(bytes, _)| bytes);
+        (canon_a, canon_b)
     } else if args.canonicalize_archives {
         let options = ArCanonicalizeOptions {
             sort_regular_members: true,
@@ -983,6 +1067,12 @@ pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, 
         let canon_b = canonicalize_if_known_archive(&outcome_b.artifact_bytes, options)
             .map_err(|error| Error::Core(format!("perturb-check-canonicalize-archive-b:{error}")))?
             .map_or(outcome_b.artifact_bytes, |(bytes, _)| bytes);
+        (canon_a, canon_b)
+    } else if args.canonicalize_elf {
+        let (canon_a, _) = canonicalize_elf64_le_build_id(&outcome_a.artifact_bytes)
+            .map_err(|error| Error::Core(format!("perturb-check-canonicalize-elf-a:{error}")))?;
+        let (canon_b, _) = canonicalize_elf64_le_build_id(&outcome_b.artifact_bytes)
+            .map_err(|error| Error::Core(format!("perturb-check-canonicalize-elf-b:{error}")))?;
         (canon_a, canon_b)
     } else {
         (outcome_a.artifact_bytes, outcome_b.artifact_bytes)
@@ -1011,6 +1101,7 @@ pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, 
         canonical_remap_enabled: args.canonical_remap,
         canonicalize_ar_enabled: args.canonicalize_ar,
         canonicalize_archives_enabled: args.canonicalize_archives,
+        canonicalize_elf_enabled: args.canonicalize_elf,
         allow_entropy_leaks: args.allow_entropy_leaks,
         elapsed_a_ms: outcome_a.elapsed_ms,
         elapsed_b_ms: outcome_b.elapsed_ms,
@@ -1325,6 +1416,12 @@ fn copy_regular_file_bounded(
 
 /// Read an artifact file using strictly bounded, portable non-symlink I/O.
 fn read_artifact_bounded(path: &Path) -> Result<Vec<u8>, Error> {
+    read_artifact_bounded_with_permissions(path).map(|(bytes, _)| bytes)
+}
+
+/// Read an artifact file and capture its permissions from the single opened
+/// file descriptor (eliminating path re-stat TOCTOU).
+fn read_artifact_bounded_with_permissions(path: &Path) -> Result<(Vec<u8>, fs::Permissions), Error> {
     if path.as_os_str().is_empty() {
         return Err(Error::Policy("repro-artifact-path-empty".to_string()));
     }
@@ -1347,6 +1444,17 @@ fn read_artifact_bounded(path: &Path) -> Result<Vec<u8>, Error> {
         context: format!("open-repro-artifact:{}", path.display()),
         source,
     })?;
+    let opened_meta = file.metadata().map_err(|source| Error::Io {
+        context: format!("fstat-repro-artifact:{}", path.display()),
+        source,
+    })?;
+    if !opened_meta.is_file() {
+        return Err(Error::Policy(format!("repro-artifact-path-not-regular-file:{}", path.display())));
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(Error::Bound(format!("repro-artifact-too-large:{}>{MAX_ARTIFACT_BYTES}", opened_meta.len())));
+    }
+    let permissions = opened_meta.permissions();
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| Error::Io {
         context: format!("read-repro-artifact:{}", path.display()),
@@ -1355,7 +1463,7 @@ fn read_artifact_bounded(path: &Path) -> Result<Vec<u8>, Error> {
     if bytes.len() > MAX_ARTIFACT_BYTES {
         return Err(Error::Bound(format!("repro-artifact-too-large:{}>{MAX_ARTIFACT_BYTES}", bytes.len())));
     }
-    Ok(bytes)
+    Ok((bytes, permissions))
 }
 
 /// Evaluate the fail-closed quorum promotion gate for an action reference
@@ -1788,6 +1896,7 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
     let mut canonical_remap = false;
     let mut canonicalize_ar = false;
     let mut canonicalize_archives = false;
+    let mut canonicalize_elf = false;
     let mut no_canonical_sandbox = false;
     let mut allow_entropy_leaks = false;
 
@@ -1828,6 +1937,13 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
                 canonicalize_archives = true;
                 index = index.saturating_add(1);
             }
+            "--canonicalize-elf" => {
+                if canonicalize_elf {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                canonicalize_elf = true;
+                index = index.saturating_add(1);
+            }
             "--no-canonical-sandbox" => {
                 if no_canonical_sandbox {
                     return Err(format!("duplicate-option:{flag}:{}", usage()));
@@ -1846,6 +1962,13 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
         }
     }
 
+    if canonicalize_ar && canonicalize_archives {
+        return Err(format!("conflicting-options:--canonicalize-ar:--canonicalize-archives:{}", usage()));
+    }
+    if canonicalize_ar && canonicalize_elf {
+        return Err(format!("conflicting-options:--canonicalize-ar:--canonicalize-elf:{}", usage()));
+    }
+
     let output_name = required_flag(&value_flags, "--output-name")?;
     validate_relative_output_name(&output_name)?;
 
@@ -1857,6 +1980,7 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
         canonical_remap,
         canonicalize_ar,
         canonicalize_archives,
+        canonicalize_elf,
         no_canonical_sandbox,
         allow_entropy_leaks,
         compiler_args,
@@ -1923,6 +2047,14 @@ fn parse_canonicalize_gz_args(arguments: &[String]) -> Result<CanonicalizeGzArgs
     })
 }
 
+fn parse_canonicalize_elf_args(arguments: &[String]) -> Result<CanonicalizeElfArgs, String> {
+    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
+    Ok(CanonicalizeElfArgs {
+        input: PathBuf::from(required_flag(&flags, "--input")?),
+        output: PathBuf::from(required_flag(&flags, "--output")?),
+    })
+}
+
 fn parse_canonicalize_auto_args(arguments: &[String]) -> Result<CanonicalizeAutoArgs, String> {
     let flags = parse_flag_map(arguments, &["--input", "--output"])?;
     Ok(CanonicalizeAutoArgs {
@@ -1942,11 +2074,12 @@ pub fn usage() -> String {
      diff --left PATH --right PATH [--left-root STR] [--right-root STR] [--forbidden STR]... | \
      repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]... | \
      remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH] | \
-     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--canonicalize-ar] [--canonicalize-archives] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...> | \
+     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--canonicalize-ar] [--canonicalize-archives] [--canonicalize-elf] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...> | \
      canonicalize-ar --input PATH --output PATH [--sort-members] | \
      canonicalize-tar --input PATH --output PATH | \
      canonicalize-zip --input PATH --output PATH | \
      canonicalize-gz --input PATH --output PATH | \
+     canonicalize-elf --input PATH --output PATH | \
      canonicalize-auto --input PATH --output PATH"
         .to_string()
 }
@@ -2023,6 +2156,7 @@ mod tests {
                 canonical_remap: true,
                 canonicalize_ar: true,
                 canonicalize_archives: false,
+                canonicalize_elf: false,
                 no_canonical_sandbox: false,
                 allow_entropy_leaks: false,
                 compiler_args: vec![
@@ -2290,6 +2424,7 @@ mod tests {
                 canonical_remap: false,
                 canonicalize_ar: false,
                 canonicalize_archives: true,
+                canonicalize_elf: false,
                 no_canonical_sandbox: false,
                 allow_entropy_leaks: false,
                 compiler_args: vec!["{SRC}/lib.rs".to_string()],
@@ -2312,6 +2447,119 @@ mod tests {
                 "{SRC}/lib.rs".to_string(),
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_canonicalize_elf_and_perturb_check_canonicalize_elf_args() {
+        let elf_parsed = parse_args(&[
+            "canonicalize-elf".to_string(),
+            "--input".to_string(),
+            "/tmp/app.elf".to_string(),
+            "--output".to_string(),
+            "/tmp/app.canon.elf".to_string(),
+        ])
+        .expect("valid canonicalize-elf args");
+        assert_eq!(
+            elf_parsed,
+            QuorumCommand::CanonicalizeElf(CanonicalizeElfArgs {
+                input: PathBuf::from("/tmp/app.elf"),
+                output: PathBuf::from("/tmp/app.canon.elf"),
+            })
+        );
+        assert!(parse_args(&["canonicalize-elf".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "canonicalize-elf".to_string(),
+                "--input".to_string(),
+                "/tmp/app.elf".to_string(),
+            ])
+            .is_err()
+        );
+
+        let perturb = parse_args(&[
+            "perturb-check".to_string(),
+            "--source-dir".to_string(),
+            "/tmp/src".to_string(),
+            "--compiler".to_string(),
+            "/bin/rustc".to_string(),
+            "--output-name".to_string(),
+            "demo".to_string(),
+            "--canonicalize-elf".to_string(),
+            "--".to_string(),
+            "{SRC}/main.rs".to_string(),
+        ])
+        .expect("valid perturb-check --canonicalize-elf args");
+        assert_eq!(
+            perturb,
+            QuorumCommand::PerturbCheck(PerturbCheckArgs {
+                source_dir: PathBuf::from("/tmp/src"),
+                compiler: PathBuf::from("/bin/rustc"),
+                output_name: "demo".to_string(),
+                bwrap: None,
+                canonical_remap: false,
+                canonicalize_ar: false,
+                canonicalize_archives: false,
+                canonicalize_elf: true,
+                no_canonical_sandbox: false,
+                allow_entropy_leaks: false,
+                compiler_args: vec!["{SRC}/main.rs".to_string()],
+            })
+        );
+
+        // Duplicate --canonicalize-elf must fail.
+        assert!(
+            parse_args(&[
+                "perturb-check".to_string(),
+                "--source-dir".to_string(),
+                "/tmp/src".to_string(),
+                "--compiler".to_string(),
+                "/bin/rustc".to_string(),
+                "--output-name".to_string(),
+                "demo".to_string(),
+                "--canonicalize-elf".to_string(),
+                "--canonicalize-elf".to_string(),
+                "--".to_string(),
+                "{SRC}/main.rs".to_string(),
+            ])
+            .is_err()
+        );
+
+        // Conflicting --canonicalize-ar + --canonicalize-elf and --canonicalize-ar +
+        // --canonicalize-archives MUST fail closed at parse time so reports never claim shadowed
+        // flags.
+        let ar_elf_conflict = parse_args(&[
+            "perturb-check".to_string(),
+            "--source-dir".to_string(),
+            "/tmp/src".to_string(),
+            "--compiler".to_string(),
+            "/bin/rustc".to_string(),
+            "--output-name".to_string(),
+            "demo".to_string(),
+            "--canonicalize-ar".to_string(),
+            "--canonicalize-elf".to_string(),
+            "--".to_string(),
+            "{SRC}/main.rs".to_string(),
+        ]);
+        assert!(ar_elf_conflict.unwrap_err().contains("conflicting-options:--canonicalize-ar:--canonicalize-elf"));
+
+        let ar_archives_conflict = parse_args(&[
+            "perturb-check".to_string(),
+            "--source-dir".to_string(),
+            "/tmp/src".to_string(),
+            "--compiler".to_string(),
+            "/bin/rustc".to_string(),
+            "--output-name".to_string(),
+            "libdemo.rlib".to_string(),
+            "--canonicalize-ar".to_string(),
+            "--canonicalize-archives".to_string(),
+            "--".to_string(),
+            "{SRC}/lib.rs".to_string(),
+        ]);
+        assert!(
+            ar_archives_conflict
+                .unwrap_err()
+                .contains("conflicting-options:--canonicalize-ar:--canonicalize-archives")
         );
     }
 }

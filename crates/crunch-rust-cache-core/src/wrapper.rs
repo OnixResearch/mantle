@@ -306,6 +306,8 @@ pub struct WrapperDaemonPolicy {
     pub canonicalize_ar_outputs: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub canonicalize_archive_outputs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canonicalize_elf_outputs: bool,
 }
 
 impl WrapperDaemonPolicy {
@@ -315,6 +317,13 @@ impl WrapperDaemonPolicy {
     #[must_use]
     pub const fn auto_archive_canonicalization_enabled(&self) -> bool {
         self.canonicalize_archive_outputs || self.canonicalize_ar_outputs
+    }
+
+    /// Returns `true` when automatic post-compile staged output
+    /// canonicalization is enabled for archives, ELF64 LE build-IDs, or both.
+    #[must_use]
+    pub const fn auto_artifact_canonicalization_enabled(&self) -> bool {
+        self.auto_archive_canonicalization_enabled() || self.canonicalize_elf_outputs
     }
 }
 
@@ -1502,6 +1511,7 @@ mod tests {
             entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         policy
@@ -1516,13 +1526,16 @@ mod tests {
         assert!(!object.contains_key("entropy_gate_policy"));
         assert!(!object.contains_key("canonicalize_ar_outputs"));
         assert!(!object.contains_key("canonicalize_archive_outputs"));
+        assert!(!object.contains_key("canonicalize_elf_outputs"));
         let decoded: WrapperDaemonPolicy = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, baseline);
         assert!(!decoded.canonical_remap_enabled);
         assert_eq!(decoded.entropy_gate_policy, crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled);
         assert!(!decoded.canonicalize_ar_outputs);
         assert!(!decoded.canonicalize_archive_outputs);
+        assert!(!decoded.canonicalize_elf_outputs);
         assert!(!decoded.auto_archive_canonicalization_enabled());
+        assert!(!decoded.auto_artifact_canonicalization_enabled());
     }
 
     fn valid_facts() -> CurrentManifestFacts {

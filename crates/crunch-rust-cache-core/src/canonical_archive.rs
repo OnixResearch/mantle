@@ -31,6 +31,10 @@ use crate::canonical_ar::ArCanonicalizeOptions;
 use crate::canonical_ar::ArCanonicalizeReport;
 use crate::canonical_ar::canonicalize_ar_archive;
 use crate::canonical_ar::has_gnu_ar_magic;
+use crate::canonical_elf::ElfCanonicalizeError;
+use crate::canonical_elf::ElfCanonicalizeReport;
+use crate::canonical_elf::canonicalize_elf64_le_build_id;
+use crate::canonical_elf::has_elf64_le_header;
 use crate::canonical_gzip::GzipCanonicalizeError;
 use crate::canonical_gzip::GzipCanonicalizeReport;
 use crate::canonical_gzip::canonicalize_gzip_stream;
@@ -48,6 +52,10 @@ use crate::canonical_zip::has_zip_header;
 /// Schema identifier for canonical JSON unified archive canonicalization
 /// reports.
 pub const ARCHIVE_CANONICALIZE_SCHEMA_V1: &str = "mantle.rust-cache.archive-canonicalize.v1";
+
+/// Schema identifier for canonical JSON 5-format artifact canonicalization
+/// reports (`ar`, `ustar-tar`, `zip`, `gzip`, and `elf64-le`).
+pub const ARTIFACT_CANONICALIZE_SCHEMA_V1: &str = "mantle.rust-cache.artifact-canonicalize.v1";
 
 /// Maximum leading prefix bytes required to detect any supported archive format
 /// unambiguously (512 bytes for POSIX USTAR offset-257 magic).
@@ -300,6 +308,279 @@ fn canonicalize_detected_archive(
         detail,
     };
     assert_eq!(report.schema, ARCHIVE_CANONICALIZE_SCHEMA_V1);
+
+    Ok((canonical_bytes, report))
+}
+
+/// Supported artifact formats for 5-format automatic canonicalization
+/// (`ar`, `ustar-tar`, `zip`, `gzip`, and 64-bit little-endian `elf64-le`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactFormat {
+    Ar,
+    UstarTar,
+    Zip,
+    Gzip,
+    Elf64Le,
+}
+
+impl ArtifactFormat {
+    /// Stable kebab-case identifier for diagnostics and structured logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ar => "ar",
+            Self::UstarTar => "ustar-tar",
+            Self::Zip => "zip",
+            Self::Gzip => "gzip",
+            Self::Elf64Le => "elf64-le",
+        }
+    }
+}
+
+impl fmt::Display for ArtifactFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Format-specific canonicalization detail embedded in
+/// [`ArtifactCanonicalizeReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ArtifactCanonicalizeDetail {
+    Ar(ArCanonicalizeReport),
+    UstarTar(TarCanonicalizeReport),
+    Zip(ZipCanonicalizeReport),
+    Gzip(GzipCanonicalizeReport),
+    Elf64Le(ElfCanonicalizeReport),
+}
+
+/// Canonical JSON report emitted by [`canonicalize_known_artifact`] and
+/// [`canonicalize_if_known_artifact`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactCanonicalizeReport {
+    pub schema: String,
+    pub format: ArtifactFormat,
+    pub input_blake3: String,
+    pub output_blake3: String,
+    pub changed: bool,
+    pub detail: ArtifactCanonicalizeDetail,
+}
+
+/// Fail-closed validation or canonicalization error across all 5 supported
+/// artifact formats (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactCanonicalizeError {
+    UnsupportedFormat,
+    Ar(ArCanonicalizeError),
+    Tar(TarCanonicalizeError),
+    Zip(ZipCanonicalizeError),
+    Gzip(GzipCanonicalizeError),
+    Elf(ElfCanonicalizeError),
+}
+
+impl ArtifactCanonicalizeError {
+    /// Stable machine-readable error code for receipts and CLI diagnostics.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedFormat => "artifact-canonicalize-unsupported-format",
+            Self::Ar(error) => error.code(),
+            Self::Tar(error) => error.code(),
+            Self::Zip(error) => error.code(),
+            Self::Gzip(error) => error.code(),
+            Self::Elf(error) => error.code(),
+        }
+    }
+}
+
+impl fmt::Display for ArtifactCanonicalizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedFormat => {
+                f.write_str("artifact-canonicalize-unsupported-format:unrecognized artifact header")
+            }
+            Self::Ar(error) => fmt::Display::fmt(error, f),
+            Self::Tar(error) => fmt::Display::fmt(error, f),
+            Self::Zip(error) => fmt::Display::fmt(error, f),
+            Self::Gzip(error) => fmt::Display::fmt(error, f),
+            Self::Elf(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl core::error::Error for ArtifactCanonicalizeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat => None,
+            Self::Ar(error) => Some(error),
+            Self::Tar(error) => Some(error),
+            Self::Zip(error) => Some(error),
+            Self::Gzip(error) => Some(error),
+            Self::Elf(error) => Some(error),
+        }
+    }
+}
+
+impl From<ArCanonicalizeError> for ArtifactCanonicalizeError {
+    fn from(error: ArCanonicalizeError) -> Self {
+        Self::Ar(error)
+    }
+}
+
+impl From<TarCanonicalizeError> for ArtifactCanonicalizeError {
+    fn from(error: TarCanonicalizeError) -> Self {
+        Self::Tar(error)
+    }
+}
+
+impl From<ZipCanonicalizeError> for ArtifactCanonicalizeError {
+    fn from(error: ZipCanonicalizeError) -> Self {
+        Self::Zip(error)
+    }
+}
+
+impl From<GzipCanonicalizeError> for ArtifactCanonicalizeError {
+    fn from(error: GzipCanonicalizeError) -> Self {
+        Self::Gzip(error)
+    }
+}
+
+impl From<ElfCanonicalizeError> for ArtifactCanonicalizeError {
+    fn from(error: ElfCanonicalizeError) -> Self {
+        Self::Elf(error)
+    }
+}
+
+/// Detect the artifact format from leading magic bytes across all 5 supported
+/// formats in strict priority order (offset-0 magics before offset-257 USTAR):
+/// 1. GNU `ar` (`"!<arch>\n"` at offset 0)
+/// 2. ZIP (`PK\x03\x04` or `PK\x05\x06` at offset 0)
+/// 3. RFC-1952 Gzip (`0x1f 0x8b`, `CM == 8`, at least 10 bytes)
+/// 4. ELF64 LE (`\x7fELF`, class=2, data=1, version=1, at least 64 bytes)
+/// 5. POSIX USTAR tar (`"ustar\0"` or `"ustar "` at offset 257, at least 512 bytes)
+#[must_use]
+pub fn detect_artifact_format(bytes: &[u8]) -> Option<ArtifactFormat> {
+    if has_gnu_ar_magic(bytes) {
+        Some(ArtifactFormat::Ar)
+    } else if has_zip_header(bytes) {
+        Some(ArtifactFormat::Zip)
+    } else if has_gzip_header(bytes) {
+        Some(ArtifactFormat::Gzip)
+    } else if has_elf64_le_header(bytes) {
+        Some(ArtifactFormat::Elf64Le)
+    } else if has_ustar_tar_header(bytes) {
+        Some(ArtifactFormat::UstarTar)
+    } else {
+        None
+    }
+}
+
+/// Detect and strictly canonicalize a known artifact across all 5 formats
+/// (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`).
+///
+/// Fails closed with [`ArtifactCanonicalizeError::UnsupportedFormat`] on
+/// unrecognized inputs, and fails closed with the format-specific error on
+/// malformed or hostile artifacts.
+pub fn canonicalize_known_artifact(
+    input: &[u8],
+    ar_options: ArCanonicalizeOptions,
+) -> Result<(Vec<u8>, ArtifactCanonicalizeReport), ArtifactCanonicalizeError> {
+    let format = detect_artifact_format(input).ok_or(ArtifactCanonicalizeError::UnsupportedFormat)?;
+    canonicalize_detected_artifact(format, input, ar_options)
+}
+
+/// Canonicalize `input` when its leading magic matches any of the 5 supported
+/// formats (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`), or return `Ok(None)`
+/// untouched for other artifact types (`.rmeta`, JSON, dep-info, text).
+///
+/// Recognized archives and ELF64 LE artifacts that are malformed or hostile
+/// ALWAYS fail closed with `Err(...)`.
+pub fn canonicalize_if_known_artifact(
+    input: &[u8],
+    ar_options: ArCanonicalizeOptions,
+) -> Result<Option<(Vec<u8>, ArtifactCanonicalizeReport)>, ArtifactCanonicalizeError> {
+    let Some(format) = detect_artifact_format(input) else {
+        return Ok(None);
+    };
+    let result = canonicalize_detected_artifact(format, input, ar_options)?;
+    Ok(Some(result))
+}
+
+fn canonicalize_detected_artifact(
+    format: ArtifactFormat,
+    input: &[u8],
+    ar_options: ArCanonicalizeOptions,
+) -> Result<(Vec<u8>, ArtifactCanonicalizeReport), ArtifactCanonicalizeError> {
+    let (canonical_bytes, input_blake3, output_blake3, changed, detail) = match format {
+        ArtifactFormat::Ar => {
+            let (out, report) = canonicalize_ar_archive(input, ar_options)?;
+            (
+                out,
+                report.input_blake3.clone(),
+                report.output_blake3.clone(),
+                report.changed,
+                ArtifactCanonicalizeDetail::Ar(report),
+            )
+        }
+        ArtifactFormat::UstarTar => {
+            let (out, report) = canonicalize_ustar_tar(input)?;
+            (
+                out,
+                report.input_blake3.clone(),
+                report.output_blake3.clone(),
+                report.changed,
+                ArtifactCanonicalizeDetail::UstarTar(report),
+            )
+        }
+        ArtifactFormat::Zip => {
+            let (out, report) = canonicalize_zip_archive(input)?;
+            (
+                out,
+                report.input_blake3.clone(),
+                report.output_blake3.clone(),
+                report.changed,
+                ArtifactCanonicalizeDetail::Zip(report),
+            )
+        }
+        ArtifactFormat::Gzip => {
+            let (out, report) = canonicalize_gzip_stream(input)?;
+            (
+                out,
+                report.input_blake3.clone(),
+                report.output_blake3.clone(),
+                report.changed,
+                ArtifactCanonicalizeDetail::Gzip(report),
+            )
+        }
+        ArtifactFormat::Elf64Le => {
+            let (out, report) = canonicalize_elf64_le_build_id(input)?;
+            (
+                out,
+                report.input_blake3.clone(),
+                report.output_blake3.clone(),
+                report.changed,
+                ArtifactCanonicalizeDetail::Elf64Le(report),
+            )
+        }
+    };
+
+    assert_eq!(changed, canonical_bytes.as_slice() != input);
+    if !changed {
+        assert_eq!(input_blake3, output_blake3);
+    }
+
+    let report = ArtifactCanonicalizeReport {
+        schema: ARTIFACT_CANONICALIZE_SCHEMA_V1.to_string(),
+        format,
+        input_blake3,
+        output_blake3,
+        changed,
+        detail,
+    };
+    assert_eq!(report.schema, ARTIFACT_CANONICALIZE_SCHEMA_V1);
 
     Ok((canonical_bytes, report))
 }
@@ -612,5 +893,119 @@ mod tests {
             canonicalize_if_known_archive(&corrupt_gz, ar_opts),
             Err(ArchiveCanonicalizeError::Gzip(_))
         ));
+    }
+
+    fn build_non_canonical_elf_with_build_id(build_id: &[u8]) -> Vec<u8> {
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes());
+        note.extend_from_slice(&u32::try_from(build_id.len()).expect("len").to_le_bytes());
+        note.extend_from_slice(&3u32.to_le_bytes());
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(build_id);
+        while !note.len().is_multiple_of(4) {
+            note.push(0);
+        }
+
+        let shstrtab = b"\0.note.gnu.build-id\0.shstrtab\0";
+        let mut image = vec![0u8; 64];
+        image[0..4].copy_from_slice(b"\x7fELF");
+        image[4] = 2;
+        image[5] = 1;
+        image[6] = 1;
+
+        let note_off = u64::try_from(image.len()).expect("note_off");
+        image.extend_from_slice(&note);
+        let str_off = u64::try_from(image.len()).expect("str_off");
+        image.extend_from_slice(shstrtab);
+        while !image.len().is_multiple_of(8) {
+            image.push(0);
+        }
+
+        let shoff = u64::try_from(image.len()).expect("shoff");
+        image[40..48].copy_from_slice(&shoff.to_le_bytes());
+        image[52..54].copy_from_slice(&64u16.to_le_bytes());
+        image[58..60].copy_from_slice(&64u16.to_le_bytes());
+        image[60..62].copy_from_slice(&3u16.to_le_bytes());
+        image[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+        image.extend_from_slice(&[0u8; 64]); // SHT_NULL
+        let mut note_hdr = [0u8; 64];
+        note_hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+        note_hdr[4..8].copy_from_slice(&7u32.to_le_bytes());
+        note_hdr[24..32].copy_from_slice(&note_off.to_le_bytes());
+        note_hdr[32..40].copy_from_slice(&u64::try_from(note.len()).expect("note len").to_le_bytes());
+        note_hdr[48..56].copy_from_slice(&4u64.to_le_bytes());
+        image.extend_from_slice(&note_hdr);
+
+        let mut str_hdr = [0u8; 64];
+        str_hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
+        str_hdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+        str_hdr[24..32].copy_from_slice(&str_off.to_le_bytes());
+        str_hdr[32..40].copy_from_slice(&u64::try_from(shstrtab.len()).expect("str len").to_le_bytes());
+        str_hdr[48..56].copy_from_slice(&1u64.to_le_bytes());
+        image.extend_from_slice(&str_hdr);
+        image
+    }
+
+    #[test]
+    fn five_format_artifact_canonicalizer_handles_all_formats_priority_and_fail_closed() {
+        let ar_opts = ArCanonicalizeOptions {
+            sort_regular_members: true,
+        };
+
+        // ELF64 LE offset-0 magic beats offset-257 USTAR magic.
+        let mut elf_with_ustar = vec![0u8; 512];
+        elf_with_ustar[0..4].copy_from_slice(b"\x7fELF");
+        elf_with_ustar[4] = 2;
+        elf_with_ustar[5] = 1;
+        elf_with_ustar[6] = 1;
+        elf_with_ustar[257..263].copy_from_slice(b"ustar\0");
+        assert_eq!(detect_artifact_format(&elf_with_ustar), Some(ArtifactFormat::Elf64Le));
+        // Archive-only detector still treats ELF as non-archive.
+        assert_eq!(detect_archive_format(&elf_with_ustar), Some(ArchiveFormat::UstarTar));
+
+        // 5-format canonicalization on ELF64 LE with differing build-IDs.
+        let elf_a = build_non_canonical_elf_with_build_id(&[0x11; 20]);
+        let elf_b = build_non_canonical_elf_with_build_id(&[0x22; 20]);
+        assert_eq!(detect_artifact_format(&elf_a), Some(ArtifactFormat::Elf64Le));
+        assert_eq!(detect_archive_format(&elf_a), None);
+
+        let (canon_a, rep_a) = canonicalize_known_artifact(&elf_a, ar_opts).expect("canon elf a");
+        let (canon_b, rep_b) = canonicalize_known_artifact(&elf_b, ar_opts).expect("canon elf b");
+        assert_eq!(rep_a.schema, ARTIFACT_CANONICALIZE_SCHEMA_V1);
+        assert_eq!(rep_a.format, ArtifactFormat::Elf64Le);
+        assert!(rep_a.changed);
+        assert!(matches!(rep_a.detail, ArtifactCanonicalizeDetail::Elf64Le(_)));
+        assert_eq!(canon_a, canon_b);
+        assert_eq!(rep_a.output_blake3, rep_b.output_blake3);
+
+        let (second, rep_second) =
+            canonicalize_if_known_artifact(&canon_a, ar_opts).expect("second pass ok").expect("detected as elf");
+        assert!(!rep_second.changed);
+        assert_eq!(second, canon_a);
+
+        // JSON roundtrip
+        let encoded = serde_json::to_string(&rep_a).expect("serialize artifact report");
+        let decoded: ArtifactCanonicalizeReport = serde_json::from_str(&encoded).expect("deserialize artifact report");
+        assert_eq!(decoded, rep_a);
+
+        // Non-artifact blobs pass through Ok(None) and fail closed on known_artifact.
+        assert_eq!(canonicalize_if_known_artifact(b"plain-text", ar_opts).expect("plain ok"), None);
+        assert_eq!(
+            canonicalize_known_artifact(b"plain-text", ar_opts).expect_err("plain unsupported"),
+            ArtifactCanonicalizeError::UnsupportedFormat
+        );
+
+        // Corrupt ELF64 LE fails closed in both functions.
+        let mut corrupt_elf = vec![0u8; 64];
+        corrupt_elf[0..4].copy_from_slice(b"\x7fELF");
+        corrupt_elf[4] = 2;
+        corrupt_elf[5] = 1;
+        corrupt_elf[6] = 1;
+        assert!(matches!(
+            canonicalize_if_known_artifact(&corrupt_elf, ar_opts),
+            Err(ArtifactCanonicalizeError::Elf(_))
+        ));
+        assert!(matches!(canonicalize_known_artifact(&corrupt_elf, ar_opts), Err(ArtifactCanonicalizeError::Elf(_))));
     }
 }

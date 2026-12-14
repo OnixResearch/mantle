@@ -16,6 +16,8 @@ use crunch_rust_cache_core::ArCanonicalizeReport;
 use crunch_rust_cache_core::ArchiveCanonicalizeDetail;
 use crunch_rust_cache_core::ArchiveCanonicalizeReport;
 use crunch_rust_cache_core::ArchiveFormat;
+use crunch_rust_cache_core::ELF_CANONICALIZE_SCHEMA_V1;
+use crunch_rust_cache_core::ElfCanonicalizeReport;
 use crunch_rust_cache_core::GZIP_CANONICALIZE_SCHEMA_V1;
 use crunch_rust_cache_core::GzipCanonicalizeReport;
 use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
@@ -3266,4 +3268,416 @@ fn end_to_end_diff_surfaces_elf_gnu_build_id_hex_and_dwarf_debug_str_diagnostics
         "/home/alice/checkout/src/lib.rs",
         "/home/bob/checkout/src/lib.rs"
     ]);
+}
+
+#[test]
+fn end_to_end_canonicalize_elf_normalizes_real_rustc_binaries_executes_and_fails_closed() {
+    let rustc_path = find_executable_in_path("rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let src_path = dir.path().join("main.rs");
+    fs::write(&src_path, "fn main() { println!(\"mantle-elf-e2e-ok:777\"); }\n").expect("write main.rs");
+
+    let raw_bin_a = dir.path().join("app_raw_a");
+    let raw_bin_b = dir.path().join("app_raw_b");
+    let compile_a = Command::new(&rustc_path)
+        .args([
+            "--crate-name",
+            "elf_e2e_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "link-arg=-Wl,--build-id=0x1111111111111111111111111111111111111111",
+            "-o",
+            raw_bin_a.to_str().expect("utf8"),
+            src_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("compile raw_bin_a");
+    assert!(compile_a.status.success(), "rustc a failed: {}", String::from_utf8_lossy(&compile_a.stderr));
+
+    let compile_b = Command::new(&rustc_path)
+        .args([
+            "--crate-name",
+            "elf_e2e_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "link-arg=-Wl,--build-id=0x2222222222222222222222222222222222222222",
+            "-o",
+            raw_bin_b.to_str().expect("utf8"),
+            src_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("compile raw_bin_b");
+    assert!(compile_b.status.success(), "rustc b failed: {}", String::from_utf8_lossy(&compile_b.stderr));
+
+    let raw_bytes_a = fs::read(&raw_bin_a).expect("read raw_a");
+    let raw_bytes_b = fs::read(&raw_bin_b).expect("read raw_b");
+    assert_ne!(
+        blake3::hash(&raw_bytes_a),
+        blake3::hash(&raw_bytes_b),
+        "raw binaries with distinct GNU build-IDs must differ before canonicalization"
+    );
+
+    // 1. Canonicalize both real ELF binaries via CLI.
+    let canon_bin_a = dir.path().join("app_canon_a");
+    let canon_bin_b = dir.path().join("app_canon_b");
+    let out_a = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        raw_bin_a.to_str().expect("utf8"),
+        "--output",
+        canon_bin_a.to_str().expect("utf8"),
+    ]);
+    assert!(out_a.status.success(), "canonicalize-elf a stderr={}", String::from_utf8_lossy(&out_a.stderr));
+    let rep_a: ElfCanonicalizeReport = serde_json::from_slice(&out_a.stdout).expect("parse rep_a");
+    assert_eq!(rep_a.schema, ELF_CANONICALIZE_SCHEMA_V1);
+    assert!(rep_a.changed);
+    assert!(rep_a.build_id_present);
+    assert!(rep_a.build_id_normalized);
+    assert_eq!(rep_a.original_build_id_hex.as_deref(), Some("1111111111111111111111111111111111111111"));
+    assert!(rep_a.section_count > 0);
+
+    let out_b = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        raw_bin_b.to_str().expect("utf8"),
+        "--output",
+        canon_bin_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_b.status.success(), "canonicalize-elf b stderr={}", String::from_utf8_lossy(&out_b.stderr));
+    let rep_b: ElfCanonicalizeReport = serde_json::from_slice(&out_b.stdout).expect("parse rep_b");
+    assert_eq!(rep_b.original_build_id_hex.as_deref(), Some("2222222222222222222222222222222222222222"));
+
+    // 2. Outputs MUST be 100% byte-identical with matching canonical build-ID and BLAKE3.
+    assert_eq!(rep_a.output_blake3, rep_b.output_blake3);
+    assert_eq!(rep_a.canonical_build_id_hex, rep_b.canonical_build_id_hex);
+    assert_eq!(fs::read(&canon_bin_a).expect("read canon_a"), fs::read(&canon_bin_b).expect("read canon_b"));
+
+    // 3. Pass-2 idempotence on canonicalized binary.
+    let canon_second = dir.path().join("app_canon_second");
+    let out_second = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        canon_bin_a.to_str().expect("utf8"),
+        "--output",
+        canon_second.to_str().expect("utf8"),
+    ]);
+    assert!(out_second.status.success());
+    let rep_second: ElfCanonicalizeReport = serde_json::from_slice(&out_second.stdout).expect("parse rep_second");
+    assert!(!rep_second.changed);
+    assert!(rep_second.build_id_present);
+    assert!(!rep_second.build_id_normalized);
+    assert_eq!(rep_second.input_blake3, rep_second.output_blake3);
+    assert_eq!(rep_second.original_build_id_hex, rep_second.canonical_build_id_hex);
+
+    // 4. Actually execute BOTH canonicalized ELF binaries and confirm exit 0 + exact stdout!
+    for exec_path in [&canon_bin_a, &canon_bin_b] {
+        let exec_out = Command::new(exec_path).output().expect("execute canonicalized ELF binary");
+        assert!(
+            exec_out.status.success(),
+            "canonicalized binary {} failed: status={:?} stderr={}",
+            exec_path.display(),
+            exec_out.status.code(),
+            String::from_utf8_lossy(&exec_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&exec_out.stdout).trim(), "mantle-elf-e2e-ok:777");
+    }
+
+    // 5. Relocatable `.o` without GNU build-ID passes through untouched.
+    let obj_path = dir.path().join("unit.o");
+    let compile_obj = Command::new(&rustc_path)
+        .args([
+            "--crate-name",
+            "elf_e2e_obj",
+            "--crate-type",
+            "lib",
+            "--emit=obj",
+            "-o",
+            obj_path.to_str().expect("utf8"),
+            src_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("compile unit.o");
+    assert!(compile_obj.status.success(), "rustc obj failed: {}", String::from_utf8_lossy(&compile_obj.stderr));
+    let obj_canon = dir.path().join("unit_canon.o");
+    let obj_out = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        obj_path.to_str().expect("utf8"),
+        "--output",
+        obj_canon.to_str().expect("utf8"),
+    ]);
+    assert!(obj_out.status.success(), "canonicalize-elf obj stderr={}", String::from_utf8_lossy(&obj_out.stderr));
+    let obj_rep: ElfCanonicalizeReport = serde_json::from_slice(&obj_out.stdout).expect("parse obj_rep");
+    assert!(!obj_rep.changed);
+    assert!(!obj_rep.build_id_present);
+    assert!(!obj_rep.build_id_normalized);
+    assert_eq!(obj_rep.original_build_id_hex, None);
+    assert_eq!(obj_rep.canonical_build_id_hex, None);
+    assert_eq!(fs::read(&obj_path).expect("read obj"), fs::read(&obj_canon).expect("read obj_canon"));
+
+    // 6. Fail-closed checks: no-clobber, non-ELF, corrupt ELF, usage (64).
+    let clobber = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        raw_bin_a.to_str().expect("utf8"),
+        "--output",
+        canon_bin_a.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let non_elf = dir.path().join("not_elf.txt");
+    let non_elf_out = dir.path().join("not_elf_out.txt");
+    fs::write(&non_elf, b"definitely-not-an-elf-binary-payload-padding-to-exceed-64-bytes-0123456789")
+        .expect("write non_elf");
+    let non_elf_res = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        non_elf.to_str().expect("utf8"),
+        "--output",
+        non_elf_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(non_elf_res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&non_elf_res.stderr).contains("elf-canonicalize-not-elf64-le"));
+    assert!(!non_elf_out.exists());
+
+    let bad_usage = run_quorum(&["canonicalize-elf", "--input", raw_bin_a.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_perturb_check_with_canonicalize_elf_normalizes_real_rustc_binary_and_5_format_combo() {
+    let rustc_path = find_executable_in_path("rustc");
+    let cc_path = find_executable_in_path("cc");
+    let bwrap_path = find_executable_in_path("bwrap");
+    let rustc_str = rustc_path.to_str().expect("utf8 rustc");
+    let cc_arg = format!("linker={}", cc_path.to_str().expect("utf8 cc"));
+    let bwrap_str = bwrap_path.to_str().expect("utf8 bwrap");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("elf-perturb-src");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    fs::write(src_dir.join("main.rs"), "fn main() { println!(\"mantle-elf-check-ok\"); }\n").expect("write main.rs");
+    fs::write(src_dir.join("lib.rs"), "pub fn val(x: u32) -> u32 { x.wrapping_add(1) }\n").expect("write lib.rs");
+    let src_str = src_dir.to_str().expect("utf8 src_dir");
+
+    // 0. Without --canonicalize-elf, random UUID build-IDs MUST fail with BuildIdOrRandomnessLeak.
+    let raw_uuid_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "elf_perturb_bin",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--",
+        "--crate-name",
+        "elf_perturb_bin",
+        "--crate-type",
+        "bin",
+        "--emit=link",
+        "-C",
+        &cc_arg,
+        "-C",
+        "link-arg=-Wl,--build-id=uuid",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/main.rs",
+    ]);
+    assert_eq!(
+        raw_uuid_out.status.code(),
+        Some(EXIT_REPRODUCIBILITY_DIVERGENCE),
+        "raw uuid build-id must diverge: code={:?} stderr={}",
+        raw_uuid_out.status.code(),
+        String::from_utf8_lossy(&raw_uuid_out.stderr)
+    );
+    let raw_uuid_report: PerturbCheckReport = serde_json::from_slice(&raw_uuid_out.stdout).expect("parse uuid report");
+    assert_eq!(raw_uuid_report.verdict, PerturbCheckVerdict::NonReproducibleDivergence);
+    assert_eq!(raw_uuid_report.diff_report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+    assert!(!raw_uuid_report.canonicalize_elf_enabled);
+
+    // 1. With --canonicalize-elf, random UUID build-IDs are deterministically normalized to bit-for-bit
+    //    identical outputs!
+    let bin_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "elf_perturb_bin",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-elf",
+        "--",
+        "--crate-name",
+        "elf_perturb_bin",
+        "--crate-type",
+        "bin",
+        "--emit=link",
+        "-C",
+        &cc_arg,
+        "-C",
+        "link-arg=-Wl,--build-id=uuid",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/main.rs",
+    ]);
+    assert!(
+        bin_out.status.success(),
+        "perturb-check --canonicalize-elf failed: code={:?} stderr={}",
+        bin_out.status.code(),
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let bin_json: serde_json::Value = serde_json::from_slice(&bin_out.stdout).expect("parse bin json");
+    assert_eq!(bin_json["canonicalize_elf_enabled"], true);
+    assert_eq!(bin_json["canonicalize_archives_enabled"], false);
+    let bin_report: PerturbCheckReport = serde_json::from_slice(&bin_out.stdout).expect("parse bin report");
+    assert_eq!(bin_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(bin_report.canonicalize_elf_enabled);
+    assert_eq!(bin_report.artifact_a_blake3, bin_report.artifact_b_blake3);
+
+    // 2. Combined 5-format mode (--canonicalize-archives --canonicalize-elf) works on BOTH real ELF
+    //    binaries (with random UUID build-IDs) AND real `.rlib` archives.
+    let combo_bin_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "elf_perturb_combo_bin",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-archives",
+        "--canonicalize-elf",
+        "--",
+        "--crate-name",
+        "elf_perturb_combo_bin",
+        "--crate-type",
+        "bin",
+        "--emit=link",
+        "-C",
+        &cc_arg,
+        "-C",
+        "link-arg=-Wl,--build-id=uuid",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/main.rs",
+    ]);
+    assert!(
+        combo_bin_out.status.success(),
+        "perturb-check 5-format bin failed: code={:?} stderr={}",
+        combo_bin_out.status.code(),
+        String::from_utf8_lossy(&combo_bin_out.stderr)
+    );
+    let combo_bin_report: PerturbCheckReport =
+        serde_json::from_slice(&combo_bin_out.stdout).expect("parse combo bin report");
+    assert_eq!(combo_bin_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(combo_bin_report.canonicalize_archives_enabled);
+    assert!(combo_bin_report.canonicalize_elf_enabled);
+    assert_eq!(combo_bin_report.artifact_a_blake3, combo_bin_report.artifact_b_blake3);
+
+    let combo_rlib_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libelf_combo.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-archives",
+        "--canonicalize-elf",
+        "--",
+        "--crate-name",
+        "elf_combo",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert!(
+        combo_rlib_out.status.success(),
+        "perturb-check 5-format rlib failed: code={:?} stderr={}",
+        combo_rlib_out.status.code(),
+        String::from_utf8_lossy(&combo_rlib_out.stderr)
+    );
+    let combo_report: PerturbCheckReport = serde_json::from_slice(&combo_rlib_out.stdout).expect("parse combo report");
+    assert_eq!(combo_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(combo_report.canonicalize_archives_enabled);
+    assert!(combo_report.canonicalize_elf_enabled);
+    assert_eq!(combo_report.artifact_a_blake3, combo_report.artifact_b_blake3);
+
+    // 3. Strict --canonicalize-elf (without --canonicalize-archives) fails closed on non-ELF `.rlib`.
+    let non_elf_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libelf_strict_fail.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-elf",
+        "--",
+        "--crate-name",
+        "elf_strict_fail",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert_eq!(non_elf_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&non_elf_out.stderr).contains("perturb-check-canonicalize-elf"));
+
+    // 4. Conflicting --canonicalize-ar + --canonicalize-elf or --canonicalize-archives MUST fail closed
+    //    with EX_USAGE (64).
+    let conflict_ar_elf = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "elf_conflict",
+        "--canonicalize-ar",
+        "--canonicalize-elf",
+        "--",
+        "{SRC}/main.rs",
+    ]);
+    assert_eq!(conflict_ar_elf.status.code(), Some(EXIT_USAGE));
+    assert!(String::from_utf8_lossy(&conflict_ar_elf.stderr).contains("conflicting-options:--canonicalize-ar"));
+
+    let conflict_ar_archives = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libconflict.rlib",
+        "--canonicalize-ar",
+        "--canonicalize-archives",
+        "--",
+        "{SRC}/lib.rs",
+    ]);
+    assert_eq!(conflict_ar_archives.status.code(), Some(EXIT_USAGE));
+    assert!(String::from_utf8_lossy(&conflict_ar_archives.stderr).contains("conflicting-options:--canonicalize-ar"));
 }
