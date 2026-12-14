@@ -11,6 +11,7 @@ pub mod cc;
 pub mod early_cutoff;
 pub mod error;
 pub mod fleet_peers;
+pub mod quorum;
 pub mod slots;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
