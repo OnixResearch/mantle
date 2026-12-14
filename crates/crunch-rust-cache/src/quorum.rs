@@ -13,6 +13,7 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub use crunch_rust_cache_core::quorum::BuilderAttestationPayload;
 pub use crunch_rust_cache_core::quorum::ED25519_PUBLIC_KEY_BYTES;
@@ -43,11 +44,19 @@ pub use crunch_rust_cache_core::quorum::validate_quorum_receipt;
 pub use crunch_rust_cache_core::quorum::validate_signed_builder_attestation_format;
 pub use crunch_rust_cache_core::quorum::verify_builder_attestation;
 pub use crunch_rust_cache_core::quorum::verify_quorum_promotion_receipt;
+use serde::Deserialize;
 use serde::Serialize;
+use snix_castore::blobservice::MemoryBlobService;
+use snix_castore::directoryservice::RedbDirectoryService;
+use snix_castore::directoryservice::RedbDirectoryServiceConfig;
 use tempfile::Builder;
 
 use super::Error;
+use super::INDEX_DIRECTORY;
+use super::RESULT_DIRECTORY;
+use super::RUST_CACHE_STATE_DIRECTORY;
 use super::RustCache;
+use super::STAGING_DIRECTORY;
 
 /// Strict upper bound on serialized quorum attestation or promotion receipt
 /// JSON files (64 KiB).
@@ -58,6 +67,50 @@ pub const QUORUM_ATTESTATIONS_DIRECTORY: &str = "quorum-attestations";
 
 /// Subdirectory under the cache root storing promoted quorum receipts.
 pub const QUORUM_RECEIPTS_DIRECTORY: &str = "quorum-receipts";
+
+/// Deterministic fail-closed outcome of checking whether an action digest has
+/// satisfied multi-builder quorum promotion requirements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuorumPromotionGateDecision {
+    pub promoted: bool,
+    pub action_digest_blake3: String,
+    pub required_builders: usize,
+    pub verified_builders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tree_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_cutoff_digest_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<QuorumPromotionReceipt>,
+}
+
+/// Generate a fresh Ed25519 signing key using the portable OS-backed CSPRNG
+/// provided by `rustls`'s `ring` crypto provider.
+pub fn generate_ed25519_signing_key() -> Result<ed25519_dalek::SigningKey, Error> {
+    let mut seed = [0_u8; ED25519_PUBLIC_KEY_BYTES];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut seed)
+        .map_err(|_| Error::State("quorum-ed25519-csprng-failed".to_string()))?;
+    if seed.iter().all(|&byte| byte == 0) {
+        return Err(Error::State("quorum-ed25519-csprng-all-zero".to_string()));
+    }
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    assert_eq!(signing_key.to_bytes().len(), ED25519_PUBLIC_KEY_BYTES);
+    Ok(signing_key)
+}
+
+/// Read and strictly validate a [`QuorumPromotionPolicy`] JSON file under
+/// [`MAX_QUORUM_JSON_BYTES`], failing closed on symlinks, non-regular files,
+/// oversize payloads, malformed JSON, unknown fields, or invalid policy rules.
+pub fn read_quorum_policy_bounded(path: &Path) -> Result<QuorumPromotionPolicy, Error> {
+    let bytes = read_bounded_regular_file(path, "quorum-policy")?;
+    let policy: QuorumPromotionPolicy =
+        serde_json::from_slice(&bytes).map_err(|error| Error::Json(format!("quorum-policy-decode:{error}")))?;
+    validate_quorum_policy(&policy).map_err(quorum_err)?;
+    Ok(policy)
+}
 
 /// Atomically persist a structurally validated [`SignedBuilderAttestation`]
 /// JSON file via `tempfile::Builder` + `sync_all` + `persist`.
@@ -110,6 +163,134 @@ pub fn read_quorum_receipt_optional(path: &Path) -> Result<Option<QuorumPromotio
 }
 
 impl RustCache {
+    /// Open a lightweight, lock-free [`RustCache`] view over `state_dir` for
+    /// multi-builder quorum attestation persistence, verification, and
+    /// promotion-gate evaluation without opening or locking an underlying
+    /// castore database.
+    pub fn open_quorum_state(state_dir: PathBuf) -> Result<Self, Error> {
+        if state_dir.as_os_str().is_empty() {
+            return Err(Error::State("state-directory-empty".to_string()));
+        }
+        let _ = check_optional_non_symlink_directory(&state_dir, "quorum-state-dir")?;
+        let cache_dir = state_dir.join(RUST_CACHE_STATE_DIRECTORY);
+        let _ = check_optional_non_symlink_directory(&cache_dir, "quorum-cache-dir")?;
+        let indexes_dir = cache_dir.join(INDEX_DIRECTORY);
+        let results_dir = cache_dir.join(RESULT_DIRECTORY);
+        let staging_dir = cache_dir.join(STAGING_DIRECTORY);
+        let directory_service =
+            RedbDirectoryService::new_temporary("quorum-state".to_string(), RedbDirectoryServiceConfig {
+                path: None,
+                read_only: false,
+                cache_size: None,
+            })
+            .map_err(|error| Error::Castore(format!("open-quorum-directory-service:{error}")))?;
+        assert!(cache_dir.starts_with(&state_dir));
+        Ok(Self {
+            state_dir,
+            cache_dir,
+            indexes_dir,
+            results_dir,
+            staging_dir,
+            blob_service: Arc::new(MemoryBlobService::default()),
+            directory_service: Arc::new(directory_service),
+            durable_store: None,
+        })
+    }
+
+    /// Evaluate the fail-closed multi-builder quorum promotion gate for
+    /// `action_digest` under `policy`.
+    ///
+    /// - Returns `Ok(QuorumPromotionGateDecision { promoted: false, .. })` when zero or fewer than
+    ///   `policy.min_distinct_builders` distinct trusted builders have attested (and verifies no
+    ///   orphaned/forged receipt exists).
+    /// - Returns `Ok(QuorumPromotionGateDecision { promoted: true, receipt: Some(..), .. })` only
+    ///   when `>= policy.min_distinct_builders` distinct trusted builders agree bit-for-bit AND the
+    ///   persisted [`QuorumPromotionReceipt`] passes full cryptographic re-verification against
+    ///   `policy` and all backing attestations.
+    /// - Fails closed (`Err`) on `ReproducibilityDivergence`, untrusted builder, forged signature,
+    ///   tampered/orphaned/missing receipt, or symlinked state.
+    pub fn check_quorum_promotion_gate(
+        &self,
+        action_digest: &str,
+        policy: &QuorumPromotionPolicy,
+    ) -> Result<QuorumPromotionGateDecision, Error> {
+        validate_quorum_policy(policy).map_err(quorum_err)?;
+        validate_blake3_hex(action_digest, "action_digest").map_err(quorum_err)?;
+
+        let attestations = self.list_builder_attestations(action_digest)?;
+        if attestations.is_empty() {
+            if self.lookup_quorum_receipt(action_digest)?.is_some() {
+                return Err(Error::State("quorum-receipt-without-attestations".to_string()));
+            }
+            return Ok(QuorumPromotionGateDecision {
+                promoted: false,
+                action_digest_blake3: action_digest.to_string(),
+                required_builders: policy.min_distinct_builders,
+                verified_builders: Vec::new(),
+                output_tree_blake3: None,
+                abi_cutoff_digest_blake3: None,
+                receipt: None,
+            });
+        }
+
+        match evaluate_quorum_promotion(policy, action_digest, &attestations).map_err(quorum_err)? {
+            QuorumEvaluationOutcome::PendingQuorum {
+                action_digest_blake3,
+                output_tree_blake3,
+                abi_cutoff_digest_blake3,
+                verified_builders,
+                required_builders,
+            } => {
+                if self.lookup_quorum_receipt(action_digest)?.is_some() {
+                    return Err(Error::State("quorum-receipt-present-below-quorum".to_string()));
+                }
+                assert!(verified_builders.len() < required_builders);
+                Ok(QuorumPromotionGateDecision {
+                    promoted: false,
+                    action_digest_blake3,
+                    required_builders,
+                    verified_builders,
+                    output_tree_blake3: Some(output_tree_blake3),
+                    abi_cutoff_digest_blake3,
+                    receipt: None,
+                })
+            }
+            QuorumEvaluationOutcome::Promoted(_) => {
+                let Some(receipt) = self.lookup_verified_quorum_receipt(action_digest, policy)? else {
+                    return Err(Error::State("quorum-promotion-receipt-missing".to_string()));
+                };
+                assert!(receipt.attesting_builders.len() >= policy.min_distinct_builders);
+                Ok(QuorumPromotionGateDecision {
+                    promoted: true,
+                    action_digest_blake3: receipt.action_digest_blake3.clone(),
+                    required_builders: receipt.required_builders,
+                    verified_builders: receipt.attesting_builders.clone(),
+                    output_tree_blake3: Some(receipt.output_tree_blake3.clone()),
+                    abi_cutoff_digest_blake3: receipt.abi_cutoff_digest_blake3.clone(),
+                    receipt: Some(receipt),
+                })
+            }
+        }
+    }
+
+    /// Require a cryptographically verified promoted [`QuorumPromotionReceipt`]
+    /// for `action_digest` under `policy`, failing closed if the action is still
+    /// pending quorum, missing a receipt, tampered, or divergent.
+    pub fn require_quorum_promotion_receipt(
+        &self,
+        action_digest: &str,
+        policy: &QuorumPromotionPolicy,
+    ) -> Result<QuorumPromotionReceipt, Error> {
+        let decision = self.check_quorum_promotion_gate(action_digest, policy)?;
+        match (decision.promoted, decision.receipt) {
+            (true, Some(receipt)) => Ok(receipt),
+            _ => Err(quorum_err(QuorumError::QuorumNotMet {
+                verified_count: decision.verified_builders.len(),
+                required_builders: decision.required_builders,
+            })),
+        }
+    }
+
     /// Verify `attestation` under `policy`, evaluate multi-builder quorum
     /// against all previously recorded attestations for the same
     /// `action_digest_blake3`, persist the verified attestation atomically at
@@ -134,6 +315,8 @@ impl RustCache {
 
         let outcome = evaluate_quorum_promotion(policy, action_digest, &combined).map_err(quorum_err)?;
 
+        ensure_non_symlink_directory(&self.state_dir, "quorum-state-dir")?;
+        ensure_non_symlink_directory(&self.cache_dir, "quorum-cache-dir")?;
         let attestations_root = self.cache_dir.join(QUORUM_ATTESTATIONS_DIRECTORY);
         ensure_non_symlink_directory(&attestations_root, "quorum-attestations-root")?;
         let action_dir = self.quorum_attestations_dir(action_digest)?;
@@ -160,6 +343,12 @@ impl RustCache {
     /// tampered `receipt_digest_blake3`.
     pub fn lookup_quorum_receipt(&self, action_digest: &str) -> Result<Option<QuorumPromotionReceipt>, Error> {
         let receipt_path = self.quorum_receipt_path(action_digest)?;
+        if check_optional_non_symlink_directory(&self.state_dir, "quorum-state-dir")?.is_none() {
+            return Ok(None);
+        }
+        if check_optional_non_symlink_directory(&self.cache_dir, "quorum-cache-dir")?.is_none() {
+            return Ok(None);
+        }
         let receipts_root = self.cache_dir.join(QUORUM_RECEIPTS_DIRECTORY);
         if check_optional_non_symlink_directory(&receipts_root, "quorum-receipts-root")?.is_none() {
             return Ok(None);
@@ -198,6 +387,12 @@ impl RustCache {
     /// filename.
     pub fn list_builder_attestations(&self, action_digest: &str) -> Result<Vec<SignedBuilderAttestation>, Error> {
         let action_dir = self.quorum_attestations_dir(action_digest)?;
+        if check_optional_non_symlink_directory(&self.state_dir, "quorum-state-dir")?.is_none() {
+            return Ok(Vec::new());
+        }
+        if check_optional_non_symlink_directory(&self.cache_dir, "quorum-cache-dir")?.is_none() {
+            return Ok(Vec::new());
+        }
         let attestations_root = self.cache_dir.join(QUORUM_ATTESTATIONS_DIRECTORY);
         if check_optional_non_symlink_directory(&attestations_root, "quorum-attestations-root")?.is_none() {
             return Ok(Vec::new());
@@ -655,5 +850,51 @@ mod tests {
             .lookup_verified_quorum_receipt(&action, &policy)
             .expect_err("tampered backing attestation must fail verified lookup");
         assert!(verify_err.to_string().contains("rust-quorum-invalid-ed25519-signature"));
+    }
+
+    #[test]
+    fn promotion_gate_and_keygen_enforce_pending_promoted_and_divergence() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let state_dir = dir.path().join("quorum-state");
+        let cache = RustCache::open_quorum_state(state_dir).expect("open quorum state");
+
+        let k1 = generate_ed25519_signing_key().expect("generate key 1");
+        let k2 = generate_ed25519_signing_key().expect("generate key 2");
+        assert_ne!(k1.to_bytes(), k2.to_bytes());
+
+        let policy = policy_two_builders(&k1, &k2, true);
+        let policy_path = dir.path().join("policy.json");
+        fs::write(&policy_path, serde_json::to_vec(&policy).expect("encode policy")).expect("write policy");
+        let reloaded_policy = read_quorum_policy_bounded(&policy_path).expect("reload policy");
+        assert_eq!(reloaded_policy, policy);
+
+        let action = hash_hex(b"action-gate-roundtrip");
+        let output = hash_hex(b"output-gate-roundtrip");
+        let abi = hash_hex(b"abi-gate-roundtrip");
+
+        // 0/2 -> pending, not promoted, require_quorum_promotion_receipt fails closed.
+        let gate0 = cache.check_quorum_promotion_gate(&action, &policy).expect("gate 0/2");
+        assert!(!gate0.promoted);
+        assert!(gate0.verified_builders.is_empty());
+        assert_eq!(gate0.receipt, None);
+        assert!(cache.require_quorum_promotion_receipt(&action, &policy).is_err());
+
+        // 1/2 -> pending, not promoted.
+        let att1 = make_attestation(&action, &output, Some(&abi), "aspen1", "aspen1-k1", "x86_64-linux", &k1);
+        cache.record_builder_attestation_and_evaluate(&policy, &att1).expect("record att1");
+        let gate1 = cache.check_quorum_promotion_gate(&action, &policy).expect("gate 1/2");
+        assert!(!gate1.promoted);
+        assert_eq!(gate1.verified_builders, vec!["aspen1".to_string()]);
+        assert_eq!(gate1.receipt, None);
+        assert!(cache.require_quorum_promotion_receipt(&action, &policy).is_err());
+
+        // 2/2 -> promoted with verified receipt!
+        let att2 = make_attestation(&action, &output, Some(&abi), "aspen2", "aspen2-k1", "aarch64-linux", &k2);
+        cache.record_builder_attestation_and_evaluate(&policy, &att2).expect("record att2");
+        let gate2 = cache.check_quorum_promotion_gate(&action, &policy).expect("gate 2/2");
+        assert!(gate2.promoted);
+        assert_eq!(gate2.verified_builders, vec!["aspen1".to_string(), "aspen2".to_string()]);
+        let receipt = cache.require_quorum_promotion_receipt(&action, &policy).expect("require promoted receipt");
+        assert_eq!(gate2.receipt, Some(receipt));
     }
 }

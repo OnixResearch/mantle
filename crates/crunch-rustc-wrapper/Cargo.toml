@@ -35,3 +35,7 @@ path = "src/bin/mantle-rustc-manifest.rs"
 [[bin]]
 name = "mantle-rust-wait-wrapper"
 path = "src/bin/mantle-rust-wait-wrapper.rs"
+
+[[bin]]
+name = "mantle-rust-cache-quorum"
+path = "src/bin/mantle-rust-cache-quorum.rs"

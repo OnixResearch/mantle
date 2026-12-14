@@ -13,6 +13,7 @@
 pub mod cc;
 pub mod early_cutoff;
 pub mod observed_process;
+pub mod quorum_cli;
 pub mod slots;
 pub mod waits;
 
@@ -166,6 +167,7 @@ struct DaemonContext {
     cache: RustCache,
     local_policy: LocalCachePolicy,
     shared_policy: SharedRustCachePolicy,
+    quorum_policy: Option<crunch_rust_cache::quorum::QuorumPromotionPolicy>,
     sources: Vec<Arc<dyn RustResultSource>>,
     receipt_dir: PathBuf,
     response_flushed: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -353,6 +355,7 @@ fn open_daemon_context(options: &DaemonOptions) -> Result<DaemonContext, Error> 
     create_private_directory(&options.receipt_dir)?;
     let cache = RustCache::open(store_config).map_err(|error| Error::Process(format!("open-rust-cache:{error}")))?;
     let (local_policy, shared_policy) = cache_policies(&policy)?;
+    let quorum_policy = quorum_cli::load_optional_daemon_quorum_policy(&options.policy_path)?;
     let sources = open_result_sources(&policy)?;
     let slots = open_slot_authority(options)?;
     assert_eq!(sources.len(), policy.result_sources.len());
@@ -361,6 +364,7 @@ fn open_daemon_context(options: &DaemonOptions) -> Result<DaemonContext, Error> 
         cache,
         local_policy,
         shared_policy,
+        quorum_policy,
         sources,
         receipt_dir: options.receipt_dir.clone(),
         response_flushed: None,
@@ -886,6 +890,22 @@ fn try_shared_cache(
 ) -> Result<Option<WrapperResponse>, Error> {
     if !context.shared_policy.reads_enabled {
         return Ok(None);
+    }
+    if let Some(quorum_policy) = &context.quorum_policy {
+        match quorum_cli::check_quorum_promotion_gate(&context.cache, &manifest.input.action.action_ref, quorum_policy)
+        {
+            Ok(decision) if decision.promoted => {}
+            Ok(_) => return Ok(None),
+            Err(_error) => {
+                let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                    class: WrapperBypassClass::ProtocolFailure,
+                    observed_compiler_status: 0,
+                    compiler_executed: false,
+                    reason: "shared-cache-quorum-gate-failed",
+                })?;
+                return Ok(Some(response));
+            }
+        }
     }
     let trust_policy = context
         .policy
@@ -2700,6 +2720,13 @@ fn publish_shared_result(
     context: &DaemonContext,
     result: &crunch_rust_cache_core::RustUnitResult,
 ) -> Result<(), Error> {
+    if let Some(quorum_policy) = &context.quorum_policy {
+        let decision =
+            quorum_cli::check_quorum_promotion_gate(&context.cache, &result.input.action_ref, quorum_policy)?;
+        if !decision.promoted || decision.receipt.is_none() {
+            return Err(Error::Policy("rustc-wrapper-quorum-promotion-required".to_string()));
+        }
+    }
     let publication = &context.policy.publication;
     let source_id = publication
         .source_id
