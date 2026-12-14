@@ -57,10 +57,11 @@ use crunch_rust_cache::shared::SharedPublishRequest;
 use crunch_rust_cache::shared::SharedRestoreRequest;
 use crunch_rust_cache::shared::SharedRustCachePolicy;
 use crunch_rust_cache_core::LocalCachePolicy;
-use crunch_rust_cache_core::canonical_ar::AR_MAGIC;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
-use crunch_rust_cache_core::canonical_ar::canonicalize_ar_archive;
-use crunch_rust_cache_core::canonical_ar::has_gnu_ar_magic;
+use crunch_rust_cache_core::canonical_archive::ARCHIVE_DETECT_PREFIX_BYTES;
+use crunch_rust_cache_core::canonical_archive::ArchiveFormat;
+use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_archive;
+use crunch_rust_cache_core::canonical_archive::detect_archive_format;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_LEAK_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ArtifactEntropyCandidate;
@@ -144,6 +145,7 @@ const DIRECTORY_IDENTITY_SEPARATOR: u8 = 0;
 const CASITA_ENVELOPE_INVALID: &str = "casita-envelope-invalid";
 const CASITA_ROOT_MISSING: &str = "casita-root-missing";
 const AR_CANONICALIZATION_FAILED_REASON_CODE: &str = "ar-canonicalization-failed";
+const ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE: &str = "archive-canonicalization-failed";
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1253,11 +1255,16 @@ fn publish_local_compile(
     manifest: &WrapperInvocationManifest,
     input: LocalCompileInput<'_>,
 ) -> Result<ShellStep<LocalPublication>, Error> {
-    let updated_verified =
-        match canonicalize_staged_ar_outputs_if_enabled(context, request, manifest, input.stage_root, input.output)? {
-            ShellStep::Continue(verified) => verified,
-            ShellStep::Respond(rejection) => return Ok(ShellStep::Respond(rejection)),
-        };
+    let updated_verified = match canonicalize_staged_archive_outputs_if_enabled(
+        context,
+        request,
+        manifest,
+        input.stage_root,
+        input.output,
+    )? {
+        ShellStep::Continue(verified) => verified,
+        ShellStep::Respond(rejection) => return Ok(ShellStep::Respond(rejection)),
+    };
     if let Some(rejection) =
         enforce_post_compile_entropy_gate(context, request, manifest, input.stage_root, input.output)?
     {
@@ -1471,6 +1478,7 @@ fn is_fail_closed_gate_reason(reason: &str) -> bool {
             ARTIFACT_ENTROPY_LEAK_REASON_CODE
                 | ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE
                 | AR_CANONICALIZATION_FAILED_REASON_CODE
+                | ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE
         )
 }
 
@@ -1880,24 +1888,29 @@ pub fn evaluate_staged_outputs_entropy_gate(
     Ok(evaluate_artifact_entropy_gate(policy, &candidates, forbidden_prefixes))
 }
 
-fn canonicalize_staged_ar_outputs_if_enabled(
+fn canonicalize_staged_archive_outputs_if_enabled(
     context: &DaemonContext,
     request: &WrapperRequest,
     manifest: &WrapperInvocationManifest,
     stage_root: &Path,
     output: &CompilerOutput,
 ) -> Result<ShellStep<Option<VerifiedArtifacts>>, Error> {
-    if !context.policy.canonicalize_ar_outputs {
+    if !context.policy.auto_archive_canonicalization_enabled() {
         return Ok(ShellStep::Continue(None));
     }
-    let any_changed = match canonicalize_staged_ar_outputs(stage_root, &manifest.input.output_contracts) {
+    let failure_reason = if context.policy.canonicalize_archive_outputs {
+        ARCHIVE_CANONICALIZATION_FAILED_REASON_CODE
+    } else {
+        AR_CANONICALIZATION_FAILED_REASON_CODE
+    };
+    let any_changed = match canonicalize_staged_archive_outputs(stage_root, &manifest.input.output_contracts) {
         Ok(any_changed) => any_changed,
         Err(_error) => {
             let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
                 class: WrapperBypassClass::PolicyRejected,
                 observed_compiler_status: output.status,
                 compiler_executed: true,
-                reason: AR_CANONICALIZATION_FAILED_REASON_CODE,
+                reason: failure_reason,
             })?;
             return Ok(ShellStep::Respond(response));
         }
@@ -1912,7 +1925,7 @@ fn canonicalize_staged_ar_outputs_if_enabled(
                 class: WrapperBypassClass::OutputContractUnsupported,
                 observed_compiler_status: output.status,
                 compiler_executed: true,
-                reason: AR_CANONICALIZATION_FAILED_REASON_CODE,
+                reason: failure_reason,
             })?;
             return Ok(ShellStep::Respond(response));
         }
@@ -1920,35 +1933,38 @@ fn canonicalize_staged_ar_outputs_if_enabled(
     Ok(ShellStep::Continue(Some(reverified)))
 }
 
-fn canonicalize_staged_ar_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<bool, Error> {
-    let max_ar_bytes = u64::try_from(crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES)
-        .map_err(|_| Error::Bound("canonicalize-ar-limit-unrepresentable".to_string()))?;
+fn canonicalize_staged_archive_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<bool, Error> {
+    let max_archive_bytes = u64::try_from(crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES)
+        .map_err(|_| Error::Bound("canonicalize-archive-limit-unrepresentable".to_string()))?;
     let mut any_changed = false;
     for contract in contracts {
         let staged_path = stage_root.join(&contract.staged_relative_path);
         let metadata = fs::symlink_metadata(&staged_path).map_err(|source| Error::Io {
-            context: "stat-canonicalize-ar-staged-output".to_string(),
+            context: "stat-canonicalize-archive-staged-output".to_string(),
             source,
         })?;
         if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-            return Err(Error::Policy("canonicalize-ar-staged-output-not-regular-file".to_string()));
+            return Err(Error::Policy("canonicalize-archive-staged-output-not-regular-file".to_string()));
         }
-        if !staged_file_has_gnu_ar_magic(&staged_path)? {
+        if staged_file_archive_format(&staged_path)?.is_none() {
             continue;
         }
-        let limit = contract.max_bytes.min(max_ar_bytes);
-        let bytes = read_file_bounded(&staged_path, limit, "canonicalize-ar-staged-output")?;
-        let (canonical_bytes, report) = canonicalize_ar_archive(&bytes, ArCanonicalizeOptions {
+        let limit = contract.max_bytes.min(max_archive_bytes);
+        let bytes = read_file_bounded(&staged_path, limit, "canonicalize-archive-staged-output")?;
+        let Some((canonical_bytes, report)) = canonicalize_if_known_archive(&bytes, ArCanonicalizeOptions {
             sort_regular_members: true,
         })
-        .map_err(|error| Error::Core(error.to_string()))?;
+        .map_err(|error| Error::Core(error.to_string()))?
+        else {
+            continue;
+        };
         if !report.changed {
             continue;
         }
         let canonical_len = u64::try_from(canonical_bytes.len())
-            .map_err(|_| Error::Bound("canonicalize-ar-output-size-unrepresentable".to_string()))?;
+            .map_err(|_| Error::Bound("canonicalize-archive-output-size-unrepresentable".to_string()))?;
         if canonical_len > contract.max_bytes {
-            return Err(Error::Bound("canonicalize-ar-output-limit-exceeded".to_string()));
+            return Err(Error::Bound("canonicalize-archive-output-limit-exceeded".to_string()));
         }
         replace_staged_file_atomic(&staged_path, &canonical_bytes, metadata.permissions())?;
         any_changed = true;
@@ -1956,26 +1972,26 @@ fn canonicalize_staged_ar_outputs(stage_root: &Path, contracts: &[WrapperOutputC
     Ok(any_changed)
 }
 
-fn staged_file_has_gnu_ar_magic(path: &Path) -> Result<bool, Error> {
+fn staged_file_archive_format(path: &Path) -> Result<Option<ArchiveFormat>, Error> {
     let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(
         |source| Error::Io {
-            context: "open-canonicalize-ar-magic".to_string(),
+            context: "open-canonicalize-archive-magic".to_string(),
             source,
         },
     )?;
-    let mut magic = [0u8; AR_MAGIC.len()];
+    let mut prefix = [0u8; ARCHIVE_DETECT_PREFIX_BYTES];
     let mut filled = 0usize;
-    while filled < magic.len() {
-        let count = file.read(&mut magic[filled..]).map_err(|source| Error::Io {
-            context: "read-canonicalize-ar-magic".to_string(),
+    while filled < prefix.len() {
+        let count = file.read(&mut prefix[filled..]).map_err(|source| Error::Io {
+            context: "read-canonicalize-archive-magic".to_string(),
             source,
         })?;
         if count == 0 {
-            return Ok(false);
+            break;
         }
         filled = filled.saturating_add(count);
     }
-    Ok(has_gnu_ar_magic(&magic))
+    Ok(detect_archive_format(&prefix[..filled]))
 }
 
 fn replace_staged_file_atomic(staged_path: &Path, bytes: &[u8], permissions: fs::Permissions) -> Result<(), Error> {
@@ -3762,6 +3778,7 @@ mod tests {
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let compiler_script = format!(
@@ -3905,6 +3922,7 @@ mod tests {
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4121,6 +4139,7 @@ mod tests {
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let arguments = vec![input_text.clone(), output_text.clone()];
@@ -4652,6 +4671,7 @@ mod tests {
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4873,6 +4893,7 @@ mod tests {
                 canonical_remap_enabled: false,
                 entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
                 canonicalize_ar_outputs: false,
+                canonicalize_archive_outputs: false,
             };
             validate_wrapper_policy(&policy).unwrap();
 
@@ -5701,6 +5722,7 @@ mod tests {
             canonical_remap_enabled: true,
             entropy_gate_policy: ArtifactEntropyGatePolicy::FailClosed,
             canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -6012,19 +6034,191 @@ mod tests {
 
         let rlib_path = app_out.join("libcanon_ar_demo.rlib");
         let rlib_bytes = fs::read(&rlib_path).unwrap();
-        assert!(has_gnu_ar_magic(&rlib_bytes));
+        assert!(crunch_rust_cache_core::has_gnu_ar_magic(&rlib_bytes));
 
         // Committed .rlib MUST already be canonical (second canonicalize pass is a no-op).
-        let (recheck_bytes, recheck_report) = canonicalize_ar_archive(&rlib_bytes, ArCanonicalizeOptions {
-            sort_regular_members: true,
-        })
-        .expect("canonicalized rlib must parse cleanly");
+        let (recheck_bytes, recheck_report) =
+            crunch_rust_cache_core::canonicalize_ar_archive(&rlib_bytes, ArCanonicalizeOptions {
+                sort_regular_members: true,
+            })
+            .expect("canonicalized rlib must parse cleanly");
         assert!(!recheck_report.changed, "committed rlib must already be canonical: {recheck_report:?}");
         assert_eq!(recheck_report.headers_normalized, 0);
         assert!(recheck_report.has_symbol_table);
         assert_eq!(recheck_bytes, rlib_bytes);
 
         // Local cache hit serves the exact same canonicalized bytes without re-invoking rustc.
+        fs::remove_file(&rlib_path).unwrap();
+        let hit_resp = handle_request(&harness.context, &request).unwrap();
+        assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");
+        assert_eq!(harness.rustc_invocation_count(), 1);
+        assert_eq!(fs::read(&rlib_path).unwrap(), rlib_bytes);
+    }
+
+    #[test]
+    fn canonicalize_staged_archive_outputs_normalizes_all_four_formats_passes_non_archives_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path();
+
+        // 1. Non-canonical GNU ar (.a)
+        let mut ar_bytes = Vec::new();
+        ar_bytes.extend_from_slice(crunch_rust_cache_core::canonical_ar::AR_MAGIC);
+        let ar_hdr = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+            "b.o/", 1_700_000_001u64, 1000u32, 1000u32, 0o100644u32, 4usize
+        );
+        ar_bytes.extend_from_slice(ar_hdr.as_bytes());
+        ar_bytes.extend_from_slice(b"bbbb");
+        let ar_hdr2 = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+            "a.o/", 1_700_000_002u64, 1000u32, 1000u32, 0o100644u32, 4usize
+        );
+        ar_bytes.extend_from_slice(ar_hdr2.as_bytes());
+        ar_bytes.extend_from_slice(b"aaaa");
+
+        // 2. Non-canonical USTAR tar (.tar)
+        let mut tar_hdr = [0u8; 512];
+        tar_hdr[..7].copy_from_slice(b"foo.txt");
+        tar_hdr[100..108].copy_from_slice(b"0000600\0");
+        tar_hdr[108..116].copy_from_slice(b"0001750\0");
+        tar_hdr[116..124].copy_from_slice(b"0001750\0");
+        tar_hdr[124..136].copy_from_slice(b"00000000004\0");
+        tar_hdr[136..148].copy_from_slice(b"14524705201\0");
+        tar_hdr[148..156].copy_from_slice(b"        ");
+        tar_hdr[156] = b'0';
+        tar_hdr[257..263].copy_from_slice(b"ustar\0");
+        tar_hdr[263..265].copy_from_slice(b"00");
+        let tar_cksum: u32 = tar_hdr.iter().map(|&b| u32::from(b)).sum();
+        tar_hdr[148..156].copy_from_slice(format!("{tar_cksum:06o}\0 ").as_bytes());
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(&tar_hdr);
+        tar_bytes.extend_from_slice(b"data");
+        tar_bytes.resize(512 + 512 + 1024, 0);
+
+        // 3. Non-canonical ZIP (.zip)
+        let zip_canon =
+            crunch_rust_cache_core::build_canonical_zip_archive(&[crunch_rust_cache_core::CanonicalZipEntry::file(
+                "hello.txt",
+                b"zip-body",
+                false,
+            )])
+            .unwrap();
+        // Flip DOS time field in local header (offset 10..12) and central dir (find PK\x01\x02) so it is
+        // non-canonical.
+        let mut zip_bytes = zip_canon.clone();
+        zip_bytes[10] = 0x34;
+        zip_bytes[11] = 0x12;
+        let cd_pos = zip_bytes.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        zip_bytes[cd_pos + 12] = 0x34;
+        zip_bytes[cd_pos + 13] = 0x12;
+
+        // 4. Non-canonical Gzip (.gz)
+        let plain = b"hello world\n";
+        let deflate_body: &[u8] = &[
+            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0xe1, 0x02, 0x00,
+        ];
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in plain {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        let crc = !crc;
+        let mut gz_bytes = vec![0x1f, 0x8b, 0x08, 0x08, 0x78, 0x56, 0x34, 0x12, 0x02, 0x00];
+        gz_bytes.extend_from_slice(b"orig.txt\0");
+        gz_bytes.extend_from_slice(deflate_body);
+        gz_bytes.extend_from_slice(&crc.to_le_bytes());
+        gz_bytes.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+
+        // 5. Non-archive ELF/text
+        let elf_bytes = b"\x7fELF\x02\x01\x01\x00not-an-archive-payload";
+
+        fs::write(stage.join("libdemo.a"), &ar_bytes).unwrap();
+        fs::write(stage.join("bundle.tar"), &tar_bytes).unwrap();
+        fs::write(stage.join("wheel.zip"), &zip_bytes).unwrap();
+        fs::write(stage.join("artifact.gz"), &gz_bytes).unwrap();
+        fs::write(stage.join("unit.o"), elf_bytes).unwrap();
+
+        let make_contract = |name: &str| WrapperOutputContract {
+            staged_relative_path: name.to_string(),
+            destination_path: format!("/out/{name}"),
+            kind: WrapperArtifactKind::File,
+            executable: false,
+            max_bytes: 1_048_576,
+        };
+        let contracts = vec![
+            make_contract("libdemo.a"),
+            make_contract("bundle.tar"),
+            make_contract("wheel.zip"),
+            make_contract("artifact.gz"),
+            make_contract("unit.o"),
+        ];
+
+        assert!(canonicalize_staged_archive_outputs(stage, &contracts).unwrap());
+        // Second pass MUST be strictly idempotent (any_changed == false).
+        assert!(!canonicalize_staged_archive_outputs(stage, &contracts).unwrap());
+        // Non-archive bytes untouched.
+        assert_eq!(fs::read(stage.join("unit.o")).unwrap().as_slice(), elf_bytes);
+        // ZIP normalized back to canonical bytes.
+        assert_eq!(fs::read(stage.join("wheel.zip")).unwrap(), zip_canon);
+
+        // Corrupt archive MUST fail closed.
+        fs::write(stage.join("corrupt.zip"), b"PK\x03\x04truncated").unwrap();
+        let corrupt_contracts = vec![make_contract("corrupt.zip")];
+        assert!(canonicalize_staged_archive_outputs(stage, &corrupt_contracts).is_err());
+    }
+
+    #[test]
+    fn daemon_opt_in_canonicalize_archive_outputs_normalizes_rlib_and_serves_local_hit() {
+        let mut harness = EarlyCutoffDaemonHarness::new("canonicalize-archive-outputs-v1");
+        harness.policy.canonical_remap_enabled = true;
+        harness.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.policy.canonicalize_archive_outputs = true;
+        validate_wrapper_policy(&harness.policy).unwrap();
+        harness.options.policy_path = write_policy_fixture(harness.root.path(), &harness.policy);
+        harness.context.policy.canonical_remap_enabled = true;
+        harness.context.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.context.policy.canonicalize_archive_outputs = true;
+
+        let dep_src = harness.root.path().join("dep.rs");
+        let app_src = harness.root.path().join("app.rs");
+        let dep_out = harness.root.path().join("dep-out");
+        let app_out = harness.root.path().join("app-out");
+        fs::write(&dep_src, "pub fn dep_mul(x: i32) -> i32 { x * 5 }\n").unwrap();
+        fs::write(&app_src, "pub fn app_run(x: i32) -> i32 { dep::dep_mul(x) + 1 }\n").unwrap();
+        let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+        let (_manifest, request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "canon_archive_demo",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &[],
+            src_path: &app_src,
+            dep_extern_path: &dep_rlib,
+            out_dir: &app_out,
+            output_filename: "libcanon_archive_demo.rlib",
+            executable: false,
+        });
+
+        let compile_resp = handle_request(&harness.context, &request).unwrap();
+        assert_eq!(compile_resp.disposition, WrapperDisposition::Compiled, "{compile_resp:?}");
+        assert!(compile_resp.artifact_commit_complete);
+
+        let rlib_path = app_out.join("libcanon_archive_demo.rlib");
+        let rlib_bytes = fs::read(&rlib_path).unwrap();
+        let (_, report) = crunch_rust_cache_core::canonicalize_known_archive(&rlib_bytes, ArCanonicalizeOptions {
+            sort_regular_members: true,
+        })
+        .expect("committed rlib must parse via unified canonicalizer");
+        assert!(!report.changed, "committed rlib must already be canonical: {report:?}");
+        assert_eq!(report.format, ArchiveFormat::Ar);
+
         fs::remove_file(&rlib_path).unwrap();
         let hit_resp = handle_request(&harness.context, &request).unwrap();
         assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");

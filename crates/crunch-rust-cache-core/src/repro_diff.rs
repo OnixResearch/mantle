@@ -65,6 +65,11 @@ const ELF64_SHDR_MIN_BYTES: usize = 64;
 const SHT_NULL: u32 = 0;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
+const NT_GNU_BUILD_ID: u32 = 3;
+const GNU_NOTE_NAME: &[u8] = b"GNU\0";
+const ELF_NHDR_BYTES: usize = 12;
+const MAX_ELF_NOTES_PER_SECTION: usize = 64;
+const MAX_BUILD_ID_BYTES: usize = 64;
 const MAX_SECTION_NAME_BYTES: usize = 256;
 const MAX_AR_EXTENDED_NAME_BYTES: usize = 256;
 
@@ -141,6 +146,7 @@ pub enum DivergenceCategory {
     ReaddirOrderLeak,
     PathLeak,
     BuildIdOrRandomnessLeak,
+    DebugInfoDivergence,
     CodegenNondeterminism,
     SizeOrStructureMismatch,
 }
@@ -155,6 +161,7 @@ impl DivergenceCategory {
             Self::ReaddirOrderLeak => "readdir-order-leak",
             Self::PathLeak => "path-leak",
             Self::BuildIdOrRandomnessLeak => "build-id-or-randomness-leak",
+            Self::DebugInfoDivergence => "debug-info-divergence",
             Self::CodegenNondeterminism => "codegen-nondeterminism",
             Self::SizeOrStructureMismatch => "size-or-structure-mismatch",
         }
@@ -290,6 +297,14 @@ pub struct ReproDiffReport {
     pub ar_member_deltas: Vec<ArMemberDelta>,
     pub elf_section_deltas: Vec<ElfSectionDelta>,
     pub entropy_leaks: Vec<EntropyLeakFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_build_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_build_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dwarf_sections_diverged: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debug_str_path_leaks: Vec<String>,
 }
 
 /// Independent environmental or filesystem axis perturbed by the adversarial
@@ -416,6 +431,7 @@ pub struct PerturbCheckEvalInput<'a> {
     pub canonical_sandbox_enforced: bool,
     pub canonical_remap_enabled: bool,
     pub canonicalize_ar_enabled: bool,
+    pub canonicalize_archives_enabled: bool,
     pub allow_entropy_leaks: bool,
     pub elapsed_a_ms: u64,
     pub elapsed_b_ms: u64,
@@ -431,6 +447,8 @@ pub struct PerturbCheckReport {
     pub canonical_remap_enabled: bool,
     #[serde(default)]
     pub canonicalize_ar_enabled: bool,
+    #[serde(default)]
+    pub canonicalize_archives_enabled: bool,
     pub profile_a: PerturbationProfile,
     pub profile_b: PerturbationProfile,
     pub artifact_a_blake3: String,
@@ -514,6 +532,7 @@ pub fn evaluate_perturb_check_results(input: PerturbCheckEvalInput<'_>) -> Pertu
         canonical_sandbox_enforced: input.canonical_sandbox_enforced,
         canonical_remap_enabled: input.canonical_remap_enabled,
         canonicalize_ar_enabled: input.canonicalize_ar_enabled,
+        canonicalize_archives_enabled: input.canonicalize_archives_enabled,
         profile_a: input.profile_a,
         profile_b: input.profile_b,
         artifact_a_blake3,
@@ -583,6 +602,75 @@ pub fn parse_elf64_le_sections(bytes: &[u8]) -> Option<Vec<ElfSectionSummary>> {
     Some(parsed.into_iter().map(|section| section.summary).collect())
 }
 
+/// Parse an ELF `SHT_NOTE` section (such as `.note.gnu.build-id`) purely in
+/// `#![no_std]` and extract the lowercase hex descriptor of the first
+/// `NT_GNU_BUILD_ID` (`type == 3`, name `"GNU\0"`) note.
+#[must_use]
+pub fn parse_gnu_build_id_note(data: &[u8]) -> Option<String> {
+    let mut offset = 0usize;
+    let mut note_count = 0usize;
+    while offset < data.len() && note_count < MAX_ELF_NOTES_PER_SECTION {
+        let header_end = offset.checked_add(ELF_NHDR_BYTES)?;
+        if header_end > data.len() {
+            return None;
+        }
+        let namesz = usize::try_from(read_u32_le(data, offset)?).ok()?;
+        let descsz = usize::try_from(read_u32_le(data, offset.checked_add(4)?)?).ok()?;
+        let note_type = read_u32_le(data, offset.checked_add(8)?)?;
+
+        let name_end = header_end.checked_add(namesz)?;
+        if name_end > data.len() {
+            return None;
+        }
+        let desc_start = header_end.checked_add(align_up_4(namesz)?)?;
+        let desc_end = desc_start.checked_add(descsz)?;
+        if desc_end > data.len() {
+            return None;
+        }
+
+        if note_type == NT_GNU_BUILD_ID
+            && &data[header_end..name_end] == GNU_NOTE_NAME
+            && descsz > 0
+            && descsz <= MAX_BUILD_ID_BYTES
+        {
+            return Some(data_encoding::HEXLOWER.encode(&data[desc_start..desc_end]));
+        }
+
+        offset = desc_start.checked_add(align_up_4(descsz)?)?;
+        note_count = note_count.saturating_add(1);
+    }
+    None
+}
+
+/// Extract the lowercase hex GNU build-ID descriptor from a 64-bit
+/// little-endian ELF artifact, preferring `.note.gnu.build-id` and falling back
+/// to any `SHT_NOTE` section containing a valid `NT_GNU_BUILD_ID` note.
+#[must_use]
+pub fn extract_elf64_le_build_id_hex(bytes: &[u8]) -> Option<String> {
+    let sections = parse_elf64_le_internal(bytes)?;
+    extract_build_id_from_elf_sections(&sections)
+}
+
+/// Returns `true` when `name` is an ELF DWARF debug section (`.debug_*` or
+/// `.zdebug_*`, including `.debug_str`, `.debug_line`, `.debug_info`,
+/// `.debug_abbrev`, `.debug_ranges`, `.debug_aranges`, `.debug_loc`, and
+/// `.debug_frame`).
+#[must_use]
+pub fn is_elf_dwarf_section(name: &str) -> bool {
+    name.starts_with(".debug_") || name.starts_with(".zdebug_")
+}
+
+#[derive(Default)]
+struct DiffAccumulator {
+    findings: Vec<DivergenceFinding>,
+    ar_member_deltas: Vec<ArMemberDelta>,
+    elf_section_deltas: Vec<ElfSectionDelta>,
+    left_build_id_hex: Option<String>,
+    right_build_id_hex: Option<String>,
+    dwarf_sections_diverged: BTreeSet<String>,
+    debug_str_path_leaks: BTreeSet<String>,
+}
+
 /// Compare two artifacts structurally and classify the root cause of any
 /// reproducibility divergence.
 #[must_use]
@@ -600,6 +688,7 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
 
     if identical {
         assert_eq!(left_blake3, right_blake3);
+        let build_id_hex = extract_elf64_le_build_id_hex(left);
         return ReproDiffReport {
             schema: REPRO_DIFF_REPORT_SCHEMA.to_string(),
             left_blake3,
@@ -612,31 +701,28 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
             ar_member_deltas: Vec::new(),
             elf_section_deltas: Vec::new(),
             entropy_leaks,
+            left_build_id_hex: build_id_hex.clone(),
+            right_build_id_hex: build_id_hex,
+            dwarf_sections_diverged: Vec::new(),
+            debug_str_path_leaks: Vec::new(),
         };
     }
 
-    let mut findings = Vec::new();
-    let mut ar_member_deltas = Vec::new();
-    let mut elf_section_deltas = Vec::new();
+    let mut acc = DiffAccumulator::default();
 
     let primary_category = if let (Some(left_ar), Some(right_ar)) =
         (parse_gnu_ar_internal(left), parse_gnu_ar_internal(right))
     {
-        classify_ar_divergence(
-            &left_ar,
-            &right_ar,
-            options,
-            &mut findings,
-            &mut ar_member_deltas,
-            &mut elf_section_deltas,
-        )
+        classify_ar_divergence(&left_ar, &right_ar, options, &mut acc)
     } else if let (Some(left_elf), Some(right_elf)) = (parse_elf64_le_internal(left), parse_elf64_le_internal(right)) {
-        classify_elf_divergence(left, right, &left_elf, &right_elf, options, &mut findings, &mut elf_section_deltas)
+        classify_elf_divergence(left, right, &left_elf, &right_elf, options, None, &mut acc)
     } else {
-        classify_raw_divergence(left, right, options, None, &mut findings)
+        acc.left_build_id_hex = extract_elf64_le_build_id_hex(left);
+        acc.right_build_id_hex = extract_elf64_le_build_id_hex(right);
+        classify_raw_divergence(left, right, options, None, &mut acc.findings)
     };
 
-    findings.truncate(MAX_DIVERGENCE_FINDINGS);
+    acc.findings.truncate(MAX_DIVERGENCE_FINDINGS);
     assert_ne!(primary_category, DivergenceCategory::Identical);
 
     ReproDiffReport {
@@ -647,10 +733,14 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
         right_size_bytes: right.len(),
         identical: false,
         primary_category,
-        findings,
-        ar_member_deltas,
-        elf_section_deltas,
+        findings: acc.findings,
+        ar_member_deltas: acc.ar_member_deltas,
+        elf_section_deltas: acc.elf_section_deltas,
         entropy_leaks,
+        left_build_id_hex: acc.left_build_id_hex,
+        right_build_id_hex: acc.right_build_id_hex,
+        dwarf_sections_diverged: acc.dwarf_sections_diverged.into_iter().take(MAX_ELF_SECTIONS).collect(),
+        debug_str_path_leaks: acc.debug_str_path_leaks.into_iter().take(MAX_ENTROPY_FINDINGS).collect(),
     }
 }
 
@@ -1007,13 +1097,38 @@ fn read_cstr_bounded(table: &[u8], offset: usize, max_len: usize) -> Option<Stri
     Some(String::from_utf8_lossy(&slice[..end]).into_owned())
 }
 
+fn align_up_4(value: usize) -> Option<usize> {
+    let rem = value % 4;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(4 - rem)
+    }
+}
+
+fn extract_build_id_from_elf_sections(sections: &[ParsedElfSection<'_>]) -> Option<String> {
+    for section in sections {
+        if section.summary.name == ".note.gnu.build-id"
+            && let Some(hex) = parse_gnu_build_id_note(section.data)
+        {
+            return Some(hex);
+        }
+    }
+    for section in sections {
+        if section.summary.section_type == SHT_NOTE
+            && let Some(hex) = parse_gnu_build_id_note(section.data)
+        {
+            return Some(hex);
+        }
+    }
+    None
+}
+
 fn classify_ar_divergence(
     left_members: &[ParsedArMember<'_>],
     right_members: &[ParsedArMember<'_>],
     options: &ReproDiffOptions<'_>,
-    findings: &mut Vec<DivergenceFinding>,
-    ar_member_deltas: &mut Vec<ArMemberDelta>,
-    elf_section_deltas: &mut Vec<ElfSectionDelta>,
+    acc: &mut DiffAccumulator,
 ) -> DivergenceCategory {
     let left_seq: Vec<(&str, &str)> = left_members
         .iter()
@@ -1031,7 +1146,7 @@ fn classify_ar_divergence(
             let l = &left_m.summary;
             let r = &right_m.summary;
             if l.mtime != r.mtime || l.uid != r.uid || l.gid != r.gid || l.mode != r.mode {
-                ar_member_deltas.push(ArMemberDelta {
+                acc.ar_member_deltas.push(ArMemberDelta {
                     member_name: l.name.clone(),
                     kind: ArDeltaKind::HeaderMetadataOnly,
                     left_index: Some(l.index),
@@ -1043,7 +1158,7 @@ fn classify_ar_divergence(
                     left_payload_blake3: Some(l.payload_blake3.clone()),
                     right_payload_blake3: Some(r.payload_blake3.clone()),
                 });
-                push_finding(findings, DivergenceFinding {
+                push_finding(&mut acc.findings, DivergenceFinding {
                     category: DivergenceCategory::TimestampLeak,
                     summary: format!(
                         "GNU ar member '{}' header metadata differs (mtime {} vs {}, uid:gid {}:{} vs {}:{}, mode {} vs {}) while payload is identical",
@@ -1054,8 +1169,8 @@ fn classify_ar_divergence(
                 });
             }
         }
-        if findings.is_empty() {
-            push_finding(findings, DivergenceFinding {
+        if acc.findings.is_empty() {
+            push_finding(&mut acc.findings, DivergenceFinding {
                 category: DivergenceCategory::TimestampLeak,
                 summary: "GNU ar archive payloads match in identical order; archive header padding/metadata differs"
                     .to_string(),
@@ -1086,7 +1201,7 @@ fn classify_ar_divergence(
             let right_idx = right_positions.get(&key).and_then(|indices| indices.get(*occurrence).copied());
             *occurrence = occurrence.saturating_add(1);
             if right_idx != Some(member.summary.index) {
-                ar_member_deltas.push(ArMemberDelta {
+                acc.ar_member_deltas.push(ArMemberDelta {
                     member_name: member.summary.name.clone(),
                     kind: ArDeltaKind::OrderOnly,
                     left_index: Some(member.summary.index),
@@ -1100,7 +1215,7 @@ fn classify_ar_divergence(
                 });
             }
         }
-        push_finding(findings, DivergenceFinding {
+        push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::ReaddirOrderLeak,
             summary: format!(
                 "GNU ar archive contains the exact same {} (member, payload) entries in a different order",
@@ -1123,7 +1238,9 @@ fn classify_ar_divergence(
     let mut has_structure_mismatch = false;
     let mut has_path_leak = false;
     let mut has_codegen_diff = false;
+    let mut has_debug_info_diff = false;
     let mut all_payload_diffs_are_build_id = true;
+    let mut all_payload_diffs_are_debug_or_build_id = true;
     let mut saw_payload_diff = false;
 
     for key in all_keys {
@@ -1131,7 +1248,7 @@ fn classify_ar_divergence(
             (Some(&left_m), Some(&right_m)) => {
                 if left_m.summary.payload_blake3 != right_m.summary.payload_blake3 {
                     saw_payload_diff = true;
-                    ar_member_deltas.push(ArMemberDelta {
+                    acc.ar_member_deltas.push(ArMemberDelta {
                         member_name: left_m.summary.name.clone(),
                         kind: ArDeltaKind::PayloadChanged,
                         left_index: Some(left_m.summary.index),
@@ -1149,18 +1266,23 @@ fn classify_ar_divergence(
                         left_m.payload,
                         right_m.payload,
                         options,
-                        findings,
-                        elf_section_deltas,
+                        acc,
                     );
                     match member_category {
                         DivergenceCategory::PathLeak => {
                             has_path_leak = true;
                             all_payload_diffs_are_build_id = false;
+                            all_payload_diffs_are_debug_or_build_id = false;
                         }
                         DivergenceCategory::BuildIdOrRandomnessLeak => {}
+                        DivergenceCategory::DebugInfoDivergence => {
+                            has_debug_info_diff = true;
+                            all_payload_diffs_are_build_id = false;
+                        }
                         _ => {
                             has_codegen_diff = true;
                             all_payload_diffs_are_build_id = false;
+                            all_payload_diffs_are_debug_or_build_id = false;
                         }
                     }
                 }
@@ -1168,7 +1290,8 @@ fn classify_ar_divergence(
             (Some(&left_m), None) => {
                 has_structure_mismatch = true;
                 all_payload_diffs_are_build_id = false;
-                ar_member_deltas.push(ArMemberDelta {
+                all_payload_diffs_are_debug_or_build_id = false;
+                acc.ar_member_deltas.push(ArMemberDelta {
                     member_name: left_m.summary.name.clone(),
                     kind: ArDeltaKind::LeftOnly,
                     left_index: Some(left_m.summary.index),
@@ -1180,7 +1303,7 @@ fn classify_ar_divergence(
                     left_payload_blake3: Some(left_m.summary.payload_blake3.clone()),
                     right_payload_blake3: None,
                 });
-                push_finding(findings, DivergenceFinding {
+                push_finding(&mut acc.findings, DivergenceFinding {
                     category: DivergenceCategory::SizeOrStructureMismatch,
                     summary: format!("GNU ar member '{}' exists only in left artifact", left_m.summary.name),
                     location: Some(left_m.summary.name.clone()),
@@ -1190,7 +1313,8 @@ fn classify_ar_divergence(
             (None, Some(&right_m)) => {
                 has_structure_mismatch = true;
                 all_payload_diffs_are_build_id = false;
-                ar_member_deltas.push(ArMemberDelta {
+                all_payload_diffs_are_debug_or_build_id = false;
+                acc.ar_member_deltas.push(ArMemberDelta {
                     member_name: right_m.summary.name.clone(),
                     kind: ArDeltaKind::RightOnly,
                     left_index: None,
@@ -1202,7 +1326,7 @@ fn classify_ar_divergence(
                     left_payload_blake3: None,
                     right_payload_blake3: Some(right_m.summary.payload_blake3.clone()),
                 });
-                push_finding(findings, DivergenceFinding {
+                push_finding(&mut acc.findings, DivergenceFinding {
                     category: DivergenceCategory::SizeOrStructureMismatch,
                     summary: format!("GNU ar member '{}' exists only in right artifact", right_m.summary.name),
                     location: Some(right_m.summary.name.clone()),
@@ -1217,6 +1341,12 @@ fn classify_ar_divergence(
         DivergenceCategory::PathLeak
     } else if saw_payload_diff && !has_structure_mismatch && all_payload_diffs_are_build_id {
         DivergenceCategory::BuildIdOrRandomnessLeak
+    } else if saw_payload_diff
+        && !has_structure_mismatch
+        && has_debug_info_diff
+        && all_payload_diffs_are_debug_or_build_id
+    {
+        DivergenceCategory::DebugInfoDivergence
     } else if has_codegen_diff {
         DivergenceCategory::CodegenNondeterminism
     } else {
@@ -1229,11 +1359,24 @@ fn classify_ar_member_payload_diff(
     left_payload: &[u8],
     right_payload: &[u8],
     options: &ReproDiffOptions<'_>,
-    findings: &mut Vec<DivergenceFinding>,
-    elf_section_deltas: &mut Vec<ElfSectionDelta>,
+    acc: &mut DiffAccumulator,
 ) -> DivergenceCategory {
+    if let (Some(left_elf), Some(right_elf)) =
+        (parse_elf64_le_internal(left_payload), parse_elf64_le_internal(right_payload))
+    {
+        return classify_elf_divergence(
+            left_payload,
+            right_payload,
+            &left_elf,
+            &right_elf,
+            options,
+            Some(member_name),
+            acc,
+        );
+    }
+
     if let Some(path_leak) = detect_path_leak_in_diff(left_payload, right_payload, options) {
-        push_finding(findings, DivergenceFinding {
+        push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::PathLeak,
             summary: format!(
                 "GNU ar member '{member_name}' embeds differing ambient/root path '{}'",
@@ -1245,28 +1388,8 @@ fn classify_ar_member_payload_diff(
         return DivergenceCategory::PathLeak;
     }
 
-    if let (Some(left_elf), Some(right_elf)) =
-        (parse_elf64_le_internal(left_payload), parse_elf64_le_internal(right_payload))
-    {
-        let mut nested_deltas = Vec::new();
-        let cat = classify_elf_divergence(
-            left_payload,
-            right_payload,
-            &left_elf,
-            &right_elf,
-            options,
-            findings,
-            &mut nested_deltas,
-        );
-        for mut delta in nested_deltas {
-            delta.section_name = format!("{member_name}:{}", delta.section_name);
-            elf_section_deltas.push(delta);
-        }
-        return cat;
-    }
-
     if let Some((offset, width)) = is_isolated_fixed_width_id_diff(left_payload, right_payload) {
-        push_finding(findings, DivergenceFinding {
+        push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::BuildIdOrRandomnessLeak,
             summary: format!(
                 "GNU ar member '{member_name}' differs only in an isolated {width}-byte fixed-width region at offset {offset}"
@@ -1277,7 +1400,7 @@ fn classify_ar_member_payload_diff(
         return DivergenceCategory::BuildIdOrRandomnessLeak;
     }
 
-    push_finding(findings, DivergenceFinding {
+    push_finding(&mut acc.findings, DivergenceFinding {
         category: DivergenceCategory::CodegenNondeterminism,
         summary: format!(
             "GNU ar member '{member_name}' payload differs ({} bytes vs {} bytes) without path, timestamp, or build-id explanation",
@@ -1303,15 +1426,242 @@ fn index_ar_members_by_name<'a>(
     indexed
 }
 
+#[derive(Default)]
+struct ElfDiffFlags {
+    path_leak_found: bool,
+    note_section_changed: bool,
+    dwarf_section_changed: bool,
+    non_note_non_dwarf_section_changed: bool,
+    structural_only_change: bool,
+}
+
+fn format_elf_section_label(member_prefix: Option<&str>, section_name: &str) -> String {
+    match member_prefix {
+        Some(prefix) => format!("{prefix}:{section_name}"),
+        None => section_name.to_string(),
+    }
+}
+
+fn is_elf_debug_str_section(name: &str) -> bool {
+    matches!(name, ".debug_str" | ".debug_line_str")
+}
+
+fn record_debug_str_leaks_in_diff(
+    left_data: &[u8],
+    right_data: &[u8],
+    options: &ReproDiffOptions<'_>,
+    acc: &mut DiffAccumulator,
+) {
+    let forbidden = collect_forbidden_literals(options);
+    let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+    let (left_leaks, _) = scan_with_patterns(left_data, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+    let (right_leaks, _) = scan_with_patterns(right_data, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+
+    let left_snippets: BTreeSet<String> = left_leaks.into_iter().map(|f| f.context_snippet).collect();
+    let right_snippets: BTreeSet<String> = right_leaks.into_iter().map(|f| f.context_snippet).collect();
+
+    for snippet in left_snippets.symmetric_difference(&right_snippets) {
+        if acc.debug_str_path_leaks.len() >= MAX_ENTROPY_FINDINGS {
+            break;
+        }
+        if !snippet.is_empty() {
+            acc.debug_str_path_leaks.insert(snippet.clone());
+        }
+    }
+}
+
+fn record_debug_str_leaks_in_single(data: &[u8], options: &ReproDiffOptions<'_>, acc: &mut DiffAccumulator) {
+    let forbidden = collect_forbidden_literals(options);
+    let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+    let (leaks, _) = scan_with_patterns(data, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+    for finding in leaks {
+        if acc.debug_str_path_leaks.len() >= MAX_ENTROPY_FINDINGS {
+            break;
+        }
+        if !finding.context_snippet.is_empty() {
+            acc.debug_str_path_leaks.insert(finding.context_snippet);
+        }
+    }
+}
+
+fn compare_shared_elf_section(
+    left_sec: &ParsedElfSection<'_>,
+    right_sec: &ParsedElfSection<'_>,
+    options: &ReproDiffOptions<'_>,
+    member_prefix: Option<&str>,
+    flags: &mut ElfDiffFlags,
+    acc: &mut DiffAccumulator,
+) {
+    let l = &left_sec.summary;
+    let r = &right_sec.summary;
+    if l.size_bytes == r.size_bytes && l.blake3 == r.blake3 {
+        return;
+    }
+    let label = format_elf_section_label(member_prefix, &l.name);
+    let kind = if l.size_bytes != r.size_bytes {
+        ElfSectionDeltaKind::SizeChanged
+    } else {
+        ElfSectionDeltaKind::ContentChanged
+    };
+    acc.elf_section_deltas.push(ElfSectionDelta {
+        section_name: label.clone(),
+        kind,
+        section_type: l.section_type,
+        left_size: Some(l.size_bytes),
+        right_size: Some(r.size_bytes),
+        left_blake3: Some(l.blake3.clone()),
+        right_blake3: Some(r.blake3.clone()),
+    });
+
+    let is_dwarf = is_elf_dwarf_section(&l.name);
+    if is_dwarf && acc.dwarf_sections_diverged.len() < MAX_ELF_SECTIONS {
+        acc.dwarf_sections_diverged.insert(label.clone());
+    }
+    if is_elf_debug_str_section(&l.name) {
+        record_debug_str_leaks_in_diff(left_sec.data, right_sec.data, options, acc);
+    }
+
+    if let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options) {
+        flags.path_leak_found = true;
+        let summary = if is_dwarf {
+            format!("ELF DWARF section '{}' embeds differing ambient/root path '{}'", label, path_leak.context_snippet)
+        } else {
+            format!("ELF section '{}' embeds differing ambient/root path '{}'", label, path_leak.context_snippet)
+        };
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::PathLeak,
+            summary,
+            location: Some(label),
+            byte_offset: Some(path_leak.byte_offset),
+        });
+    } else if is_elf_note_section(&l.name, l.section_type) && is_elf_note_section(&r.name, r.section_type) {
+        flags.note_section_changed = true;
+        let left_id = parse_gnu_build_id_note(left_sec.data);
+        let right_id = parse_gnu_build_id_note(right_sec.data);
+        let summary = match (left_id, right_id) {
+            (Some(lid), Some(rid)) => {
+                format!("ELF note section '{}' GNU build-id differs (left {} vs right {})", label, lid, rid)
+            }
+            (Some(lid), None) => format!("ELF note section '{}' GNU build-id present only in left ({})", label, lid),
+            (None, Some(rid)) => format!("ELF note section '{}' GNU build-id present only in right ({})", label, rid),
+            (None, None) => format!("ELF note section '{}' differs while build-id/note metadata is isolated", label),
+        };
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::BuildIdOrRandomnessLeak,
+            summary,
+            location: Some(label),
+            byte_offset: first_differing_offset(left_sec.data, right_sec.data),
+        });
+    } else if is_dwarf {
+        flags.dwarf_section_changed = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::DebugInfoDivergence,
+            summary: format!(
+                "ELF DWARF debug section '{}' differs ({} bytes vs {} bytes)",
+                label, l.size_bytes, r.size_bytes
+            ),
+            location: Some(label),
+            byte_offset: first_differing_offset(left_sec.data, right_sec.data),
+        });
+    } else {
+        flags.non_note_non_dwarf_section_changed = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::CodegenNondeterminism,
+            summary: format!("ELF section '{}' differs ({} bytes vs {} bytes)", label, l.size_bytes, r.size_bytes),
+            location: Some(label),
+            byte_offset: first_differing_offset(left_sec.data, right_sec.data),
+        });
+    }
+}
+
+fn record_one_sided_elf_section(
+    sec: &ParsedElfSection<'_>,
+    is_left: bool,
+    options: &ReproDiffOptions<'_>,
+    member_prefix: Option<&str>,
+    flags: &mut ElfDiffFlags,
+    acc: &mut DiffAccumulator,
+) {
+    let s = &sec.summary;
+    let label = format_elf_section_label(member_prefix, &s.name);
+    let side = if is_left { "left" } else { "right" };
+    let delta = if is_left {
+        ElfSectionDelta {
+            section_name: label.clone(),
+            kind: ElfSectionDeltaKind::LeftOnly,
+            section_type: s.section_type,
+            left_size: Some(s.size_bytes),
+            right_size: None,
+            left_blake3: Some(s.blake3.clone()),
+            right_blake3: None,
+        }
+    } else {
+        ElfSectionDelta {
+            section_name: label.clone(),
+            kind: ElfSectionDeltaKind::RightOnly,
+            section_type: s.section_type,
+            left_size: None,
+            right_size: Some(s.size_bytes),
+            left_blake3: None,
+            right_blake3: Some(s.blake3.clone()),
+        }
+    };
+    acc.elf_section_deltas.push(delta);
+
+    let is_dwarf = is_elf_dwarf_section(&s.name);
+    if is_dwarf && acc.dwarf_sections_diverged.len() < MAX_ELF_SECTIONS {
+        acc.dwarf_sections_diverged.insert(label.clone());
+    }
+    if is_elf_debug_str_section(&s.name) {
+        record_debug_str_leaks_in_single(sec.data, options, acc);
+    }
+
+    if let Some(leak) = detect_path_leak_in_single(sec.data, options) {
+        flags.path_leak_found = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::PathLeak,
+            summary: format!("{side}-only ELF section '{}' embeds ambient/root path '{}'", label, leak.context_snippet),
+            location: Some(label),
+            byte_offset: Some(leak.byte_offset),
+        });
+    } else if is_dwarf {
+        flags.dwarf_section_changed = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::DebugInfoDivergence,
+            summary: format!("ELF DWARF debug section '{}' exists only in {side} artifact", label),
+            location: Some(label),
+            byte_offset: None,
+        });
+    } else {
+        flags.structural_only_change = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::SizeOrStructureMismatch,
+            summary: format!("ELF section '{}' exists only in {side} artifact", label),
+            location: Some(label),
+            byte_offset: None,
+        });
+    }
+}
+
 fn classify_elf_divergence(
     left_raw: &[u8],
     right_raw: &[u8],
     left_sections: &[ParsedElfSection<'_>],
     right_sections: &[ParsedElfSection<'_>],
     options: &ReproDiffOptions<'_>,
-    findings: &mut Vec<DivergenceFinding>,
-    elf_section_deltas: &mut Vec<ElfSectionDelta>,
+    member_prefix: Option<&str>,
+    acc: &mut DiffAccumulator,
 ) -> DivergenceCategory {
+    let left_build_id = extract_build_id_from_elf_sections(left_sections);
+    let right_build_id = extract_build_id_from_elf_sections(right_sections);
+    let has_new_build_id = left_build_id.is_some() || right_build_id.is_some();
+    let should_record_build_id = (acc.left_build_id_hex.is_none() && acc.right_build_id_hex.is_none())
+        || (left_build_id != right_build_id && acc.left_build_id_hex == acc.right_build_id_hex);
+    if has_new_build_id && should_record_build_id {
+        acc.left_build_id_hex = left_build_id;
+        acc.right_build_id_hex = right_build_id;
+    }
+
     let left_map = index_elf_sections(left_sections);
     let right_map = index_elf_sections(right_sections);
     let mut all_keys = BTreeSet::new();
@@ -1319,145 +1669,43 @@ fn classify_elf_divergence(
         all_keys.insert(key.clone());
     }
 
-    let mut path_leak_found = false;
-    let mut non_note_section_changed = false;
-    let mut note_section_changed = false;
-    let mut structural_only_change = false;
+    let initial_deltas = acc.elf_section_deltas.len();
+    let mut flags = ElfDiffFlags::default();
 
     for key in all_keys {
         match (left_map.get(&key), right_map.get(&key)) {
             (Some(&left_sec), Some(&right_sec)) => {
-                let l = &left_sec.summary;
-                let r = &right_sec.summary;
-                if l.size_bytes == r.size_bytes && l.blake3 == r.blake3 {
-                    continue;
-                }
-                let kind = if l.size_bytes != r.size_bytes {
-                    ElfSectionDeltaKind::SizeChanged
-                } else {
-                    ElfSectionDeltaKind::ContentChanged
-                };
-                elf_section_deltas.push(ElfSectionDelta {
-                    section_name: l.name.clone(),
-                    kind,
-                    section_type: l.section_type,
-                    left_size: Some(l.size_bytes),
-                    right_size: Some(r.size_bytes),
-                    left_blake3: Some(l.blake3.clone()),
-                    right_blake3: Some(r.blake3.clone()),
-                });
-
-                if let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options) {
-                    path_leak_found = true;
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::PathLeak,
-                        summary: format!(
-                            "ELF section '{}' embeds differing ambient/root path '{}'",
-                            l.name, path_leak.context_snippet
-                        ),
-                        location: Some(l.name.clone()),
-                        byte_offset: Some(path_leak.byte_offset),
-                    });
-                } else if is_elf_note_section(&l.name, l.section_type) && is_elf_note_section(&r.name, r.section_type) {
-                    note_section_changed = true;
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::BuildIdOrRandomnessLeak,
-                        summary: format!(
-                            "ELF note section '{}' differs while build-id/note metadata is isolated",
-                            l.name
-                        ),
-                        location: Some(l.name.clone()),
-                        byte_offset: first_differing_offset(left_sec.data, right_sec.data),
-                    });
-                } else {
-                    non_note_section_changed = true;
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::CodegenNondeterminism,
-                        summary: format!(
-                            "ELF section '{}' differs ({} bytes vs {} bytes)",
-                            l.name, l.size_bytes, r.size_bytes
-                        ),
-                        location: Some(l.name.clone()),
-                        byte_offset: first_differing_offset(left_sec.data, right_sec.data),
-                    });
-                }
+                compare_shared_elf_section(left_sec, right_sec, options, member_prefix, &mut flags, acc);
             }
             (Some(&left_sec), None) => {
-                let l = &left_sec.summary;
-                structural_only_change = true;
-                elf_section_deltas.push(ElfSectionDelta {
-                    section_name: l.name.clone(),
-                    kind: ElfSectionDeltaKind::LeftOnly,
-                    section_type: l.section_type,
-                    left_size: Some(l.size_bytes),
-                    right_size: None,
-                    left_blake3: Some(l.blake3.clone()),
-                    right_blake3: None,
-                });
-                if let Some(leak) = detect_path_leak_in_single(left_sec.data, options) {
-                    path_leak_found = true;
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::PathLeak,
-                        summary: format!(
-                            "left-only ELF section '{}' embeds ambient/root path '{}'",
-                            l.name, leak.context_snippet
-                        ),
-                        location: Some(l.name.clone()),
-                        byte_offset: Some(leak.byte_offset),
-                    });
-                } else {
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::SizeOrStructureMismatch,
-                        summary: format!("ELF section '{}' exists only in left artifact", l.name),
-                        location: Some(l.name.clone()),
-                        byte_offset: None,
-                    });
-                }
+                record_one_sided_elf_section(left_sec, true, options, member_prefix, &mut flags, acc);
             }
             (None, Some(&right_sec)) => {
-                let r = &right_sec.summary;
-                structural_only_change = true;
-                elf_section_deltas.push(ElfSectionDelta {
-                    section_name: r.name.clone(),
-                    kind: ElfSectionDeltaKind::RightOnly,
-                    section_type: r.section_type,
-                    left_size: None,
-                    right_size: Some(r.size_bytes),
-                    left_blake3: None,
-                    right_blake3: Some(r.blake3.clone()),
-                });
-                if let Some(leak) = detect_path_leak_in_single(right_sec.data, options) {
-                    path_leak_found = true;
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::PathLeak,
-                        summary: format!(
-                            "right-only ELF section '{}' embeds ambient/root path '{}'",
-                            r.name, leak.context_snippet
-                        ),
-                        location: Some(r.name.clone()),
-                        byte_offset: Some(leak.byte_offset),
-                    });
-                } else {
-                    push_finding(findings, DivergenceFinding {
-                        category: DivergenceCategory::SizeOrStructureMismatch,
-                        summary: format!("ELF section '{}' exists only in right artifact", r.name),
-                        location: Some(r.name.clone()),
-                        byte_offset: None,
-                    });
-                }
+                record_one_sided_elf_section(right_sec, false, options, member_prefix, &mut flags, acc);
             }
             (None, None) => {}
         }
     }
 
-    if elf_section_deltas.is_empty() {
-        return classify_raw_divergence(left_raw, right_raw, options, Some("elf-header-or-padding"), findings);
+    if acc.elf_section_deltas.len() == initial_deltas {
+        let loc = match member_prefix {
+            Some(prefix) => format!("{prefix}:elf-header-or-padding"),
+            None => "elf-header-or-padding".to_string(),
+        };
+        return classify_raw_divergence(left_raw, right_raw, options, Some(&loc), &mut acc.findings);
     }
-    if path_leak_found {
+    if flags.path_leak_found {
         DivergenceCategory::PathLeak
-    } else if note_section_changed && !non_note_section_changed && !structural_only_change {
+    } else if flags.dwarf_section_changed && !flags.non_note_non_dwarf_section_changed && !flags.structural_only_change
+    {
+        DivergenceCategory::DebugInfoDivergence
+    } else if flags.note_section_changed
+        && !flags.dwarf_section_changed
+        && !flags.non_note_non_dwarf_section_changed
+        && !flags.structural_only_change
+    {
         DivergenceCategory::BuildIdOrRandomnessLeak
-    } else if non_note_section_changed {
+    } else if flags.non_note_non_dwarf_section_changed {
         DivergenceCategory::CodegenNondeterminism
     } else {
         DivergenceCategory::SizeOrStructureMismatch
@@ -2165,6 +2413,7 @@ mod tests {
             canonical_sandbox_enforced: true,
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: true,
+            canonicalize_archives_enabled: true,
             allow_entropy_leaks: false,
             elapsed_a_ms: 42,
             elapsed_b_ms: 45,
@@ -2175,6 +2424,7 @@ mod tests {
         assert!(report.canonical_sandbox_enforced);
         assert!(report.canonical_remap_enabled);
         assert!(report.canonicalize_ar_enabled);
+        assert!(report.canonicalize_archives_enabled);
         assert_eq!(report.artifact_a_blake3, report.artifact_b_blake3);
         assert!(report.diff_report.identical);
         assert_eq!(report.diff_report.primary_category, DivergenceCategory::Identical);
@@ -2187,6 +2437,7 @@ mod tests {
         assert!(encoded.contains("\"reproducible-bit-for-bit\""));
         assert!(encoded.contains("\"mantle.rust-cache.perturb-check.v1\""));
         assert!(encoded.contains("\"canonicalize_ar_enabled\":true"));
+        assert!(encoded.contains("\"canonicalize_archives_enabled\":true"));
         let decoded: PerturbCheckReport = serde_json::from_str(&encoded).expect("deserialize perturb-check report");
         assert_eq!(decoded, report);
     }
@@ -2223,6 +2474,7 @@ mod tests {
             canonical_sandbox_enforced: true,
             canonical_remap_enabled: false,
             canonicalize_ar_enabled: false,
+            canonicalize_archives_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 10,
             elapsed_b_ms: 11,
@@ -2262,6 +2514,7 @@ mod tests {
             canonical_sandbox_enforced: false,
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
+            canonicalize_archives_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 12,
             elapsed_b_ms: 13,
@@ -2297,6 +2550,7 @@ mod tests {
             canonical_sandbox_enforced: true,
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
+            canonicalize_archives_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 14,
             elapsed_b_ms: 15,
@@ -2321,6 +2575,7 @@ mod tests {
             canonical_sandbox_enforced: true,
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
+            canonicalize_archives_enabled: false,
             allow_entropy_leaks: false,
             elapsed_a_ms: 5,
             elapsed_b_ms: 6,
@@ -2345,6 +2600,7 @@ mod tests {
             canonical_sandbox_enforced: true,
             canonical_remap_enabled: true,
             canonicalize_ar_enabled: false,
+            canonicalize_archives_enabled: false,
             allow_entropy_leaks: true,
             elapsed_a_ms: 5,
             elapsed_b_ms: 6,
@@ -2352,5 +2608,209 @@ mod tests {
         assert_eq!(allowed.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
         assert_eq!(allowed.entropy_leaks_a.len(), 1);
         assert_eq!(allowed.entropy_leaks_b.len(), 1);
+    }
+
+    fn build_elf_note(name: &[u8], note_type: u32, desc: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&u32::try_from(name.len()).expect("namesz fits u32").to_le_bytes());
+        out.extend_from_slice(&u32::try_from(desc.len()).expect("descsz fits u32").to_le_bytes());
+        out.extend_from_slice(&note_type.to_le_bytes());
+        out.extend_from_slice(name);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(desc);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn elf64_gnu_build_id_nhdr_extraction_and_mismatch_reporting() {
+        let desc_left: [u8; 20] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0,
+            0xb0, 0xc0,
+        ];
+        let desc_right: [u8; 20] = [
+            0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33,
+            0x44, 0x55,
+        ];
+        let expected_left_hex = "0123456789abcdef102030405060708090a0b0c0";
+        let expected_right_hex = "fedcba9876543210aabbccddeeff001122334455";
+
+        // Include a preceding non-build-id note to verify 4-byte alignment traversal across multiple notes.
+        let mut note_left = build_elf_note(b"ABI\0", 1, &[0x01, 0x02, 0x03]);
+        note_left.extend_from_slice(&build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &desc_left));
+        let note_right = build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &desc_right);
+
+        assert_eq!(parse_gnu_build_id_note(&note_left).as_deref(), Some(expected_left_hex));
+        assert_eq!(parse_gnu_build_id_note(&note_right).as_deref(), Some(expected_right_hex));
+        // Malformed / wrong-type / truncated notes fail safely to None.
+        assert_eq!(parse_gnu_build_id_note(b"short"), None);
+        assert_eq!(parse_gnu_build_id_note(&build_elf_note(b"GNU\0", 1, &desc_left)), None);
+        assert_eq!(parse_gnu_build_id_note(&build_elf_note(b"FOO\0", NT_GNU_BUILD_ID, &desc_left)), None);
+
+        let left_elf = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0x90, 0xc3, 0x00],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &note_left,
+            },
+        ]);
+        let right_elf = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0x90, 0xc3, 0x00],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &note_right,
+            },
+        ]);
+
+        assert_eq!(extract_elf64_le_build_id_hex(&left_elf).as_deref(), Some(expected_left_hex));
+        assert_eq!(extract_elf64_le_build_id_hex(&right_elf).as_deref(), Some(expected_right_hex));
+
+        // Identical ELFs still surface matching build-IDs.
+        let same_report = classify_artifact_divergence(&left_elf, &left_elf, &ReproDiffOptions::default());
+        assert!(same_report.identical);
+        assert_eq!(same_report.left_build_id_hex.as_deref(), Some(expected_left_hex));
+        assert_eq!(same_report.right_build_id_hex.as_deref(), Some(expected_left_hex));
+
+        // Differing ELFs report exact build-ID hex strings and classify as BuildIdOrRandomnessLeak.
+        let diff_report = classify_artifact_divergence(&left_elf, &right_elf, &ReproDiffOptions::default());
+        assert!(!diff_report.identical);
+        assert_eq!(diff_report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+        assert_eq!(diff_report.left_build_id_hex.as_deref(), Some(expected_left_hex));
+        assert_eq!(diff_report.right_build_id_hex.as_deref(), Some(expected_right_hex));
+        assert!(diff_report.dwarf_sections_diverged.is_empty());
+        assert!(
+            diff_report
+                .findings
+                .iter()
+                .any(|f| { f.summary.contains(expected_left_hex) && f.summary.contains(expected_right_hex) })
+        );
+
+        let encoded = serde_json::to_string(&diff_report).expect("serialize elf build-id diff");
+        let decoded: ReproDiffReport = serde_json::from_str(&encoded).expect("deserialize elf build-id diff");
+        assert_eq!(decoded, diff_report);
+    }
+
+    #[test]
+    fn elf64_pure_dwarf_section_divergence_classifies_as_debug_info_divergence() {
+        let note_left = build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &[0xaa; 16]);
+        let note_right = build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &[0xbb; 16]);
+
+        let left_elf = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x48, 0x89, 0xe5, 0xc3],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &note_left,
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"/build/work/src/lib.rs\0rustc-unit-alpha\0",
+            },
+            TestElfSection {
+                name: ".debug_line",
+                sh_type: 1,
+                data: &[0x01, 0x02, 0x03, 0x04],
+            },
+        ]);
+        let right_elf = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x48, 0x89, 0xe5, 0xc3],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &note_right,
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"/build/work/src/lib.rs\0rustc-unit-omega\0",
+            },
+            TestElfSection {
+                name: ".debug_line",
+                sh_type: 1,
+                data: &[0x01, 0x02, 0x03, 0x09],
+            },
+        ]);
+
+        let report = classify_artifact_divergence(&left_elf, &right_elf, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::DebugInfoDivergence);
+        assert_eq!(report.primary_category.as_str(), "debug-info-divergence");
+        assert_eq!(report.dwarf_sections_diverged, vec![".debug_line", ".debug_str"]);
+        assert!(report.debug_str_path_leaks.is_empty());
+        assert_eq!(report.left_build_id_hex.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(report.right_build_id_hex.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert!(report.findings.iter().any(|f| {
+            f.category == DivergenceCategory::DebugInfoDivergence && f.location.as_deref() == Some(".debug_str")
+        }));
+    }
+
+    #[test]
+    fn elf64_debug_str_host_path_leak_surfaces_dwarf_section_and_leaked_paths() {
+        let left_elf = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"cu0\0/home/alice/project/src/lib.rs\0",
+            },
+        ]);
+        let right_elf = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"cu0\0/home/bob/project/src/lib.rs\0",
+            },
+        ]);
+
+        let report = classify_artifact_divergence(&left_elf, &right_elf, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::PathLeak);
+        assert_eq!(report.dwarf_sections_diverged, vec![".debug_str"]);
+        assert_eq!(report.debug_str_path_leaks, vec!["/home/alice/project/src/lib.rs", "/home/bob/project/src/lib.rs"]);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.category == DivergenceCategory::PathLeak && f.location.as_deref() == Some(".debug_str") })
+        );
+
+        let encoded = serde_json::to_string(&report).expect("serialize dwarf path leak diff");
+        assert!(encoded.contains("\"dwarf_sections_diverged\":[\".debug_str\"]"));
+        assert!(encoded.contains("\"/home/alice/project/src/lib.rs\""));
+        assert!(encoded.contains("\"/home/bob/project/src/lib.rs\""));
+        let decoded: ReproDiffReport = serde_json::from_str(&encoded).expect("deserialize dwarf path leak diff");
+        assert_eq!(decoded, report);
     }
 }

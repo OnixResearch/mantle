@@ -34,6 +34,9 @@ use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeReport;
 use crunch_rust_cache_core::canonical_ar::canonicalize_ar_archive;
+use crunch_rust_cache_core::canonical_archive::ArchiveCanonicalizeReport;
+use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_archive;
+use crunch_rust_cache_core::canonical_archive::canonicalize_known_archive;
 use crunch_rust_cache_core::canonical_gzip::GzipCanonicalizeReport;
 use crunch_rust_cache_core::canonical_gzip::canonicalize_gzip_stream;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
@@ -110,6 +113,7 @@ pub enum QuorumCommand {
     CanonicalizeTar(CanonicalizeTarArgs),
     CanonicalizeZip(CanonicalizeZipArgs),
     CanonicalizeGz(CanonicalizeGzArgs),
+    CanonicalizeAuto(CanonicalizeAutoArgs),
 }
 
 /// Arguments for `mantle-rust-cache-quorum canonicalize-ar`.
@@ -141,6 +145,13 @@ pub struct CanonicalizeGzArgs {
     pub output: PathBuf,
 }
 
+/// Arguments for `mantle-rust-cache-quorum canonicalize-auto`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalizeAutoArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
 /// Arguments for `mantle-rust-cache-quorum perturb-check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerturbCheckArgs {
@@ -150,6 +161,7 @@ pub struct PerturbCheckArgs {
     pub bwrap: Option<PathBuf>,
     pub canonical_remap: bool,
     pub canonicalize_ar: bool,
+    pub canonicalize_archives: bool,
     pub no_canonical_sandbox: bool,
     pub allow_entropy_leaks: bool,
     pub compiler_args: Vec<String>,
@@ -323,6 +335,7 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "canonicalize-tar" => parse_canonicalize_tar_args(tail).map(QuorumCommand::CanonicalizeTar),
         "canonicalize-zip" => parse_canonicalize_zip_args(tail).map(QuorumCommand::CanonicalizeZip),
         "canonicalize-gz" => parse_canonicalize_gz_args(tail).map(QuorumCommand::CanonicalizeGz),
+        "canonicalize-auto" => parse_canonicalize_auto_args(tail).map(QuorumCommand::CanonicalizeAuto),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -429,6 +442,10 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
         QuorumCommand::CanonicalizeGz(args) => match run_canonicalize_gz(&args) {
+            Ok(report) => serialize_ok_json(&report),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::CanonicalizeAuto(args) => match run_canonicalize_auto(&args) {
             Ok(report) => serialize_ok_json(&report),
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
@@ -792,6 +809,31 @@ pub fn run_canonicalize_gz(args: &CanonicalizeGzArgs) -> Result<GzipCanonicalize
     Ok(report)
 }
 
+/// Read an archive (`--input`) via bounded non-symlink I/O, auto-detect its
+/// container format (`ar`, `ustar`, `zip`, or `gzip`), canonicalize it via
+/// [`canonicalize_known_archive`], and atomically persist the canonical output
+/// to `--output` without clobbering existing files or symlinks.
+///
+/// Fails closed on unrecognized formats or corrupt/hostile archives.
+pub fn run_canonicalize_auto(args: &CanonicalizeAutoArgs) -> Result<ArchiveCanonicalizeReport, Error> {
+    let parent = prepare_noclobber_output(&args.output, "canonicalize-auto-output")?;
+    let input_bytes = read_artifact_bounded(&args.input)?;
+    let (canonical_bytes, report) = canonicalize_known_archive(&input_bytes, ArCanonicalizeOptions {
+        sort_regular_members: true,
+    })
+    .map_err(|error| Error::Core(error.to_string()))?;
+
+    persist_artifact_atomic_noclobber(
+        parent,
+        &args.output,
+        &canonical_bytes,
+        ".canonical-auto-",
+        "canonical-auto",
+        "canonicalize-auto-output-path",
+    )?;
+    Ok(report)
+}
+
 fn prepare_noclobber_output<'a>(output: &'a Path, prefix: &str) -> Result<&'a Path, Error> {
     if output.as_os_str().is_empty() {
         return Err(Error::Policy(format!("{prefix}-path-empty")));
@@ -931,6 +973,17 @@ pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, 
         let (canon_b, _) = canonicalize_ar_archive(&outcome_b.artifact_bytes, options)
             .map_err(|error| Error::Core(format!("perturb-check-canonicalize-ar-b:{error}")))?;
         (canon_a, canon_b)
+    } else if args.canonicalize_archives {
+        let options = ArCanonicalizeOptions {
+            sort_regular_members: true,
+        };
+        let canon_a = canonicalize_if_known_archive(&outcome_a.artifact_bytes, options)
+            .map_err(|error| Error::Core(format!("perturb-check-canonicalize-archive-a:{error}")))?
+            .map_or(outcome_a.artifact_bytes, |(bytes, _)| bytes);
+        let canon_b = canonicalize_if_known_archive(&outcome_b.artifact_bytes, options)
+            .map_err(|error| Error::Core(format!("perturb-check-canonicalize-archive-b:{error}")))?
+            .map_or(outcome_b.artifact_bytes, |(bytes, _)| bytes);
+        (canon_a, canon_b)
     } else {
         (outcome_a.artifact_bytes, outcome_b.artifact_bytes)
     };
@@ -957,6 +1010,7 @@ pub fn run_perturb_check(args: &PerturbCheckArgs) -> Result<PerturbCheckReport, 
         canonical_sandbox_enforced,
         canonical_remap_enabled: args.canonical_remap,
         canonicalize_ar_enabled: args.canonicalize_ar,
+        canonicalize_archives_enabled: args.canonicalize_archives,
         allow_entropy_leaks: args.allow_entropy_leaks,
         elapsed_a_ms: outcome_a.elapsed_ms,
         elapsed_b_ms: outcome_b.elapsed_ms,
@@ -1733,6 +1787,7 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
     let mut value_flags = BTreeMap::<String, String>::new();
     let mut canonical_remap = false;
     let mut canonicalize_ar = false;
+    let mut canonicalize_archives = false;
     let mut no_canonical_sandbox = false;
     let mut allow_entropy_leaks = false;
 
@@ -1766,6 +1821,13 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
                 canonicalize_ar = true;
                 index = index.saturating_add(1);
             }
+            "--canonicalize-archives" => {
+                if canonicalize_archives {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                canonicalize_archives = true;
+                index = index.saturating_add(1);
+            }
             "--no-canonical-sandbox" => {
                 if no_canonical_sandbox {
                     return Err(format!("duplicate-option:{flag}:{}", usage()));
@@ -1794,6 +1856,7 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
         bwrap: value_flags.get("--bwrap").map(PathBuf::from),
         canonical_remap,
         canonicalize_ar,
+        canonicalize_archives,
         no_canonical_sandbox,
         allow_entropy_leaks,
         compiler_args,
@@ -1860,6 +1923,14 @@ fn parse_canonicalize_gz_args(arguments: &[String]) -> Result<CanonicalizeGzArgs
     })
 }
 
+fn parse_canonicalize_auto_args(arguments: &[String]) -> Result<CanonicalizeAutoArgs, String> {
+    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
+    Ok(CanonicalizeAutoArgs {
+        input: PathBuf::from(required_flag(&flags, "--input")?),
+        output: PathBuf::from(required_flag(&flags, "--output")?),
+    })
+}
+
 /// Canonical CLI usage string.
 #[must_use]
 pub fn usage() -> String {
@@ -1871,11 +1942,12 @@ pub fn usage() -> String {
      diff --left PATH --right PATH [--left-root STR] [--right-root STR] [--forbidden STR]... | \
      repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]... | \
      remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH] | \
-     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--canonicalize-ar] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...> | \
+     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--canonicalize-ar] [--canonicalize-archives] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...> | \
      canonicalize-ar --input PATH --output PATH [--sort-members] | \
      canonicalize-tar --input PATH --output PATH | \
      canonicalize-zip --input PATH --output PATH | \
-     canonicalize-gz --input PATH --output PATH"
+     canonicalize-gz --input PATH --output PATH | \
+     canonicalize-auto --input PATH --output PATH"
         .to_string()
 }
 
@@ -1950,6 +2022,7 @@ mod tests {
                 bwrap: Some(PathBuf::from("/nix/store/y/bin/bwrap")),
                 canonical_remap: true,
                 canonicalize_ar: true,
+                canonicalize_archives: false,
                 no_canonical_sandbox: false,
                 allow_entropy_leaks: false,
                 compiler_args: vec![
@@ -2162,6 +2235,81 @@ mod tests {
                 "canonicalize-gz".to_string(),
                 "--output".to_string(),
                 "/tmp/a.gz".to_string()
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_canonicalize_auto_and_perturb_check_canonicalize_archives_args() {
+        let auto_parsed = parse_args(&[
+            "canonicalize-auto".to_string(),
+            "--input".to_string(),
+            "/tmp/artifact.bin".to_string(),
+            "--output".to_string(),
+            "/tmp/canonical.bin".to_string(),
+        ])
+        .expect("valid canonicalize-auto args");
+        assert_eq!(
+            auto_parsed,
+            QuorumCommand::CanonicalizeAuto(CanonicalizeAutoArgs {
+                input: PathBuf::from("/tmp/artifact.bin"),
+                output: PathBuf::from("/tmp/canonical.bin"),
+            })
+        );
+        assert!(parse_args(&["canonicalize-auto".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "canonicalize-auto".to_string(),
+                "--input".to_string(),
+                "/tmp/a".to_string(),
+            ])
+            .is_err()
+        );
+
+        let perturb = parse_args(&[
+            "perturb-check".to_string(),
+            "--source-dir".to_string(),
+            "/tmp/src".to_string(),
+            "--compiler".to_string(),
+            "/bin/rustc".to_string(),
+            "--output-name".to_string(),
+            "libdemo.rlib".to_string(),
+            "--canonicalize-archives".to_string(),
+            "--".to_string(),
+            "{SRC}/lib.rs".to_string(),
+        ])
+        .expect("valid perturb-check --canonicalize-archives args");
+        assert_eq!(
+            perturb,
+            QuorumCommand::PerturbCheck(PerturbCheckArgs {
+                source_dir: PathBuf::from("/tmp/src"),
+                compiler: PathBuf::from("/bin/rustc"),
+                output_name: "libdemo.rlib".to_string(),
+                bwrap: None,
+                canonical_remap: false,
+                canonicalize_ar: false,
+                canonicalize_archives: true,
+                no_canonical_sandbox: false,
+                allow_entropy_leaks: false,
+                compiler_args: vec!["{SRC}/lib.rs".to_string()],
+            })
+        );
+
+        // Duplicate --canonicalize-archives must fail.
+        assert!(
+            parse_args(&[
+                "perturb-check".to_string(),
+                "--source-dir".to_string(),
+                "/tmp/src".to_string(),
+                "--compiler".to_string(),
+                "/bin/rustc".to_string(),
+                "--output-name".to_string(),
+                "libdemo.rlib".to_string(),
+                "--canonicalize-archives".to_string(),
+                "--canonicalize-archives".to_string(),
+                "--".to_string(),
+                "{SRC}/lib.rs".to_string(),
             ])
             .is_err()
         );

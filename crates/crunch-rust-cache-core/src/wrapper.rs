@@ -304,6 +304,18 @@ pub struct WrapperDaemonPolicy {
     pub entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy,
     #[serde(default, skip_serializing_if = "is_false")]
     pub canonicalize_ar_outputs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canonicalize_archive_outputs: bool,
+}
+
+impl WrapperDaemonPolicy {
+    /// Returns `true` when automatic post-compile archive canonicalization is
+    /// enabled via either the unified `canonicalize_archive_outputs` flag or
+    /// the backward-compatible `canonicalize_ar_outputs` flag.
+    #[must_use]
+    pub const fn auto_archive_canonicalization_enabled(&self) -> bool {
+        self.canonicalize_archive_outputs || self.canonicalize_ar_outputs
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1489,6 +1501,7 @@ mod tests {
             canonical_remap_enabled: false,
             entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled,
             canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         policy
@@ -1502,11 +1515,14 @@ mod tests {
         assert!(!object.contains_key("canonical_remap_enabled"));
         assert!(!object.contains_key("entropy_gate_policy"));
         assert!(!object.contains_key("canonicalize_ar_outputs"));
+        assert!(!object.contains_key("canonicalize_archive_outputs"));
         let decoded: WrapperDaemonPolicy = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, baseline);
         assert!(!decoded.canonical_remap_enabled);
         assert_eq!(decoded.entropy_gate_policy, crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled);
         assert!(!decoded.canonicalize_ar_outputs);
+        assert!(!decoded.canonicalize_archive_outputs);
+        assert!(!decoded.auto_archive_canonicalization_enabled());
     }
 
     fn valid_facts() -> CurrentManifestFacts {

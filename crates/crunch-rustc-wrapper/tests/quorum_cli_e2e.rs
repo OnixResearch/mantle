@@ -11,7 +11,11 @@ use crunch_rust_cache::quorum::QuorumPromotionPolicy;
 use crunch_rust_cache::quorum::QuorumPromotionReceipt;
 use crunch_rust_cache::quorum::TrustedBuilderKey;
 use crunch_rust_cache_core::AR_CANONICALIZE_REPORT_SCHEMA;
+use crunch_rust_cache_core::ARCHIVE_CANONICALIZE_SCHEMA_V1;
 use crunch_rust_cache_core::ArCanonicalizeReport;
+use crunch_rust_cache_core::ArchiveCanonicalizeDetail;
+use crunch_rust_cache_core::ArchiveCanonicalizeReport;
+use crunch_rust_cache_core::ArchiveFormat;
 use crunch_rust_cache_core::GZIP_CANONICALIZE_SCHEMA_V1;
 use crunch_rust_cache_core::GzipCanonicalizeReport;
 use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
@@ -2725,4 +2729,541 @@ fn end_to_end_canonicalize_gz_eliminates_header_entropy_and_preserves_gzip_compa
 
     let bad_usage = run_quorum(&["canonicalize-gz", "--input", gz_a.to_str().expect("utf8")]);
     assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_canonicalize_auto_normalizes_all_four_archive_formats_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. GNU ar pair (different mtime/uid/gid and member order).
+    let ar_a_path = dir.path().join("auto_a.a");
+    let ar_b_path = dir.path().join("auto_b.a");
+    fs::write(
+        &ar_a_path,
+        synthetic_ar(&[
+            ("beta.o", 1_700_000_001, 1000, 1000, b"beta-payload"),
+            ("alpha.o", 1_700_000_002, 1000, 1000, b"alpha-payload"),
+        ]),
+    )
+    .expect("write ar_a");
+    fs::write(
+        &ar_b_path,
+        synthetic_ar(&[
+            ("alpha.o", 1_850_000_001, 0, 0, b"alpha-payload"),
+            ("beta.o", 1_850_000_002, 0, 0, b"beta-payload"),
+        ]),
+    )
+    .expect("write ar_b");
+
+    let ar_canon_a = dir.path().join("auto_a_canon.a");
+    let ar_canon_b = dir.path().join("auto_b_canon.a");
+    let ar_out_a = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        ar_a_path.to_str().expect("utf8"),
+        "--output",
+        ar_canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(ar_out_a.status.success(), "auto ar a stderr={}", String::from_utf8_lossy(&ar_out_a.stderr));
+    let ar_rep_a: ArchiveCanonicalizeReport = serde_json::from_slice(&ar_out_a.stdout).expect("parse auto ar a");
+    assert_eq!(ar_rep_a.schema, ARCHIVE_CANONICALIZE_SCHEMA_V1);
+    assert_eq!(ar_rep_a.format, ArchiveFormat::Ar);
+    assert!(ar_rep_a.changed);
+    assert!(matches!(ar_rep_a.detail, ArchiveCanonicalizeDetail::Ar(_)));
+
+    let ar_out_b = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        ar_b_path.to_str().expect("utf8"),
+        "--output",
+        ar_canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(ar_out_b.status.success(), "auto ar b stderr={}", String::from_utf8_lossy(&ar_out_b.stderr));
+    let ar_rep_b: ArchiveCanonicalizeReport = serde_json::from_slice(&ar_out_b.stdout).expect("parse auto ar b");
+    assert_eq!(ar_rep_a.output_blake3, ar_rep_b.output_blake3);
+    assert_eq!(fs::read(&ar_canon_a).expect("read ar a"), fs::read(&ar_canon_b).expect("read ar b"));
+
+    // 2. USTAR tar pair.
+    let tar_a_path = dir.path().join("auto_a.tar");
+    let tar_b_path = dir.path().join("auto_b.tar");
+    fs::write(
+        &tar_a_path,
+        synthetic_ustar_archive(&[
+            synthetic_ustar_entry(SyntheticUstarSpec {
+                name: "b.txt",
+                mode: 0o600,
+                uid: 1000,
+                gid: 1000,
+                mtime: 1_700_000_001,
+                typeflag: b'0',
+                linkname: "",
+                uname: "alice",
+                gname: "staff",
+                payload: b"bbb",
+            }),
+            synthetic_ustar_entry(SyntheticUstarSpec {
+                name: "a.txt",
+                mode: 0o640,
+                uid: 1000,
+                gid: 1000,
+                mtime: 1_700_000_002,
+                typeflag: b'0',
+                linkname: "",
+                uname: "alice",
+                gname: "staff",
+                payload: b"aaa",
+            }),
+        ]),
+    )
+    .expect("write tar_a");
+    fs::write(
+        &tar_b_path,
+        synthetic_ustar_archive(&[
+            synthetic_ustar_entry(SyntheticUstarSpec {
+                name: "a.txt",
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1_900_000_001,
+                typeflag: b'0',
+                linkname: "",
+                uname: "root",
+                gname: "root",
+                payload: b"aaa",
+            }),
+            synthetic_ustar_entry(SyntheticUstarSpec {
+                name: "b.txt",
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1_900_000_002,
+                typeflag: b'0',
+                linkname: "",
+                uname: "root",
+                gname: "root",
+                payload: b"bbb",
+            }),
+        ]),
+    )
+    .expect("write tar_b");
+
+    let tar_canon_a = dir.path().join("auto_a_canon.tar");
+    let tar_canon_b = dir.path().join("auto_b_canon.tar");
+    let tar_out_a = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        tar_a_path.to_str().expect("utf8"),
+        "--output",
+        tar_canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(tar_out_a.status.success(), "auto tar a stderr={}", String::from_utf8_lossy(&tar_out_a.stderr));
+    let tar_rep_a: ArchiveCanonicalizeReport = serde_json::from_slice(&tar_out_a.stdout).expect("parse auto tar a");
+    assert_eq!(tar_rep_a.format, ArchiveFormat::UstarTar);
+    assert!(tar_rep_a.changed);
+    assert!(matches!(tar_rep_a.detail, ArchiveCanonicalizeDetail::UstarTar(_)));
+
+    let tar_out_b = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        tar_b_path.to_str().expect("utf8"),
+        "--output",
+        tar_canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(tar_out_b.status.success());
+    let tar_rep_b: ArchiveCanonicalizeReport = serde_json::from_slice(&tar_out_b.stdout).expect("parse auto tar b");
+    assert_eq!(tar_rep_a.output_blake3, tar_rep_b.output_blake3);
+
+    // 3. ZIP pair.
+    let zip_a_path = dir.path().join("auto_a.zip");
+    let zip_b_path = dir.path().join("auto_b.zip");
+    fs::write(
+        &zip_a_path,
+        synthetic_zip_archive(
+            &[SyntheticZipSpec {
+                name: "pkg/lib.rs",
+                flags: 0,
+                dos_time: 0x1234,
+                dos_date: 0x5521,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"host-a",
+                external_attrs: 0o10_0600_u32 << 16,
+                payload: b"pub fn z() {}\n",
+            }],
+            b"comment-a",
+        ),
+    )
+    .expect("write zip_a");
+    fs::write(
+        &zip_b_path,
+        synthetic_zip_archive(
+            &[SyntheticZipSpec {
+                name: "pkg/lib.rs",
+                flags: 0,
+                dos_time: 0x5678,
+                dos_date: 0x5921,
+                local_extra: &[],
+                cd_extra: &[],
+                comment: b"host-b",
+                external_attrs: 0o10_0644_u32 << 16,
+                payload: b"pub fn z() {}\n",
+            }],
+            b"",
+        ),
+    )
+    .expect("write zip_b");
+
+    let zip_canon_a = dir.path().join("auto_a_canon.zip");
+    let zip_canon_b = dir.path().join("auto_b_canon.zip");
+    let zip_out_a = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        zip_a_path.to_str().expect("utf8"),
+        "--output",
+        zip_canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(zip_out_a.status.success(), "auto zip a stderr={}", String::from_utf8_lossy(&zip_out_a.stderr));
+    let zip_rep_a: ArchiveCanonicalizeReport = serde_json::from_slice(&zip_out_a.stdout).expect("parse auto zip a");
+    assert_eq!(zip_rep_a.format, ArchiveFormat::Zip);
+    assert!(zip_rep_a.changed);
+    assert!(matches!(zip_rep_a.detail, ArchiveCanonicalizeDetail::Zip(_)));
+
+    let zip_out_b = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        zip_b_path.to_str().expect("utf8"),
+        "--output",
+        zip_canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(zip_out_b.status.success());
+    let zip_rep_b: ArchiveCanonicalizeReport = serde_json::from_slice(&zip_out_b.stdout).expect("parse auto zip b");
+    assert_eq!(zip_rep_a.output_blake3, zip_rep_b.output_blake3);
+
+    // 4. Gzip pair.
+    let plain = b"hello world\n";
+    let deflate_body: &[u8] = &[
+        0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0xe1, 0x02, 0x00,
+    ];
+    let crc = test_ieee_crc32(plain);
+    let make_gz = |mtime: u32, os: u8, name: &[u8]| -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 0x08, 0x08];
+        out.extend_from_slice(&mtime.to_le_bytes());
+        out.push(2);
+        out.push(os);
+        out.extend_from_slice(name);
+        out.push(0);
+        out.extend_from_slice(deflate_body);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+        out
+    };
+    let gz_a_path = dir.path().join("auto_a.gz");
+    let gz_b_path = dir.path().join("auto_b.gz");
+    fs::write(&gz_a_path, make_gz(1_700_000_001, 0, b"one.txt")).expect("write gz_a");
+    fs::write(&gz_b_path, make_gz(1_900_000_002, 7, b"two.txt")).expect("write gz_b");
+
+    let gz_canon_a = dir.path().join("auto_a_canon.gz");
+    let gz_canon_b = dir.path().join("auto_b_canon.gz");
+    let gz_out_a = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        gz_a_path.to_str().expect("utf8"),
+        "--output",
+        gz_canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(gz_out_a.status.success(), "auto gz a stderr={}", String::from_utf8_lossy(&gz_out_a.stderr));
+    let gz_rep_a: ArchiveCanonicalizeReport = serde_json::from_slice(&gz_out_a.stdout).expect("parse auto gz a");
+    assert_eq!(gz_rep_a.format, ArchiveFormat::Gzip);
+    assert!(gz_rep_a.changed);
+    assert!(matches!(gz_rep_a.detail, ArchiveCanonicalizeDetail::Gzip(_)));
+
+    let gz_out_b = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        gz_b_path.to_str().expect("utf8"),
+        "--output",
+        gz_canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(gz_out_b.status.success());
+    let gz_rep_b: ArchiveCanonicalizeReport = serde_json::from_slice(&gz_out_b.stdout).expect("parse auto gz b");
+    assert_eq!(gz_rep_a.output_blake3, gz_rep_b.output_blake3);
+
+    // Second pass on canonicalized output is strictly idempotent (`changed == false`).
+    let gz_second = dir.path().join("auto_a_second.gz");
+    let gz_out_second = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        gz_canon_a.to_str().expect("utf8"),
+        "--output",
+        gz_second.to_str().expect("utf8"),
+    ]);
+    assert!(gz_out_second.status.success());
+    let gz_rep_second: ArchiveCanonicalizeReport =
+        serde_json::from_slice(&gz_out_second.stdout).expect("parse second gz");
+    assert!(!gz_rep_second.changed);
+    assert_eq!(gz_rep_second.input_blake3, gz_rep_second.output_blake3);
+
+    // 5. Fail-closed checks: unknown format, corrupt archive, no-clobber, usage (64).
+    let unknown_path = dir.path().join("plain.txt");
+    let unknown_out = dir.path().join("plain_out.txt");
+    fs::write(&unknown_path, b"\x7fELF\x02\x01\x01\x00not-an-archive").expect("write unknown");
+    let unknown_res = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        unknown_path.to_str().expect("utf8"),
+        "--output",
+        unknown_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(unknown_res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unknown_res.stderr).contains("archive-canonicalize-unsupported-format"));
+    assert!(!unknown_out.exists());
+
+    let corrupt_path = dir.path().join("corrupt.zip");
+    let corrupt_out = dir.path().join("corrupt_out.zip");
+    fs::write(&corrupt_path, b"PK\x03\x04truncated").expect("write corrupt");
+    let corrupt_res = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        corrupt_path.to_str().expect("utf8"),
+        "--output",
+        corrupt_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(corrupt_res.status.code(), Some(1));
+    assert!(!corrupt_out.exists());
+
+    let clobber = run_quorum(&[
+        "canonicalize-auto",
+        "--input",
+        ar_a_path.to_str().expect("utf8"),
+        "--output",
+        ar_canon_a.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let bad_usage = run_quorum(&["canonicalize-auto", "--input", ar_a_path.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_perturb_check_with_canonicalize_archives_handles_real_rlib_and_non_archive_obj() {
+    let rustc_path = find_executable_in_path("rustc");
+    let bwrap_path = find_executable_in_path("bwrap");
+    let rustc_str = rustc_path.to_str().expect("utf8 rustc");
+    let bwrap_str = bwrap_path.to_str().expect("utf8 bwrap");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("archives-perturb-src");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    fs::write(
+        src_dir.join("lib.rs"),
+        concat!(
+            "pub fn src_tag() -> &'static str { file!() }\n",
+            "pub fn mix(x: u64, y: u64) -> u64 { x.wrapping_mul(17).wrapping_add(y) }\n",
+        ),
+    )
+    .expect("write lib.rs");
+    let src_str = src_dir.to_str().expect("utf8 src_dir");
+
+    // 1. Real rustc .rlib with --canonicalize-archives normalizes archive headers and reports
+    //    `canonicalize_archives_enabled: true`.
+    let rlib_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libarchives_perturb.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-archives",
+        "--",
+        "--crate-name",
+        "archives_perturb",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "-C",
+        "debuginfo=2",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert!(
+        rlib_out.status.success(),
+        "perturb-check --canonicalize-archives rlib failed: code={:?} stderr={}",
+        rlib_out.status.code(),
+        String::from_utf8_lossy(&rlib_out.stderr)
+    );
+    let rlib_json: serde_json::Value = serde_json::from_slice(&rlib_out.stdout).expect("parse json");
+    assert_eq!(rlib_json["canonicalize_archives_enabled"], true);
+    assert_eq!(rlib_json["canonicalize_ar_enabled"], false);
+    let rlib_report: PerturbCheckReport = serde_json::from_slice(&rlib_out.stdout).expect("parse report");
+    assert_eq!(rlib_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(rlib_report.canonicalize_archives_enabled);
+    assert!(!rlib_report.canonicalize_ar_enabled);
+    assert_eq!(rlib_report.artifact_a_blake3, rlib_report.artifact_b_blake3);
+
+    // 2. Non-archive ELF object (--emit=obj) passes through cleanly under --canonicalize-archives
+    //    (unlike --canonicalize-ar which strictly requires GNU ar).
+    let obj_out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "plain_obj.o",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-archives",
+        "--",
+        "--crate-name",
+        "plain_obj",
+        "--crate-type",
+        "rlib",
+        "--emit=obj",
+        "-o",
+        "{OUT}/plain_obj.o",
+        "{SRC}/lib.rs",
+    ]);
+    assert!(
+        obj_out.status.success(),
+        "perturb-check --canonicalize-archives obj failed: code={:?} stderr={}",
+        obj_out.status.code(),
+        String::from_utf8_lossy(&obj_out.stderr)
+    );
+    let obj_report: PerturbCheckReport = serde_json::from_slice(&obj_out.stdout).expect("parse obj report");
+    assert_eq!(obj_report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(obj_report.canonicalize_archives_enabled);
+    assert_eq!(obj_report.artifact_a_blake3, obj_report.artifact_b_blake3);
+}
+
+fn synthetic_gnu_build_id_note(desc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&4u32.to_le_bytes()); // namesz = len("GNU\0")
+    out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID = 3
+    out.extend_from_slice(b"GNU\0");
+    out.extend_from_slice(desc);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    out
+}
+
+#[test]
+fn end_to_end_diff_surfaces_elf_gnu_build_id_hex_and_dwarf_debug_str_diagnostics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Real ELF64 .note.gnu.build-id mismatch reports exact hex descriptors.
+    let bid_left = synthetic_gnu_build_id_note(&[
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03,
+        0x04, 0x05,
+    ]);
+    let bid_right = synthetic_gnu_build_id_note(&[
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x10, 0x20,
+        0x30, 0x40,
+    ]);
+    let elf_bid_a = dir.path().join("bid_a.elf");
+    let elf_bid_b = dir.path().join("bid_b.elf");
+    fs::write(&elf_bid_a, synthetic_elf64_le(&[(".text", 1, &[0x90, 0xc3]), (".note.gnu.build-id", 7, &bid_left)]))
+        .expect("write bid_a");
+    fs::write(
+        &elf_bid_b,
+        synthetic_elf64_le(&[(".text", 1, &[0x90, 0xc3]), (".note.gnu.build-id", 7, &bid_right)]),
+    )
+    .expect("write bid_b");
+
+    let bid_diff = run_quorum(&[
+        "diff",
+        "--left",
+        elf_bid_a.to_str().expect("utf8"),
+        "--right",
+        elf_bid_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(bid_diff.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let bid_report: ReproDiffReport = serde_json::from_slice(&bid_diff.stdout).expect("parse bid diff");
+    assert_eq!(bid_report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+    assert_eq!(bid_report.left_build_id_hex.as_deref(), Some("112233445566778899aabbccddeeff0102030405"));
+    assert_eq!(bid_report.right_build_id_hex.as_deref(), Some("aabbccddeeff0011223344556677889910203040"));
+
+    // 2. Pure DWARF divergence (.debug_line + .debug_str + .note.gnu.build-id) classifies as
+    //    `debug-info-divergence` and surfaces exact DWARF sections + build-IDs.
+    let elf_dwarf_a = dir.path().join("dwarf_a.elf");
+    let elf_dwarf_b = dir.path().join("dwarf_b.elf");
+    fs::write(
+        &elf_dwarf_a,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x48, 0x89, 0xe5, 0xc3]),
+            (".note.gnu.build-id", 7, &bid_left),
+            (".debug_str", 1, b"/build/work/src/lib.rs\0unit_a\0"),
+            (".debug_line", 1, &[0x01, 0x02, 0x03]),
+        ]),
+    )
+    .expect("write dwarf_a");
+    fs::write(
+        &elf_dwarf_b,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x48, 0x89, 0xe5, 0xc3]),
+            (".note.gnu.build-id", 7, &bid_right),
+            (".debug_str", 1, b"/build/work/src/lib.rs\0unit_b\0"),
+            (".debug_line", 1, &[0x01, 0x02, 0x09]),
+        ]),
+    )
+    .expect("write dwarf_b");
+
+    let dwarf_diff = run_quorum(&[
+        "diff",
+        "--left",
+        elf_dwarf_a.to_str().expect("utf8"),
+        "--right",
+        elf_dwarf_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(dwarf_diff.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let dwarf_report: ReproDiffReport = serde_json::from_slice(&dwarf_diff.stdout).expect("parse dwarf diff");
+    assert_eq!(dwarf_report.primary_category, DivergenceCategory::DebugInfoDivergence);
+    assert_eq!(dwarf_report.dwarf_sections_diverged, vec![".debug_line", ".debug_str"]);
+    assert!(dwarf_report.debug_str_path_leaks.is_empty());
+    assert!(dwarf_report.left_build_id_hex.is_some());
+    assert!(dwarf_report.right_build_id_hex.is_some());
+
+    // 3. `.debug_str` host path leak surfaces `dwarf_sections_diverged` AND `debug_str_path_leaks`.
+    let elf_leak_a = dir.path().join("debug_str_leak_a.elf");
+    let elf_leak_b = dir.path().join("debug_str_leak_b.elf");
+    fs::write(
+        &elf_leak_a,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_str", 1, b"cu\0/home/alice/checkout/src/lib.rs\0"),
+        ]),
+    )
+    .expect("write leak_a");
+    fs::write(
+        &elf_leak_b,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_str", 1, b"cu\0/home/bob/checkout/src/lib.rs\0"),
+        ]),
+    )
+    .expect("write leak_b");
+
+    let leak_diff = run_quorum(&[
+        "diff",
+        "--left",
+        elf_leak_a.to_str().expect("utf8"),
+        "--right",
+        elf_leak_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(leak_diff.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let leak_report: ReproDiffReport = serde_json::from_slice(&leak_diff.stdout).expect("parse leak diff");
+    assert_eq!(leak_report.primary_category, DivergenceCategory::PathLeak);
+    assert_eq!(leak_report.dwarf_sections_diverged, vec![".debug_str"]);
+    assert_eq!(leak_report.debug_str_path_leaks, vec![
+        "/home/alice/checkout/src/lib.rs",
+        "/home/bob/checkout/src/lib.rs"
+    ]);
 }
