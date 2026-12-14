@@ -28,6 +28,13 @@ use crunch_rust_cache::quorum::read_quorum_policy_bounded;
 use crunch_rust_cache::quorum::sign_builder_attestation;
 use crunch_rust_cache::quorum::validate_blake3_hex;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::repro_diff::EntropyScanReport;
+use crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES;
+use crunch_rust_cache_core::repro_diff::MAX_FORBIDDEN_PATTERNS;
+use crunch_rust_cache_core::repro_diff::ReproDiffOptions;
+use crunch_rust_cache_core::repro_diff::ReproDiffReport;
+use crunch_rust_cache_core::repro_diff::build_entropy_scan_report;
+use crunch_rust_cache_core::repro_diff::classify_artifact_divergence;
 use data_encoding::HEXLOWER;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use ed25519_dalek::SigningKey;
@@ -67,6 +74,46 @@ pub enum QuorumCommand {
     Attest(AttestArgs),
     Verify(VerifyArgs),
     Status(StatusArgs),
+    Diff(DiffArgs),
+    ReproProbe(ReproProbeArgs),
+}
+
+/// Arguments for `mantle-rust-cache-quorum diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffArgs {
+    pub left: PathBuf,
+    pub right: PathBuf,
+    pub left_root: Option<String>,
+    pub right_root: Option<String>,
+    pub forbidden: Vec<String>,
+}
+
+/// Execution mode for `mantle-rust-cache-quorum repro-probe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReproProbeMode {
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        left_root: Option<String>,
+        right_root: Option<String>,
+    },
+    ScanOnly {
+        artifact: PathBuf,
+    },
+}
+
+/// Arguments for `mantle-rust-cache-quorum repro-probe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReproProbeArgs {
+    pub mode: ReproProbeMode,
+    pub forbidden: Vec<String>,
+}
+
+/// Output produced by [`run_repro_probe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReproProbeOutput {
+    Diff(ReproDiffReport),
+    Scan(EntropyScanReport),
 }
 
 /// Arguments for `mantle-rust-cache-quorum keygen`.
@@ -182,6 +229,8 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "attest" => parse_attest_args(tail).map(QuorumCommand::Attest),
         "verify" => parse_verify_args(tail).map(QuorumCommand::Verify),
         "status" => parse_status_args(tail).map(QuorumCommand::Status),
+        "diff" => parse_diff_args(tail).map(QuorumCommand::Diff),
+        "repro-probe" => parse_repro_probe_args(tail).map(QuorumCommand::ReproProbe),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -228,6 +277,29 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
         },
         QuorumCommand::Status(args) => match run_status(&args) {
             Ok(report) => serialize_ok_json(&report),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::Diff(args) => match run_diff(&args) {
+            Ok(report) if report.identical => serialize_ok_json(&report),
+            Ok(report) => serialize_divergent_json(&report, format!("repro-divergence:{}", report.primary_category)),
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::ReproProbe(args) => match run_repro_probe(&args) {
+            Ok(ReproProbeOutput::Scan(report)) if report.clean => serialize_ok_json(&report),
+            Ok(ReproProbeOutput::Scan(report)) => {
+                serialize_divergent_json(&report, format!("entropy-leak-detected:{}", report.findings.len()))
+            }
+            Ok(ReproProbeOutput::Diff(report)) if report.identical && report.entropy_leaks.is_empty() => {
+                serialize_ok_json(&report)
+            }
+            Ok(ReproProbeOutput::Diff(report)) => {
+                let detail = if !report.identical {
+                    format!("repro-divergence:{}", report.primary_category)
+                } else {
+                    format!("entropy-leak-detected:{}", report.entropy_leaks.len())
+                };
+                serialize_divergent_json(&report, detail)
+            }
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
     }
@@ -448,6 +520,83 @@ pub fn run_status(args: &StatusArgs) -> Result<QuorumCliReport, Error> {
     }
 }
 
+/// Compare two artifact files via bounded non-symlink I/O and classify any
+/// structural reproducibility divergence.
+pub fn run_diff(args: &DiffArgs) -> Result<ReproDiffReport, Error> {
+    let left_bytes = read_artifact_bounded(&args.left)?;
+    let right_bytes = read_artifact_bounded(&args.right)?;
+    let forbidden_refs: Vec<&str> = args.forbidden.iter().map(String::as_str).collect();
+    let options = ReproDiffOptions {
+        left_root: args.left_root.as_deref(),
+        right_root: args.right_root.as_deref(),
+        extra_forbidden_literals: &forbidden_refs,
+    };
+    Ok(classify_artifact_divergence(&left_bytes, &right_bytes, &options))
+}
+
+/// Execute `mantle-rust-cache-quorum repro-probe`, either scanning a single
+/// artifact for ambient entropy leaks (`--scan-only`) or diffing two artifacts
+/// while also enforcing zero ambient entropy leaks.
+pub fn run_repro_probe(args: &ReproProbeArgs) -> Result<ReproProbeOutput, Error> {
+    let forbidden_refs: Vec<&str> = args.forbidden.iter().map(String::as_str).collect();
+    match &args.mode {
+        ReproProbeMode::ScanOnly { artifact } => {
+            let bytes = read_artifact_bounded(artifact)?;
+            Ok(ReproProbeOutput::Scan(build_entropy_scan_report(&bytes, &forbidden_refs)))
+        }
+        ReproProbeMode::Diff {
+            left,
+            right,
+            left_root,
+            right_root,
+        } => {
+            let left_bytes = read_artifact_bounded(left)?;
+            let right_bytes = read_artifact_bounded(right)?;
+            let options = ReproDiffOptions {
+                left_root: left_root.as_deref(),
+                right_root: right_root.as_deref(),
+                extra_forbidden_literals: &forbidden_refs,
+            };
+            Ok(ReproProbeOutput::Diff(classify_artifact_divergence(&left_bytes, &right_bytes, &options)))
+        }
+    }
+}
+
+/// Read an artifact file using strictly bounded, portable non-symlink I/O.
+fn read_artifact_bounded(path: &Path) -> Result<Vec<u8>, Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Policy("repro-artifact-path-empty".to_string()));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|source| Error::Io {
+        context: format!("stat-repro-artifact:{}", path.display()),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Policy(format!("repro-artifact-path-is-symlink:{}", path.display())));
+    }
+    if !metadata.is_file() {
+        return Err(Error::Policy(format!("repro-artifact-path-not-regular-file:{}", path.display())));
+    }
+    let max_bytes = u64::try_from(MAX_ARTIFACT_BYTES)
+        .map_err(|_| Error::Bound("repro-artifact-limit-unrepresentable".to_string()))?;
+    if metadata.len() > max_bytes {
+        return Err(Error::Bound(format!("repro-artifact-too-large:{}>{MAX_ARTIFACT_BYTES}", metadata.len())));
+    }
+    let file = File::open(path).map_err(|source| Error::Io {
+        context: format!("open-repro-artifact:{}", path.display()),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| Error::Io {
+        context: format!("read-repro-artifact:{}", path.display()),
+        source,
+    })?;
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(Error::Bound(format!("repro-artifact-too-large:{}>{MAX_ARTIFACT_BYTES}", bytes.len())));
+    }
+    Ok(bytes)
+}
+
 /// Evaluate the fail-closed quorum promotion gate for an action reference
 /// (`mantle-rust-action://blake3/<hex>`) or raw 64-character BLAKE3 hex digest.
 pub fn check_quorum_promotion_gate(
@@ -649,6 +798,17 @@ fn serialize_ok_json(value: &impl Serialize) -> CliExecution {
     }
 }
 
+fn serialize_divergent_json(value: &impl Serialize, detail: String) -> CliExecution {
+    match serde_json::to_string_pretty(value) {
+        Ok(stdout) => CliExecution {
+            exit_code: EXIT_REPRODUCIBILITY_DIVERGENCE,
+            stdout,
+            stderr: Some(detail),
+        },
+        Err(error) => failure_execution(EXIT_REPRODUCIBILITY_DIVERGENCE, format!("encode-report:{error}")),
+    }
+}
+
 fn failure_execution(exit_code: i32, message: String) -> CliExecution {
     assert_ne!(exit_code, 0);
     CliExecution {
@@ -750,6 +910,82 @@ fn parse_status_args(arguments: &[String]) -> Result<StatusArgs, String> {
     })
 }
 
+fn parse_flags_with_repeatable(
+    arguments: &[String],
+    single_flags: &[&str],
+    repeatable_flag: &str,
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    if !arguments.len().is_multiple_of(2) {
+        return Err(format!("missing-option-value:{}", usage()));
+    }
+    let mut single = BTreeMap::new();
+    let mut repeated = Vec::new();
+    let (pairs, remainder) = arguments.as_chunks::<2>();
+    debug_assert!(remainder.is_empty());
+    for [flag, value] in pairs {
+        if value.is_empty() {
+            return Err(format!("empty-option-value:{flag}:{}", usage()));
+        }
+        if flag == repeatable_flag {
+            if repeated.len() >= MAX_FORBIDDEN_PATTERNS {
+                return Err(format!("too-many-options:{flag}:{}", usage()));
+            }
+            repeated.push(value.clone());
+        } else if single_flags.contains(&flag.as_str()) {
+            if single.insert(flag.clone(), value.clone()).is_some() {
+                return Err(format!("duplicate-option:{flag}:{}", usage()));
+            }
+        } else {
+            return Err(format!("unknown-option:{flag}:{}", usage()));
+        }
+    }
+    Ok((single, repeated))
+}
+
+fn parse_diff_args(arguments: &[String]) -> Result<DiffArgs, String> {
+    let (flags, forbidden) =
+        parse_flags_with_repeatable(arguments, &["--left", "--right", "--left-root", "--right-root"], "--forbidden")?;
+    Ok(DiffArgs {
+        left: PathBuf::from(required_flag(&flags, "--left")?),
+        right: PathBuf::from(required_flag(&flags, "--right")?),
+        left_root: flags.get("--left-root").cloned(),
+        right_root: flags.get("--right-root").cloned(),
+        forbidden,
+    })
+}
+
+fn parse_repro_probe_args(arguments: &[String]) -> Result<ReproProbeArgs, String> {
+    let (flags, forbidden) = parse_flags_with_repeatable(
+        arguments,
+        &["--left", "--right", "--left-root", "--right-root", "--scan-only"],
+        "--forbidden",
+    )?;
+    if let Some(scan_path) = flags.get("--scan-only") {
+        if flags.contains_key("--left")
+            || flags.contains_key("--right")
+            || flags.contains_key("--left-root")
+            || flags.contains_key("--right-root")
+        {
+            return Err(format!("conflicting-options:--scan-only:{}", usage()));
+        }
+        return Ok(ReproProbeArgs {
+            mode: ReproProbeMode::ScanOnly {
+                artifact: PathBuf::from(scan_path),
+            },
+            forbidden,
+        });
+    }
+    Ok(ReproProbeArgs {
+        mode: ReproProbeMode::Diff {
+            left: PathBuf::from(required_flag(&flags, "--left")?),
+            right: PathBuf::from(required_flag(&flags, "--right")?),
+            left_root: flags.get("--left-root").cloned(),
+            right_root: flags.get("--right-root").cloned(),
+        },
+        forbidden,
+    })
+}
+
 /// Canonical CLI usage string.
 #[must_use]
 pub fn usage() -> String {
@@ -757,7 +993,9 @@ pub fn usage() -> String {
      keygen --out PATH | \
      attest --state-dir DIR --policy JSON --builder-id ID --key-file PATH --action-digest HEX --output-digest HEX [--abi-cutoff-digest HEX] [--attested-at-unix-secs U64] [--key-id ID] [--host-arch ARCH] [--rustc-version-digest HEX] | \
      verify --state-dir DIR --policy JSON --action-digest HEX | \
-     status --state-dir DIR --policy JSON --action-digest HEX"
+     status --state-dir DIR --policy JSON --action-digest HEX | \
+     diff --left PATH --right PATH [--left-root STR] [--right-root STR] [--forbidden STR]... | \
+     repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]..."
         .to_string()
 }
 

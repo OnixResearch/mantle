@@ -60,6 +60,7 @@ pub mod shared;
 pub use crunch_rust_cache_core::bao_stream;
 pub use crunch_rust_cache_core::cas_http;
 pub use crunch_rust_cache_core::fleet_peers;
+pub use crunch_rust_cache_core::repro_diff;
 
 /// Load and strictly validate a fleet Tailscale CAS peer manifest from disk.
 ///

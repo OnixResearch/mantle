@@ -1,0 +1,1880 @@
+#![forbid(unsafe_code)]
+//! Pure `#![no_std]` + `alloc` structural artifact divergence classifier and
+//! ambient entropy leak scanner for Mantle Rust build reproducibility.
+//!
+//! This module performs zero filesystem, environment, clock, process, or
+//! network I/O. It parses GNU `ar` archives (`.rlib` / `.a`) and 64-bit
+//! little-endian ELF section header tables using strictly bounded, checked
+//! slice indexing so callers can pinpoint why two builds diverged and detect
+//! ambient host path or hostname leaks before cache promotion.
+
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+/// Schema identifier for canonical JSON structural reproducibility diff reports.
+pub const REPRO_DIFF_REPORT_SCHEMA: &str = "mantle.rust-repro-diff-report.v1";
+
+/// Schema identifier for canonical JSON single-artifact entropy leak scan reports.
+pub const ENTROPY_SCAN_REPORT_SCHEMA: &str = "mantle.rust-entropy-scan-report.v1";
+
+/// Maximum artifact byte size accepted by bounded CLI readers (64 MiB).
+pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum GNU `ar` archive members parsed in one artifact.
+pub const MAX_AR_MEMBERS: usize = 16_384;
+
+/// Maximum 64-bit ELF section headers parsed in one artifact.
+pub const MAX_ELF_SECTIONS: usize = 4_096;
+
+/// Maximum entropy leak findings emitted per scan.
+pub const MAX_ENTROPY_FINDINGS: usize = 256;
+
+/// Maximum divergence findings emitted per diff report.
+pub const MAX_DIVERGENCE_FINDINGS: usize = 256;
+
+/// Maximum custom forbidden literals accepted per scan.
+pub const MAX_FORBIDDEN_PATTERNS: usize = 64;
+
+/// Maximum byte length of a single custom forbidden literal.
+pub const MAX_FORBIDDEN_PATTERN_BYTES: usize = 1_024;
+
+/// Maximum ASCII snippet length captured around a matched leak offset.
+pub const MAX_SNIPPET_BYTES: usize = 96;
+
+const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+const AR_HEADER_BYTES: usize = 60;
+const AR_HEADER_TRAILER: &[u8; 2] = b"`\n";
+
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELF_CLASS_64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const ELF64_EHDR_MIN_BYTES: usize = 64;
+const ELF64_SHDR_MIN_BYTES: usize = 64;
+const SHT_NULL: u32 = 0;
+const SHT_NOTE: u32 = 7;
+const SHT_NOBITS: u32 = 8;
+const MAX_SECTION_NAME_BYTES: usize = 256;
+const MAX_AR_EXTENDED_NAME_BYTES: usize = 256;
+
+const AMBIENT_ENTROPY_PATTERNS: &[(&[u8], EntropyLeakCategory)] = &[
+    (b"/home/", EntropyLeakCategory::HomeDirectoryPath),
+    (b"/Users/", EntropyLeakCategory::MacOsUserPath),
+    (b"/tmp/.tmp", EntropyLeakCategory::EphemeralTmpPath),
+    (b"/var/tmp/", EntropyLeakCategory::VarTmpPath),
+];
+
+const DIFF_PATH_LEAK_PATTERNS: &[(&[u8], EntropyLeakCategory)] = &[
+    (b"/home/", EntropyLeakCategory::HomeDirectoryPath),
+    (b"/Users/", EntropyLeakCategory::MacOsUserPath),
+    (b"/tmp/", EntropyLeakCategory::EphemeralTmpPath),
+    (b"/var/tmp/", EntropyLeakCategory::VarTmpPath),
+];
+
+/// Category of an ambient host entropy leak detected in artifact bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EntropyLeakCategory {
+    HomeDirectoryPath,
+    MacOsUserPath,
+    EphemeralTmpPath,
+    VarTmpPath,
+    ForbiddenCustomPrefix,
+}
+
+/// Single ambient path or forbidden literal occurrence inside an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntropyLeakFinding {
+    pub category: EntropyLeakCategory,
+    pub byte_offset: usize,
+    pub matched_pattern: String,
+    pub context_snippet: String,
+}
+
+impl Ord for EntropyLeakFinding {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.byte_offset
+            .cmp(&other.byte_offset)
+            .then_with(|| self.category.cmp(&other.category))
+            .then_with(|| self.matched_pattern.cmp(&other.matched_pattern))
+            .then_with(|| self.context_snippet.cmp(&other.context_snippet))
+    }
+}
+
+impl PartialOrd for EntropyLeakFinding {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Canonical JSON report for single-artifact entropy leak scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntropyScanReport {
+    pub schema: String,
+    pub artifact_blake3: String,
+    pub artifact_bytes: usize,
+    pub clean: bool,
+    pub findings: Vec<EntropyLeakFinding>,
+    pub truncated: bool,
+}
+
+/// Primary root-cause classification for a reproducibility divergence between
+/// two build artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DivergenceCategory {
+    Identical,
+    TimestampLeak,
+    ReaddirOrderLeak,
+    PathLeak,
+    BuildIdOrRandomnessLeak,
+    CodegenNondeterminism,
+    SizeOrStructureMismatch,
+}
+
+impl DivergenceCategory {
+    /// Stable kebab-case identifier for diagnostics and CLI stderr messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Identical => "identical",
+            Self::TimestampLeak => "timestamp-leak",
+            Self::ReaddirOrderLeak => "readdir-order-leak",
+            Self::PathLeak => "path-leak",
+            Self::BuildIdOrRandomnessLeak => "build-id-or-randomness-leak",
+            Self::CodegenNondeterminism => "codegen-nondeterminism",
+            Self::SizeOrStructureMismatch => "size-or-structure-mismatch",
+        }
+    }
+}
+
+impl fmt::Display for DivergenceCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Human-readable structured finding explaining a specific divergence cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergenceFinding {
+    pub category: DivergenceCategory,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_offset: Option<usize>,
+}
+
+/// Parsed summary of a single GNU `ar` archive member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArMemberSummary {
+    pub index: usize,
+    pub name: String,
+    pub mtime: String,
+    pub uid: String,
+    pub gid: String,
+    pub mode: String,
+    pub size_bytes: usize,
+    pub payload_blake3: String,
+}
+
+/// Kind of delta detected between GNU `ar` archive members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArDeltaKind {
+    HeaderMetadataOnly,
+    OrderOnly,
+    PayloadChanged,
+    LeftOnly,
+    RightOnly,
+}
+
+/// Structured delta for one GNU `ar` archive member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArMemberDelta {
+    pub member_name: String,
+    pub kind: ArDeltaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_mtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_mtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_uid_gid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_uid_gid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_payload_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_payload_blake3: Option<String>,
+}
+
+/// Parsed summary of a single 64-bit little-endian ELF section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElfSectionSummary {
+    pub index: usize,
+    pub name: String,
+    pub section_type: u32,
+    pub offset: u64,
+    pub size_bytes: u64,
+    pub blake3: String,
+}
+
+/// Kind of delta detected between 64-bit ELF sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ElfSectionDeltaKind {
+    ContentChanged,
+    SizeChanged,
+    LeftOnly,
+    RightOnly,
+}
+
+/// Structured delta for one 64-bit ELF section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElfSectionDelta {
+    pub section_name: String,
+    pub kind: ElfSectionDeltaKind,
+    pub section_type: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_blake3: Option<String>,
+}
+
+/// Optional contextual hints supplied to [`classify_artifact_divergence`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReproDiffOptions<'a> {
+    pub left_root: Option<&'a str>,
+    pub right_root: Option<&'a str>,
+    pub extra_forbidden_literals: &'a [&'a str],
+}
+
+/// Canonical JSON structural divergence report comparing two artifacts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReproDiffReport {
+    pub schema: String,
+    pub left_blake3: String,
+    pub right_blake3: String,
+    pub left_size_bytes: usize,
+    pub right_size_bytes: usize,
+    pub identical: bool,
+    pub primary_category: DivergenceCategory,
+    pub findings: Vec<DivergenceFinding>,
+    pub ar_member_deltas: Vec<ArMemberDelta>,
+    pub elf_section_deltas: Vec<ElfSectionDelta>,
+    pub entropy_leaks: Vec<EntropyLeakFinding>,
+}
+
+struct ParsedArMember<'a> {
+    summary: ArMemberSummary,
+    payload: &'a [u8],
+}
+
+struct ParsedElfSection<'a> {
+    summary: ElfSectionSummary,
+    data: &'a [u8],
+}
+
+/// Scan artifact bytes for ambient host paths (`/home/`, `/Users/`, `/tmp/.tmp`,
+/// `/var/tmp/`) and optional caller-supplied forbidden prefixes/hostnames.
+///
+/// Findings are deterministically sorted by `(byte_offset, category,
+/// matched_pattern, context_snippet)`, deduplicated, and bounded to
+/// [`MAX_ENTROPY_FINDINGS`].
+#[must_use]
+pub fn scan_artifact_entropy_leaks(bytes: &[u8], forbidden_literals: &[&str]) -> Vec<EntropyLeakFinding> {
+    let (findings, _) = scan_with_patterns(bytes, AMBIENT_ENTROPY_PATTERNS, forbidden_literals);
+    findings
+}
+
+/// Build a canonical [`EntropyScanReport`] for a single artifact.
+#[must_use]
+pub fn build_entropy_scan_report(bytes: &[u8], forbidden_literals: &[&str]) -> EntropyScanReport {
+    let artifact_blake3 = blake3::hash(bytes).to_hex().to_string();
+    let (findings, truncated) = scan_with_patterns(bytes, AMBIENT_ENTROPY_PATTERNS, forbidden_literals);
+    let clean = findings.is_empty();
+    assert_eq!(clean, findings.is_empty());
+    EntropyScanReport {
+        schema: ENTROPY_SCAN_REPORT_SCHEMA.to_string(),
+        artifact_blake3,
+        artifact_bytes: bytes.len(),
+        clean,
+        findings,
+        truncated,
+    }
+}
+
+/// Parse a GNU `ar` archive (`!<arch>\n`) purely in `#![no_std]` and return
+/// bounded member summaries, or `None` if `bytes` is not a valid GNU `ar`
+/// archive.
+#[must_use]
+pub fn parse_gnu_ar_members(bytes: &[u8]) -> Option<Vec<ArMemberSummary>> {
+    let parsed = parse_gnu_ar_internal(bytes)?;
+    Some(parsed.into_iter().map(|member| member.summary).collect())
+}
+
+/// Parse a 64-bit little-endian ELF section header table (`\x7fELF`, class=2,
+/// data=1) purely in `#![no_std]` and return bounded section summaries, or
+/// `None` if `bytes` is not a valid 64-bit LE ELF with a valid section table.
+#[must_use]
+pub fn parse_elf64_le_sections(bytes: &[u8]) -> Option<Vec<ElfSectionSummary>> {
+    let parsed = parse_elf64_le_internal(bytes)?;
+    Some(parsed.into_iter().map(|section| section.summary).collect())
+}
+
+/// Compare two artifacts structurally and classify the root cause of any
+/// reproducibility divergence.
+#[must_use]
+pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDiffOptions<'_>) -> ReproDiffReport {
+    let left_blake3 = blake3::hash(left).to_hex().to_string();
+    let right_blake3 = blake3::hash(right).to_hex().to_string();
+    let identical = left == right;
+
+    let forbidden = collect_forbidden_literals(options);
+    let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+    let entropy_leaks = merge_entropy_leaks(
+        scan_artifact_entropy_leaks(left, &forbidden_refs),
+        scan_artifact_entropy_leaks(right, &forbidden_refs),
+    );
+
+    if identical {
+        assert_eq!(left_blake3, right_blake3);
+        return ReproDiffReport {
+            schema: REPRO_DIFF_REPORT_SCHEMA.to_string(),
+            left_blake3,
+            right_blake3,
+            left_size_bytes: left.len(),
+            right_size_bytes: right.len(),
+            identical: true,
+            primary_category: DivergenceCategory::Identical,
+            findings: Vec::new(),
+            ar_member_deltas: Vec::new(),
+            elf_section_deltas: Vec::new(),
+            entropy_leaks,
+        };
+    }
+
+    let mut findings = Vec::new();
+    let mut ar_member_deltas = Vec::new();
+    let mut elf_section_deltas = Vec::new();
+
+    let primary_category = if let (Some(left_ar), Some(right_ar)) =
+        (parse_gnu_ar_internal(left), parse_gnu_ar_internal(right))
+    {
+        classify_ar_divergence(
+            &left_ar,
+            &right_ar,
+            options,
+            &mut findings,
+            &mut ar_member_deltas,
+            &mut elf_section_deltas,
+        )
+    } else if let (Some(left_elf), Some(right_elf)) = (parse_elf64_le_internal(left), parse_elf64_le_internal(right)) {
+        classify_elf_divergence(left, right, &left_elf, &right_elf, options, &mut findings, &mut elf_section_deltas)
+    } else {
+        classify_raw_divergence(left, right, options, None, &mut findings)
+    };
+
+    findings.truncate(MAX_DIVERGENCE_FINDINGS);
+    assert_ne!(primary_category, DivergenceCategory::Identical);
+
+    ReproDiffReport {
+        schema: REPRO_DIFF_REPORT_SCHEMA.to_string(),
+        left_blake3,
+        right_blake3,
+        left_size_bytes: left.len(),
+        right_size_bytes: right.len(),
+        identical: false,
+        primary_category,
+        findings,
+        ar_member_deltas,
+        elf_section_deltas,
+        entropy_leaks,
+    }
+}
+
+fn collect_forbidden_literals(options: &ReproDiffOptions<'_>) -> Vec<String> {
+    let mut unique = BTreeSet::new();
+    if let Some(root) = options.left_root
+        && !root.is_empty()
+        && root.len() <= MAX_FORBIDDEN_PATTERN_BYTES
+    {
+        unique.insert(root.to_string());
+    }
+    if let Some(root) = options.right_root
+        && !root.is_empty()
+        && root.len() <= MAX_FORBIDDEN_PATTERN_BYTES
+    {
+        unique.insert(root.to_string());
+    }
+    for &literal in options.extra_forbidden_literals {
+        if unique.len() >= MAX_FORBIDDEN_PATTERNS {
+            break;
+        }
+        if !literal.is_empty() && literal.len() <= MAX_FORBIDDEN_PATTERN_BYTES {
+            unique.insert(literal.to_string());
+        }
+    }
+    unique.into_iter().take(MAX_FORBIDDEN_PATTERNS).collect()
+}
+
+fn merge_entropy_leaks(left: Vec<EntropyLeakFinding>, right: Vec<EntropyLeakFinding>) -> Vec<EntropyLeakFinding> {
+    let mut merged = BTreeSet::new();
+    for finding in left.into_iter().chain(right) {
+        if merged.len() >= MAX_ENTROPY_FINDINGS {
+            break;
+        }
+        merged.insert(finding);
+    }
+    merged.into_iter().collect()
+}
+
+fn scan_with_patterns(
+    bytes: &[u8],
+    builtin_patterns: &[(&[u8], EntropyLeakCategory)],
+    forbidden_literals: &[&str],
+) -> (Vec<EntropyLeakFinding>, bool) {
+    let mut findings = BTreeSet::new();
+    let mut truncated = false;
+
+    for &(needle, category) in builtin_patterns {
+        scan_needle_into(bytes, needle, category, &mut findings, &mut truncated);
+    }
+
+    let mut custom = BTreeSet::new();
+    for &literal in forbidden_literals {
+        if custom.len() >= MAX_FORBIDDEN_PATTERNS {
+            break;
+        }
+        if !literal.is_empty() && literal.len() <= MAX_FORBIDDEN_PATTERN_BYTES {
+            custom.insert(literal);
+        }
+    }
+    for literal in custom {
+        scan_needle_into(
+            bytes,
+            literal.as_bytes(),
+            EntropyLeakCategory::ForbiddenCustomPrefix,
+            &mut findings,
+            &mut truncated,
+        );
+    }
+
+    (findings.into_iter().collect(), truncated)
+}
+
+fn scan_needle_into(
+    haystack: &[u8],
+    needle: &[u8],
+    category: EntropyLeakCategory,
+    findings: &mut BTreeSet<EntropyLeakFinding>,
+    truncated: &mut bool,
+) {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return;
+    }
+    let pattern_text = String::from_utf8_lossy(needle).into_owned();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_subslice(&haystack[cursor..], needle) {
+        let offset = cursor.saturating_add(rel);
+        if findings.len() >= MAX_ENTROPY_FINDINGS {
+            *truncated = true;
+            break;
+        }
+        let context_snippet = extract_ascii_snippet(haystack, offset, MAX_SNIPPET_BYTES);
+        findings.insert(EntropyLeakFinding {
+            category,
+            byte_offset: offset,
+            matched_pattern: pattern_text.clone(),
+            context_snippet,
+        });
+        cursor = offset.saturating_add(needle.len());
+        if cursor >= haystack.len() {
+            break;
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last_start = haystack.len().checked_sub(needle.len())?;
+    let mut idx = 0usize;
+    while idx <= last_start {
+        if haystack[idx] == first && &haystack[idx..idx.saturating_add(needle.len())] == needle {
+            return Some(idx);
+        }
+        idx = idx.saturating_add(1);
+    }
+    None
+}
+
+fn extract_ascii_snippet(bytes: &[u8], start: usize, max_len: usize) -> String {
+    let end_limit = start.saturating_add(max_len).min(bytes.len());
+    let mut snippet = String::new();
+    for &byte in &bytes[start..end_limit] {
+        if !(0x20..0x7f).contains(&byte) {
+            break;
+        }
+        snippet.push(char::from(byte));
+    }
+    snippet
+}
+
+fn parse_gnu_ar_internal(bytes: &[u8]) -> Option<Vec<ParsedArMember<'_>>> {
+    if bytes.len() < AR_MAGIC.len() || &bytes[..AR_MAGIC.len()] != AR_MAGIC {
+        return None;
+    }
+    let mut offset = AR_MAGIC.len();
+    let mut members = Vec::new();
+    let mut extended_names: Option<&[u8]> = None;
+
+    while offset < bytes.len() {
+        if members.len() >= MAX_AR_MEMBERS {
+            return None;
+        }
+        let header_end = offset.checked_add(AR_HEADER_BYTES)?;
+        if header_end > bytes.len() {
+            return None;
+        }
+        let header = &bytes[offset..header_end];
+        if &header[58..60] != AR_HEADER_TRAILER {
+            return None;
+        }
+        let raw_name = trim_ascii_spaces(&header[0..16]);
+        let mtime = ascii_field_string(&header[16..28])?;
+        let uid = ascii_field_string(&header[28..34])?;
+        let gid = ascii_field_string(&header[34..40])?;
+        let mode = ascii_field_string(&header[40..48])?;
+        let size_str = ascii_field_string(&header[48..58])?;
+        let size_bytes = size_str.parse::<usize>().ok()?;
+
+        let payload_start = header_end;
+        let payload_end = payload_start.checked_add(size_bytes)?;
+        if payload_end > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[payload_start..payload_end];
+
+        let name = if raw_name == b"//" {
+            extended_names = Some(payload);
+            "//".to_string()
+        } else if raw_name == b"/" {
+            "/".to_string()
+        } else if let Some(ext_offset_bytes) = raw_name.strip_prefix(b"/")
+            && !ext_offset_bytes.is_empty()
+            && ext_offset_bytes.iter().all(u8::is_ascii_digit)
+        {
+            resolve_ar_extended_name(extended_names, ext_offset_bytes, raw_name)
+        } else {
+            let trimmed = raw_name.strip_suffix(b"/").unwrap_or(raw_name);
+            String::from_utf8_lossy(trimmed).into_owned()
+        };
+
+        let payload_blake3 = blake3::hash(payload).to_hex().to_string();
+        let index = members.len();
+        members.push(ParsedArMember {
+            summary: ArMemberSummary {
+                index,
+                name,
+                mtime,
+                uid,
+                gid,
+                mode,
+                size_bytes,
+                payload_blake3,
+            },
+            payload,
+        });
+
+        offset = payload_end;
+        if size_bytes % 2 == 1 && offset < bytes.len() {
+            offset = offset.checked_add(1)?;
+        }
+    }
+
+    Some(members)
+}
+
+fn resolve_ar_extended_name(extended_names: Option<&[u8]>, offset_bytes: &[u8], fallback_raw: &[u8]) -> String {
+    let fallback = || String::from_utf8_lossy(fallback_raw).into_owned();
+    let Some(table) = extended_names else {
+        return fallback();
+    };
+    let Ok(offset_str) = core::str::from_utf8(offset_bytes) else {
+        return fallback();
+    };
+    let Ok(start) = offset_str.parse::<usize>() else {
+        return fallback();
+    };
+    if start >= table.len() {
+        return fallback();
+    }
+    let slice = &table[start..table.len().min(start.saturating_add(MAX_AR_EXTENDED_NAME_BYTES))];
+    let mut end = 0usize;
+    while end < slice.len() {
+        if slice[end] == b'\n' || slice[end] == b'/' || slice[end] == 0 {
+            break;
+        }
+        end = end.saturating_add(1);
+    }
+    if end == 0 {
+        fallback()
+    } else {
+        String::from_utf8_lossy(&slice[..end]).into_owned()
+    }
+}
+
+fn trim_ascii_spaces(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b' ', rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    while let Some((&b' ', rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+    bytes
+}
+
+fn ascii_field_string(bytes: &[u8]) -> Option<String> {
+    let trimmed = trim_ascii_spaces(bytes);
+    let text = core::str::from_utf8(trimmed).ok()?;
+    Some(text.to_string())
+}
+
+fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
+    if bytes.len() < ELF64_EHDR_MIN_BYTES {
+        return None;
+    }
+    if &bytes[0..4] != ELF_MAGIC || bytes[4] != ELF_CLASS_64 || bytes[5] != ELF_DATA_LSB {
+        return None;
+    }
+
+    let e_shoff = read_u64_le(bytes, 40)?;
+    let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
+    let e_shnum = usize::from(read_u16_le(bytes, 60)?);
+    let e_shstrndx = usize::from(read_u16_le(bytes, 62)?);
+
+    if e_shoff == 0 || e_shentsize < ELF64_SHDR_MIN_BYTES || e_shnum == 0 || e_shnum > MAX_ELF_SECTIONS {
+        return None;
+    }
+    if e_shstrndx >= e_shnum {
+        return None;
+    }
+    let shoff_usize = usize::try_from(e_shoff).ok()?;
+    let sh_table_bytes = e_shnum.checked_mul(e_shentsize)?;
+    let sh_table_end = shoff_usize.checked_add(sh_table_bytes)?;
+    if sh_table_end > bytes.len() {
+        return None;
+    }
+
+    let strtab_hdr_off = shoff_usize.checked_add(e_shstrndx.checked_mul(e_shentsize)?)?;
+    let strtab_offset = usize::try_from(read_u64_le(bytes, strtab_hdr_off.checked_add(24)?)?).ok()?;
+    let strtab_size = usize::try_from(read_u64_le(bytes, strtab_hdr_off.checked_add(32)?)?).ok()?;
+    let strtab_end = strtab_offset.checked_add(strtab_size)?;
+    if strtab_end > bytes.len() {
+        return None;
+    }
+    let shstrtab = &bytes[strtab_offset..strtab_end];
+
+    let mut sections = Vec::with_capacity(e_shnum);
+    for idx in 0..e_shnum {
+        let hdr_off = shoff_usize.checked_add(idx.checked_mul(e_shentsize)?)?;
+        let sh_name = usize::try_from(read_u32_le(bytes, hdr_off)?).ok()?;
+        let sh_type = read_u32_le(bytes, hdr_off.checked_add(4)?)?;
+        let sh_offset = read_u64_le(bytes, hdr_off.checked_add(24)?)?;
+        let sh_size = read_u64_le(bytes, hdr_off.checked_add(32)?)?;
+
+        let name = read_cstr_bounded(shstrtab, sh_name, MAX_SECTION_NAME_BYTES)?;
+        let data: &[u8] = if sh_type == SHT_NOBITS || sh_type == SHT_NULL {
+            &[]
+        } else {
+            let off_usize = usize::try_from(sh_offset).ok()?;
+            let size_usize = usize::try_from(sh_size).ok()?;
+            let end_usize = off_usize.checked_add(size_usize)?;
+            if end_usize > bytes.len() {
+                return None;
+            }
+            &bytes[off_usize..end_usize]
+        };
+
+        let digest = blake3::hash(data).to_hex().to_string();
+        sections.push(ParsedElfSection {
+            summary: ElfSectionSummary {
+                index: idx,
+                name,
+                section_type: sh_type,
+                offset: sh_offset,
+                size_bytes: sh_size,
+                blake3: digest,
+            },
+            data,
+        });
+    }
+
+    Some(sections)
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let slice: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn read_cstr_bounded(table: &[u8], offset: usize, max_len: usize) -> Option<String> {
+    if offset >= table.len() {
+        return None;
+    }
+    let slice = &table[offset..table.len().min(offset.saturating_add(max_len))];
+    let mut end = 0usize;
+    while end < slice.len() && slice[end] != 0 {
+        end = end.saturating_add(1);
+    }
+    Some(String::from_utf8_lossy(&slice[..end]).into_owned())
+}
+
+fn classify_ar_divergence(
+    left_members: &[ParsedArMember<'_>],
+    right_members: &[ParsedArMember<'_>],
+    options: &ReproDiffOptions<'_>,
+    findings: &mut Vec<DivergenceFinding>,
+    ar_member_deltas: &mut Vec<ArMemberDelta>,
+    elf_section_deltas: &mut Vec<ElfSectionDelta>,
+) -> DivergenceCategory {
+    let left_seq: Vec<(&str, &str)> = left_members
+        .iter()
+        .map(|member| (member.summary.name.as_str(), member.summary.payload_blake3.as_str()))
+        .collect();
+    let right_seq: Vec<(&str, &str)> = right_members
+        .iter()
+        .map(|member| (member.summary.name.as_str(), member.summary.payload_blake3.as_str()))
+        .collect();
+
+    // Case 1: Identical ordered (name, payload_blake3) sequence -> header metadata (mtime/uid/gid/mode)
+    // leak!
+    if left_seq == right_seq {
+        for (left_m, right_m) in left_members.iter().zip(right_members.iter()) {
+            let l = &left_m.summary;
+            let r = &right_m.summary;
+            if l.mtime != r.mtime || l.uid != r.uid || l.gid != r.gid || l.mode != r.mode {
+                ar_member_deltas.push(ArMemberDelta {
+                    member_name: l.name.clone(),
+                    kind: ArDeltaKind::HeaderMetadataOnly,
+                    left_index: Some(l.index),
+                    right_index: Some(r.index),
+                    left_mtime: Some(l.mtime.clone()),
+                    right_mtime: Some(r.mtime.clone()),
+                    left_uid_gid: Some(format!("{}:{}", l.uid, l.gid)),
+                    right_uid_gid: Some(format!("{}:{}", r.uid, r.gid)),
+                    left_payload_blake3: Some(l.payload_blake3.clone()),
+                    right_payload_blake3: Some(r.payload_blake3.clone()),
+                });
+                push_finding(findings, DivergenceFinding {
+                    category: DivergenceCategory::TimestampLeak,
+                    summary: format!(
+                        "GNU ar member '{}' header metadata differs (mtime {} vs {}, uid:gid {}:{} vs {}:{}, mode {} vs {}) while payload is identical",
+                        l.name, l.mtime, r.mtime, l.uid, l.gid, r.uid, r.gid, l.mode, r.mode
+                    ),
+                    location: Some(l.name.clone()),
+                    byte_offset: None,
+                });
+            }
+        }
+        if findings.is_empty() {
+            push_finding(findings, DivergenceFinding {
+                category: DivergenceCategory::TimestampLeak,
+                summary: "GNU ar archive payloads match in identical order; archive header padding/metadata differs"
+                    .to_string(),
+                location: None,
+                byte_offset: None,
+            });
+        }
+        return DivergenceCategory::TimestampLeak;
+    }
+
+    // Case 2: Exact same multiset of (name, payload_blake3) in a different order -> ReaddirOrderLeak!
+    let mut left_multiset = left_seq.clone();
+    let mut right_multiset = right_seq.clone();
+    left_multiset.sort();
+    right_multiset.sort();
+    if left_multiset == right_multiset {
+        let mut right_positions: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+        for member in right_members {
+            right_positions
+                .entry((member.summary.name.as_str(), member.summary.payload_blake3.as_str()))
+                .or_default()
+                .push(member.summary.index);
+        }
+        let mut used_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for member in left_members {
+            let key = (member.summary.name.as_str(), member.summary.payload_blake3.as_str());
+            let occurrence = used_counts.entry(key).or_insert(0);
+            let right_idx = right_positions.get(&key).and_then(|indices| indices.get(*occurrence).copied());
+            *occurrence = occurrence.saturating_add(1);
+            if right_idx != Some(member.summary.index) {
+                ar_member_deltas.push(ArMemberDelta {
+                    member_name: member.summary.name.clone(),
+                    kind: ArDeltaKind::OrderOnly,
+                    left_index: Some(member.summary.index),
+                    right_index: right_idx,
+                    left_mtime: Some(member.summary.mtime.clone()),
+                    right_mtime: right_idx.map(|idx| right_members[idx].summary.mtime.clone()),
+                    left_uid_gid: None,
+                    right_uid_gid: None,
+                    left_payload_blake3: Some(member.summary.payload_blake3.clone()),
+                    right_payload_blake3: Some(member.summary.payload_blake3.clone()),
+                });
+            }
+        }
+        push_finding(findings, DivergenceFinding {
+            category: DivergenceCategory::ReaddirOrderLeak,
+            summary: format!(
+                "GNU ar archive contains the exact same {} (member, payload) entries in a different order",
+                left_members.len()
+            ),
+            location: None,
+            byte_offset: None,
+        });
+        return DivergenceCategory::ReaddirOrderLeak;
+    }
+
+    // Case 3: Member payloads or member name sets differ.
+    let left_by_key = index_ar_members_by_name(left_members);
+    let right_by_key = index_ar_members_by_name(right_members);
+    let mut all_keys = BTreeSet::new();
+    for key in left_by_key.keys().chain(right_by_key.keys()) {
+        all_keys.insert(key.clone());
+    }
+
+    let mut has_structure_mismatch = false;
+    let mut has_path_leak = false;
+    let mut has_codegen_diff = false;
+    let mut all_payload_diffs_are_build_id = true;
+    let mut saw_payload_diff = false;
+
+    for key in all_keys {
+        match (left_by_key.get(&key), right_by_key.get(&key)) {
+            (Some(&left_m), Some(&right_m)) => {
+                if left_m.summary.payload_blake3 != right_m.summary.payload_blake3 {
+                    saw_payload_diff = true;
+                    ar_member_deltas.push(ArMemberDelta {
+                        member_name: left_m.summary.name.clone(),
+                        kind: ArDeltaKind::PayloadChanged,
+                        left_index: Some(left_m.summary.index),
+                        right_index: Some(right_m.summary.index),
+                        left_mtime: Some(left_m.summary.mtime.clone()),
+                        right_mtime: Some(right_m.summary.mtime.clone()),
+                        left_uid_gid: Some(format!("{}:{}", left_m.summary.uid, left_m.summary.gid)),
+                        right_uid_gid: Some(format!("{}:{}", right_m.summary.uid, right_m.summary.gid)),
+                        left_payload_blake3: Some(left_m.summary.payload_blake3.clone()),
+                        right_payload_blake3: Some(right_m.summary.payload_blake3.clone()),
+                    });
+
+                    let member_category = classify_ar_member_payload_diff(
+                        &left_m.summary.name,
+                        left_m.payload,
+                        right_m.payload,
+                        options,
+                        findings,
+                        elf_section_deltas,
+                    );
+                    match member_category {
+                        DivergenceCategory::PathLeak => {
+                            has_path_leak = true;
+                            all_payload_diffs_are_build_id = false;
+                        }
+                        DivergenceCategory::BuildIdOrRandomnessLeak => {}
+                        _ => {
+                            has_codegen_diff = true;
+                            all_payload_diffs_are_build_id = false;
+                        }
+                    }
+                }
+            }
+            (Some(&left_m), None) => {
+                has_structure_mismatch = true;
+                all_payload_diffs_are_build_id = false;
+                ar_member_deltas.push(ArMemberDelta {
+                    member_name: left_m.summary.name.clone(),
+                    kind: ArDeltaKind::LeftOnly,
+                    left_index: Some(left_m.summary.index),
+                    right_index: None,
+                    left_mtime: Some(left_m.summary.mtime.clone()),
+                    right_mtime: None,
+                    left_uid_gid: Some(format!("{}:{}", left_m.summary.uid, left_m.summary.gid)),
+                    right_uid_gid: None,
+                    left_payload_blake3: Some(left_m.summary.payload_blake3.clone()),
+                    right_payload_blake3: None,
+                });
+                push_finding(findings, DivergenceFinding {
+                    category: DivergenceCategory::SizeOrStructureMismatch,
+                    summary: format!("GNU ar member '{}' exists only in left artifact", left_m.summary.name),
+                    location: Some(left_m.summary.name.clone()),
+                    byte_offset: None,
+                });
+            }
+            (None, Some(&right_m)) => {
+                has_structure_mismatch = true;
+                all_payload_diffs_are_build_id = false;
+                ar_member_deltas.push(ArMemberDelta {
+                    member_name: right_m.summary.name.clone(),
+                    kind: ArDeltaKind::RightOnly,
+                    left_index: None,
+                    right_index: Some(right_m.summary.index),
+                    left_mtime: None,
+                    right_mtime: Some(right_m.summary.mtime.clone()),
+                    left_uid_gid: None,
+                    right_uid_gid: Some(format!("{}:{}", right_m.summary.uid, right_m.summary.gid)),
+                    left_payload_blake3: None,
+                    right_payload_blake3: Some(right_m.summary.payload_blake3.clone()),
+                });
+                push_finding(findings, DivergenceFinding {
+                    category: DivergenceCategory::SizeOrStructureMismatch,
+                    summary: format!("GNU ar member '{}' exists only in right artifact", right_m.summary.name),
+                    location: Some(right_m.summary.name.clone()),
+                    byte_offset: None,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    if has_path_leak {
+        DivergenceCategory::PathLeak
+    } else if saw_payload_diff && !has_structure_mismatch && all_payload_diffs_are_build_id {
+        DivergenceCategory::BuildIdOrRandomnessLeak
+    } else if has_codegen_diff {
+        DivergenceCategory::CodegenNondeterminism
+    } else {
+        DivergenceCategory::SizeOrStructureMismatch
+    }
+}
+
+fn classify_ar_member_payload_diff(
+    member_name: &str,
+    left_payload: &[u8],
+    right_payload: &[u8],
+    options: &ReproDiffOptions<'_>,
+    findings: &mut Vec<DivergenceFinding>,
+    elf_section_deltas: &mut Vec<ElfSectionDelta>,
+) -> DivergenceCategory {
+    if let Some(path_leak) = detect_path_leak_in_diff(left_payload, right_payload, options) {
+        push_finding(findings, DivergenceFinding {
+            category: DivergenceCategory::PathLeak,
+            summary: format!(
+                "GNU ar member '{member_name}' embeds differing ambient/root path '{}'",
+                path_leak.context_snippet
+            ),
+            location: Some(member_name.to_string()),
+            byte_offset: Some(path_leak.byte_offset),
+        });
+        return DivergenceCategory::PathLeak;
+    }
+
+    if let (Some(left_elf), Some(right_elf)) =
+        (parse_elf64_le_internal(left_payload), parse_elf64_le_internal(right_payload))
+    {
+        let mut nested_deltas = Vec::new();
+        let cat = classify_elf_divergence(
+            left_payload,
+            right_payload,
+            &left_elf,
+            &right_elf,
+            options,
+            findings,
+            &mut nested_deltas,
+        );
+        for mut delta in nested_deltas {
+            delta.section_name = format!("{member_name}:{}", delta.section_name);
+            elf_section_deltas.push(delta);
+        }
+        return cat;
+    }
+
+    if let Some((offset, width)) = is_isolated_fixed_width_id_diff(left_payload, right_payload) {
+        push_finding(findings, DivergenceFinding {
+            category: DivergenceCategory::BuildIdOrRandomnessLeak,
+            summary: format!(
+                "GNU ar member '{member_name}' differs only in an isolated {width}-byte fixed-width region at offset {offset}"
+            ),
+            location: Some(member_name.to_string()),
+            byte_offset: Some(offset),
+        });
+        return DivergenceCategory::BuildIdOrRandomnessLeak;
+    }
+
+    push_finding(findings, DivergenceFinding {
+        category: DivergenceCategory::CodegenNondeterminism,
+        summary: format!(
+            "GNU ar member '{member_name}' payload differs ({} bytes vs {} bytes) without path, timestamp, or build-id explanation",
+            left_payload.len(),
+            right_payload.len()
+        ),
+        location: Some(member_name.to_string()),
+        byte_offset: first_differing_offset(left_payload, right_payload),
+    });
+    DivergenceCategory::CodegenNondeterminism
+}
+
+fn index_ar_members_by_name<'a>(
+    members: &'a [ParsedArMember<'a>],
+) -> BTreeMap<(String, usize), &'a ParsedArMember<'a>> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut indexed = BTreeMap::new();
+    for member in members {
+        let count = counts.entry(member.summary.name.as_str()).or_insert(0);
+        indexed.insert((member.summary.name.clone(), *count), member);
+        *count = count.saturating_add(1);
+    }
+    indexed
+}
+
+fn classify_elf_divergence(
+    left_raw: &[u8],
+    right_raw: &[u8],
+    left_sections: &[ParsedElfSection<'_>],
+    right_sections: &[ParsedElfSection<'_>],
+    options: &ReproDiffOptions<'_>,
+    findings: &mut Vec<DivergenceFinding>,
+    elf_section_deltas: &mut Vec<ElfSectionDelta>,
+) -> DivergenceCategory {
+    let left_map = index_elf_sections(left_sections);
+    let right_map = index_elf_sections(right_sections);
+    let mut all_keys = BTreeSet::new();
+    for key in left_map.keys().chain(right_map.keys()) {
+        all_keys.insert(key.clone());
+    }
+
+    let mut path_leak_found = false;
+    let mut non_note_section_changed = false;
+    let mut note_section_changed = false;
+    let mut structural_only_change = false;
+
+    for key in all_keys {
+        match (left_map.get(&key), right_map.get(&key)) {
+            (Some(&left_sec), Some(&right_sec)) => {
+                let l = &left_sec.summary;
+                let r = &right_sec.summary;
+                if l.size_bytes == r.size_bytes && l.blake3 == r.blake3 {
+                    continue;
+                }
+                let kind = if l.size_bytes != r.size_bytes {
+                    ElfSectionDeltaKind::SizeChanged
+                } else {
+                    ElfSectionDeltaKind::ContentChanged
+                };
+                elf_section_deltas.push(ElfSectionDelta {
+                    section_name: l.name.clone(),
+                    kind,
+                    section_type: l.section_type,
+                    left_size: Some(l.size_bytes),
+                    right_size: Some(r.size_bytes),
+                    left_blake3: Some(l.blake3.clone()),
+                    right_blake3: Some(r.blake3.clone()),
+                });
+
+                if let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options) {
+                    path_leak_found = true;
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::PathLeak,
+                        summary: format!(
+                            "ELF section '{}' embeds differing ambient/root path '{}'",
+                            l.name, path_leak.context_snippet
+                        ),
+                        location: Some(l.name.clone()),
+                        byte_offset: Some(path_leak.byte_offset),
+                    });
+                } else if is_elf_note_section(&l.name, l.section_type) && is_elf_note_section(&r.name, r.section_type) {
+                    note_section_changed = true;
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::BuildIdOrRandomnessLeak,
+                        summary: format!(
+                            "ELF note section '{}' differs while build-id/note metadata is isolated",
+                            l.name
+                        ),
+                        location: Some(l.name.clone()),
+                        byte_offset: first_differing_offset(left_sec.data, right_sec.data),
+                    });
+                } else {
+                    non_note_section_changed = true;
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::CodegenNondeterminism,
+                        summary: format!(
+                            "ELF section '{}' differs ({} bytes vs {} bytes)",
+                            l.name, l.size_bytes, r.size_bytes
+                        ),
+                        location: Some(l.name.clone()),
+                        byte_offset: first_differing_offset(left_sec.data, right_sec.data),
+                    });
+                }
+            }
+            (Some(&left_sec), None) => {
+                let l = &left_sec.summary;
+                structural_only_change = true;
+                elf_section_deltas.push(ElfSectionDelta {
+                    section_name: l.name.clone(),
+                    kind: ElfSectionDeltaKind::LeftOnly,
+                    section_type: l.section_type,
+                    left_size: Some(l.size_bytes),
+                    right_size: None,
+                    left_blake3: Some(l.blake3.clone()),
+                    right_blake3: None,
+                });
+                if let Some(leak) = detect_path_leak_in_single(left_sec.data, options) {
+                    path_leak_found = true;
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::PathLeak,
+                        summary: format!(
+                            "left-only ELF section '{}' embeds ambient/root path '{}'",
+                            l.name, leak.context_snippet
+                        ),
+                        location: Some(l.name.clone()),
+                        byte_offset: Some(leak.byte_offset),
+                    });
+                } else {
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::SizeOrStructureMismatch,
+                        summary: format!("ELF section '{}' exists only in left artifact", l.name),
+                        location: Some(l.name.clone()),
+                        byte_offset: None,
+                    });
+                }
+            }
+            (None, Some(&right_sec)) => {
+                let r = &right_sec.summary;
+                structural_only_change = true;
+                elf_section_deltas.push(ElfSectionDelta {
+                    section_name: r.name.clone(),
+                    kind: ElfSectionDeltaKind::RightOnly,
+                    section_type: r.section_type,
+                    left_size: None,
+                    right_size: Some(r.size_bytes),
+                    left_blake3: None,
+                    right_blake3: Some(r.blake3.clone()),
+                });
+                if let Some(leak) = detect_path_leak_in_single(right_sec.data, options) {
+                    path_leak_found = true;
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::PathLeak,
+                        summary: format!(
+                            "right-only ELF section '{}' embeds ambient/root path '{}'",
+                            r.name, leak.context_snippet
+                        ),
+                        location: Some(r.name.clone()),
+                        byte_offset: Some(leak.byte_offset),
+                    });
+                } else {
+                    push_finding(findings, DivergenceFinding {
+                        category: DivergenceCategory::SizeOrStructureMismatch,
+                        summary: format!("ELF section '{}' exists only in right artifact", r.name),
+                        location: Some(r.name.clone()),
+                        byte_offset: None,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    if elf_section_deltas.is_empty() {
+        return classify_raw_divergence(left_raw, right_raw, options, Some("elf-header-or-padding"), findings);
+    }
+    if path_leak_found {
+        DivergenceCategory::PathLeak
+    } else if note_section_changed && !non_note_section_changed && !structural_only_change {
+        DivergenceCategory::BuildIdOrRandomnessLeak
+    } else if non_note_section_changed {
+        DivergenceCategory::CodegenNondeterminism
+    } else {
+        DivergenceCategory::SizeOrStructureMismatch
+    }
+}
+
+fn index_elf_sections<'a>(sections: &'a [ParsedElfSection<'a>]) -> BTreeMap<(String, usize), &'a ParsedElfSection<'a>> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut map = BTreeMap::new();
+    for section in sections {
+        if section.summary.index == 0 && section.summary.section_type == SHT_NULL {
+            continue;
+        }
+        let count = counts.entry(section.summary.name.as_str()).or_insert(0);
+        map.insert((section.summary.name.clone(), *count), section);
+        *count = count.saturating_add(1);
+    }
+    map
+}
+
+fn is_elf_note_section(name: &str, section_type: u32) -> bool {
+    section_type == SHT_NOTE || name == ".note.gnu.build-id" || name.starts_with(".note.")
+}
+
+fn classify_raw_divergence(
+    left: &[u8],
+    right: &[u8],
+    options: &ReproDiffOptions<'_>,
+    location: Option<&str>,
+    findings: &mut Vec<DivergenceFinding>,
+) -> DivergenceCategory {
+    if let Some(leak) = detect_path_leak_in_diff(left, right, options) {
+        push_finding(findings, DivergenceFinding {
+            category: DivergenceCategory::PathLeak,
+            summary: format!("differing bytes contain embedded ambient/root path '{}'", leak.context_snippet),
+            location: location.map(str::to_string),
+            byte_offset: Some(leak.byte_offset),
+        });
+        return DivergenceCategory::PathLeak;
+    }
+
+    if let Some((offset, width)) = is_isolated_fixed_width_id_diff(left, right) {
+        push_finding(findings, DivergenceFinding {
+            category: DivergenceCategory::BuildIdOrRandomnessLeak,
+            summary: format!(
+                "identical-length artifacts differ only in an isolated {width}-byte fixed-width build-id/UUID span at offset {offset}"
+            ),
+            location: location.map(str::to_string),
+            byte_offset: Some(offset),
+        });
+        return DivergenceCategory::BuildIdOrRandomnessLeak;
+    }
+
+    let offset = first_differing_offset(left, right);
+    push_finding(findings, DivergenceFinding {
+        category: DivergenceCategory::SizeOrStructureMismatch,
+        summary: format!("raw artifact payload differs (left {} bytes, right {} bytes)", left.len(), right.len()),
+        location: location.map(str::to_string),
+        byte_offset: offset,
+    });
+    DivergenceCategory::SizeOrStructureMismatch
+}
+
+fn detect_path_leak_in_diff(left: &[u8], right: &[u8], options: &ReproDiffOptions<'_>) -> Option<EntropyLeakFinding> {
+    let forbidden = collect_forbidden_literals(options);
+    let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+    let (left_leaks, _) = scan_with_patterns(left, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+    let (right_leaks, _) = scan_with_patterns(right, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+
+    let left_set: BTreeSet<&EntropyLeakFinding> = left_leaks.iter().collect();
+    let right_set: BTreeSet<&EntropyLeakFinding> = right_leaks.iter().collect();
+
+    if let Some(&finding) = left_set.difference(&right_set).next() {
+        return Some(finding.clone());
+    }
+    if let Some(&finding) = right_set.difference(&left_set).next() {
+        return Some(finding.clone());
+    }
+    None
+}
+
+fn detect_path_leak_in_single(bytes: &[u8], options: &ReproDiffOptions<'_>) -> Option<EntropyLeakFinding> {
+    let forbidden = collect_forbidden_literals(options);
+    let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+    let (leaks, _) = scan_with_patterns(bytes, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+    leaks.into_iter().next()
+}
+
+fn is_isolated_fixed_width_id_diff(left: &[u8], right: &[u8]) -> Option<(usize, usize)> {
+    if left.len() != right.len() || left.is_empty() {
+        return None;
+    }
+    let first = first_differing_offset(left, right)?;
+    let mut last = left.len().saturating_sub(1);
+    while last > first && left[last] == right[last] {
+        last = last.saturating_sub(1);
+    }
+    let span = last.checked_sub(first)?.checked_add(1)?;
+    let is_fixed_id_width = matches!(span, 16 | 20 | 32 | 36);
+    if is_fixed_id_width && left.len() >= span.saturating_mul(2) {
+        Some((first, span))
+    } else {
+        None
+    }
+}
+
+fn first_differing_offset(left: &[u8], right: &[u8]) -> Option<usize> {
+    let shared = left.len().min(right.len());
+    for idx in 0..shared {
+        if left[idx] != right[idx] {
+            return Some(idx);
+        }
+    }
+    if left.len() != right.len() { Some(shared) } else { None }
+}
+
+fn push_finding(findings: &mut Vec<DivergenceFinding>, finding: DivergenceFinding) {
+    if findings.len() < MAX_DIVERGENCE_FINDINGS {
+        findings.push(finding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    struct TestArEntry<'a> {
+        name: &'a str,
+        mtime: u64,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        payload: &'a [u8],
+    }
+
+    fn build_synthetic_ar(entries: &[TestArEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(AR_MAGIC);
+        for entry in entries {
+            let formatted_name = if entry.name.starts_with('/') {
+                entry.name.to_string()
+            } else {
+                format!("{}/", entry.name)
+            };
+            let header = format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+                formatted_name,
+                entry.mtime,
+                entry.uid,
+                entry.gid,
+                entry.mode,
+                entry.payload.len()
+            );
+            assert_eq!(header.len(), AR_HEADER_BYTES);
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(entry.payload);
+            if entry.payload.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    struct TestElfSection<'a> {
+        name: &'a str,
+        sh_type: u32,
+        data: &'a [u8],
+    }
+
+    fn build_synthetic_elf64_le(sections: &[TestElfSection<'_>]) -> Vec<u8> {
+        // Build .shstrtab with leading NUL byte, each user section name, and ".shstrtab".
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            let offset = u32::try_from(shstrtab.len()).expect("shstrtab offset fits u32");
+            name_offsets.push(offset);
+            shstrtab.extend_from_slice(section.name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstrtab_name_offset = u32::try_from(shstrtab.len()).expect("shstrtab name offset fits u32");
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut image = vec![0u8; ELF64_EHDR_MIN_BYTES];
+        image[0..4].copy_from_slice(ELF_MAGIC);
+        image[4] = ELF_CLASS_64;
+        image[5] = ELF_DATA_LSB;
+        image[6] = 1; // EV_CURRENT
+
+        let mut data_offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            let off = u64::try_from(image.len()).expect("section offset fits u64");
+            data_offsets.push(off);
+            if section.sh_type != SHT_NOBITS {
+                image.extend_from_slice(section.data);
+            }
+        }
+        let shstrtab_data_off = u64::try_from(image.len()).expect("shstrtab data offset fits u64");
+        image.extend_from_slice(&shstrtab);
+
+        // Align section header table to 8 bytes.
+        while !image.len().is_multiple_of(8) {
+            image.push(0);
+        }
+        let shoff = u64::try_from(image.len()).expect("shoff fits u64");
+        // SHT_NULL + user sections + .shstrtab
+        let shnum = u16::try_from(sections.len() + 2).expect("shnum fits u16");
+        let shstrndx = u16::try_from(sections.len() + 1).expect("shstrndx fits u16");
+
+        image[40..48].copy_from_slice(&shoff.to_le_bytes());
+        image[58..60].copy_from_slice(&64u16.to_le_bytes());
+        image[60..62].copy_from_slice(&shnum.to_le_bytes());
+        image[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+
+        // Entry 0: SHT_NULL
+        image.extend_from_slice(&[0u8; 64]);
+
+        // User sections
+        for (idx, section) in sections.iter().enumerate() {
+            let mut shdr = [0u8; 64];
+            shdr[0..4].copy_from_slice(&name_offsets[idx].to_le_bytes());
+            shdr[4..8].copy_from_slice(&section.sh_type.to_le_bytes());
+            shdr[24..32].copy_from_slice(&data_offsets[idx].to_le_bytes());
+            let sz = u64::try_from(section.data.len()).expect("section size fits u64");
+            shdr[32..40].copy_from_slice(&sz.to_le_bytes());
+            image.extend_from_slice(&shdr);
+        }
+
+        // Last entry: .shstrtab
+        let mut strtab_shdr = [0u8; 64];
+        strtab_shdr[0..4].copy_from_slice(&shstrtab_name_offset.to_le_bytes());
+        strtab_shdr[4..8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        strtab_shdr[24..32].copy_from_slice(&shstrtab_data_off.to_le_bytes());
+        let strtab_sz = u64::try_from(shstrtab.len()).expect("shstrtab size fits u64");
+        strtab_shdr[32..40].copy_from_slice(&strtab_sz.to_le_bytes());
+        image.extend_from_slice(&strtab_shdr);
+
+        image
+    }
+
+    #[test]
+    fn gnu_ar_identical_reports_identical() {
+        let ar = build_synthetic_ar(&[
+            TestArEntry {
+                name: "lib.rmeta",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"rmeta-payload",
+            },
+            TestArEntry {
+                name: "unit.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"obj-payload",
+            },
+        ]);
+        let members = parse_gnu_ar_members(&ar).expect("valid ar");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].name, "lib.rmeta");
+        assert_eq!(members[1].name, "unit.o");
+
+        let report = classify_artifact_divergence(&ar, &ar, &ReproDiffOptions::default());
+        assert!(report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::Identical);
+        assert!(report.findings.is_empty());
+        assert!(report.ar_member_deltas.is_empty());
+    }
+
+    #[test]
+    fn gnu_ar_mtime_only_diff_classifies_as_timestamp_leak() {
+        let left = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1_700_000_001,
+            uid: 1000,
+            gid: 1000,
+            mode: 0o100644,
+            payload: b"deterministic-object-bytes",
+        }]);
+        let right = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1_700_000_999,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"deterministic-object-bytes",
+        }]);
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::TimestampLeak);
+        assert_eq!(report.ar_member_deltas.len(), 1);
+        assert_eq!(report.ar_member_deltas[0].kind, ArDeltaKind::HeaderMetadataOnly);
+        assert_eq!(report.ar_member_deltas[0].left_mtime.as_deref(), Some("1700000001"));
+        assert_eq!(report.ar_member_deltas[0].right_mtime.as_deref(), Some("1700000999"));
+    }
+
+    #[test]
+    fn gnu_ar_swapped_member_order_classifies_as_readdir_order_leak() {
+        let left = build_synthetic_ar(&[
+            TestArEntry {
+                name: "alpha.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"alpha-bytes",
+            },
+            TestArEntry {
+                name: "beta.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"beta-bytes",
+            },
+        ]);
+        let right = build_synthetic_ar(&[
+            TestArEntry {
+                name: "beta.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"beta-bytes",
+            },
+            TestArEntry {
+                name: "alpha.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"alpha-bytes",
+            },
+        ]);
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::ReaddirOrderLeak);
+        assert_eq!(report.ar_member_deltas.len(), 2);
+        assert!(report.ar_member_deltas.iter().all(|delta| delta.kind == ArDeltaKind::OrderOnly));
+    }
+
+    #[test]
+    fn gnu_ar_embedded_home_path_classifies_as_path_leak() {
+        let left = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"prefix-/home/alice/src/lib.rs\0suffix",
+        }]);
+        let right = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"prefix-/home/bob/src/lib.rs\0suffix",
+        }]);
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::PathLeak);
+        assert!(!report.entropy_leaks.is_empty());
+        assert!(report.entropy_leaks.iter().any(|leak| leak.category == EntropyLeakCategory::HomeDirectoryPath));
+    }
+
+    #[test]
+    fn gnu_ar_payload_diff_without_path_or_build_id_classifies_as_codegen_nondeterminism() {
+        let left = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"machine-code-sequence-aaaa-1111",
+        }]);
+        let right = build_synthetic_ar(&[TestArEntry {
+            name: "unit.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"machine-code-sequence-zzzz-9999",
+        }]);
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::CodegenNondeterminism);
+        assert_eq!(report.ar_member_deltas.len(), 1);
+        assert_eq!(report.ar_member_deltas[0].kind, ArDeltaKind::PayloadChanged);
+    }
+
+    #[test]
+    fn elf64_build_id_note_only_diff_classifies_as_build_id_or_randomness_leak() {
+        let left = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1, // SHT_PROGBITS
+                data: &[0x90, 0x90, 0xC3, 0x00],
+            },
+            TestElfSection {
+                name: ".rodata",
+                sh_type: 1,
+                data: b"mantle-clean-rodata\0",
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &[0x11; 20],
+            },
+        ]);
+        let right = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0x90, 0xC3, 0x00],
+            },
+            TestElfSection {
+                name: ".rodata",
+                sh_type: 1,
+                data: b"mantle-clean-rodata\0",
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &[0x22; 20],
+            },
+        ]);
+
+        let sections = parse_elf64_le_sections(&left).expect("valid elf64");
+        assert!(sections.iter().any(|s| s.name == ".note.gnu.build-id"));
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+        assert_eq!(report.elf_section_deltas.len(), 1);
+        assert_eq!(report.elf_section_deltas[0].section_name, ".note.gnu.build-id");
+        assert_eq!(report.elf_section_deltas[0].kind, ElfSectionDeltaKind::ContentChanged);
+    }
+
+    #[test]
+    fn elf64_text_diff_classifies_as_codegen_nondeterminism() {
+        let left = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x48, 0x89, 0xE5, 0xC3],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &[0xAA; 20],
+            },
+        ]);
+        let right = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x55, 0x48, 0x89, 0xC3],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &[0xAA; 20],
+            },
+        ]);
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::CodegenNondeterminism);
+        assert_eq!(report.elf_section_deltas.len(), 1);
+        assert_eq!(report.elf_section_deltas[0].section_name, ".text");
+    }
+
+    #[test]
+    fn entropy_leak_scanner_reports_exact_offsets_and_custom_forbidden_literals() {
+        let blob =
+            b"ok\0/home/brittonr/repo\0mid\0/tmp/.tmpXYZ/out\0/var/tmp/scratch\0/Users/dev/src\0britton-desktop\0";
+        let findings = scan_artifact_entropy_leaks(blob, &["britton-desktop"]);
+        assert_eq!(findings.len(), 5);
+
+        assert_eq!(findings[0].category, EntropyLeakCategory::HomeDirectoryPath);
+        assert_eq!(findings[0].byte_offset, 3);
+        assert_eq!(findings[0].context_snippet, "/home/brittonr/repo");
+
+        assert_eq!(findings[1].category, EntropyLeakCategory::EphemeralTmpPath);
+        assert_eq!(findings[1].byte_offset, 27);
+        assert_eq!(findings[1].context_snippet, "/tmp/.tmpXYZ/out");
+
+        assert_eq!(findings[2].category, EntropyLeakCategory::VarTmpPath);
+        assert_eq!(findings[2].byte_offset, 44);
+        assert_eq!(findings[2].context_snippet, "/var/tmp/scratch");
+
+        assert_eq!(findings[3].category, EntropyLeakCategory::MacOsUserPath);
+        assert_eq!(findings[3].byte_offset, 61);
+        assert_eq!(findings[3].context_snippet, "/Users/dev/src");
+
+        assert_eq!(findings[4].category, EntropyLeakCategory::ForbiddenCustomPrefix);
+        assert_eq!(findings[4].byte_offset, 76);
+        assert_eq!(findings[4].context_snippet, "britton-desktop");
+
+        let clean_report = build_entropy_scan_report(b"clean-canonical-artifact-bytes", &["britton-desktop"]);
+        assert!(clean_report.clean);
+        assert!(clean_report.findings.is_empty());
+        assert!(!clean_report.truncated);
+    }
+
+    #[test]
+    fn raw_custom_build_root_diff_classifies_as_path_leak() {
+        let left = b"hdr:/build-a/workspace/crate/src/lib.rs:end";
+        let right = b"hdr:/build-b/workspace/crate/src/lib.rs:end";
+        let options = ReproDiffOptions {
+            left_root: Some("/build-a"),
+            right_root: Some("/build-b"),
+            extra_forbidden_literals: &[],
+        };
+        let report = classify_artifact_divergence(left, right, &options);
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::PathLeak);
+        assert!(!report.entropy_leaks.is_empty());
+    }
+
+    #[test]
+    fn raw_isolated_uuid_span_classifies_as_build_id_or_randomness_leak() {
+        let mut left = vec![0x42u8; 128];
+        let mut right = vec![0x42u8; 128];
+        left[48..64].copy_from_slice(&[0x10; 16]);
+        right[48..64].copy_from_slice(&[0x20; 16]);
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+    }
+
+    #[test]
+    fn gnu_ar_nested_elf_build_id_diff_and_extended_names_classify_cleanly() {
+        let elf_left = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xC3],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &[0x01; 20],
+            },
+        ]);
+        let elf_right = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xC3],
+            },
+            TestElfSection {
+                name: ".note.gnu.build-id",
+                sh_type: SHT_NOTE,
+                data: &[0x02; 20],
+            },
+        ]);
+
+        let ext_table = b"very_long_crate_codegen_unit_0.rcgu.o/\n";
+        let left = build_synthetic_ar(&[
+            TestArEntry {
+                name: "//",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0,
+                payload: ext_table,
+            },
+            TestArEntry {
+                name: "/0",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: &elf_left,
+            },
+        ]);
+        let right = build_synthetic_ar(&[
+            TestArEntry {
+                name: "//",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0,
+                payload: ext_table,
+            },
+            TestArEntry {
+                name: "/0",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: &elf_right,
+            },
+        ]);
+
+        let members = parse_gnu_ar_members(&left).expect("valid extended-name ar");
+        assert_eq!(members[1].name, "very_long_crate_codegen_unit_0.rcgu.o");
+
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert!(!report.identical);
+        assert_eq!(report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+        assert_eq!(report.elf_section_deltas.len(), 1);
+        assert_eq!(
+            report.elf_section_deltas[0].section_name,
+            "very_long_crate_codegen_unit_0.rcgu.o:.note.gnu.build-id"
+        );
+    }
+
+    #[test]
+    fn gnu_ar_missing_member_and_malformed_headers_are_handled_safely() {
+        let left = build_synthetic_ar(&[
+            TestArEntry {
+                name: "a.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"aaa",
+            },
+            TestArEntry {
+                name: "b.o",
+                mtime: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+                payload: b"bbb",
+            },
+        ]);
+        let right = build_synthetic_ar(&[TestArEntry {
+            name: "a.o",
+            mtime: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o100644,
+            payload: b"aaa",
+        }]);
+        let report = classify_artifact_divergence(&left, &right, &ReproDiffOptions::default());
+        assert_eq!(report.primary_category, DivergenceCategory::SizeOrStructureMismatch);
+        assert_eq!(report.ar_member_deltas.len(), 1);
+        assert_eq!(report.ar_member_deltas[0].kind, ArDeltaKind::LeftOnly);
+
+        // Truncated/malformed headers must never panic.
+        assert!(parse_gnu_ar_members(b"!<arch>\ntruncated").is_none());
+        assert!(parse_elf64_le_sections(b"\x7fELF\x02\x01truncated").is_none());
+    }
+}

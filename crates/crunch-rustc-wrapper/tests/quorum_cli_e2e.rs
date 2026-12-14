@@ -10,6 +10,10 @@ use crunch_rust_cache::quorum::QuorumPromotionPolicy;
 use crunch_rust_cache::quorum::QuorumPromotionReceipt;
 use crunch_rust_cache::quorum::TrustedBuilderKey;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::repro_diff::DivergenceCategory;
+use crunch_rust_cache_core::repro_diff::EntropyLeakCategory;
+use crunch_rust_cache_core::repro_diff::EntropyScanReport;
+use crunch_rust_cache_core::repro_diff::ReproDiffReport;
 use crunch_rustc_wrapper::quorum_cli::EXIT_REPRODUCIBILITY_DIVERGENCE;
 use crunch_rustc_wrapper::quorum_cli::EXIT_USAGE;
 use crunch_rustc_wrapper::quorum_cli::KeygenOutput;
@@ -811,4 +815,288 @@ fn status_reports_divergent_and_rejects_orphaned_receipt_fail_closed() {
         .status
         .success()
     );
+}
+
+fn synthetic_ar(entries: &[(&str, u64, u32, u32, &[u8])]) -> Vec<u8> {
+    let mut out = b"!<arch>\n".to_vec();
+    for &(name, mtime, uid, gid, payload) in entries {
+        let formatted_name = if name.starts_with('/') {
+            name.to_string()
+        } else {
+            format!("{name}/")
+        };
+        let header = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+            formatted_name,
+            mtime,
+            uid,
+            gid,
+            0o100644u32,
+            payload.len()
+        );
+        assert_eq!(header.len(), 60);
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+fn synthetic_elf64_le(sections: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut shstrtab = vec![0u8];
+    let mut name_offsets = Vec::with_capacity(sections.len());
+    for &(name, _, _) in sections {
+        name_offsets.push(u32::try_from(shstrtab.len()).expect("offset"));
+        shstrtab.extend_from_slice(name.as_bytes());
+        shstrtab.push(0);
+    }
+    let shstrtab_name_off = u32::try_from(shstrtab.len()).expect("offset");
+    shstrtab.extend_from_slice(b".shstrtab\0");
+
+    let mut image = vec![0u8; 64];
+    image[0..4].copy_from_slice(b"\x7fELF");
+    image[4] = 2; // ELFCLASS64
+    image[5] = 1; // ELFDATA2LSB
+    image[6] = 1;
+
+    let mut data_offsets = Vec::with_capacity(sections.len());
+    for &(_, _, data) in sections {
+        data_offsets.push(u64::try_from(image.len()).expect("offset"));
+        image.extend_from_slice(data);
+    }
+    let shstrtab_data_off = u64::try_from(image.len()).expect("offset");
+    image.extend_from_slice(&shstrtab);
+    while !image.len().is_multiple_of(8) {
+        image.push(0);
+    }
+
+    let shoff = u64::try_from(image.len()).expect("shoff");
+    let shnum = u16::try_from(sections.len() + 2).expect("shnum");
+    let shstrndx = u16::try_from(sections.len() + 1).expect("shstrndx");
+    image[40..48].copy_from_slice(&shoff.to_le_bytes());
+    image[58..60].copy_from_slice(&64u16.to_le_bytes());
+    image[60..62].copy_from_slice(&shnum.to_le_bytes());
+    image[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+
+    image.extend_from_slice(&[0u8; 64]); // SHT_NULL
+    for (idx, &(_, sh_type, data)) in sections.iter().enumerate() {
+        let mut shdr = [0u8; 64];
+        shdr[0..4].copy_from_slice(&name_offsets[idx].to_le_bytes());
+        shdr[4..8].copy_from_slice(&sh_type.to_le_bytes());
+        shdr[24..32].copy_from_slice(&data_offsets[idx].to_le_bytes());
+        shdr[32..40].copy_from_slice(&u64::try_from(data.len()).expect("len").to_le_bytes());
+        image.extend_from_slice(&shdr);
+    }
+
+    let mut strtab_shdr = [0u8; 64];
+    strtab_shdr[0..4].copy_from_slice(&shstrtab_name_off.to_le_bytes());
+    strtab_shdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+    strtab_shdr[24..32].copy_from_slice(&shstrtab_data_off.to_le_bytes());
+    strtab_shdr[32..40].copy_from_slice(&u64::try_from(shstrtab.len()).expect("len").to_le_bytes());
+    image.extend_from_slice(&strtab_shdr);
+
+    image
+}
+
+#[test]
+fn end_to_end_repro_diff_classifies_all_divergence_categories_and_rejects_symlinks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Identical GNU ar archive -> exit 0.
+    let ar_a = dir.path().join("identical_a.rlib");
+    let ar_b = dir.path().join("identical_b.rlib");
+    let identical_bytes = synthetic_ar(&[("unit.o", 1, 0, 0, b"clean-bytes")]);
+    fs::write(&ar_a, &identical_bytes).expect("write ar_a");
+    fs::write(&ar_b, &identical_bytes).expect("write ar_b");
+    let out_eq = run_quorum(&[
+        "diff",
+        "--left",
+        ar_a.to_str().expect("utf8"),
+        "--right",
+        ar_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_eq.status.success(), "stderr={}", String::from_utf8_lossy(&out_eq.stderr));
+    let eq_report: ReproDiffReport = serde_json::from_slice(&out_eq.stdout).expect("parse eq report");
+    assert!(eq_report.identical);
+    assert_eq!(eq_report.primary_category, DivergenceCategory::Identical);
+
+    // 2. TimestampLeak -> exit 2.
+    let ts_a = dir.path().join("ts_a.rlib");
+    let ts_b = dir.path().join("ts_b.rlib");
+    fs::write(&ts_a, synthetic_ar(&[("unit.o", 100, 1000, 1000, b"same-payload")])).expect("write ts_a");
+    fs::write(&ts_b, synthetic_ar(&[("unit.o", 200, 0, 0, b"same-payload")])).expect("write ts_b");
+    let out_ts = run_quorum(&[
+        "diff",
+        "--left",
+        ts_a.to_str().expect("utf8"),
+        "--right",
+        ts_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(out_ts.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let ts_report: ReproDiffReport = serde_json::from_slice(&out_ts.stdout).expect("parse ts report");
+    assert!(!ts_report.identical);
+    assert_eq!(ts_report.primary_category, DivergenceCategory::TimestampLeak);
+    assert_eq!(ts_report.ar_member_deltas.len(), 1);
+
+    // 3. ReaddirOrderLeak -> exit 2.
+    let ord_a = dir.path().join("ord_a.rlib");
+    let ord_b = dir.path().join("ord_b.rlib");
+    fs::write(&ord_a, synthetic_ar(&[("a.o", 1, 0, 0, b"aaa"), ("b.o", 1, 0, 0, b"bbb")])).expect("write ord_a");
+    fs::write(&ord_b, synthetic_ar(&[("b.o", 1, 0, 0, b"bbb"), ("a.o", 1, 0, 0, b"aaa")])).expect("write ord_b");
+    let out_ord = run_quorum(&[
+        "diff",
+        "--left",
+        ord_a.to_str().expect("utf8"),
+        "--right",
+        ord_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(out_ord.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let ord_report: ReproDiffReport = serde_json::from_slice(&out_ord.stdout).expect("parse ord report");
+    assert_eq!(ord_report.primary_category, DivergenceCategory::ReaddirOrderLeak);
+
+    // 4. PathLeak with explicit --left-root / --right-root -> exit 2.
+    let path_a = dir.path().join("path_a.rlib");
+    let path_b = dir.path().join("path_b.rlib");
+    fs::write(&path_a, synthetic_ar(&[("unit.o", 1, 0, 0, b"src=/work/tree-a/src/lib.rs\0")])).expect("write path_a");
+    fs::write(&path_b, synthetic_ar(&[("unit.o", 1, 0, 0, b"src=/work/tree-b/src/lib.rs\0")])).expect("write path_b");
+    let out_path = run_quorum(&[
+        "diff",
+        "--left",
+        path_a.to_str().expect("utf8"),
+        "--right",
+        path_b.to_str().expect("utf8"),
+        "--left-root",
+        "/work/tree-a",
+        "--right-root",
+        "/work/tree-b",
+    ]);
+    assert_eq!(out_path.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let path_report: ReproDiffReport = serde_json::from_slice(&out_path.stdout).expect("parse path report");
+    assert_eq!(path_report.primary_category, DivergenceCategory::PathLeak);
+    assert!(!path_report.entropy_leaks.is_empty());
+
+    // 5. ELF64 BuildIdOrRandomnessLeak -> exit 2.
+    let elf_a = dir.path().join("elf_a.so");
+    let elf_b = dir.path().join("elf_b.so");
+    fs::write(
+        &elf_a,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xC3, 0x00, 0x00]),
+            (".note.gnu.build-id", 7, &[0x11; 20]),
+        ]),
+    )
+    .expect("write elf_a");
+    fs::write(
+        &elf_b,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xC3, 0x00, 0x00]),
+            (".note.gnu.build-id", 7, &[0x22; 20]),
+        ]),
+    )
+    .expect("write elf_b");
+    let out_elf = run_quorum(&[
+        "diff",
+        "--left",
+        elf_a.to_str().expect("utf8"),
+        "--right",
+        elf_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(out_elf.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let elf_report: ReproDiffReport = serde_json::from_slice(&out_elf.stdout).expect("parse elf report");
+    assert_eq!(elf_report.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+    assert_eq!(elf_report.elf_section_deltas.len(), 1);
+    assert_eq!(elf_report.elf_section_deltas[0].section_name, ".note.gnu.build-id");
+
+    // 6. Symlinked artifact rejected fail-closed.
+    let sym_left = dir.path().join("symlink_left.rlib");
+    create_symlink(&ar_a, &sym_left);
+    let out_sym = run_quorum(&[
+        "diff",
+        "--left",
+        sym_left.to_str().expect("utf8"),
+        "--right",
+        ar_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(out_sym.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_sym.stderr).contains("repro-artifact-path-is-symlink"));
+
+    // 7. Missing/invalid diff args exit 64.
+    let out_usage = run_quorum(&["diff", "--left", ar_a.to_str().expect("utf8")]);
+    assert_eq!(out_usage.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_repro_probe_enforces_entropy_leak_scanning_and_diff_gates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let clean_path = dir.path().join("clean.bin");
+    fs::write(&clean_path, b"pure-canonical-mantle-artifact").expect("write clean");
+
+    let leaky_path = dir.path().join("leaky.bin");
+    fs::write(&leaky_path, b"hdr:/home/alice/repo:/tmp/.tmpABC/stage:britton-desktop:end").expect("write leaky");
+
+    // 1. --scan-only clean -> exit 0.
+    let scan_clean = run_quorum(&[
+        "repro-probe",
+        "--scan-only",
+        clean_path.to_str().expect("utf8"),
+        "--forbidden",
+        "britton-desktop",
+    ]);
+    assert!(scan_clean.status.success(), "stderr={}", String::from_utf8_lossy(&scan_clean.stderr));
+    let clean_report: EntropyScanReport = serde_json::from_slice(&scan_clean.stdout).expect("parse clean scan");
+    assert!(clean_report.clean);
+    assert!(clean_report.findings.is_empty());
+
+    // 2. --scan-only leaky -> exit 2 with exact findings.
+    let scan_leaky = run_quorum(&[
+        "repro-probe",
+        "--scan-only",
+        leaky_path.to_str().expect("utf8"),
+        "--forbidden",
+        "britton-desktop",
+    ]);
+    assert_eq!(scan_leaky.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let leaky_report: EntropyScanReport = serde_json::from_slice(&scan_leaky.stdout).expect("parse leaky scan");
+    assert!(!leaky_report.clean);
+    assert_eq!(leaky_report.findings.len(), 3);
+    assert_eq!(leaky_report.findings[0].category, EntropyLeakCategory::HomeDirectoryPath);
+    assert_eq!(leaky_report.findings[1].category, EntropyLeakCategory::EphemeralTmpPath);
+    assert_eq!(leaky_report.findings[2].category, EntropyLeakCategory::ForbiddenCustomPrefix);
+
+    // 3. repro-probe diff mode on identical clean files -> exit 0.
+    let probe_clean = run_quorum(&[
+        "repro-probe",
+        "--left",
+        clean_path.to_str().expect("utf8"),
+        "--right",
+        clean_path.to_str().expect("utf8"),
+    ]);
+    assert!(probe_clean.status.success());
+
+    // 4. repro-probe diff mode on identical LEAKY files -> exit 2 (entropy leak blocks promotion!).
+    let probe_identical_leaky = run_quorum(&[
+        "repro-probe",
+        "--left",
+        leaky_path.to_str().expect("utf8"),
+        "--right",
+        leaky_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(probe_identical_leaky.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let leaky_diff_report: ReproDiffReport =
+        serde_json::from_slice(&probe_identical_leaky.stdout).expect("parse leaky diff");
+    assert!(leaky_diff_report.identical);
+    assert!(!leaky_diff_report.entropy_leaks.is_empty());
+
+    // 5. Conflicting --scan-only + --left -> exit 64.
+    let conflict = run_quorum(&[
+        "repro-probe",
+        "--scan-only",
+        clean_path.to_str().expect("utf8"),
+        "--left",
+        clean_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(conflict.status.code(), Some(EXIT_USAGE));
 }

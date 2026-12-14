@@ -112,6 +112,19 @@ const WRAPPER_MANIFEST_ENV: &str = "MANTLE_RUSTC_MANIFEST";
 const WRAPPER_MANIFEST_DIR_ENV: &str = "MANTLE_RUSTC_MANIFEST_DIR";
 const WRAPPER_MANIFEST_REF_ENV: &str = "MANTLE_RUSTC_MANIFEST_REF";
 const BWRAP_BASENAME: &str = "bwrap";
+
+/// Canonical hostname pinned inside the isolated UTS namespace of the
+/// production `bwrap` compiler sandbox.
+pub const CANONICAL_SANDBOX_HOSTNAME: &str = "mantle-build";
+
+/// Canonical deterministic environment defaults injected into the sandboxed
+/// compiler process unless explicitly overridden by admitted request policy.
+pub const CANONICAL_SANDBOX_ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("SOURCE_DATE_EPOCH", "1"),
+    ("LC_ALL", "C"),
+    ("LANG", "C"),
+    ("TZ", "UTC"),
+];
 const RECEIPT_SUFFIX: &str = ".json";
 const TEMP_SUFFIX: &str = ".tmp";
 const DIRECTORY_IDENTITY_DOMAIN: &[u8] = b"mantle.rustc-wrapper.directory.v1";
@@ -1648,18 +1661,35 @@ fn sandbox_command(
     let is_bwrap = sandbox_path.file_name().and_then(|name| name.to_str()) == Some(BWRAP_BASENAME);
     let mut command = Command::new(&policy.sandbox_program);
     command.env_clear();
+    for &(name, default_value) in CANONICAL_SANDBOX_ENV_DEFAULTS {
+        if !request.input.admitted_environment.contains_key(name) {
+            command.env(name, default_value);
+        }
+    }
     for (name, value) in &request.input.admitted_environment {
         command.env(name, value);
     }
     if is_bwrap {
         command.args([
             "--die-with-parent",
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--unshare-uts",
+            "--hostname",
+            CANONICAL_SANDBOX_HOSTNAME,
+            "--unshare-pid",
+            "--unshare-ipc",
             "--unshare-net",
             "--new-session",
             "--tmpfs",
             "/",
             "--dev",
             "/dev",
+            "--proc",
+            "/proc",
         ]);
         command.args(["--dir", &request.input.working_directory]);
         let mut bound_paths = BTreeSet::new();
@@ -3457,6 +3487,181 @@ mod tests {
         assert_eq!(output.stdout, EXPECTED_STDOUT);
         assert_eq!(output.stderr, EXPECTED_STDERR);
         assert_eq!(fs::read(&output_path).unwrap(), EXPECTED_OUTPUT);
+    }
+
+    #[test]
+    fn production_bubblewrap_enforces_canonical_hostname_env_and_namespace_isolation() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 1_048_576;
+        const EXECUTABLE_LIMIT_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+        const ELAPSED_LIMIT_MILLIS: u64 = 5_000;
+        const STREAM_LIMIT_BYTES: u64 = 4_096;
+        const NETWORK_LEAK_STATUS: i32 = 66;
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let work_root = root.path().join("work");
+        let stage_root = root.path().join("stage");
+        fs::create_dir(&work_root).unwrap();
+        fs::create_dir(&stage_root).unwrap();
+        let output_path = stage_root.join("probe.txt");
+        let output_text = output_path.to_str().unwrap().to_string();
+        let network_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let network_port = network_listener.local_addr().unwrap().port();
+        let bwrap_path = find_test_executable(BWRAP_BASENAME);
+        let bwrap_text = bwrap_path.to_str().unwrap().to_string();
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let shell_path = fs::canonicalize(find_test_executable("sh")).unwrap();
+        let shell_text = shell_path.to_str().unwrap().to_string();
+        let shell_digest = hash_file_bounded(&shell_path, EXECUTABLE_LIMIT_BYTES).unwrap();
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        readable_roots.sort();
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "production-bwrap-canonical-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::Off,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text.clone()],
+            allowed_environment: vec!["SOURCE_DATE_EPOCH".to_string()],
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: ELAPSED_LIMIT_MILLIS,
+                stdout_bytes: STREAM_LIMIT_BYTES,
+                stderr_bytes: STREAM_LIMIT_BYTES,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_text,
+            sandbox_program_blake3: bwrap_digest.clone(),
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: false,
+            local_writes_enabled: false,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        let probe_script = format!(
+            "read -r h < /proc/sys/kernel/hostname; \
+             if (: >\"/dev/tcp/127.0.0.1/$2\") 2>/dev/null; then exit {NETWORK_LEAK_STATUS}; fi; \
+             printf 'host=%s|epoch=%s|lc_all=%s|lang=%s|tz=%s|pid=%s' \"$h\" \"$SOURCE_DATE_EPOCH\" \"$LC_ALL\" \"$LANG\" \"$TZ\" \"$$\" > \"$1\""
+        );
+        let arguments = vec![
+            "-c".to_string(),
+            probe_script,
+            "mantle-bwrap-canonical-probe".to_string(),
+            output_text.clone(),
+            network_port.to_string(),
+        ];
+        let request = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: shell_text.clone(),
+            arguments: arguments.clone(),
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_root.display().to_string(),
+            output_contracts: vec![WrapperOutputContract {
+                staged_relative_path: "probe.txt".to_string(),
+                destination_path: output_text.clone(),
+                kind: WrapperArtifactKind::File,
+                max_bytes: ARTIFACT_LIMIT_BYTES,
+                executable: false,
+            }],
+        })
+        .unwrap();
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: shell_path.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: shell_digest,
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: "/nix/store".to_string(),
+                kind: DeclaredInputKind::Directory,
+                digest_blake3: bwrap_digest,
+            },
+        ];
+
+        let command = sandbox_command(&policy, &request, &declared_inputs, &stage_root, &arguments).unwrap();
+        let command_args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        for required_flag in [
+            "--unshare-user",
+            "--unshare-uts",
+            "--hostname",
+            CANONICAL_SANDBOX_HOSTNAME,
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-net",
+        ] {
+            assert!(
+                command_args.iter().any(|arg| arg == required_flag),
+                "bwrap args missing {required_flag}: {command_args:?}"
+            );
+        }
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+        let output = execute_compiler(&context, &request, &declared_inputs, &stage_root, &arguments).unwrap();
+        assert_eq!(output.status, 0, "stderr={}", String::from_utf8_lossy(&output.stderr));
+        let observed = fs::read_to_string(&output_path).unwrap();
+        assert!(
+            observed.starts_with("host=mantle-build|epoch=1|lc_all=C|lang=C|tz=UTC|pid="),
+            "unexpected canonical sandbox observation: {observed}"
+        );
+        let sandbox_pid: u32 = observed.rsplit_once("|pid=").unwrap().1.parse().unwrap();
+        assert!(sandbox_pid <= 4, "expected isolated PID namespace (low PID), got {sandbox_pid}");
+
+        // Verify explicit admitted_environment overrides default SOURCE_DATE_EPOCH while preserving other
+        // defaults.
+        let override_request = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: shell_text,
+            arguments: arguments.clone(),
+            admitted_environment: BTreeMap::from([("SOURCE_DATE_EPOCH".to_string(), "1700000000".to_string())]),
+            working_directory: work_root.display().to_string(),
+            output_contracts: vec![WrapperOutputContract {
+                staged_relative_path: "probe.txt".to_string(),
+                destination_path: output_text,
+                kind: WrapperArtifactKind::File,
+                max_bytes: ARTIFACT_LIMIT_BYTES,
+                executable: false,
+            }],
+        })
+        .unwrap();
+        let override_out =
+            execute_compiler(&context, &override_request, &declared_inputs, &stage_root, &arguments).unwrap();
+        assert_eq!(override_out.status, 0);
+        let override_observed = fs::read_to_string(&output_path).unwrap();
+        assert!(
+            override_observed.starts_with("host=mantle-build|epoch=1700000000|lc_all=C|lang=C|tz=UTC|pid="),
+            "unexpected override observation: {override_observed}"
+        );
     }
 
     #[test]

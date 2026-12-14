@@ -1,0 +1,13 @@
+too-many-arguments-threshold = 10
+cognitive-complexity-threshold = 25
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration and canonical serialization in crunch-rust-cache-core" },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration and canonical serialization in crunch-rust-cache-core" },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Pass explicit timestamps/clocks as inputs to keep crunch-rust-cache-core pure and deterministic" },
+    { path = "std::time::Instant::now", reason = "Pass explicit monotonic clocks as inputs to keep crunch-rust-cache-core pure and deterministic" },
+    { path = "std::fs::read_dir", reason = "Perform bounded filesystem reads in the outer shell and pass sorted explicit inputs to crunch-rust-cache-core" },
+]
