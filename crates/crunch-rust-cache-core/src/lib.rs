@@ -84,6 +84,7 @@ pub use repro_diff::PerturbCheckReport;
 pub use repro_diff::PerturbCheckVerdict;
 pub use repro_diff::PerturbationAxis;
 pub use repro_diff::PerturbationProfile;
+pub use repro_diff::analyze_artifact_dwarf_string_leaks;
 pub use repro_diff::analyze_elf64_le_dwarf_string_leaks;
 pub use repro_diff::default_adversarial_perturbation_pair;
 pub use repro_diff::evaluate_perturb_check_results;

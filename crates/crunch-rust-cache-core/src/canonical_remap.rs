@@ -21,7 +21,9 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::error::RustCacheError;
+use crate::repro_diff::DwarfStringPathLeak;
 use crate::repro_diff::EntropyLeakFinding;
+use crate::repro_diff::analyze_artifact_dwarf_string_leaks;
 use crate::repro_diff::scan_artifact_entropy_leaks;
 
 /// Schema identifier for canonical JSON remap-path-prefix plans.
@@ -53,9 +55,20 @@ pub const MAX_REMAP_PATH_BYTES: usize = 4_096;
 /// Maximum number of artifacts evaluated in a single entropy gate call.
 pub const MAX_ENTROPY_GATE_ARTIFACTS: usize = 256;
 
+/// Maximum number of DWARF leak diagnostic lines formatted into wrapper stderr
+/// telemetry by [`format_entropy_gate_dwarf_diagnostics`].
+pub const MAX_DWARF_DIAGNOSTIC_LINES: usize = 8;
+
+/// Maximum total byte length of formatted DWARF leak diagnostic telemetry.
+pub const MAX_DWARF_DIAGNOSTIC_BYTES: usize = 4_096;
+
 const CANONICAL_TARGET_ROOT_PREFIX: &str = "/build/";
 const REMAP_FLAG: &str = "--remap-path-prefix";
 const REMAP_FLAG_PREFIX: &str = "--remap-path-prefix=";
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
 
 /// Single canonical `--remap-path-prefix` mapping rule (`from_prefix -> to_prefix`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +175,8 @@ pub struct ArtifactEntropyLeakReport {
     pub relative_path: String,
     pub artifact_blake3: String,
     pub findings: Vec<EntropyLeakFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dwarf_string_path_leaks: Vec<DwarfStringPathLeak>,
 }
 
 /// Structured result of evaluating compiled artifacts against
@@ -175,16 +190,18 @@ pub struct ArtifactEntropyGateOutcome {
     pub reason_code: Option<String>,
     pub scanned_artifact_count: usize,
     pub total_finding_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_dwarf_leak_count: usize,
     pub truncated: bool,
     pub artifact_reports: Vec<ArtifactEntropyLeakReport>,
 }
 
 impl ArtifactEntropyGateOutcome {
-    /// Returns `true` when zero entropy leaks were detected and scanning was
-    /// not truncated.
+    /// Returns `true` when zero entropy leaks (including ELF DWARF string
+    /// section leaks) were detected and scanning was not truncated.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        self.total_finding_count == 0 && !self.truncated
+        self.total_finding_count == 0 && self.total_dwarf_leak_count == 0 && !self.truncated
     }
 
     /// Returns `true` when the gate blocks cache publication.
@@ -359,10 +376,13 @@ pub fn plan_canonical_rustc_remap_args(input: &CanonicalRemapInput<'_>) -> Resul
 /// - [`ArtifactEntropyGatePolicy::Disabled`]: skips scanning and allows cache publication
 ///   unconditionally (backward-compatible default).
 /// - [`ArtifactEntropyGatePolicy::Advisory`]: scans artifacts via [`scan_artifact_entropy_leaks`]
-///   and records all findings while allowing cache publication.
+///   and [`analyze_artifact_dwarf_string_leaks`] (ELF64 `.debug_str`/`.debug_line_str`, including
+///   ELF64 `.o` members inside GNU `ar` / `.rlib` archives) and records all findings while allowing
+///   cache publication.
 /// - [`ArtifactEntropyGatePolicy::FailClosed`]: scans artifacts via [`scan_artifact_entropy_leaks`]
-///   and blocks cache publication with [`ARTIFACT_ENTROPY_LEAK_REASON_CODE`] whenever any ambient
-///   path or forbidden prefix leak is detected.
+///   and [`analyze_artifact_dwarf_string_leaks`] and blocks cache publication with
+///   [`ARTIFACT_ENTROPY_LEAK_REASON_CODE`] whenever any ambient path, forbidden prefix, or
+///   unremapped DWARF string section path leak is detected.
 #[must_use]
 pub fn evaluate_artifact_entropy_gate(
     policy: ArtifactEntropyGatePolicy,
@@ -376,6 +396,7 @@ pub fn evaluate_artifact_entropy_gate(
             reason_code: None,
             scanned_artifact_count: 0,
             total_finding_count: 0,
+            total_dwarf_leak_count: 0,
             truncated: false,
             artifact_reports: Vec::new(),
         };
@@ -389,17 +410,22 @@ pub fn evaluate_artifact_entropy_gate(
     let truncated = ordered.len() > MAX_ENTROPY_GATE_ARTIFACTS;
     let scan_count = ordered.len().min(MAX_ENTROPY_GATE_ARTIFACTS);
     let mut total_finding_count = 0usize;
+    let mut total_dwarf_leak_count = 0usize;
     let mut artifact_reports = Vec::new();
 
     for artifact in ordered.into_iter().take(scan_count) {
         let findings = scan_artifact_entropy_leaks(artifact.bytes, forbidden_prefixes);
-        if !findings.is_empty() {
-            total_finding_count = total_finding_count.saturating_add(findings.len());
+        let dwarf_string_path_leaks = analyze_artifact_dwarf_string_leaks(artifact.bytes, forbidden_prefixes);
+        if !findings.is_empty() || !dwarf_string_path_leaks.is_empty() {
+            total_dwarf_leak_count = total_dwarf_leak_count.saturating_add(dwarf_string_path_leaks.len());
+            total_finding_count =
+                total_finding_count.saturating_add(findings.len()).saturating_add(dwarf_string_path_leaks.len());
             let artifact_blake3 = blake3::hash(artifact.bytes).to_hex().to_string();
             artifact_reports.push(ArtifactEntropyLeakReport {
                 relative_path: artifact.relative_path.to_string(),
                 artifact_blake3,
                 findings,
+                dwarf_string_path_leaks,
             });
         }
     }
@@ -408,7 +434,7 @@ pub fn evaluate_artifact_entropy_gate(
         ArtifactEntropyGatePolicy::Disabled => unreachable!("handled above"),
         ArtifactEntropyGatePolicy::Advisory => (true, None),
         ArtifactEntropyGatePolicy::FailClosed => {
-            if total_finding_count > 0 {
+            if total_finding_count > 0 || total_dwarf_leak_count > 0 {
                 (false, Some(ARTIFACT_ENTROPY_LEAK_REASON_CODE.to_string()))
             } else if truncated {
                 (false, Some(ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE.to_string()))
@@ -419,6 +445,7 @@ pub fn evaluate_artifact_entropy_gate(
     };
 
     assert_eq!(reason_code.is_some(), !allow_cache_publication);
+    assert!(total_finding_count >= total_dwarf_leak_count);
 
     ArtifactEntropyGateOutcome {
         policy,
@@ -426,9 +453,97 @@ pub fn evaluate_artifact_entropy_gate(
         reason_code,
         scanned_artifact_count: scan_count,
         total_finding_count,
+        total_dwarf_leak_count,
         truncated,
         artifact_reports,
     }
+}
+
+/// Format bounded, deterministic section-attributed DWARF leak diagnostic lines
+/// from an [`ArtifactEntropyGateOutcome`] for wrapper stderr telemetry.
+///
+/// Escapes C0/C1 control characters, Unicode line/paragraph separators, and
+/// Unicode BiDi override controls across every interpolated field to prevent
+/// terminal or log injection. Returns an empty string when
+/// `outcome.total_dwarf_leak_count == 0`. Output is strictly bounded by
+/// [`MAX_DWARF_DIAGNOSTIC_LINES`] and [`MAX_DWARF_DIAGNOSTIC_BYTES`].
+#[must_use]
+pub fn format_entropy_gate_dwarf_diagnostics(outcome: &ArtifactEntropyGateOutcome) -> String {
+    if outcome.total_dwarf_leak_count == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    'outer: for report in &outcome.artifact_reports {
+        let artifact = sanitize_diagnostic_field(&report.relative_path);
+        for leak in &report.dwarf_string_path_leaks {
+            if emitted >= MAX_DWARF_DIAGNOSTIC_LINES {
+                break 'outer;
+            }
+            let section = sanitize_diagnostic_field(&leak.section_name);
+            let prefix = sanitize_diagnostic_field(&leak.matched_prefix);
+            let path = sanitize_diagnostic_field(&leak.leaked_path);
+            let line = format!(
+                "mantle-rustc-wrapper:dwarf-leak:artifact={artifact}:section={section}:offset={}:prefix={prefix}:path={path}\n",
+                leak.byte_offset
+            );
+            if out.len().saturating_add(line.len()) > MAX_DWARF_DIAGNOSTIC_BYTES {
+                if out.is_empty() {
+                    out.push_str(&truncate_diagnostic_line_utf8(&line, MAX_DWARF_DIAGNOSTIC_BYTES));
+                }
+                break 'outer;
+            }
+            out.push_str(&line);
+            emitted = emitted.saturating_add(1);
+        }
+    }
+    assert!(out.len() <= MAX_DWARF_DIAGNOSTIC_BYTES);
+    out
+}
+
+fn is_unsafe_diagnostic_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn sanitize_diagnostic_field(input: &str) -> String {
+    let mut sanitized = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_unsafe_diagnostic_char(ch) {
+            let _ = fmt::write(&mut sanitized, format_args!("\\u{{{:x}}}", u32::from(ch)));
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
+}
+
+fn truncate_diagnostic_line_utf8(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body_budget = max_bytes.saturating_sub(1);
+    let mut end = body.len().min(body_budget);
+    while end > 0 && !body.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let mut truncated = String::with_capacity(end.saturating_add(1));
+    truncated.push_str(&body[..end]);
+    if max_bytes > 0 {
+        truncated.push('\n');
+    }
+    assert!(truncated.len() <= max_bytes);
+    truncated
 }
 
 fn compare_rules_longest_prefix_first(left: &CanonicalRemapRule, right: &CanonicalRemapRule) -> Ordering {
@@ -749,5 +864,306 @@ mod tests {
             let decoded: ArtifactEntropyGatePolicy = serde_json::from_str(&encoded).expect("deserialize policy");
             assert_eq!(decoded, policy);
         }
+    }
+
+    fn build_test_elf64_le(sections: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for &(name, _, _) in sections {
+            let offset = u32::try_from(shstrtab.len()).expect("shstrtab offset fits u32");
+            name_offsets.push(offset);
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstrtab_name_offset = u32::try_from(shstrtab.len()).expect("shstrtab name offset fits u32");
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut image = vec![0u8; 64];
+        image[0..4].copy_from_slice(b"\x7fELF");
+        image[4] = 2; // ELFCLASS64
+        image[5] = 1; // ELFDATA2LSB
+        image[6] = 1; // EV_CURRENT
+
+        let mut data_offsets = Vec::with_capacity(sections.len());
+        for &(_, sh_type, data) in sections {
+            let off = u64::try_from(image.len()).expect("offset fits u64");
+            data_offsets.push(off);
+            if sh_type != 8 {
+                image.extend_from_slice(data);
+            }
+        }
+        let shstrtab_data_off = u64::try_from(image.len()).expect("shstrtab off fits u64");
+        image.extend_from_slice(&shstrtab);
+
+        let shoff = u64::try_from(image.len()).expect("shoff fits u64");
+        let shnum = u16::try_from(sections.len().saturating_add(2)).expect("shnum fits u16");
+        let shstrndx = u16::try_from(sections.len().saturating_add(1)).expect("shstrndx fits u16");
+
+        image[40..48].copy_from_slice(&shoff.to_le_bytes());
+        image[58..60].copy_from_slice(&64u16.to_le_bytes());
+        image[60..62].copy_from_slice(&shnum.to_le_bytes());
+        image[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+
+        // SHT_NULL
+        image.extend_from_slice(&[0u8; 64]);
+        for (idx, &(_, sh_type, data)) in sections.iter().enumerate() {
+            let mut shdr = [0u8; 64];
+            shdr[0..4].copy_from_slice(&name_offsets[idx].to_le_bytes());
+            shdr[4..8].copy_from_slice(&sh_type.to_le_bytes());
+            shdr[24..32].copy_from_slice(&data_offsets[idx].to_le_bytes());
+            let sz = u64::try_from(data.len()).expect("size fits u64");
+            shdr[32..40].copy_from_slice(&sz.to_le_bytes());
+            image.extend_from_slice(&shdr);
+        }
+        let mut shstr_shdr = [0u8; 64];
+        shstr_shdr[0..4].copy_from_slice(&shstrtab_name_offset.to_le_bytes());
+        shstr_shdr[4..8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        shstr_shdr[24..32].copy_from_slice(&shstrtab_data_off.to_le_bytes());
+        let shstr_sz = u64::try_from(shstrtab.len()).expect("shstrtab size fits u64");
+        shstr_shdr[32..40].copy_from_slice(&shstr_sz.to_le_bytes());
+        image.extend_from_slice(&shstr_shdr);
+        image
+    }
+
+    fn build_test_gnu_ar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"!<arch>\n");
+        for &(name, payload) in entries {
+            let header =
+                format!("{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n", format!("{name}/"), 0, 0, 0, 0o644, payload.len());
+            assert_eq!(header.len(), 60);
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn entropy_gate_detects_elf64_dwarf_debug_str_and_debug_line_str_leaks_and_preserves_canonical_paths() {
+        // 1. ELF64 binary with leaks ONLY inside `.debug_str` (`/tmp/...`) and DWARF5 `.debug_line_str`
+        //    (non-canonical `/build/...` and custom root `/opt/secret-ci/...`) — notice NO `/home/` or
+        //    `/tmp/.tmp` raw literals, proving the DWARF analyzer catches leaks raw scanning misses!
+        let leaky_elf = build_test_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_str", 1, b"/build/work/ok.rs\0/tmp/worker-scratch/src/main.rs\0"),
+            (
+                ".debug_line_str",
+                1,
+                b"/build/out/bin\0/build/in/0/dep.rs\0/build/ci-worker-7/src/lib.rs\0/opt/secret-ci/mod.rs\0",
+            ),
+        ]);
+        let leaky_candidates = [ArtifactEntropyCandidate {
+            relative_path: "bin/app",
+            bytes: &leaky_elf,
+        }];
+        let custom_roots = ["/opt/secret-ci"];
+
+        // Disabled skips scanning completely.
+        let disabled =
+            evaluate_artifact_entropy_gate(ArtifactEntropyGatePolicy::Disabled, &leaky_candidates, &custom_roots);
+        assert!(disabled.allow_cache_publication);
+        assert!(disabled.is_clean());
+        assert_eq!(disabled.total_dwarf_leak_count, 0);
+        assert!(disabled.artifact_reports.is_empty());
+
+        // Advisory reports structured section-attributed DWARF leaks while allowing publication.
+        let advisory =
+            evaluate_artifact_entropy_gate(ArtifactEntropyGatePolicy::Advisory, &leaky_candidates, &custom_roots);
+        assert!(advisory.allow_cache_publication);
+        assert!(!advisory.is_blocked());
+        assert!(!advisory.is_clean());
+        assert_eq!(advisory.reason_code, None);
+        assert_eq!(advisory.total_dwarf_leak_count, 3);
+        assert_eq!(advisory.artifact_reports.len(), 1);
+        let dwarf_leaks = &advisory.artifact_reports[0].dwarf_string_path_leaks;
+        assert_eq!(dwarf_leaks.len(), 3);
+        assert_eq!(dwarf_leaks[0].section_name, ".debug_line_str");
+        assert_eq!(dwarf_leaks[0].matched_prefix, "/build/");
+        assert_eq!(dwarf_leaks[0].leaked_path, "/build/ci-worker-7/src/lib.rs");
+        assert_eq!(dwarf_leaks[1].section_name, ".debug_line_str");
+        assert_eq!(dwarf_leaks[1].matched_prefix, "/opt/secret-ci");
+        assert_eq!(dwarf_leaks[1].leaked_path, "/opt/secret-ci/mod.rs");
+        assert_eq!(dwarf_leaks[2].section_name, ".debug_str");
+        assert_eq!(dwarf_leaks[2].matched_prefix, "/tmp/");
+        assert_eq!(dwarf_leaks[2].leaked_path, "/tmp/worker-scratch/src/main.rs");
+
+        // FailClosed blocks cache publication with ARTIFACT_ENTROPY_LEAK_REASON_CODE and formats
+        // structured telemetry.
+        let blocked =
+            evaluate_artifact_entropy_gate(ArtifactEntropyGatePolicy::FailClosed, &leaky_candidates, &custom_roots);
+        assert!(!blocked.allow_cache_publication);
+        assert!(blocked.is_blocked());
+        assert!(!blocked.is_clean());
+        assert_eq!(blocked.reason_code.as_deref(), Some(ARTIFACT_ENTROPY_LEAK_REASON_CODE));
+        assert_eq!(blocked.total_dwarf_leak_count, 3);
+        assert!(blocked.total_finding_count >= 3);
+
+        let diag = format_entropy_gate_dwarf_diagnostics(&blocked);
+        assert!(diag.contains("artifact=bin/app:section=.debug_line_str:"));
+        assert!(diag.contains("path=/build/ci-worker-7/src/lib.rs"));
+        assert!(diag.contains("artifact=bin/app:section=.debug_str:"));
+        assert!(diag.contains("path=/tmp/worker-scratch/src/main.rs"));
+
+        // 2. Canonical Mantle build paths (`/build/work`, `/build/out`, `/build/in`) in BOTH `.debug_str`
+        //    and `.debug_line_str` MUST pass FailClosed with 0 findings and omit DWARF fields in JSON.
+        let clean_elf = build_test_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_str", 1, b"/build/work\0/build/work/src/main.rs\0/build/out/app\0"),
+            (".debug_line_str", 1, b"/build/work/src/lib.rs\0/build/in/0/dep.rs\0"),
+        ]);
+        let clean_candidates = [ArtifactEntropyCandidate {
+            relative_path: "bin/app",
+            bytes: &clean_elf,
+        }];
+        let clean =
+            evaluate_artifact_entropy_gate(ArtifactEntropyGatePolicy::FailClosed, &clean_candidates, &custom_roots);
+        assert!(clean.allow_cache_publication);
+        assert!(clean.is_clean());
+        assert_eq!(clean.total_finding_count, 0);
+        assert_eq!(clean.total_dwarf_leak_count, 0);
+        assert!(clean.artifact_reports.is_empty());
+        assert!(format_entropy_gate_dwarf_diagnostics(&clean).is_empty());
+
+        let clean_json = serde_json::to_string(&clean).expect("serialize clean outcome");
+        assert!(!clean_json.contains("total_dwarf_leak_count"));
+        assert!(!clean_json.contains("dwarf_string_path_leaks"));
+        let roundtrip: ArtifactEntropyGateOutcome =
+            serde_json::from_str(&clean_json).expect("deserialize clean outcome");
+        assert_eq!(roundtrip, clean);
+
+        // 3. GNU `ar` `.rlib` containing an ELF64 `.o` object with a DWARF `.debug_str` leak fails closed
+        //    with `<member>:.debug_str` attribution.
+        let rlib = build_test_gnu_ar(&[("lib.rmeta", b"clean-rmeta"), ("unit.rcgu.o", &leaky_elf)]);
+        let rlib_outcome = evaluate_artifact_entropy_gate(
+            ArtifactEntropyGatePolicy::FailClosed,
+            &[ArtifactEntropyCandidate {
+                relative_path: "libunit.rlib",
+                bytes: &rlib,
+            }],
+            &[],
+        );
+        assert!(rlib_outcome.is_blocked());
+        assert_eq!(rlib_outcome.reason_code.as_deref(), Some(ARTIFACT_ENTROPY_LEAK_REASON_CODE));
+        assert_eq!(rlib_outcome.total_dwarf_leak_count, 2);
+        let rlib_sections: Vec<&str> = rlib_outcome.artifact_reports[0]
+            .dwarf_string_path_leaks
+            .iter()
+            .map(|l| l.section_name.as_str())
+            .collect();
+        assert_eq!(rlib_sections, vec!["unit.rcgu.o:.debug_line_str", "unit.rcgu.o:.debug_str"]);
+
+        // 4. Corrupt ELF64 (invalid `.shstrtab` index, truncated section headers) and non-ELF files never
+        //    panic and never corrupt clean non-ELF evaluation.
+        let mut corrupt_shstr = clean_elf.clone();
+        corrupt_shstr[62..64].copy_from_slice(&999u16.to_le_bytes());
+        let truncated_elf = &clean_elf[..72];
+        let edge_candidates = [
+            ArtifactEntropyCandidate {
+                relative_path: "corrupt_shstr.elf",
+                bytes: &corrupt_shstr,
+            },
+            ArtifactEntropyCandidate {
+                relative_path: "truncated.elf",
+                bytes: truncated_elf,
+            },
+            ArtifactEntropyCandidate {
+                relative_path: "plain.txt",
+                bytes: b"ordinary non-elf artifact /build/work/ok.rs",
+            },
+        ];
+        let edge_outcome = evaluate_artifact_entropy_gate(ArtifactEntropyGatePolicy::FailClosed, &edge_candidates, &[]);
+        assert!(edge_outcome.allow_cache_publication);
+        assert!(edge_outcome.is_clean());
+        assert_eq!(edge_outcome.total_dwarf_leak_count, 0);
+        assert_eq!(edge_outcome.scanned_artifact_count, 3);
+    }
+
+    #[test]
+    fn format_dwarf_diagnostics_sanitizes_control_c1_bidi_and_truncates_oversized_utf8_cleanly() {
+        // 1. All 4 interpolated fields escape C0 (`\n`, `\r`, `\x1b`, `\0`), C1 (`\u{009b}`), line
+        //    separators (`\u{2028}`), and BiDi overrides (`\u{202e}`, `\u{2066}`).
+        let hostile_outcome = ArtifactEntropyGateOutcome {
+            policy: ArtifactEntropyGatePolicy::FailClosed,
+            allow_cache_publication: false,
+            reason_code: Some(ARTIFACT_ENTROPY_LEAK_REASON_CODE.to_string()),
+            scanned_artifact_count: 1,
+            total_finding_count: 1,
+            total_dwarf_leak_count: 1,
+            truncated: false,
+            artifact_reports: vec![ArtifactEntropyLeakReport {
+                relative_path: "bin/a\nb\rc\x1b[31m.elf".to_string(),
+                artifact_blake3: "0".repeat(64),
+                findings: Vec::new(),
+                dwarf_string_path_leaks: vec![DwarfStringPathLeak {
+                    section_name: "evil\u{009b}member\n.o:.debug_str".to_string(),
+                    byte_offset: 17,
+                    matched_prefix: "/home/\u{202e}spoof".to_string(),
+                    leaked_path: "/home/alice/\u{2028}\u{2066}\u{202e}src/lib.rs".to_string(),
+                }],
+            }],
+        };
+
+        let formatted = format_entropy_gate_dwarf_diagnostics(&hostile_outcome);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert_eq!(lines.len(), 1, "embedded newlines MUST NOT forge extra diagnostic lines: {formatted:?}");
+        assert!(formatted.ends_with('\n'));
+        let body = lines[0];
+        assert!(
+            body.chars().all(|ch| !is_unsafe_diagnostic_char(ch)),
+            "formatted line MUST contain zero raw control/C1/BiDi chars: {body:?}"
+        );
+        assert!(body.contains("\\u{a}"));
+        assert!(body.contains("\\u{d}"));
+        assert!(body.contains("\\u{1b}"));
+        assert!(body.contains("\\u{9b}"));
+        assert!(body.contains("\\u{2028}"));
+        assert!(body.contains("\\u{202e}"));
+        assert!(body.contains("\\u{2066}"));
+
+        // 2. Oversized first line with multi-byte UTF-8 truncates cleanly at a UTF-8 boundary and never
+        //    skips ahead to emit a later report out of order.
+        let huge_path = format!("/home/{}", "é".repeat(MAX_DWARF_DIAGNOSTIC_BYTES));
+        let oversized_outcome = ArtifactEntropyGateOutcome {
+            policy: ArtifactEntropyGatePolicy::FailClosed,
+            allow_cache_publication: false,
+            reason_code: Some(ARTIFACT_ENTROPY_LEAK_REASON_CODE.to_string()),
+            scanned_artifact_count: 2,
+            total_finding_count: 2,
+            total_dwarf_leak_count: 2,
+            truncated: false,
+            artifact_reports: vec![
+                ArtifactEntropyLeakReport {
+                    relative_path: "a-first.elf".to_string(),
+                    artifact_blake3: "1".repeat(64),
+                    findings: Vec::new(),
+                    dwarf_string_path_leaks: vec![DwarfStringPathLeak {
+                        section_name: ".debug_str".to_string(),
+                        byte_offset: 0,
+                        matched_prefix: "/home/".to_string(),
+                        leaked_path: huge_path,
+                    }],
+                },
+                ArtifactEntropyLeakReport {
+                    relative_path: "z-second.elf".to_string(),
+                    artifact_blake3: "2".repeat(64),
+                    findings: Vec::new(),
+                    dwarf_string_path_leaks: vec![DwarfStringPathLeak {
+                        section_name: ".debug_str".to_string(),
+                        byte_offset: 0,
+                        matched_prefix: "/home/".to_string(),
+                        leaked_path: "/home/later/short.rs".to_string(),
+                    }],
+                },
+            ],
+        };
+        let truncated_out = format_entropy_gate_dwarf_diagnostics(&oversized_outcome);
+        assert!(!truncated_out.is_empty());
+        assert!(truncated_out.len() <= MAX_DWARF_DIAGNOSTIC_BYTES);
+        assert!(truncated_out.ends_with('\n'));
+        assert!(truncated_out.contains("artifact=a-first.elf"));
+        assert!(!truncated_out.contains("artifact=z-second.elf"), "outer break MUST preserve order");
     }
 }

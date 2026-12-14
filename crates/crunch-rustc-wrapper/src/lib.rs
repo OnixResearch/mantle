@@ -75,6 +75,7 @@ use crunch_rust_cache_core::canonical_remap::ArtifactEntropyGateOutcome;
 use crunch_rust_cache_core::canonical_remap::ArtifactEntropyGatePolicy;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
 use crunch_rust_cache_core::canonical_remap::evaluate_artifact_entropy_gate;
+use crunch_rust_cache_core::canonical_remap::format_entropy_gate_dwarf_diagnostics;
 use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::shared::RustResultProducerIdentity;
 use crunch_rust_cache_core::wrapper::CurrentManifestFacts;
@@ -2155,21 +2156,42 @@ fn enforce_post_compile_entropy_gate(
         };
     if outcome.is_blocked() {
         let reason = outcome.reason_code.as_deref().unwrap_or(ARTIFACT_ENTROPY_LEAK_REASON_CODE);
-        let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+        let mut response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
             class: WrapperBypassClass::PolicyRejected,
             observed_compiler_status: output.status,
             compiler_executed: true,
             reason,
         })?;
+        let dwarf_diag = format_entropy_gate_dwarf_diagnostics(&outcome);
+        if !dwarf_diag.is_empty() {
+            append_bounded_diagnostic_lines(&mut response, &dwarf_diag, context.policy.max_response_bytes);
+        }
         return Ok(Some(response));
     }
     if !outcome.is_clean() {
         eprintln!(
-            "mantle-rust-cache-daemon:advisory:{ARTIFACT_ENTROPY_LEAK_REASON_CODE}:findings={}",
-            outcome.total_finding_count
+            "mantle-rust-cache-daemon:advisory:{ARTIFACT_ENTROPY_LEAK_REASON_CODE}:findings={}:dwarf_leaks={}",
+            outcome.total_finding_count, outcome.total_dwarf_leak_count
         );
+        let dwarf_diag = format_entropy_gate_dwarf_diagnostics(&outcome);
+        if !dwarf_diag.is_empty() {
+            eprint!("{dwarf_diag}");
+        }
     }
     Ok(None)
+}
+
+fn append_bounded_diagnostic_lines(response: &mut WrapperResponse, diagnostics: &str, max_response_bytes: u64) {
+    for line in diagnostics.lines() {
+        let mut candidate = response.clone();
+        candidate.stderr.extend_from_slice(line.as_bytes());
+        candidate.stderr.push(b'\n');
+        if validate_wrapper_response(&candidate, max_response_bytes).is_ok() {
+            *response = candidate;
+        } else {
+            break;
+        }
+    }
 }
 
 fn collect_declared_host_roots(
@@ -6498,5 +6520,226 @@ mod tests {
         let hit_run = Command::new(&bin_path).output().expect("execute restored local-hit binary");
         assert!(hit_run.status.success());
         assert_eq!(String::from_utf8_lossy(&hit_run.stdout).trim(), "mantle-daemon-elf-ok:42");
+    }
+
+    #[test]
+    fn daemon_dwarf_entropy_gate_blocks_unremapped_debuginfo_binary_and_allows_remapped_cache_hit() {
+        // Pure binary with ZERO `file!()` usage: the host working directory and source file path
+        // leak ONLY into ELF DWARF `.debug_str`/`.debug_line_str` under `-C debuginfo=2`.
+        const DEBUGINFO_BIN_SRC: &str = concat!(
+            "#[inline(never)]\n",
+            "fn compute(x: i32) -> i32 { dep::dep_val().wrapping_add(x) }\n",
+            "fn main() { println!(\"mantle-dwarf-gate-ok:{}\", compute(8)); }\n",
+        );
+
+        let run_case = |case_id: &str,
+                        canonical_remap_enabled: bool,
+                        entropy_gate_policy: ArtifactEntropyGatePolicy|
+         -> (
+            EarlyCutoffDaemonHarness,
+            WrapperInvocationManifest,
+            WrapperRequest,
+            WrapperResponse,
+            PathBuf,
+        ) {
+            let mut harness = EarlyCutoffDaemonHarness::new(case_id);
+            harness.policy.canonical_remap_enabled = canonical_remap_enabled;
+            harness.policy.entropy_gate_policy = entropy_gate_policy;
+            validate_wrapper_policy(&harness.policy).unwrap();
+            harness.options.policy_path = write_policy_fixture(harness.root.path(), &harness.policy);
+            harness.context.policy.canonical_remap_enabled = canonical_remap_enabled;
+            harness.context.policy.entropy_gate_policy = entropy_gate_policy;
+
+            let dep_src = harness.root.path().join("dep.rs");
+            let app_src = harness.root.path().join("main.rs");
+            let dep_out = harness.root.path().join("dep-out");
+            let app_out = harness.root.path().join("app-out");
+            fs::write(&dep_src, "pub fn dep_val() -> i32 { 34 }\n").unwrap();
+            fs::write(&app_src, DEBUGINFO_BIN_SRC).unwrap();
+            let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+            let (manifest, request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+                crate_name: "dwarf_gate_bin",
+                crate_type: "bin",
+                target_kind: "bin",
+                emit: "link",
+                extra_args: &["-C", "debuginfo=2"],
+                src_path: &app_src,
+                dep_extern_path: &dep_rlib,
+                out_dir: &app_out,
+                output_filename: "dwarf_gate_bin",
+                executable: true,
+            });
+            let response = handle_request(&harness.context, &request).unwrap();
+            let artifact_path = app_out.join("dwarf_gate_bin");
+            (harness, manifest, request, response, artifact_path)
+        };
+
+        // 1. FailClosed without canonical remap: DWARF `.debug_str`/`.debug_line_str` leak blocks cache
+        //    admission and surfaces structured section-attributed telemetry in stderr.
+        let (fail_harness, fail_manifest, _fail_req, fail_resp, fail_bin) =
+            run_case("dwarf-gate-fail-closed-v1", false, ArtifactEntropyGatePolicy::FailClosed);
+        assert_eq!(fail_resp.disposition, WrapperDisposition::Rejected, "{fail_resp:?}");
+        assert_eq!(fail_resp.bypass_class, Some(WrapperBypassClass::PolicyRejected));
+        assert_eq!(fail_resp.reason_codes, vec![ARTIFACT_ENTROPY_LEAK_REASON_CODE.to_string()]);
+        assert_eq!(fail_resp.compiler_status, EXIT_PROTOCOL_FAILURE);
+        assert!(!fail_resp.artifact_commit_complete);
+        assert!(!fail_bin.exists(), "rejected leaky ELF binary MUST NOT be committed");
+
+        let stderr_text = String::from_utf8_lossy(&fail_resp.stderr);
+        assert!(
+            stderr_text.contains("mantle-rustc-wrapper:rejected:artifact-entropy-leak-detected"),
+            "missing rejection header in stderr: {stderr_text}"
+        );
+        assert!(
+            stderr_text.contains("mantle-rustc-wrapper:dwarf-leak:artifact=dwarf_gate_bin:section=.debug_str:")
+                || stderr_text
+                    .contains("mantle-rustc-wrapper:dwarf-leak:artifact=dwarf_gate_bin:section=.debug_line_str:"),
+            "missing structured DWARF section-attributed leak telemetry in stderr: {stderr_text}"
+        );
+
+        let probe_stage = fail_harness.root.path().join("probe-dwarf-miss");
+        let cache_probe = fail_harness
+            .context
+            .cache
+            .restore_blocking(&fail_manifest.input.action, &probe_stage, &fail_harness.context.local_policy)
+            .unwrap();
+        assert_ne!(
+            cache_probe.disposition,
+            crunch_rust_cache::CACHE_DISPOSITION_HIT,
+            "rejected DWARF-leaky ELF binary MUST NOT be admitted to local cache"
+        );
+
+        // 2. Advisory without canonical remap: compiles & commits normally while direct gate evaluation
+        //    surfaces structured DWARF section-attributed leaks even with empty custom prefixes.
+        let (_adv_harness, _adv_manifest, _adv_req, adv_resp, adv_bin) =
+            run_case("dwarf-gate-advisory-v1", false, ArtifactEntropyGatePolicy::Advisory);
+        assert_eq!(adv_resp.disposition, WrapperDisposition::Compiled, "{adv_resp:?}");
+        assert_eq!(adv_resp.compiler_status, 0);
+        assert!(adv_resp.artifact_commit_complete);
+        assert!(adv_bin.is_file());
+        let adv_bytes = fs::read(&adv_bin).unwrap();
+        let direct_outcome = evaluate_artifact_entropy_gate(
+            ArtifactEntropyGatePolicy::FailClosed,
+            &[ArtifactEntropyCandidate {
+                relative_path: "dwarf_gate_bin",
+                bytes: &adv_bytes,
+            }],
+            &[],
+        );
+        assert!(direct_outcome.is_blocked());
+        assert!(direct_outcome.total_dwarf_leak_count > 0);
+        assert!(direct_outcome.artifact_reports[0].dwarf_string_path_leaks.iter().any(|leak| {
+            matches!(leak.section_name.as_str(), ".debug_str" | ".debug_line_str")
+                && leak.leaked_path.contains("main.rs")
+        }));
+
+        // 3. FailClosed WITH canonical remap (`--remap-path-prefix=...=/build/work`): passes the DWARF
+        //    entropy gate cleanly, populates the local cache, executes, and serves LocalHit.
+        let (pass_harness, _pass_manifest, pass_req, pass_resp, pass_bin) =
+            run_case("dwarf-gate-fail-closed-remapped-v1", true, ArtifactEntropyGatePolicy::FailClosed);
+        assert_eq!(pass_resp.disposition, WrapperDisposition::Compiled, "{pass_resp:?}");
+        assert_eq!(pass_resp.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&pass_resp.stderr));
+        assert!(pass_resp.artifact_commit_complete);
+        assert!(pass_bin.is_file());
+        assert_eq!(pass_harness.rustc_invocation_count(), 1);
+        let compiled_bytes = fs::read(&pass_bin).unwrap();
+
+        let clean_outcome = evaluate_artifact_entropy_gate(
+            ArtifactEntropyGatePolicy::FailClosed,
+            &[ArtifactEntropyCandidate {
+                relative_path: "dwarf_gate_bin",
+                bytes: &compiled_bytes,
+            }],
+            &[],
+        );
+        assert!(clean_outcome.allow_cache_publication && clean_outcome.is_clean(), "{clean_outcome:?}");
+        assert_eq!(clean_outcome.total_dwarf_leak_count, 0);
+
+        let exec_out = Command::new(&pass_bin).output().expect("execute remapped debuginfo binary");
+        assert!(exec_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&exec_out.stdout).trim(), "mantle-dwarf-gate-ok:42");
+
+        fs::remove_file(&pass_bin).unwrap();
+        let hit_resp = handle_request(&pass_harness.context, &pass_req).unwrap();
+        assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");
+        assert_eq!(hit_resp.compiler_status, 0);
+        assert!(hit_resp.artifact_commit_complete);
+        assert_eq!(pass_harness.rustc_invocation_count(), 1, "LocalHit MUST NOT re-invoke rustc");
+        assert_eq!(fs::read(&pass_bin).unwrap(), compiled_bytes);
+    }
+
+    #[test]
+    fn daemon_dwarf_entropy_gate_respects_tight_max_response_bytes_without_fail_open_bypass() {
+        let mut harness = EarlyCutoffDaemonHarness::new("dwarf-gate-tight-resp-v1");
+        harness.policy.failure_mode = WrapperFailureMode::FailOpen;
+        harness.policy.canonical_remap_enabled = false;
+        harness.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.policy.max_response_bytes = 1_024;
+        validate_wrapper_policy(&harness.policy).unwrap();
+        harness.options.policy_path = write_policy_fixture(harness.root.path(), &harness.policy);
+        harness.context.policy.failure_mode = WrapperFailureMode::FailOpen;
+        harness.context.policy.canonical_remap_enabled = false;
+        harness.context.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.context.policy.max_response_bytes = 1_024;
+
+        let dep_src = harness.root.path().join("dep.rs");
+        let app_src = harness.root.path().join("main.rs");
+        let dep_out = harness.root.path().join("dep-out");
+        let app_out = harness.root.path().join("app-out");
+        fs::write(&dep_src, "pub fn dep_val() -> i32 { 11 }\n").unwrap();
+        fs::write(&app_src, "fn main() { println!(\"{}\", dep::dep_val()); }\n").unwrap();
+        let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+        let (manifest, request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "tight_resp_bin",
+            crate_type: "bin",
+            target_kind: "bin",
+            emit: "link",
+            extra_args: &["-C", "debuginfo=2"],
+            src_path: &app_src,
+            dep_extern_path: &dep_rlib,
+            out_dir: &app_out,
+            output_filename: "tight_resp_bin",
+            executable: true,
+        });
+
+        // Under FailOpen + FailClosed entropy gate + tight max_response_bytes=1024, appending
+        // optional DWARF diagnostic lines MUST NOT overflow max_response_bytes or fail the request
+        // (which would trigger a FailOpen bypass).
+        let response = handle_request(&harness.context, &request).expect("tight max_response_bytes MUST NOT error");
+        assert_eq!(response.disposition, WrapperDisposition::Rejected, "{response:?}");
+        assert_eq!(response.bypass_class, Some(WrapperBypassClass::PolicyRejected));
+        assert_eq!(response.reason_codes, vec![ARTIFACT_ENTROPY_LEAK_REASON_CODE.to_string()]);
+        assert_eq!(response.compiler_status, EXIT_PROTOCOL_FAILURE);
+        assert!(!response.artifact_commit_complete);
+        assert!(
+            validate_wrapper_response(&response, 1_024).is_ok(),
+            "response must strictly respect policy.max_response_bytes=1024"
+        );
+        assert!(!app_out.join("tight_resp_bin").exists());
+        let probe_stage = harness.root.path().join("probe-tight-miss");
+        let cache_probe = harness
+            .context
+            .cache
+            .restore_blocking(&manifest.input.action, &probe_stage, &harness.context.local_policy)
+            .unwrap();
+        assert_ne!(cache_probe.disposition, crunch_rust_cache::CACHE_DISPOSITION_HIT);
+
+        // Verify partial line fitting in `append_bounded_diagnostic_lines`: retains line 1 when
+        // line 1 fits and stops cleanly before line 2 would exceed the response byte budget.
+        let mut partial = response;
+        partial.stderr = format!("mantle-rustc-wrapper:rejected:{ARTIFACT_ENTROPY_LEAK_REASON_CODE}\n").into_bytes();
+        let line1 = "mantle-rustc-wrapper:dwarf-leak:artifact=a:section=.debug_str:offset=0:prefix=/tmp/:path=/tmp/a";
+        let line2 = "mantle-rustc-wrapper:dwarf-leak:artifact=b:section=.debug_str:offset=9:prefix=/tmp/:path=/tmp/b";
+        let mut one_line = partial.clone();
+        one_line.stderr.extend_from_slice(line1.as_bytes());
+        one_line.stderr.push(b'\n');
+        let one_line_budget = u64::try_from(serde_json::to_vec(&one_line).unwrap().len()).unwrap();
+        append_bounded_diagnostic_lines(&mut partial, &format!("{line1}\n{line2}\n"), one_line_budget);
+        assert!(validate_wrapper_response(&partial, one_line_budget).is_ok());
+        let partial_stderr = String::from_utf8_lossy(&partial.stderr);
+        assert!(partial_stderr.contains(line1));
+        assert!(!partial_stderr.contains(line2));
     }
 }

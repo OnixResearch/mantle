@@ -405,16 +405,20 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
         QuorumCommand::ReproProbe(args) => match run_repro_probe(&args) {
             Ok(ReproProbeOutput::Scan(report)) if report.clean => serialize_ok_json(&report),
             Ok(ReproProbeOutput::Scan(report)) => {
-                serialize_divergent_json(&report, format!("entropy-leak-detected:{}", report.findings.len()))
+                let leak_count = report.findings.len().saturating_add(report.dwarf_string_path_leaks.len());
+                serialize_divergent_json(&report, format!("entropy-leak-detected:{leak_count}"))
             }
-            Ok(ReproProbeOutput::Diff(report)) if report.identical && report.entropy_leaks.is_empty() => {
+            Ok(ReproProbeOutput::Diff(report))
+                if report.identical && report.entropy_leaks.is_empty() && report.dwarf_string_path_leaks.is_empty() =>
+            {
                 serialize_ok_json(&report)
             }
             Ok(ReproProbeOutput::Diff(report)) => {
                 let detail = if !report.identical {
                     format!("repro-divergence:{}", report.primary_category)
                 } else {
-                    format!("entropy-leak-detected:{}", report.entropy_leaks.len())
+                    let leak_count = report.entropy_leaks.len().saturating_add(report.dwarf_string_path_leaks.len());
+                    format!("entropy-leak-detected:{leak_count}")
                 };
                 serialize_divergent_json(&report, detail)
             }
@@ -433,9 +437,10 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
                         format!("perturb-check-divergence:{}", report.diff_report.primary_category)
                     }
                     PerturbCheckVerdict::EntropyLeakDetected => format!(
-                        "perturb-check-entropy-leak:a={},b={}",
+                        "perturb-check-entropy-leak:a={},b={},dwarf={}",
                         report.entropy_leaks_a.len(),
-                        report.entropy_leaks_b.len()
+                        report.entropy_leaks_b.len(),
+                        report.diff_report.dwarf_string_path_leaks.len()
                     ),
                 };
                 serialize_divergent_json(&report, detail)

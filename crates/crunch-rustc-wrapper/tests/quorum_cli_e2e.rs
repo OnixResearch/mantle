@@ -3919,3 +3919,168 @@ fn end_to_end_canonicalize_elf_handles_stripped_section_pt_note_rustc_binary_and
     assert!(manual_exec.status.success());
     assert_eq!(String::from_utf8_lossy(&manual_exec.stdout).trim(), "mantle-stripped-pt-note-ok:909");
 }
+
+#[test]
+fn end_to_end_repro_probe_surfaces_dwarf_debug_str_leaks_on_real_rustc_binaries_and_passes_when_remapped() {
+    let rustc_path = find_executable_in_path("rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Use a non-`.tmp` subdirectory under `/tmp` so raw `AMBIENT_ENTROPY_PATTERNS` (`/tmp/.tmp`)
+    // is NOT the only signal, exercising real ELF64 DWARF `.debug_str`/`.debug_line_str` detection.
+    let work_dir = dir.path().join("dwarf-probe-work");
+    fs::create_dir_all(&work_dir).expect("create work_dir");
+    let src_path = work_dir.join("main.rs");
+    fs::write(
+        &src_path,
+        concat!(
+            "#[inline(never)]\n",
+            "fn value() -> u32 { 70 }\n",
+            "fn main() { println!(\"mantle-repro-probe-dwarf:{}\", value()); }\n",
+        ),
+    )
+    .expect("write main.rs");
+    let work_str = work_dir.to_str().expect("utf8 work_dir");
+    let src_str = src_path.to_str().expect("utf8 src_path");
+
+    // 1. Real `rustc -C debuginfo=2` WITHOUT `--remap-path-prefix` -> `repro-probe --scan-only` AND
+    //    `repro-probe --left/--right` MUST fail closed (exit 2) and surface section-attributed
+    //    `.debug_str`/`.debug_line_str` leaks.
+    let leaky_bin = work_dir.join("probe_leaky_bin");
+    let leaky_bin_str = leaky_bin.to_str().expect("utf8 leaky_bin");
+    let compile_leaky = Command::new(&rustc_path)
+        .current_dir(&work_dir)
+        .args([
+            "--crate-name",
+            "probe_dwarf_bin",
+            "--crate-type",
+            "bin",
+            "-C",
+            "debuginfo=2",
+            "-o",
+            leaky_bin_str,
+            src_str,
+        ])
+        .output()
+        .expect("compile leaky debuginfo binary");
+    assert!(
+        compile_leaky.status.success(),
+        "compile leaky failed: {}",
+        String::from_utf8_lossy(&compile_leaky.stderr)
+    );
+
+    let scan_leaky = run_quorum(&["repro-probe", "--scan-only", leaky_bin_str]);
+    assert_eq!(
+        scan_leaky.status.code(),
+        Some(EXIT_REPRODUCIBILITY_DIVERGENCE),
+        "repro-probe --scan-only on unremapped debuginfo bin must exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&scan_leaky.stdout),
+        String::from_utf8_lossy(&scan_leaky.stderr)
+    );
+    let leaky_scan_report: EntropyScanReport =
+        serde_json::from_slice(&scan_leaky.stdout).expect("parse leaky EntropyScanReport");
+    assert!(!leaky_scan_report.clean);
+    assert!(
+        !leaky_scan_report.dwarf_string_path_leaks.is_empty(),
+        "expected structured DWARF leaks: {leaky_scan_report:?}"
+    );
+    assert!(
+        leaky_scan_report.dwarf_string_path_leaks.iter().any(|leak| {
+            matches!(leak.section_name.as_str(), ".debug_str" | ".debug_line_str")
+                && leak.leaked_path.contains(work_str)
+        }),
+        "expected section-attributed leak containing {work_str}: {:?}",
+        leaky_scan_report.dwarf_string_path_leaks
+    );
+
+    let diff_leaky = run_quorum(&["repro-probe", "--left", leaky_bin_str, "--right", leaky_bin_str]);
+    assert_eq!(
+        diff_leaky.status.code(),
+        Some(EXIT_REPRODUCIBILITY_DIVERGENCE),
+        "repro-probe diff on identical unremapped debuginfo bin must exit 2"
+    );
+    let leaky_diff_report: ReproDiffReport =
+        serde_json::from_slice(&diff_leaky.stdout).expect("parse leaky ReproDiffReport");
+    assert!(leaky_diff_report.identical);
+    assert!(!leaky_diff_report.dwarf_string_path_leaks.is_empty());
+
+    // 2. Exact same compilation WITH `--remap-path-prefix=<work_dir>=/build/work` -> `repro-probe
+    //    --scan-only` and `repro-probe --left/--right` MUST pass cleanly with exit 0 and 0 leaks.
+    let remapped_bin = work_dir.join("probe_remapped_bin");
+    let remapped_bin_str = remapped_bin.to_str().expect("utf8 remapped_bin");
+    let remap_arg = format!("--remap-path-prefix={work_str}=/build/work");
+    let compile_clean = Command::new(&rustc_path)
+        .current_dir(&work_dir)
+        .args([
+            "--crate-name",
+            "probe_dwarf_bin",
+            "--crate-type",
+            "bin",
+            "-C",
+            "debuginfo=2",
+            &remap_arg,
+            "-o",
+            remapped_bin_str,
+            src_str,
+        ])
+        .output()
+        .expect("compile remapped debuginfo binary");
+    assert!(
+        compile_clean.status.success(),
+        "compile remapped failed: {}",
+        String::from_utf8_lossy(&compile_clean.stderr)
+    );
+
+    let scan_clean = run_quorum(&["repro-probe", "--scan-only", remapped_bin_str]);
+    assert!(
+        scan_clean.status.success(),
+        "repro-probe --scan-only on remapped debuginfo bin must exit 0: code={:?} stdout={} stderr={}",
+        scan_clean.status.code(),
+        String::from_utf8_lossy(&scan_clean.stdout),
+        String::from_utf8_lossy(&scan_clean.stderr)
+    );
+    let clean_scan_report: EntropyScanReport =
+        serde_json::from_slice(&scan_clean.stdout).expect("parse clean EntropyScanReport");
+    assert!(clean_scan_report.clean);
+    assert!(clean_scan_report.findings.is_empty());
+    assert!(clean_scan_report.dwarf_string_path_leaks.is_empty());
+
+    let diff_clean = run_quorum(&["repro-probe", "--left", remapped_bin_str, "--right", remapped_bin_str]);
+    assert!(
+        diff_clean.status.success(),
+        "repro-probe diff on identical remapped debuginfo bin must exit 0: stderr={}",
+        String::from_utf8_lossy(&diff_clean.stderr)
+    );
+
+    // 3. Synthetic DWARF5 `.debug_line_str` non-canonical `/build/ci-worker-99/src/lib.rs` leak (where
+    //    raw literal `findings` is empty!) MUST fail closed under both `--scan-only` and
+    //    `--left/--right` with `.debug_line_str` attribution.
+    let line_str_elf = work_dir.join("dwarf5_line_str_leak.elf");
+    let line_str_elf_str = line_str_elf.to_str().expect("utf8 line_str_elf");
+    fs::write(
+        &line_str_elf,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_line_str", 1, b"/build/work/ok.rs\0/build/ci-worker-99/src/lib.rs\0"),
+        ]),
+    )
+    .expect("write dwarf5_line_str_leak.elf");
+
+    let scan_line_str = run_quorum(&["repro-probe", "--scan-only", line_str_elf_str]);
+    assert_eq!(scan_line_str.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let line_str_report: EntropyScanReport =
+        serde_json::from_slice(&scan_line_str.stdout).expect("parse dwarf5 scan report");
+    assert!(!line_str_report.clean);
+    assert!(line_str_report.findings.is_empty());
+    assert_eq!(line_str_report.dwarf_string_path_leaks.len(), 1);
+    assert_eq!(line_str_report.dwarf_string_path_leaks[0].section_name, ".debug_line_str");
+    assert_eq!(line_str_report.dwarf_string_path_leaks[0].matched_prefix, "/build/");
+    assert_eq!(line_str_report.dwarf_string_path_leaks[0].leaked_path, "/build/ci-worker-99/src/lib.rs");
+
+    let diff_line_str = run_quorum(&["repro-probe", "--left", line_str_elf_str, "--right", line_str_elf_str]);
+    assert_eq!(diff_line_str.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let diff_line_str_report: ReproDiffReport =
+        serde_json::from_slice(&diff_line_str.stdout).expect("parse dwarf5 diff report");
+    assert!(diff_line_str_report.identical);
+    assert!(diff_line_str_report.entropy_leaks.is_empty());
+    assert_eq!(diff_line_str_report.dwarf_string_path_leaks.len(), 1);
+    assert_eq!(diff_line_str_report.dwarf_string_path_leaks[0].section_name, ".debug_line_str");
+}

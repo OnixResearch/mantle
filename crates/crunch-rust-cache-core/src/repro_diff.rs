@@ -152,6 +152,8 @@ pub struct EntropyScanReport {
     pub clean: bool,
     pub findings: Vec<EntropyLeakFinding>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dwarf_string_path_leaks: Vec<DwarfStringPathLeak>,
 }
 
 /// Primary root-cause classification for a reproducibility divergence between
@@ -544,7 +546,11 @@ pub fn evaluate_perturb_check_results(input: PerturbCheckEvalInput<'_>) -> Pertu
 
     let verdict = if !diff_report.identical {
         PerturbCheckVerdict::NonReproducibleDivergence
-    } else if !input.allow_entropy_leaks && (!entropy_leaks_a.is_empty() || !entropy_leaks_b.is_empty()) {
+    } else if !input.allow_entropy_leaks
+        && (!entropy_leaks_a.is_empty()
+            || !entropy_leaks_b.is_empty()
+            || !diff_report.dwarf_string_path_leaks.is_empty())
+    {
         PerturbCheckVerdict::EntropyLeakDetected
     } else {
         PerturbCheckVerdict::ReproducibleBitForBit
@@ -603,12 +609,17 @@ pub fn scan_artifact_entropy_leaks(bytes: &[u8], forbidden_literals: &[&str]) ->
 }
 
 /// Build a canonical [`EntropyScanReport`] for a single artifact.
+///
+/// Combines raw literal ambient path scanning with structured ELF64 LE DWARF
+/// `.debug_str`/`.debug_line_str` scanning (including ELF64 `.o` members inside
+/// GNU `ar` / `.rlib` archives).
 #[must_use]
 pub fn build_entropy_scan_report(bytes: &[u8], forbidden_literals: &[&str]) -> EntropyScanReport {
     let artifact_blake3 = blake3::hash(bytes).to_hex().to_string();
     let (findings, truncated) = scan_with_patterns(bytes, AMBIENT_ENTROPY_PATTERNS, forbidden_literals);
-    let clean = findings.is_empty();
-    assert_eq!(clean, findings.is_empty());
+    let dwarf_string_path_leaks = analyze_artifact_dwarf_string_leaks(bytes, forbidden_literals);
+    let clean = findings.is_empty() && dwarf_string_path_leaks.is_empty();
+    assert_eq!(clean, findings.is_empty() && dwarf_string_path_leaks.is_empty());
     EntropyScanReport {
         schema: ENTROPY_SCAN_REPORT_SCHEMA.to_string(),
         artifact_blake3,
@@ -616,6 +627,7 @@ pub fn build_entropy_scan_report(bytes: &[u8], forbidden_literals: &[&str]) -> E
         clean,
         findings,
         truncated,
+        dwarf_string_path_leaks,
     }
 }
 
@@ -767,6 +779,29 @@ pub fn scan_dwarf_string_section_path_leaks(
     leaks.into_iter().collect()
 }
 
+fn collect_elf_sections_dwarf_string_leaks(
+    sections: &[ParsedElfSection<'_>],
+    member_prefix: Option<&str>,
+    custom_roots: &[&str],
+    all_leaks: &mut BTreeSet<DwarfStringPathLeak>,
+) {
+    for section in sections {
+        if all_leaks.len() >= MAX_DWARF_PATH_LEAKS {
+            break;
+        }
+        if !is_elf_debug_str_section(&section.summary.name) {
+            continue;
+        }
+        let section_label = format_elf_section_label(member_prefix, &section.summary.name);
+        for leak in scan_dwarf_string_section_path_leaks(&section_label, section.data, custom_roots) {
+            if all_leaks.len() >= MAX_DWARF_PATH_LEAKS {
+                break;
+            }
+            all_leaks.insert(leak);
+        }
+    }
+}
+
 /// Inspect all `.debug_str` and `.debug_line_str` (DWARF v5) sections in a
 /// 64-bit little-endian ELF artifact and return bounded, deterministically
 /// sorted unremapped build-root/host path leaks.
@@ -779,15 +814,39 @@ pub fn analyze_elf64_le_dwarf_string_leaks(bytes: &[u8], custom_roots: &[&str]) 
         return Vec::new();
     };
     let mut all_leaks = BTreeSet::new();
-    for section in &sections {
-        if !is_elf_debug_str_section(&section.summary.name) {
-            continue;
-        }
-        for leak in scan_dwarf_string_section_path_leaks(&section.summary.name, section.data, custom_roots) {
+    collect_elf_sections_dwarf_string_leaks(&sections, None, custom_roots, &mut all_leaks);
+    all_leaks.into_iter().collect()
+}
+
+/// Inspect an artifact — either a direct 64-bit little-endian ELF binary,
+/// shared object, or object file, OR a GNU `ar` archive (such as a Rust `.rlib`
+/// or `.a` static library) containing ELF64 `.o` members — for unremapped
+/// build-root/host path leaks in `.debug_str` and DWARF v5 `.debug_line_str`
+/// sections.
+///
+/// For GNU `ar` members, `section_name` is attributed as
+/// `<member_name>:<section_name>` (e.g. `crate.rcgu.o:.debug_str`).
+/// Returns an empty `Vec` safely (zero panics) for non-ELF/non-`ar` artifacts,
+/// stripped-section ELFs, or corrupt headers.
+#[must_use]
+pub fn analyze_artifact_dwarf_string_leaks(bytes: &[u8], custom_roots: &[&str]) -> Vec<DwarfStringPathLeak> {
+    let mut all_leaks = BTreeSet::new();
+    if let Some(sections) = parse_elf64_le_internal(bytes) {
+        collect_elf_sections_dwarf_string_leaks(&sections, None, custom_roots, &mut all_leaks);
+    } else if let Some(members) = parse_gnu_ar_internal(bytes) {
+        for member in &members {
             if all_leaks.len() >= MAX_DWARF_PATH_LEAKS {
                 break;
             }
-            all_leaks.insert(leak);
+            let Some(sections) = parse_elf64_le_internal(member.payload) else {
+                continue;
+            };
+            collect_elf_sections_dwarf_string_leaks(
+                &sections,
+                Some(member.summary.name.as_str()),
+                custom_roots,
+                &mut all_leaks,
+            );
         }
     }
     all_leaks.into_iter().collect()
@@ -832,7 +891,7 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
     if identical {
         assert_eq!(left_blake3, right_blake3);
         let build_id_hex = extract_elf64_le_build_id_hex(left);
-        let dwarf_string_path_leaks = analyze_elf64_le_dwarf_string_leaks(left, &forbidden_refs);
+        let dwarf_string_path_leaks = analyze_artifact_dwarf_string_leaks(left, &forbidden_refs);
         let debug_str_path_leaks: Vec<String> = dwarf_string_path_leaks
             .iter()
             .map(|leak| leak.leaked_path.clone())
@@ -1269,7 +1328,7 @@ fn decode_dwarf_printable_str(raw: &[u8]) -> Option<String> {
         if let Ok(text) = core::str::from_utf8(&raw[..valid_len]) {
             return Some(text.to_string());
         }
-        if raw.len().saturating_sub(valid_len) >= 3 {
+        if raw.len().saturating_sub(valid_len) > 3 {
             return None;
         }
         valid_len = valid_len.saturating_sub(1);
@@ -3497,5 +3556,139 @@ mod tests {
         two_notes[120 + 48..120 + 56].copy_from_slice(&4u64.to_le_bytes());
         two_notes.extend_from_slice(&note);
         assert_eq!(extract_elf64_le_build_id_hex(&two_notes), None);
+    }
+
+    #[test]
+    fn entropy_scan_report_and_artifact_dwarf_analyzer_cover_elf_and_ar_rlib_with_backward_compat() {
+        // 1. Direct ELF64 LE with DWARF5 `.debug_line_str` non-canonical `/build/...` leak (missed by raw
+        //    AMBIENT_ENTROPY_PATTERNS!) MUST be flagged by `build_entropy_scan_report`.
+        let elf_line_str_leak = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/work/src/ok.rs\0/build/ci-runner-42/src/leak.rs\0",
+            },
+        ]);
+        let scan_leak = build_entropy_scan_report(&elf_line_str_leak, &[]);
+        assert!(!scan_leak.clean);
+        assert!(scan_leak.findings.is_empty(), "raw ambient scan does not flag /build/; DWARF scan MUST catch it");
+        assert_eq!(scan_leak.dwarf_string_path_leaks.len(), 1);
+        assert_eq!(scan_leak.dwarf_string_path_leaks[0].section_name, ".debug_line_str");
+        assert_eq!(scan_leak.dwarf_string_path_leaks[0].matched_prefix, "/build/");
+        assert_eq!(scan_leak.dwarf_string_path_leaks[0].leaked_path, "/build/ci-runner-42/src/leak.rs");
+
+        // 2. Clean ELF64 LE with only canonical `/build/{work,out,in}` passes and omits
+        //    `dwarf_string_path_leaks` from JSON for 100% backward compatibility.
+        let elf_clean = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"/build/work/src/lib.rs\0/build/out/app\0",
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/in/0/dep.rs\0",
+            },
+        ]);
+        let scan_clean = build_entropy_scan_report(&elf_clean, &[]);
+        assert!(scan_clean.clean);
+        assert!(scan_clean.findings.is_empty());
+        assert!(scan_clean.dwarf_string_path_leaks.is_empty());
+        let encoded_clean = serde_json::to_string(&scan_clean).expect("serialize clean scan");
+        assert!(!encoded_clean.contains("dwarf_string_path_leaks"));
+        let decoded_clean: EntropyScanReport = serde_json::from_str(&encoded_clean).expect("deserialize legacy scan");
+        assert_eq!(decoded_clean, scan_clean);
+
+        // 3. GNU `ar` archive (`.rlib`) containing an ELF64 `.o` object with `.debug_str` +
+        //    `.debug_line_str` leaks attributes them as `<member>:<section>`.
+        let member_obj = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0xc3],
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"/tmp/host-build/src/lib.rs\0",
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/opt/custom-root/src/gen.rs\0",
+            },
+        ]);
+        let rlib = build_synthetic_ar(&[
+            TestArEntry {
+                name: "lib.rmeta",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+                payload: b"not-an-elf-rmeta-payload",
+            },
+            TestArEntry {
+                name: "demo.rcgu.o",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+                payload: &member_obj,
+            },
+        ]);
+        let ar_leaks = analyze_artifact_dwarf_string_leaks(&rlib, &["/opt/custom-root"]);
+        assert_eq!(ar_leaks.len(), 2);
+        assert_eq!(ar_leaks[0].section_name, "demo.rcgu.o:.debug_line_str");
+        assert_eq!(ar_leaks[0].matched_prefix, "/opt/custom-root");
+        assert_eq!(ar_leaks[0].leaked_path, "/opt/custom-root/src/gen.rs");
+        assert_eq!(ar_leaks[1].section_name, "demo.rcgu.o:.debug_str");
+        assert_eq!(ar_leaks[1].matched_prefix, "/tmp/");
+        assert_eq!(ar_leaks[1].leaked_path, "/tmp/host-build/src/lib.rs");
+
+        // 4. `evaluate_perturb_check_results` flags identical ELF artifacts with DWARF `.debug_line_str`
+        //    leaks as `EntropyLeakDetected` unless `allow_entropy_leaks` is true.
+        let (profile_a, profile_b) = default_adversarial_perturbation_pair();
+        let perturb_strict = evaluate_perturb_check_results(PerturbCheckEvalInput {
+            profile_a: profile_a.clone(),
+            profile_b: profile_b.clone(),
+            artifact_a: &elf_line_str_leak,
+            artifact_b: &elf_line_str_leak,
+            root_a: None,
+            root_b: None,
+            extra_forbidden_literals: &[],
+            canonical_sandbox_enforced: true,
+            canonical_remap_enabled: true,
+            canonicalize_ar_enabled: false,
+            canonicalize_archives_enabled: false,
+            canonicalize_elf_enabled: false,
+            allow_entropy_leaks: false,
+            elapsed_a_ms: 10,
+            elapsed_b_ms: 10,
+        });
+        assert_eq!(perturb_strict.verdict, PerturbCheckVerdict::EntropyLeakDetected);
+        assert_eq!(perturb_strict.diff_report.dwarf_string_path_leaks.len(), 1);
+
+        // 5. A 4-byte UTF-8 character split at `MAX_DWARF_STRING_BYTES` (leaving 3 trailing bytes at
+        //    509..512) MUST decode the 509-byte valid UTF-8 prefix cleanly instead of dropping the entry.
+        let mut split_utf8 = Vec::with_capacity(MAX_DWARF_STRING_BYTES + 4);
+        split_utf8.extend_from_slice(b"/home/");
+        split_utf8.resize(MAX_DWARF_STRING_BYTES - 3, b'x');
+        split_utf8.extend_from_slice("😀".as_bytes()); // 4-byte UTF-8: 3 bytes inside 512, 1 byte past
+        split_utf8.push(0);
+        let split_leaks = scan_dwarf_string_section_path_leaks(".debug_str", &split_utf8, &[]);
+        assert_eq!(split_leaks.len(), 1, "split 4-byte UTF-8 at byte 512 MUST NOT drop leak");
+        assert_eq!(split_leaks[0].matched_prefix, "/home/");
+        assert_eq!(split_leaks[0].leaked_path.len(), MAX_DWARF_STRING_BYTES - 3);
     }
 }
