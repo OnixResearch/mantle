@@ -27,7 +27,7 @@ let Canonicalization = std.contract.from_predicate (fun value =>
 ) in
 
 let Blake3HexContract = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^[0-9a-fA-F]{64}$" value
+  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
 ) in
 
 let Stage = std.contract.from_predicate (fun value =>
