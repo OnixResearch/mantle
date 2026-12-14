@@ -57,6 +57,10 @@ use crunch_rust_cache::shared::SharedPublishRequest;
 use crunch_rust_cache::shared::SharedRestoreRequest;
 use crunch_rust_cache::shared::SharedRustCachePolicy;
 use crunch_rust_cache_core::LocalCachePolicy;
+use crunch_rust_cache_core::canonical_ar::AR_MAGIC;
+use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
+use crunch_rust_cache_core::canonical_ar::canonicalize_ar_archive;
+use crunch_rust_cache_core::canonical_ar::has_gnu_ar_magic;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_LEAK_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ArtifactEntropyCandidate;
@@ -139,6 +143,7 @@ const DIRECTORY_IDENTITY_DOMAIN: &[u8] = b"mantle.rustc-wrapper.directory.v1";
 const DIRECTORY_IDENTITY_SEPARATOR: u8 = 0;
 const CASITA_ENVELOPE_INVALID: &str = "casita-envelope-invalid";
 const CASITA_ROOT_MISSING: &str = "casita-root-missing";
+const AR_CANONICALIZATION_FAILED_REASON_CODE: &str = "ar-canonicalization-failed";
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1031,6 +1036,7 @@ enum ShellStep<T> {
 struct LocalPublication {
     result_ref: Option<String>,
     result: Option<crunch_rust_cache_core::RustUnitResult>,
+    verified: Option<VerifiedArtifacts>,
 }
 
 struct VerifiedCompileInput {
@@ -1226,8 +1232,9 @@ fn publish_verified_compile(
             reason: "output-publication-failed",
         });
     }
+    let verified = publication.verified.unwrap_or(input.verified);
     assert_eq!(input.output.status, 0);
-    assert!(!input.verified.digests.is_empty());
+    assert!(!verified.digests.is_empty());
     completed_response(context, request, manifest, CompletionInput {
         disposition: WrapperDisposition::Compiled,
         result_ref: publication.result_ref,
@@ -1235,7 +1242,7 @@ fn publish_verified_compile(
         compiler_executed: true,
         stdout: input.output.stdout,
         stderr: input.output.stderr,
-        verified: input.verified,
+        verified,
         reason: "compiled",
     })
 }
@@ -1246,6 +1253,11 @@ fn publish_local_compile(
     manifest: &WrapperInvocationManifest,
     input: LocalCompileInput<'_>,
 ) -> Result<ShellStep<LocalPublication>, Error> {
+    let updated_verified =
+        match canonicalize_staged_ar_outputs_if_enabled(context, request, manifest, input.stage_root, input.output)? {
+            ShellStep::Continue(verified) => verified,
+            ShellStep::Respond(rejection) => return Ok(ShellStep::Respond(rejection)),
+        };
     if let Some(rejection) =
         enforce_post_compile_entropy_gate(context, request, manifest, input.stage_root, input.output)?
     {
@@ -1255,6 +1267,7 @@ fn publish_local_compile(
         return Ok(ShellStep::Continue(LocalPublication {
             result_ref: None,
             result: None,
+            verified: updated_verified,
         }));
     }
     let result = context.cache.publish_blocking(PublishRequest {
@@ -1289,6 +1302,7 @@ fn publish_local_compile(
     Ok(ShellStep::Continue(LocalPublication {
         result_ref: Some(result.result_ref.clone()),
         result: Some(result),
+        verified: updated_verified,
     }))
 }
 
@@ -1452,7 +1466,12 @@ fn is_casita_integrity_reason(reason: &str) -> bool {
 
 fn is_fail_closed_gate_reason(reason: &str) -> bool {
     is_casita_integrity_reason(reason)
-        || matches!(reason, ARTIFACT_ENTROPY_LEAK_REASON_CODE | ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE)
+        || matches!(
+            reason,
+            ARTIFACT_ENTROPY_LEAK_REASON_CODE
+                | ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE
+                | AR_CANONICALIZATION_FAILED_REASON_CODE
+        )
 }
 
 fn runtime_failure_response(
@@ -1859,6 +1878,131 @@ pub fn evaluate_staged_outputs_entropy_gate(
         })
         .collect::<Vec<_>>();
     Ok(evaluate_artifact_entropy_gate(policy, &candidates, forbidden_prefixes))
+}
+
+fn canonicalize_staged_ar_outputs_if_enabled(
+    context: &DaemonContext,
+    request: &WrapperRequest,
+    manifest: &WrapperInvocationManifest,
+    stage_root: &Path,
+    output: &CompilerOutput,
+) -> Result<ShellStep<Option<VerifiedArtifacts>>, Error> {
+    if !context.policy.canonicalize_ar_outputs {
+        return Ok(ShellStep::Continue(None));
+    }
+    let any_changed = match canonicalize_staged_ar_outputs(stage_root, &manifest.input.output_contracts) {
+        Ok(any_changed) => any_changed,
+        Err(_error) => {
+            let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                class: WrapperBypassClass::PolicyRejected,
+                observed_compiler_status: output.status,
+                compiler_executed: true,
+                reason: AR_CANONICALIZATION_FAILED_REASON_CODE,
+            })?;
+            return Ok(ShellStep::Respond(response));
+        }
+    };
+    if !any_changed {
+        return Ok(ShellStep::Continue(None));
+    }
+    let reverified = match verify_staged_outputs(stage_root, &manifest.input.output_contracts, &manifest.input.limits) {
+        Ok(verified) => verified,
+        Err(_error) => {
+            let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                class: WrapperBypassClass::OutputContractUnsupported,
+                observed_compiler_status: output.status,
+                compiler_executed: true,
+                reason: AR_CANONICALIZATION_FAILED_REASON_CODE,
+            })?;
+            return Ok(ShellStep::Respond(response));
+        }
+    };
+    Ok(ShellStep::Continue(Some(reverified)))
+}
+
+fn canonicalize_staged_ar_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<bool, Error> {
+    let max_ar_bytes = u64::try_from(crunch_rust_cache_core::repro_diff::MAX_ARTIFACT_BYTES)
+        .map_err(|_| Error::Bound("canonicalize-ar-limit-unrepresentable".to_string()))?;
+    let mut any_changed = false;
+    for contract in contracts {
+        let staged_path = stage_root.join(&contract.staged_relative_path);
+        let metadata = fs::symlink_metadata(&staged_path).map_err(|source| Error::Io {
+            context: "stat-canonicalize-ar-staged-output".to_string(),
+            source,
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(Error::Policy("canonicalize-ar-staged-output-not-regular-file".to_string()));
+        }
+        if !staged_file_has_gnu_ar_magic(&staged_path)? {
+            continue;
+        }
+        let limit = contract.max_bytes.min(max_ar_bytes);
+        let bytes = read_file_bounded(&staged_path, limit, "canonicalize-ar-staged-output")?;
+        let (canonical_bytes, report) = canonicalize_ar_archive(&bytes, ArCanonicalizeOptions {
+            sort_regular_members: true,
+        })
+        .map_err(|error| Error::Core(error.to_string()))?;
+        if !report.changed {
+            continue;
+        }
+        let canonical_len = u64::try_from(canonical_bytes.len())
+            .map_err(|_| Error::Bound("canonicalize-ar-output-size-unrepresentable".to_string()))?;
+        if canonical_len > contract.max_bytes {
+            return Err(Error::Bound("canonicalize-ar-output-limit-exceeded".to_string()));
+        }
+        replace_staged_file_atomic(&staged_path, &canonical_bytes, metadata.permissions())?;
+        any_changed = true;
+    }
+    Ok(any_changed)
+}
+
+fn staged_file_has_gnu_ar_magic(path: &Path) -> Result<bool, Error> {
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(
+        |source| Error::Io {
+            context: "open-canonicalize-ar-magic".to_string(),
+            source,
+        },
+    )?;
+    let mut magic = [0u8; AR_MAGIC.len()];
+    let mut filled = 0usize;
+    while filled < magic.len() {
+        let count = file.read(&mut magic[filled..]).map_err(|source| Error::Io {
+            context: "read-canonicalize-ar-magic".to_string(),
+            source,
+        })?;
+        if count == 0 {
+            return Ok(false);
+        }
+        filled = filled.saturating_add(count);
+    }
+    Ok(has_gnu_ar_magic(&magic))
+}
+
+fn replace_staged_file_atomic(staged_path: &Path, bytes: &[u8], permissions: fs::Permissions) -> Result<(), Error> {
+    let parent = staged_path
+        .parent()
+        .ok_or_else(|| Error::Policy("canonicalize-ar-staged-parent-missing".to_string()))?;
+    let mut temp = Builder::new().prefix(".canonical-ar-").tempfile_in(parent).map_err(|source| Error::Io {
+        context: "create-canonicalize-ar-temp".to_string(),
+        source,
+    })?;
+    temp.as_file_mut().write_all(bytes).map_err(|source| Error::Io {
+        context: "write-canonicalize-ar-temp".to_string(),
+        source,
+    })?;
+    temp.as_file_mut().sync_all().map_err(|source| Error::Io {
+        context: "sync-canonicalize-ar-temp".to_string(),
+        source,
+    })?;
+    fs::set_permissions(temp.path(), permissions).map_err(|source| Error::Io {
+        context: "chmod-canonicalize-ar-temp".to_string(),
+        source,
+    })?;
+    temp.persist(staged_path).map_err(|error| Error::Io {
+        context: "persist-canonicalize-ar-staged".to_string(),
+        source: error.error,
+    })?;
+    Ok(())
 }
 
 fn enforce_post_compile_entropy_gate(
@@ -3617,6 +3761,7 @@ mod tests {
             redact_environment_values: true,
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let compiler_script = format!(
@@ -3759,6 +3904,7 @@ mod tests {
             redact_environment_values: true,
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -3974,6 +4120,7 @@ mod tests {
             redact_environment_values: true,
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let arguments = vec![input_text.clone(), output_text.clone()];
@@ -4504,6 +4651,7 @@ mod tests {
             redact_environment_values: true,
             canonical_remap_enabled: false,
             entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4724,6 +4872,7 @@ mod tests {
                 redact_environment_values: true,
                 canonical_remap_enabled: false,
                 entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+                canonicalize_ar_outputs: false,
             };
             validate_wrapper_policy(&policy).unwrap();
 
@@ -5551,6 +5700,7 @@ mod tests {
             redact_environment_values: true,
             canonical_remap_enabled: true,
             entropy_gate_policy: ArtifactEntropyGatePolicy::FailClosed,
+            canonicalize_ar_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -5820,5 +5970,65 @@ mod tests {
             apply_canonical_remap_args("/tmp/mock-compiler", "/tmp/work", Path::new("/tmp/stage"), &[], &mock_args)
                 .unwrap();
         assert_eq!(preserved, mock_args);
+    }
+
+    #[test]
+    fn daemon_opt_in_canonicalize_ar_outputs_normalizes_rlib_before_cache_admission_and_hit() {
+        let mut harness = EarlyCutoffDaemonHarness::new("canonicalize-ar-outputs-v1");
+        harness.policy.canonical_remap_enabled = true;
+        harness.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.policy.canonicalize_ar_outputs = true;
+        validate_wrapper_policy(&harness.policy).unwrap();
+        harness.options.policy_path = write_policy_fixture(harness.root.path(), &harness.policy);
+        harness.context.policy.canonical_remap_enabled = true;
+        harness.context.policy.entropy_gate_policy = ArtifactEntropyGatePolicy::FailClosed;
+        harness.context.policy.canonicalize_ar_outputs = true;
+
+        let dep_src = harness.root.path().join("dep.rs");
+        let app_src = harness.root.path().join("app.rs");
+        let dep_out = harness.root.path().join("dep-out");
+        let app_out = harness.root.path().join("app-out");
+        fs::write(&dep_src, "pub fn dep_add(x: i32) -> i32 { x + 3 }\n").unwrap();
+        fs::write(&app_src, "pub fn app_calc(x: i32) -> i32 { dep::dep_add(x) * 2 }\n").unwrap();
+        let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+        let (_manifest, request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "canon_ar_demo",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &[],
+            src_path: &app_src,
+            dep_extern_path: &dep_rlib,
+            out_dir: &app_out,
+            output_filename: "libcanon_ar_demo.rlib",
+            executable: false,
+        });
+
+        let compile_resp = handle_request(&harness.context, &request).unwrap();
+        assert_eq!(compile_resp.disposition, WrapperDisposition::Compiled, "{compile_resp:?}");
+        assert_eq!(compile_resp.compiler_status, 0);
+        assert!(compile_resp.artifact_commit_complete);
+
+        let rlib_path = app_out.join("libcanon_ar_demo.rlib");
+        let rlib_bytes = fs::read(&rlib_path).unwrap();
+        assert!(has_gnu_ar_magic(&rlib_bytes));
+
+        // Committed .rlib MUST already be canonical (second canonicalize pass is a no-op).
+        let (recheck_bytes, recheck_report) = canonicalize_ar_archive(&rlib_bytes, ArCanonicalizeOptions {
+            sort_regular_members: true,
+        })
+        .expect("canonicalized rlib must parse cleanly");
+        assert!(!recheck_report.changed, "committed rlib must already be canonical: {recheck_report:?}");
+        assert_eq!(recheck_report.headers_normalized, 0);
+        assert!(recheck_report.has_symbol_table);
+        assert_eq!(recheck_bytes, rlib_bytes);
+
+        // Local cache hit serves the exact same canonicalized bytes without re-invoking rustc.
+        fs::remove_file(&rlib_path).unwrap();
+        let hit_resp = handle_request(&harness.context, &request).unwrap();
+        assert_eq!(hit_resp.disposition, WrapperDisposition::LocalHit, "{hit_resp:?}");
+        assert_eq!(harness.rustc_invocation_count(), 1);
+        assert_eq!(fs::read(&rlib_path).unwrap(), rlib_bytes);
     }
 }

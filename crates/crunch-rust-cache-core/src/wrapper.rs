@@ -302,6 +302,8 @@ pub struct WrapperDaemonPolicy {
     pub canonical_remap_enabled: bool,
     #[serde(default, skip_serializing_if = "is_entropy_gate_disabled")]
     pub entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canonicalize_ar_outputs: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1486,6 +1488,7 @@ mod tests {
             redact_environment_values: true,
             canonical_remap_enabled: false,
             entropy_gate_policy: crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         policy
@@ -1498,10 +1501,12 @@ mod tests {
         let object = value.as_object_mut().unwrap();
         assert!(!object.contains_key("canonical_remap_enabled"));
         assert!(!object.contains_key("entropy_gate_policy"));
+        assert!(!object.contains_key("canonicalize_ar_outputs"));
         let decoded: WrapperDaemonPolicy = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, baseline);
         assert!(!decoded.canonical_remap_enabled);
         assert_eq!(decoded.entropy_gate_policy, crate::canonical_remap::ArtifactEntropyGatePolicy::Disabled);
+        assert!(!decoded.canonicalize_ar_outputs);
     }
 
     fn valid_facts() -> CurrentManifestFacts {

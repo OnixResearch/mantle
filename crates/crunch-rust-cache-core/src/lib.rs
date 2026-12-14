@@ -6,6 +6,7 @@
 //! or access castore. Shell code supplies normalized and verified facts.
 extern crate alloc;
 pub mod bao_stream;
+pub mod canonical_ar;
 pub mod canonical_remap;
 pub mod cas_http;
 pub mod cc;
@@ -18,6 +19,12 @@ pub mod slots;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+pub use canonical_ar::AR_CANONICALIZE_REPORT_SCHEMA;
+pub use canonical_ar::ArCanonicalizeError;
+pub use canonical_ar::ArCanonicalizeOptions;
+pub use canonical_ar::ArCanonicalizeReport;
+pub use canonical_ar::canonicalize_ar_archive;
+pub use canonical_ar::has_gnu_ar_magic;
 pub use error::RustCacheError;
 pub use repro_diff::PERTURB_CHECK_REPORT_SCHEMA;
 pub use repro_diff::PerturbCheckEvalInput;

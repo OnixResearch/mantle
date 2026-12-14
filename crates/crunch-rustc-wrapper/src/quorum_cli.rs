@@ -31,6 +31,9 @@ use crunch_rust_cache::quorum::read_quorum_policy_bounded;
 use crunch_rust_cache::quorum::sign_builder_attestation;
 use crunch_rust_cache::quorum::validate_blake3_hex;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
+use crunch_rust_cache_core::canonical_ar::ArCanonicalizeReport;
+use crunch_rust_cache_core::canonical_ar::canonicalize_ar_archive;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapInput;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
 use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
@@ -97,6 +100,15 @@ pub enum QuorumCommand {
     ReproProbe(ReproProbeArgs),
     RemapPlan(RemapPlanArgs),
     PerturbCheck(PerturbCheckArgs),
+    CanonicalizeAr(CanonicalizeArArgs),
+}
+
+/// Arguments for `mantle-rust-cache-quorum canonicalize-ar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalizeArArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub sort_members: bool,
 }
 
 /// Arguments for `mantle-rust-cache-quorum perturb-check`.
@@ -276,6 +288,7 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
         "repro-probe" => parse_repro_probe_args(tail).map(QuorumCommand::ReproProbe),
         "remap-plan" => parse_remap_plan_args(tail).map(QuorumCommand::RemapPlan),
         "perturb-check" => parse_perturb_check_args(tail).map(QuorumCommand::PerturbCheck),
+        "canonicalize-ar" => parse_canonicalize_ar_args(tail).map(QuorumCommand::CanonicalizeAr),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -367,6 +380,10 @@ pub fn execute_cli(arguments: &[String]) -> CliExecution {
                 };
                 serialize_divergent_json(&report, detail)
             }
+            Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
+        },
+        QuorumCommand::CanonicalizeAr(args) => match run_canonicalize_ar(&args) {
+            Ok(report) => serialize_ok_json(&report),
             Err(error) => failure_execution(EXIT_QUORUM_FAILURE, error.to_string()),
         },
     }
@@ -641,6 +658,54 @@ pub fn run_remap_plan(args: &RemapPlanArgs) -> Result<CanonicalRemapPlan, Error>
         custom_rules: &[],
     })
     .map_err(|error| Error::Core(String::from(error.code())))
+}
+
+/// Read a GNU `ar` archive (`--input`) via bounded non-symlink I/O,
+/// canonicalize it via [`canonicalize_ar_archive`], and atomically persist the
+/// canonical archive to `--output` without clobbering existing files or
+/// symlinks.
+pub fn run_canonicalize_ar(args: &CanonicalizeArArgs) -> Result<ArCanonicalizeReport, Error> {
+    if args.output.as_os_str().is_empty() {
+        return Err(Error::Policy("canonicalize-ar-output-path-empty".to_string()));
+    }
+    reject_existing_or_symlink_path(&args.output, "canonicalize-ar-output-path")?;
+
+    let parent = match args.output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    ensure_non_symlink_directory(parent, "canonicalize-ar-output-parent")?;
+
+    let input_bytes = read_artifact_bounded(&args.input)?;
+    let (canonical_bytes, report) = canonicalize_ar_archive(&input_bytes, ArCanonicalizeOptions {
+        sort_regular_members: args.sort_members,
+    })
+    .map_err(|error| Error::Core(error.to_string()))?;
+
+    let mut temp = Builder::new().prefix(".canonical-ar-").tempfile_in(parent).map_err(|source| Error::Io {
+        context: format!("create-canonical-ar-temp:{}", parent.display()),
+        source,
+    })?;
+    temp.as_file_mut().write_all(&canonical_bytes).map_err(|source| Error::Io {
+        context: format!("write-canonical-ar-temp:{}", args.output.display()),
+        source,
+    })?;
+    temp.as_file_mut().sync_all().map_err(|source| Error::Io {
+        context: format!("sync-canonical-ar-temp:{}", args.output.display()),
+        source,
+    })?;
+    temp.persist_noclobber(&args.output).map_err(|error| {
+        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::Policy(format!("canonicalize-ar-output-path-already-exists:{}", args.output.display()))
+        } else {
+            Error::Io {
+                context: format!("persist-canonical-ar:{}", args.output.display()),
+                source: error.error,
+            }
+        }
+    })?;
+    assert!(args.output.is_file());
+    Ok(report)
 }
 
 struct PerturbRunContext<'a> {
@@ -1210,19 +1275,23 @@ fn resolve_signer_key_id(policy: &QuorumPromotionPolicy, builder_id: &str, expli
 }
 
 fn reject_existing_or_symlink_target(path: &Path) -> Result<(), Error> {
+    reject_existing_or_symlink_path(path, "quorum-key-path")
+}
+
+fn reject_existing_or_symlink_path(path: &Path, prefix: &str) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
-                Err(Error::Policy(format!("quorum-key-path-is-symlink:{}", path.display())))
+                Err(Error::Policy(format!("{prefix}-is-symlink:{}", path.display())))
             } else if !metadata.is_file() {
-                Err(Error::Policy(format!("quorum-key-path-not-regular-file:{}", path.display())))
+                Err(Error::Policy(format!("{prefix}-not-regular-file:{}", path.display())))
             } else {
-                Err(Error::Policy(format!("quorum-key-path-already-exists:{}", path.display())))
+                Err(Error::Policy(format!("{prefix}-already-exists:{}", path.display())))
             }
         }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(Error::Io {
-            context: format!("stat-quorum-key-target:{}", path.display()),
+            context: format!("stat-{prefix}:{}", path.display()),
             source,
         }),
     }
@@ -1574,6 +1643,42 @@ fn parse_perturb_check_args(arguments: &[String]) -> Result<PerturbCheckArgs, St
     })
 }
 
+fn parse_canonicalize_ar_args(arguments: &[String]) -> Result<CanonicalizeArArgs, String> {
+    let mut value_flags = BTreeMap::<String, String>::new();
+    let mut sort_members = false;
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        match flag {
+            "--input" | "--output" => {
+                let Some(value) = arguments.get(index.saturating_add(1)) else {
+                    return Err(format!("missing-option-value:{flag}:{}", usage()));
+                };
+                if value.is_empty() {
+                    return Err(format!("empty-option-value:{flag}:{}", usage()));
+                }
+                if value_flags.insert(flag.to_string(), value.clone()).is_some() {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                index = index.saturating_add(2);
+            }
+            "--sort-members" => {
+                if sort_members {
+                    return Err(format!("duplicate-option:{flag}:{}", usage()));
+                }
+                sort_members = true;
+                index = index.saturating_add(1);
+            }
+            _ => return Err(format!("unknown-option:{flag}:{}", usage())),
+        }
+    }
+    Ok(CanonicalizeArArgs {
+        input: PathBuf::from(required_flag(&value_flags, "--input")?),
+        output: PathBuf::from(required_flag(&value_flags, "--output")?),
+        sort_members,
+    })
+}
+
 /// Canonical CLI usage string.
 #[must_use]
 pub fn usage() -> String {
@@ -1585,7 +1690,8 @@ pub fn usage() -> String {
      diff --left PATH --right PATH [--left-root STR] [--right-root STR] [--forbidden STR]... | \
      repro-probe (--left PATH --right PATH [--left-root STR] [--right-root STR] | --scan-only PATH) [--forbidden STR]... | \
      remap-plan --work-dir DIR --stage-dir DIR [--input-root DIR]... [--compiler PATH] | \
-     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...>"
+     perturb-check --source-dir DIR --compiler PATH --output-name FILE [--bwrap PATH] [--canonical-remap] [--no-canonical-sandbox] [--allow-entropy-leaks] -- <ARGS...> | \
+     canonicalize-ar --input PATH --output PATH [--sort-members]"
         .to_string()
 }
 
@@ -1697,6 +1803,66 @@ mod tests {
                 "../escape.rlib".to_string(),
                 "--".to_string(),
                 "{SRC}/lib.rs".to_string(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_canonicalize_ar_args_accepts_valid_and_rejects_invalid() {
+        let basic = parse_args(&[
+            "canonicalize-ar".to_string(),
+            "--input".to_string(),
+            "/tmp/in.rlib".to_string(),
+            "--output".to_string(),
+            "/tmp/out.rlib".to_string(),
+        ])
+        .expect("valid canonicalize-ar args");
+        assert_eq!(
+            basic,
+            QuorumCommand::CanonicalizeAr(CanonicalizeArArgs {
+                input: PathBuf::from("/tmp/in.rlib"),
+                output: PathBuf::from("/tmp/out.rlib"),
+                sort_members: false,
+            })
+        );
+
+        let sorted = parse_args(&[
+            "canonicalize-ar".to_string(),
+            "--sort-members".to_string(),
+            "--input".to_string(),
+            "/tmp/in.a".to_string(),
+            "--output".to_string(),
+            "/tmp/out.a".to_string(),
+        ])
+        .expect("valid canonicalize-ar with --sort-members");
+        assert_eq!(
+            sorted,
+            QuorumCommand::CanonicalizeAr(CanonicalizeArArgs {
+                input: PathBuf::from("/tmp/in.a"),
+                output: PathBuf::from("/tmp/out.a"),
+                sort_members: true,
+            })
+        );
+
+        assert!(parse_args(&["canonicalize-ar".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "canonicalize-ar".to_string(),
+                "--input".to_string(),
+                "/tmp/in.a".to_string()
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "canonicalize-ar".to_string(),
+                "--input".to_string(),
+                "/tmp/in.a".to_string(),
+                "--output".to_string(),
+                "/tmp/out.a".to_string(),
+                "--sort-members".to_string(),
+                "--sort-members".to_string(),
             ])
             .is_err()
         );

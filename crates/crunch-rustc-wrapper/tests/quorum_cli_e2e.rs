@@ -10,6 +10,8 @@ use crunch_rust_cache::quorum::QUORUM_RECEIPTS_DIRECTORY;
 use crunch_rust_cache::quorum::QuorumPromotionPolicy;
 use crunch_rust_cache::quorum::QuorumPromotionReceipt;
 use crunch_rust_cache::quorum::TrustedBuilderKey;
+use crunch_rust_cache_core::AR_CANONICALIZE_REPORT_SCHEMA;
+use crunch_rust_cache_core::ArCanonicalizeReport;
 use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
 use crunch_rust_cache_core::PerturbCheckReport;
 use crunch_rust_cache_core::PerturbCheckVerdict;
@@ -1396,4 +1398,293 @@ fn end_to_end_perturb_check_catches_epoch_divergence_without_sandbox_and_neutral
 
     let bad_args = run_quorum(&["perturb-check", "--source-dir", src_str]);
     assert_eq!(bad_args.status.code(), Some(EXIT_USAGE));
+}
+
+fn perturb_ar_member_headers(archive: &[u8], mtime: &str, uid: &str, gid: &str, mode: &str) -> Vec<u8> {
+    assert!(archive.starts_with(b"!<arch>\n"));
+    let mut out = archive.to_vec();
+    let mut offset = 8usize;
+    while offset < out.len() {
+        let header_end = offset + 60;
+        assert!(header_end <= out.len());
+        assert_eq!(&out[offset + 58..offset + 60], b"`\n");
+        let size_str = std::str::from_utf8(&out[offset + 48..offset + 58]).expect("utf8 size").trim();
+        let size: usize = size_str.parse().expect("parse size");
+        let is_special = {
+            let raw_name = std::str::from_utf8(&out[offset..offset + 16]).expect("utf8 name").trim();
+            matches!(raw_name, "/" | "//" | "/SYM64/")
+        };
+
+        let mtime_field = format!("{mtime:<12}");
+        let uid_field = format!("{uid:<6}");
+        let gid_field = format!("{gid:<6}");
+        out[offset + 16..offset + 28].copy_from_slice(mtime_field.as_bytes());
+        out[offset + 28..offset + 34].copy_from_slice(uid_field.as_bytes());
+        out[offset + 34..offset + 40].copy_from_slice(gid_field.as_bytes());
+        if !is_special {
+            let mode_field = format!("{mode:<8}");
+            out[offset + 40..offset + 48].copy_from_slice(mode_field.as_bytes());
+        }
+
+        offset = header_end + size;
+        if size % 2 == 1 && offset < out.len() {
+            offset += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn end_to_end_canonicalize_ar_normalizes_real_rlib_links_downstream_and_sorts_archives() {
+    let rustc_path = find_executable_in_path("rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Compile a real Rust library (.rlib) containing a GNU ar `/` symbol table, `//`, `lib.rmeta`,
+    //    and object code.
+    let lib_src = dir.path().join("lib.rs");
+    fs::write(
+        &lib_src,
+        concat!(
+            "#[inline(never)]\n",
+            "pub fn mix_value(a: u64, b: u64) -> u64 {\n",
+            "    a.wrapping_mul(13).wrapping_add(b ^ 0x55)\n",
+            "}\n",
+        ),
+    )
+    .expect("write lib.rs");
+
+    let orig_rlib = dir.path().join("libcanon_lib.rlib");
+    let lib_compile = Command::new(&rustc_path)
+        .args([
+            "--crate-name",
+            "canon_lib",
+            "--crate-type",
+            "rlib",
+            "--emit=link",
+            "-o",
+            orig_rlib.to_str().expect("utf8 orig_rlib"),
+            lib_src.to_str().expect("utf8 lib_src"),
+        ])
+        .output()
+        .expect("compile libcanon_lib.rlib");
+    assert!(lib_compile.status.success(), "rustc lib failed: {}", String::from_utf8_lossy(&lib_compile.stderr));
+
+    // 2. Perturb every member's mtime/uid/gid/mode in a copy -> diff reports exit 2 (timestamp-leak).
+    let orig_bytes = fs::read(&orig_rlib).expect("read orig rlib");
+    let perturbed_bytes = perturb_ar_member_headers(&orig_bytes, "1777777777", "1000", "100", "100755");
+    let perturbed_rlib = dir.path().join("libcanon_lib_perturbed.rlib");
+    fs::write(&perturbed_rlib, &perturbed_bytes).expect("write perturbed rlib");
+
+    let diff_before = run_quorum(&[
+        "diff",
+        "--left",
+        orig_rlib.to_str().expect("utf8"),
+        "--right",
+        perturbed_rlib.to_str().expect("utf8"),
+    ]);
+    assert_eq!(diff_before.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let before_report: ReproDiffReport = serde_json::from_slice(&diff_before.stdout).expect("parse before diff");
+    assert!(!before_report.identical);
+    assert_eq!(before_report.primary_category, DivergenceCategory::TimestampLeak);
+
+    // 3. Canonicalize both real .rlib files via `mantle-rust-cache-quorum canonicalize-ar`.
+    let orig_canon = dir.path().join("libcanon_lib_orig_canon.rlib");
+    let perturbed_canon = dir.path().join("libcanon_lib_perturbed_canon.rlib");
+
+    let canon_a = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        orig_rlib.to_str().expect("utf8"),
+        "--output",
+        orig_canon.to_str().expect("utf8"),
+    ]);
+    assert!(canon_a.status.success(), "canonicalize orig failed: {}", String::from_utf8_lossy(&canon_a.stderr));
+    let report_a: ArCanonicalizeReport = serde_json::from_slice(&canon_a.stdout).expect("parse report_a");
+    assert_eq!(report_a.schema, AR_CANONICALIZE_REPORT_SCHEMA);
+    assert!(report_a.has_symbol_table);
+    assert!(!report_a.members_reordered);
+    assert!(report_a.member_count >= 3);
+
+    let canon_b = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        perturbed_rlib.to_str().expect("utf8"),
+        "--output",
+        perturbed_canon.to_str().expect("utf8"),
+        "--sort-members",
+    ]);
+    assert!(
+        canon_b.status.success(),
+        "canonicalize perturbed failed: {}",
+        String::from_utf8_lossy(&canon_b.stderr)
+    );
+    let report_b: ArCanonicalizeReport = serde_json::from_slice(&canon_b.stdout).expect("parse report_b");
+    assert!(report_b.changed);
+    assert!(report_b.has_symbol_table);
+    assert!(!report_b.members_reordered, "symbol table must block member reordering");
+    assert_eq!(report_a.output_blake3, report_b.output_blake3);
+
+    // 4. Diff after canonicalization -> exit 0 (identical)!
+    let diff_after = run_quorum(&[
+        "diff",
+        "--left",
+        orig_canon.to_str().expect("utf8"),
+        "--right",
+        perturbed_canon.to_str().expect("utf8"),
+    ]);
+    assert!(diff_after.status.success(), "diff after stderr={}", String::from_utf8_lossy(&diff_after.stderr));
+    let after_report: ReproDiffReport = serde_json::from_slice(&diff_after.stdout).expect("parse after diff");
+    assert!(after_report.identical);
+    assert_eq!(after_report.primary_category, DivergenceCategory::Identical);
+
+    // 5. Second canonicalize pass is strictly idempotent (`changed == false`).
+    let second_pass = dir.path().join("libcanon_lib_second_pass.rlib");
+    let canon_second = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        perturbed_canon.to_str().expect("utf8"),
+        "--output",
+        second_pass.to_str().expect("utf8"),
+    ]);
+    assert!(canon_second.status.success());
+    let report_second: ArCanonicalizeReport = serde_json::from_slice(&canon_second.stdout).expect("parse second");
+    assert!(!report_second.changed);
+    assert_eq!(report_second.headers_normalized, 0);
+    assert_eq!(report_second.input_blake3, report_second.output_blake3);
+    assert_eq!(fs::read(&perturbed_canon).expect("read p"), fs::read(&second_pass).expect("read s"));
+
+    // 6. Link and execute a real downstream Rust binary against the canonicalized .rlib!
+    let main_src = dir.path().join("main.rs");
+    fs::write(&main_src, "fn main() { println!(\"{}\", canon_lib::mix_value(7, 9)); }\n").expect("write main.rs");
+    let downstream_bin = dir.path().join("downstream_app");
+    let extern_arg = format!("canon_lib={}", perturbed_canon.display());
+    let link_out = Command::new(&rustc_path)
+        .args([
+            "--crate-name",
+            "downstream_app",
+            "--crate-type",
+            "bin",
+            "--extern",
+            &extern_arg,
+            "-o",
+            downstream_bin.to_str().expect("utf8 bin"),
+            main_src.to_str().expect("utf8 main.rs"),
+        ])
+        .output()
+        .expect("link downstream binary against canonicalized rlib");
+    assert!(
+        link_out.status.success(),
+        "rustc MUST link downstream binary against canonicalized .rlib: {}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+    let run_bin = Command::new(&downstream_bin).output().expect("execute downstream binary");
+    assert!(run_bin.status.success());
+    let expected = 7u64.wrapping_mul(13).wrapping_add(9 ^ 0x55);
+    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), expected.to_string());
+
+    // 7. Symbol-table-free archive with reversed member order -> ReaddirOrderLeak becomes Identical
+    //    with --sort-members.
+    let unsort_a = dir.path().join("unsort_a.a");
+    let unsort_b = dir.path().join("unsort_b.a");
+    fs::write(
+        &unsort_a,
+        synthetic_ar(&[
+            ("alpha.o", 100, 1000, 1000, b"aaa"),
+            ("beta.o", 200, 1000, 1000, b"bbb"),
+        ]),
+    )
+    .expect("write unsort_a");
+    fs::write(&unsort_b, synthetic_ar(&[("beta.o", 300, 0, 0, b"bbb"), ("alpha.o", 400, 0, 0, b"aaa")]))
+        .expect("write unsort_b");
+
+    let ord_diff_before = run_quorum(&[
+        "diff",
+        "--left",
+        unsort_a.to_str().expect("utf8"),
+        "--right",
+        unsort_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(ord_diff_before.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let ord_before_report: ReproDiffReport = serde_json::from_slice(&ord_diff_before.stdout).expect("parse ord before");
+    assert_eq!(ord_before_report.primary_category, DivergenceCategory::ReaddirOrderLeak);
+
+    let sorted_a = dir.path().join("sorted_a.a");
+    let sorted_b = dir.path().join("sorted_b.a");
+    assert!(
+        run_quorum(&[
+            "canonicalize-ar",
+            "--input",
+            unsort_a.to_str().expect("utf8"),
+            "--output",
+            sorted_a.to_str().expect("utf8"),
+            "--sort-members",
+        ])
+        .status
+        .success()
+    );
+    let sort_b_out = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        unsort_b.to_str().expect("utf8"),
+        "--output",
+        sorted_b.to_str().expect("utf8"),
+        "--sort-members",
+    ]);
+    assert!(sort_b_out.status.success());
+    let sort_b_report: ArCanonicalizeReport = serde_json::from_slice(&sort_b_out.stdout).expect("parse sort_b");
+    assert!(sort_b_report.members_reordered);
+    assert!(!sort_b_report.has_symbol_table);
+
+    let ord_diff_after = run_quorum(&[
+        "diff",
+        "--left",
+        sorted_a.to_str().expect("utf8"),
+        "--right",
+        sorted_b.to_str().expect("utf8"),
+    ]);
+    assert!(ord_diff_after.status.success());
+    let ord_after_report: ReproDiffReport = serde_json::from_slice(&ord_diff_after.stdout).expect("parse ord after");
+    assert!(ord_after_report.identical);
+    assert_eq!(ord_after_report.primary_category, DivergenceCategory::Identical);
+
+    // 8. Fail-closed checks: no-clobber existing output, reject symlinks, reject malformed archive, and
+    //    exit 64 on invalid usage.
+    let clobber = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        orig_rlib.to_str().expect("utf8"),
+        "--output",
+        orig_canon.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let sym_in = dir.path().join("sym_in.rlib");
+    create_symlink(&orig_rlib, &sym_in);
+    let sym_out_target = dir.path().join("sym_out_target.rlib");
+    let sym_in_res = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        sym_in.to_str().expect("utf8"),
+        "--output",
+        sym_out_target.to_str().expect("utf8"),
+    ]);
+    assert_eq!(sym_in_res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&sym_in_res.stderr).contains("repro-artifact-path-is-symlink"));
+
+    let bad_ar = dir.path().join("malformed.a");
+    fs::write(&bad_ar, b"!<arch>\ntruncated").expect("write malformed");
+    let bad_out = dir.path().join("malformed_out.a");
+    let bad_res = run_quorum(&[
+        "canonicalize-ar",
+        "--input",
+        bad_ar.to_str().expect("utf8"),
+        "--output",
+        bad_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(bad_res.status.code(), Some(1));
+    assert!(!bad_out.exists());
+
+    let bad_usage = run_quorum(&["canonicalize-ar", "--input", orig_rlib.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
 }
