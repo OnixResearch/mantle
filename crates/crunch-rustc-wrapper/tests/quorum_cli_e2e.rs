@@ -16,6 +16,8 @@ use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
 use crunch_rust_cache_core::PerturbCheckReport;
 use crunch_rust_cache_core::PerturbCheckVerdict;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::TAR_CANONICALIZE_REPORT_SCHEMA;
+use crunch_rust_cache_core::TarCanonicalizeReport;
 use crunch_rust_cache_core::canonical_remap::CANONICAL_REMAP_PLAN_SCHEMA;
 use crunch_rust_cache_core::canonical_remap::CanonicalRemapPlan;
 use crunch_rust_cache_core::repro_diff::DivergenceCategory;
@@ -1687,4 +1689,424 @@ fn end_to_end_canonicalize_ar_normalizes_real_rlib_links_downstream_and_sorts_ar
 
     let bad_usage = run_quorum(&["canonicalize-ar", "--input", orig_rlib.to_str().expect("utf8")]);
     assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+struct SyntheticUstarSpec<'a> {
+    name: &'a str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+    typeflag: u8,
+    linkname: &'a str,
+    uname: &'a str,
+    gname: &'a str,
+    payload: &'a [u8],
+}
+
+fn synthetic_ustar_entry(spec: SyntheticUstarSpec<'_>) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    header[0..spec.name.len()].copy_from_slice(spec.name.as_bytes());
+    header[100..108].copy_from_slice(format!("{:07o}\0", spec.mode).as_bytes());
+    header[108..116].copy_from_slice(format!("{:07o}\0", spec.uid).as_bytes());
+    header[116..124].copy_from_slice(format!("{:07o}\0", spec.gid).as_bytes());
+    header[124..136].copy_from_slice(format!("{:011o}\0", spec.payload.len()).as_bytes());
+    header[136..148].copy_from_slice(format!("{:011o}\0", spec.mtime).as_bytes());
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = spec.typeflag;
+    header[157..157 + spec.linkname.len()].copy_from_slice(spec.linkname.as_bytes());
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[265..265 + spec.uname.len()].copy_from_slice(spec.uname.as_bytes());
+    header[297..297 + spec.gname.len()].copy_from_slice(spec.gname.as_bytes());
+    header[329..337].copy_from_slice(b"0000001\0");
+    header[337..345].copy_from_slice(b"0000002\0");
+
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+
+    let mut out = Vec::with_capacity(512 + spec.payload.len() + 512);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(spec.payload);
+    let rem = spec.payload.len() % 512;
+    if rem != 0 {
+        out.resize(out.len() + (512 - rem), 0u8);
+    }
+    out
+}
+
+fn synthetic_ustar_archive(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in entries {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+#[test]
+fn end_to_end_canonicalize_tar_eliminates_metadata_and_order_entropy_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let tar_a_bytes = synthetic_ustar_archive(&[
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "./src/lib.rs",
+            mode: 0o600,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1_700_000_100,
+            typeflag: b'0',
+            linkname: "",
+            uname: "alice",
+            gname: "users",
+            payload: b"pub fn hello() -> u32 { 7 }\n",
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "bin/tool",
+            mode: 0o711,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1_700_000_200,
+            typeflag: b'0',
+            linkname: "",
+            uname: "alice",
+            gname: "users",
+            payload: b"exec-data",
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "bin",
+            mode: 0o700,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1_700_000_300,
+            typeflag: b'5',
+            linkname: "",
+            uname: "alice",
+            gname: "users",
+            payload: &[],
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "bin/latest",
+            mode: 0o755,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1_700_000_400,
+            typeflag: b'2',
+            linkname: "tool",
+            uname: "alice",
+            gname: "users",
+            payload: &[],
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "Cargo.toml",
+            mode: 0o640,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1_700_000_500,
+            typeflag: b'0',
+            linkname: "",
+            uname: "alice",
+            gname: "users",
+            payload: b"[package]\n",
+        }),
+    ]);
+
+    let tar_b_bytes = synthetic_ustar_archive(&[
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "Cargo.toml",
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1_900_000_999,
+            typeflag: b'0',
+            linkname: "",
+            uname: "root",
+            gname: "wheel",
+            payload: b"[package]\n",
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "bin/",
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 1_900_000_888,
+            typeflag: b'5',
+            linkname: "",
+            uname: "root",
+            gname: "wheel",
+            payload: &[],
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "bin/latest",
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+            mtime: 1_900_000_777,
+            typeflag: b'2',
+            linkname: "tool",
+            uname: "root",
+            gname: "wheel",
+            payload: &[],
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "bin/tool",
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 1_900_000_666,
+            typeflag: b'0',
+            linkname: "",
+            uname: "root",
+            gname: "wheel",
+            payload: b"exec-data",
+        }),
+        synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "src/lib.rs",
+            mode: 0o644,
+            uid: 501,
+            gid: 20,
+            mtime: 1_900_000_555,
+            typeflag: b'0',
+            linkname: "",
+            uname: "bob",
+            gname: "staff",
+            payload: b"pub fn hello() -> u32 { 7 }\n",
+        }),
+    ]);
+
+    let tar_a = dir.path().join("bundle_a.tar");
+    let tar_b = dir.path().join("bundle_b.tar");
+    fs::write(&tar_a, &tar_a_bytes).expect("write tar_a");
+    fs::write(&tar_b, &tar_b_bytes).expect("write tar_b");
+
+    // 1. Before canonicalization: diff exits 2 (divergent).
+    let diff_before = run_quorum(&[
+        "diff",
+        "--left",
+        tar_a.to_str().expect("utf8"),
+        "--right",
+        tar_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(diff_before.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let before_report: ReproDiffReport = serde_json::from_slice(&diff_before.stdout).expect("parse before diff");
+    assert!(!before_report.identical);
+
+    // 2. Canonicalize both USTAR archives.
+    let canon_a = dir.path().join("bundle_a_canon.tar");
+    let canon_b = dir.path().join("bundle_b_canon.tar");
+    let out_a = run_quorum(&[
+        "canonicalize-tar",
+        "--input",
+        tar_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(out_a.status.success(), "canonicalize-tar a failed: {}", String::from_utf8_lossy(&out_a.stderr));
+    let report_a: TarCanonicalizeReport = serde_json::from_slice(&out_a.stdout).expect("parse report_a");
+    assert_eq!(report_a.schema, TAR_CANONICALIZE_REPORT_SCHEMA);
+    assert!(report_a.changed);
+    assert_eq!(report_a.entry_count, 5);
+    assert_eq!(report_a.headers_normalized, 5);
+    assert!(report_a.entries_reordered);
+
+    let out_b = run_quorum(&[
+        "canonicalize-tar",
+        "--input",
+        tar_b.to_str().expect("utf8"),
+        "--output",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_b.status.success(), "canonicalize-tar b failed: {}", String::from_utf8_lossy(&out_b.stderr));
+    let report_b: TarCanonicalizeReport = serde_json::from_slice(&out_b.stdout).expect("parse report_b");
+    assert!(report_b.changed);
+    assert_eq!(report_b.entry_count, 5);
+    assert_eq!(report_a.output_blake3, report_b.output_blake3);
+
+    // 3. Diff after canonicalization -> exit 0 (identical)!
+    let diff_after = run_quorum(&[
+        "diff",
+        "--left",
+        canon_a.to_str().expect("utf8"),
+        "--right",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(diff_after.status.success(), "diff after stderr={}", String::from_utf8_lossy(&diff_after.stderr));
+    let after_report: ReproDiffReport = serde_json::from_slice(&diff_after.stdout).expect("parse after diff");
+    assert!(after_report.identical);
+    assert_eq!(after_report.primary_category, DivergenceCategory::Identical);
+
+    // 4. Second pass is strictly idempotent (`changed == false`).
+    let second_pass = dir.path().join("bundle_a_second.tar");
+    let out_second = run_quorum(&[
+        "canonicalize-tar",
+        "--input",
+        canon_a.to_str().expect("utf8"),
+        "--output",
+        second_pass.to_str().expect("utf8"),
+    ]);
+    assert!(out_second.status.success());
+    let report_second: TarCanonicalizeReport = serde_json::from_slice(&out_second.stdout).expect("parse second");
+    assert!(!report_second.changed);
+    assert_eq!(report_second.headers_normalized, 0);
+    assert!(!report_second.entries_reordered);
+    assert_eq!(report_second.input_blake3, report_second.output_blake3);
+
+    // 5. Fail-closed checks: no-clobber, symlink input, symlink output, traversal tar, bad usage.
+    let clobber = run_quorum(&[
+        "canonicalize-tar",
+        "--input",
+        tar_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let sym_in = dir.path().join("sym_in.tar");
+    create_symlink(&tar_a, &sym_in);
+    let sym_out = dir.path().join("sym_out.tar");
+    let sym_in_res = run_quorum(&[
+        "canonicalize-tar",
+        "--input",
+        sym_in.to_str().expect("utf8"),
+        "--output",
+        sym_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(sym_in_res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&sym_in_res.stderr).contains("repro-artifact-path-is-symlink"));
+
+    let bad_tar = dir.path().join("traversal.tar");
+    fs::write(
+        &bad_tar,
+        synthetic_ustar_archive(&[synthetic_ustar_entry(SyntheticUstarSpec {
+            name: "../escape.txt",
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            typeflag: b'0',
+            linkname: "",
+            uname: "",
+            gname: "",
+            payload: b"bad",
+        })]),
+    )
+    .expect("write bad tar");
+    let bad_out = dir.path().join("traversal_out.tar");
+    let bad_res = run_quorum(&[
+        "canonicalize-tar",
+        "--input",
+        bad_tar.to_str().expect("utf8"),
+        "--output",
+        bad_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(bad_res.status.code(), Some(1));
+    assert!(!bad_out.exists());
+
+    let bad_usage = run_quorum(&["canonicalize-tar", "--input", tar_a.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_perturb_check_with_canonicalize_ar_on_real_rustc_build() {
+    let rustc_path = find_executable_in_path("rustc");
+    let bwrap_path = find_executable_in_path("bwrap");
+    let rustc_str = rustc_path.to_str().expect("utf8 rustc");
+    let bwrap_str = bwrap_path.to_str().expect("utf8 bwrap");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("ar-perturb-src");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    fs::write(
+        src_dir.join("lib.rs"),
+        concat!(
+            "pub fn tag() -> &'static str { file!() }\n",
+            "pub fn fold(a: u64, b: u64) -> u64 { a.wrapping_mul(31).wrapping_add(b) }\n",
+        ),
+    )
+    .expect("write lib.rs");
+    let src_str = src_dir.to_str().expect("utf8 src_dir");
+
+    // 1. Real rustc rlib + bwrap + --canonical-remap + --canonicalize-ar -> exit 0 with
+    //    `canonicalize_ar_enabled: true`.
+    let out = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "libar_perturb.rlib",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-ar",
+        "--",
+        "--crate-name",
+        "ar_perturb",
+        "--crate-type",
+        "rlib",
+        "--emit=link",
+        "-C",
+        "debuginfo=2",
+        "--out-dir",
+        "{OUT}",
+        "{SRC}/lib.rs",
+    ]);
+    assert!(
+        out.status.success(),
+        "perturb-check --canonicalize-ar failed: code={:?} stderr={} stdout={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json_val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json value");
+    assert_eq!(json_val["canonicalize_ar_enabled"], true);
+
+    let report: PerturbCheckReport = serde_json::from_slice(&out.stdout).expect("parse report");
+    assert_eq!(report.schema, PERTURB_CHECK_REPORT_SCHEMA);
+    assert_eq!(report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+    assert!(report.canonical_sandbox_enforced);
+    assert!(report.canonical_remap_enabled);
+    assert!(report.canonicalize_ar_enabled);
+    assert!(report.diff_report.identical);
+    assert_eq!(report.artifact_a_blake3, report.artifact_b_blake3);
+    assert!(report.entropy_leaks_a.is_empty());
+    assert!(report.entropy_leaks_b.is_empty());
+
+    // 2. --canonicalize-ar fails closed (exit 1) if the produced artifact is NOT a GNU ar archive (e.g.
+    //    a raw ELF object emitted via `--emit=obj`).
+    let non_ar = run_quorum(&[
+        "perturb-check",
+        "--source-dir",
+        src_str,
+        "--compiler",
+        rustc_str,
+        "--output-name",
+        "not_an_archive.o",
+        "--bwrap",
+        bwrap_str,
+        "--canonical-remap",
+        "--canonicalize-ar",
+        "--",
+        "--crate-name",
+        "not_an_archive",
+        "--crate-type",
+        "rlib",
+        "--emit=obj",
+        "-o",
+        "{OUT}/not_an_archive.o",
+        "{SRC}/lib.rs",
+    ]);
+    assert_eq!(
+        non_ar.status.code(),
+        Some(1),
+        "expected exit 1 for non-ar artifact: stderr={}",
+        String::from_utf8_lossy(&non_ar.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&non_ar.stderr).contains("ar-canonicalize-invalid-magic"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&non_ar.stderr)
+    );
 }
