@@ -8,14 +8,15 @@
 //! objects.
 //!
 //! This module performs zero filesystem, environment, clock, process, or
-//! network I/O. It strictly validates the ELF64 LE header, section header
-//! table, and every `SHT_NOTE` section using checked arithmetic and bounded
-//! loops. When a single `NT_GNU_BUILD_ID` note (1..=32 bytes) is present, it
-//! computes a domain-separated BLAKE3 digest over the image with ONLY that
-//! descriptor span zeroed, and overwrites the descriptor in place with exact
-//! same length `descsz` — zero section, offset, program-header, or virtual
-//! address shifts, keeping executables and shared objects 100% executable and
-//! linkable.
+//! network I/O. It strictly validates the ELF64 LE header, program/section
+//! header tables, and every `SHT_NOTE` section (or `PT_NOTE` program segment
+//! strictly when section headers have been stripped, i.e. `e_shoff == 0 &&
+//! e_shnum == 0`) using checked arithmetic and bounded loops. When a single
+//! `NT_GNU_BUILD_ID` note (1..=32 bytes) is present, it computes a
+//! domain-separated BLAKE3 digest over the image with ONLY that descriptor
+//! span zeroed, and overwrites the descriptor in place with exact same length
+//! `descsz` — zero section, offset, program-header, or virtual address shifts,
+//! keeping executables and shared objects 100% executable and linkable.
 
 use alloc::string::String;
 use alloc::string::ToString;
@@ -60,6 +61,11 @@ const ELF_DATA_LSB: u8 = 1;
 const ELF_VERSION_CURRENT: u8 = 1;
 const PN_XNUM: u16 = 0xffff;
 
+const PT_NULL: u32 = 0;
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
+
 const SHT_NULL: u32 = 0;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
@@ -97,6 +103,7 @@ pub enum ElfCanonicalizeError {
     InvalidProgramHeaderTable { detail: &'static str },
     InvalidSectionTable { detail: &'static str },
     InvalidNoteSection { section_index: usize, detail: &'static str },
+    InvalidNoteSegment { segment_index: usize, detail: &'static str },
     MultipleBuildIdNotes { count: usize },
     UnsupportedBuildIdLength { byte_len: usize },
 }
@@ -112,6 +119,7 @@ impl ElfCanonicalizeError {
             Self::InvalidProgramHeaderTable { .. } => "elf-canonicalize-invalid-program-header-table",
             Self::InvalidSectionTable { .. } => "elf-canonicalize-invalid-section-table",
             Self::InvalidNoteSection { .. } => "elf-canonicalize-invalid-note-section",
+            Self::InvalidNoteSegment { .. } => "elf-canonicalize-invalid-note-segment",
             Self::MultipleBuildIdNotes { .. } => "elf-canonicalize-multiple-build-id-notes",
             Self::UnsupportedBuildIdLength { .. } => "elf-canonicalize-unsupported-build-id-length",
         }
@@ -128,6 +136,9 @@ impl fmt::Display for ElfCanonicalizeError {
             | Self::InvalidSectionTable { detail } => write!(f, "{}:{detail}", self.code()),
             Self::InvalidNoteSection { section_index, detail } => {
                 write!(f, "{}:section={section_index}:{detail}", self.code())
+            }
+            Self::InvalidNoteSegment { segment_index, detail } => {
+                write!(f, "{}:segment={segment_index}:{detail}", self.code())
             }
             Self::MultipleBuildIdNotes { count } => write!(f, "{}:count={count}", self.code()),
             Self::UnsupportedBuildIdLength { byte_len } => write!(f, "{}:bytes={byte_len}", self.code()),
@@ -149,20 +160,29 @@ pub fn has_elf64_le_header(bytes: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteSourceKind {
+    Section(usize),
+    Segment(usize),
+}
+
+impl NoteSourceKind {
+    const fn invalid_note_error(self, detail: &'static str) -> ElfCanonicalizeError {
+        match self {
+            Self::Section(section_index) => ElfCanonicalizeError::InvalidNoteSection { section_index, detail },
+            Self::Segment(segment_index) => ElfCanonicalizeError::InvalidNoteSegment { segment_index, detail },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BuildIdSpan {
-    section_index: usize,
+    source: NoteSourceKind,
     file_start: usize,
     file_end: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ByteRange {
-    start: usize,
-    end: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SectionTableRange {
+struct TableRange {
     start: usize,
     end: usize,
     count: usize,
@@ -170,8 +190,8 @@ struct SectionTableRange {
 
 #[derive(Debug, Clone, Copy)]
 struct ValidatedElfTables {
-    shdr: SectionTableRange,
-    phdr: Option<ByteRange>,
+    shdr: Option<TableRange>,
+    phdr: Option<TableRange>,
 }
 
 /// Strictly validate a 64-bit little-endian ELF artifact and deterministically
@@ -182,10 +202,15 @@ struct ValidatedElfTables {
 ///   (`!= 64`), invalid or out-of-bounds program header tables (`e_phoff`, `e_phentsize != 56`,
 ///   `PN_XNUM`, overlap with `Ehdr`/`Shdr`), invalid or out-of-bounds section header tables
 ///   (`e_shoff`, `e_shentsize != 64`, `e_shnum == 0 || e_shnum > MAX_ELF_SECTIONS`, `e_shstrndx >=
-///   e_shnum`, out-of-bounds section data), unsupported `SHT_NOTE` alignments (outside `{0, 1, 4,
-///   8}`), malformed or overflowing `SHT_NOTE` records, `descsz == 0 || descsz > 32`, build-ID
-///   spans overlapping `Ehdr`/`Phdr`/`Shdr` or any other section, and duplicate `NT_GNU_BUILD_ID`
-///   notes across any `SHT_NOTE` sections.
+///   e_shnum`, out-of-bounds section data), unsupported `SHT_NOTE`/`PT_NOTE` alignments (outside
+///   `{0, 1, 4, 8}`), malformed or overflowing note records, `descsz == 0 || descsz > 32`, build-ID
+///   spans overlapping `Ehdr`/`Phdr`/`Shdr` or any other section (or non-`PT_LOAD`/
+///   non-`PT_GNU_RELRO` segment when section headers are stripped), and duplicate `NT_GNU_BUILD_ID`
+///   notes across any `SHT_NOTE` sections or `PT_NOTE` segments.
+/// - **Stripped-section `PT_NOTE` fallback**: strictly when section headers are absent (`e_shoff ==
+///   0 && e_shnum == 0`) and a valid `Elf64_Phdr` table is present, validates all program headers
+///   and scans `PT_NOTE` segments using the exact same note parser and BLAKE3 domain-separated
+///   rewrite.
 /// - **Exec/link-safe in-place rewrite**: overwrites ONLY the exact `descsz`-byte descriptor span
 ///   with the leading `descsz` bytes of a domain-separated BLAKE3 digest computed over the image
 ///   with that span zeroed. File size, section offsets, program headers, and virtual addresses are
@@ -207,31 +232,61 @@ pub fn canonicalize_elf64_le_build_id(input: &[u8]) -> Result<(Vec<u8>, ElfCanon
     }
 
     let tables = validate_elf64_headers(input)?;
-    let table = tables.shdr;
     let mut build_id_span: Option<BuildIdSpan> = None;
     let mut build_id_count = 0usize;
 
-    for section_index in 0..table.count {
-        let Some((sh_type, sec_start, sec_end, sh_addralign)) = parse_section_file_span(input, table, section_index)?
-        else {
-            continue;
-        };
+    let section_count = if let Some(shdr_table) = tables.shdr {
+        for section_index in 0..shdr_table.count {
+            let Some((sh_type, sec_start, sec_end, sh_addralign)) =
+                parse_section_file_span(input, shdr_table, section_index)?
+            else {
+                continue;
+            };
 
-        if sh_type == SHT_NOTE {
-            scan_note_section(
-                input,
-                NoteSectionBounds {
-                    section_index,
-                    sec_start,
-                    sec_end,
-                    sh_addralign,
-                    tables,
-                },
-                &mut build_id_span,
-                &mut build_id_count,
-            )?;
+            if sh_type == SHT_NOTE {
+                scan_note_span(
+                    input,
+                    NoteSpanBounds {
+                        source: NoteSourceKind::Section(section_index),
+                        start: sec_start,
+                        end: sec_end,
+                        align: sh_addralign,
+                        tables,
+                    },
+                    &mut build_id_span,
+                    &mut build_id_count,
+                )?;
+            }
         }
-    }
+        shdr_table.count
+    } else {
+        let phdr_table = tables.phdr.ok_or(ElfCanonicalizeError::InvalidSectionTable {
+            detail: "missing-section-header-table",
+        })?;
+        for segment_index in 0..phdr_table.count {
+            let Some((p_type, seg_start, seg_end, p_align)) =
+                parse_program_header_span(input, phdr_table, segment_index)?
+            else {
+                continue;
+            };
+
+            if p_type == PT_NOTE {
+                scan_note_span(
+                    input,
+                    NoteSpanBounds {
+                        source: NoteSourceKind::Segment(segment_index),
+                        start: seg_start,
+                        end: seg_end,
+                        align: p_align,
+                        tables,
+                    },
+                    &mut build_id_span,
+                    &mut build_id_count,
+                )?;
+            }
+        }
+        0usize
+    };
 
     if build_id_count > 1 {
         return Err(ElfCanonicalizeError::MultipleBuildIdNotes { count: build_id_count });
@@ -249,11 +304,24 @@ pub fn canonicalize_elf64_le_build_id(input: &[u8]) -> Result<(Vec<u8>, ElfCanon
             build_id_normalized: false,
             original_build_id_hex: None,
             canonical_build_id_hex: None,
-            section_count: table.count,
+            section_count,
         }));
     };
 
-    check_build_id_disjoint_from_other_sections(input, table, span)?;
+    match span.source {
+        NoteSourceKind::Section(section_index) => {
+            let shdr_table = tables.shdr.ok_or(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "missing-section-header-table",
+            })?;
+            check_build_id_disjoint_from_other_sections(input, shdr_table, section_index, span)?;
+        }
+        NoteSourceKind::Segment(segment_index) => {
+            let phdr_table = tables.phdr.ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+                detail: "missing-program-header-table",
+            })?;
+            check_build_id_disjoint_from_other_segments(input, phdr_table, segment_index, span)?;
+        }
+    }
 
     assert_eq!(build_id_count, 1);
     let desc_len = span.file_end.saturating_sub(span.file_start);
@@ -292,7 +360,7 @@ pub fn canonicalize_elf64_le_build_id(input: &[u8]) -> Result<(Vec<u8>, ElfCanon
         build_id_normalized,
         original_build_id_hex: Some(original_build_id_hex),
         canonical_build_id_hex: Some(canonical_build_id_hex),
-        section_count: table.count,
+        section_count,
     }))
 }
 
@@ -308,13 +376,18 @@ fn validate_elf64_headers(input: &[u8]) -> Result<ValidatedElfTables, ElfCanonic
 
     let shdr = validate_section_table_header(input)?;
     let phdr = validate_program_header_table(input, shdr)?;
+    if shdr.is_none() && phdr.is_none() {
+        return Err(ElfCanonicalizeError::InvalidSectionTable {
+            detail: "missing-section-header-table",
+        });
+    }
     Ok(ValidatedElfTables { shdr, phdr })
 }
 
 fn validate_program_header_table(
     input: &[u8],
-    shdr: SectionTableRange,
-) -> Result<Option<ByteRange>, ElfCanonicalizeError> {
+    shdr: Option<TableRange>,
+) -> Result<Option<TableRange>, ElfCanonicalizeError> {
     let e_phoff =
         read_u64_le(input, Some(32)).ok_or(ElfCanonicalizeError::TruncatedHeader { byte_len: input.len() })?;
     let e_phentsize = usize::from(
@@ -367,18 +440,101 @@ fn validate_program_header_table(
             detail: "program-header-table-out-of-bounds",
         });
     }
-    if spans_overlap(start, end, shdr.start, shdr.end) {
+    if let Some(shdr_range) = shdr
+        && spans_overlap(start, end, shdr_range.start, shdr_range.end)
+    {
         return Err(ElfCanonicalizeError::InvalidProgramHeaderTable {
             detail: "program-header-table-overlaps-section-table",
         });
     }
 
-    Ok(Some(ByteRange { start, end }))
+    Ok(Some(TableRange {
+        start,
+        end,
+        count: e_phnum,
+    }))
+}
+
+fn parse_program_header_span(
+    input: &[u8],
+    table: TableRange,
+    segment_index: usize,
+) -> Result<Option<(u32, usize, usize, u64)>, ElfCanonicalizeError> {
+    let hdr_offset = table
+        .start
+        .checked_add(segment_index.checked_mul(ELF64_PHDR_BYTES).ok_or(
+            ElfCanonicalizeError::InvalidProgramHeaderTable {
+                detail: "program-header-offset-overflow",
+            },
+        )?)
+        .ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+            detail: "program-header-offset-overflow",
+        })?;
+
+    let p_type = read_u32_le(input, Some(hdr_offset)).ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+        detail: "truncated-program-header",
+    })?;
+    let p_offset =
+        read_u64_le(input, hdr_offset.checked_add(8)).ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+            detail: "truncated-program-header",
+        })?;
+    let p_filesz =
+        read_u64_le(input, hdr_offset.checked_add(32)).ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+            detail: "truncated-program-header",
+        })?;
+    let p_align =
+        read_u64_le(input, hdr_offset.checked_add(48)).ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+            detail: "truncated-program-header",
+        })?;
+
+    if p_type == PT_NULL {
+        return Ok(None);
+    }
+
+    let seg_start = usize::try_from(p_offset).map_err(|_| ElfCanonicalizeError::InvalidProgramHeaderTable {
+        detail: "program-segment-offset-overflow",
+    })?;
+    let seg_size = usize::try_from(p_filesz).map_err(|_| ElfCanonicalizeError::InvalidProgramHeaderTable {
+        detail: "program-segment-size-overflow",
+    })?;
+    let seg_end = seg_start.checked_add(seg_size).ok_or(ElfCanonicalizeError::InvalidProgramHeaderTable {
+        detail: "program-segment-end-overflow",
+    })?;
+    if seg_end > input.len() {
+        return Err(ElfCanonicalizeError::InvalidProgramHeaderTable {
+            detail: "program-segment-out-of-bounds",
+        });
+    }
+
+    Ok(Some((p_type, seg_start, seg_end, p_align)))
+}
+
+fn check_build_id_disjoint_from_other_segments(
+    input: &[u8],
+    table: TableRange,
+    note_segment_index: usize,
+    span: BuildIdSpan,
+) -> Result<(), ElfCanonicalizeError> {
+    for segment_index in 0..table.count {
+        if segment_index == note_segment_index {
+            continue;
+        }
+        let Some((p_type, seg_start, seg_end, _)) = parse_program_header_span(input, table, segment_index)? else {
+            continue;
+        };
+        if p_type == PT_LOAD || p_type == PT_GNU_RELRO {
+            continue;
+        }
+        if seg_start < seg_end && spans_overlap(span.file_start, span.file_end, seg_start, seg_end) {
+            return Err(span.source.invalid_note_error("build-id-overlaps-other-segment"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_section_file_span(
     input: &[u8],
-    table: SectionTableRange,
+    table: TableRange,
     section_index: usize,
 ) -> Result<Option<(u32, usize, usize, u64)>, ElfCanonicalizeError> {
     let hdr_offset = table
@@ -429,27 +585,25 @@ fn parse_section_file_span(
 
 fn check_build_id_disjoint_from_other_sections(
     input: &[u8],
-    table: SectionTableRange,
+    table: TableRange,
+    note_section_index: usize,
     span: BuildIdSpan,
 ) -> Result<(), ElfCanonicalizeError> {
     for section_index in 0..table.count {
-        if section_index == span.section_index {
+        if section_index == note_section_index {
             continue;
         }
         let Some((_, sec_start, sec_end, _)) = parse_section_file_span(input, table, section_index)? else {
             continue;
         };
         if sec_start < sec_end && spans_overlap(span.file_start, span.file_end, sec_start, sec_end) {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index: span.section_index,
-                detail: "build-id-overlaps-other-section",
-            });
+            return Err(span.source.invalid_note_error("build-id-overlaps-other-section"));
         }
     }
     Ok(())
 }
 
-fn validate_section_table_header(input: &[u8]) -> Result<SectionTableRange, ElfCanonicalizeError> {
+fn validate_section_table_header(input: &[u8]) -> Result<Option<TableRange>, ElfCanonicalizeError> {
     let e_shoff =
         read_u64_le(input, Some(40)).ok_or(ElfCanonicalizeError::TruncatedHeader { byte_len: input.len() })?;
     let e_shentsize = usize::from(
@@ -461,6 +615,20 @@ fn validate_section_table_header(input: &[u8]) -> Result<SectionTableRange, ElfC
     let e_shstrndx = usize::from(
         read_u16_le(input, Some(62)).ok_or(ElfCanonicalizeError::TruncatedHeader { byte_len: input.len() })?,
     );
+
+    if e_shoff == 0 && e_shnum == 0 {
+        if e_shstrndx != 0 {
+            return Err(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "invalid-shstrndx",
+            });
+        }
+        if e_shentsize != 0 && e_shentsize != ELF64_SHDR_BYTES {
+            return Err(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "unexpected-section-header-entry-size",
+            });
+        }
+        return Ok(None);
+    }
 
     if e_shoff == 0 {
         return Err(ElfCanonicalizeError::InvalidSectionTable {
@@ -503,147 +671,106 @@ fn validate_section_table_header(input: &[u8]) -> Result<SectionTableRange, ElfC
         });
     }
 
-    Ok(SectionTableRange {
+    Ok(Some(TableRange {
         start,
         end,
         count: e_shnum,
-    })
+    }))
 }
 
 #[derive(Debug, Clone, Copy)]
-struct NoteSectionBounds {
-    section_index: usize,
-    sec_start: usize,
-    sec_end: usize,
-    sh_addralign: u64,
+struct NoteSpanBounds {
+    source: NoteSourceKind,
+    start: usize,
+    end: usize,
+    align: u64,
     tables: ValidatedElfTables,
 }
 
-fn scan_note_section(
+fn scan_note_span(
     input: &[u8],
-    bounds: NoteSectionBounds,
+    bounds: NoteSpanBounds,
     build_id_span: &mut Option<BuildIdSpan>,
     build_id_count: &mut usize,
 ) -> Result<(), ElfCanonicalizeError> {
-    let section_index = bounds.section_index;
-    let sec_start = bounds.sec_start;
-    let data = &input[bounds.sec_start..bounds.sec_end];
-    let note_align = match bounds.sh_addralign {
+    let source = bounds.source;
+    let span_start = bounds.start;
+    let data = &input[bounds.start..bounds.end];
+    let note_align = match bounds.align {
         0 | 1 | 4 => 4usize,
         8 => 8usize,
-        _ => {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "unsupported-note-alignment",
-            });
-        }
+        _ => return Err(source.invalid_note_error("unsupported-note-alignment")),
     };
-    let table = bounds.tables.shdr;
+    let shdr = bounds.tables.shdr;
     let phdr = bounds.tables.phdr;
+
+    if matches!(source, NoteSourceKind::Segment(_)) && bounds.start < bounds.end {
+        let seg_overlaps_phdr =
+            phdr.is_some_and(|range| spans_overlap(bounds.start, bounds.end, range.start, range.end));
+        if bounds.start < ELF64_EHDR_BYTES || seg_overlaps_phdr {
+            return Err(source.invalid_note_error("note-segment-overlaps-elf-metadata"));
+        }
+    }
+
     let mut offset = 0usize;
     let mut note_count = 0usize;
 
     while offset < data.len() {
         if note_count >= MAX_ELF_NOTES_PER_SECTION {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "note-count-limit-exceeded",
-            });
+            return Err(source.invalid_note_error("note-count-limit-exceeded"));
         }
 
-        let header_end = offset.checked_add(ELF_NHDR_BYTES).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "note-header-overflow",
-        })?;
+        let header_end = offset
+            .checked_add(ELF_NHDR_BYTES)
+            .ok_or_else(|| source.invalid_note_error("note-header-overflow"))?;
         if header_end > data.len() {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "truncated-note-header",
-            });
+            return Err(source.invalid_note_error("truncated-note-header"));
         }
 
-        let namesz =
-            usize::try_from(read_u32_le(data, Some(offset)).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "truncated-note-header",
-            })?)
-            .map_err(|_| ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "note-namesz-overflow",
-            })?;
-        let descsz = usize::try_from(read_u32_le(data, offset.checked_add(4)).ok_or(
-            ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "truncated-note-header",
-            },
-        )?)
-        .map_err(|_| ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "note-descsz-overflow",
-        })?;
-        let note_type = read_u32_le(data, offset.checked_add(8)).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "truncated-note-header",
-        })?;
+        let namesz = usize::try_from(
+            read_u32_le(data, Some(offset)).ok_or_else(|| source.invalid_note_error("truncated-note-header"))?,
+        )
+        .map_err(|_| source.invalid_note_error("note-namesz-overflow"))?;
+        let descsz = usize::try_from(
+            read_u32_le(data, offset.checked_add(4))
+                .ok_or_else(|| source.invalid_note_error("truncated-note-header"))?,
+        )
+        .map_err(|_| source.invalid_note_error("note-descsz-overflow"))?;
+        let note_type = read_u32_le(data, offset.checked_add(8))
+            .ok_or_else(|| source.invalid_note_error("truncated-note-header"))?;
 
-        let name_end = header_end.checked_add(namesz).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "note-name-overflow",
-        })?;
+        let name_end = header_end.checked_add(namesz).ok_or_else(|| source.invalid_note_error("note-name-overflow"))?;
         if name_end > data.len() {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "truncated-note-name",
-            });
+            return Err(source.invalid_note_error("truncated-note-name"));
         }
 
-        let desc_start = align_up(name_end, note_align).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "note-name-align-overflow",
-        })?;
-        let desc_end = desc_start.checked_add(descsz).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "note-desc-overflow",
-        })?;
+        let desc_start =
+            align_up(name_end, note_align).ok_or_else(|| source.invalid_note_error("note-name-align-overflow"))?;
+        let desc_end = desc_start.checked_add(descsz).ok_or_else(|| source.invalid_note_error("note-desc-overflow"))?;
         if desc_end > data.len() {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "truncated-note-desc",
-            });
+            return Err(source.invalid_note_error("truncated-note-desc"));
         }
 
-        let next_offset = align_up(desc_end, note_align).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-            section_index,
-            detail: "note-desc-align-overflow",
-        })?;
+        let next_offset =
+            align_up(desc_end, note_align).ok_or_else(|| source.invalid_note_error("note-desc-align-overflow"))?;
         if next_offset > data.len() {
-            return Err(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "truncated-note-padding",
-            });
+            return Err(source.invalid_note_error("truncated-note-padding"));
         }
 
         if note_type == NT_GNU_BUILD_ID && &data[header_end..name_end] == GNU_NOTE_NAME {
             if descsz == 0 || descsz > MAX_CANONICAL_BUILD_ID_BYTES {
                 return Err(ElfCanonicalizeError::UnsupportedBuildIdLength { byte_len: descsz });
             }
-            let file_start = sec_start.checked_add(desc_start).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "build-id-file-offset-overflow",
-            })?;
-            let file_end = sec_start.checked_add(desc_end).ok_or(ElfCanonicalizeError::InvalidNoteSection {
-                section_index,
-                detail: "build-id-file-end-overflow",
-            })?;
+            let file_start = span_start
+                .checked_add(desc_start)
+                .ok_or_else(|| source.invalid_note_error("build-id-file-offset-overflow"))?;
+            let file_end = span_start
+                .checked_add(desc_end)
+                .ok_or_else(|| source.invalid_note_error("build-id-file-end-overflow"))?;
+            let overlaps_shdr = shdr.is_some_and(|range| spans_overlap(file_start, file_end, range.start, range.end));
             let overlaps_phdr = phdr.is_some_and(|range| spans_overlap(file_start, file_end, range.start, range.end));
-            if file_start < ELF64_EHDR_BYTES
-                || spans_overlap(file_start, file_end, table.start, table.end)
-                || overlaps_phdr
-            {
-                return Err(ElfCanonicalizeError::InvalidNoteSection {
-                    section_index,
-                    detail: "build-id-overlaps-elf-metadata",
-                });
+            if file_start < ELF64_EHDR_BYTES || overlaps_shdr || overlaps_phdr {
+                return Err(source.invalid_note_error("build-id-overlaps-elf-metadata"));
             }
 
             *build_id_count = build_id_count.saturating_add(1);
@@ -651,7 +778,7 @@ fn scan_note_section(
                 return Err(ElfCanonicalizeError::MultipleBuildIdNotes { count: *build_id_count });
             }
             *build_id_span = Some(BuildIdSpan {
-                section_index,
+                source,
                 file_start,
                 file_end,
             });
@@ -1334,5 +1461,436 @@ mod tests {
                 })
             );
         }
+    }
+
+    struct TestPhdr {
+        p_type: u32,
+        p_offset: u64,
+        p_filesz: u64,
+        p_align: u64,
+    }
+
+    fn build_synthetic_sectionless_elf64_le(
+        payload_after_phdrs: &[u8],
+        phdrs: &[TestPhdr],
+        e_shentsize: u16,
+    ) -> Vec<u8> {
+        let phoff = u64::try_from(ELF64_EHDR_BYTES).expect("phoff");
+        let phnum = u16::try_from(phdrs.len()).expect("phnum");
+        let mut image = vec![0u8; ELF64_EHDR_BYTES];
+        image[0..4].copy_from_slice(&ELF_MAGIC);
+        image[4] = ELF_CLASS_64;
+        image[5] = ELF_DATA_LSB;
+        image[6] = ELF_VERSION_CURRENT;
+        image[32..40].copy_from_slice(&phoff.to_le_bytes());
+        image[40..48].copy_from_slice(&0u64.to_le_bytes()); // e_shoff = 0
+        image[52..54].copy_from_slice(&u16::try_from(ELF64_EHDR_BYTES).expect("ehsize").to_le_bytes());
+        image[54..56].copy_from_slice(&u16::try_from(ELF64_PHDR_BYTES).expect("phentsize").to_le_bytes());
+        image[56..58].copy_from_slice(&phnum.to_le_bytes());
+        image[58..60].copy_from_slice(&e_shentsize.to_le_bytes());
+        image[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0
+        image[62..64].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx = 0
+
+        for phdr in phdrs {
+            let mut raw = [0u8; ELF64_PHDR_BYTES];
+            raw[0..4].copy_from_slice(&phdr.p_type.to_le_bytes());
+            raw[8..16].copy_from_slice(&phdr.p_offset.to_le_bytes());
+            raw[32..40].copy_from_slice(&phdr.p_filesz.to_le_bytes());
+            raw[40..48].copy_from_slice(&phdr.p_filesz.to_le_bytes());
+            raw[48..56].copy_from_slice(&phdr.p_align.to_le_bytes());
+            image.extend_from_slice(&raw);
+        }
+
+        image.extend_from_slice(payload_after_phdrs);
+        image
+    }
+
+    #[test]
+    fn canonicalize_elf64_le_pt_note_fallback_normalizes_stripped_section_binary_and_is_idempotent() {
+        let abi_tag = build_note_record(b"GNU\0", &[0, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0], 1, 4);
+        let prop_note =
+            build_note_record(b"GNU\0", &[0x02, 0x00, 0x00, 0xc0, 0x04, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0], 5, 8);
+        let bid_a = build_gnu_build_id_note(&[0x11; 20]);
+        let bid_b = build_gnu_build_id_note(&[0x22; 20]);
+
+        let mut note_seg_a = abi_tag.clone();
+        note_seg_a.extend_from_slice(&bid_a);
+        let mut note_seg_b = abi_tag;
+        note_seg_b.extend_from_slice(&bid_b);
+
+        // Layout: Ehdr (64) + 5 Phdrs (280) = 344 bytes, then payload:
+        //   [0..note_seg.len()]                  -> PT_NOTE #1 (align 4, ABI tag + build-id)
+        //   [note_seg.len()..+prop_note.len()]   -> PT_NOTE #2 (align 8, gnu.property)
+        //   [rest]                               -> .text bytes
+        // Also include PT_LOAD and PT_GNU_RELRO covering the entire image (matching real Linux ELF layout!)
+        // and PT_GNU_STACK (filesz = 0).
+        let phdr_end = ELF64_EHDR_BYTES + 5 * ELF64_PHDR_BYTES;
+        let mut payload_a = Vec::new();
+        let note1_off = u64::try_from(phdr_end).expect("note1_off");
+        let note1_len = u64::try_from(note_seg_a.len()).expect("note1_len");
+        payload_a.extend_from_slice(&note_seg_a);
+        let note2_off = u64::try_from(phdr_end + payload_a.len()).expect("note2_off");
+        let note2_len = u64::try_from(prop_note.len()).expect("note2_len");
+        payload_a.extend_from_slice(&prop_note);
+        payload_a.extend_from_slice(&[0x48, 0x89, 0xe5, 0xc3]);
+
+        let mut payload_b = Vec::new();
+        payload_b.extend_from_slice(&note_seg_b);
+        payload_b.extend_from_slice(&prop_note);
+        payload_b.extend_from_slice(&[0x48, 0x89, 0xe5, 0xc3]);
+
+        let total_len = u64::try_from(phdr_end + payload_a.len()).expect("total_len");
+        let phdrs = [
+            TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_filesz: total_len,
+                p_align: 0x1000,
+            },
+            TestPhdr {
+                p_type: PT_GNU_RELRO,
+                p_offset: note1_off,
+                p_filesz: note1_len + note2_len,
+                p_align: 1,
+            },
+            TestPhdr {
+                p_type: 0x6474_e551, // PT_GNU_STACK
+                p_offset: 0,
+                p_filesz: 0,
+                p_align: 0,
+            },
+            TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: note1_off,
+                p_filesz: note1_len,
+                p_align: 4,
+            },
+            TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: note2_off,
+                p_filesz: note2_len,
+                p_align: 8,
+            },
+        ];
+
+        // Test both e_shentsize == 0 (GNU objcopy --strip-section-headers) and e_shentsize == 64.
+        for e_shentsize in [0u16, 64u16] {
+            let elf_a = build_synthetic_sectionless_elf64_le(&payload_a, &phdrs, e_shentsize);
+            let elf_b = build_synthetic_sectionless_elf64_le(&payload_b, &phdrs, e_shentsize);
+            assert_ne!(elf_a, elf_b);
+
+            let (canon_a, rep_a) = canonicalize_elf64_le_build_id(&elf_a).expect("canon stripped a");
+            let (canon_b, rep_b) = canonicalize_elf64_le_build_id(&elf_b).expect("canon stripped b");
+
+            assert_eq!(canon_a.len(), elf_a.len());
+            assert_eq!(canon_a, canon_b);
+            assert_eq!(rep_a.section_count, 0);
+            assert!(rep_a.changed);
+            assert!(rep_a.build_id_present);
+            assert!(rep_a.build_id_normalized);
+            assert_eq!(rep_a.original_build_id_hex.as_deref(), Some("1111111111111111111111111111111111111111"));
+            assert_eq!(rep_b.original_build_id_hex.as_deref(), Some("2222222222222222222222222222222222222222"));
+            assert_eq!(rep_a.canonical_build_id_hex, rep_b.canonical_build_id_hex);
+            assert_eq!(rep_a.output_blake3, rep_b.output_blake3);
+
+            // Verify domain-separated BLAKE3 matches the exact same formula as SHT_NOTE!
+            let bid_start = usize::try_from(note1_off).expect("u") + 32 + 16; // abi_tag (32) + nhdr (12) + "GNU\0" (4)
+            let bid_end = bid_start + 20;
+            let mut zeroed = elf_a.clone();
+            zeroed[bid_start..bid_end].fill(0);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(CANONICAL_ELF_BUILD_ID_DOMAIN);
+            hasher.update(&zeroed);
+            let expected_hex = HEXLOWER.encode(&hasher.finalize().as_bytes()[..20]);
+            assert_eq!(rep_a.canonical_build_id_hex.as_deref(), Some(expected_hex.as_str()));
+
+            // Pass-2 strict idempotence
+            let (second, rep_second) = canonicalize_elf64_le_build_id(&canon_a).expect("idempotent pass 2");
+            assert_eq!(second, canon_a);
+            assert!(!rep_second.changed);
+            assert!(rep_second.build_id_present);
+            assert!(!rep_second.build_id_normalized);
+            assert_eq!(rep_second.section_count, 0);
+            assert_eq!(rep_second.input_blake3, rep_second.output_blake3);
+        }
+
+        // Stripped-section ELF with no NT_GNU_BUILD_ID note passes through untouched.
+        let no_bid_phdrs = [
+            TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_filesz: u64::try_from(ELF64_EHDR_BYTES + 2 * ELF64_PHDR_BYTES + prop_note.len()).expect("len"),
+                p_align: 0x1000,
+            },
+            TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: u64::try_from(ELF64_EHDR_BYTES + 2 * ELF64_PHDR_BYTES).expect("off"),
+                p_filesz: u64::try_from(prop_note.len()).expect("len"),
+                p_align: 8,
+            },
+        ];
+        let no_bid = build_synthetic_sectionless_elf64_le(&prop_note, &no_bid_phdrs, 0);
+        let (out, rep) = canonicalize_elf64_le_build_id(&no_bid).expect("no-bid stripped ok");
+        assert_eq!(out, no_bid);
+        assert!(!rep.changed);
+        assert!(!rep.build_id_present);
+        assert_eq!(rep.section_count, 0);
+    }
+
+    #[test]
+    fn canonicalize_elf64_le_pt_note_fallback_fails_closed_on_hostile_and_overlapping_segments() {
+        let bid_note = build_gnu_build_id_note(&[0x55; 20]);
+
+        // 1. e_shoff == 0 && e_shnum == 0 && e_phoff == 0 && e_phnum == 0 MUST fail closed.
+        let mut neither_table = vec![0u8; ELF64_EHDR_BYTES];
+        neither_table[0..4].copy_from_slice(&ELF_MAGIC);
+        neither_table[4] = ELF_CLASS_64;
+        neither_table[5] = ELF_DATA_LSB;
+        neither_table[6] = ELF_VERSION_CURRENT;
+        neither_table[52..54].copy_from_slice(&u16::try_from(ELF64_EHDR_BYTES).expect("ehsize").to_le_bytes());
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&neither_table),
+            Err(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "missing-section-header-table"
+            })
+        );
+
+        // 2. Duplicate NT_GNU_BUILD_ID across two PT_NOTE segments MUST fail closed.
+        let phdr_end_2 = ELF64_EHDR_BYTES + 2 * ELF64_PHDR_BYTES;
+        let mut two_bids = bid_note.clone();
+        two_bids.extend_from_slice(&bid_note);
+        let dup_seg_elf = build_synthetic_sectionless_elf64_le(
+            &two_bids,
+            &[
+                TestPhdr {
+                    p_type: PT_NOTE,
+                    p_offset: u64::try_from(phdr_end_2).expect("off"),
+                    p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                    p_align: 4,
+                },
+                TestPhdr {
+                    p_type: PT_NOTE,
+                    p_offset: u64::try_from(phdr_end_2 + bid_note.len()).expect("off2"),
+                    p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                    p_align: 4,
+                },
+            ],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&dup_seg_elf),
+            Err(ElfCanonicalizeError::MultipleBuildIdNotes { count: 2 })
+        );
+
+        // 3. Unsupported PT_NOTE p_align (2, 3, 5, 7, 16, 64) MUST fail closed.
+        let phdr_end_1 = ELF64_EHDR_BYTES + ELF64_PHDR_BYTES;
+        for bad_align in [2u64, 3, 5, 7, 16, 64] {
+            let bad_align_elf = build_synthetic_sectionless_elf64_le(
+                &bid_note,
+                &[TestPhdr {
+                    p_type: PT_NOTE,
+                    p_offset: u64::try_from(phdr_end_1).expect("off"),
+                    p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                    p_align: bad_align,
+                }],
+                0,
+            );
+            assert_eq!(
+                canonicalize_elf64_le_build_id(&bad_align_elf),
+                Err(ElfCanonicalizeError::InvalidNoteSegment {
+                    segment_index: 0,
+                    detail: "unsupported-note-alignment",
+                })
+            );
+        }
+
+        // 4. PT_NOTE overlapping Ehdr (0..64) or Phdr table MUST fail closed.
+        let note_overlaps_ehdr = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: 32,
+                p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                p_align: 4,
+            }],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&note_overlaps_ehdr),
+            Err(ElfCanonicalizeError::InvalidNoteSegment {
+                segment_index: 0,
+                detail: "note-segment-overlaps-elf-metadata",
+            })
+        );
+
+        let note_overlaps_phdr = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: u64::try_from(ELF64_EHDR_BYTES + 16).expect("off"),
+                p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                p_align: 4,
+            }],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&note_overlaps_phdr),
+            Err(ElfCanonicalizeError::InvalidNoteSegment {
+                segment_index: 0,
+                detail: "note-segment-overlaps-elf-metadata",
+            })
+        );
+
+        // 5. Build-ID overlapping non-PT_LOAD / non-PT_GNU_RELRO segment (e.g., PT_DYNAMIC = 2, PT_INTERP =
+        //    3, PT_GNU_EH_FRAME = 0x6474e550) MUST fail closed.
+        for bad_seg_type in [2u32, 3u32, 0x6474_e550u32] {
+            let overlap_seg_elf = build_synthetic_sectionless_elf64_le(
+                &bid_note,
+                &[
+                    TestPhdr {
+                        p_type: PT_NOTE,
+                        p_offset: u64::try_from(phdr_end_2).expect("off"),
+                        p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                        p_align: 4,
+                    },
+                    TestPhdr {
+                        p_type: bad_seg_type,
+                        p_offset: u64::try_from(phdr_end_2).expect("off"),
+                        p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                        p_align: 4,
+                    },
+                ],
+                0,
+            );
+            assert_eq!(
+                canonicalize_elf64_le_build_id(&overlap_seg_elf),
+                Err(ElfCanonicalizeError::InvalidNoteSegment {
+                    segment_index: 0,
+                    detail: "build-id-overlaps-other-segment",
+                })
+            );
+        }
+
+        // 6. Out-of-bounds / overflowing PT_NOTE file span MUST fail closed.
+        let oob_pt_note = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: u64::try_from(phdr_end_1).expect("off"),
+                p_filesz: u64::try_from(bid_note.len() + 64).expect("oob len"),
+                p_align: 4,
+            }],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&oob_pt_note),
+            Err(ElfCanonicalizeError::InvalidProgramHeaderTable {
+                detail: "program-segment-out-of-bounds",
+            })
+        );
+
+        let overflow_pt_note = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: u64::MAX - 4,
+                p_filesz: 32,
+                p_align: 4,
+            }],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&overflow_pt_note),
+            Err(ElfCanonicalizeError::InvalidProgramHeaderTable {
+                detail: "program-segment-end-overflow",
+            })
+        );
+
+        // Out-of-bounds or overflowing PT_LOAD alongside a valid PT_NOTE MUST also fail closed.
+        let oob_pt_load = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_filesz: u64::try_from(phdr_end_2 + bid_note.len() + 128).expect("oob load"),
+                    p_align: 0x1000,
+                },
+                TestPhdr {
+                    p_type: PT_NOTE,
+                    p_offset: u64::try_from(phdr_end_2).expect("off"),
+                    p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                    p_align: 4,
+                },
+            ],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&oob_pt_load),
+            Err(ElfCanonicalizeError::InvalidProgramHeaderTable {
+                detail: "program-segment-out-of-bounds",
+            })
+        );
+
+        let overflow_pt_load = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: u64::MAX - 8,
+                    p_filesz: 64,
+                    p_align: 0x1000,
+                },
+                TestPhdr {
+                    p_type: PT_NOTE,
+                    p_offset: u64::try_from(phdr_end_2).expect("off"),
+                    p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                    p_align: 4,
+                },
+            ],
+            0,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&overflow_pt_load),
+            Err(ElfCanonicalizeError::InvalidProgramHeaderTable {
+                detail: "program-segment-end-overflow",
+            })
+        );
+
+        // 7. Invalid e_shentsize or non-zero e_shstrndx when e_shoff == 0 && e_shnum == 0 MUST fail closed.
+        let bad_shentsize = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: u64::try_from(phdr_end_1).expect("off"),
+                p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                p_align: 4,
+            }],
+            32,
+        );
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&bad_shentsize),
+            Err(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "unexpected-section-header-entry-size",
+            })
+        );
+
+        let mut bad_shstrndx = build_synthetic_sectionless_elf64_le(
+            &bid_note,
+            &[TestPhdr {
+                p_type: PT_NOTE,
+                p_offset: u64::try_from(phdr_end_1).expect("off"),
+                p_filesz: u64::try_from(bid_note.len()).expect("len"),
+                p_align: 4,
+            }],
+            0,
+        );
+        bad_shstrndx[62..64].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            canonicalize_elf64_le_build_id(&bad_shstrndx),
+            Err(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "invalid-shstrndx",
+            })
+        );
     }
 }

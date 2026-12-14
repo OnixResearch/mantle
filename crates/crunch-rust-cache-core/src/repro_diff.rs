@@ -53,6 +53,19 @@ pub const MAX_FORBIDDEN_PATTERN_BYTES: usize = 1_024;
 /// Maximum ASCII snippet length captured around a matched leak offset.
 pub const MAX_SNIPPET_BYTES: usize = 96;
 
+/// Maximum byte budget scanned in a single ELF DWARF string section
+/// (`.debug_str` or `.debug_line_str`).
+pub const MAX_DWARF_STRING_SECTION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum NUL-terminated entries scanned in a single ELF DWARF string section.
+pub const MAX_DWARF_STRING_ENTRIES_SCANNED: usize = 32_768;
+
+/// Maximum UTF-8 byte length captured for a single DWARF string table entry.
+pub const MAX_DWARF_STRING_BYTES: usize = 512;
+
+/// Maximum DWARF string path leak samples surfaced per report.
+pub const MAX_DWARF_PATH_LEAKS: usize = 64;
+
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HEADER_BYTES: usize = 60;
 const AR_HEADER_TRAILER: &[u8; 2] = b"`\n";
@@ -61,7 +74,10 @@ const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
 const ELF64_EHDR_MIN_BYTES: usize = 64;
+const ELF64_PHDR_MIN_BYTES: usize = 56;
 const ELF64_SHDR_MIN_BYTES: usize = 64;
+const MAX_ELF_PROGRAM_HEADERS: usize = 4_096;
+const PT_NOTE: u32 = 4;
 const SHT_NULL: u32 = 0;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
@@ -72,6 +88,8 @@ const MAX_ELF_NOTES_PER_SECTION: usize = 64;
 const MAX_BUILD_ID_BYTES: usize = 64;
 const MAX_SECTION_NAME_BYTES: usize = 256;
 const MAX_AR_EXTENDED_NAME_BYTES: usize = 256;
+
+const DWARF_PATH_LEAK_PREFIXES: &[&str] = &["/home/", "/Users/", "/tmp/", "/var/tmp/", "/build/"];
 
 const AMBIENT_ENTROPY_PATTERNS: &[(&[u8], EntropyLeakCategory)] = &[
     (b"/home/", EntropyLeakCategory::HomeDirectoryPath),
@@ -274,6 +292,17 @@ pub struct ElfSectionDelta {
     pub right_blake3: Option<String>,
 }
 
+/// Concrete unremapped build-root or host path string extracted from an ELF
+/// DWARF string table section (`.debug_str` or `.debug_line_str`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DwarfStringPathLeak {
+    pub section_name: String,
+    pub byte_offset: usize,
+    pub matched_prefix: String,
+    pub leaked_path: String,
+}
+
 /// Optional contextual hints supplied to [`classify_artifact_divergence`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReproDiffOptions<'a> {
@@ -305,6 +334,8 @@ pub struct ReproDiffReport {
     pub dwarf_sections_diverged: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub debug_str_path_leaks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dwarf_string_path_leaks: Vec<DwarfStringPathLeak>,
 }
 
 /// Independent environmental or filesystem axis perturbed by the adversarial
@@ -606,11 +637,15 @@ pub fn parse_elf64_le_sections(bytes: &[u8]) -> Option<Vec<ElfSectionSummary>> {
     Some(parsed.into_iter().map(|section| section.summary).collect())
 }
 
-/// Parse an ELF `SHT_NOTE` section (such as `.note.gnu.build-id`) purely in
-/// `#![no_std]` and extract the lowercase hex descriptor of the first
-/// `NT_GNU_BUILD_ID` (`type == 3`, name `"GNU\0"`) note.
+/// Parse an ELF `SHT_NOTE` section or `PT_NOTE` segment (such as
+/// `.note.gnu.build-id`) purely in `#![no_std]` and extract the lowercase hex
+/// descriptor of the first `NT_GNU_BUILD_ID` (`type == 3`, name `"GNU\0"`) note.
 #[must_use]
 pub fn parse_gnu_build_id_note(data: &[u8]) -> Option<String> {
+    parse_gnu_build_id_note_aligned(data, 4)
+}
+
+fn parse_gnu_build_id_note_aligned(data: &[u8], note_align: usize) -> Option<String> {
     let mut offset = 0usize;
     let mut note_count = 0usize;
     while offset < data.len() && note_count < MAX_ELF_NOTES_PER_SECTION {
@@ -626,7 +661,7 @@ pub fn parse_gnu_build_id_note(data: &[u8]) -> Option<String> {
         if name_end > data.len() {
             return None;
         }
-        let desc_start = header_end.checked_add(align_up_4(namesz)?)?;
+        let desc_start = align_up(name_end, note_align)?;
         let desc_end = desc_start.checked_add(descsz)?;
         if desc_end > data.len() {
             return None;
@@ -640,25 +675,128 @@ pub fn parse_gnu_build_id_note(data: &[u8]) -> Option<String> {
             return Some(data_encoding::HEXLOWER.encode(&data[desc_start..desc_end]));
         }
 
-        offset = desc_start.checked_add(align_up_4(descsz)?)?;
+        offset = align_up(desc_end, note_align)?;
         note_count = note_count.saturating_add(1);
     }
     None
 }
 
 /// Extract the lowercase hex GNU build-ID descriptor from a 64-bit
-/// little-endian ELF artifact, preferring `.note.gnu.build-id` and falling back
-/// to any `SHT_NOTE` section containing a valid `NT_GNU_BUILD_ID` note.
+/// little-endian ELF artifact, preferring `.note.gnu.build-id`, falling back
+/// to any `SHT_NOTE` section, and falling back to `PT_NOTE` program segments
+/// when section headers have been stripped (`e_shoff == 0 && e_shnum == 0`).
 #[must_use]
 pub fn extract_elf64_le_build_id_hex(bytes: &[u8]) -> Option<String> {
-    let sections = parse_elf64_le_internal(bytes)?;
-    extract_build_id_from_elf_sections(&sections)
+    if let Some(sections) = parse_elf64_le_internal(bytes) {
+        return extract_build_id_from_elf_sections(&sections);
+    }
+    extract_build_id_from_elf_phdrs(bytes)
+}
+
+/// Scan a single ELF DWARF string table section (`.debug_str` or DWARF v5
+/// `.debug_line_str`) purely in `#![no_std]` for NUL-terminated UTF-8/ASCII
+/// unremapped build-root or host path leaks.
+///
+/// Strictly bounded by [`MAX_DWARF_STRING_SECTION_BYTES`],
+/// [`MAX_DWARF_STRING_ENTRIES_SCANNED`], [`MAX_DWARF_STRING_BYTES`], and
+/// [`MAX_DWARF_PATH_LEAKS`]. Unterminated trailing strings, control bytes, and
+/// invalid UTF-8 sequences are handled safely without panicking.
+///
+/// Built-in unremapped prefixes checked are `/home/`, `/Users/`, `/tmp/`,
+/// `/var/tmp/`, and non-canonical `/build/` paths (excluding Mantle's canonical
+/// remapped `/build/work`, `/build/out`, and `/build/in` prefixes unless
+/// explicitly listed in `custom_roots`).
+#[must_use]
+pub fn scan_dwarf_string_section_path_leaks(
+    section_name: &str,
+    data: &[u8],
+    custom_roots: &[&str],
+) -> Vec<DwarfStringPathLeak> {
+    let mut custom = BTreeSet::new();
+    for &root in custom_roots {
+        let normalized = if root.starts_with('/') {
+            root.trim_end_matches('/')
+        } else {
+            root
+        };
+        if !normalized.is_empty() && normalized.len() <= MAX_FORBIDDEN_PATTERN_BYTES {
+            if custom.len() >= MAX_FORBIDDEN_PATTERNS && !custom.contains(normalized) {
+                continue;
+            }
+            custom.insert(normalized);
+        }
+    }
+    let custom_list: Vec<&str> = custom.into_iter().take(MAX_FORBIDDEN_PATTERNS).collect();
+
+    let scan_limit = data.len().min(MAX_DWARF_STRING_SECTION_BYTES);
+    let bounded = &data[..scan_limit];
+    let mut cursor = 0usize;
+    let mut entries_scanned = 0usize;
+    let mut leaks = BTreeSet::new();
+
+    while cursor < bounded.len() && entries_scanned < MAX_DWARF_STRING_ENTRIES_SCANNED {
+        if leaks.len() >= MAX_DWARF_PATH_LEAKS {
+            break;
+        }
+        let mut end = cursor;
+        while end < bounded.len() && bounded[end] != 0 {
+            end = end.saturating_add(1);
+        }
+        let entry_len = end.saturating_sub(cursor);
+        if entry_len > 0 {
+            let capped_end = cursor.saturating_add(entry_len.min(MAX_DWARF_STRING_BYTES));
+            if let Some(text) = decode_dwarf_printable_str(&bounded[cursor..capped_end])
+                && let Some(matched_prefix) = match_dwarf_path_leak(&text, &custom_list)
+            {
+                leaks.insert(DwarfStringPathLeak {
+                    section_name: section_name.to_string(),
+                    byte_offset: cursor,
+                    matched_prefix: matched_prefix.to_string(),
+                    leaked_path: text,
+                });
+            }
+        }
+        entries_scanned = entries_scanned.saturating_add(1);
+        cursor = if end < bounded.len() {
+            end.saturating_add(1)
+        } else {
+            bounded.len()
+        };
+    }
+
+    leaks.into_iter().collect()
+}
+
+/// Inspect all `.debug_str` and `.debug_line_str` (DWARF v5) sections in a
+/// 64-bit little-endian ELF artifact and return bounded, deterministically
+/// sorted unremapped build-root/host path leaks.
+///
+/// Returns an empty `Vec` safely (zero panics) for non-ELF artifacts,
+/// stripped-section ELFs, or binaries with corrupt `.shstrtab` / section bounds.
+#[must_use]
+pub fn analyze_elf64_le_dwarf_string_leaks(bytes: &[u8], custom_roots: &[&str]) -> Vec<DwarfStringPathLeak> {
+    let Some(sections) = parse_elf64_le_internal(bytes) else {
+        return Vec::new();
+    };
+    let mut all_leaks = BTreeSet::new();
+    for section in &sections {
+        if !is_elf_debug_str_section(&section.summary.name) {
+            continue;
+        }
+        for leak in scan_dwarf_string_section_path_leaks(&section.summary.name, section.data, custom_roots) {
+            if all_leaks.len() >= MAX_DWARF_PATH_LEAKS {
+                break;
+            }
+            all_leaks.insert(leak);
+        }
+    }
+    all_leaks.into_iter().collect()
 }
 
 /// Returns `true` when `name` is an ELF DWARF debug section (`.debug_*` or
-/// `.zdebug_*`, including `.debug_str`, `.debug_line`, `.debug_info`,
-/// `.debug_abbrev`, `.debug_ranges`, `.debug_aranges`, `.debug_loc`, and
-/// `.debug_frame`).
+/// `.zdebug_*`, including `.debug_str`, `.debug_line_str`, `.debug_line`,
+/// `.debug_info`, `.debug_abbrev`, `.debug_ranges`, `.debug_aranges`,
+/// `.debug_loc`, and `.debug_frame`).
 #[must_use]
 pub fn is_elf_dwarf_section(name: &str) -> bool {
     name.starts_with(".debug_") || name.starts_with(".zdebug_")
@@ -673,6 +811,7 @@ struct DiffAccumulator {
     right_build_id_hex: Option<String>,
     dwarf_sections_diverged: BTreeSet<String>,
     debug_str_path_leaks: BTreeSet<String>,
+    dwarf_string_path_leaks: BTreeSet<DwarfStringPathLeak>,
 }
 
 /// Compare two artifacts structurally and classify the root cause of any
@@ -693,6 +832,14 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
     if identical {
         assert_eq!(left_blake3, right_blake3);
         let build_id_hex = extract_elf64_le_build_id_hex(left);
+        let dwarf_string_path_leaks = analyze_elf64_le_dwarf_string_leaks(left, &forbidden_refs);
+        let debug_str_path_leaks: Vec<String> = dwarf_string_path_leaks
+            .iter()
+            .map(|leak| leak.leaked_path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_ENTROPY_FINDINGS)
+            .collect();
         return ReproDiffReport {
             schema: REPRO_DIFF_REPORT_SCHEMA.to_string(),
             left_blake3,
@@ -708,7 +855,8 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
             left_build_id_hex: build_id_hex.clone(),
             right_build_id_hex: build_id_hex,
             dwarf_sections_diverged: Vec::new(),
-            debug_str_path_leaks: Vec::new(),
+            debug_str_path_leaks,
+            dwarf_string_path_leaks,
         };
     }
 
@@ -745,6 +893,7 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
         right_build_id_hex: acc.right_build_id_hex,
         dwarf_sections_diverged: acc.dwarf_sections_diverged.into_iter().take(MAX_ELF_SECTIONS).collect(),
         debug_str_path_leaks: acc.debug_str_path_leaks.into_iter().take(MAX_ENTROPY_FINDINGS).collect(),
+        dwarf_string_path_leaks: acc.dwarf_string_path_leaks.into_iter().take(MAX_DWARF_PATH_LEAKS).collect(),
     }
 }
 
@@ -1101,13 +1250,96 @@ fn read_cstr_bounded(table: &[u8], offset: usize, max_len: usize) -> Option<Stri
     Some(String::from_utf8_lossy(&slice[..end]).into_owned())
 }
 
-fn align_up_4(value: usize) -> Option<usize> {
-    let rem = value % 4;
+fn align_up(value: usize, align: usize) -> Option<usize> {
+    assert!(align == 4 || align == 8);
+    let rem = value % align;
     if rem == 0 {
         Some(value)
     } else {
-        value.checked_add(4 - rem)
+        value.checked_add(align - rem)
     }
+}
+
+fn decode_dwarf_printable_str(raw: &[u8]) -> Option<String> {
+    if raw.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut valid_len = raw.len();
+    while valid_len > 0 {
+        if let Ok(text) = core::str::from_utf8(&raw[..valid_len]) {
+            return Some(text.to_string());
+        }
+        if raw.len().saturating_sub(valid_len) >= 3 {
+            return None;
+        }
+        valid_len = valid_len.saturating_sub(1);
+    }
+    None
+}
+
+fn is_canonical_mantle_build_path(path: &str) -> bool {
+    matches!(path, "/build/work" | "/build/out" | "/build/in")
+        || path.starts_with("/build/work/")
+        || path.starts_with("/build/out/")
+        || path.starts_with("/build/in/")
+}
+
+fn matches_custom_path_root(text: &str, root: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(root) {
+        let pos = search_from.saturating_add(rel);
+        let end = pos.saturating_add(root.len());
+
+        let start_ok = pos == 0 || {
+            let prev = bytes[pos.saturating_sub(1)];
+            !prev.is_ascii_alphanumeric() && !matches!(prev, b'-' | b'_' | b'.' | b'/')
+        };
+        let end_ok = end == bytes.len() || {
+            let next = bytes[end];
+            next == b'/' || (!next.is_ascii_alphanumeric() && !matches!(next, b'-' | b'_' | b'.'))
+        };
+        if start_ok && end_ok {
+            return true;
+        }
+
+        // `root` begins with ASCII '/', so `pos + 1` is always a valid UTF-8 char boundary.
+        search_from = pos.saturating_add(1);
+        if search_from >= text.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn match_dwarf_path_leak<'a>(text: &str, custom_roots: &[&'a str]) -> Option<&'a str> {
+    for &root in custom_roots {
+        if root.starts_with('/') {
+            if matches_custom_path_root(text, root) {
+                return Some(root);
+            }
+        } else if text.contains(root) {
+            return Some(root);
+        }
+    }
+    for &prefix in DWARF_PATH_LEAK_PREFIXES {
+        if prefix == "/build/" {
+            let mut cursor = 0usize;
+            while let Some(rel) = text[cursor..].find(prefix) {
+                let pos = cursor.saturating_add(rel);
+                if !is_canonical_mantle_build_path(&text[pos..]) {
+                    return Some(prefix);
+                }
+                cursor = pos.saturating_add(prefix.len());
+                if cursor >= text.len() {
+                    break;
+                }
+            }
+        } else if text.contains(prefix) {
+            return Some(prefix);
+        }
+    }
+    None
 }
 
 fn extract_build_id_from_elf_sections(sections: &[ParsedElfSection<'_>]) -> Option<String> {
@@ -1122,6 +1354,71 @@ fn extract_build_id_from_elf_sections(sections: &[ParsedElfSection<'_>]) -> Opti
         if section.summary.section_type == SHT_NOTE
             && let Some(hex) = parse_gnu_build_id_note(section.data)
         {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+fn extract_build_id_from_elf_phdrs(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < ELF64_EHDR_MIN_BYTES {
+        return None;
+    }
+    if &bytes[0..4] != ELF_MAGIC || bytes[4] != ELF_CLASS_64 || bytes[5] != ELF_DATA_LSB || bytes[6] != 1 {
+        return None;
+    }
+    let e_ehsize = usize::from(read_u16_le(bytes, 52)?);
+    if e_ehsize != ELF64_EHDR_MIN_BYTES {
+        return None;
+    }
+
+    // Strict stripped-section guard: only fall back to PT_NOTE when section headers are cleanly absent.
+    let e_shoff = read_u64_le(bytes, 40)?;
+    let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
+    let e_shnum = usize::from(read_u16_le(bytes, 60)?);
+    let e_shstrndx = usize::from(read_u16_le(bytes, 62)?);
+    if e_shoff != 0 || e_shnum != 0 || e_shstrndx != 0 || (e_shentsize != 0 && e_shentsize != ELF64_SHDR_MIN_BYTES) {
+        return None;
+    }
+
+    let e_phoff = read_u64_le(bytes, 32)?;
+    let e_phentsize = usize::from(read_u16_le(bytes, 54)?);
+    let e_phnum = usize::from(read_u16_le(bytes, 56)?);
+    if e_phoff == 0 || e_phentsize != ELF64_PHDR_MIN_BYTES || e_phnum == 0 || e_phnum > MAX_ELF_PROGRAM_HEADERS {
+        return None;
+    }
+    let phoff_usize = usize::try_from(e_phoff).ok()?;
+    if phoff_usize < ELF64_EHDR_MIN_BYTES {
+        return None;
+    }
+    let ph_table_bytes = e_phnum.checked_mul(e_phentsize)?;
+    let ph_table_end = phoff_usize.checked_add(ph_table_bytes)?;
+    if ph_table_end > bytes.len() {
+        return None;
+    }
+
+    for idx in 0..e_phnum {
+        let hdr_off = phoff_usize.checked_add(idx.checked_mul(e_phentsize)?)?;
+        let p_type = read_u32_le(bytes, hdr_off)?;
+        if p_type != PT_NOTE {
+            continue;
+        }
+        let p_offset = usize::try_from(read_u64_le(bytes, hdr_off.checked_add(8)?)?).ok()?;
+        let p_filesz = usize::try_from(read_u64_le(bytes, hdr_off.checked_add(32)?)?).ok()?;
+        let p_align = read_u64_le(bytes, hdr_off.checked_add(48)?)?;
+        let note_align = match p_align {
+            0 | 1 | 4 => 4usize,
+            8 => 8usize,
+            _ => return None,
+        };
+        let seg_end = p_offset.checked_add(p_filesz)?;
+        if seg_end > bytes.len() {
+            return None;
+        }
+        if p_filesz > 0 && (p_offset < ELF64_EHDR_MIN_BYTES || (p_offset < ph_table_end && phoff_usize < seg_end)) {
+            return None;
+        }
+        if let Some(hex) = parse_gnu_build_id_note_aligned(&bytes[p_offset..seg_end], note_align) {
             return Some(hex);
         }
     }
@@ -1451,41 +1748,63 @@ fn is_elf_debug_str_section(name: &str) -> bool {
 }
 
 fn record_debug_str_leaks_in_diff(
+    section_label: &str,
     left_data: &[u8],
     right_data: &[u8],
     options: &ReproDiffOptions<'_>,
     acc: &mut DiffAccumulator,
-) {
+) -> Option<DwarfStringPathLeak> {
     let forbidden = collect_forbidden_literals(options);
     let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
-    let (left_leaks, _) = scan_with_patterns(left_data, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
-    let (right_leaks, _) = scan_with_patterns(right_data, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
+    let left_leaks = scan_dwarf_string_section_path_leaks(section_label, left_data, &forbidden_refs);
+    let right_leaks = scan_dwarf_string_section_path_leaks(section_label, right_data, &forbidden_refs);
 
-    let left_snippets: BTreeSet<String> = left_leaks.into_iter().map(|f| f.context_snippet).collect();
-    let right_snippets: BTreeSet<String> = right_leaks.into_iter().map(|f| f.context_snippet).collect();
+    let left_paths: BTreeSet<&str> = left_leaks.iter().map(|leak| leak.leaked_path.as_str()).collect();
+    let right_paths: BTreeSet<&str> = right_leaks.iter().map(|leak| leak.leaked_path.as_str()).collect();
 
-    for snippet in left_snippets.symmetric_difference(&right_snippets) {
-        if acc.debug_str_path_leaks.len() >= MAX_ENTROPY_FINDINGS {
-            break;
-        }
-        if !snippet.is_empty() {
-            acc.debug_str_path_leaks.insert(snippet.clone());
+    let mut differing = BTreeSet::new();
+    for leak in &left_leaks {
+        if !right_paths.contains(leak.leaked_path.as_str()) {
+            differing.insert(leak.clone());
         }
     }
+    for leak in &right_leaks {
+        if !left_paths.contains(leak.leaked_path.as_str()) {
+            differing.insert(leak.clone());
+        }
+    }
+
+    let first = differing.iter().next().cloned();
+    for leak in differing {
+        if acc.debug_str_path_leaks.len() < MAX_ENTROPY_FINDINGS && !leak.leaked_path.is_empty() {
+            acc.debug_str_path_leaks.insert(leak.leaked_path.clone());
+        }
+        if acc.dwarf_string_path_leaks.len() < MAX_DWARF_PATH_LEAKS {
+            acc.dwarf_string_path_leaks.insert(leak);
+        }
+    }
+    first
 }
 
-fn record_debug_str_leaks_in_single(data: &[u8], options: &ReproDiffOptions<'_>, acc: &mut DiffAccumulator) {
+fn record_debug_str_leaks_in_single(
+    section_label: &str,
+    data: &[u8],
+    options: &ReproDiffOptions<'_>,
+    acc: &mut DiffAccumulator,
+) -> Option<DwarfStringPathLeak> {
     let forbidden = collect_forbidden_literals(options);
     let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
-    let (leaks, _) = scan_with_patterns(data, DIFF_PATH_LEAK_PATTERNS, &forbidden_refs);
-    for finding in leaks {
-        if acc.debug_str_path_leaks.len() >= MAX_ENTROPY_FINDINGS {
-            break;
+    let leaks = scan_dwarf_string_section_path_leaks(section_label, data, &forbidden_refs);
+    let first = leaks.first().cloned();
+    for leak in leaks {
+        if acc.debug_str_path_leaks.len() < MAX_ENTROPY_FINDINGS && !leak.leaked_path.is_empty() {
+            acc.debug_str_path_leaks.insert(leak.leaked_path.clone());
         }
-        if !finding.context_snippet.is_empty() {
-            acc.debug_str_path_leaks.insert(finding.context_snippet);
+        if acc.dwarf_string_path_leaks.len() < MAX_DWARF_PATH_LEAKS {
+            acc.dwarf_string_path_leaks.insert(leak);
         }
     }
+    first
 }
 
 fn compare_shared_elf_section(
@@ -1521,11 +1840,24 @@ fn compare_shared_elf_section(
     if is_dwarf && acc.dwarf_sections_diverged.len() < MAX_ELF_SECTIONS {
         acc.dwarf_sections_diverged.insert(label.clone());
     }
-    if is_elf_debug_str_section(&l.name) {
-        record_debug_str_leaks_in_diff(left_sec.data, right_sec.data, options, acc);
-    }
+    let dwarf_string_leak = if is_elf_debug_str_section(&l.name) {
+        record_debug_str_leaks_in_diff(&label, left_sec.data, right_sec.data, options, acc)
+    } else {
+        None
+    };
 
-    if let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options) {
+    if let Some(dwarf_leak) = dwarf_string_leak {
+        flags.path_leak_found = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::PathLeak,
+            summary: format!(
+                "ELF DWARF section '{}' embeds differing unremapped path '{}' (matched '{}')",
+                label, dwarf_leak.leaked_path, dwarf_leak.matched_prefix
+            ),
+            location: Some(label),
+            byte_offset: Some(dwarf_leak.byte_offset),
+        });
+    } else if let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options) {
         flags.path_leak_found = true;
         let summary = if is_dwarf {
             format!("ELF DWARF section '{}' embeds differing ambient/root path '{}'", label, path_leak.context_snippet)
@@ -1616,11 +1948,24 @@ fn record_one_sided_elf_section(
     if is_dwarf && acc.dwarf_sections_diverged.len() < MAX_ELF_SECTIONS {
         acc.dwarf_sections_diverged.insert(label.clone());
     }
-    if is_elf_debug_str_section(&s.name) {
-        record_debug_str_leaks_in_single(sec.data, options, acc);
-    }
+    let dwarf_string_leak = if is_elf_debug_str_section(&s.name) {
+        record_debug_str_leaks_in_single(&label, sec.data, options, acc)
+    } else {
+        None
+    };
 
-    if let Some(leak) = detect_path_leak_in_single(sec.data, options) {
+    if let Some(dwarf_leak) = dwarf_string_leak {
+        flags.path_leak_found = true;
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::PathLeak,
+            summary: format!(
+                "{side}-only ELF DWARF section '{}' embeds unremapped path '{}' (matched '{}')",
+                label, dwarf_leak.leaked_path, dwarf_leak.matched_prefix
+            ),
+            location: Some(label),
+            byte_offset: Some(dwarf_leak.byte_offset),
+        });
+    } else if let Some(leak) = detect_path_leak_in_single(sec.data, options) {
         flags.path_leak_found = true;
         push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::PathLeak,
@@ -2822,7 +3167,335 @@ mod tests {
         assert!(encoded.contains("\"dwarf_sections_diverged\":[\".debug_str\"]"));
         assert!(encoded.contains("\"/home/alice/project/src/lib.rs\""));
         assert!(encoded.contains("\"/home/bob/project/src/lib.rs\""));
+        assert!(encoded.contains("\"dwarf_string_path_leaks\""));
+        assert_eq!(report.dwarf_string_path_leaks.len(), 2);
+        assert!(report.dwarf_string_path_leaks.iter().all(|l| l.section_name == ".debug_str"));
         let decoded: ReproDiffReport = serde_json::from_str(&encoded).expect("deserialize dwarf path leak diff");
         assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn dwarf_string_leak_analyzer_inspects_debug_str_and_dwarf5_debug_line_str_and_handles_corrupt_inputs() {
+        // 1. Direct section scanner detects /home/, /Users/, /tmp/, /var/tmp/, non-canonical /build/, and
+        //    caller-supplied custom roots while ignoring Mantle canonical /build/{work,out,in}.
+        let section_blob = concat!(
+            "cu0\0",
+            "/build/work/src/lib.rs\0",
+            "/build/out/app\0",
+            "/build/in/0/dep.rs\0",
+            "/build/nix-sandbox-42/src/main.rs\0",
+            "/home/brittonr/repo/src/lib.rs\0",
+            "/Users/dev/project/lib.rs\0",
+            "/tmp/scratch-a/gen.rs\0",
+            "/var/tmp/cache-b/out.rs\0",
+            "/opt/custom-ci-root/crate/src/mod.rs\0",
+            "trailing-unterminated-/home/unterminated/file.rs",
+        );
+        let leaks =
+            scan_dwarf_string_section_path_leaks(".debug_line_str", section_blob.as_bytes(), &["/opt/custom-ci-root"]);
+        assert_eq!(leaks.len(), 7);
+        assert!(leaks.iter().all(|l| l.section_name == ".debug_line_str"));
+        let paths: Vec<&str> = leaks.iter().map(|l| l.leaked_path.as_str()).collect();
+        assert!(paths.contains(&"/build/nix-sandbox-42/src/main.rs"));
+        assert!(paths.contains(&"/home/brittonr/repo/src/lib.rs"));
+        assert!(paths.contains(&"/Users/dev/project/lib.rs"));
+        assert!(paths.contains(&"/tmp/scratch-a/gen.rs"));
+        assert!(paths.contains(&"/var/tmp/cache-b/out.rs"));
+        assert!(paths.contains(&"/opt/custom-ci-root/crate/src/mod.rs"));
+        assert!(paths.contains(&"trailing-unterminated-/home/unterminated/file.rs"));
+        assert!(!paths.iter().any(|p| p.starts_with("/build/work/")));
+        assert!(!paths.iter().any(|p| p.starts_with("/build/out/")));
+        assert!(!paths.iter().any(|p| p.starts_with("/build/in/")));
+
+        // 2. Binary garbage / control bytes / invalid UTF-8 / huge unterminated blob never panic.
+        let mut hostile = vec![b'a'; 4_096];
+        hostile[..6].copy_from_slice(b"/home/");
+        let bounded = scan_dwarf_string_section_path_leaks(".debug_str", &hostile, &[]);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].leaked_path.len(), MAX_DWARF_STRING_BYTES);
+
+        let invalid_utf8_and_ctrl = b"\xff\xfe/home/bad\0\x01/home/ctrl\0ok\0";
+        assert!(scan_dwarf_string_section_path_leaks(".debug_str", invalid_utf8_and_ctrl, &[]).is_empty());
+
+        // 3. ELF64 analyzer inspects BOTH `.debug_str` and `.debug_line_str` and fails safely on corrupt
+        //    `.shstrtab` / truncated headers.
+        let elf_both = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_str",
+                sh_type: 1,
+                data: b"producer\0/home/alice/src/a.rs\0",
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/work/ok.rs\0/build/ci-job-9/src/b.rs\0",
+            },
+        ]);
+        let found = analyze_elf64_le_dwarf_string_leaks(&elf_both, &[]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].section_name, ".debug_line_str");
+        assert_eq!(found[0].matched_prefix, "/build/");
+        assert_eq!(found[0].leaked_path, "/build/ci-job-9/src/b.rs");
+        assert_eq!(found[1].section_name, ".debug_str");
+        assert_eq!(found[1].matched_prefix, "/home/");
+        assert_eq!(found[1].leaked_path, "/home/alice/src/a.rs");
+
+        // Corrupt `.shstrtab` index (e_shstrndx out of range) fails safely to empty Vec.
+        let mut corrupt_shstr = elf_both.clone();
+        corrupt_shstr[62..64].copy_from_slice(&999u16.to_le_bytes());
+        assert!(analyze_elf64_le_dwarf_string_leaks(&corrupt_shstr, &[]).is_empty());
+        assert!(analyze_elf64_le_dwarf_string_leaks(b"not-an-elf", &[]).is_empty());
+    }
+
+    #[test]
+    fn elf64_dwarf5_debug_line_str_diff_attributes_path_leak_and_pure_debug_divergence() {
+        // 1. DWARF v5 `.debug_line_str` differing unremapped `/build/<non-mantle>/` path -> PathLeak with
+        //    exact section attribution.
+        let left_leak = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/work/remapped.rs\0/build/runner-alpha/crate/src/lib.rs\0",
+            },
+        ]);
+        let right_leak = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/work/remapped.rs\0/build/runner-beta/crate/src/lib.rs\0",
+            },
+        ]);
+
+        let leak_report = classify_artifact_divergence(&left_leak, &right_leak, &ReproDiffOptions::default());
+        assert!(!leak_report.identical);
+        assert_eq!(leak_report.primary_category, DivergenceCategory::PathLeak);
+        assert_eq!(leak_report.dwarf_sections_diverged, vec![".debug_line_str"]);
+        assert_eq!(leak_report.debug_str_path_leaks, vec![
+            "/build/runner-alpha/crate/src/lib.rs",
+            "/build/runner-beta/crate/src/lib.rs",
+        ]);
+        assert_eq!(leak_report.dwarf_string_path_leaks.len(), 2);
+        assert!(leak_report.dwarf_string_path_leaks.iter().all(|l| l.section_name == ".debug_line_str"));
+        assert!(leak_report.dwarf_string_path_leaks.iter().all(|l| l.matched_prefix == "/build/"));
+        assert!(leak_report.findings.iter().any(|f| {
+            f.category == DivergenceCategory::PathLeak
+                && f.location.as_deref() == Some(".debug_line_str")
+                && f.summary.contains(".debug_line_str")
+        }));
+
+        // 2. Pure `.debug_line_str` divergence without any unremapped paths -> DebugInfoDivergence.
+        let left_pure = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/work/src/alpha.rs\0",
+            },
+        ]);
+        let right_pure = build_synthetic_elf64_le(&[
+            TestElfSection {
+                name: ".text",
+                sh_type: 1,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSection {
+                name: ".debug_line_str",
+                sh_type: 1,
+                data: b"/build/work/src/omega.rs\0",
+            },
+        ]);
+        let pure_report = classify_artifact_divergence(&left_pure, &right_pure, &ReproDiffOptions::default());
+        assert_eq!(pure_report.primary_category, DivergenceCategory::DebugInfoDivergence);
+        assert_eq!(pure_report.dwarf_sections_diverged, vec![".debug_line_str"]);
+        assert!(pure_report.debug_str_path_leaks.is_empty());
+        assert!(pure_report.dwarf_string_path_leaks.is_empty());
+
+        // 3. Stripped-section ELF64 LE (`e_shoff == 0 && e_shnum == 0`) still extracts GNU build-ID via
+        //    PT_NOTE in `extract_elf64_le_build_id_hex` and `classify_artifact_divergence`.
+        let note_a = build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &[0x12; 20]);
+        let note_b = build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &[0x34; 20]);
+        let build_stripped = |note: &[u8]| -> Vec<u8> {
+            let mut img = vec![0u8; 64 + 56];
+            img[0..4].copy_from_slice(ELF_MAGIC);
+            img[4] = ELF_CLASS_64;
+            img[5] = ELF_DATA_LSB;
+            img[6] = 1;
+            img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[54..56].copy_from_slice(&56u16.to_le_bytes());
+            img[56..58].copy_from_slice(&1u16.to_le_bytes());
+            // Phdr 0: PT_NOTE at offset 120
+            img[64..68].copy_from_slice(&PT_NOTE.to_le_bytes());
+            img[64 + 8..64 + 16].copy_from_slice(&120u64.to_le_bytes());
+            img[64 + 32..64 + 40].copy_from_slice(&u64::try_from(note.len()).expect("len").to_le_bytes());
+            img[64 + 48..64 + 56].copy_from_slice(&4u64.to_le_bytes());
+            img.extend_from_slice(note);
+            img
+        };
+        let stripped_a = build_stripped(&note_a);
+        let stripped_b = build_stripped(&note_b);
+        assert_eq!(
+            extract_elf64_le_build_id_hex(&stripped_a).as_deref(),
+            Some("1212121212121212121212121212121212121212")
+        );
+        let stripped_diff = classify_artifact_divergence(&stripped_a, &stripped_b, &ReproDiffOptions::default());
+        assert_eq!(stripped_diff.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+        assert_eq!(stripped_diff.left_build_id_hex.as_deref(), Some("1212121212121212121212121212121212121212"));
+        assert_eq!(stripped_diff.right_build_id_hex.as_deref(), Some("3434343434343434343434343434343434343434"));
+    }
+
+    #[test]
+    fn dwarf_string_custom_roots_normalize_trailing_slashes_reject_root_and_enforce_boundaries() {
+        let canonical_and_near_miss = concat!(
+            "/build/work/src/lib.rs\0",
+            "/build/out/app\0",
+            "/build/in/0/dep.rs\0",
+            "/opt/ci-other/src/lib.rs\0",
+            "/opt/citrix/src/lib.rs\0",
+            "/prefix/opt/ci/src/lib.rs\0",
+        );
+
+        // 1. "/" and "///" MUST be ignored and never match canonical /build/{work,out,in} or any path.
+        assert!(
+            scan_dwarf_string_section_path_leaks(".debug_str", canonical_and_near_miss.as_bytes(), &["/", "///"])
+                .is_empty()
+        );
+
+        // 2. "/opt/ci" MUST NOT false-match "/opt/ci-other/...", "/opt/citrix/...", or
+        //    "/prefix/opt/ci/...".
+        assert!(
+            scan_dwarf_string_section_path_leaks(".debug_str", canonical_and_near_miss.as_bytes(), &["/opt/ci"])
+                .is_empty()
+        );
+
+        // 3. Trailing-slash "/opt/ci-root/" matches exact DW_AT_comp_dir "/opt/ci-root", subpath
+        //    "/opt/ci-root/src/lib.rs", and a later valid match after an earlier false-prefix match.
+        let matching_blob = concat!(
+            "/opt/ci-root\0",
+            "/opt/ci-root/src/lib.rs\0",
+            "/opt/ci-other:/opt/ci/src/lib.rs\0",
+            "host=my-build-host\0",
+        );
+        let leaks = scan_dwarf_string_section_path_leaks(".debug_line_str", matching_blob.as_bytes(), &[
+            "/opt/ci-root/",
+            "/opt/ci",
+            "/opt/ci/",
+            "my-build-host",
+        ]);
+        assert_eq!(leaks.len(), 4);
+        assert_eq!(leaks[0].leaked_path, "/opt/ci-root");
+        assert_eq!(leaks[0].matched_prefix, "/opt/ci-root");
+        assert_eq!(leaks[1].leaked_path, "/opt/ci-root/src/lib.rs");
+        assert_eq!(leaks[1].matched_prefix, "/opt/ci-root");
+        assert_eq!(leaks[2].leaked_path, "/opt/ci-other:/opt/ci/src/lib.rs");
+        assert_eq!(leaks[2].matched_prefix, "/opt/ci");
+        assert_eq!(leaks[3].leaked_path, "host=my-build-host");
+        assert_eq!(leaks[3].matched_prefix, "my-build-host");
+
+        // 4. Deduped "/opt/ci" + "/opt/ci/" produces exactly one leak per entry.
+        let single_blob = b"/opt/ci/src/main.rs\0";
+        let deduped = scan_dwarf_string_section_path_leaks(".debug_str", single_blob, &["/opt/ci", "/opt/ci/"]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].matched_prefix, "/opt/ci");
+    }
+
+    #[test]
+    fn extract_elf64_le_build_id_phdr_fallback_fails_closed_on_non_stripped_overlapping_and_oob_notes() {
+        let note = build_elf_note(b"GNU\0", NT_GNU_BUILD_ID, &[0xab; 20]);
+        let build_valid_stripped = || -> Vec<u8> {
+            let mut img = vec![0u8; 64 + 56];
+            img[0..4].copy_from_slice(ELF_MAGIC);
+            img[4] = ELF_CLASS_64;
+            img[5] = ELF_DATA_LSB;
+            img[6] = 1;
+            img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+            img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            img[64..68].copy_from_slice(&PT_NOTE.to_le_bytes());
+            img[64 + 8..64 + 16].copy_from_slice(&120u64.to_le_bytes());
+            img[64 + 32..64 + 40].copy_from_slice(&u64::try_from(note.len()).expect("len").to_le_bytes());
+            img[64 + 48..64 + 56].copy_from_slice(&4u64.to_le_bytes());
+            img.extend_from_slice(&note);
+            img
+        };
+        let valid = build_valid_stripped();
+        assert_eq!(extract_elf64_le_build_id_hex(&valid).as_deref(), Some("abababababababababababababababababababab"));
+
+        // 1. Malformed non-stripped ELF (e_shoff != 0 with corrupt/OOB section table) MUST NOT fall back to
+        //    PT_NOTE.
+        let mut malformed_non_stripped = valid.clone();
+        malformed_non_stripped[40..48].copy_from_slice(&999_999u64.to_le_bytes()); // corrupt e_shoff
+        malformed_non_stripped[58..60].copy_from_slice(&64u16.to_le_bytes());
+        malformed_non_stripped[60..62].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(extract_elf64_le_build_id_hex(&malformed_non_stripped), None);
+
+        // Non-zero e_shstrndx / bad e_shentsize / bad EI_VERSION / bad e_ehsize / bad e_phentsize -> None.
+        let mut bad_shstrndx = valid.clone();
+        bad_shstrndx[62..64].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(extract_elf64_le_build_id_hex(&bad_shstrndx), None);
+
+        let mut bad_version = valid.clone();
+        bad_version[6] = 2;
+        assert_eq!(extract_elf64_le_build_id_hex(&bad_version), None);
+
+        let mut bad_ehsize = valid.clone();
+        bad_ehsize[52..54].copy_from_slice(&52u16.to_le_bytes());
+        assert_eq!(extract_elf64_le_build_id_hex(&bad_ehsize), None);
+
+        let mut bad_phentsize = valid.clone();
+        bad_phentsize[54..56].copy_from_slice(&64u16.to_le_bytes());
+        assert_eq!(extract_elf64_le_build_id_hex(&bad_phentsize), None);
+
+        // 2. PT_NOTE overlapping Ehdr (offset 32) or Phdr table (offset 80) MUST return None.
+        let mut overlaps_ehdr = valid.clone();
+        overlaps_ehdr[64 + 8..64 + 16].copy_from_slice(&32u64.to_le_bytes());
+        assert_eq!(extract_elf64_le_build_id_hex(&overlaps_ehdr), None);
+
+        let mut overlaps_phdr = valid.clone();
+        overlaps_phdr[64 + 8..64 + 16].copy_from_slice(&80u64.to_le_bytes());
+        assert_eq!(extract_elf64_le_build_id_hex(&overlaps_phdr), None);
+
+        // 3. Out-of-bounds PT_NOTE MUST fail closed immediately (not skip to a subsequent valid PT_NOTE).
+        let mut two_notes = vec![0u8; 64 + 2 * 56];
+        two_notes[0..4].copy_from_slice(ELF_MAGIC);
+        two_notes[4] = ELF_CLASS_64;
+        two_notes[5] = ELF_DATA_LSB;
+        two_notes[6] = 1;
+        two_notes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        two_notes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        two_notes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        two_notes[56..58].copy_from_slice(&2u16.to_le_bytes());
+        // Phdr 0: OOB PT_NOTE
+        two_notes[64..68].copy_from_slice(&PT_NOTE.to_le_bytes());
+        two_notes[64 + 8..64 + 16].copy_from_slice(&176u64.to_le_bytes());
+        two_notes[64 + 32..64 + 40].copy_from_slice(&9999u64.to_le_bytes());
+        two_notes[64 + 48..64 + 56].copy_from_slice(&4u64.to_le_bytes());
+        // Phdr 1: valid PT_NOTE at offset 176
+        two_notes[120..124].copy_from_slice(&PT_NOTE.to_le_bytes());
+        two_notes[120 + 8..120 + 16].copy_from_slice(&176u64.to_le_bytes());
+        two_notes[120 + 32..120 + 40].copy_from_slice(&u64::try_from(note.len()).expect("len").to_le_bytes());
+        two_notes[120 + 48..120 + 56].copy_from_slice(&4u64.to_le_bytes());
+        two_notes.extend_from_slice(&note);
+        assert_eq!(extract_elf64_le_build_id_hex(&two_notes), None);
     }
 }

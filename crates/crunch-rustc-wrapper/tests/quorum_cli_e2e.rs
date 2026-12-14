@@ -3268,6 +3268,48 @@ fn end_to_end_diff_surfaces_elf_gnu_build_id_hex_and_dwarf_debug_str_diagnostics
         "/home/alice/checkout/src/lib.rs",
         "/home/bob/checkout/src/lib.rs"
     ]);
+    assert_eq!(leak_report.dwarf_string_path_leaks.len(), 2);
+    assert!(leak_report.dwarf_string_path_leaks.iter().all(|l| l.section_name == ".debug_str"));
+
+    // 4. DWARF v5 `.debug_line_str` unremapped build-root leak surfaces section attribution and
+    //    concrete leaked paths while ignoring canonical `/build/work/...`.
+    let elf_line_str_a = dir.path().join("debug_line_str_a.elf");
+    let elf_line_str_b = dir.path().join("debug_line_str_b.elf");
+    fs::write(
+        &elf_line_str_a,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_line_str", 1, b"/build/work/ok.rs\0/build/ci-worker-a/src/main.rs\0"),
+        ]),
+    )
+    .expect("write line_str_a");
+    fs::write(
+        &elf_line_str_b,
+        synthetic_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".debug_line_str", 1, b"/build/work/ok.rs\0/build/ci-worker-b/src/main.rs\0"),
+        ]),
+    )
+    .expect("write line_str_b");
+
+    let line_str_diff = run_quorum(&[
+        "diff",
+        "--left",
+        elf_line_str_a.to_str().expect("utf8"),
+        "--right",
+        elf_line_str_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(line_str_diff.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let line_str_report: ReproDiffReport = serde_json::from_slice(&line_str_diff.stdout).expect("parse line_str diff");
+    assert_eq!(line_str_report.primary_category, DivergenceCategory::PathLeak);
+    assert_eq!(line_str_report.dwarf_sections_diverged, vec![".debug_line_str"]);
+    assert_eq!(line_str_report.debug_str_path_leaks, vec![
+        "/build/ci-worker-a/src/main.rs",
+        "/build/ci-worker-b/src/main.rs"
+    ]);
+    assert_eq!(line_str_report.dwarf_string_path_leaks.len(), 2);
+    assert!(line_str_report.dwarf_string_path_leaks.iter().all(|l| l.section_name == ".debug_line_str"));
+    assert!(line_str_report.dwarf_string_path_leaks.iter().all(|l| l.matched_prefix == "/build/"));
 }
 
 #[test]
@@ -3680,4 +3722,200 @@ fn end_to_end_perturb_check_with_canonicalize_elf_normalizes_real_rustc_binary_a
     ]);
     assert_eq!(conflict_ar_archives.status.code(), Some(EXIT_USAGE));
     assert!(String::from_utf8_lossy(&conflict_ar_archives.stderr).contains("conflicting-options:--canonicalize-ar"));
+}
+
+fn strip_elf64_section_headers_in_memory(input: &[u8]) -> Vec<u8> {
+    assert!(input.len() >= 64);
+    assert_eq!(&input[0..4], b"\x7fELF");
+    let e_shoff = usize::try_from(u64::from_le_bytes(input[40..48].try_into().expect("shoff"))).expect("usize");
+    let e_shentsize = usize::from(u16::from_le_bytes(input[58..60].try_into().expect("shentsize")));
+    let e_shnum = usize::from(u16::from_le_bytes(input[60..62].try_into().expect("shnum")));
+    let mut out = if e_shoff > 0 && e_shoff + e_shentsize * e_shnum == input.len() {
+        input[..e_shoff].to_vec()
+    } else {
+        input.to_vec()
+    };
+    out[40..48].copy_from_slice(&0u64.to_le_bytes()); // e_shoff = 0
+    out[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0
+    out[62..64].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx = 0
+    out
+}
+
+#[test]
+fn end_to_end_canonicalize_elf_handles_stripped_section_pt_note_rustc_binary_and_executes() {
+    let rustc_path = find_executable_in_path("rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let src_path = dir.path().join("main.rs");
+    fs::write(&src_path, "fn main() { println!(\"mantle-stripped-pt-note-ok:909\"); }\n").expect("write main.rs");
+
+    let raw_bin_a = dir.path().join("app_raw_a");
+    let raw_bin_b = dir.path().join("app_raw_b");
+    for (out_path, bid_flag) in [
+        (&raw_bin_a, "link-arg=-Wl,--build-id=0x1111111111111111111111111111111111111111"),
+        (&raw_bin_b, "link-arg=-Wl,--build-id=0x2222222222222222222222222222222222222222"),
+    ] {
+        let compile = Command::new(&rustc_path)
+            .args([
+                "--crate-name",
+                "stripped_pt_note_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                bid_flag,
+                "-o",
+                out_path.to_str().expect("utf8"),
+                src_path.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("compile rustc bin");
+        assert!(compile.status.success(), "rustc failed: {}", String::from_utf8_lossy(&compile.stderr));
+    }
+
+    // Strip section headers from both real rustc binaries using real `objcopy --strip-section-headers`
+    // when available (preserving executable mode), otherwise fall back to pure-Rust section header
+    // stripping.
+    let stripped_a = dir.path().join("app_stripped_a");
+    let stripped_b = dir.path().join("app_stripped_b");
+    if let Some(objcopy) = find_optional_executable_in_path("objcopy") {
+        for (src, dst) in [(&raw_bin_a, &stripped_a), (&raw_bin_b, &stripped_b)] {
+            let status = Command::new(&objcopy)
+                .args([
+                    "--strip-section-headers",
+                    src.to_str().expect("utf8"),
+                    dst.to_str().expect("utf8"),
+                ])
+                .output()
+                .expect("run objcopy --strip-section-headers");
+            assert!(
+                status.status.success(),
+                "objcopy --strip-section-headers failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+    } else {
+        for (src, dst) in [(&raw_bin_a, &stripped_a), (&raw_bin_b, &stripped_b)] {
+            let perms = fs::metadata(src).expect("stat raw").permissions();
+            let stripped = strip_elf64_section_headers_in_memory(&fs::read(src).expect("read raw"));
+            fs::write(dst, stripped).expect("write stripped");
+            fs::set_permissions(dst, perms).expect("copy perms");
+        }
+    }
+
+    // Confirm section headers are genuinely absent (e_shoff == 0 && e_shnum == 0).
+    for path in [&stripped_a, &stripped_b] {
+        let bytes = fs::read(path).expect("read stripped");
+        assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().expect("shoff")), 0);
+        assert_eq!(u16::from_le_bytes(bytes[60..62].try_into().expect("shnum")), 0);
+        assert!(u64::from_le_bytes(bytes[32..40].try_into().expect("phoff")) >= 64);
+        assert!(u16::from_le_bytes(bytes[56..58].try_into().expect("phnum")) > 0);
+    }
+
+    // 1. Before canonicalization, `diff` on the stripped binaries still extracts exact PT_NOTE
+    //    build-IDs and classifies as BuildIdOrRandomnessLeak.
+    let diff_before = run_quorum(&[
+        "diff",
+        "--left",
+        stripped_a.to_str().expect("utf8"),
+        "--right",
+        stripped_b.to_str().expect("utf8"),
+    ]);
+    assert_eq!(diff_before.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let before_rep: ReproDiffReport = serde_json::from_slice(&diff_before.stdout).expect("parse before diff");
+    assert_eq!(before_rep.primary_category, DivergenceCategory::BuildIdOrRandomnessLeak);
+    assert_eq!(before_rep.left_build_id_hex.as_deref(), Some("1111111111111111111111111111111111111111"));
+    assert_eq!(before_rep.right_build_id_hex.as_deref(), Some("2222222222222222222222222222222222222222"));
+
+    // 2. Canonicalize both stripped-section binaries via `canonicalize-elf`.
+    let canon_a = dir.path().join("app_stripped_canon_a");
+    let canon_b = dir.path().join("app_stripped_canon_b");
+    let out_a = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        stripped_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(out_a.status.success(), "canonicalize stripped a stderr={}", String::from_utf8_lossy(&out_a.stderr));
+    let rep_a: ElfCanonicalizeReport = serde_json::from_slice(&out_a.stdout).expect("parse rep_a");
+    assert_eq!(rep_a.schema, ELF_CANONICALIZE_SCHEMA_V1);
+    assert_eq!(rep_a.section_count, 0);
+    assert!(rep_a.changed);
+    assert!(rep_a.build_id_present);
+    assert!(rep_a.build_id_normalized);
+    assert_eq!(rep_a.original_build_id_hex.as_deref(), Some("1111111111111111111111111111111111111111"));
+
+    let out_b = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        stripped_b.to_str().expect("utf8"),
+        "--output",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_b.status.success(), "canonicalize stripped b stderr={}", String::from_utf8_lossy(&out_b.stderr));
+    let rep_b: ElfCanonicalizeReport = serde_json::from_slice(&out_b.stdout).expect("parse rep_b");
+    assert_eq!(rep_b.section_count, 0);
+    assert_eq!(rep_b.original_build_id_hex.as_deref(), Some("2222222222222222222222222222222222222222"));
+    assert_eq!(rep_a.canonical_build_id_hex, rep_b.canonical_build_id_hex);
+    assert_eq!(rep_a.output_blake3, rep_b.output_blake3);
+    assert_eq!(fs::read(&canon_a).expect("read canon_a"), fs::read(&canon_b).expect("read canon_b"));
+
+    // 3. Pass-2 idempotence on stripped-section canonicalized binary.
+    let canon_second = dir.path().join("app_stripped_canon_second");
+    let out_second = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        canon_a.to_str().expect("utf8"),
+        "--output",
+        canon_second.to_str().expect("utf8"),
+    ]);
+    assert!(out_second.status.success());
+    let rep_second: ElfCanonicalizeReport = serde_json::from_slice(&out_second.stdout).expect("parse rep_second");
+    assert!(!rep_second.changed);
+    assert!(rep_second.build_id_present);
+    assert!(!rep_second.build_id_normalized);
+    assert_eq!(rep_second.section_count, 0);
+    assert_eq!(rep_second.input_blake3, rep_second.output_blake3);
+
+    // 4. Execute BOTH canonicalized sectionless ELF binaries on Linux and confirm exit 0 + exact
+    //    stdout!
+    for exec_path in [&canon_a, &canon_b] {
+        let exec_out = Command::new(exec_path).output().expect("execute canonicalized stripped ELF binary");
+        assert!(
+            exec_out.status.success(),
+            "canonicalized stripped binary {} failed: status={:?} stderr={}",
+            exec_path.display(),
+            exec_out.status.code(),
+            String::from_utf8_lossy(&exec_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&exec_out.stdout).trim(), "mantle-stripped-pt-note-ok:909");
+    }
+
+    // 5. Also verify pure-Rust section-header stripping (keeping e_shentsize = 64) canonicalizes and
+    //    executes identically.
+    let manual_stripped = dir.path().join("app_manual_stripped");
+    let perms = fs::metadata(&raw_bin_a).expect("stat raw_a").permissions();
+    fs::write(&manual_stripped, strip_elf64_section_headers_in_memory(&fs::read(&raw_bin_a).expect("read raw_a")))
+        .expect("write manual_stripped");
+    fs::set_permissions(&manual_stripped, perms).expect("set perms");
+    let manual_canon = dir.path().join("app_manual_stripped_canon");
+    let manual_out = run_quorum(&[
+        "canonicalize-elf",
+        "--input",
+        manual_stripped.to_str().expect("utf8"),
+        "--output",
+        manual_canon.to_str().expect("utf8"),
+    ]);
+    assert!(
+        manual_out.status.success(),
+        "manual stripped stderr={}",
+        String::from_utf8_lossy(&manual_out.stderr)
+    );
+    let manual_rep: ElfCanonicalizeReport = serde_json::from_slice(&manual_out.stdout).expect("parse manual rep");
+    assert_eq!(manual_rep.section_count, 0);
+    assert!(manual_rep.changed);
+    assert!(manual_rep.build_id_normalized);
+    let manual_exec = Command::new(&manual_canon).output().expect("execute manual stripped canon binary");
+    assert!(manual_exec.status.success());
+    assert_eq!(String::from_utf8_lossy(&manual_exec.stdout).trim(), "mantle-stripped-pt-note-ok:909");
 }

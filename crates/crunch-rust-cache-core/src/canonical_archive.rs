@@ -989,23 +989,46 @@ mod tests {
         let decoded: ArtifactCanonicalizeReport = serde_json::from_str(&encoded).expect("deserialize artifact report");
         assert_eq!(decoded, rep_a);
 
-        // Non-artifact blobs pass through Ok(None) and fail closed on known_artifact.
-        assert_eq!(canonicalize_if_known_artifact(b"plain-text", ar_opts).expect("plain ok"), None);
-        assert_eq!(
-            canonicalize_known_artifact(b"plain-text", ar_opts).expect_err("plain unsupported"),
-            ArtifactCanonicalizeError::UnsupportedFormat
-        );
+        // Non-artifact blobs (including ELF32 and ELF64 big-endian) pass through Ok(None) and fail
+        // closed on known_artifact.
+        let mut elf32 = vec![0u8; 64];
+        elf32[0..4].copy_from_slice(b"\x7fELF");
+        elf32[4] = 1; // ELFCLASS32
+        elf32[5] = 1; // ELFDATA2LSB
+        elf32[6] = 1;
+        let mut elf64_be = vec![0u8; 64];
+        elf64_be[0..4].copy_from_slice(b"\x7fELF");
+        elf64_be[4] = 2; // ELFCLASS64
+        elf64_be[5] = 2; // ELFDATA2MSB
+        elf64_be[6] = 1;
 
-        // Corrupt ELF64 LE fails closed in both functions.
+        for passthrough in [b"plain-text".as_slice(), elf32.as_slice(), elf64_be.as_slice()] {
+            assert_eq!(canonicalize_if_known_artifact(passthrough, ar_opts).expect("passthrough ok"), None);
+            assert_eq!(
+                canonicalize_known_artifact(passthrough, ar_opts).expect_err("passthrough unsupported"),
+                ArtifactCanonicalizeError::UnsupportedFormat
+            );
+        }
+
+        // Corrupt ELF64 LE (including valid e_ehsize with e_shoff == 0 && e_phoff == 0) fails closed
+        // in both functions.
         let mut corrupt_elf = vec![0u8; 64];
         corrupt_elf[0..4].copy_from_slice(b"\x7fELF");
         corrupt_elf[4] = 2;
         corrupt_elf[5] = 1;
         corrupt_elf[6] = 1;
+        corrupt_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
         assert!(matches!(
             canonicalize_if_known_artifact(&corrupt_elf, ar_opts),
-            Err(ArtifactCanonicalizeError::Elf(_))
+            Err(ArtifactCanonicalizeError::Elf(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "missing-section-header-table"
+            }))
         ));
-        assert!(matches!(canonicalize_known_artifact(&corrupt_elf, ar_opts), Err(ArtifactCanonicalizeError::Elf(_))));
+        assert!(matches!(
+            canonicalize_known_artifact(&corrupt_elf, ar_opts),
+            Err(ArtifactCanonicalizeError::Elf(ElfCanonicalizeError::InvalidSectionTable {
+                detail: "missing-section-header-table"
+            }))
+        ));
     }
 }

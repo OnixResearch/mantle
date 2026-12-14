@@ -222,7 +222,7 @@ pub struct ReproProbeArgs {
 /// Output produced by [`run_repro_probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReproProbeOutput {
-    Diff(ReproDiffReport),
+    Diff(Box<ReproDiffReport>),
     Scan(EntropyScanReport),
 }
 
@@ -721,7 +721,7 @@ pub fn run_repro_probe(args: &ReproProbeArgs) -> Result<ReproProbeOutput, Error>
                 right_root: right_root.as_deref(),
                 extra_forbidden_literals: &forbidden_refs,
             };
-            Ok(ReproProbeOutput::Diff(classify_artifact_divergence(&left_bytes, &right_bytes, &options)))
+            Ok(ReproProbeOutput::Diff(Box::new(classify_artifact_divergence(&left_bytes, &right_bytes, &options))))
         }
     }
 }
@@ -927,16 +927,16 @@ fn persist_artifact_atomic_noclobber_with_permissions(
         context: format!("write-{io_label}-temp:{}", output.display()),
         source,
     })?;
-    temp.as_file_mut().sync_all().map_err(|source| Error::Io {
-        context: format!("sync-{io_label}-temp:{}", output.display()),
-        source,
-    })?;
     if let Some(perms) = permissions {
-        fs::set_permissions(temp.path(), perms).map_err(|source| Error::Io {
+        temp.as_file().set_permissions(perms).map_err(|source| Error::Io {
             context: format!("chmod-{io_label}-temp:{}", output.display()),
             source,
         })?;
     }
+    temp.as_file_mut().sync_all().map_err(|source| Error::Io {
+        context: format!("sync-{io_label}-temp:{}", output.display()),
+        source,
+    })?;
     temp.persist_noclobber(output).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             Error::Policy(format!("{path_error_prefix}-already-exists:{}", output.display()))
