@@ -196,7 +196,7 @@ fn valid_identity(value: &str) -> bool {
 }
 
 fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crunch_digest_core::valid_digest(value)
 }
 
 fn validate_state(state: &RemoteAttemptState) -> Result<(), ProjectionError> {

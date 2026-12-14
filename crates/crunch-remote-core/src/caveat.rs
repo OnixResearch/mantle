@@ -360,10 +360,7 @@ fn binding_name_is_valid(name: &str) -> bool {
 /// is ever performed here. This is the store-name-safe ASCII vocabulary, not a
 /// claim that a supplied store digest or project identifier is authenticated.
 fn literal_segment_is_valid(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+._?=-".contains(&byte))
+    crunch_digest_core::literal_segment_is_valid(segment)
 }
 
 fn validate_value(value: &str) -> Result<usize, InvalidCaveat> {

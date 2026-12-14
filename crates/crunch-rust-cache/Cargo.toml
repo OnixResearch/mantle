@@ -8,6 +8,7 @@ license.workspace = true
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [dependencies]
+crunch-digest-core = { path = "../crunch-digest-core" }
 async-trait = "0.1"
 blake3 = "=1.8.5"
 crunch-rust-cache-core = { path = "../crunch-rust-cache-core" }

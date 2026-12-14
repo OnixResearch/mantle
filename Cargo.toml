@@ -85,6 +85,7 @@ members = [
   "vendor/snix-castore",
   "vendor/snix-store",
   "vendor/snix-tracing",
+  "crates/crunch-digest-core",
 ]
 
 [workspace.package]
@@ -276,6 +277,7 @@ name = "shared_action_result_publish"
 path = "examples/projects/shared-action-result-roundtrip/publish.rs"
 
 [dependencies]
+crunch-digest-core = { path = "crates/crunch-digest-core" }
 crunch-nar = { path = "crates/crunch-nar" }
 mantle-build-contract = { path = "crates/mantle-build-contract" }
 mantle-application-contract = { path = "crates/mantle-application-contract" }

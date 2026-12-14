@@ -598,11 +598,7 @@ struct ReleaseEvidenceHashMaterial<'a> {
 
 #[must_use]
 pub fn content_bound_requirement_mode_is_supported(mode: String) -> bool {
-    content_bound_requirement_mode_is_supported_borrowed(&mode)
-}
-
-fn content_bound_requirement_mode_is_supported_borrowed(mode: &str) -> bool {
-    mode == CONTENT_BOUND_REQUIREMENT_MODE_OPTIONAL || mode == CONTENT_BOUND_REQUIREMENT_MODE_REQUIRED
+    crunch_digest_core::content_bound_requirement_mode_is_supported_borrowed(&mode)
 }
 
 pub fn build_content_bound_release_evidence(
@@ -740,7 +736,7 @@ fn validate_content_bound_release_evidence_borrowed(
     let mut issues = Vec::new();
     debug_assert!(issues.capacity() >= issues.len());
     debug_assert!(issues.len() <= MAX_VALIDATION_ISSUE_COUNT);
-    if !content_bound_requirement_mode_is_supported_borrowed(mode) {
+    if !crunch_digest_core::content_bound_requirement_mode_is_supported_borrowed(mode) {
         push_issue(
             &mut issues,
             ContentBoundRequirementIssueCodeV1::InputSchemaUnsupported,
@@ -833,7 +829,7 @@ pub(super) fn evaluate_optional_content_bound_release_evidence_borrowed(
         let mut issues = Vec::new();
         debug_assert!(issues.capacity() >= issues.len());
         debug_assert!(issues.len() <= MAX_VALIDATION_ISSUE_COUNT);
-        if !content_bound_requirement_mode_is_supported_borrowed(mode) {
+        if !crunch_digest_core::content_bound_requirement_mode_is_supported_borrowed(mode) {
             push_issue(
                 &mut issues,
                 ContentBoundRequirementIssueCodeV1::InputSchemaUnsupported,

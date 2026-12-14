@@ -61,7 +61,6 @@ pub const MAX_CACHE_ENTRY_BYTES: u64 = 33_554_432;
 
 const MAX_JSON_EXPORT_DEPTH: usize = 128;
 const MAX_JSON_EXPORT_NODES: usize = 65_536;
-const BLAKE3_HEX_LEN: usize = 64;
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Cache outcome returned alongside an evaluated JSON payload.
@@ -256,7 +255,7 @@ impl IncrementalEvalCache {
     /// Return the on-disk cache file path for a valid 64-char hex BLAKE3 `cache_key`.
     pub fn cache_entry_path(&self, cache_key: &str) -> Option<PathBuf> {
         let dir = self.disk_dir.as_deref()?;
-        if !is_valid_blake3_hex(cache_key) {
+        if !crunch_digest_core::valid_digest(cache_key) {
             return None;
         }
         Some(dir.join(format!("{cache_key}.json")))
@@ -396,7 +395,7 @@ impl IncrementalEvalCache {
     }
 
     fn write_disk_entry(&self, cache_key: &str, json: &str) -> std::io::Result<()> {
-        assert!(is_valid_blake3_hex(cache_key), "disk cache key must be valid BLAKE3 hex");
+        assert!(crunch_digest_core::valid_digest(cache_key), "disk cache key must be valid BLAKE3 hex");
         let Some(dir) = self.disk_dir.as_deref() else {
             return Ok(());
         };
@@ -457,11 +456,11 @@ fn disk_entry_header_matches(entry: &DiskCacheEntry, expected_cache_key: &str) -
     if entry.cache_key != expected_cache_key {
         return false;
     }
-    is_valid_blake3_hex(&entry.json_blake3)
+    crunch_digest_core::valid_digest(&entry.json_blake3)
 }
 
 fn read_and_verify_disk_entry(path: &Path, expected_cache_key: &str) -> DiskReadOutcome {
-    assert!(is_valid_blake3_hex(expected_cache_key), "expected cache key must be valid BLAKE3 hex");
+    assert!(crunch_digest_core::valid_digest(expected_cache_key), "expected cache key must be valid BLAKE3 hex");
 
     let file = match File::open(path) {
         Ok(file) => file,
@@ -834,7 +833,7 @@ fn hash_domain_and_stdlib(hasher: &mut blake3::Hasher) -> Result<(), Error> {
     }
 
     let embedded_digest = stdlib::embedded_stdlib_blake3();
-    debug_assert!(is_valid_blake3_hex(&embedded_digest), "embedded stdlib digest must be valid BLAKE3 hex");
+    debug_assert!(crunch_digest_core::valid_digest(&embedded_digest), "embedded stdlib digest must be valid BLAKE3 hex");
     hash_part(hasher, embedded_digest.as_bytes())?;
     Ok(())
 }
@@ -905,10 +904,6 @@ fn hash_count(hasher: &mut blake3::Hasher, count: usize) -> Result<(), Error> {
     let count_u64 = u64::try_from(count).map_err(|_| boundary("cache key component length overflow"))?;
     hasher.update(&count_u64.to_le_bytes());
     Ok(())
-}
-
-fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn boundary(message: &str) -> Error {

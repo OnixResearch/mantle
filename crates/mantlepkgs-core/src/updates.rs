@@ -53,6 +53,7 @@ const ADVISORY_OBSERVATION_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.advisory
 const PLAN_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.update-plan.v1";
 const EXECUTION_RECEIPT_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.update-execution-receipt.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 const VERSION_COMPONENT_COUNT_MIN: u8 = 1;
 const VERSION_COMPONENT_COUNT_MAX: u8 = 4;
@@ -2481,7 +2482,7 @@ fn require_blake3_result(input: TextField<'_>) -> Result<(), CoreFailure> {
 }
 
 fn is_blake3(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crunch_digest_core::valid_digest(value)
 }
 
 fn require_nonempty(input: TextField<'_>, diagnostics: &mut Vec<Diagnostic>) {

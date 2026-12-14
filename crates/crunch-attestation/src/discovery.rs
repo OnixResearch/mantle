@@ -136,7 +136,7 @@ impl VerificationDirectory {
 }
 
 fn discover_witnesses(dir: &Path) -> Result<Vec<DiscoveredWitness>, DiscoveryError> {
-    let mut json_files: Vec<PathBuf> = Vec::with_capacity(usize_limit_from_u32(MAX_WITNESS_FILES));
+    let mut json_files: Vec<PathBuf> = Vec::with_capacity(crunch_digest_core::usize_limit_from_u32(MAX_WITNESS_FILES));
     assert!(json_files.is_empty(), "json witness list must start empty");
     let entries = std::fs::read_dir(dir).map_err(|err| DiscoveryError::Io {
         path: dir.to_path_buf(),
@@ -201,23 +201,6 @@ fn discover_witnesses(dir: &Path) -> Result<Vec<DiscoveredWitness>, DiscoveryErr
     }
 
     Ok(witnesses)
-}
-
-/// Convert discovered witnesses into validated witnesses.
-///
-/// In the first phase, this creates `ValidatedWitness` entries from
-/// the parsed material. Cryptographic signature verification is the
-/// caller's responsibility — this function records the signer key name
-/// from the parsed `.sig` file and computes the canonical attestation
-/// digest.
-///
-/// Witnesses whose signatures were already validated externally can
-/// use this to bridge discovery into policy evaluation.
-fn usize_limit_from_u32(limit: u32) -> usize {
-    match usize::try_from(limit) {
-        Ok(value) => value,
-        Err(_) => usize::MAX,
-    }
 }
 
 pub fn to_validated_witnesses(discovered: &[DiscoveredWitness]) -> Result<Vec<ValidatedWitness>, Error> {

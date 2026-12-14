@@ -8,6 +8,7 @@ license.workspace = true
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [dependencies]
+crunch-digest-core = { path = "../crunch-digest-core" }
 artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", version = "0.1.0" }
 blake3 = "=1.8.5"
 serde = { version = "1.0", features = ["derive"] }

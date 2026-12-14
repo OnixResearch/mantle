@@ -41,7 +41,6 @@ pub const MAX_CAIRN_HANDOFF_BINARY_DIGESTS_COUNT: u32 = 16;
 pub const MAX_CAIRN_HANDOFF_DIAGNOSTICS_COUNT: u32 = 128;
 pub const MAX_CAIRN_HANDOFF_TEXT_BYTES_COUNT: u32 = 4096;
 
-const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
 const BUNDLE_BINDING_DOMAIN: &[u8] = b"mantle.cairn-handoff.bundle-binding.v1\0";
 const RECEIPT_DOMAIN: &[u8] = b"mantle.cairn-handoff.validation-receipt.v2\0";
 const REQUIRED_NON_CLAIM_FRAGMENT: &str = "not release correctness";
@@ -230,7 +229,7 @@ pub fn cairn_release_evidence_validation_receipt(
     receipt.receipt_blake3 = cairn_handoff_receipt_digest_blake3(&receipt)?;
     validate_cairn_release_evidence_validation_receipt_borrowed(&receipt, &receipt.bundle_binding, &receipt.handoff)?;
     debug_assert_eq!(receipt.schema, CAIRN_HANDOFF_VALIDATION_RECEIPT_SCHEMA);
-    debug_assert!(valid_blake3(&receipt.receipt_blake3));
+    debug_assert!(crunch_digest_core::valid_digest(&receipt.receipt_blake3));
     Ok(receipt)
 }
 
@@ -472,10 +471,10 @@ fn validate_measured_artifact(label: &str, artifact: &CairnMeasuredArtifact, dia
     {
         push_diagnostic(diagnostics, format!("{label}.relative_path must be a normalized relative path"));
     }
-    if !valid_blake3(&artifact.declared_digest_blake3) {
+    if !crunch_digest_core::valid_digest(&artifact.declared_digest_blake3) {
         push_diagnostic(diagnostics, format!("{label}.declared_digest_blake3 must be lowercase BLAKE3 hex"));
     }
-    if !valid_blake3(&artifact.measured_digest_blake3) {
+    if !crunch_digest_core::valid_digest(&artifact.measured_digest_blake3) {
         push_diagnostic(diagnostics, format!("{label}.measured_digest_blake3 must be lowercase BLAKE3 hex"));
     }
     if artifact.declared_digest_blake3 != artifact.measured_digest_blake3 {
@@ -513,7 +512,7 @@ fn validate_bundle_binding_digests(binding: &CairnReleaseBundleBinding) -> Resul
         &binding.prerequisite_inventory_digest_blake3,
         &binding.release_manifest_projection_blake3,
     ];
-    if digests.into_iter().any(|digest| !valid_blake3(digest)) {
+    if digests.into_iter().any(|digest| !crunch_digest_core::valid_digest(digest)) {
         return Err(validation_error("Cairn bundle binding contains an invalid BLAKE3 identity"));
     }
     Ok(())
@@ -525,7 +524,7 @@ fn validate_bundle_binding_binary_digests(binary_digests: &[String]) -> Result<(
     if binary_digest_count == 0 || binary_digest_count > MAX_CAIRN_HANDOFF_BINARY_DIGESTS_COUNT {
         return Err(validation_error("Cairn bundle binding binary digest count is out of bounds"));
     }
-    if binary_digests.iter().any(|digest| !valid_blake3(digest)) {
+    if binary_digests.iter().any(|digest| !crunch_digest_core::valid_digest(digest)) {
         return Err(validation_error("Cairn bundle binding contains an invalid binary BLAKE3 identity"));
     }
     Ok(())
@@ -600,11 +599,6 @@ fn required_non_claims() -> Vec<String> {
     ];
     values.sort();
     values
-}
-
-fn valid_blake3(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {

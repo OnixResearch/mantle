@@ -1554,7 +1554,7 @@ fn classify_store_prefix_occurrence(value: &str, prefix: &str, start: usize) -> 
     }
     let name_len = value[name_start..]
         .char_indices()
-        .take_while(|(_, character)| is_store_name_character(*character))
+        .take_while(|(_, character)| crunch_digest_core::is_plan_store_name_character(*character))
         .last()
         .map(|(position, character)| position + character.len_utf8())
         .unwrap_or(0);
@@ -1716,10 +1716,6 @@ fn contains_unmapped_source_store_object(
         }
     }
     false
-}
-
-fn is_store_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.' | '_' | '?' | '=')
 }
 
 fn is_valid_foreign_store_object(path: &str, prefix: &str) -> bool {

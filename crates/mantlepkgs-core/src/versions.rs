@@ -76,7 +76,6 @@ const PRODUCTION_PLAN_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.version-produ
 const RECHECK_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.version-recheck.v1";
 const RECHECK_SET_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.version-recheck-set.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
-const BLAKE3_HEX_CHARS: usize = 64;
 const GIT_REVISION_HEX_CHARS: usize = 40;
 const NIX_SHA256_PREFIX: &str = "sha256-";
 const NIX_SHA256_BASE64_CHARS: usize = 44;
@@ -1125,7 +1124,7 @@ fn collect_observation_status(
                 return;
             };
             collect_text(version, "reported_version", max_text_bytes, diagnostics);
-            if observation.response_identity_blake3.as_ref().is_none_or(|digest| !is_blake3(digest)) {
+            if observation.response_identity_blake3.as_ref().is_none_or(|digest| !crunch_digest_core::valid_digest(digest)) {
                 diagnostics.push(Diagnostic::new(
                     "missing-version-response-identity",
                     "response_identity_blake3",
@@ -1962,7 +1961,7 @@ fn collect_limits(limits: &VersionResolutionLimits, diagnostics: &mut Vec<Diagno
 }
 
 fn collect_reason_codes(reason_codes: &[String], max_text_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
-    if exceeds_u32(reason_codes.len(), HARD_MAX_DIAGNOSTICS) {
+    if crunch_digest_core::exceeds_u32_limit(reason_codes.len(), HARD_MAX_DIAGNOSTICS) {
         diagnostics.push(Diagnostic::new(
             "version-diagnostic-limit-exceeded",
             "reason_codes",
@@ -2044,7 +2043,7 @@ fn collect_stable_code(value: &str, path: &str, max_bytes: u32, diagnostics: &mu
 }
 
 fn collect_exact_revision(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if !is_lower_hex(value, GIT_REVISION_HEX_CHARS) {
+    if !crunch_digest_core::is_lower_hex(value, GIT_REVISION_HEX_CHARS) {
         diagnostics.push(Diagnostic::new(
             "floating-version-revision",
             path,
@@ -2084,7 +2083,7 @@ fn collect_bounded_count(
     code: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if exceeds_u32(count, named_limit) || exceeds_u32(count, hard_limit) {
+    if crunch_digest_core::exceeds_u32_limit(count, named_limit) || crunch_digest_core::exceeds_u32_limit(count, hard_limit) {
         diagnostics.push(Diagnostic::new(code, path, "the item count exceeds a named or hard limit"));
     }
 }
@@ -2132,7 +2131,7 @@ fn require_selector(value: &str, path: &str, max_bytes: u32) -> Result<(), CoreF
 }
 
 fn require_blake3(value: &str, path: &str) -> Result<(), CoreFailure> {
-    if is_blake3(value) {
+    if crunch_digest_core::valid_digest(value) {
         Ok(())
     } else {
         Err(failure("invalid-blake3-identity", path, "the identity must be lowercase BLAKE3 hexadecimal text"))
@@ -2166,7 +2165,7 @@ fn require_bounded_count(
     path: &str,
     code: &str,
 ) -> Result<(), CoreFailure> {
-    if exceeds_u32(count, named_limit) || exceeds_u32(count, hard_limit) {
+    if crunch_digest_core::exceeds_u32_limit(count, named_limit) || crunch_digest_core::exceeds_u32_limit(count, hard_limit) {
         Err(failure(code, path, "the item count exceeds a named or hard limit"))
     } else {
         Ok(())
@@ -2199,18 +2198,6 @@ fn bounded_product(left: usize, right: usize, named_limit: u32, code: &str) -> R
     debug_assert!(product >= left || right == 0);
     debug_assert!(product >= right || left == 0);
     Ok(product)
-}
-
-fn is_blake3(value: &str) -> bool {
-    is_lower_hex(value, BLAKE3_HEX_CHARS)
-}
-
-fn is_lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn exceeds_u32(count: usize, limit: u32) -> bool {
-    u32::try_from(count).map_or(true, |value| value > limit)
 }
 
 fn failure(code: &str, path: &str, message: &str) -> CoreFailure {

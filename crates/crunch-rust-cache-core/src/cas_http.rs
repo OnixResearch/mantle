@@ -681,7 +681,7 @@ pub fn parse_iroh_endpoint_id(uri: &str) -> Result<[u8; IROH_ENDPOINT_ID_BYTES],
 /// Return `true` if `raw` is strictly 64 lowercase ASCII hex characters.
 #[must_use]
 pub fn is_valid_iroh_endpoint_hex(raw: &str) -> bool {
-    raw.len() == IROH_ENDPOINT_ID_HEX_CHARS && raw.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    crunch_digest_core::valid_digest(raw)
 }
 
 fn decode_strict_lower_hex_32(hex: &str) -> Option<[u8; IROH_ENDPOINT_ID_BYTES]> {

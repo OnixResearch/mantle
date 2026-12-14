@@ -557,11 +557,7 @@ pub fn select_normalized_package_closure(
 }
 
 pub(crate) fn count_exceeds(count_items: usize, maximum_items: u32) -> bool {
-    match u32::try_from(count_items) {
-        Ok(count_items) => count_items > maximum_items,
-        // A collection wider than the admitted bound is over the bound.
-        Err(_) => true,
-    }
+    crunch_digest_core::exceeds_u32_limit(count_items, maximum_items)
 }
 
 #[cfg(test)]

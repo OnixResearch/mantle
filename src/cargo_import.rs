@@ -55,8 +55,6 @@ const MAX_PACKAGES: usize = 64;
 const MAX_BINARIES_PER_PACKAGE: usize = 16;
 const MAX_DEPENDENCIES_PER_PACKAGE: usize = 128;
 const BLAKE3_HEX_BYTES: usize = 64;
-const CARGO_SHA256_HEX_BYTES: usize = 64;
-const MAX_NAME_BYTES: usize = 128;
 const MIN_TARGET_SEGMENTS: usize = 3;
 const MAX_VENDOR_PACKAGES: usize = 512;
 const MAX_VENDOR_DIGEST_NODES: usize = 100_000;
@@ -949,12 +947,7 @@ fn validate_name(validation: NameValidation<'_>, blockers: &mut Vec<CargoImportB
 }
 
 fn is_valid_derivation_name(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_NAME_BYTES {
-        return false;
-    }
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'_' | b'?' | b'=' | b'-'))
+    crunch_digest_core::is_valid_derivation_name(value)
 }
 
 fn nickel_field(value: &str) -> String {
@@ -1421,8 +1414,7 @@ fn is_safe_vendor_relative_path(path: &str) -> bool {
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == CARGO_SHA256_HEX_BYTES
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::valid_digest(value)
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, std::io::Error> {

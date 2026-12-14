@@ -40,7 +40,7 @@ pub struct Blake3Digest(String);
 
 impl Blake3Digest {
     pub fn parse(hex: String) -> Result<Self, DigestError> {
-        if !is_lower_hex(&hex, BLAKE3_HEX_LENGTH) {
+        if !crunch_digest_core::is_lower_hex(&hex, BLAKE3_HEX_LENGTH) {
             return Err(DigestError::InvalidBlake3);
         }
         debug_assert_eq!(hex.len(), BLAKE3_HEX_LENGTH);
@@ -55,7 +55,7 @@ impl Blake3Digest {
     pub fn from_slice(bytes: &[u8]) -> Self {
         let hex = blake3::hash(bytes).to_hex().to_string();
         debug_assert_eq!(hex.len(), BLAKE3_HEX_LENGTH);
-        debug_assert!(is_lower_hex(&hex, BLAKE3_HEX_LENGTH));
+        debug_assert!(crunch_digest_core::is_lower_hex(&hex, BLAKE3_HEX_LENGTH));
         Self(hex)
     }
 
@@ -94,7 +94,7 @@ pub struct Sha256Digest(String);
 
 impl Sha256Digest {
     pub fn parse(hex: String) -> Result<Self, DigestError> {
-        if !is_lower_hex(&hex, SHA256_HEX_LENGTH) {
+        if !crunch_digest_core::is_lower_hex(&hex, SHA256_HEX_LENGTH) {
             return Err(DigestError::InvalidSha256);
         }
         debug_assert_eq!(hex.len(), SHA256_HEX_LENGTH);
@@ -147,12 +147,6 @@ where T: Serialize {
 }
 
 pub(crate) fn count_above_bound(count: usize, maximum: u32) -> bool {
-    match usize::try_from(maximum) {
-        Ok(maximum_count) => count > maximum_count,
-        Err(_) => false,
-    }
+    crunch_digest_core::is_count_above_bound(count, maximum)
 }
 
-fn is_lower_hex(value: &str, expected_length: usize) -> bool {
-    value.len() == expected_length && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}

@@ -44,7 +44,6 @@ pub const MAX_REMOTE_CPU_UNITS: u32 = 1_048_576;
 pub const MAX_REMOTE_RESOURCE_COUNT: u32 = 1_048_576;
 pub const MAX_REMOTE_RESOURCE_BYTES: u64 = 1_125_899_906_842_624;
 pub const MAX_REMOTE_PLACEMENT_CANDIDATES: usize = 1_024;
-const BLAKE3_HEX_LENGTH: usize = 64;
 const REMOTE_LOCALITY_NON_CLAIMS: [&str; 5] = [
     "no global placement optimality",
     "no future content availability",
@@ -427,7 +426,7 @@ pub fn plan_remote_resource_reservation(
     let requirement_digest_blake3 = remote_resource_requirement_digest(&requirements)?;
     let lease = build_resource_lease(scope, requirement_digest_blake3, requirements.quantities)?;
     debug_assert_eq!(lease.schema, REMOTE_RESOURCE_LEASE_SCHEMA);
-    debug_assert!(is_blake3_digest(&lease.lease_id_blake3));
+    debug_assert!(crunch_digest_core::valid_digest(&lease.lease_id_blake3));
     Ok(RemoteResourceAdmissionPlan {
         lease,
         remaining_before: availability.remaining_before,
@@ -960,7 +959,7 @@ fn build_resource_lease(
     };
     validate_resource_lease(&lease)?;
     debug_assert_eq!(lease.non_claims.len(), REMOTE_RESOURCE_NON_CLAIMS.len());
-    debug_assert!(is_blake3_digest(&lease.lease_id_blake3));
+    debug_assert!(crunch_digest_core::valid_digest(&lease.lease_id_blake3));
     Ok(lease)
 }
 
@@ -970,7 +969,7 @@ fn validate_resource_lease(lease: &RemoteResourceLease) -> Result<(), RemoteReso
     }
     validate_lease_scope(&lease.scope)?;
     let reserved = canonical_positive_resource_vector(&lease.reserved)?;
-    if reserved != lease.reserved || !is_blake3_digest(&lease.requirement_digest_blake3) {
+    if reserved != lease.reserved || !crunch_digest_core::valid_digest(&lease.requirement_digest_blake3) {
         return Err(RemoteResourceReasonCode::LeaseDigestInvalid);
     }
     let expected_reservation = reservation_digest(&lease.scope, &lease.requirement_digest_blake3, &reserved)?;
@@ -983,7 +982,7 @@ fn validate_resource_lease(lease: &RemoteResourceLease) -> Result<(), RemoteReso
     {
         return Err(RemoteResourceReasonCode::LeaseDigestInvalid);
     }
-    debug_assert!(is_blake3_digest(&lease.lease_id_blake3));
+    debug_assert!(crunch_digest_core::valid_digest(&lease.lease_id_blake3));
     debug_assert_eq!(lease.schema, REMOTE_RESOURCE_LEASE_SCHEMA);
     Ok(())
 }
@@ -999,7 +998,7 @@ fn reservation_digest(
         requirement_digest_blake3: &'a str,
         reserved: &'a RemoteResourceVector,
     }
-    if !is_blake3_digest(requirement_digest_blake3) {
+    if !crunch_digest_core::valid_digest(requirement_digest_blake3) {
         return Err(RemoteResourceReasonCode::LeaseDigestInvalid);
     }
     domain_hash_json(REMOTE_RESOURCE_RESERVATION_DOMAIN, &ReservationDigestInput {
@@ -1018,7 +1017,7 @@ fn lease_identity_digest(
         scope: &'a RemoteResourceLeaseScope,
         reservation_digest_blake3: &'a str,
     }
-    if !is_blake3_digest(reservation_digest_blake3) {
+    if !crunch_digest_core::valid_digest(reservation_digest_blake3) {
         return Err(RemoteResourceReasonCode::LeaseDigestInvalid);
     }
     domain_hash_json(REMOTE_RESOURCE_LEASE_DOMAIN, &LeaseIdentityInput {
@@ -1034,7 +1033,7 @@ fn domain_hash_json<T: Serialize>(domain: &str, value: &T) -> Result<String, Rem
     hasher.update(&bytes);
     let digest = hasher.finalize().to_hex().to_string();
     debug_assert!(!bytes.is_empty());
-    debug_assert!(is_blake3_digest(&digest));
+    debug_assert!(crunch_digest_core::valid_digest(&digest));
     Ok(digest)
 }
 
@@ -1043,10 +1042,6 @@ fn hash_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), RemoteResou
     hasher.update(&length_bytes.to_le_bytes());
     hasher.update(value.as_bytes());
     Ok(())
-}
-
-fn is_blake3_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn recovery_release() -> RemoteResourceRecoveryPlan {

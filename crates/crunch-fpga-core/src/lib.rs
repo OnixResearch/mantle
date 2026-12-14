@@ -216,7 +216,7 @@ impl core::fmt::Display for AdmissionError {
 impl core::error::Error for AdmissionError {}
 
 fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    crunch_digest_core::valid_digest(value)
 }
 
 fn safe_name(value: &str) -> bool {

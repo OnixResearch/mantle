@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crunch-digest-core = { path = "../crunch-digest-core" }
 blake3 = { version = "=1.8.5", default-features = false }
 data-encoding = { version = "2.6", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }

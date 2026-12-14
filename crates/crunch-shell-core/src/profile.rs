@@ -151,8 +151,8 @@ struct CountValidation<'a> {
 pub fn plan_named_shell_profile(
     request: ShellProfileSelectionRequest,
 ) -> Result<ShellProfilePlan, Vec<ShellProfileDiagnostic>> {
-    assert!(request.profiles.profiles.len() <= usize_limit_from_u32(MAX_SHELL_PROFILES));
-    assert!(request.requested_claims.len() <= usize_limit_from_u32(MAX_PROFILE_ENV_ENTRIES));
+    assert!(request.profiles.profiles.len() <= crunch_digest_core::usize_limit_from_u32(MAX_SHELL_PROFILES));
+    assert!(request.requested_claims.len() <= crunch_digest_core::usize_limit_from_u32(MAX_PROFILE_ENV_ENTRIES));
 
     let mut diagnostics = validate_profile_set(&request.profiles);
     diagnostics.extend(validate_requested_claims(&request.requested_claims));
@@ -508,13 +508,6 @@ fn diagnostic(code: ShellProfileDiagnosticCode, profile: Option<String>, message
     assert!(!code.as_str().is_empty(), "diagnostic code must not be empty");
     assert!(!message.is_empty(), "diagnostic message must not be empty");
     ShellProfileDiagnostic { code, profile, message }
-}
-
-fn usize_limit_from_u32(limit: u32) -> usize {
-    match usize::try_from(limit) {
-        Ok(limit_usize) => limit_usize,
-        Err(_) => usize::MAX,
-    }
 }
 
 #[cfg(test)]

@@ -113,9 +113,6 @@ fn reject(request: RejectionRequest<'_>) -> Rejection {
         detail: request.detail.into(),
     }
 }
-fn digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 impl core::error::Error for Rejection {}
 impl Plan {
     fn root(&self, role: &str) -> Result<&str, Rejection> {
@@ -228,7 +225,7 @@ fn check_store_roles(plan: &Plan) -> Result<(), Rejection> {
     for (role, input) in &plan.roles {
         let is_role_named = identifier(role);
         let is_root_resolved = store_root(&input.root, StorePrefix(&plan.store_prefix));
-        let is_digested = digest(&input.tree_blake3);
+        let is_digested = crunch_digest_core::valid_digest(&input.tree_blake3);
         if !is_role_named || !is_root_resolved || !is_digested {
             return Err(reject(RejectionRequest {
                 code: "zephyr-input-invalid",
@@ -331,11 +328,7 @@ fn validate_west(plan: &Plan) -> Result<(), Rejection> {
 }
 
 fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+.-".contains(&b))
-        && value != "."
-        && value != ".."
+    crunch_digest_core::identifier(value)
 }
 fn relative(value: &str) -> bool {
     value.len() <= 1024 && !value.is_empty() && value.split('/').all(identifier)

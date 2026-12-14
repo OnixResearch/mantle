@@ -651,10 +651,7 @@ const SESSION_REUSE_ALL_ROOTS_MAX_ROOTS: usize =
     MIN_ROOTS_PER_WORKER.saturating_mul(SESSION_REUSE_ALL_ROOTS_MAX_WORKERS);
 
 fn usize_from_u32(value: u32) -> usize {
-    match usize::try_from(value) {
-        Ok(converted) => converted,
-        Err(_) => usize::MAX,
-    }
+    crunch_digest_core::usize_limit_from_u32(value)
 }
 
 fn u32_from_usize(value: usize, boundary: &'static str) -> Result<u32, Error> {

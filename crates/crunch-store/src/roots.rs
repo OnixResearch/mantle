@@ -39,7 +39,6 @@ const LEGACY_OWNER_SCOPE: &str = "legacy-unmanaged";
 const OPERATOR_OWNER_SCOPE: &str = "operator";
 const REMOTE_OWNER_SCOPE: &str = "remote";
 const SYSTEM_OWNER_SCOPE: &str = "system";
-const TRANSITION_DIGEST_HEX_BYTES: usize = 64;
 const TRANSITION_DOMAIN: &[u8] = b"mantle.root.transition.v1";
 
 #[derive(Clone, Copy)]
@@ -963,11 +962,7 @@ pub(crate) fn validate_record(record: &GcRootRecord) -> Result<(), Error> {
 }
 
 fn is_blake3_identity(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix("b3:") else {
-        return false;
-    };
-    hex.len() == TRANSITION_DIGEST_HEX_BYTES
-        && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::is_canonical_digest(value)
 }
 
 fn transition_id(

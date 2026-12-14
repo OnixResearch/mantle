@@ -37,7 +37,7 @@ pub struct Blake3Digest(String);
 
 impl Blake3Digest {
     pub fn parse(value: String) -> Result<Self, DigestError> {
-        if !is_lower_hex(&value, BLAKE3_HEX_LENGTH) {
+        if !crunch_digest_core::is_lower_hex(&value, BLAKE3_HEX_LENGTH) {
             return Err(DigestError::InvalidBlake3);
         }
         debug_assert_eq!(value.len(), BLAKE3_HEX_LENGTH);
@@ -48,7 +48,7 @@ impl Blake3Digest {
     pub fn from_slice(bytes: &[u8]) -> Self {
         let value = blake3::hash(bytes).to_hex().to_string();
         debug_assert_eq!(value.len(), BLAKE3_HEX_LENGTH);
-        debug_assert!(is_lower_hex(&value, BLAKE3_HEX_LENGTH));
+        debug_assert!(crunch_digest_core::is_lower_hex(&value, BLAKE3_HEX_LENGTH));
         Self(value)
     }
 
@@ -97,12 +97,8 @@ where T: Serialize {
     Ok(Blake3Digest::from_bytes(bytes))
 }
 
-fn is_lower_hex(value: &str, expected_length: usize) -> bool {
-    value.len() == expected_length && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 pub(crate) fn count_exceeds(count_items: usize, maximum_items: u32) -> bool {
-    usize::try_from(maximum_items).is_ok_and(|maximum_items| count_items > maximum_items)
+    crunch_digest_core::is_count_above_bound(count_items, maximum_items)
 }
 
 pub(crate) fn count_is_below(count_items: usize, minimum_items: u32) -> bool {

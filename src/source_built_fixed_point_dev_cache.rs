@@ -129,12 +129,12 @@ pub(crate) enum FastFailDecision {
 /// and the five policy digests. The key is stable across input order because it
 /// feeds only these digests in a fixed order.
 pub(crate) fn dev_provider_cache_key(source_authority_digest_blake3: &str, policies: &DevCachePolicies) -> String {
-    debug_assert!(is_lower_hex_digest(source_authority_digest_blake3));
+    debug_assert!(crunch_digest_core::valid_digest(source_authority_digest_blake3));
     let mut payload = Vec::with_capacity((BLAKE3_HEX_LENGTH + 1) * (POLICY_DIGEST_COUNT + 1));
     payload.extend_from_slice(source_authority_digest_blake3.as_bytes());
     payload.push(b'\n');
     for digest in policies.ordered_digests() {
-        debug_assert!(is_lower_hex_digest(digest));
+        debug_assert!(crunch_digest_core::valid_digest(digest));
         payload.extend_from_slice(digest.as_bytes());
         payload.push(b'\n');
     }
@@ -167,7 +167,7 @@ pub(crate) fn evaluate_provider_cache_lookup(
         && entry.protected_execution_policy_digest_blake3 == expected_policies.protected_execution_policy_digest_blake3
         && entry.effect_policy_digest_blake3 == expected_policies.effect_policy_digest_blake3
         && entry.normalization_policy_digest_blake3 == expected_policies.normalization_policy_digest_blake3
-        && is_lower_hex_digest(&entry.stagex_provider.digest_blake3)
+        && crunch_digest_core::valid_digest(&entry.stagex_provider.digest_blake3)
         && entry.native_provider.digest_blake3 == plan.policies.expected_native_provider_digest_blake3;
     if fields_match {
         DevProviderCacheLookup::Hit
@@ -205,7 +205,7 @@ pub(crate) fn evaluate_fast_fail(
     current_source_authority_digest_blake3: &str,
     last_published_source_authority_digest_blake3: Option<&str>,
 ) -> FastFailDecision {
-    debug_assert!(is_lower_hex_digest(current_source_authority_digest_blake3));
+    debug_assert!(crunch_digest_core::valid_digest(current_source_authority_digest_blake3));
     match last_published_source_authority_digest_blake3 {
         Some(prior) if prior == current_source_authority_digest_blake3 => FastFailDecision::ReportPriorSuccess {
             matched_source_authority_digest_blake3: prior.to_string(),
@@ -231,10 +231,6 @@ pub(crate) fn ordered_policy_digest(role: crate::source_built_fixed_point::Proof
     let digest = hasher.finalize().to_hex().to_string();
     debug_assert_eq!(digest.len(), BLAKE3_HEX_LENGTH);
     digest
-}
-
-fn is_lower_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]

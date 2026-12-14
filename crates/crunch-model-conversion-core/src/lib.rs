@@ -70,11 +70,6 @@ pub enum Rejection {
     UndeclaredTool,
 }
 
-fn digest(value: &str) -> bool {
-    value.len() == 64
-        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && value.bytes().any(|b| b != b'0')
-}
 fn path(value: &str) -> bool {
     value.starts_with('/')
         && value.len() <= 4096
@@ -203,7 +198,7 @@ fn is_admissible_tool_tree(tree: &TreeIdentity) -> bool {
     if !path(&tree.path) {
         return false;
     }
-    if !digest(&tree.blake3) {
+    if !crunch_digest_core::digest(&tree.blake3) {
         return false;
     }
     if tree.bytes_max == 0 {
@@ -249,7 +244,7 @@ fn validate_files(plan: &Plan) -> Result<(), Rejection> {
     let mut total = 0_u64;
     for (index, file) in plan.files.iter().enumerate() {
         let is_allowed = is_allowed_member(&file.member);
-        if !is_allowed || !digest(&file.blake3) {
+        if !is_allowed || !crunch_digest_core::digest(&file.blake3) {
             return Err(Rejection::Files);
         }
         if file.bytes == 0 {

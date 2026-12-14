@@ -114,11 +114,7 @@ fn reject(code: RejectCode, detail: &str) -> Rejection {
     }
 }
 fn identifier_ref(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+.-".contains(&b))
-        && value != "."
-        && value != ".."
+    crunch_digest_core::identifier(value)
 }
 fn relative_ref(value: &str) -> bool {
     value.len() <= 1024 && !value.is_empty() && value.split('/').all(identifier_ref)

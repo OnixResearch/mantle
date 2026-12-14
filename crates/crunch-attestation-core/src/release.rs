@@ -447,7 +447,7 @@ fn normalize_agreement_witnesses(
     witnesses: Vec<AgreementWitnessClassification>,
 ) -> Result<Vec<AgreementWitnessClassification>, Error> {
     let witness_count = witnesses.len();
-    let actual = count_with_overflow_marker(witness_count, MAX_AGREEMENT_WITNESS_COUNT);
+    let actual = crunch_digest_core::count_with_overflow_marker(witness_count, MAX_AGREEMENT_WITNESS_COUNT);
     if actual > MAX_AGREEMENT_WITNESS_COUNT {
         return Err(Error::CollectionTooLarge {
             limit: MAX_AGREEMENT_WITNESS_COUNT,
@@ -520,7 +520,7 @@ fn normalize_agreement_witness(
 
 fn count_witnesses(witnesses: &[AgreementWitnessClassification], kind: WitnessCountKind) -> u32 {
     let count = witnesses.iter().filter(|witness| witness_matches_count_kind(witness, kind)).count();
-    count_with_overflow_marker(count, MAX_AGREEMENT_WITNESS_COUNT)
+    crunch_digest_core::count_with_overflow_marker(count, MAX_AGREEMENT_WITNESS_COUNT)
 }
 
 fn witness_matches_count_kind(witness: &AgreementWitnessClassification, kind: WitnessCountKind) -> bool {
@@ -620,7 +620,7 @@ fn normalize_optional_string(value: Option<String>, field: &'static str) -> Resu
 }
 
 fn normalize_binary_digests(digests: Vec<BinaryDigest>) -> Result<Vec<BinaryDigest>, Error> {
-    let actual = count_with_overflow_marker(digests.len(), MAX_BINARY_DIGEST_COUNT);
+    let actual = crunch_digest_core::count_with_overflow_marker(digests.len(), MAX_BINARY_DIGEST_COUNT);
     if actual > MAX_BINARY_DIGEST_COUNT {
         return Err(Error::CollectionTooLarge {
             limit: MAX_BINARY_DIGEST_COUNT,
@@ -682,7 +682,7 @@ fn validate_env_field(field: NamedField<'_>) -> Result<(), Error> {
         name: field.name,
         value: field.value,
     })?;
-    let actual = count_with_overflow_marker(field.value.len(), MAX_ENV_FIELD_LEN);
+    let actual = crunch_digest_core::count_with_overflow_marker(field.value.len(), MAX_ENV_FIELD_LEN);
     if actual > MAX_ENV_FIELD_LEN {
         return Err(Error::FieldTooLong {
             field: field.name.to_string(),
@@ -691,13 +691,6 @@ fn validate_env_field(field: NamedField<'_>) -> Result<(), Error> {
         });
     }
     Ok(())
-}
-
-fn count_with_overflow_marker(value_count: usize, overflow_floor: u32) -> u32 {
-    match u32::try_from(value_count) {
-        Ok(value) => value,
-        Err(_) => overflow_floor.saturating_add(1),
-    }
 }
 
 #[cfg(test)]

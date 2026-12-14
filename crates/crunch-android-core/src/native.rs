@@ -45,14 +45,7 @@ pub struct Package {
 }
 
 pub fn member(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 1024
-        && value.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
-        })
+    crunch_digest_core::safe_member_ref(value)
 }
 
 pub fn validate_assets(assets: &[Asset]) -> Result<(), &'static str> {

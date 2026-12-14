@@ -59,7 +59,7 @@ pub struct RemoteFailureDebugDigest(String);
 impl RemoteFailureDebugDigest {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteFailureDebugReasonCode> {
         let value = value.into();
-        if !is_blake3_hex_digest(&value) {
+        if !crunch_digest_core::valid_digest(&value) {
             return Err(RemoteFailureDebugReasonCode::DigestInvalid);
         }
         Ok(Self(value))
@@ -531,7 +531,7 @@ pub fn seal_remote_failure_debug_bundle(
     };
     bundle.bundle_blake3 = bundle_identity(&bundle)?;
     validate_remote_failure_debug_bundle(&bundle, policy)?;
-    debug_assert!(is_blake3_hex_digest(bundle.bundle_blake3.as_str()));
+    debug_assert!(crunch_digest_core::valid_digest(bundle.bundle_blake3.as_str()));
     debug_assert!(bundle.non_claims.iter().any(|non_claim| non_claim == REMOTE_FAILURE_DEBUG_NON_CLAIM));
     Ok(bundle)
 }
@@ -910,7 +910,7 @@ fn validate_ref(
     if reference.byte_count > policy.object_bytes_max {
         return Err(RemoteFailureDebugReasonCode::RefTooLarge);
     }
-    if !is_blake3_hex_digest(reference.digest_blake3.as_str()) {
+    if !crunch_digest_core::valid_digest(reference.digest_blake3.as_str()) {
         return Err(RemoteFailureDebugReasonCode::DigestInvalid);
     }
     Ok(())
@@ -1164,11 +1164,6 @@ fn hash_length_delimited(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 
 fn zero_digest() -> RemoteFailureDebugDigest {
     RemoteFailureDebugDigest("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
-}
-
-fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn text_looks_secret_bearing(value: &str) -> bool {

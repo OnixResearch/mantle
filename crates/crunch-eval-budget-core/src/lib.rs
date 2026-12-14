@@ -326,7 +326,7 @@ pub fn prepare_request(
     if request.schema != REQUEST_SCHEMA {
         return Err(BudgetError::InvalidRequestSchema);
     }
-    if request.policy_ref != policy_ref || !is_ref(policy_ref, POLICY_REF_PREFIX) {
+    if request.policy_ref != policy_ref || !crunch_digest_core::is_ref(policy_ref, POLICY_REF_PREFIX) {
         return Err(BudgetError::InvalidReference("policy-ref"));
     }
     if request.policy != *policy {
@@ -548,10 +548,10 @@ pub fn build_report(
     error_class: Option<String>,
     bounded_stderr: String,
 ) -> Result<EvaluationBudgetReport, BudgetError> {
-    if !is_ref(request_ref, REQUEST_REF_PREFIX) {
+    if !crunch_digest_core::is_ref(request_ref, REQUEST_REF_PREFIX) {
         return Err(BudgetError::InvalidReference("request-ref"));
     }
-    if !is_ref(policy_ref, POLICY_REF_PREFIX) {
+    if !crunch_digest_core::is_ref(policy_ref, POLICY_REF_PREFIX) {
         return Err(BudgetError::InvalidReference("policy-ref"));
     }
     let terminal_disposition = classify_terminal(&facts);
@@ -780,14 +780,6 @@ fn truncate_utf8(value: &str, bytes_max: usize) -> &str {
         end = end.saturating_sub(1);
     }
     &value[..end]
-}
-
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn is_ref(value: &str, prefix: &str) -> bool {
-    value.strip_prefix(prefix).is_some_and(|digest| {
-        digest.len() == BLAKE3_HEX_CHARS
-            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
 }
 
 #[cfg(test)]

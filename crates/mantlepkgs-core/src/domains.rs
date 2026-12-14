@@ -575,7 +575,7 @@ pub fn compose_domain_catalog(manifest: &DomainCatalogManifest) -> Result<Domain
         "domain-catalog-identity-serialization-failed",
     )?;
     debug_assert!(packages.len() <= package_capacity_items_count);
-    debug_assert!(is_lower_hex_length(&identity, BLAKE3_HEX_LENGTH));
+    debug_assert!(crunch_digest_core::is_lower_hex(&identity, BLAKE3_HEX_LENGTH));
     Ok(DomainCatalog {
         schema: DOMAIN_CATALOG_SCHEMA.into(),
         catalog_identity_blake3: identity,
@@ -925,7 +925,7 @@ fn seal_validation_roots(roots: &mut [ValidationRoot], selectors: &SealedSelecto
     debug_assert!(
         roots
             .iter()
-            .all(|root| is_lower_hex_length(&root.validation_root_identity_blake3, BLAKE3_HEX_LENGTH))
+            .all(|root| crunch_digest_core::is_lower_hex(&root.validation_root_identity_blake3, BLAKE3_HEX_LENGTH))
     );
     Ok(())
 }
@@ -1716,7 +1716,7 @@ fn adapt_v1_package(catalog: &MantlepkgsCatalog, package: &PlannedPackage) -> Re
     adapted.artifacts.sort();
     adapted.artifacts.dedup();
     adapted.package_identity_blake3 = domain_package_identity_blake3(&adapted)?;
-    debug_assert!(is_lower_hex_length(&adapted.package_identity_blake3, BLAKE3_HEX_LENGTH));
+    debug_assert!(crunch_digest_core::is_lower_hex(&adapted.package_identity_blake3, BLAKE3_HEX_LENGTH));
     debug_assert!(adapted.aliases.len() <= package.aliases.len());
     Ok(adapted)
 }
@@ -1892,8 +1892,8 @@ fn validate_source_lock(source: &DomainSourceLock, path: &str, diagnostics: &mut
 
 #[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
 fn validate_revision(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let is_git = is_lower_hex_length(value, GIT_REVISION_HEX_LENGTH);
-    let is_blake3 = is_lower_hex_length(value, BLAKE3_HEX_LENGTH);
+    let is_git = crunch_digest_core::is_lower_hex(value, GIT_REVISION_HEX_LENGTH);
+    let is_blake3 = crunch_digest_core::is_lower_hex(value, BLAKE3_HEX_LENGTH);
     if !is_git && !is_blake3 {
         diagnostics.push(Diagnostic::new(
             "invalid-source-revision",
@@ -1990,7 +1990,7 @@ fn validate_text(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
 
 #[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
 fn validate_digest(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if !is_lower_hex_length(value, BLAKE3_HEX_LENGTH) {
+    if !crunch_digest_core::is_lower_hex(value, BLAKE3_HEX_LENGTH) {
         diagnostics.push(Diagnostic::new(
             "invalid-blake3-digest",
             path,
@@ -2082,7 +2082,7 @@ fn require_equal_diagnostic(value: &str, expected: &str, path: &str, code: &str,
 
 #[allow(tigerstyle::ambiguous_params)] // Digest value and diagnostic path are separate validated domains.
 fn require_digest(value: &str, path: &str) -> Result<(), CoreFailure> {
-    if is_lower_hex_length(value, BLAKE3_HEX_LENGTH) {
+    if crunch_digest_core::is_lower_hex(value, BLAKE3_HEX_LENGTH) {
         Ok(())
     } else {
         Err(CoreFailure::from_diagnostic(Diagnostic::new(
@@ -2102,10 +2102,6 @@ fn digest_serializable<T: Serialize + ?Sized>(domain: &[u8], value: &T, code: &s
     hasher.update(&[DOMAIN_SEPARATOR]);
     hasher.update(&bytes);
     Ok(hasher.finalize().to_hex().as_str().into())
-}
-
-fn is_lower_hex_length(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn empty_digest() -> String {

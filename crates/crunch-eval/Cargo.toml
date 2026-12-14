@@ -13,6 +13,7 @@ cranelift-proto = [
 ]
 
 [dependencies]
+crunch-digest-core = { path = "../crunch-digest-core" }
 blake3 = { version = "=1.8.5", default-features = false, features = ["pure"] }
 nickel-lang = "2.2.0"
 nickel-lang-core = { version = "0.18.0", default-features = false }

@@ -43,6 +43,7 @@ pub const CHAPTER_TRANSPORT_MAX_ARCHIVE_BYTES: u64 = 1_u64 << 40;
 pub const CHAPTER_TRANSPORT_MAX_MEMBER_BYTES: u64 = 1_u64 << 40;
 pub const CHAPTER_TRANSPORT_MAX_UNCOMPRESSED_BYTES: u64 = 1_u64 << 40;
 pub const CHAPTER_TRANSPORT_PERMISSION_MODE_MASK: u32 = 0o777;
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 const CONTROL_GROUP: &str = "control";
 const SOURCE_GROUP: &str = "source";
@@ -238,7 +239,7 @@ pub fn plan_chapter_transport(
 
 fn validate_plan_header(entries: &[ChapterTransportEntryInput], digest: &str) -> Vec<ChapterTransportBlocker> {
     let mut blockers = Vec::new();
-    if !is_blake3_hex(digest) {
+    if !crunch_digest_core::valid_digest(digest) {
         blockers.push(blocker(
             ChapterTransportBlockerKind::InvalidManifestDigest,
             None,
@@ -574,7 +575,7 @@ fn validate_chapter_transport_index(index: &ChapterTransportIndex) -> Result<(),
     if index.format != CHAPTER_TRANSPORT_FORMAT {
         return Err(transport_error(format!("unsupported chapter transport format: {}", index.format)));
     }
-    if !is_blake3_hex(&index.source_manifest_digest_blake3) {
+    if !crunch_digest_core::valid_digest(&index.source_manifest_digest_blake3) {
         return Err(transport_error("chapter transport index manifest digest is not lowercase BLAKE3 hex"));
     }
     let inputs = flatten_index_members(index)?;
@@ -706,7 +707,7 @@ fn validate_receipt_digests(receipt: &ChapterTransportReceipt) -> Result<(), Cha
         ("transport index", receipt.transport_index_digest_blake3.as_str()),
     ];
     for (label, digest) in digests {
-        if !is_blake3_hex(digest) {
+        if !crunch_digest_core::valid_digest(digest) {
             return Err(transport_error(format!(
                 "chapter transport receipt {label} digest is not lowercase BLAKE3 hex"
             )));
@@ -749,10 +750,6 @@ pub fn render_chapter_transport_blockers(blockers: Vec<ChapterTransportBlocker>)
 fn render_blockers(label: &str, blockers: &[ChapterTransportBlocker]) -> String {
     let details = blockers.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
     format!("{label} rejected with {} blocker(s): {details}", blockers.len())
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn blocker(

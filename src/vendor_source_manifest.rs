@@ -7,6 +7,7 @@ use crate::errors::RunError;
 const MAX_VENDOR_ROWS: usize = 128;
 const MAX_VENDOR_FILES: usize = 100_000;
 const VENDOR_NON_CLAIM_FRAGMENT: &str = "identity/freshness only";
+#[cfg(test)]
 const BLAKE3_HEX_LENGTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +117,7 @@ fn measured_file_map(measured_files: &[MeasuredVendorFile], diagnostics: &mut Ve
         if !is_safe_relative_path(&file.path) {
             diagnostics.push(format!("measured file path is unsafe: {}", file.path));
         }
-        if !is_blake3_hex(&file.digest_blake3) {
+        if !crunch_digest_core::valid_digest(&file.digest_blake3) {
             diagnostics.push(format!("measured file digest is not BLAKE3 hex: {}", file.path));
         }
         if measured.insert(file.path.clone(), file.digest_blake3.clone()).is_some() {
@@ -173,7 +174,7 @@ fn validate_expected_files(
     }
     for expected in &row.expected_files {
         validate_expected_file_path(row, expected, diagnostics);
-        if !is_blake3_hex(&expected.digest_blake3) {
+        if !crunch_digest_core::valid_digest(&expected.digest_blake3) {
             diagnostics.push(format!("expected file digest is not BLAKE3 hex: {}", expected.path));
         }
         match measured.get(&expected.path) {
@@ -226,10 +227,6 @@ fn is_safe_relative_path(value: &str) -> bool {
 fn path_is_under(path: &str, selected: impl AsRef<str>) -> bool {
     let selected = selected.as_ref();
     path == selected || path.strip_prefix(selected).is_some_and(|suffix| suffix.starts_with('/'))
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

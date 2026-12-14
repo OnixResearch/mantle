@@ -6,6 +6,7 @@ use crate::receipt::OrderedOutputReceipt;
 use crate::receipt::OutputReceiptFields;
 use crate::transfer::TransferMode;
 
+#[cfg(test)]
 const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,8 +355,7 @@ pub struct NarSummaryFacts<'a> {
 }
 
 pub fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::valid_digest(value)
 }
 
 /// Admit the summary's *shape* only; no output is trusted until its PathInfo,

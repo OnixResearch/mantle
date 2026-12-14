@@ -920,10 +920,7 @@ fn count_u32(value: usize, field: &'static str) -> Result<u32, CompositionError>
 
 #[allow(tigerstyle::ambiguous_params)]
 fn is_ref(value: &str, prefix: &str) -> bool {
-    value.strip_prefix(prefix).is_some_and(|digest| {
-        digest.len() == BLAKE3_HEX_CHARS
-            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+    crunch_digest_core::is_ref(value, prefix)
 }
 
 #[allow(tigerstyle::ambiguous_params)]

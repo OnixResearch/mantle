@@ -41,7 +41,7 @@ pub struct Blake3Identity(String);
 
 impl Blake3Identity {
     pub fn parse(hex: String) -> Result<Self, DigestError> {
-        if !is_lower_hex(&hex, BLAKE3_HEX_LENGTH) {
+        if !crunch_digest_core::is_lower_hex(&hex, BLAKE3_HEX_LENGTH) {
             return Err(DigestError::InvalidBlake3);
         }
         debug_assert_eq!(hex.len(), BLAKE3_HEX_LENGTH);
@@ -56,7 +56,7 @@ impl Blake3Identity {
     pub fn from_slice(bytes: &[u8]) -> Self {
         let hex = blake3::hash(bytes).to_hex().to_string();
         debug_assert_eq!(hex.len(), BLAKE3_HEX_LENGTH);
-        debug_assert!(is_lower_hex(&hex, BLAKE3_HEX_LENGTH));
+        debug_assert!(crunch_digest_core::is_lower_hex(&hex, BLAKE3_HEX_LENGTH));
         Self(hex)
     }
 
@@ -94,7 +94,7 @@ impl OciSha256Digest {
         let Some(hex) = value.strip_prefix(OCI_SHA256_PREFIX) else {
             return Err(DigestError::InvalidOciSha256);
         };
-        if !is_lower_hex(hex, SHA256_HEX_LENGTH) {
+        if !crunch_digest_core::is_lower_hex(hex, SHA256_HEX_LENGTH) {
             return Err(DigestError::InvalidOciSha256);
         }
         debug_assert_eq!(value.len(), OCI_SHA256_PREFIX.len().saturating_add(SHA256_HEX_LENGTH));
@@ -180,15 +180,8 @@ where T: Serialize {
     Ok(Blake3Identity::from_bytes(bytes))
 }
 
-fn is_lower_hex(value: &str, expected_length: usize) -> bool {
-    value.len() == expected_length && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 pub(crate) fn is_count_above_bound(count: usize, maximum: u32) -> bool {
-    match usize::try_from(maximum) {
-        Ok(maximum_count) => count > maximum_count,
-        Err(_) => false,
-    }
+    crunch_digest_core::is_count_above_bound(count, maximum)
 }
 
 pub(crate) fn is_count_within_bound(count: usize, maximum: u32) -> bool {

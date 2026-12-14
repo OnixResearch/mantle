@@ -34,6 +34,7 @@ const PUBLICATION_POLICY_PROFILE: &str = "mantle-publication-policy.v1";
 const OCI_MANIFEST_PROFILE: &str = "oci-manifest.v1";
 const OCI_METADATA_PROFILE: &str = "oci-metadata-manifest.v1";
 const KEY_CURRENTNESS_PROFILE: &str = "mantle-key-currentness.v1";
+#[cfg(test)]
 const DIGEST_HEX_CHARS: usize = 64;
 const OCI_PARENT_COUNT: usize = 2;
 const PREIMAGE_CLASS: &str = "mantle-action-result-preimage-vs-artifact-auth-statement";
@@ -119,7 +120,7 @@ pub fn map_mantle_artifact_auth_statement(
     if input.key_id.is_empty() {
         return Err(vec!["key-id-empty".to_string()]);
     }
-    if !valid_digest(input.key_identity_blake3) {
+    if !crunch_digest_core::valid_digest(input.key_identity_blake3) {
         return Err(vec!["key-identity-malformed".to_string()]);
     }
     let scope = map_scope(input.profile_id, input.record, input.oci_manifest_sha256, input.metadata_manifest_sha256)?;
@@ -294,7 +295,7 @@ fn map_signers(
     let mut evidence = Vec::with_capacity(observation.signers.len());
     let mut full_key_identities = BTreeSet::new();
     for signer in observation.signers {
-        if !valid_digest(&signer.key_identity_blake3) || !valid_digest(&signer.currentness_blake3) {
+        if !crunch_digest_core::valid_digest(&signer.key_identity_blake3) || !crunch_digest_core::valid_digest(&signer.currentness_blake3) {
             return Err(vec!["signer-identity-or-currentness-malformed".to_string()]);
         }
         if !full_key_identities.insert(signer.key_identity_blake3.as_str()) {
@@ -338,7 +339,7 @@ fn typed_blake3_ref(input: TypedBlake3RefInput<'_>) -> Result<ArtifactRef, Vec<S
     let Some(digest_hex) = input.value.strip_prefix(input.prefix) else {
         return Err(vec![format!("typed-ref-prefix-mismatch:{}", input.profile)]);
     };
-    if !valid_digest(digest_hex) {
+    if !crunch_digest_core::valid_digest(digest_hex) {
         return Err(vec![format!("typed-ref-digest-malformed:{}", input.profile)]);
     }
     Ok(ArtifactRef {
@@ -349,7 +350,7 @@ fn typed_blake3_ref(input: TypedBlake3RefInput<'_>) -> Result<ArtifactRef, Vec<S
 }
 
 fn sha256_ref(input: Sha256RefInput<'_>) -> Result<ArtifactRef, Vec<String>> {
-    if !valid_digest(input.digest_hex) {
+    if !crunch_digest_core::valid_digest(input.digest_hex) {
         return Err(vec![format!("sha256-digest-malformed:{}", input.profile)]);
     }
     Ok(ArtifactRef {
@@ -357,10 +358,6 @@ fn sha256_ref(input: Sha256RefInput<'_>) -> Result<ArtifactRef, Vec<String>> {
         algorithm: ALGORITHM_SHA256.to_string(),
         digest_hex: input.digest_hex.to_string(),
     })
-}
-
-fn valid_digest(value: &str) -> bool {
-    value.len() == DIGEST_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn compare(

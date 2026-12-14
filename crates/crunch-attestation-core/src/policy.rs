@@ -294,7 +294,7 @@ fn normalize_profile_names(
 }
 
 fn count_profile_values(values: &[String], field: &'static str) -> Result<u32, Error> {
-    let actual = count_with_overflow_marker(values.len(), POLICY_PROFILE_MAX_WITNESS_COUNT);
+    let actual = crunch_digest_core::count_with_overflow_marker(values.len(), POLICY_PROFILE_MAX_WITNESS_COUNT);
     if actual > POLICY_PROFILE_MAX_WITNESS_COUNT {
         return Err(Error::CollectionTooLarge {
             limit: POLICY_PROFILE_MAX_WITNESS_COUNT,
@@ -458,7 +458,7 @@ fn filter_active_witnesses(
         active_witnesses.push(witness);
     }
 
-    let active_witness_count = count_with_overflow_marker(active_witnesses.len(), revoked_count);
+    let active_witness_count = crunch_digest_core::count_with_overflow_marker(active_witnesses.len(), revoked_count);
     let witness_total = active_witness_count.saturating_add(revoked_count);
     assert!(revoked_count <= witness_total, "revoked count must stay bounded");
     (revoked_count, active_witnesses)
@@ -491,7 +491,7 @@ fn count_matching_witnesses(
         matching_domains.insert(domain);
     }
 
-    let distinct_identities = count_with_overflow_marker(matching_domains.len(), matching_count);
+    let distinct_identities = crunch_digest_core::count_with_overflow_marker(matching_domains.len(), matching_count);
     assert!(distinct_identities <= matching_count, "distinct domains must not exceed matching witnesses");
     Ok((matching_count, distinct_identities))
 }
@@ -531,7 +531,7 @@ fn assert_policy_quorum(policy: &ReleasePolicy) {
 }
 
 fn assert_matching_witness_counts(matching_count: u32, active_witness_count: usize, distinct_identities: u32) {
-    let active_witness_total = count_with_overflow_marker(active_witness_count, matching_count);
+    let active_witness_total = crunch_digest_core::count_with_overflow_marker(active_witness_count, matching_count);
     assert!(matching_count <= active_witness_total, "matching witness count must stay bounded");
     assert!(distinct_identities <= matching_count, "distinct witness identities must not exceed matches");
 }
@@ -561,7 +561,7 @@ fn validate_revocations(revocations: &ReleaseRevocations) -> Result<(), Error> {
             actual: revocations.schema.clone(),
         });
     }
-    let key_count = count_with_overflow_marker(revocations.revoked_witness_keys.len(), MAX_REVOCATION_COUNT);
+    let key_count = crunch_digest_core::count_with_overflow_marker(revocations.revoked_witness_keys.len(), MAX_REVOCATION_COUNT);
     if key_count > MAX_REVOCATION_COUNT {
         return Err(Error::CollectionTooLarge {
             limit: MAX_REVOCATION_COUNT,
@@ -570,7 +570,7 @@ fn validate_revocations(revocations: &ReleaseRevocations) -> Result<(), Error> {
     }
     assert!(key_count <= MAX_REVOCATION_COUNT, "validated revoked key count must fit the limit");
     let digest_count =
-        count_with_overflow_marker(revocations.revoked_witness_attestation_digests_blake3.len(), MAX_REVOCATION_COUNT);
+        crunch_digest_core::count_with_overflow_marker(revocations.revoked_witness_attestation_digests_blake3.len(), MAX_REVOCATION_COUNT);
     if digest_count > MAX_REVOCATION_COUNT {
         return Err(Error::CollectionTooLarge {
             limit: MAX_REVOCATION_COUNT,
@@ -582,7 +582,7 @@ fn validate_revocations(revocations: &ReleaseRevocations) -> Result<(), Error> {
 }
 
 fn validate_signer_list(signers: &[String]) -> Result<(), Error> {
-    let count = count_with_overflow_marker(signers.len(), MAX_SIGNER_COUNT);
+    let count = crunch_digest_core::count_with_overflow_marker(signers.len(), MAX_SIGNER_COUNT);
     if count > MAX_SIGNER_COUNT {
         return Err(Error::CollectionTooLarge {
             limit: MAX_SIGNER_COUNT,
@@ -590,13 +590,6 @@ fn validate_signer_list(signers: &[String]) -> Result<(), Error> {
         });
     }
     Ok(())
-}
-
-fn count_with_overflow_marker(value_count: usize, overflow_floor: u32) -> u32 {
-    match u32::try_from(value_count) {
-        Ok(value) => value,
-        Err(_) => overflow_floor.saturating_add(1),
-    }
 }
 
 fn normalize_for_comparison(digests: Vec<BinaryDigest>) -> Vec<BinaryDigest> {

@@ -524,7 +524,7 @@ fn issue(code: &str, path: impl Into<String>, message: &str) -> ProjectionIssue 
 }
 
 fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::is_lower_hex(value, length)
 }
 
 pub fn is_blake3_hex(value: &str) -> bool {

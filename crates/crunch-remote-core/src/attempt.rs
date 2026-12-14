@@ -1185,8 +1185,7 @@ fn bounded_identity(value: String) -> Result<String, RemoteAttemptReasonCode> {
 }
 
 fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crunch_digest_core::valid_digest(value)
 }
 
 fn hash_identity_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), RemoteAttemptReasonCode> {

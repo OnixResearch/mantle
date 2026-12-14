@@ -517,7 +517,7 @@ pub fn derive_workspace_compatibility_digest(
     hasher.update(&bytes);
     let digest = hasher.finalize().to_hex().to_string();
     debug_assert_eq!(digest.len(), BLAKE3_HEX_LENGTH);
-    debug_assert!(is_blake3_hex(&digest));
+    debug_assert!(crunch_digest_core::valid_digest(&digest));
     Ok(digest)
 }
 
@@ -620,7 +620,7 @@ pub fn build_workspace_snapshot_manifest(
     if !content_plan.snapshot_allowed || content_plan.quarantine_required {
         return Err(WorkspaceReasonCode::SnapshotRejected);
     }
-    if !is_blake3_hex(&compatibility_digest_blake3) {
+    if !crunch_digest_core::valid_digest(&compatibility_digest_blake3) {
         return Err(WorkspaceReasonCode::CompatibilityMismatch);
     }
     validate_guest_path(&guest_path)?;
@@ -881,7 +881,7 @@ fn rejected_admission(mode: WorkspaceMode, reason: WorkspaceReasonCode) -> Works
 
 fn validate_lease_request(request: &WorkspaceLeaseRequest) -> Result<(), WorkspaceReasonCode> {
     validate_identity(&request.workspace_id)?;
-    if !is_blake3_hex(&request.compatibility_digest_blake3) || request.owner.fence_generation == 0 {
+    if !crunch_digest_core::valid_digest(&request.compatibility_digest_blake3) || request.owner.fence_generation == 0 {
         return Err(WorkspaceReasonCode::PolicyInvalid);
     }
     validate_guest_path(&request.guest_path)?;
@@ -1222,7 +1222,7 @@ fn snapshot_entry(observation: WorkspaceEntryObservation) -> Result<WorkspaceSna
     }
     if observation.kind == WorkspaceEntryKind::File {
         let digest = observation.content_digest_blake3.as_deref().ok_or(WorkspaceReasonCode::SnapshotRejected)?;
-        if !is_blake3_hex(digest) {
+        if !crunch_digest_core::valid_digest(digest) {
             return Err(WorkspaceReasonCode::SnapshotRejected);
         }
     }
@@ -1321,10 +1321,6 @@ fn sorted_unique(mut values: Vec<String>) -> Vec<String> {
     values.sort();
     values.dedup();
     values
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn hash_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), WorkspaceReasonCode> {
@@ -1428,7 +1424,7 @@ mod tests {
         let first = derive_workspace_compatibility_digest(&facts).unwrap();
         let second = derive_workspace_compatibility_digest(&facts).unwrap();
         assert_eq!(first, second);
-        assert!(is_blake3_hex(&first));
+        assert!(crunch_digest_core::valid_digest(&first));
 
         let mut invalid = facts;
         invalid.toolchain_refs = vec!["z".to_string(), "a".to_string()];

@@ -77,26 +77,14 @@ pub enum Error {
     DuplicateComponent,
     UnboundedInput,
 }
-fn safe_member_ref(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_PATH_BYTES
-        && value.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
-        })
-}
 fn digest(value: &str) -> bool {
-    value.len() == 64
-        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && value.bytes().any(|b| b != b'0')
+    crunch_digest_core::digest(value)
 }
 fn member(plan: &Plan, value: &Member) -> Result<(), Error> {
     if !plan.roles.contains_key(&value.role) {
         return Err(Error::UndeclaredMember);
     }
-    if !safe_member_ref(&value.member) {
+    if !crunch_digest_core::safe_member_ref(&value.member) {
         return Err(Error::PathEscape);
     }
     Ok(())
@@ -121,8 +109,8 @@ fn validate_cohort(plan: &Plan) -> Result<(), Error> {
 }
 /// The plan name and the project version are single path segments.
 fn validate_names(plan: &Plan) -> Result<(), Error> {
-    let is_valid_name = safe_member_ref(&plan.name) && !plan.name.contains('/');
-    let is_valid_version = safe_member_ref(&plan.project_version) && !plan.project_version.contains('/');
+    let is_valid_name = crunch_digest_core::safe_member_ref(&plan.name) && !plan.name.contains('/');
+    let is_valid_version = crunch_digest_core::safe_member_ref(&plan.project_version) && !plan.project_version.contains('/');
     if !is_valid_name || !is_valid_version {
         return Err(Error::InvalidName);
     }
@@ -152,7 +140,7 @@ fn validate_bounds(plan: &Plan) -> Result<(), Error> {
 /// Every declared role carries a content digest, never a version string.
 fn validate_roles(plan: &Plan) -> Result<(), Error> {
     for (name, role) in &plan.roles {
-        if !safe_member_ref(name) || name.contains('/') || !digest(&role.tree_blake3) {
+        if !crunch_digest_core::safe_member_ref(name) || name.contains('/') || !digest(&role.tree_blake3) {
             return Err(Error::InvalidRole);
         }
     }
@@ -185,7 +173,7 @@ fn validate_members(plan: &Plan) -> Result<(), Error> {
         .chain(plan.dependencies_lock.iter())
         .chain(core::iter::once(&plan.partition_csv))
     {
-        if !safe_member_ref(value) {
+        if !crunch_digest_core::safe_member_ref(value) {
             return Err(Error::PathEscape);
         }
     }
@@ -197,7 +185,7 @@ fn validate_members(plan: &Plan) -> Result<(), Error> {
 fn validate_components(plan: &Plan) -> Result<(), Error> {
     for (index, component) in plan.components.iter().enumerate() {
         member(plan, &component.source)?;
-        if !safe_member_ref(&component.name) || component.name.contains('/') {
+        if !crunch_digest_core::safe_member_ref(&component.name) || component.name.contains('/') {
             return Err(Error::InvalidName);
         }
         if plan.components[..index].iter().any(|other| other.name == component.name) {
@@ -222,7 +210,7 @@ fn validate_ref(plan: &Plan) -> Result<(), Error> {
 }
 
 pub fn validate_member(value: String) -> Result<String, Error> {
-    if safe_member_ref(&value) {
+    if crunch_digest_core::safe_member_ref(&value) {
         Ok(value)
     } else {
         Err(Error::PathEscape)

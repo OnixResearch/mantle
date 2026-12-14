@@ -121,8 +121,8 @@ fn validate_bundle(
             "promoted aliases never authorize a dev restore",
         ));
     }
-    if !is_lower_hex_digest(&reference.bundle_digest_blake3)
-        || !is_lower_hex_digest(&reference.recomputed_digest_blake3)
+    if !crunch_digest_core::valid_digest(&reference.bundle_digest_blake3)
+        || !crunch_digest_core::valid_digest(&reference.recomputed_digest_blake3)
     {
         blockers.push(ResumeBlocker::new(
             "resume-malformed-digest",
@@ -143,7 +143,7 @@ fn validate_bundle(
         blockers.push(ResumeBlocker::new("resume-output-limit", stage_id, "bundle exceeds the required-output bound"));
     }
     for output in &reference.required_outputs {
-        if output.role.is_empty() || !is_lower_hex_digest(&output.digest_blake3) {
+        if output.role.is_empty() || !crunch_digest_core::valid_digest(&output.digest_blake3) {
             blockers.push(ResumeBlocker::new(
                 "resume-partial-outputs",
                 stage_id,
@@ -167,7 +167,7 @@ pub(crate) fn policy_cohort_digest(policies: &DevCachePolicies) -> String {
     const POLICY_COHORT_CONTEXT: &str = "mantle-source-built-fixed-point-resume-policy-v1";
     let mut hasher = blake3::Hasher::new_derive_key(POLICY_COHORT_CONTEXT);
     for digest in policies.ordered_digests() {
-        debug_assert!(is_lower_hex_digest(digest));
+        debug_assert!(crunch_digest_core::valid_digest(digest));
         hasher.update(digest.as_bytes());
         hasher.update(b"\n");
     }
@@ -248,10 +248,6 @@ pub(crate) fn plan_stage_resume(
         executed_stages,
         blockers,
     }
-}
-
-fn is_lower_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]

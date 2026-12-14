@@ -29,6 +29,7 @@ const MAX_BINARY_IDENTITY_CHARS: usize = 256;
 const MAX_ROOT_DRV_PATH_CHARS: usize = 4_096;
 const MAX_DRV_DIR_ENTRY_COUNT: u32 = 65_536;
 const MAX_DRV_DIR_TOTAL_BYTES: u64 = 1_073_741_824;
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 
 const ERROR_UNKNOWN_BACKEND: &str = "unknown-backend";
@@ -259,10 +260,6 @@ pub(crate) struct BackendRegistration {
     pub(crate) supported_systems: BTreeSet<String>,
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn validate_common_chars(field: &str, value: &str, max_chars: usize) -> Result<(), ProducerError> {
     if value.is_empty() {
         return Err(ProducerError::new(ProducerErrorClass::InvalidRequest, format!("{field} must not be empty")));
@@ -376,7 +373,7 @@ pub(crate) fn select_backend(
     }
     match requested {
         ProducerBackendKind::Fix => {
-            if !is_blake3_hex(&entry.binary_identity) {
+            if !crunch_digest_core::valid_digest(&entry.binary_identity) {
                 return Err(ProducerError::new(
                     ProducerErrorClass::HashDomainMismatch,
                     "fix backend binary identity must be a BLAKE3 hex digest",

@@ -636,7 +636,7 @@ fn merge_observation(
             "the package graph has no nodes",
         ));
     }
-    if exceeds_u32_limit(observation.nodes.len(), manifest.limits.max_graph_nodes) {
+    if crunch_digest_core::exceeds_u32_limit(observation.nodes.len(), manifest.limits.max_graph_nodes) {
         package_blockers.push(CatalogBlocker::new(
             "package-graph-node-limit-exceeded",
             &selector.name,
@@ -849,14 +849,14 @@ fn validate_merged_limits(
     sources: &[MergedSourceRequirement],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if exceeds_u32_limit(nodes.len(), manifest.limits.max_graph_nodes) {
+    if crunch_digest_core::exceeds_u32_limit(nodes.len(), manifest.limits.max_graph_nodes) {
         diagnostics.push(Diagnostic::new(
             "catalog-graph-node-limit-exceeded",
             "shared_nodes",
             "the merged graph exceeds the named node limit",
         ));
     }
-    if exceeds_u32_limit(sources.len(), manifest.limits.max_source_requirements) {
+    if crunch_digest_core::exceeds_u32_limit(sources.len(), manifest.limits.max_source_requirements) {
         diagnostics.push(Diagnostic::new(
             "source-requirement-limit-exceeded",
             "source_requirements",
@@ -1188,13 +1188,6 @@ fn require_digest(value: &str, path: &str) -> Result<(), CoreFailure> {
 
 fn is_digest(value: &str) -> bool {
     value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn exceeds_u32_limit(observed_items: usize, limit_items: u32) -> bool {
-    match u32::try_from(observed_items) {
-        Ok(observed_items_u32) => observed_items_u32 > limit_items,
-        Err(_) => true,
-    }
 }
 
 fn required_producer_roles() -> BTreeSet<&'static str> {

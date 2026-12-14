@@ -131,18 +131,6 @@ fn output_class(request: &ConcreteBuildRequest) -> &'static str {
     }
 }
 
-/// One canonical filter segment. This mirrors the filter language's literal
-/// vocabulary (store-name-safe ASCII, no `.`/`..`, no leading `:`); the tests
-/// assert agreement with the core parser. A value outside it is rejected, never
-/// escaped or truncated, so a job whose identity cannot be expressed to the
-/// filters cannot be granted by pattern.
-fn is_filter_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+._?=-".contains(&byte))
-}
-
 /// Filter-visible target, always of one of two FIXED shapes:
 /// `/job/<request_id>/attempt/<production job_id>/class/<kind>/outputs/<output_set_id>` when a
 /// coordinator attempt exists (the only shape the production receiver reaches,
@@ -160,7 +148,7 @@ fn job_target(request: &ConcreteBuildRequest) -> Result<String, Error> {
     segments.push(output_class(request));
     segments.push("outputs");
     segments.push(set_id.as_str());
-    if !segments.iter().all(|segment| is_filter_segment(segment)) {
+    if !segments.iter().all(|segment| crunch_digest_core::literal_segment_is_valid(segment)) {
         return Err(Error);
     }
     let target = format!("/{}", segments.join("/"));

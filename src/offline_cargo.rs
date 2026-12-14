@@ -511,7 +511,7 @@ struct ValidationField<'a> {
 }
 
 fn validate_name(field: ValidationField<'_>, blockers: &mut Vec<RustOfflineCargoBlocker>) {
-    if is_valid_derivation_name(field.value) {
+    if crunch_digest_core::is_valid_derivation_name(field.value) {
         return;
     }
     blockers.push(blocker(
@@ -674,17 +674,8 @@ fn validate_source_digest(source: &RustOfflineCargoSource, blockers: &mut Vec<Ru
     ));
 }
 
-fn is_valid_derivation_name(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_NAME_BYTES {
-        return false;
-    }
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'_' | b'?' | b'=' | b'-'))
-}
-
 pub fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::valid_digest(value)
 }
 
 fn blocker(class: &str, message: impl AsRef<str>) -> RustOfflineCargoBlocker {

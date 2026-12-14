@@ -50,6 +50,7 @@ const FETCH_PROFILE: &str = "mantle-bounded-fetch-v1";
 const STORE_PROFILE: &str = "mantle-store-admission-v1";
 const SANDBOX_CLASSIFICATION: &str = "approved-compatibility-capability";
 const SUBSTITUTION_CLASSIFICATION: &str = "cache-hint-policy-data-store-admission-required";
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 /// One `sandbox-capability-declared` diagnostic can be emitted per declared node capability, so a
 /// maximum-size admitted graph (node bound times the per-node capability bound) must fit.
@@ -593,7 +594,7 @@ fn validate_plan_identity(plan: &ForeignExecutablePlan) -> Result<(), ImportDiag
     if plan.plan_identity.domain != PLAN_DIGEST_DOMAIN
         || plan.plan_identity.algorithm != BLAKE3_ALGORITHM
         || plan.plan_identity.role != PLAN_IDENTITY_ROLE
-        || !is_blake3_hex(&plan.plan_identity.value)
+        || !crunch_digest_core::valid_digest(&plan.plan_identity.value)
     {
         return Err(plan_diagnostic(
             "foreign-plan-identity-domain-mismatch",
@@ -616,7 +617,7 @@ fn validate_plan_identity(plan: &ForeignExecutablePlan) -> Result<(), ImportDiag
         &plan.accepted_import.translated_graph_digest_blake3,
         &plan.accepted_import.package_index_digest_blake3,
     ] {
-        if !is_blake3_hex(value) {
+        if !crunch_digest_core::valid_digest(value) {
             return Err(plan_diagnostic(
                 "foreign-plan-import-identity-invalid",
                 None,
@@ -631,8 +632,8 @@ fn validate_plan_profiles(plan: &ForeignExecutablePlan) -> Result<(), ImportDiag
     if plan.execution_profiles.scheduler != SCHEDULER_PROFILE
         || plan.execution_profiles.fetch != FETCH_PROFILE
         || plan.execution_profiles.store_admission != STORE_PROFILE
-        || !is_blake3_hex(&plan.execution_profiles.fetch_cache_policy_digest_blake3)
-        || !is_blake3_hex(&plan.execution_profiles.sandbox_policy_digest_blake3)
+        || !crunch_digest_core::valid_digest(&plan.execution_profiles.fetch_cache_policy_digest_blake3)
+        || !crunch_digest_core::valid_digest(&plan.execution_profiles.sandbox_policy_digest_blake3)
     {
         return Err(plan_diagnostic(
             "foreign-plan-profile-invalid",
@@ -882,7 +883,7 @@ fn decode_blake3(value: &str, node_id: &str) -> Result<[u8; BLAKE3_BYTES], Impor
 
 fn validate_unit_identity(plan: &ForeignExecutablePlan, unit: &ExecutableNativeUnit) -> Result<(), ImportDiagnostic> {
     if unit.execution_profile_id.is_empty()
-        || !is_blake3_hex(&unit.execution_profile_digest_blake3)
+        || !crunch_digest_core::valid_digest(&unit.execution_profile_digest_blake3)
         || unit.environment.get(EXECUTION_PROFILE_BINDING_ENV) != Some(&unit.execution_profile_digest_blake3)
     {
         return Err(plan_diagnostic(
@@ -1096,7 +1097,7 @@ fn classify_plan_store_prefix(value: &str, prefix: &str, start: usize) -> PlanSt
     }
     let name_len = value[name_start..]
         .char_indices()
-        .take_while(|(_, character)| is_plan_store_name_character(*character))
+        .take_while(|(_, character)| crunch_digest_core::is_plan_store_name_character(*character))
         .last()
         .map(|(position, character)| position + character.len_utf8())
         .unwrap_or(0);
@@ -1118,10 +1119,6 @@ fn next_plan_store_object<'a>(value: &str, cursor: usize, source_prefixes: &'a [
             value[cursor..].find(&marker).map(|relative| (cursor + relative, *prefix))
         })
         .min_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.len().cmp(&left.1.len())))
-}
-
-fn is_plan_store_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.' | '_' | '?' | '=')
 }
 
 fn validate_plan_roots(plan: &ForeignExecutablePlan) -> Result<(), ImportDiagnostic> {
@@ -1154,7 +1151,7 @@ fn validate_plan_sources(plan: &ForeignExecutablePlan) -> Result<(), ImportDiagn
     for source in &plan.source_requirements {
         if !payload_ids.insert(source.payload_id.as_str())
             || plan.exact_path_maps.sources.get(&source.foreign_path) != Some(&source.target_path)
-            || !is_blake3_hex(&source.descriptor_digest)
+            || !crunch_digest_core::valid_digest(&source.descriptor_digest)
         {
             return Err(plan_diagnostic(
                 "foreign-plan-source-requirement-invalid",
@@ -1261,10 +1258,6 @@ fn canonical_blake3<T: Serialize>(value: &T, artifact: &str) -> Result<String, I
     })
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn plan_diagnostic(class: &str, node_id: Option<&str>, message: &str) -> ImportDiagnostic {
     ImportDiagnostic {
         class: class.to_string(),
@@ -1315,11 +1308,11 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first_receipt, second_receipt);
         assert_eq!(first.schema, EXECUTABLE_PLAN_SCHEMA);
-        assert!(is_blake3_hex(&first.plan_identity.value));
+        assert!(crunch_digest_core::valid_digest(&first.plan_identity.value));
         assert_eq!(first.selected_roots.len(), graph.root_derivation_ids.len());
         assert_eq!(first.native_units.len(), first.exact_path_maps.derivations.len());
         assert!(first.native_units.iter().all(|unit| !unit.execution_profile_id.is_empty()));
-        assert!(first.native_units.iter().all(|unit| is_blake3_hex(&unit.execution_profile_digest_blake3)));
+        assert!(first.native_units.iter().all(|unit| crunch_digest_core::valid_digest(&unit.execution_profile_digest_blake3)));
         assert!(first.forbidden_process_invocations.is_empty());
         validate_foreign_executable_plan(&first).expect("emitted plan must validate");
     }

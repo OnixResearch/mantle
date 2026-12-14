@@ -161,8 +161,8 @@ fn validate_source_lock(source: &NixpkgsSourceLock, diagnostics: &mut Vec<Diagno
     require_text(&source.reference, "source.reference", diagnostics);
     require_text(&source.revision, "source.revision", diagnostics);
     require_hex(&source.lock_digest_blake3, BLAKE3_HEX_LENGTH, "source.lock_digest_blake3", diagnostics);
-    if !is_lower_hex_length(&source.revision, GIT_REVISION_HEX_LENGTH)
-        && !is_lower_hex_length(&source.revision, BLAKE3_HEX_LENGTH)
+    if !crunch_digest_core::is_lower_hex(&source.revision, GIT_REVISION_HEX_LENGTH)
+        && !crunch_digest_core::is_lower_hex(&source.revision, BLAKE3_HEX_LENGTH)
     {
         diagnostics.push(Diagnostic::new(
             "floating-source-lock",
@@ -214,8 +214,8 @@ fn validate_selectors(manifest: &MantlepkgsManifest, diagnostics: &mut Vec<Diagn
             "the manifest must select at least one package",
         ));
     }
-    if exceeds_u32_limit(manifest.selectors.len(), manifest.limits.max_selectors)
-        || exceeds_u32_limit(manifest.selectors.len(), MAX_MANIFEST_SELECTORS)
+    if crunch_digest_core::exceeds_u32_limit(manifest.selectors.len(), manifest.limits.max_selectors)
+        || crunch_digest_core::exceeds_u32_limit(manifest.selectors.len(), MAX_MANIFEST_SELECTORS)
     {
         diagnostics.push(Diagnostic::new(
             "selector-limit-exceeded",
@@ -438,23 +438,12 @@ fn require_text(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
 }
 
 fn require_hex(value: &str, length: usize, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if !is_lower_hex_length(value, length) {
+    if !crunch_digest_core::is_lower_hex(value, length) {
         diagnostics.push(Diagnostic::new(
             "invalid-blake3-digest",
             path,
             "the digest must be lowercase hexadecimal with the required length",
         ));
-    }
-}
-
-fn is_lower_hex_length(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn exceeds_u32_limit(observed_items: usize, limit_items: u32) -> bool {
-    match u32::try_from(observed_items) {
-        Ok(observed_items_u32) => observed_items_u32 > limit_items,
-        Err(_) => true,
     }
 }
 

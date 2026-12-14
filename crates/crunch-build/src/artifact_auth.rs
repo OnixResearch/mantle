@@ -912,7 +912,7 @@ fn currentness_ref(digest_hex: &str) -> Result<String, MantleArtifactAuthShellEr
 }
 
 fn valid_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::valid_digest(value)
 }
 
 struct CarrierIdentityInput<'a> {

@@ -743,5 +743,5 @@ fn require_digest(value: &str) -> Result<(), BundleError> {
     Ok(())
 }
 fn is_hex(value: &str, bytes: usize) -> bool {
-    value.len() == bytes && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crunch_digest_core::is_lower_hex(value, bytes)
 }

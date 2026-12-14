@@ -45,7 +45,7 @@ fn build_activation_env(
     output_path: &str,
 ) -> Result<(BTreeMap<String, String>, Vec<ShellWarning>), ShellError> {
     let mut env = BTreeMap::new();
-    let mut warnings = Vec::with_capacity(usize_limit_from_u32(MAX_WARNINGS));
+    let mut warnings = Vec::with_capacity(crunch_digest_core::usize_limit_from_u32(MAX_WARNINGS));
 
     assert!(output_path.starts_with('/'), "output path must be absolute");
     assert!(warnings.is_empty(), "warnings must start empty");
@@ -114,7 +114,7 @@ fn is_protected(key: &str) -> bool {
 
 fn checked_insert_env(env: &mut BTreeMap<String, String>, key: String, value: String) -> Result<(), ShellError> {
     let is_new_key = !env.contains_key(&key);
-    if is_new_key && env.len() >= usize_limit_from_u32(MAX_ENV_VARS) {
+    if is_new_key && env.len() >= crunch_digest_core::usize_limit_from_u32(MAX_ENV_VARS) {
         return Err(ShellError::TooManyEnvVars {
             count: count_with_overflow_marker(env.len().saturating_add(1), MAX_ENV_VARS),
             limit: MAX_ENV_VARS,
@@ -125,18 +125,11 @@ fn checked_insert_env(env: &mut BTreeMap<String, String>, key: String, value: St
 }
 
 fn warning_slot_available(current_warning_count: usize) -> bool {
-    current_warning_count < usize_limit_from_u32(MAX_WARNINGS)
+    current_warning_count < crunch_digest_core::usize_limit_from_u32(MAX_WARNINGS)
 }
 
 fn entries_are_non_empty(entries: &[String]) -> bool {
     entries.iter().all(|entry| !entry.is_empty())
-}
-
-fn usize_limit_from_u32(limit: u32) -> usize {
-    match usize::try_from(limit) {
-        Ok(limit_usize) => limit_usize,
-        Err(_) => usize::MAX,
-    }
 }
 
 #[cfg(test)]

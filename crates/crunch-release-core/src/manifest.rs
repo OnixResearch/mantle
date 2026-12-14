@@ -1306,7 +1306,7 @@ fn absent_function_address_verification(
 }
 
 fn stack_provenance_mode_is_supported(mode: &str) -> bool {
-    mode == STACK_PROVENANCE_MODE_OPTIONAL || mode == STACK_PROVENANCE_MODE_REQUIRED
+    crunch_digest_core::content_bound_requirement_mode_is_supported_borrowed(mode)
 }
 
 fn function_address_mode_is_supported(mode: &str) -> bool {

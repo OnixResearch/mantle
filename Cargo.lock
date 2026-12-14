@@ -1681,6 +1681,7 @@ version = "0.1.0"
 dependencies = [
  "artifact-auth-core",
  "blake3",
+ "crunch-digest-core",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -1716,6 +1717,7 @@ dependencies = [
 name = "crunch-android-core"
 version = "0.1.0"
 dependencies = [
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -1725,6 +1727,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "crunch-attestation-core",
+ "crunch-digest-core",
  "data-encoding",
  "ed25519-dalek",
  "pretty_assertions",
@@ -1739,6 +1742,7 @@ name = "crunch-attestation-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "data-encoding",
  "serde",
  "serde_json",
@@ -1767,6 +1771,7 @@ dependencies = [
  "bzip2-rs",
  "crunch-action-result-core",
  "crunch-attestation",
+ "crunch-digest-core",
  "crunch-eval",
  "crunch-glue",
  "crunch-remote-core",
@@ -1823,6 +1828,7 @@ dependencies = [
 name = "crunch-cmake-core"
 version = "0.1.0"
 dependencies = [
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -1831,6 +1837,7 @@ name = "crunch-composition-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -1863,6 +1870,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crunch-digest-core"
+version = "0.1.0"
+
+[[package]]
 name = "crunch-esp-idf"
 version = "0.1.0"
 dependencies = [
@@ -1877,6 +1888,7 @@ dependencies = [
 name = "crunch-esp-idf-core"
 version = "0.1.0"
 dependencies = [
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -1889,6 +1901,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "crunch-digest-core",
  "crunch-glue",
  "crunch-source-core",
  "nickel-lang",
@@ -1904,6 +1917,7 @@ name = "crunch-eval-budget-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -1931,6 +1945,7 @@ name = "crunch-fpga-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
  "serde_json",
 ]
@@ -1976,6 +1991,7 @@ name = "crunch-gpu-core"
 version = "0.1.0"
 dependencies = [
  "crunch-cmake-core",
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -2018,6 +2034,7 @@ name = "crunch-kernelscript-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
  "serde_json",
 ]
@@ -2036,6 +2053,7 @@ dependencies = [
 name = "crunch-model-conversion-core"
 version = "0.1.0"
 dependencies = [
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -2198,6 +2216,7 @@ dependencies = [
  "artifact-auth-ed25519",
  "blake3",
  "bounded-tree-core",
+ "crunch-digest-core",
  "crunch-source-core",
  "ed25519-dalek",
  "pretty_assertions",
@@ -2218,6 +2237,7 @@ name = "crunch-remote-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "proptest",
  "serde",
  "serde_json",
@@ -2238,6 +2258,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "crunch-action-result-core",
+ "crunch-digest-core",
  "crunch-rust-cache-core",
  "crunch-store",
  "data-encoding",
@@ -2267,6 +2288,7 @@ version = "0.1.0"
 dependencies = [
  "bao-tree",
  "blake3",
+ "crunch-digest-core",
  "data-encoding",
  "ed25519-dalek",
  "pretty_assertions",
@@ -2295,6 +2317,9 @@ dependencies = [
 [[package]]
 name = "crunch-service-readiness-core"
 version = "0.1.0"
+dependencies = [
+ "crunch-digest-core",
+]
 
 [[package]]
 name = "crunch-shell"
@@ -2310,6 +2335,7 @@ dependencies = [
 name = "crunch-shell-core"
 version = "0.1.0"
 dependencies = [
+ "crunch-digest-core",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -2341,6 +2367,7 @@ name = "crunch-spacewasm-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
  "serde_json",
 ]
@@ -2358,6 +2385,7 @@ dependencies = [
  "crunch-attestation",
  "crunch-composition-core",
  "crunch-delta",
+ "crunch-digest-core",
  "crunch-gc-core",
  "crunch-nar",
  "crunch-overlay-core",
@@ -2421,6 +2449,7 @@ name = "crunch-test-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "crunch-spacewasm-core",
  "serde",
  "serde_json",
@@ -2440,6 +2469,7 @@ name = "crunch-verification-bridge-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
  "serde_json",
 ]
@@ -2463,6 +2493,7 @@ name = "crunch-wasm-component-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
  "serde_json",
 ]
@@ -2489,6 +2520,7 @@ name = "crunch-zephyr-core"
 version = "0.1.0"
 dependencies = [
  "crunch-cmake-core",
+ "crunch-digest-core",
  "serde",
 ]
 
@@ -5892,6 +5924,7 @@ dependencies = [
  "crunch-build",
  "crunch-composition-core",
  "crunch-delta",
+ "crunch-digest-core",
  "crunch-eval",
  "crunch-eval-budget-core",
  "crunch-evaluation-stream-core",
@@ -5971,6 +6004,7 @@ dependencies = [
 name = "mantle-application-contract"
 version = "0.1.0"
 dependencies = [
+ "crunch-digest-core",
  "mantle-rust-plan-core",
  "serde",
 ]
@@ -5989,6 +6023,7 @@ name = "mantle-cargo-build-bundle-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "mantle-rust-plan-core",
  "serde",
  "serde_json",
@@ -6067,6 +6102,7 @@ name = "mantle-rust-plan-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "serde",
  "serde_json",
 ]
@@ -6091,6 +6127,7 @@ name = "mantlepkgs-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crunch-digest-core",
  "pretty_assertions",
  "serde",
  "serde_json",

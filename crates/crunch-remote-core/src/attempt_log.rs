@@ -665,7 +665,7 @@ pub fn check_anchor(
 }
 
 pub fn digest_is_valid(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    crunch_digest_core::valid_digest(value)
 }
 
 pub fn dropped_usage(

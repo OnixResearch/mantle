@@ -138,9 +138,7 @@ pub enum PlanRejection {
 }
 
 fn valid_record_blake3(value: &str) -> bool {
-    value.len() == 64
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        && value.bytes().any(|byte| byte != b'0')
+    crunch_digest_core::digest(value)
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -209,10 +207,7 @@ fn is_store_root_part(part: &str) -> bool {
 }
 
 fn safe_store_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+._?=-".contains(&byte))
+    crunch_digest_core::literal_segment_is_valid(part)
 }
 
 fn all_safe_members(members: &[String]) -> bool {
@@ -729,16 +724,7 @@ pub mod reviewed {
     }
 
     fn safe_member(value: &str) -> bool {
-        !value.is_empty()
-            && value.len() <= MAX_PATH_BYTES
-            && value.split('/').all(|part| {
-                !part.is_empty()
-                    && part != "."
-                    && part != ".."
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
-            })
+        crunch_digest_core::safe_member_ref(value)
     }
 
     fn identity_bound(identity: &SourceIdentity, component: &str) -> bool {

@@ -110,7 +110,7 @@ impl CcRecord {
 }
 
 pub fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crunch_digest_core::valid_digest(value)
 }
 
 impl RustCache {

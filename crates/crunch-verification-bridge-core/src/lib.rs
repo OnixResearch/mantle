@@ -189,9 +189,7 @@ fn validate_packaging_identities(inputs: &PackagingInputs) -> Result<(), BridgeE
 
 /// True when one packaging identity is a canonical `b3:` digest.
 fn is_canonical_digest(packaging_identity: &str) -> bool {
-    packaging_identity.strip_prefix("b3:").is_some_and(|hex| {
-        hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+    crunch_digest_core::is_canonical_digest(packaging_identity)
 }
 
 /// Materials must be bounded in count and in aggregate byte size, and unique.

@@ -8,6 +8,7 @@ license.workspace = true
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [dependencies]
+crunch-digest-core = { path = "../crunch-digest-core" }
 bao-tree = { version = "0.16.1", default-features = false }
 blake3 = "=1.8.5"
 data-encoding = "2.6"

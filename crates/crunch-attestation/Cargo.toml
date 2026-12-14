@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crunch-digest-core = { path = "../crunch-digest-core" }
 crunch-attestation-core = { path = "../crunch-attestation-core" }
 blake3 = "=1.8.5"
 data-encoding = "2.6"

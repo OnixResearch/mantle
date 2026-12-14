@@ -424,7 +424,7 @@ fn diagnostic(code: &str, message: impl AsRef<str>) -> NixFreeDemoDiagnostic {
 }
 
 pub(crate) fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    crunch_digest_core::valid_digest(value)
 }
 
 #[cfg(test)]

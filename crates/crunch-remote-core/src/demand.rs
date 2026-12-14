@@ -161,7 +161,7 @@ impl Requirement {
         let has_valid_cpu = self.cpu_units != 0 && self.cpu_units <= MAX_RESOURCE_COUNT;
         let has_valid_memory = self.memory_bytes <= MAX_RESOURCE_BYTES;
         let has_valid_scratch = self.scratch_bytes <= MAX_RESOURCE_BYTES;
-        let has_valid_placement = is_digest(&self.placement_key_blake3);
+        let has_valid_placement = crunch_digest_core::valid_digest(&self.placement_key_blake3);
         let is_valid = has_valid_cpu && has_valid_memory && has_valid_scratch && has_valid_placement;
         if !is_valid {
             return Err(DemandError::InvalidRequirement);
@@ -218,10 +218,6 @@ fn validate_named(values: &[NamedQuantity]) -> Result<(), DemandError> {
     Ok(())
 }
 
-fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 /// Identity inputs for one worker demand requirement.
 struct RequirementIdentity<'a> {
     job: &'a str,
@@ -252,7 +248,7 @@ fn requirement_identity(input: RequirementIdentity<'_>) -> String {
     }
     let identity = hash.finalize().to_hex().to_string();
     debug_assert_eq!(identity.len(), 64);
-    debug_assert!(is_digest(&identity));
+    debug_assert!(crunch_digest_core::valid_digest(&identity));
     identity
 }
 

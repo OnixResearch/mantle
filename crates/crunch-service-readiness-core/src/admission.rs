@@ -315,7 +315,7 @@ fn validate_completion<'a>(
     let Some(requirements) = component.stage_requirements else {
         return Err(ReadinessError::new(ErrorCode::MissingStageRequirements, Some(component.id), None));
     };
-    if !valid_digest(facts.stage_evidence_digest_blake3) || !valid_digest(facts.output_digest_blake3) {
+    if !crunch_digest_core::valid_digest(facts.stage_evidence_digest_blake3) || !crunch_digest_core::valid_digest(facts.output_digest_blake3) {
         return Err(ReadinessError::new(ErrorCode::InvalidProofDigest, Some(component.id), None));
     }
     if !facts.execution_verified {
@@ -339,10 +339,6 @@ fn valid_label(value: &str) -> bool {
         return false;
     }
     bytes[1..].iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-}
-
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn builtin(value: &str) -> bool {
