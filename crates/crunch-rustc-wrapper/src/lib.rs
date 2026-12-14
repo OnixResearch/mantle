@@ -725,10 +725,122 @@ fn execute_admitted_request(
     if let Some(response) = try_local_cache(context, request, manifest, stage_root)? {
         return Ok(response);
     }
+    if let Some(response) = try_abi_cutoff_local_cache(context, request, manifest, stage_root)? {
+        return Ok(response);
+    }
     if let Some(response) = try_shared_cache(context, request, manifest, stage_root)? {
         return Ok(response);
     }
     compile_and_publish(context, request, manifest, stage_root)
+}
+
+fn abi_cutoff_context_for_request<'a>(
+    context: &'a DaemonContext,
+    request: &'a WrapperRequest,
+    manifest: &'a WrapperInvocationManifest,
+) -> early_cutoff::AbiCutoffActionContext<'a> {
+    early_cutoff::AbiCutoffActionContext {
+        policy_id: &manifest.input.policy_id,
+        real_compiler_path: &manifest.input.real_compiler_path,
+        working_directory: Path::new(&request.input.working_directory),
+        arguments: &request.input.arguments,
+        admitted_environment: &request.input.admitted_environment,
+        declared_inputs: &manifest.input.declared_inputs,
+        output_contracts: &manifest.input.output_contracts,
+        effects: &manifest.input.effects,
+        limits: &manifest.input.limits,
+        action: &manifest.input.action,
+        max_artifact_bytes: context.local_policy.max_tree_bytes,
+    }
+}
+
+fn try_abi_cutoff_local_cache(
+    context: &DaemonContext,
+    request: &WrapperRequest,
+    manifest: &WrapperInvocationManifest,
+    stage_root: &Path,
+) -> Result<Option<WrapperResponse>, Error> {
+    if !context.local_policy.reads_enabled {
+        return Ok(None);
+    }
+    let abi_ctx = abi_cutoff_context_for_request(context, request, manifest);
+    let Some(hit) = early_cutoff::lookup_verified_abi_cutoff_hit(&context.cache, context.cache.state_dir(), &abi_ctx)
+    else {
+        return Ok(None);
+    };
+    let outcome = match context.cache.restore_blocking(&hit.published_action, stage_root, &context.local_policy) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            remove_tree_if_exists(stage_root)?;
+            if let Some(reason) = casita_payload_integrity_code(&error) {
+                let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+                    class: WrapperBypassClass::ProtocolFailure,
+                    observed_compiler_status: 0,
+                    compiler_executed: false,
+                    reason,
+                })?;
+                return Ok(Some(response));
+            }
+            return Ok(None);
+        }
+    };
+    if outcome.disposition != crunch_rust_cache::CACHE_DISPOSITION_HIT || outcome.selected_result_ref.is_none() {
+        remove_tree_if_exists(stage_root)?;
+        return Ok(None);
+    }
+    let verified = match verify_staged_outputs(stage_root, &manifest.input.output_contracts, &manifest.input.limits) {
+        Ok(verified) => verified,
+        Err(_error) => {
+            remove_tree_if_exists(stage_root)?;
+            return Ok(None);
+        }
+    };
+    let staged_output_paths = manifest
+        .input
+        .output_contracts
+        .iter()
+        .map(|contract| stage_root.join(&contract.staged_relative_path))
+        .collect::<Vec<_>>();
+    if early_cutoff::record_abi_cutoff_reuse_hit(
+        &context.cache,
+        &early_cutoff::RecordAbiCutoffHitInput {
+            action_ref: &manifest.input.action.action_ref,
+            rustc_version_digest_hex: &manifest.input.action.input.compiler_version_digest_blake3,
+            stage_root,
+            staged_output_paths: &staged_output_paths,
+            sidecar_root: &context.receipt_dir,
+            max_artifact_bytes: context.local_policy.max_tree_bytes,
+            write_frontier: context.local_policy.writes_enabled,
+        },
+        &hit,
+    )
+    .is_err()
+    {
+        remove_tree_if_exists(stage_root)?;
+        return Ok(None);
+    }
+    if commit_staged_outputs(stage_root, &manifest.input.output_contracts).is_err() {
+        let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+            class: WrapperBypassClass::ProtocolFailure,
+            observed_compiler_status: 0,
+            compiler_executed: false,
+            reason: "cache-output-publication-failed",
+        })?;
+        return Ok(Some(response));
+    }
+    let response = completed_response(context, request, manifest, CompletionInput {
+        disposition: WrapperDisposition::LocalHit,
+        result_ref: outcome.selected_result_ref,
+        compiler_status: 0,
+        compiler_executed: false,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        verified,
+        reason: early_cutoff::LOCAL_CACHE_ABI_EARLY_CUTOFF_HIT_REASON,
+    })?;
+    assert!(context.local_policy.reads_enabled);
+    assert_eq!(response.request_ref, request.request_ref);
+    Ok(Some(response))
 }
 
 fn try_local_cache(
@@ -1124,18 +1236,22 @@ fn record_publish_early_cutoff(
         .iter()
         .map(|contract| stage_root.join(&contract.staged_relative_path))
         .collect::<Vec<_>>();
-    early_cutoff::record_published_compile_early_cutoff(&context.cache, &early_cutoff::PublishEarlyCutoffInput {
-        action_ref: &manifest.input.action.action_ref,
-        rustc_version_digest_hex: &manifest.input.action.input.compiler_version_digest_blake3,
-        fallback_crate_name: &manifest.input.action.input.crate_name,
-        fallback_target_triple: &manifest.input.action.input.target_triple,
-        working_directory: Path::new(&request.input.working_directory),
-        arguments: &request.input.arguments,
-        stage_root,
-        staged_output_paths: &staged_output_paths,
-        sidecar_root: &context.receipt_dir,
-        max_artifact_bytes: context.local_policy.max_tree_bytes,
-    })
+    let report =
+        early_cutoff::record_published_compile_early_cutoff(&context.cache, &early_cutoff::PublishEarlyCutoffInput {
+            action_ref: &manifest.input.action.action_ref,
+            rustc_version_digest_hex: &manifest.input.action.input.compiler_version_digest_blake3,
+            fallback_crate_name: &manifest.input.action.input.crate_name,
+            fallback_target_triple: &manifest.input.action.input.target_triple,
+            working_directory: Path::new(&request.input.working_directory),
+            arguments: &request.input.arguments,
+            stage_root,
+            staged_output_paths: &staged_output_paths,
+            sidecar_root: &context.receipt_dir,
+            max_artifact_bytes: context.local_policy.max_tree_bytes,
+        })?;
+    let abi_ctx = abi_cutoff_context_for_request(context, request, manifest);
+    let _index_path = early_cutoff::record_abi_cutoff_index_for_published_compile(context.cache.state_dir(), &abi_ctx)?;
+    Ok(report)
 }
 
 fn completed_response(
@@ -4046,6 +4162,758 @@ mod tests {
         let reused = handle_request(&context, &request).unwrap();
         assert_eq!(reused.disposition, WrapperDisposition::LocalHit);
         assert!(app_rmeta.is_file());
+    }
+
+    struct EarlyCutoffDaemonHarness {
+        root: tempfile::TempDir,
+        rustc_bin: PathBuf,
+        rustc_sysroot: PathBuf,
+        rustc_path: PathBuf,
+        compiler_digest: String,
+        sandbox_digest: String,
+        counter_path: PathBuf,
+        policy: WrapperDaemonPolicy,
+        options: DaemonOptions,
+        context: DaemonContext,
+        manifest_seq: u32,
+    }
+
+    struct DownstreamBuildSpec<'a> {
+        crate_name: &'a str,
+        crate_type: &'a str,
+        target_kind: &'a str,
+        emit: &'a str,
+        extra_args: &'a [&'a str],
+        src_path: &'a Path,
+        dep_extern_path: &'a Path,
+        out_dir: &'a Path,
+        output_filename: &'a str,
+        executable: bool,
+    }
+
+    impl EarlyCutoffDaemonHarness {
+        const ARTIFACT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+        const STREAM_LIMIT_BYTES: u64 = 65_536;
+        const ELAPSED_LIMIT_MILLIS: u64 = 30_000;
+
+        fn new(policy_id: &str) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let rustc_bin = find_test_executable("rustc");
+            let rustc_sysroot = rustc_bin.parent().unwrap().parent().unwrap().to_path_buf();
+            let rustc_path = fs::canonicalize(&rustc_bin).unwrap();
+            let counter_path = root.path().join("rustc-invocations.log");
+
+            let shim_src = root.path().join("counting_sandbox_shim.rs");
+            let shim_bin = root.path().join("counting-sandbox-shim");
+            let shim_code = format!(
+                concat!(
+                    "use std::fs::OpenOptions;\n",
+                    "use std::io::Write as _;\n",
+                    "fn main() {{\n",
+                    "    let args: Vec<String> = std::env::args().collect();\n",
+                    "    assert_eq!(args[1], \"--\");\n",
+                    "    let mut f = OpenOptions::new().create(true).append(true).open({:?}).unwrap();\n",
+                    "    f.write_all(b\"1\\n\").unwrap();\n",
+                    "    f.sync_all().unwrap();\n",
+                    "    let status = std::process::Command::new(&args[2]).args(&args[3..]).status().unwrap();\n",
+                    "    std::process::exit(status.code().unwrap_or(1));\n",
+                    "}}\n",
+                ),
+                counter_path.display().to_string(),
+            );
+            fs::write(&shim_src, shim_code).unwrap();
+            let shim_status = Command::new(&rustc_bin)
+                .args(["-o", shim_bin.to_str().unwrap(), shim_src.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(shim_status.success());
+
+            let compiler_digest =
+                hash_file_bounded(&rustc_path, crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES).unwrap();
+            let sandbox_digest =
+                hash_file_bounded(&shim_bin, crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES).unwrap();
+
+            let root_text = root.path().to_str().unwrap().to_string();
+            let rustc_dir_text = rustc_path.parent().unwrap().to_str().unwrap().to_string();
+            let mut readable_roots = vec![root_text.clone(), rustc_dir_text];
+            readable_roots.sort();
+            readable_roots.dedup();
+
+            let limits = crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: Self::ELAPSED_LIMIT_MILLIS,
+                stdout_bytes: Self::STREAM_LIMIT_BYTES,
+                stderr_bytes: Self::STREAM_LIMIT_BYTES,
+                artifact_bytes: Self::ARTIFACT_LIMIT_BYTES,
+            };
+            let effects = crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            };
+            let policy = WrapperDaemonPolicy {
+                schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+                policy_id: policy_id.to_string(),
+                cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::LocalReadWrite,
+                failure_mode: WrapperFailureMode::FailClosed,
+                socket_path: root.path().join("daemon.sock").display().to_string(),
+                allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+                readable_roots,
+                writable_roots: vec![root_text],
+                allowed_environment: vec!["PATH".to_string()],
+                effects,
+                limits,
+                max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+                max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+                max_concurrency: 1,
+                sandbox_program: shim_bin.display().to_string(),
+                sandbox_program_blake3: sandbox_digest.clone(),
+                result_sources: Vec::new(),
+                shared_trust_policy: None,
+                publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                    enabled: false,
+                    source_id: None,
+                    signer_name: None,
+                    signing_key_path: None,
+                },
+                local_reads_enabled: true,
+                local_writes_enabled: true,
+                shared_reads_enabled: false,
+                shared_writes_enabled: false,
+                redact_environment_values: true,
+            };
+            validate_wrapper_policy(&policy).unwrap();
+
+            let options = DaemonOptions {
+                policy_path: write_policy_fixture(root.path(), &policy),
+                state_dir: root.path().join("state"),
+                backend: crunch_store::StoreBackend::Snix,
+                store_output_dir: root.path().join("store"),
+                receipt_dir: root.path().join("receipts"),
+                run_once: true,
+            };
+            let context = open_daemon_context(&options).unwrap();
+            Self {
+                root,
+                rustc_bin,
+                rustc_sysroot,
+                rustc_path,
+                compiler_digest,
+                sandbox_digest,
+                counter_path,
+                policy,
+                options,
+                context,
+                manifest_seq: 0,
+            }
+        }
+
+        fn compile_upstream_dep(&self, dep_src: &Path, dep_out: &Path, codegen_units: u32) -> (PathBuf, PathBuf) {
+            fs::create_dir_all(dep_out).unwrap();
+            let output = Command::new(&self.rustc_bin)
+                .args([
+                    "--crate-name",
+                    "dep",
+                    "--crate-type",
+                    "rlib",
+                    "--emit=metadata,link",
+                    "-C",
+                    &format!("codegen-units={codegen_units}"),
+                    "--out-dir",
+                    dep_out.to_str().unwrap(),
+                    dep_src.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "upstream dep compile failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let rmeta = dep_out.join("libdep.rmeta");
+            let rlib = dep_out.join("libdep.rlib");
+            assert!(rmeta.is_file());
+            assert!(rlib.is_file());
+            (rmeta, rlib)
+        }
+
+        fn rustc_invocation_count(&self) -> usize {
+            match fs::read_to_string(&self.counter_path) {
+                Ok(text) => text.lines().count(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => panic!("read counter log failed: {error}"),
+            }
+        }
+
+        fn build_request_and_manifest(
+            &mut self,
+            spec: &DownstreamBuildSpec<'_>,
+        ) -> (WrapperInvocationManifest, WrapperRequest) {
+            fs::create_dir_all(spec.out_dir).unwrap();
+            let destination = spec.out_dir.join(spec.output_filename);
+            let mut arguments = vec![
+                "--sysroot".to_string(),
+                self.rustc_sysroot.display().to_string(),
+                "--crate-name".to_string(),
+                spec.crate_name.to_string(),
+                "--crate-type".to_string(),
+                spec.crate_type.to_string(),
+                format!("--emit={}", spec.emit),
+                "--extern".to_string(),
+                format!("dep={}", spec.dep_extern_path.display()),
+                format!("--out-dir={}", spec.out_dir.display()),
+            ];
+            for extra in spec.extra_args {
+                arguments.push((*extra).to_string());
+            }
+            arguments.push(spec.src_path.display().to_string());
+
+            let source_digest = hash_file_bounded(spec.src_path, Self::ARTIFACT_LIMIT_BYTES).unwrap();
+            let dep_digest = hash_file_bounded(spec.dep_extern_path, Self::ARTIFACT_LIMIT_BYTES).unwrap();
+            let admitted_environment =
+                BTreeMap::from([("PATH".to_string(), std::env::var("PATH").unwrap_or_default())]);
+
+            let mut semantic_arguments = vec![
+                crunch_rust_cache_core::RustSemanticArgument {
+                    value: format!("--crate-type={}", spec.crate_type),
+                    contains_absolute_path: false,
+                    absolute_paths_classified: false,
+                },
+                crunch_rust_cache_core::RustSemanticArgument {
+                    value: format!("--emit={}", spec.emit),
+                    contains_absolute_path: false,
+                    absolute_paths_classified: false,
+                },
+            ];
+            for extra in spec.extra_args {
+                semantic_arguments.push(crunch_rust_cache_core::RustSemanticArgument {
+                    value: (*extra).to_string(),
+                    contains_absolute_path: false,
+                    absolute_paths_classified: false,
+                });
+            }
+
+            let action = crunch_rust_cache_core::canonical_rust_action(crunch_rust_cache_core::RustUnitActionInput {
+                unit_id: format!("unit-e2e-{}", spec.crate_name),
+                package_id: format!("{}-0.1.0", spec.crate_name),
+                crate_name: spec.crate_name.to_string(),
+                target_kind: spec.target_kind.to_string(),
+                execution_kind: "target".to_string(),
+                host_triple: early_cutoff::default_host_target_triple().to_string(),
+                target_triple: early_cutoff::default_host_target_triple().to_string(),
+                profile: "test".to_string(),
+                mode: "build".to_string(),
+                features: Vec::new(),
+                source_digest_blake3: source_digest.clone(),
+                compiler_digest_blake3: self.compiler_digest.clone(),
+                compiler_version_digest_blake3: self.compiler_digest.clone(),
+                toolchain_closure_digest_blake3: self.compiler_digest.clone(),
+                execution_platform_digest_blake3: self.compiler_digest.clone(),
+                semantic_arguments,
+                admitted_environment: admitted_environment.clone(),
+                dependency_artifacts: vec![crunch_rust_cache_core::RustArtifactIdentity {
+                    role: "rlib".to_string(),
+                    name: "dep".to_string(),
+                    digest_blake3: dep_digest.clone(),
+                }],
+                host_artifacts: Vec::new(),
+                build_script_facts: Vec::new(),
+                native_link_facts: Vec::new(),
+                compiler_policy_digest_blake3: self.sandbox_digest.clone(),
+            })
+            .unwrap();
+
+            let output_contracts = vec![WrapperOutputContract {
+                staged_relative_path: spec.output_filename.to_string(),
+                destination_path: destination.display().to_string(),
+                kind: WrapperArtifactKind::File,
+                max_bytes: Self::ARTIFACT_LIMIT_BYTES,
+                executable: spec.executable,
+            }];
+
+            self.manifest_seq += 1;
+            let manifest_path = self.root.path().join(format!("manifest-{}.json", self.manifest_seq));
+            let root_text = self.root.path().to_str().unwrap().to_string();
+            let manifest = seal_wrapper_manifest(WrapperInvocationManifestInput {
+                policy_id: self.policy.policy_id.clone(),
+                action,
+                real_compiler_path: self.rustc_path.display().to_string(),
+                arguments_blake3: arguments_identity_blake3(&arguments).unwrap(),
+                environment_blake3: environment_identity_blake3(&admitted_environment).unwrap(),
+                working_directory: root_text.clone(),
+                readable_roots: self.policy.readable_roots.clone(),
+                writable_roots: self.policy.writable_roots.clone(),
+                declared_inputs: vec![
+                    DeclaredInput {
+                        role: "compiler".to_string(),
+                        path: self.rustc_path.display().to_string(),
+                        kind: DeclaredInputKind::File,
+                        digest_blake3: self.compiler_digest.clone(),
+                    },
+                    DeclaredInput {
+                        role: "extern".to_string(),
+                        path: spec.dep_extern_path.display().to_string(),
+                        kind: DeclaredInputKind::File,
+                        digest_blake3: dep_digest,
+                    },
+                    DeclaredInput {
+                        role: "source".to_string(),
+                        path: spec.src_path.display().to_string(),
+                        kind: DeclaredInputKind::File,
+                        digest_blake3: source_digest,
+                    },
+                    DeclaredInput {
+                        role: "sysroot".to_string(),
+                        path: self.rustc_path.display().to_string(),
+                        kind: DeclaredInputKind::File,
+                        digest_blake3: self.compiler_digest.clone(),
+                    },
+                ],
+                output_contracts: output_contracts.clone(),
+                effects: self.policy.effects.clone(),
+                limits: self.policy.limits.clone(),
+            })
+            .unwrap();
+            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+            let request = seal_wrapper_request(WrapperRequestInput {
+                manifest_path: Some(manifest_path.display().to_string()),
+                expected_manifest_ref: Some(manifest.manifest_ref.clone()),
+                real_compiler_path: self.rustc_path.display().to_string(),
+                arguments,
+                admitted_environment,
+                working_directory: root_text,
+                output_contracts,
+            })
+            .unwrap();
+            (manifest, request)
+        }
+
+        fn load_receipt(&self, receipt_ref: &str) -> WrapperReceipt {
+            let digest = receipt_ref.rsplit('/').next().unwrap();
+            let path = self.options.receipt_dir.join(format!("{digest}{RECEIPT_SUFFIX}"));
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        }
+    }
+
+    #[test]
+    fn early_cutoff_skip_compile_hit_reuses_downstream_rlib_with_zero_rustc_invocations() {
+        let mut harness = EarlyCutoffDaemonHarness::new("early-cutoff-skip-compile-v1");
+        let dep_src = harness.root.path().join("dep.rs");
+        let mid_src = harness.root.path().join("mid.rs");
+        let dep_out_v1 = harness.root.path().join("dep-v1");
+        let dep_out_v2 = harness.root.path().join("dep-v2");
+        let mid_out = harness.root.path().join("mid-out");
+
+        // Two modules ensure `-C codegen-units=1` vs `-C codegen-units=4` emits
+        // distinct `.rlib` object archive bytes while real `rustc` produces a
+        // 100% byte-identical `.rmeta` public ABI file.
+        fs::write(
+            &dep_src,
+            concat!(
+                "mod a { pub fn f(x: i32) -> i32 { x.wrapping_mul(3) } }\n",
+                "mod b { pub fn g(x: i32) -> i32 { x.wrapping_add(7) } }\n",
+                "pub fn compute(x: i32) -> i32 { a::f(x) + b::g(x) }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&mid_src, "pub fn mid_compute(x: i32) -> i32 { dep::compute(x) + 1 }\n").unwrap();
+
+        let (dep_rmeta_v1, dep_rlib_v1) = harness.compile_upstream_dep(&dep_src, &dep_out_v1, 1);
+        let (dep_rmeta_v2, dep_rlib_v2) = harness.compile_upstream_dep(&dep_src, &dep_out_v2, 4);
+
+        let rmeta_v1_digest = hash_file_bounded(&dep_rmeta_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap();
+        let rmeta_v2_digest = hash_file_bounded(&dep_rmeta_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap();
+        let rlib_v1_digest = hash_file_bounded(&dep_rlib_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap();
+        let rlib_v2_digest = hash_file_bounded(&dep_rlib_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap();
+        assert_eq!(rmeta_v1_digest, rmeta_v2_digest, "real rustc .rmeta must stay byte-identical across CGU split");
+        assert_ne!(rlib_v1_digest, rlib_v2_digest, "real rustc .rlib body must differ across CGU split");
+
+        // 1. Cold compile downstream `mid` (`--crate-type lib --emit=link`) against dep v1.
+        let (manifest_v1, req_v1) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "mid",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &[],
+            src_path: &mid_src,
+            dep_extern_path: &dep_rlib_v1,
+            out_dir: &mid_out,
+            output_filename: "libmid.rlib",
+            executable: false,
+        });
+        let resp_v1 = handle_request(&harness.context, &req_v1).unwrap();
+        assert_eq!(resp_v1.disposition, WrapperDisposition::Compiled, "{resp_v1:?}");
+        assert_eq!(resp_v1.compiler_status, 0, "{}", String::from_utf8_lossy(&resp_v1.stderr));
+        assert_eq!(harness.rustc_invocation_count(), 1);
+        let mid_rlib = mid_out.join("libmid.rlib");
+        let compiled_mid_bytes = fs::read(&mid_rlib).unwrap();
+        assert!(!compiled_mid_bytes.is_empty());
+
+        // 2. Rebuild downstream `mid` against dep v2 (changed `.rlib` -> NEW primary `action_ref` ->
+        //    primary cache MISS, identical `.rmeta` -> verified early-cutoff LocalHit!).
+        fs::remove_file(&mid_rlib).unwrap();
+        let (manifest_v2, req_v2) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "mid",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &[],
+            src_path: &mid_src,
+            dep_extern_path: &dep_rlib_v2,
+            out_dir: &mid_out,
+            output_filename: "libmid.rlib",
+            executable: false,
+        });
+        assert_ne!(
+            manifest_v1.input.action.action_ref, manifest_v2.input.action.action_ref,
+            "changed upstream .rlib MUST produce a distinct primary action_ref"
+        );
+
+        let resp_v2 = handle_request(&harness.context, &req_v2).unwrap();
+        assert_eq!(resp_v2.disposition, WrapperDisposition::LocalHit, "{resp_v2:?}");
+        assert_eq!(resp_v2.compiler_status, 0);
+        assert_eq!(resp_v2.reason_codes, vec![early_cutoff::LOCAL_CACHE_ABI_EARLY_CUTOFF_HIT_REASON.to_string()]);
+        assert_eq!(harness.rustc_invocation_count(), 1, "early-cutoff LocalHit MUST NOT spawn rustc!");
+        assert_eq!(fs::read(&mid_rlib).unwrap(), compiled_mid_bytes, "restored libmid.rlib must be byte-identical");
+
+        let receipt_v2 = harness.load_receipt(resp_v2.receipt_ref.as_deref().unwrap());
+        assert_eq!(receipt_v2.input.disposition, WrapperDisposition::LocalHit);
+        assert!(!receipt_v2.input.compiler_executed);
+        assert!(receipt_v2.input.artifact_commit_complete);
+
+        let action_v2_hex = early_cutoff::action_digest_hex_from_ref(&manifest_v2.input.action.action_ref).unwrap();
+        let sidecar_v2_path =
+            early_cutoff::unit_abi_cutoff_sidecar_path(&harness.options.receipt_dir, action_v2_hex).unwrap();
+        let sidecar_v2 = early_cutoff::read_unit_abi_cutoff_sidecar_bounded(&sidecar_v2_path).unwrap();
+        assert!(matches!(sidecar_v2.downstream_outcome, early_cutoff::WrapperEarlyCutoffOutcome::ReuseDownstream {
+            unchanged_abi_dependencies: 1,
+            rlib_body_changed_count: 1,
+            ..
+        }));
+        let frontier_v2 = harness.context.cache.lookup_abi_frontier(action_v2_hex).unwrap().unwrap();
+        assert_eq!(frontier_v2.dependencies.len(), 1);
+        assert_eq!(frontier_v2.dependencies[0].extern_name, "dep");
+
+        // 3. Also verify metadata-only downstream (`--crate-type rlib --emit=metadata`) reuses cached
+        //    `.rmeta` with zero `rustc` invocations when upstream `.rlib` changes.
+        let mid_meta_out = harness.root.path().join("mid-meta-out");
+        let (_meta_m1, meta_req_v1) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "mid_meta",
+            crate_type: "rlib",
+            target_kind: "lib",
+            emit: "metadata",
+            extra_args: &[],
+            src_path: &mid_src,
+            dep_extern_path: &dep_rlib_v1,
+            out_dir: &mid_meta_out,
+            output_filename: "libmid_meta.rmeta",
+            executable: false,
+        });
+        let meta_resp_v1 = handle_request(&harness.context, &meta_req_v1).unwrap();
+        assert_eq!(meta_resp_v1.disposition, WrapperDisposition::Compiled);
+        assert_eq!(harness.rustc_invocation_count(), 2);
+        let mid_meta_path = mid_meta_out.join("libmid_meta.rmeta");
+        let mid_meta_bytes = fs::read(&mid_meta_path).unwrap();
+
+        fs::remove_file(&mid_meta_path).unwrap();
+        let (_meta_m2, meta_req_v2) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "mid_meta",
+            crate_type: "rlib",
+            target_kind: "lib",
+            emit: "metadata",
+            extra_args: &[],
+            src_path: &mid_src,
+            dep_extern_path: &dep_rlib_v2,
+            out_dir: &mid_meta_out,
+            output_filename: "libmid_meta.rmeta",
+            executable: false,
+        });
+        let meta_resp_v2 = handle_request(&harness.context, &meta_req_v2).unwrap();
+        assert_eq!(meta_resp_v2.disposition, WrapperDisposition::LocalHit);
+        assert_eq!(harness.rustc_invocation_count(), 2, "metadata-only early-cutoff hit MUST NOT spawn rustc");
+        assert_eq!(fs::read(&mid_meta_path).unwrap(), mid_meta_bytes);
+    }
+
+    #[test]
+    fn early_cutoff_fails_closed_on_public_rmeta_change() {
+        let mut harness = EarlyCutoffDaemonHarness::new("early-cutoff-public-change-v1");
+        let dep_src = harness.root.path().join("dep.rs");
+        let mid_src = harness.root.path().join("mid.rs");
+        let dep_out_v1 = harness.root.path().join("dep-v1");
+        let dep_out_v2 = harness.root.path().join("dep-v2");
+        let mid_out = harness.root.path().join("mid-out");
+
+        fs::write(&dep_src, "pub fn compute(x: i32) -> i32 { x + 1 }\n").unwrap();
+        fs::write(&mid_src, "pub fn mid_compute(x: i32) -> i32 { dep::compute(x) }\n").unwrap();
+
+        let (dep_rmeta_v1, dep_rlib_v1) = harness.compile_upstream_dep(&dep_src, &dep_out_v1, 1);
+
+        let (_m1, req_v1) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "mid",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &[],
+            src_path: &mid_src,
+            dep_extern_path: &dep_rlib_v1,
+            out_dir: &mid_out,
+            output_filename: "libmid.rlib",
+            executable: false,
+        });
+        let resp_v1 = handle_request(&harness.context, &req_v1).unwrap();
+        assert_eq!(resp_v1.disposition, WrapperDisposition::Compiled);
+        assert_eq!(harness.rustc_invocation_count(), 1);
+
+        // Edit upstream `dep` public API (adding a public function changes `.rmeta`).
+        fs::write(&dep_src, "pub fn compute(x: i32) -> i32 { x + 1 }\npub fn extra_public_api() -> i32 { 99 }\n")
+            .unwrap();
+        let (dep_rmeta_v2, dep_rlib_v2) = harness.compile_upstream_dep(&dep_src, &dep_out_v2, 1);
+        assert_ne!(
+            hash_file_bounded(&dep_rmeta_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+            hash_file_bounded(&dep_rmeta_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+            "public API edit MUST change .rmeta"
+        );
+
+        fs::remove_file(mid_out.join("libmid.rlib")).unwrap();
+        let (_m2, req_v2) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "mid",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &[],
+            src_path: &mid_src,
+            dep_extern_path: &dep_rlib_v2,
+            out_dir: &mid_out,
+            output_filename: "libmid.rlib",
+            executable: false,
+        });
+        let resp_v2 = handle_request(&harness.context, &req_v2).unwrap();
+        assert_eq!(resp_v2.disposition, WrapperDisposition::Compiled, "public .rmeta change MUST miss and recompile");
+        assert_eq!(resp_v2.compiler_status, 0);
+        assert_eq!(harness.rustc_invocation_count(), 2);
+    }
+
+    #[test]
+    fn early_cutoff_fails_closed_for_linking_bin_and_lto_builds() {
+        let mut harness = EarlyCutoffDaemonHarness::new("early-cutoff-soundness-fail-closed-v1");
+        let dep_src = harness.root.path().join("dep.rs");
+        let bin_src = harness.root.path().join("app_bin.rs");
+        let lto_src = harness.root.path().join("lto_lib.rs");
+        let dep_out_v1 = harness.root.path().join("dep-v1");
+        let dep_out_v2 = harness.root.path().join("dep-v2");
+        let bin_out = harness.root.path().join("bin-out");
+        let lto_out = harness.root.path().join("lto-out");
+
+        fs::write(
+            &dep_src,
+            concat!(
+                "mod a { pub fn f(x: i32) -> i32 { x.wrapping_mul(3) } }\n",
+                "mod b { pub fn g(x: i32) -> i32 { x.wrapping_add(7) } }\n",
+                "pub fn compute(x: i32) -> i32 { a::f(x) + b::g(x) }\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&bin_src, "fn main() { let _ = dep::compute(10); }\n").unwrap();
+        fs::write(&lto_src, "pub fn wrap(x: i32) -> i32 { dep::compute(x) }\n").unwrap();
+
+        let (dep_rmeta_v1, dep_rlib_v1) = harness.compile_upstream_dep(&dep_src, &dep_out_v1, 1);
+        let (dep_rmeta_v2, dep_rlib_v2) = harness.compile_upstream_dep(&dep_src, &dep_out_v2, 4);
+        assert_eq!(
+            hash_file_bounded(&dep_rmeta_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+            hash_file_bounded(&dep_rmeta_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+        );
+        assert_ne!(
+            hash_file_bounded(&dep_rlib_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+            hash_file_bounded(&dep_rlib_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+        );
+
+        // Subcase A: Linking binary (`--crate-type bin`) MUST NOT skip relinking when dep.rlib changes!
+        let (_bin_m1, bin_req_v1) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "app_bin",
+            crate_type: "bin",
+            target_kind: "bin",
+            emit: "link",
+            extra_args: &[],
+            src_path: &bin_src,
+            dep_extern_path: &dep_rlib_v1,
+            out_dir: &bin_out,
+            output_filename: "app_bin",
+            executable: true,
+        });
+        let bin_resp_v1 = handle_request(&harness.context, &bin_req_v1).unwrap();
+        assert_eq!(bin_resp_v1.disposition, WrapperDisposition::Compiled, "{bin_resp_v1:?}");
+        assert_eq!(bin_resp_v1.compiler_status, 0, "{}", String::from_utf8_lossy(&bin_resp_v1.stderr));
+        assert_eq!(harness.rustc_invocation_count(), 1);
+        assert!(
+            !harness.options.state_dir.join(early_cutoff::ABI_CUTOFF_INDEX_DIRECTORY).exists(),
+            "linking bin crate must NEVER write an abi-cutoff-index entry"
+        );
+
+        fs::remove_file(bin_out.join("app_bin")).unwrap();
+        let (_bin_m2, bin_req_v2) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "app_bin",
+            crate_type: "bin",
+            target_kind: "bin",
+            emit: "link",
+            extra_args: &[],
+            src_path: &bin_src,
+            dep_extern_path: &dep_rlib_v2,
+            out_dir: &bin_out,
+            output_filename: "app_bin",
+            executable: true,
+        });
+        let bin_resp_v2 = handle_request(&harness.context, &bin_req_v2).unwrap();
+        assert_eq!(bin_resp_v2.disposition, WrapperDisposition::Compiled, "bin MUST relink when dep.rlib changes");
+        assert_eq!(bin_resp_v2.compiler_status, 0);
+        assert_eq!(harness.rustc_invocation_count(), 2);
+
+        // Subcase B: LTO build (`-C lto=thin`) MUST NOT skip compilation when dep.rlib changes!
+        let (_lto_m1, lto_req_v1) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "lto_lib",
+            crate_type: "rlib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &["-C", "lto=thin"],
+            src_path: &lto_src,
+            dep_extern_path: &dep_rlib_v1,
+            out_dir: &lto_out,
+            output_filename: "liblto_lib.rlib",
+            executable: false,
+        });
+        let lto_resp_v1 = handle_request(&harness.context, &lto_req_v1).unwrap();
+        assert_eq!(lto_resp_v1.disposition, WrapperDisposition::Compiled);
+        assert_eq!(lto_resp_v1.compiler_status, 0);
+        assert_eq!(harness.rustc_invocation_count(), 3);
+        assert!(
+            !harness.options.state_dir.join(early_cutoff::ABI_CUTOFF_INDEX_DIRECTORY).exists(),
+            "LTO crate must NEVER write an abi-cutoff-index entry"
+        );
+
+        fs::remove_file(lto_out.join("liblto_lib.rlib")).unwrap();
+        let (_lto_m2, lto_req_v2) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "lto_lib",
+            crate_type: "rlib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &["-C", "lto=thin"],
+            src_path: &lto_src,
+            dep_extern_path: &dep_rlib_v2,
+            out_dir: &lto_out,
+            output_filename: "liblto_lib.rlib",
+            executable: false,
+        });
+        let lto_resp_v2 = handle_request(&harness.context, &lto_req_v2).unwrap();
+        assert_eq!(lto_resp_v2.disposition, WrapperDisposition::Compiled, "LTO build MUST recompile");
+        assert_eq!(lto_resp_v2.compiler_status, 0);
+        assert_eq!(harness.rustc_invocation_count(), 4);
+    }
+
+    #[test]
+    fn early_cutoff_fails_closed_on_corrupt_oversize_and_mismatched_index_sidecar() {
+        let verify_case = |case_name: &str, tamper: &dyn Fn(&Path, &early_cutoff::RecordedAbiCutoffIndexEntry)| {
+            let mut harness = EarlyCutoffDaemonHarness::new(&format!("early-cutoff-corrupt-{case_name}-v1"));
+            let dep_src = harness.root.path().join("dep.rs");
+            let mid_src = harness.root.path().join("mid.rs");
+            let dep_out_v1 = harness.root.path().join("dep-v1");
+            let dep_out_v2 = harness.root.path().join("dep-v2");
+            let mid_out = harness.root.path().join("mid-out");
+
+            fs::write(
+                &dep_src,
+                concat!(
+                    "mod a { pub fn f(x: i32) -> i32 { x.wrapping_mul(3) } }\n",
+                    "mod b { pub fn g(x: i32) -> i32 { x.wrapping_add(7) } }\n",
+                    "pub fn compute(x: i32) -> i32 { a::f(x) + b::g(x) }\n",
+                ),
+            )
+            .unwrap();
+            fs::write(&mid_src, "pub fn mid_compute(x: i32) -> i32 { dep::compute(x) }\n").unwrap();
+
+            let (dep_rmeta_v1, dep_rlib_v1) = harness.compile_upstream_dep(&dep_src, &dep_out_v1, 1);
+            let (dep_rmeta_v2, dep_rlib_v2) = harness.compile_upstream_dep(&dep_src, &dep_out_v2, 4);
+            assert_eq!(
+                hash_file_bounded(&dep_rmeta_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+                hash_file_bounded(&dep_rmeta_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+            );
+            assert_ne!(
+                hash_file_bounded(&dep_rlib_v1, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+                hash_file_bounded(&dep_rlib_v2, EarlyCutoffDaemonHarness::ARTIFACT_LIMIT_BYTES).unwrap(),
+            );
+
+            let (m1, req_v1) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+                crate_name: "mid",
+                crate_type: "lib",
+                target_kind: "lib",
+                emit: "link",
+                extra_args: &[],
+                src_path: &mid_src,
+                dep_extern_path: &dep_rlib_v1,
+                out_dir: &mid_out,
+                output_filename: "libmid.rlib",
+                executable: false,
+            });
+            let resp_v1 = handle_request(&harness.context, &req_v1).unwrap();
+            assert_eq!(resp_v1.disposition, WrapperDisposition::Compiled);
+            assert_eq!(harness.rustc_invocation_count(), 1);
+
+            let abi_ctx = abi_cutoff_context_for_request(&harness.context, &req_v1, &m1);
+            let secondary_digest = early_cutoff::compute_eligible_abi_cutoff_action_digest(&abi_ctx)
+                .unwrap()
+                .expect("eligible secondary digest");
+            let index_path =
+                early_cutoff::abi_cutoff_index_path(&harness.options.state_dir, &secondary_digest).unwrap();
+            assert!(index_path.is_file());
+            let valid_entry = early_cutoff::read_abi_cutoff_index_entry_bounded(&index_path).unwrap();
+
+            tamper(&index_path, &valid_entry);
+
+            fs::remove_file(mid_out.join("libmid.rlib")).unwrap();
+            let (m2, req_v2) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+                crate_name: "mid",
+                crate_type: "lib",
+                target_kind: "lib",
+                emit: "link",
+                extra_args: &[],
+                src_path: &mid_src,
+                dep_extern_path: &dep_rlib_v2,
+                out_dir: &mid_out,
+                output_filename: "libmid.rlib",
+                executable: false,
+            });
+            assert_ne!(m1.input.action.action_ref, m2.input.action.action_ref);
+            let resp_v2 = handle_request(&harness.context, &req_v2).unwrap();
+            assert_eq!(
+                resp_v2.disposition,
+                WrapperDisposition::Compiled,
+                "case={case_name} MUST fail closed to normal rustc compile"
+            );
+            assert_eq!(resp_v2.compiler_status, 0);
+            assert_eq!(harness.rustc_invocation_count(), 2, "case={case_name} MUST invoke rustc");
+
+            // After falling through cleanly and compiling, the secondary index sidecar
+            // is atomically healed with the freshly published action.
+            let healed = early_cutoff::read_abi_cutoff_index_entry_bounded(&index_path).unwrap();
+            assert_eq!(healed.published_action_ref, m2.input.action.action_ref);
+        };
+
+        verify_case("tampered-json", &|path, _entry| {
+            fs::write(path, b"{\"schema\":\"corrupted\"}").unwrap();
+        });
+        verify_case("mismatched-frontier", &|path, entry| {
+            let mut mutated = entry.clone();
+            mutated.frontier_digest_hex = blake3::hash(b"wrong-frontier").to_hex().to_string();
+            fs::write(path, serde_json::to_vec(&mutated).unwrap()).unwrap();
+        });
+        verify_case("mismatched-output-contracts", &|path, entry| {
+            let mut mutated = entry.clone();
+            mutated.output_contracts_digest_hex = blake3::hash(b"wrong-contracts").to_hex().to_string();
+            fs::write(path, serde_json::to_vec(&mutated).unwrap()).unwrap();
+        });
+        verify_case("oversize-sidecar", &|path, _entry| {
+            let oversize = vec![b' '; usize::try_from(early_cutoff::MAX_ABI_CUTOFF_INDEX_BYTES).unwrap() + 16];
+            fs::write(path, &oversize).unwrap();
+        });
     }
 
     fn run_test_daemon_request_observed(

@@ -26,9 +26,22 @@ use crunch_rust_cache::early_cutoff::RustAbiCutoffDigest;
 use crunch_rust_cache::early_cutoff::UnitAbiCutoffFiles;
 use crunch_rust_cache::early_cutoff::UpstreamAbiArtifactFiles;
 use crunch_rust_cache::early_cutoff::build_downstream_dependency_from_files;
+use crunch_rust_cache::early_cutoff::canonical_downstream_abi_frontier_digest;
+use crunch_rust_cache::early_cutoff::canonicalize_downstream_dependencies;
 use crunch_rust_cache::early_cutoff::compute_unit_abi_cutoff_from_files;
 use crunch_rust_cache_core::BLAKE3_HEX_CHARS;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::RustUnitAction;
+use crunch_rust_cache_core::validate_rust_action;
+use crunch_rust_cache_core::wrapper::AmbientEffect;
+use crunch_rust_cache_core::wrapper::DeclaredInput;
+use crunch_rust_cache_core::wrapper::DeclaredInputKind;
+use crunch_rust_cache_core::wrapper::FilesystemEffect;
+use crunch_rust_cache_core::wrapper::NetworkEffect;
+use crunch_rust_cache_core::wrapper::WrapperArtifactKind;
+use crunch_rust_cache_core::wrapper::WrapperEffectPolicy;
+use crunch_rust_cache_core::wrapper::WrapperOutputContract;
+use crunch_rust_cache_core::wrapper::WrapperResourceLimits;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::Builder;
@@ -42,6 +55,23 @@ pub const WRAPPER_UNIT_ABI_CUTOFF_SIDECAR_SCHEMA: &str = "mantle.rustc-wrapper.a
 /// sidecars are stored.
 pub const UNIT_ABI_CUTOFF_SIDECAR_DIRECTORY: &str = "abi-cutoff-v1";
 
+/// Domain separator for canonical secondary ABI-cutoff action digests.
+pub const ABI_CUTOFF_ACTION_DOMAIN: &str = "mantle.wrapper.abi-cutoff-action.v1";
+
+/// Domain separator for canonical output-contract digests in ABI-cutoff index entries.
+pub const ABI_CUTOFF_OUTPUT_CONTRACTS_DOMAIN: &str = "mantle.wrapper.abi-cutoff-output-contracts.v1";
+
+/// Schema identifier for persisted secondary ABI-cutoff index pointer sidecars.
+pub const WRAPPER_ABI_CUTOFF_INDEX_SCHEMA: &str = "mantle.rustc-wrapper.abi-cutoff-index.v1";
+
+/// Subdirectory under local cache state where secondary ABI-cutoff index entries
+/// are stored.
+pub const ABI_CUTOFF_INDEX_DIRECTORY: &str = "abi-cutoff-index";
+
+/// Wrapper receipt/response reason code emitted when a downstream compilation
+/// is satisfied via verified ABI early-cutoff without invoking `rustc`.
+pub const LOCAL_CACHE_ABI_EARLY_CUTOFF_HIT_REASON: &str = "local-cache-abi-early-cutoff-hit";
+
 /// Maximum entries scanned in a single `rustc` output directory during artifact
 /// discovery.
 pub const MAX_OUT_DIR_SCAN_ENTRIES: usize = 4_096;
@@ -49,10 +79,16 @@ pub const MAX_OUT_DIR_SCAN_ENTRIES: usize = 4_096;
 /// Maximum serialized byte size of a persisted unit ABI cutoff sidecar record.
 pub const MAX_UNIT_ABI_SIDECAR_BYTES: u64 = 1_048_576;
 
+/// Maximum serialized byte size of a persisted secondary ABI-cutoff index entry.
+pub const MAX_ABI_CUTOFF_INDEX_BYTES: u64 = 4_194_304;
+
 const DEFAULT_CRATE_TYPE: &str = "lib";
 const PROC_MACRO_CRATE_TYPE: &str = "proc-macro";
 const RLIB_CRATE_TYPE: &str = "rlib";
 const BLAKE3_DIGEST_BYTES: usize = 32;
+const FIELD_SEPARATOR: u8 = 0;
+const NORMALIZED_EXTERN_PLACEHOLDER: &str = "<abi-cutoff-extern>";
+const NORMALIZED_STAGE_PLACEHOLDER: &str = "<abi-cutoff-stage>";
 
 /// One `--extern <name>=<path>` upstream artifact argument extracted from a
 /// `rustc` invocation.
@@ -76,6 +112,14 @@ pub struct RustcAbiMetadata {
     pub output_file: Option<PathBuf>,
     pub extra_filename: Option<String>,
     pub emits_metadata: bool,
+    #[serde(default)]
+    pub emit_kinds: Vec<String>,
+    #[serde(default)]
+    pub has_lto_flag: bool,
+    #[serde(default)]
+    pub has_explicit_embed_bitcode: bool,
+    #[serde(default)]
+    pub has_unresolved_extern: bool,
     pub externs: Vec<ExternArtifactArg>,
     pub exported_cfg_flags: BTreeMap<String, String>,
     pub raw_cfg_flags: Vec<String>,
@@ -107,6 +151,15 @@ impl RustcAbiMetadata {
             }
         }
         self.externs.sort();
+    }
+
+    /// Returns `true` when `--emit` explicitly requests metadata (and optional
+    /// dep-info) without any codegen/linking output kind.
+    #[must_use]
+    pub fn is_metadata_only_emit(&self) -> bool {
+        self.emits_metadata
+            && !self.emit_kinds.is_empty()
+            && self.emit_kinds.iter().all(|kind| kind == "metadata" || kind == "dep-info")
     }
 }
 
@@ -268,6 +321,10 @@ pub fn extract_rustc_abi_metadata_from_args(args: &[String]) -> RustcAbiMetadata
     let mut output_file = None;
     let mut extra_filename = None;
     let mut emits_metadata = false;
+    let mut emit_kind_set = BTreeSet::new();
+    let mut has_lto_flag = false;
+    let mut has_explicit_embed_bitcode = false;
+    let mut has_unresolved_extern = false;
     let mut externs = Vec::new();
     let mut raw_cfg_set = BTreeSet::new();
     let mut grouped_cfgs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -302,6 +359,8 @@ pub fn extract_rustc_abi_metadata_from_args(args: &[String]) -> RustcAbiMetadata
         if let Some((value, consumed)) = parse_flag_value(arg, next, "--extern") {
             if let Some(parsed) = parse_extern_arg(value) {
                 externs.push(parsed);
+            } else if !is_builtin_pathless_extern(value) {
+                has_unresolved_extern = true;
             }
             index = index.saturating_add(consumed);
             continue;
@@ -325,6 +384,7 @@ pub fn extract_rustc_abi_metadata_from_args(args: &[String]) -> RustcAbiMetadata
             if emit_arg_includes_metadata(value) {
                 emits_metadata = true;
             }
+            collect_emit_kinds(value, &mut emit_kind_set);
             index = index.saturating_add(consumed);
             continue;
         }
@@ -352,6 +412,12 @@ pub fn extract_rustc_abi_metadata_from_args(args: &[String]) -> RustcAbiMetadata
             {
                 extra_filename = Some(suffix.to_string());
             }
+            if codegen_option_enables_lto(value) {
+                has_lto_flag = true;
+            }
+            if codegen_option_enables_embed_bitcode(value) {
+                has_explicit_embed_bitcode = true;
+            }
             index = index.saturating_add(consumed);
             continue;
         }
@@ -368,6 +434,7 @@ pub fn extract_rustc_abi_metadata_from_args(args: &[String]) -> RustcAbiMetadata
         exported_cfg_flags.insert(key, joined);
     }
     let raw_cfg_flags = raw_cfg_set.into_iter().collect::<Vec<_>>();
+    let emit_kinds = emit_kind_set.into_iter().collect::<Vec<_>>();
 
     assert!(!crate_type.is_empty());
     assert!(!target_triple.is_empty());
@@ -381,6 +448,10 @@ pub fn extract_rustc_abi_metadata_from_args(args: &[String]) -> RustcAbiMetadata
         output_file,
         extra_filename,
         emits_metadata,
+        emit_kinds,
+        has_lto_flag,
+        has_explicit_embed_bitcode,
+        has_unresolved_extern,
         externs,
         exported_cfg_flags,
         raw_cfg_flags,
@@ -748,6 +819,805 @@ pub fn read_unit_abi_cutoff_sidecar_optional(path: &Path) -> Result<Option<Recor
     }
 }
 
+/// Self-verifying persisted secondary index entry mapping a canonical
+/// `abi_cutoff_action_digest_hex` to a previously published primary
+/// [`RustUnitAction`], its upstream ABI frontier digest, and its output
+/// contract digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedAbiCutoffIndexEntry {
+    pub schema: String,
+    pub abi_cutoff_action_digest_hex: String,
+    pub published_action_ref: String,
+    pub published_action_digest_hex: String,
+    pub published_action: RustUnitAction,
+    pub frontier_digest_hex: String,
+    pub output_contracts_digest_hex: String,
+}
+
+impl RecordedAbiCutoffIndexEntry {
+    /// Fail closed unless schema, digests, and embedded [`RustUnitAction`] are
+    /// cryptographically well-formed and self-consistent.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.schema != WRAPPER_ABI_CUTOFF_INDEX_SCHEMA {
+            return Err(Error::Core(format!("abi-cutoff-index-schema-unsupported:{}", self.schema)));
+        }
+        if !is_valid_blake3_hex(&self.abi_cutoff_action_digest_hex) {
+            return Err(Error::Core("abi-cutoff-index-action-digest-invalid".to_string()));
+        }
+        if !is_valid_blake3_hex(&self.published_action_digest_hex) {
+            return Err(Error::Core("abi-cutoff-index-published-digest-invalid".to_string()));
+        }
+        if !is_valid_blake3_hex(&self.frontier_digest_hex) {
+            return Err(Error::Core("abi-cutoff-index-frontier-digest-invalid".to_string()));
+        }
+        if !is_valid_blake3_hex(&self.output_contracts_digest_hex) {
+            return Err(Error::Core("abi-cutoff-index-output-contracts-digest-invalid".to_string()));
+        }
+        validate_rust_action(&self.published_action).map_err(|error| Error::Core(String::from(error.code())))?;
+        if self.published_action_ref != self.published_action.action_ref {
+            return Err(Error::Core("abi-cutoff-index-published-action-ref-mismatch".to_string()));
+        }
+        let derived_hex = action_digest_hex_from_ref(&self.published_action_ref)?;
+        if derived_hex != self.published_action_digest_hex {
+            return Err(Error::Core("abi-cutoff-index-published-action-digest-mismatch".to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// Canonical inputs required to check early-cutoff reuse eligibility and compute
+/// the secondary `abi_cutoff_action_digest_hex` for a wrapper invocation.
+#[derive(Debug, Clone)]
+pub struct AbiCutoffActionContext<'a> {
+    pub policy_id: &'a str,
+    pub real_compiler_path: &'a str,
+    pub working_directory: &'a Path,
+    pub arguments: &'a [String],
+    pub admitted_environment: &'a BTreeMap<String, String>,
+    pub declared_inputs: &'a [DeclaredInput],
+    pub output_contracts: &'a [WrapperOutputContract],
+    pub effects: &'a WrapperEffectPolicy,
+    pub limits: &'a WrapperResourceLimits,
+    pub action: &'a RustUnitAction,
+    pub max_artifact_bytes: u64,
+}
+
+/// Verified secondary ABI-cutoff hit ready to restore from [`RustCache`]
+/// without spawning `rustc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAbiCutoffHit {
+    pub abi_cutoff_action_digest_hex: String,
+    pub published_action: RustUnitAction,
+    pub frontier_digest_hex: String,
+    pub output_contracts_digest_hex: String,
+    pub unchanged_abi_dependencies: usize,
+    pub rlib_body_changed_count: usize,
+    pub current_dependencies: Vec<DownstreamAbiDependency>,
+    pub metadata: RustcAbiMetadata,
+}
+
+/// Enforce the strict soundness invariant for zero-compile downstream early-cutoff
+/// reuse.
+///
+/// Only non-linking library compilations (`crate_type` explicitly in
+/// `{"lib", "rlib"}` AND `target_kind` in `{"lib", "rlib"}`) with resolved
+/// `--extern <name>=<path>` dependencies and NO LTO flags (`-C lto`,
+/// `-C linker-plugin-lto`, `-C prefer-dynamic`, or `-C embed-bitcode=yes` when
+/// linking) are eligible. Final linking crate types (`bin`, `cdylib`, `dylib`,
+/// `staticlib`, `proc-macro`), omitted `--crate-type` (which `rustc` defaults
+/// to `bin`), LTO builds, and unresolved `--extern` arguments fail closed.
+pub fn check_early_cutoff_reuse_eligibility(
+    metadata: &RustcAbiMetadata,
+    target_kind: &str,
+) -> Result<(), &'static str> {
+    if metadata.externs.is_empty() {
+        return Err("no-extern-dependencies");
+    }
+    if metadata.has_unresolved_extern {
+        return Err("unresolved-extern-argument");
+    }
+    if metadata.externs.len() > MAX_DOWNSTREAM_ABI_DEPENDENCIES {
+        return Err("too-many-extern-dependencies");
+    }
+    if !matches!(target_kind, "lib" | "rlib") {
+        return Err("linking-or-unsupported-target-kind");
+    }
+    if metadata.crate_types.is_empty() {
+        return Err("missing-explicit-crate-type");
+    }
+    if !metadata.crate_types.iter().all(|crate_type| matches!(crate_type.as_str(), "lib" | "rlib")) {
+        return Err("linking-or-unsupported-crate-type");
+    }
+    if metadata.has_lto_flag {
+        return Err("lto-flag-enabled");
+    }
+    if metadata.has_explicit_embed_bitcode && !metadata.is_metadata_only_emit() {
+        return Err("embed-bitcode-with-link");
+    }
+    Ok(())
+}
+
+/// Canonical path of a secondary ABI-cutoff index entry beneath `index_root`.
+pub fn abi_cutoff_index_path(index_root: &Path, abi_cutoff_action_digest_hex: &str) -> Result<PathBuf, Error> {
+    if !is_valid_blake3_hex(abi_cutoff_action_digest_hex) {
+        return Err(Error::Core("abi-cutoff-index-digest-invalid".to_string()));
+    }
+    let path = index_root.join(ABI_CUTOFF_INDEX_DIRECTORY).join(format!("{abi_cutoff_action_digest_hex}.json"));
+    assert!(path.starts_with(index_root));
+    Ok(path)
+}
+
+/// Atomically persist a validated [`RecordedAbiCutoffIndexEntry`] via
+/// `tempfile::Builder` + `sync_all` + `persist`.
+pub fn write_abi_cutoff_index_entry_atomic(path: &Path, entry: &RecordedAbiCutoffIndexEntry) -> Result<(), Error> {
+    entry.validate()?;
+    let encoded = serde_json::to_vec(entry).map_err(|source| Error::Json {
+        context: "encode-abi-cutoff-index".to_string(),
+        source,
+    })?;
+    if encoded.is_empty() || encoded.len() as u64 > MAX_ABI_CUTOFF_INDEX_BYTES {
+        return Err(Error::Bound(format!(
+            "abi-cutoff-index-size-invalid:{}>{MAX_ABI_CUTOFF_INDEX_BYTES}",
+            encoded.len()
+        )));
+    }
+    let parent = path.parent().ok_or_else(|| Error::Core("abi-cutoff-index-parent-missing".to_string()))?;
+    fs::create_dir_all(parent).map_err(|source| Error::Io {
+        context: format!("create-abi-cutoff-index-dir:{}", parent.display()),
+        source,
+    })?;
+    let mut temp = Builder::new().prefix("abi-index-").tempfile_in(parent).map_err(|source| Error::Io {
+        context: format!("create-abi-cutoff-index-temp:{}", parent.display()),
+        source,
+    })?;
+    temp.as_file_mut().write_all(&encoded).map_err(|source| Error::Io {
+        context: format!("write-abi-cutoff-index:{}", path.display()),
+        source,
+    })?;
+    temp.as_file_mut().sync_all().map_err(|source| Error::Io {
+        context: format!("sync-abi-cutoff-index:{}", path.display()),
+        source,
+    })?;
+    temp.persist(path).map_err(|error| Error::Io {
+        context: format!("persist-abi-cutoff-index:{}", path.display()),
+        source: error.error,
+    })?;
+    assert!(path.is_file());
+    Ok(())
+}
+
+/// Read and strictly validate a persisted [`RecordedAbiCutoffIndexEntry`] under
+/// [`MAX_ABI_CUTOFF_INDEX_BYTES`], failing closed on symlinks, non-regular
+/// files, oversize payloads, malformed JSON, unknown fields, invalid
+/// [`RustUnitAction`], or digest mismatches.
+pub fn read_abi_cutoff_index_entry_bounded(path: &Path) -> Result<RecordedAbiCutoffIndexEntry, Error> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| Error::Io {
+        context: format!("stat-abi-cutoff-index:{}", path.display()),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(Error::Policy(format!("abi-cutoff-index-not-regular-file:{}", path.display())));
+    }
+    if metadata.len() > MAX_ABI_CUTOFF_INDEX_BYTES {
+        return Err(Error::Bound(format!(
+            "abi-cutoff-index-too-large:{}>{MAX_ABI_CUTOFF_INDEX_BYTES}",
+            metadata.len()
+        )));
+    }
+    let file = File::open(path).map_err(|source| Error::Io {
+        context: format!("open-abi-cutoff-index:{}", path.display()),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ABI_CUTOFF_INDEX_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io {
+            context: format!("read-abi-cutoff-index:{}", path.display()),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_ABI_CUTOFF_INDEX_BYTES {
+        return Err(Error::Bound(format!("abi-cutoff-index-too-large:{}>{MAX_ABI_CUTOFF_INDEX_BYTES}", bytes.len())));
+    }
+    let entry: RecordedAbiCutoffIndexEntry = serde_json::from_slice(&bytes).map_err(|source| Error::Json {
+        context: format!("decode-abi-cutoff-index:{}", path.display()),
+        source,
+    })?;
+    entry.validate()?;
+    Ok(entry)
+}
+
+/// Read an optional [`RecordedAbiCutoffIndexEntry`], returning `Ok(None)` only
+/// when the file does not exist.
+pub fn read_abi_cutoff_index_entry_optional(path: &Path) -> Result<Option<RecordedAbiCutoffIndexEntry>, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_abi_cutoff_index_entry_bounded(path).map(Some),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::Io {
+            context: format!("stat-abi-cutoff-index:{}", path.display()),
+            source,
+        }),
+    }
+}
+
+/// Compute a canonical domain-separated BLAKE3 hex digest over the expected
+/// staged output contracts (`staged_relative_path`, `kind`, `max_bytes`,
+/// `executable`).
+pub fn compute_output_contracts_digest(contracts: &[WrapperOutputContract]) -> Result<String, Error> {
+    let mut canonical = contracts.to_vec();
+    canonical.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ABI_CUTOFF_OUTPUT_CONTRACTS_DOMAIN.as_bytes());
+    hasher.update(&[FIELD_SEPARATOR]);
+    hash_len_u64(&mut hasher, canonical.len())?;
+    for contract in &canonical {
+        hash_str_tagged(&mut hasher, b"staged_relative_path", &contract.staged_relative_path)?;
+        let kind_tag = match contract.kind {
+            WrapperArtifactKind::File => 0_u8,
+        };
+        hasher.update(&[kind_tag]);
+        hasher.update(&contract.max_bytes.to_be_bytes());
+        hasher.update(&[u8::from(contract.executable)]);
+    }
+    let digest = hasher.finalize().to_hex().to_string();
+    assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
+    Ok(digest)
+}
+
+/// Compute the canonical secondary `abi_cutoff_action_digest_hex` if the
+/// invocation is soundly eligible for early-cutoff reuse and all `--extern`
+/// upstream `.rmeta`/proc-macro digests resolve cleanly.
+pub fn compute_eligible_abi_cutoff_action_digest(ctx: &AbiCutoffActionContext<'_>) -> Result<Option<String>, Error> {
+    let Some(prepared) = prepare_abi_cutoff_evaluation(ctx)? else {
+        return Ok(None);
+    };
+    Ok(Some(prepared.abi_cutoff_action_digest_hex))
+}
+
+/// Atomically persist the secondary ABI-cutoff index pointer for a freshly
+/// compiled and published sound non-linking downstream unit.
+///
+/// Returns `Ok(None)` without writing anything when the unit is not eligible
+/// (e.g., `bin`/`cdylib`/`dylib`/`staticlib`/`proc-macro`, LTO, no `--extern`,
+/// or missing upstream `.rmeta`).
+pub fn record_abi_cutoff_index_for_published_compile(
+    index_root: &Path,
+    ctx: &AbiCutoffActionContext<'_>,
+) -> Result<Option<PathBuf>, Error> {
+    let Some(prepared) = prepare_abi_cutoff_evaluation(ctx)? else {
+        return Ok(None);
+    };
+    let published_action_digest_hex = action_digest_hex_from_ref(&ctx.action.action_ref)?.to_string();
+    let index_path = abi_cutoff_index_path(index_root, &prepared.abi_cutoff_action_digest_hex)?;
+    let entry = RecordedAbiCutoffIndexEntry {
+        schema: WRAPPER_ABI_CUTOFF_INDEX_SCHEMA.to_string(),
+        abi_cutoff_action_digest_hex: prepared.abi_cutoff_action_digest_hex,
+        published_action_ref: ctx.action.action_ref.clone(),
+        published_action_digest_hex,
+        published_action: ctx.action.clone(),
+        frontier_digest_hex: prepared.frontier_digest_hex,
+        output_contracts_digest_hex: prepared.output_contracts_digest_hex,
+    };
+    write_abi_cutoff_index_entry_atomic(&index_path, &entry)?;
+    Ok(Some(index_path))
+}
+
+/// Fail-closed lookup of a verified secondary ABI-cutoff hit when the primary
+/// `action_digest` misses local cache.
+///
+/// Returns `Some(VerifiedAbiCutoffHit)` ONLY when:
+/// 1. The invocation passes [`check_early_cutoff_reuse_eligibility`],
+/// 2. All `--extern` upstream `.rmeta`/proc-macro artifacts resolve and hash cleanly,
+/// 3. The bounded index entry exists, parses cleanly, and passes full validation,
+/// 4. `abi_cutoff_action_digest_hex`, `frontier_digest_hex`, and `output_contracts_digest_hex` all
+///    match 100%, AND
+/// 5. [`RustCache::evaluate_unit_early_cutoff`] returns [`EarlyCutoffDecision::ReuseDownstream`].
+///
+/// On ANY mismatch, corruption, missing `.rmeta`, LTO flag, linking crate type,
+/// or changed `.rmeta`/proc-macro digest, returns `None` so the caller falls
+/// through cleanly to a normal `rustc` compile.
+#[must_use]
+pub fn lookup_verified_abi_cutoff_hit(
+    cache: &RustCache,
+    index_root: &Path,
+    ctx: &AbiCutoffActionContext<'_>,
+) -> Option<VerifiedAbiCutoffHit> {
+    let prepared = prepare_abi_cutoff_evaluation(ctx).ok()??;
+    let index_path = abi_cutoff_index_path(index_root, &prepared.abi_cutoff_action_digest_hex).ok()?;
+    let entry = read_abi_cutoff_index_entry_optional(&index_path).ok()??;
+
+    if entry.abi_cutoff_action_digest_hex != prepared.abi_cutoff_action_digest_hex {
+        return None;
+    }
+    if entry.frontier_digest_hex != prepared.frontier_digest_hex {
+        return None;
+    }
+    if entry.output_contracts_digest_hex != prepared.output_contracts_digest_hex {
+        return None;
+    }
+
+    let upstream_files = prepared.upstream_files();
+    let decision = cache.evaluate_unit_early_cutoff(&entry.published_action_digest_hex, &upstream_files).ok()??;
+
+    match decision {
+        EarlyCutoffDecision::ReuseDownstream {
+            unchanged_abi_dependencies,
+            rlib_body_changed_count,
+        } => Some(VerifiedAbiCutoffHit {
+            abi_cutoff_action_digest_hex: prepared.abi_cutoff_action_digest_hex,
+            published_action: entry.published_action,
+            frontier_digest_hex: prepared.frontier_digest_hex,
+            output_contracts_digest_hex: prepared.output_contracts_digest_hex,
+            unchanged_abi_dependencies,
+            rlib_body_changed_count,
+            current_dependencies: prepared.current_dependencies,
+            metadata: prepared.metadata,
+        }),
+        EarlyCutoffDecision::RebuildDownstream { .. } => None,
+    }
+}
+
+/// Inputs for recording updated ABI frontier and unit sidecar metadata after a
+/// verified zero-compile early-cutoff cache hit.
+#[derive(Debug, Clone)]
+pub struct RecordAbiCutoffHitInput<'a> {
+    pub action_ref: &'a str,
+    pub rustc_version_digest_hex: &'a str,
+    pub stage_root: &'a Path,
+    pub staged_output_paths: &'a [PathBuf],
+    pub sidecar_root: &'a Path,
+    pub max_artifact_bytes: u64,
+    pub write_frontier: bool,
+}
+
+/// Persist updated ABI frontier (when `write_frontier` is enabled) and a
+/// self-verifying unit ABI sidecar recording `WrapperEarlyCutoffOutcome::ReuseDownstream`
+/// after a verified early-cutoff hit restores staged outputs.
+pub fn record_abi_cutoff_reuse_hit(
+    cache: &RustCache,
+    input: &RecordAbiCutoffHitInput<'_>,
+    hit: &VerifiedAbiCutoffHit,
+) -> Result<Option<PathBuf>, Error> {
+    assert!(input.max_artifact_bytes > 0);
+    let action_digest_hex = action_digest_hex_from_ref(input.action_ref)?;
+    let rustc_version_digest = parse_blake3_hex_32(input.rustc_version_digest_hex)?;
+    let artifact_limit = input.max_artifact_bytes.min(DEFAULT_MAX_ABI_ARTIFACT_BYTES);
+
+    let published_abi_cutoff = compute_published_unit_abi_cutoff(
+        &hit.metadata,
+        rustc_version_digest,
+        Some(input.stage_root),
+        input.staged_output_paths,
+        artifact_limit,
+    )?;
+
+    if input.write_frontier {
+        let recorded = cache
+            .record_abi_frontier(action_digest_hex, hit.current_dependencies.clone())
+            .map_err(|error| Error::Core(format!("early-cutoff-record-hit-frontier:{error}")))?;
+        assert_eq!(recorded.frontier_digest_hex, hit.frontier_digest_hex);
+    }
+
+    let sidecar_path = unit_abi_cutoff_sidecar_path(input.sidecar_root, action_digest_hex)?;
+    let sidecar = RecordedUnitAbiCutoffSidecar {
+        schema: WRAPPER_UNIT_ABI_CUTOFF_SIDECAR_SCHEMA.to_string(),
+        action_digest_hex: action_digest_hex.to_string(),
+        published_abi_cutoff,
+        downstream_outcome: WrapperEarlyCutoffOutcome::ReuseDownstream {
+            unchanged_abi_dependencies: hit.unchanged_abi_dependencies,
+            rlib_body_changed_count: hit.rlib_body_changed_count,
+            frontier_digest_hex: hit.frontier_digest_hex.clone(),
+        },
+    };
+    write_unit_abi_cutoff_sidecar_atomic(&sidecar_path, &sidecar)?;
+    Ok(Some(sidecar_path))
+}
+
+struct PreparedAbiCutoffEvaluation {
+    metadata: RustcAbiMetadata,
+    resolved: Vec<ResolvedUpstreamArtifact>,
+    rustc_version_digest: [u8; BLAKE3_DIGEST_BYTES],
+    artifact_limit: u64,
+    current_dependencies: Vec<DownstreamAbiDependency>,
+    frontier_digest_hex: String,
+    output_contracts_digest_hex: String,
+    abi_cutoff_action_digest_hex: String,
+}
+
+impl PreparedAbiCutoffEvaluation {
+    fn upstream_files(&self) -> Vec<UpstreamAbiArtifactFiles<'_>> {
+        let mut upstream_files = Vec::with_capacity(self.resolved.len());
+        for item in &self.resolved {
+            upstream_files.push(UpstreamAbiArtifactFiles {
+                extern_name: &item.extern_name,
+                abi: UnitAbiCutoffFiles {
+                    crate_name: &item.crate_name,
+                    crate_type: item.crate_type,
+                    target_triple: &self.metadata.target_triple,
+                    rustc_version_digest: self.rustc_version_digest,
+                    rmeta_path: &item.rmeta_path,
+                    proc_macro_dylib_path: item.proc_macro_dylib_path.as_deref(),
+                    exported_cfg_flags: BTreeMap::new(),
+                    max_artifact_bytes: self.artifact_limit,
+                },
+                rlib_path: item.rlib_path.as_deref(),
+            });
+        }
+        upstream_files
+    }
+}
+
+fn prepare_abi_cutoff_evaluation(
+    ctx: &AbiCutoffActionContext<'_>,
+) -> Result<Option<PreparedAbiCutoffEvaluation>, Error> {
+    assert!(ctx.max_artifact_bytes > 0);
+    let mut metadata = extract_rustc_abi_metadata_from_args(ctx.arguments);
+    metadata.apply_fallback_crate_name(&ctx.action.input.crate_name);
+    metadata.apply_fallback_target_triple(&ctx.action.input.target_triple);
+    metadata.resolve_relative_externs(ctx.working_directory);
+
+    if check_early_cutoff_reuse_eligibility(&metadata, &ctx.action.input.target_kind).is_err() {
+        return Ok(None);
+    }
+
+    let mut resolved = Vec::with_capacity(metadata.externs.len());
+    for extern_arg in &metadata.externs {
+        match resolve_upstream_extern(extern_arg)? {
+            ResolvedExtern::Applicable(item) => resolved.push(item),
+            ResolvedExtern::NotApplicable(_) => return Ok(None),
+        }
+    }
+
+    let rustc_version_digest = parse_blake3_hex_32(&ctx.action.input.compiler_version_digest_blake3)?;
+    let artifact_limit = ctx.max_artifact_bytes.min(DEFAULT_MAX_ABI_ARTIFACT_BYTES);
+
+    let mut current_dependencies = Vec::with_capacity(resolved.len());
+    for item in &resolved {
+        let upstream = UpstreamAbiArtifactFiles {
+            extern_name: &item.extern_name,
+            abi: UnitAbiCutoffFiles {
+                crate_name: &item.crate_name,
+                crate_type: item.crate_type,
+                target_triple: &metadata.target_triple,
+                rustc_version_digest,
+                rmeta_path: &item.rmeta_path,
+                proc_macro_dylib_path: item.proc_macro_dylib_path.as_deref(),
+                exported_cfg_flags: BTreeMap::new(),
+                max_artifact_bytes: artifact_limit,
+            },
+            rlib_path: item.rlib_path.as_deref(),
+        };
+        let dependency = build_downstream_dependency_from_files(&upstream)
+            .map_err(|error| Error::Core(format!("early-cutoff-upstream-dep:{error}")))?;
+        current_dependencies.push(dependency);
+    }
+    let current_dependencies = canonicalize_downstream_dependencies(current_dependencies)
+        .map_err(|error| Error::Core(format!("early-cutoff-canonicalize-deps:{error}")))?;
+    let frontier_digest_hex = canonical_downstream_abi_frontier_digest(&current_dependencies)
+        .map_err(|error| Error::Core(format!("early-cutoff-frontier-digest:{error}")))?;
+    let output_contracts_digest_hex = compute_output_contracts_digest(ctx.output_contracts)?;
+    let abi_cutoff_action_digest_hex = compute_abi_cutoff_action_digest_internal(
+        ctx,
+        &metadata,
+        &resolved,
+        &frontier_digest_hex,
+        &output_contracts_digest_hex,
+    )?;
+
+    Ok(Some(PreparedAbiCutoffEvaluation {
+        metadata,
+        resolved,
+        rustc_version_digest,
+        artifact_limit,
+        current_dependencies,
+        frontier_digest_hex,
+        output_contracts_digest_hex,
+        abi_cutoff_action_digest_hex,
+    }))
+}
+
+fn compute_abi_cutoff_action_digest_internal(
+    ctx: &AbiCutoffActionContext<'_>,
+    metadata: &RustcAbiMetadata,
+    resolved: &[ResolvedUpstreamArtifact],
+    frontier_digest_hex: &str,
+    output_contracts_digest_hex: &str,
+) -> Result<String, Error> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ABI_CUTOFF_ACTION_DOMAIN.as_bytes());
+    hasher.update(&[FIELD_SEPARATOR]);
+
+    // 1. Policy & wrapper execution envelope.
+    hash_str_tagged(&mut hasher, b"policy_id", ctx.policy_id)?;
+    hash_str_tagged(&mut hasher, b"real_compiler_path", ctx.real_compiler_path)?;
+    let working_dir_text = ctx
+        .working_directory
+        .to_str()
+        .ok_or_else(|| Error::Policy("abi-cutoff-working-dir-not-utf8".to_string()))?;
+    hash_str_tagged(&mut hasher, b"working_directory", working_dir_text)?;
+    hash_effects(&mut hasher, ctx.effects);
+    hash_limits(&mut hasher, ctx.limits);
+
+    // 2. Non-volatile RustUnitActionInput identity (excluding volatile .rlib digests of covered
+    //    --extern dependencies, which are bound via frontier_digest_hex below).
+    let action_in = &ctx.action.input;
+    hash_str_tagged(&mut hasher, b"unit_id", &action_in.unit_id)?;
+    hash_str_tagged(&mut hasher, b"package_id", &action_in.package_id)?;
+    hash_str_tagged(&mut hasher, b"crate_name", &action_in.crate_name)?;
+    hash_str_tagged(&mut hasher, b"target_kind", &action_in.target_kind)?;
+    hash_str_tagged(&mut hasher, b"execution_kind", &action_in.execution_kind)?;
+    hash_str_tagged(&mut hasher, b"host_triple", &action_in.host_triple)?;
+    hash_str_tagged(&mut hasher, b"target_triple", &action_in.target_triple)?;
+    hash_str_tagged(&mut hasher, b"profile", &action_in.profile)?;
+    hash_str_tagged(&mut hasher, b"mode", &action_in.mode)?;
+    hash_len_u64(&mut hasher, action_in.features.len())?;
+    for feature in &action_in.features {
+        hash_str_tagged(&mut hasher, b"feature", feature)?;
+    }
+    hash_str_tagged(&mut hasher, b"source_digest_blake3", &action_in.source_digest_blake3)?;
+    hash_str_tagged(&mut hasher, b"compiler_digest_blake3", &action_in.compiler_digest_blake3)?;
+    hash_str_tagged(&mut hasher, b"compiler_version_digest_blake3", &action_in.compiler_version_digest_blake3)?;
+    hash_str_tagged(&mut hasher, b"toolchain_closure_digest_blake3", &action_in.toolchain_closure_digest_blake3)?;
+    hash_str_tagged(&mut hasher, b"execution_platform_digest_blake3", &action_in.execution_platform_digest_blake3)?;
+    hash_str_tagged(&mut hasher, b"compiler_policy_digest_blake3", &action_in.compiler_policy_digest_blake3)?;
+
+    hash_len_u64(&mut hasher, action_in.semantic_arguments.len())?;
+    for sem_arg in &action_in.semantic_arguments {
+        hash_str_tagged(&mut hasher, b"semantic_arg", &sem_arg.value)?;
+        hasher.update(&[
+            u8::from(sem_arg.contains_absolute_path),
+            u8::from(sem_arg.absolute_paths_classified),
+        ]);
+    }
+
+    hash_env_map(&mut hasher, b"action_env", &action_in.admitted_environment)?;
+    hash_env_map(&mut hasher, b"request_env", ctx.admitted_environment)?;
+
+    hash_len_u64(&mut hasher, action_in.host_artifacts.len())?;
+    for artifact in &action_in.host_artifacts {
+        hash_str_tagged(&mut hasher, b"host_role", &artifact.role)?;
+        hash_str_tagged(&mut hasher, b"host_name", &artifact.name)?;
+        hash_str_tagged(&mut hasher, b"host_digest", &artifact.digest_blake3)?;
+    }
+
+    hash_len_u64(&mut hasher, action_in.build_script_facts.len())?;
+    for fact in &action_in.build_script_facts {
+        hash_str_tagged(&mut hasher, b"build_fact_name", &fact.name)?;
+        hash_str_tagged(&mut hasher, b"build_fact_digest", &fact.value_digest_blake3)?;
+    }
+
+    hash_len_u64(&mut hasher, action_in.native_link_facts.len())?;
+    for fact in &action_in.native_link_facts {
+        hash_str_tagged(&mut hasher, b"native_fact_name", &fact.name)?;
+        hash_str_tagged(&mut hasher, b"native_fact_digest", &fact.value_digest_blake3)?;
+    }
+
+    let covered_extern_names: BTreeSet<&str> =
+        resolved.iter().flat_map(|item| [item.extern_name.as_str(), item.crate_name.as_str()]).collect();
+    hash_len_u64(&mut hasher, action_in.dependency_artifacts.len())?;
+    for dep in &action_in.dependency_artifacts {
+        let covered_by_frontier = matches!(dep.role.as_str(), "rlib" | "rmeta" | "extern" | "proc-macro")
+            && covered_extern_names.contains(dep.name.as_str());
+        if covered_by_frontier {
+            hasher.update(&[1_u8]);
+            hash_str_tagged(&mut hasher, b"dep_role", &dep.role)?;
+            hash_str_tagged(&mut hasher, b"dep_name", &dep.name)?;
+        } else {
+            hasher.update(&[0_u8]);
+            hash_str_tagged(&mut hasher, b"dep_role", &dep.role)?;
+            hash_str_tagged(&mut hasher, b"dep_name", &dep.name)?;
+            hash_str_tagged(&mut hasher, b"dep_digest", &dep.digest_blake3)?;
+        }
+    }
+
+    // 3. Normalized CLI arguments (--extern paths and staged output destinations normalized).
+    let normalized_args = normalize_arguments_for_abi_cutoff(ctx.arguments, ctx.output_contracts);
+    hash_len_u64(&mut hasher, normalized_args.len())?;
+    for arg in &normalized_args {
+        hash_str_tagged(&mut hasher, b"arg", arg)?;
+    }
+
+    // 4. All non-extern declared inputs (sources, compiler, sysroot, directories, etc.).
+    let extern_covered_paths = collect_extern_covered_paths(metadata, resolved);
+    let mut non_extern_inputs: Vec<&DeclaredInput> = Vec::with_capacity(ctx.declared_inputs.len());
+    for input in ctx.declared_inputs {
+        if !is_extern_covered_declared_input(input, ctx.working_directory, &extern_covered_paths) {
+            non_extern_inputs.push(input);
+        }
+    }
+    non_extern_inputs.sort();
+    hash_len_u64(&mut hasher, non_extern_inputs.len())?;
+    for input in non_extern_inputs {
+        hash_str_tagged(&mut hasher, b"input_role", &input.role)?;
+        hash_str_tagged(&mut hasher, b"input_path", &input.path)?;
+        let kind_tag = match input.kind {
+            DeclaredInputKind::File => 0_u8,
+            DeclaredInputKind::Directory => 1_u8,
+        };
+        hasher.update(&[kind_tag]);
+        hash_str_tagged(&mut hasher, b"input_digest", &input.digest_blake3)?;
+    }
+
+    // 5. Expected output contracts digest + canonical upstream ABI frontier digest.
+    hash_str_tagged(&mut hasher, b"output_contracts_digest", output_contracts_digest_hex)?;
+    hash_str_tagged(&mut hasher, b"frontier_digest", frontier_digest_hex)?;
+
+    let digest = hasher.finalize().to_hex().to_string();
+    assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
+    Ok(digest)
+}
+
+fn collect_extern_covered_paths(
+    metadata: &RustcAbiMetadata,
+    resolved: &[ResolvedUpstreamArtifact],
+) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::new();
+    let mut record_path = |path: &Path| {
+        paths.insert(path.to_path_buf());
+        if let Ok(canonical) = fs::canonicalize(path) {
+            paths.insert(canonical);
+        }
+    };
+    for extern_arg in &metadata.externs {
+        record_path(&extern_arg.artifact_path);
+    }
+    for item in resolved {
+        record_path(&item.rmeta_path);
+        if let Some(rlib) = &item.rlib_path {
+            record_path(rlib);
+        }
+        if let Some(dylib) = &item.proc_macro_dylib_path {
+            record_path(dylib);
+        }
+    }
+    paths
+}
+
+fn is_extern_covered_declared_input(
+    input: &DeclaredInput,
+    working_directory: &Path,
+    extern_covered_paths: &BTreeSet<PathBuf>,
+) -> bool {
+    if input.kind != DeclaredInputKind::File {
+        return false;
+    }
+    if matches!(input.role.as_str(), "compiler" | "source" | "sysroot") {
+        return false;
+    }
+    let raw_path = Path::new(&input.path);
+    if extern_covered_paths.contains(raw_path) {
+        return true;
+    }
+    let resolved = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        working_directory.join(raw_path)
+    };
+    if extern_covered_paths.contains(&resolved) {
+        return true;
+    }
+    if let Ok(canonical) = fs::canonicalize(&resolved)
+        && extern_covered_paths.contains(&canonical)
+    {
+        return true;
+    }
+    false
+}
+
+fn normalize_arguments_for_abi_cutoff(args: &[String], contracts: &[WrapperOutputContract]) -> Vec<String> {
+    let common_parent_text = common_contract_parent_text(contracts);
+    let mut normalized = Vec::with_capacity(args.len());
+    let mut index = 0_usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let next = args.get(index.saturating_add(1)).map(String::as_str);
+
+        if arg == "--extern"
+            && let Some(spec) = next
+            && let Some((lhs, path)) = spec.split_once('=')
+            && !lhs.is_empty()
+            && !path.is_empty()
+        {
+            normalized.push("--extern".to_string());
+            normalized.push(format!("{lhs}={NORMALIZED_EXTERN_PLACEHOLDER}"));
+            index = index.saturating_add(2);
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--extern=")
+            && let Some((lhs, path)) = spec.split_once('=')
+            && !lhs.is_empty()
+            && !path.is_empty()
+        {
+            normalized.push(format!("--extern={lhs}={NORMALIZED_EXTERN_PLACEHOLDER}"));
+            index = index.saturating_add(1);
+            continue;
+        }
+
+        let mut value = if let Some(parent_text) = common_parent_text.as_deref() {
+            let out_dir_assignment = format!("--out-dir={parent_text}");
+            if arg == parent_text {
+                NORMALIZED_STAGE_PLACEHOLDER.to_string()
+            } else if arg == out_dir_assignment {
+                format!("--out-dir={NORMALIZED_STAGE_PLACEHOLDER}")
+            } else {
+                arg.to_string()
+            }
+        } else {
+            arg.to_string()
+        };
+        for contract in contracts {
+            let staged_placeholder = format!("{NORMALIZED_STAGE_PLACEHOLDER}/{}", contract.staged_relative_path);
+            value = value.replace(&contract.destination_path, &staged_placeholder);
+        }
+        normalized.push(value);
+        index = index.saturating_add(1);
+    }
+    normalized
+}
+
+fn common_contract_parent_text(contracts: &[WrapperOutputContract]) -> Option<String> {
+    let first = contracts.first()?;
+    let parent = Path::new(&first.destination_path).parent()?;
+    if contracts
+        .iter()
+        .skip(1)
+        .any(|contract| Path::new(&contract.destination_path).parent() != Some(parent))
+    {
+        return None;
+    }
+    parent.to_str().map(str::to_string)
+}
+
+fn hash_effects(hasher: &mut blake3::Hasher, effects: &WrapperEffectPolicy) {
+    let fs_tag = match effects.filesystem {
+        FilesystemEffect::DeclaredRoots => 0_u8,
+    };
+    let net_tag = match effects.network {
+        NetworkEffect::Deny => 0_u8,
+    };
+    let clock_tag = match effects.clock {
+        AmbientEffect::Allow => 1_u8,
+        AmbientEffect::Deny => 0_u8,
+    };
+    let rand_tag = match effects.randomness {
+        AmbientEffect::Allow => 1_u8,
+        AmbientEffect::Deny => 0_u8,
+    };
+    hasher.update(&[fs_tag, net_tag, clock_tag, rand_tag]);
+}
+
+fn hash_limits(hasher: &mut blake3::Hasher, limits: &WrapperResourceLimits) {
+    hasher.update(&limits.elapsed_millis.to_be_bytes());
+    hasher.update(&limits.stdout_bytes.to_be_bytes());
+    hasher.update(&limits.stderr_bytes.to_be_bytes());
+    hasher.update(&limits.artifact_bytes.to_be_bytes());
+}
+
+fn hash_env_map(hasher: &mut blake3::Hasher, label: &[u8], env: &BTreeMap<String, String>) -> Result<(), Error> {
+    hasher.update(label);
+    hasher.update(&[FIELD_SEPARATOR]);
+    hash_len_u64(hasher, env.len())?;
+    for (key, value) in env {
+        hash_str_tagged(hasher, b"env_k", key)?;
+        hash_str_tagged(hasher, b"env_v", value)?;
+    }
+    Ok(())
+}
+
+fn hash_len_u64(hasher: &mut blake3::Hasher, len: usize) -> Result<(), Error> {
+    let len_u64 = u64::try_from(len).map_err(|_| Error::Bound("abi-cutoff-hash-len-unrepresentable".to_string()))?;
+    hasher.update(&len_u64.to_be_bytes());
+    Ok(())
+}
+
+fn hash_str_tagged(hasher: &mut blake3::Hasher, tag: &[u8], value: &str) -> Result<(), Error> {
+    hasher.update(tag);
+    hasher.update(&[FIELD_SEPARATOR]);
+    hash_len_u64(hasher, value.len())?;
+    hasher.update(value.as_bytes());
+    Ok(())
+}
+
 struct ResolvedUpstreamArtifact {
     extern_name: String,
     crate_name: String,
@@ -890,14 +1760,58 @@ fn parse_flag_value<'a>(arg: &'a str, next: Option<&'a str>, flag: &str) -> Opti
 }
 
 fn parse_codegen_option<'a>(arg: &'a str, next: Option<&'a str>) -> Option<(&'a str, usize)> {
-    if arg == "-C" {
+    if arg == "-C" || arg == "--codegen" {
         return next.map(|value| (value, 2));
+    }
+    if let Some(value) = arg.strip_prefix("--codegen=") {
+        if value.is_empty() {
+            return None;
+        }
+        return Some((value, 1));
     }
     let value = arg.strip_prefix("-C")?;
     if value.is_empty() {
         return None;
     }
     Some((value, 1))
+}
+
+fn is_disabled_codegen_bool(value: &str) -> bool {
+    matches!(value, "no" | "n" | "false" | "off")
+}
+
+fn codegen_option_enables_lto(option: &str) -> bool {
+    if matches!(option, "lto" | "linker-plugin-lto" | "prefer-dynamic") {
+        return true;
+    }
+    if let Some(value) = option.strip_prefix("lto=") {
+        return !is_disabled_codegen_bool(value);
+    }
+    if let Some(value) = option.strip_prefix("linker-plugin-lto=") {
+        return !is_disabled_codegen_bool(value);
+    }
+    if let Some(value) = option.strip_prefix("prefer-dynamic=") {
+        return !is_disabled_codegen_bool(value);
+    }
+    false
+}
+
+fn codegen_option_enables_embed_bitcode(option: &str) -> bool {
+    if option == "embed-bitcode" {
+        return true;
+    }
+    if let Some(value) = option.strip_prefix("embed-bitcode=") {
+        return !is_disabled_codegen_bool(value);
+    }
+    false
+}
+
+fn is_builtin_pathless_extern(spec: &str) -> bool {
+    if spec.contains('=') {
+        return false;
+    }
+    let extern_name = spec.rsplit(':').next().unwrap_or("");
+    matches!(extern_name, "proc_macro" | "std" | "core" | "alloc")
 }
 
 fn parse_extern_arg(spec: &str) -> Option<ExternArtifactArg> {
@@ -939,6 +1853,15 @@ fn strip_matching_quotes(value: &str) -> &str {
 
 fn emit_arg_includes_metadata(value: &str) -> bool {
     value.split(',').any(|item| item == "metadata" || item.starts_with("metadata="))
+}
+
+fn collect_emit_kinds(value: &str, out: &mut BTreeSet<String>) {
+    for item in value.split(',') {
+        let kind = item.split_once('=').map_or(item, |(name, _path)| name);
+        if !kind.is_empty() {
+            out.insert(kind.to_string());
+        }
+    }
 }
 
 fn resolve_primary_crate_type(crate_types: &[String]) -> String {
@@ -1543,5 +2466,150 @@ mod tests {
         assert_eq!(plain_report.published_abi_cutoff, None);
         assert!(matches!(plain_report.downstream_outcome, WrapperEarlyCutoffOutcome::NotApplicable { .. }));
         assert_eq!(plain_report.sidecar_path, None);
+    }
+
+    #[test]
+    fn early_cutoff_reuse_eligibility_enforces_strict_soundness_matrix() {
+        let parse = |raw: &[&str]| {
+            let args = raw.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+            extract_rustc_abi_metadata_from_args(&args)
+        };
+
+        // Eligible: non-linking lib/rlib with explicit --extern and no LTO.
+        let lib_meta = parse(&["--crate-type=lib", "--emit=link", "--extern", "dep=/tmp/libdep.rlib"]);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&lib_meta, "lib"), Ok(()));
+
+        let rlib_meta = parse(&[
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-C",
+            "lto=no",
+            "-Cembed-bitcode=no",
+            "--extern",
+            "proc_macro",
+            "--extern=dep=/tmp/libdep.rlib",
+        ]);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&rlib_meta, "rlib"), Ok(()));
+
+        // Metadata-only lib with explicit embed-bitcode=yes is still non-linking.
+        let meta_only = parse(&[
+            "--crate-type=rlib",
+            "--emit=dep-info,metadata",
+            "-C",
+            "embed-bitcode=yes",
+            "--extern=dep=/tmp/libdep.rmeta",
+        ]);
+        assert!(meta_only.is_metadata_only_emit());
+        assert_eq!(check_early_cutoff_reuse_eligibility(&meta_only, "lib"), Ok(()));
+
+        // Rejected: explicit embed-bitcode=yes when linking.
+        let link_bitcode = parse(&[
+            "--crate-type=rlib",
+            "--emit=link",
+            "-C",
+            "embed-bitcode=yes",
+            "--extern=dep=/tmp/libdep.rlib",
+        ]);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&link_bitcode, "lib"), Err("embed-bitcode-with-link"));
+
+        // Rejected: linking / non-lib crate types (even with --emit=metadata!).
+        for forbidden_crate_type in ["bin", "cdylib", "dylib", "staticlib", "proc-macro"] {
+            let meta = parse(&[
+                "--crate-type",
+                forbidden_crate_type,
+                "--emit=metadata",
+                "--extern=dep=/tmp/libdep.rlib",
+            ]);
+            assert_eq!(
+                check_early_cutoff_reuse_eligibility(&meta, "lib"),
+                Err("linking-or-unsupported-crate-type"),
+                "crate_type={forbidden_crate_type} must fail closed"
+            );
+        }
+
+        // Rejected: mixed crate types including a linking type.
+        let mixed = parse(&["--crate-type=rlib,cdylib", "--extern=dep=/tmp/libdep.rlib"]);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&mixed, "lib"), Err("linking-or-unsupported-crate-type"));
+
+        // Rejected: omitted --crate-type (defaults to bin in rustc).
+        let omitted_type = parse(&["--emit=link", "--extern=dep=/tmp/libdep.rlib"]);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&omitted_type, "lib"), Err("missing-explicit-crate-type"));
+
+        // Rejected: linking target_kind.
+        assert_eq!(check_early_cutoff_reuse_eligibility(&lib_meta, "bin"), Err("linking-or-unsupported-target-kind"));
+        assert_eq!(
+            check_early_cutoff_reuse_eligibility(&lib_meta, "proc-macro"),
+            Err("linking-or-unsupported-target-kind")
+        );
+
+        // Rejected: all LTO / linker-plugin-lto / prefer-dynamic flag forms.
+        for lto_args in [
+            vec!["--crate-type=rlib", "-C", "lto", "--extern=dep=/tmp/libdep.rlib"],
+            vec!["--crate-type=rlib", "-Clto=thin", "--extern=dep=/tmp/libdep.rlib"],
+            vec![
+                "--crate-type=rlib",
+                "--codegen",
+                "lto=fat",
+                "--extern=dep=/tmp/libdep.rlib",
+            ],
+            vec![
+                "--crate-type=rlib",
+                "--codegen=lto=yes",
+                "--extern=dep=/tmp/libdep.rlib",
+            ],
+            vec![
+                "--crate-type=rlib",
+                "-C",
+                "linker-plugin-lto",
+                "--extern=dep=/tmp/libdep.rlib",
+            ],
+            vec![
+                "--crate-type=rlib",
+                "-C",
+                "prefer-dynamic=yes",
+                "--extern=dep=/tmp/libdep.rlib",
+            ],
+        ] {
+            let meta = parse(&lto_args);
+            assert!(meta.has_lto_flag, "expected LTO flag detection for {lto_args:?}");
+            assert_eq!(check_early_cutoff_reuse_eligibility(&meta, "lib"), Err("lto-flag-enabled"));
+        }
+
+        // Rejected: no externs or unresolved pathless extern.
+        let no_externs = parse(&["--crate-type=rlib", "--emit=link"]);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&no_externs, "lib"), Err("no-extern-dependencies"));
+
+        let unresolved = parse(&[
+            "--crate-type=rlib",
+            "--extern",
+            "dep",
+            "--extern=other=/tmp/libother.rlib",
+        ]);
+        assert!(unresolved.has_unresolved_extern);
+        assert_eq!(check_early_cutoff_reuse_eligibility(&unresolved, "lib"), Err("unresolved-extern-argument"));
+    }
+
+    #[test]
+    fn abi_cutoff_index_io_validates_and_rejects_non_regular_and_oversize_entries() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let digest_hex = hex_digest(b"abi-cutoff-index-test");
+        let index_path = abi_cutoff_index_path(root.path(), &digest_hex).expect("index path");
+
+        // Missing file returns Ok(None).
+        assert_eq!(read_abi_cutoff_index_entry_optional(&index_path).expect("missing optional"), None);
+
+        // Directory at index path MUST be rejected as non-regular file.
+        fs::create_dir_all(&index_path).expect("create dir at index path");
+        let dir_err = read_abi_cutoff_index_entry_bounded(&index_path).expect_err("dir must fail closed");
+        assert!(matches!(dir_err, Error::Policy(_)));
+        fs::remove_dir_all(&index_path).expect("remove dir");
+
+        // Oversize file (> MAX_ABI_CUTOFF_INDEX_BYTES) MUST be rejected.
+        fs::create_dir_all(index_path.parent().expect("parent")).expect("create parent");
+        let oversize = vec![b' '; usize::try_from(MAX_ABI_CUTOFF_INDEX_BYTES).expect("usize") + 8];
+        fs::write(&index_path, &oversize).expect("write oversize");
+        let bound_err = read_abi_cutoff_index_entry_bounded(&index_path).expect_err("oversize must fail closed");
+        assert!(matches!(bound_err, Error::Bound(_)));
     }
 }
