@@ -1613,10 +1613,12 @@
           check-store-retention-policy = checkStoreRetentionPolicy;
           check-store-overlay-policy = checkStoreOverlayPolicy;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          rustc-wrapper = rustcWrapper;
+        }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           android-apk-adapter = androidApkAdapter;
           oci-distribution-registry = pkgs.distribution;
-          rustc-wrapper = rustcWrapper;
           kernelscript-compiler = kernelscriptExperiment.compiler;
           kernelscript-core-adapter = kernelscriptCoreAdapter;
           kernelscript-production = kernelscriptExperiment.artifacts;
