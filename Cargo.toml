@@ -49,6 +49,7 @@ members = [
   "crates/mantle-application-contract",
   "crates/mantle-portable-client-core",
   "crates/mantle-build-contract",
+  "crates/mantle-store-contract",
   "crates/crunch-eval",
   "crates/crunch-eval-budget-core",
   "crates/crunch-evaluation-stream-core",
@@ -91,6 +92,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+mantle-store-contract = { path = "crates/mantle-store-contract" }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 
 [workspace.metadata.octet]
 default_scope = ["-p", "crunch-build"]

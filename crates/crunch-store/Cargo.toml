@@ -21,6 +21,7 @@ crunch-gc-core = { path = "../crunch-gc-core" }
 crunch-nar = { path = "../crunch-nar" }
 crunch-overlay-core = { path = "../crunch-overlay-core" }
 crunch-repair-core = { path = "../crunch-repair-core" }
+mantle-store-contract = { workspace = true }
 ed25519-dalek = "2.1.1"
 md-5 = "0.10.6"
 nix-compat = { path = "../../vendor/nix-compat", features = ["serde", "wire"] }

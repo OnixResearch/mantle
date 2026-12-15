@@ -1,0 +1,22 @@
+[package]
+name = "mantle-store-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-std canonical store schema, backend capability profile, root namespace, and error prefix contract for Mantle and downstream consumers"
+
+[dependencies]
+serde = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

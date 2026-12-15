@@ -40,9 +40,15 @@ use crate::Error;
 use crate::StoreBackend;
 use crate::StoreBackendCapabilityProfile;
 
-pub const STORE_STATE_SCHEMA: &str = "mantle-store-state-v1";
-pub const STORE_BACKEND_STATE_SCHEMA: &str = "mantle-store-state-v2";
-pub const STORE_IDENTITY_FILE_NAME: &str = "store-identity.json";
+pub use mantle_store_contract::STORE_BACKEND_STATE_SCHEMA;
+pub use mantle_store_contract::STORE_IDENTITY_FILE_NAME;
+pub use mantle_store_contract::STORE_STATE_SCHEMA;
+pub use mantle_store_contract::StoreIdentityRecord;
+use mantle_store_contract::CASITA_TRUST_FILE_NAME;
+use mantle_store_contract::ERR_STORE_BACKEND_MISMATCH;
+use mantle_store_contract::ERR_STORE_IDENTITY_MISMATCH;
+use mantle_store_contract::MAX_LAYER_TRUST_KEYS;
+
 pub const STORE_OVERLAY_REPORT_SCHEMA: &str = "mantle-store-overlay-report-v2";
 
 const STORE_OVERLAY_POLICY_SCHEMA: &str = "mantle-store-overlay-policy-v1";
@@ -52,7 +58,6 @@ const FILE_HASH_BUFFER_BYTES: usize = 65_536;
 const DIRECTORY_IDENTITY_DOMAIN: &[u8] = b"mantle.overlay.directory.v1";
 pub(crate) const OVERLAY_TRUSTED_PUBLIC_KEYS_FILE_NAME: &str = "overlay-trusted-public-keys";
 pub(crate) const LOCAL_SIGNING_KEY_FILE_NAME: &str = "signing-key";
-const MAX_LAYER_TRUST_KEYS: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct StoreOverlayRuntimePolicy {
@@ -101,17 +106,6 @@ pub struct StoreOverlayGenerationPolicy {
     pub bind_blobs: bool,
     pub revalidate_before_execution: bool,
     pub revalidate_before_output_admission: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoreIdentityRecord {
-    pub schema: String,
-    pub logical_prefix: String,
-    pub trust_policy_id: String,
-    /// Absent only in legacy v1 records, which unambiguously select Snix.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -214,7 +208,7 @@ fn observe_store_identity(state_dir: &Path, maximum_identity_bytes: u64) -> Resu
             identity_filename = true;
         } else if !matches!(
             name.to_str(),
-            Some("store-mutation.lock" | "signing-key" | "casita-trusted-public-keys" | "overlay-trusted-public-keys")
+            Some("store-mutation.lock" | "signing-key" | CASITA_TRUST_FILE_NAME | "overlay-trusted-public-keys")
         ) {
             other_content = true;
         }
@@ -289,10 +283,10 @@ fn store_open_rejection_error(
     } = requested;
     match rejection {
         StoreOpenRejection::UnsupportedIdentity => {
-            Error::Store("store-backend-mismatch: unsupported store identity schema or backend".to_string())
+            Error::Store(format!("{ERR_STORE_BACKEND_MISMATCH}: unsupported store identity schema or backend"))
         }
         StoreOpenRejection::BackendMismatch(actual) => Error::Store(format!(
-            "store-backend-mismatch: requested {}, state declares {}",
+            "{ERR_STORE_BACKEND_MISMATCH}: requested {}, state declares {}",
             backend.as_str(),
             actual.as_str(),
         )),
@@ -300,10 +294,10 @@ fn store_open_rejection_error(
             observed_prefix,
             observed_trust,
         } => Error::Store(format!(
-            "store-identity-mismatch: requested prefix={logical_prefix} trust={trust_policy_id}, observed prefix={observed_prefix} trust={observed_trust}",
+            "{ERR_STORE_IDENTITY_MISMATCH}: requested prefix={logical_prefix} trust={trust_policy_id}, observed prefix={observed_prefix} trust={observed_trust}",
         )),
         StoreOpenRejection::IdentitylessContent => Error::Store(format!(
-            "store-backend-mismatch: state directory {} has content but no backend identity",
+            "{ERR_STORE_BACKEND_MISMATCH}: state directory {} has content but no backend identity",
             state_dir.display(),
         )),
         StoreOpenRejection::OverlayUnsupported => {
