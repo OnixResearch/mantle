@@ -66,6 +66,10 @@ pub const MAX_DWARF_STRING_BYTES: usize = 512;
 /// Maximum DWARF string path leak samples surfaced per report.
 pub const MAX_DWARF_PATH_LEAKS: usize = 64;
 
+/// ELF64 section header flag indicating a compressed section (`SHF_COMPRESSED`,
+/// ELF gABI `0x800`).
+pub const SHF_COMPRESSED: u64 = 0x800;
+
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HEADER_BYTES: usize = 60;
 const AR_HEADER_TRAILER: &[u8; 2] = b"`\n";
@@ -154,6 +158,8 @@ pub struct EntropyScanReport {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dwarf_string_path_leaks: Vec<DwarfStringPathLeak>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compressed_dwarf_sections: Vec<String>,
 }
 
 /// Primary root-cause classification for a reproducibility divergence between
@@ -338,6 +344,8 @@ pub struct ReproDiffReport {
     pub debug_str_path_leaks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dwarf_string_path_leaks: Vec<DwarfStringPathLeak>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compressed_dwarf_sections: Vec<String>,
 }
 
 /// Independent environmental or filesystem axis perturbed by the adversarial
@@ -593,6 +601,7 @@ struct ParsedArMember<'a> {
 
 struct ParsedElfSection<'a> {
     summary: ElfSectionSummary,
+    sh_flags: u64,
     data: &'a [u8],
 }
 
@@ -618,6 +627,7 @@ pub fn build_entropy_scan_report(bytes: &[u8], forbidden_literals: &[&str]) -> E
     let artifact_blake3 = blake3::hash(bytes).to_hex().to_string();
     let (findings, truncated) = scan_with_patterns(bytes, AMBIENT_ENTROPY_PATTERNS, forbidden_literals);
     let dwarf_string_path_leaks = analyze_artifact_dwarf_string_leaks(bytes, forbidden_literals);
+    let compressed_dwarf_sections = detect_artifact_compressed_dwarf_sections(bytes);
     let clean = findings.is_empty() && dwarf_string_path_leaks.is_empty();
     assert_eq!(clean, findings.is_empty() && dwarf_string_path_leaks.is_empty());
     EntropyScanReport {
@@ -628,6 +638,7 @@ pub fn build_entropy_scan_report(bytes: &[u8], forbidden_literals: &[&str]) -> E
         findings,
         truncated,
         dwarf_string_path_leaks,
+        compressed_dwarf_sections,
     }
 }
 
@@ -789,7 +800,9 @@ fn collect_elf_sections_dwarf_string_leaks(
         if all_leaks.len() >= MAX_DWARF_PATH_LEAKS {
             break;
         }
-        if !is_elf_debug_str_section(&section.summary.name) {
+        if !is_elf_debug_str_section(&section.summary.name)
+            || is_elf_compressed_debug_str_section(&section.summary.name, section.sh_flags)
+        {
             continue;
         }
         let section_label = format_elf_section_label(member_prefix, &section.summary.name);
@@ -800,6 +813,64 @@ fn collect_elf_sections_dwarf_string_leaks(
             all_leaks.insert(leak);
         }
     }
+}
+
+fn collect_elf_compressed_dwarf_sections(
+    sections: &[ParsedElfSection<'_>],
+    member_prefix: Option<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    for section in sections {
+        if out.len() >= MAX_ELF_SECTIONS {
+            break;
+        }
+        if is_elf_compressed_debug_str_section(&section.summary.name, section.sh_flags) {
+            out.insert(format_elf_section_label(member_prefix, &section.summary.name));
+        }
+    }
+}
+
+/// Detect compressed DWARF string sections in a 64-bit little-endian ELF
+/// artifact: `.debug_str` / `.debug_line_str` carrying `SHF_COMPRESSED`
+/// (`0x800`), or legacy GNU `.zdebug_str` / `.zdebug_line_str` sections.
+///
+/// Returns deterministically sorted, deduplicated section names (bounded by
+/// [`MAX_ELF_SECTIONS`]), or an empty `Vec` safely for non-ELF or corrupt
+/// inputs.
+#[must_use]
+pub fn detect_elf64_le_compressed_dwarf_sections(bytes: &[u8]) -> Vec<String> {
+    let Some(sections) = parse_elf64_le_internal(bytes) else {
+        return Vec::new();
+    };
+    let mut found = BTreeSet::new();
+    collect_elf_compressed_dwarf_sections(&sections, None, &mut found);
+    found.into_iter().collect()
+}
+
+/// Detect compressed DWARF string sections in an artifact — either a direct
+/// 64-bit little-endian ELF binary/object OR a GNU `ar` archive (`.rlib`/`.a`)
+/// containing ELF64 `.o` members.
+///
+/// Compressed sections include `.debug_str`/`.debug_line_str` with
+/// `SHF_COMPRESSED` (`0x800`) and GNU `.zdebug_str`/`.zdebug_line_str`.
+/// For GNU `ar` members, names are attributed as `<member>:<section>`.
+#[must_use]
+pub fn detect_artifact_compressed_dwarf_sections(bytes: &[u8]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    if let Some(sections) = parse_elf64_le_internal(bytes) {
+        collect_elf_compressed_dwarf_sections(&sections, None, &mut found);
+    } else if let Some(members) = parse_gnu_ar_internal(bytes) {
+        for member in &members {
+            if found.len() >= MAX_ELF_SECTIONS {
+                break;
+            }
+            let Some(sections) = parse_elf64_le_internal(member.payload) else {
+                continue;
+            };
+            collect_elf_compressed_dwarf_sections(&sections, Some(member.summary.name.as_str()), &mut found);
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Inspect all `.debug_str` and `.debug_line_str` (DWARF v5) sections in a
@@ -892,6 +963,7 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
         assert_eq!(left_blake3, right_blake3);
         let build_id_hex = extract_elf64_le_build_id_hex(left);
         let dwarf_string_path_leaks = analyze_artifact_dwarf_string_leaks(left, &forbidden_refs);
+        let compressed_dwarf_sections = detect_artifact_compressed_dwarf_sections(left);
         let debug_str_path_leaks: Vec<String> = dwarf_string_path_leaks
             .iter()
             .map(|leak| leak.leaked_path.clone())
@@ -916,6 +988,7 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
             dwarf_sections_diverged: Vec::new(),
             debug_str_path_leaks,
             dwarf_string_path_leaks,
+            compressed_dwarf_sections,
         };
     }
 
@@ -932,6 +1005,29 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
         acc.right_build_id_hex = extract_elf64_le_build_id_hex(right);
         classify_raw_divergence(left, right, options, None, &mut acc.findings)
     };
+
+    let mut compressed_set = BTreeSet::new();
+    for section in detect_artifact_compressed_dwarf_sections(left)
+        .into_iter()
+        .chain(detect_artifact_compressed_dwarf_sections(right))
+    {
+        if compressed_set.len() >= MAX_ELF_SECTIONS {
+            break;
+        }
+        compressed_set.insert(section);
+    }
+    let compressed_dwarf_sections: Vec<String> = compressed_set.into_iter().collect();
+    if !compressed_dwarf_sections.is_empty() {
+        push_finding(&mut acc.findings, DivergenceFinding {
+            category: DivergenceCategory::DebugInfoDivergence,
+            summary: format!(
+                "compressed DWARF string section(s) present ({}); uncompressed DWARF string leak scanning skipped",
+                compressed_dwarf_sections.join(", ")
+            ),
+            location: compressed_dwarf_sections.first().cloned(),
+            byte_offset: None,
+        });
+    }
 
     acc.findings.truncate(MAX_DIVERGENCE_FINDINGS);
     assert_ne!(primary_category, DivergenceCategory::Identical);
@@ -953,6 +1049,7 @@ pub fn classify_artifact_divergence(left: &[u8], right: &[u8], options: &ReproDi
         dwarf_sections_diverged: acc.dwarf_sections_diverged.into_iter().take(MAX_ELF_SECTIONS).collect(),
         debug_str_path_leaks: acc.debug_str_path_leaks.into_iter().take(MAX_ENTROPY_FINDINGS).collect(),
         dwarf_string_path_leaks: acc.dwarf_string_path_leaks.into_iter().take(MAX_DWARF_PATH_LEAKS).collect(),
+        compressed_dwarf_sections,
     }
 }
 
@@ -1246,6 +1343,7 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
         let hdr_off = shoff_usize.checked_add(idx.checked_mul(e_shentsize)?)?;
         let sh_name = usize::try_from(read_u32_le(bytes, hdr_off)?).ok()?;
         let sh_type = read_u32_le(bytes, hdr_off.checked_add(4)?)?;
+        let sh_flags = read_u64_le(bytes, hdr_off.checked_add(8)?)?;
         let sh_offset = read_u64_le(bytes, hdr_off.checked_add(24)?)?;
         let sh_size = read_u64_le(bytes, hdr_off.checked_add(32)?)?;
 
@@ -1272,6 +1370,7 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
                 size_bytes: sh_size,
                 blake3: digest,
             },
+            sh_flags,
             data,
         });
     }
@@ -1806,6 +1905,11 @@ fn is_elf_debug_str_section(name: &str) -> bool {
     matches!(name, ".debug_str" | ".debug_line_str")
 }
 
+fn is_elf_compressed_debug_str_section(name: &str, sh_flags: u64) -> bool {
+    matches!(name, ".zdebug_str" | ".zdebug_line_str")
+        || (is_elf_debug_str_section(name) && (sh_flags & SHF_COMPRESSED) != 0)
+}
+
 fn record_debug_str_leaks_in_diff(
     section_label: &str,
     left_data: &[u8],
@@ -1899,8 +2003,15 @@ fn compare_shared_elf_section(
     if is_dwarf && acc.dwarf_sections_diverged.len() < MAX_ELF_SECTIONS {
         acc.dwarf_sections_diverged.insert(label.clone());
     }
+    let left_compressed_str = is_elf_compressed_debug_str_section(&l.name, left_sec.sh_flags);
+    let right_compressed_str = is_elf_compressed_debug_str_section(&r.name, right_sec.sh_flags);
     let dwarf_string_leak = if is_elf_debug_str_section(&l.name) {
-        record_debug_str_leaks_in_diff(&label, left_sec.data, right_sec.data, options, acc)
+        match (left_compressed_str, right_compressed_str) {
+            (false, false) => record_debug_str_leaks_in_diff(&label, left_sec.data, right_sec.data, options, acc),
+            (false, true) => record_debug_str_leaks_in_single(&label, left_sec.data, options, acc),
+            (true, false) => record_debug_str_leaks_in_single(&label, right_sec.data, options, acc),
+            (true, true) => None,
+        }
     } else {
         None
     };
@@ -1916,7 +2027,9 @@ fn compare_shared_elf_section(
             location: Some(label),
             byte_offset: Some(dwarf_leak.byte_offset),
         });
-    } else if let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options) {
+    } else if !(left_compressed_str || right_compressed_str)
+        && let Some(path_leak) = detect_path_leak_in_diff(left_sec.data, right_sec.data, options)
+    {
         flags.path_leak_found = true;
         let summary = if is_dwarf {
             format!("ELF DWARF section '{}' embeds differing ambient/root path '{}'", label, path_leak.context_snippet)
@@ -1949,12 +2062,17 @@ fn compare_shared_elf_section(
         });
     } else if is_dwarf {
         flags.dwarf_section_changed = true;
+        let summary = if left_compressed_str || right_compressed_str {
+            format!(
+                "compressed ELF DWARF debug section '{}' differs ({} bytes vs {} bytes; uncompressed string scan skipped)",
+                label, l.size_bytes, r.size_bytes
+            )
+        } else {
+            format!("ELF DWARF debug section '{}' differs ({} bytes vs {} bytes)", label, l.size_bytes, r.size_bytes)
+        };
         push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::DebugInfoDivergence,
-            summary: format!(
-                "ELF DWARF debug section '{}' differs ({} bytes vs {} bytes)",
-                label, l.size_bytes, r.size_bytes
-            ),
+            summary,
             location: Some(label),
             byte_offset: first_differing_offset(left_sec.data, right_sec.data),
         });
@@ -2007,7 +2125,8 @@ fn record_one_sided_elf_section(
     if is_dwarf && acc.dwarf_sections_diverged.len() < MAX_ELF_SECTIONS {
         acc.dwarf_sections_diverged.insert(label.clone());
     }
-    let dwarf_string_leak = if is_elf_debug_str_section(&s.name) {
+    let is_compressed_str = is_elf_compressed_debug_str_section(&s.name, sec.sh_flags);
+    let dwarf_string_leak = if is_elf_debug_str_section(&s.name) && !is_compressed_str {
         record_debug_str_leaks_in_single(&label, sec.data, options, acc)
     } else {
         None
@@ -2024,7 +2143,7 @@ fn record_one_sided_elf_section(
             location: Some(label),
             byte_offset: Some(dwarf_leak.byte_offset),
         });
-    } else if let Some(leak) = detect_path_leak_in_single(sec.data, options) {
+    } else if !is_compressed_str && let Some(leak) = detect_path_leak_in_single(sec.data, options) {
         flags.path_leak_found = true;
         push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::PathLeak,
@@ -2034,9 +2153,17 @@ fn record_one_sided_elf_section(
         });
     } else if is_dwarf {
         flags.dwarf_section_changed = true;
+        let summary = if is_compressed_str {
+            format!(
+                "compressed ELF DWARF debug section '{}' exists only in {side} artifact (uncompressed string scan skipped)",
+                label
+            )
+        } else {
+            format!("ELF DWARF debug section '{}' exists only in {side} artifact", label)
+        };
         push_finding(&mut acc.findings, DivergenceFinding {
             category: DivergenceCategory::DebugInfoDivergence,
-            summary: format!("ELF DWARF debug section '{}' exists only in {side} artifact", label),
+            summary,
             location: Some(label),
             byte_offset: None,
         });
@@ -3690,5 +3817,249 @@ mod tests {
         assert_eq!(split_leaks.len(), 1, "split 4-byte UTF-8 at byte 512 MUST NOT drop leak");
         assert_eq!(split_leaks[0].matched_prefix, "/home/");
         assert_eq!(split_leaks[0].leaked_path.len(), MAX_DWARF_STRING_BYTES - 3);
+    }
+
+    struct TestElfSectionWithFlags<'a> {
+        name: &'a str,
+        sh_type: u32,
+        sh_flags: u64,
+        data: &'a [u8],
+    }
+
+    fn build_synthetic_elf64_le_with_flags(sections: &[TestElfSectionWithFlags<'_>]) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            let offset = u32::try_from(shstrtab.len()).expect("shstrtab offset fits u32");
+            name_offsets.push(offset);
+            shstrtab.extend_from_slice(section.name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstrtab_name_offset = u32::try_from(shstrtab.len()).expect("shstrtab name offset fits u32");
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut image = vec![0u8; ELF64_EHDR_MIN_BYTES];
+        image[0..4].copy_from_slice(ELF_MAGIC);
+        image[4] = ELF_CLASS_64;
+        image[5] = ELF_DATA_LSB;
+        image[6] = 1;
+
+        let mut data_offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            let off = u64::try_from(image.len()).expect("section offset fits u64");
+            data_offsets.push(off);
+            if section.sh_type != SHT_NOBITS {
+                image.extend_from_slice(section.data);
+            }
+        }
+        let shstrtab_data_off = u64::try_from(image.len()).expect("shstrtab data offset fits u64");
+        image.extend_from_slice(&shstrtab);
+
+        while !image.len().is_multiple_of(8) {
+            image.push(0);
+        }
+        let shoff = u64::try_from(image.len()).expect("shoff fits u64");
+        let shnum = u16::try_from(sections.len() + 2).expect("shnum fits u16");
+        let shstrndx = u16::try_from(sections.len() + 1).expect("shstrndx fits u16");
+
+        image[40..48].copy_from_slice(&shoff.to_le_bytes());
+        image[58..60].copy_from_slice(&64u16.to_le_bytes());
+        image[60..62].copy_from_slice(&shnum.to_le_bytes());
+        image[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+
+        image.extend_from_slice(&[0u8; 64]); // SHT_NULL
+        for (idx, section) in sections.iter().enumerate() {
+            let mut shdr = [0u8; 64];
+            shdr[0..4].copy_from_slice(&name_offsets[idx].to_le_bytes());
+            shdr[4..8].copy_from_slice(&section.sh_type.to_le_bytes());
+            shdr[8..16].copy_from_slice(&section.sh_flags.to_le_bytes());
+            shdr[24..32].copy_from_slice(&data_offsets[idx].to_le_bytes());
+            let sz = u64::try_from(section.data.len()).expect("section size fits u64");
+            shdr[32..40].copy_from_slice(&sz.to_le_bytes());
+            image.extend_from_slice(&shdr);
+        }
+
+        let mut strtab_shdr = [0u8; 64];
+        strtab_shdr[0..4].copy_from_slice(&shstrtab_name_offset.to_le_bytes());
+        strtab_shdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+        strtab_shdr[24..32].copy_from_slice(&shstrtab_data_off.to_le_bytes());
+        let strtab_sz = u64::try_from(shstrtab.len()).expect("shstrtab size fits u64");
+        strtab_shdr[32..40].copy_from_slice(&strtab_sz.to_le_bytes());
+        image.extend_from_slice(&strtab_shdr);
+
+        image
+    }
+
+    #[test]
+    fn compressed_dwarf_sections_detected_across_shf_compressed_zdebug_and_ar_members() {
+        // 1. Direct ELF64 LE with SHF_COMPRESSED on `.debug_str` and `.debug_line_str` (even if raw bytes
+        //    happen to look like `/home/noise\0`, compressed sections MUST NOT be scanned as plain
+        //    uncompressed DWARF string tables).
+        let shf_compressed_elf = build_synthetic_elf64_le_with_flags(&[
+            TestElfSectionWithFlags {
+                name: ".text",
+                sh_type: 1,
+                sh_flags: 0x6,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSectionWithFlags {
+                name: ".debug_str",
+                sh_type: 1,
+                sh_flags: SHF_COMPRESSED | 0x30, // SHF_MERGE | SHF_STRINGS | SHF_COMPRESSED
+                data: b"\x01\x00\x00\x00\x00\x00\x00\x00\x78\x9c\x01\x02/build/noise\0",
+            },
+            TestElfSectionWithFlags {
+                name: ".debug_line_str",
+                sh_type: 1,
+                sh_flags: SHF_COMPRESSED,
+                data: b"\x01\x00\x00\x00\x00\x00\x00\x00\x78\x9c\xab\xcd",
+            },
+        ]);
+        assert_eq!(detect_elf64_le_compressed_dwarf_sections(&shf_compressed_elf), vec![
+            ".debug_line_str".to_string(),
+            ".debug_str".to_string()
+        ]);
+        assert_eq!(detect_artifact_compressed_dwarf_sections(&shf_compressed_elf), vec![
+            ".debug_line_str".to_string(),
+            ".debug_str".to_string()
+        ]);
+        assert!(
+            analyze_elf64_le_dwarf_string_leaks(&shf_compressed_elf, &[]).is_empty(),
+            "compressed DWARF string sections MUST NOT be scanned as raw NUL-terminated UTF-8 strings"
+        );
+
+        let scan = build_entropy_scan_report(&shf_compressed_elf, &[]);
+        assert!(scan.clean, "compressed_dwarf_sections is advisory visibility, not a false leak");
+        assert!(scan.dwarf_string_path_leaks.is_empty());
+        assert_eq!(scan.compressed_dwarf_sections, vec![".debug_line_str".to_string(), ".debug_str".to_string()]);
+
+        // Identical diff still surfaces compressed_dwarf_sections.
+        let identical_diff =
+            classify_artifact_divergence(&shf_compressed_elf, &shf_compressed_elf, &ReproDiffOptions::default());
+        assert!(identical_diff.identical);
+        assert_eq!(identical_diff.compressed_dwarf_sections, vec![
+            ".debug_line_str".to_string(),
+            ".debug_str".to_string()
+        ]);
+        assert!(identical_diff.findings.is_empty());
+
+        // Divergent diff with compressed DWARF emits structured DivergenceFinding +
+        // compressed_dwarf_sections.
+        let shf_compressed_elf_b = build_synthetic_elf64_le_with_flags(&[
+            TestElfSectionWithFlags {
+                name: ".text",
+                sh_type: 1,
+                sh_flags: 0x6,
+                data: &[0x90, 0xc3],
+            },
+            TestElfSectionWithFlags {
+                name: ".debug_str",
+                sh_type: 1,
+                sh_flags: SHF_COMPRESSED | 0x30,
+                data: b"\x01\x00\x00\x00\x00\x00\x00\x00\x78\x9c\xff\xee\xdd",
+            },
+            TestElfSectionWithFlags {
+                name: ".debug_line_str",
+                sh_type: 1,
+                sh_flags: SHF_COMPRESSED,
+                data: b"\x01\x00\x00\x00\x00\x00\x00\x00\x78\x9c\xab\xcd",
+            },
+        ]);
+        let div_diff =
+            classify_artifact_divergence(&shf_compressed_elf, &shf_compressed_elf_b, &ReproDiffOptions::default());
+        assert!(!div_diff.identical);
+        assert_eq!(div_diff.primary_category, DivergenceCategory::DebugInfoDivergence);
+        assert_eq!(div_diff.compressed_dwarf_sections, vec![".debug_line_str".to_string(), ".debug_str".to_string()]);
+        assert!(
+            div_diff.findings.iter().any(|f| {
+                f.category == DivergenceCategory::DebugInfoDivergence
+                    && f.summary.contains("compressed DWARF string section(s) present")
+                    && f.summary.contains(".debug_str")
+            }),
+            "expected structured compressed DWARF finding: {:?}",
+            div_diff.findings
+        );
+
+        // 2. Legacy GNU `.zdebug_str` and `.zdebug_line_str` (with sh_flags == 0) are detected too.
+        let zdebug_elf = build_synthetic_elf64_le_with_flags(&[
+            TestElfSectionWithFlags {
+                name: ".text",
+                sh_type: 1,
+                sh_flags: 0x6,
+                data: &[0xc3],
+            },
+            TestElfSectionWithFlags {
+                name: ".zdebug_str",
+                sh_type: 1,
+                sh_flags: 0,
+                data: b"ZLIB\x00\x00\x00\x00\x00\x00\x00\x10\x78\x9c",
+            },
+            TestElfSectionWithFlags {
+                name: ".zdebug_line_str",
+                sh_type: 1,
+                sh_flags: 0,
+                data: b"ZLIB\x00\x00\x00\x00\x00\x00\x00\x10\x78\x9c",
+            },
+        ]);
+        assert_eq!(detect_artifact_compressed_dwarf_sections(&zdebug_elf), vec![
+            ".zdebug_line_str".to_string(),
+            ".zdebug_str".to_string()
+        ]);
+
+        // 3. GNU `ar` / `.rlib` members attribute compressed sections as `<member>:<section>`.
+        let rlib = build_synthetic_ar(&[
+            TestArEntry {
+                name: "lib.rmeta",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+                payload: b"rmeta-bytes",
+            },
+            TestArEntry {
+                name: "a.rcgu.o",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+                payload: &shf_compressed_elf,
+            },
+            TestArEntry {
+                name: "b.rcgu.o",
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+                payload: &zdebug_elf,
+            },
+        ]);
+        assert_eq!(detect_artifact_compressed_dwarf_sections(&rlib), vec![
+            "a.rcgu.o:.debug_line_str".to_string(),
+            "a.rcgu.o:.debug_str".to_string(),
+            "b.rcgu.o:.zdebug_line_str".to_string(),
+            "b.rcgu.o:.zdebug_str".to_string(),
+        ]);
+
+        // 4. Uncompressed ELF `.debug_str` still scans cleanly and omits `compressed_dwarf_sections` in
+        //    JSON.
+        let uncompressed_elf = build_synthetic_elf64_le(&[TestElfSection {
+            name: ".debug_str",
+            sh_type: 1,
+            data: b"/build/work/ok.rs\0",
+        }]);
+        let uncompressed_scan = build_entropy_scan_report(&uncompressed_elf, &[]);
+        assert!(uncompressed_scan.compressed_dwarf_sections.is_empty());
+        let scan_json = serde_json::to_string(&uncompressed_scan).expect("serialize scan");
+        assert!(!scan_json.contains("compressed_dwarf_sections"));
+        let scan_roundtrip: EntropyScanReport = serde_json::from_str(&scan_json).expect("deserialize legacy scan");
+        assert_eq!(scan_roundtrip, uncompressed_scan);
+
+        let uncompressed_diff =
+            classify_artifact_divergence(&uncompressed_elf, &uncompressed_elf, &ReproDiffOptions::default());
+        assert!(uncompressed_diff.compressed_dwarf_sections.is_empty());
+        let diff_json = serde_json::to_string(&uncompressed_diff).expect("serialize diff");
+        assert!(!diff_json.contains("compressed_dwarf_sections"));
+        let diff_roundtrip: ReproDiffReport = serde_json::from_str(&diff_json).expect("deserialize legacy diff");
+        assert_eq!(diff_roundtrip, uncompressed_diff);
     }
 }

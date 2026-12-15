@@ -24,6 +24,7 @@ use crate::error::RustCacheError;
 use crate::repro_diff::DwarfStringPathLeak;
 use crate::repro_diff::EntropyLeakFinding;
 use crate::repro_diff::analyze_artifact_dwarf_string_leaks;
+use crate::repro_diff::detect_artifact_compressed_dwarf_sections;
 use crate::repro_diff::scan_artifact_entropy_leaks;
 
 /// Schema identifier for canonical JSON remap-path-prefix plans.
@@ -177,6 +178,8 @@ pub struct ArtifactEntropyLeakReport {
     pub findings: Vec<EntropyLeakFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dwarf_string_path_leaks: Vec<DwarfStringPathLeak>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compressed_dwarf_sections: Vec<String>,
 }
 
 /// Structured result of evaluating compiled artifacts against
@@ -416,7 +419,8 @@ pub fn evaluate_artifact_entropy_gate(
     for artifact in ordered.into_iter().take(scan_count) {
         let findings = scan_artifact_entropy_leaks(artifact.bytes, forbidden_prefixes);
         let dwarf_string_path_leaks = analyze_artifact_dwarf_string_leaks(artifact.bytes, forbidden_prefixes);
-        if !findings.is_empty() || !dwarf_string_path_leaks.is_empty() {
+        let compressed_dwarf_sections = detect_artifact_compressed_dwarf_sections(artifact.bytes);
+        if !findings.is_empty() || !dwarf_string_path_leaks.is_empty() || !compressed_dwarf_sections.is_empty() {
             total_dwarf_leak_count = total_dwarf_leak_count.saturating_add(dwarf_string_path_leaks.len());
             total_finding_count =
                 total_finding_count.saturating_add(findings.len()).saturating_add(dwarf_string_path_leaks.len());
@@ -426,6 +430,7 @@ pub fn evaluate_artifact_entropy_gate(
                 artifact_blake3,
                 findings,
                 dwarf_string_path_leaks,
+                compressed_dwarf_sections,
             });
         }
     }
@@ -1103,6 +1108,7 @@ mod tests {
                     matched_prefix: "/home/\u{202e}spoof".to_string(),
                     leaked_path: "/home/alice/\u{2028}\u{2066}\u{202e}src/lib.rs".to_string(),
                 }],
+                compressed_dwarf_sections: Vec::new(),
             }],
         };
 
@@ -1145,6 +1151,7 @@ mod tests {
                         matched_prefix: "/home/".to_string(),
                         leaked_path: huge_path,
                     }],
+                    compressed_dwarf_sections: Vec::new(),
                 },
                 ArtifactEntropyLeakReport {
                     relative_path: "z-second.elf".to_string(),
@@ -1156,6 +1163,7 @@ mod tests {
                         matched_prefix: "/home/".to_string(),
                         leaked_path: "/home/later/short.rs".to_string(),
                     }],
+                    compressed_dwarf_sections: Vec::new(),
                 },
             ],
         };
@@ -1165,5 +1173,32 @@ mod tests {
         assert!(truncated_out.ends_with('\n'));
         assert!(truncated_out.contains("artifact=a-first.elf"));
         assert!(!truncated_out.contains("artifact=z-second.elf"), "outer break MUST preserve order");
+    }
+
+    #[test]
+    fn entropy_gate_surfaces_compressed_dwarf_sections_without_blocking_clean_artifacts() {
+        let zdebug_elf = build_test_elf64_le(&[
+            (".text", 1, &[0x90, 0xc3]),
+            (".zdebug_str", 1, b"ZLIB\x00\x00\x00\x00\x00\x00\x00\x10\x78\x9c"),
+        ]);
+        let outcome = evaluate_artifact_entropy_gate(
+            ArtifactEntropyGatePolicy::FailClosed,
+            &[ArtifactEntropyCandidate {
+                relative_path: "bin/compressed",
+                bytes: &zdebug_elf,
+            }],
+            &[],
+        );
+        assert!(outcome.allow_cache_publication);
+        assert!(outcome.is_clean());
+        assert_eq!(outcome.total_finding_count, 0);
+        assert_eq!(outcome.total_dwarf_leak_count, 0);
+        assert_eq!(outcome.artifact_reports.len(), 1);
+        assert_eq!(outcome.artifact_reports[0].compressed_dwarf_sections, vec![".zdebug_str".to_string()]);
+
+        let json = serde_json::to_string(&outcome).expect("serialize compressed outcome");
+        assert!(json.contains("compressed_dwarf_sections"));
+        let decoded: ArtifactEntropyGateOutcome = serde_json::from_str(&json).expect("deserialize compressed outcome");
+        assert_eq!(decoded, outcome);
     }
 }

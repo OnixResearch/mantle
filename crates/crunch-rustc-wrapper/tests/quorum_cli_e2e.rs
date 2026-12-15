@@ -20,6 +20,8 @@ use crunch_rust_cache_core::ELF_CANONICALIZE_SCHEMA_V1;
 use crunch_rust_cache_core::ElfCanonicalizeReport;
 use crunch_rust_cache_core::GZIP_CANONICALIZE_SCHEMA_V1;
 use crunch_rust_cache_core::GzipCanonicalizeReport;
+use crunch_rust_cache_core::MACHO_CANONICALIZE_SCHEMA_V1;
+use crunch_rust_cache_core::MachOCanonicalizeReport;
 use crunch_rust_cache_core::PERTURB_CHECK_REPORT_SCHEMA;
 use crunch_rust_cache_core::PerturbCheckReport;
 use crunch_rust_cache_core::PerturbCheckVerdict;
@@ -4083,4 +4085,411 @@ fn end_to_end_repro_probe_surfaces_dwarf_debug_str_leaks_on_real_rustc_binaries_
     assert!(diff_line_str_report.entropy_leaks.is_empty());
     assert_eq!(diff_line_str_report.dwarf_string_path_leaks.len(), 1);
     assert_eq!(diff_line_str_report.dwarf_string_path_leaks[0].section_name, ".debug_line_str");
+}
+
+fn synthetic_macho64_le(filetype: u32, commands: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
+    let sizeofcmds: usize = commands.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(32 + sizeofcmds + body.len());
+    out.extend_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64 LE
+    out.extend_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+    out.extend_from_slice(&0u32.to_le_bytes()); // cpusubtype
+    out.extend_from_slice(&filetype.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(commands.len()).expect("u32 ncmds").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(sizeofcmds).expect("u32 sizeofcmds").to_le_bytes());
+    out.extend_from_slice(&0x0020_0085u32.to_le_bytes()); // flags
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    for cmd in commands {
+        out.extend_from_slice(cmd);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn synthetic_macho_lc_uuid(uuid: [u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+    out.extend_from_slice(&24u32.to_le_bytes()); // cmdsize
+    out.extend_from_slice(&uuid);
+    out
+}
+
+fn synthetic_macho_lc_code_signature(dataoff: u32, datasize: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&0x1Du32.to_le_bytes()); // LC_CODE_SIGNATURE
+    out.extend_from_slice(&16u32.to_le_bytes()); // cmdsize
+    out.extend_from_slice(&dataoff.to_le_bytes());
+    out.extend_from_slice(&datasize.to_le_bytes());
+    out
+}
+
+#[test]
+fn end_to_end_canonicalize_macho_normalizes_uuid_preserves_permissions_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let raw_a = dir.path().join("darwin_app_a");
+    let raw_b = dir.path().join("darwin_app_b");
+
+    let img_a = synthetic_macho64_le(
+        2, // MH_EXECUTE
+        &[synthetic_macho_lc_uuid([0x11; 16])],
+        b"\xd6\x5f\x03\xc0arm64-darwin-payload",
+    );
+    let img_b = synthetic_macho64_le(
+        2, // MH_EXECUTE
+        &[synthetic_macho_lc_uuid([0x22; 16])],
+        b"\xd6\x5f\x03\xc0arm64-darwin-payload",
+    );
+    fs::write(&raw_a, &img_a).expect("write raw_a");
+    fs::write(&raw_b, &img_b).expect("write raw_b");
+
+    // Apply executable permissions copied from the test binary itself (portable, zero std::os::unix).
+    let exec_perms = fs::metadata(bin_path()).expect("stat bin").permissions();
+    fs::set_permissions(&raw_a, exec_perms).expect("set exec perms on raw_a");
+    let expected_perms = fs::metadata(&raw_a).expect("stat raw_a").permissions();
+
+    // 1. Canonicalize both Mach-O 64-bit LE binaries via CLI.
+    let canon_a = dir.path().join("darwin_app_canon_a");
+    let canon_b = dir.path().join("darwin_app_canon_b");
+    let out_a = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        raw_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert!(out_a.status.success(), "canonicalize-macho a stderr={}", String::from_utf8_lossy(&out_a.stderr));
+    let rep_a: MachOCanonicalizeReport = serde_json::from_slice(&out_a.stdout).expect("parse rep_a");
+    assert_eq!(rep_a.schema, MACHO_CANONICALIZE_SCHEMA_V1);
+    assert!(rep_a.changed);
+    assert!(rep_a.uuid_present);
+    assert!(rep_a.uuid_normalized);
+    assert_eq!(rep_a.load_command_count, 1);
+    assert_eq!(rep_a.original_uuid_hex.as_deref(), Some("11111111111111111111111111111111"));
+
+    let out_b = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        raw_b.to_str().expect("utf8"),
+        "--output",
+        canon_b.to_str().expect("utf8"),
+    ]);
+    assert!(out_b.status.success(), "canonicalize-macho b stderr={}", String::from_utf8_lossy(&out_b.stderr));
+    let rep_b: MachOCanonicalizeReport = serde_json::from_slice(&out_b.stdout).expect("parse rep_b");
+    assert_eq!(rep_b.original_uuid_hex.as_deref(), Some("22222222222222222222222222222222"));
+
+    // 2. Outputs MUST be 100% byte-identical and preserve executable permissions.
+    assert_eq!(rep_a.output_blake3, rep_b.output_blake3);
+    assert_eq!(rep_a.canonical_uuid_hex, rep_b.canonical_uuid_hex);
+    assert_eq!(fs::read(&canon_a).expect("read canon_a"), fs::read(&canon_b).expect("read canon_b"));
+    assert_eq!(fs::metadata(&canon_a).expect("stat canon_a").permissions(), expected_perms);
+
+    // 3. Pass-2 idempotence on canonicalized Mach-O binary.
+    let canon_second = dir.path().join("darwin_app_canon_second");
+    let out_second = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        canon_a.to_str().expect("utf8"),
+        "--output",
+        canon_second.to_str().expect("utf8"),
+    ]);
+    assert!(out_second.status.success());
+    let rep_second: MachOCanonicalizeReport = serde_json::from_slice(&out_second.stdout).expect("parse rep_second");
+    assert!(!rep_second.changed);
+    assert!(rep_second.uuid_present);
+    assert!(!rep_second.uuid_normalized);
+    assert_eq!(rep_second.input_blake3, rep_second.output_blake3);
+    assert_eq!(rep_second.original_uuid_hex, rep_second.canonical_uuid_hex);
+
+    // 4. Relocatable MH_OBJECT without LC_UUID passes through untouched.
+    let raw_obj = dir.path().join("unit.o");
+    let canon_obj = dir.path().join("unit_canon.o");
+    fs::write(&raw_obj, synthetic_macho64_le(1, &[], b"macho-relocatable")).expect("write obj");
+    let out_obj = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        raw_obj.to_str().expect("utf8"),
+        "--output",
+        canon_obj.to_str().expect("utf8"),
+    ]);
+    assert!(
+        out_obj.status.success(),
+        "canonicalize-macho obj stderr={}",
+        String::from_utf8_lossy(&out_obj.stderr)
+    );
+    let rep_obj: MachOCanonicalizeReport = serde_json::from_slice(&out_obj.stdout).expect("parse rep_obj");
+    assert!(!rep_obj.changed);
+    assert!(!rep_obj.uuid_present);
+    assert!(!rep_obj.uuid_normalized);
+    assert_eq!(rep_obj.original_uuid_hex, None);
+    assert_eq!(rep_obj.canonical_uuid_hex, None);
+    assert_eq!(fs::read(&raw_obj).expect("read obj"), fs::read(&canon_obj).expect("read canon_obj"));
+
+    // 5. Fail-closed on LC_CODE_SIGNATURE, non-Mach-O, noclobber, and missing args.
+    let signed_in = dir.path().join("signed_app");
+    let signed_out = dir.path().join("signed_app_out");
+    fs::write(
+        &signed_in,
+        synthetic_macho64_le(
+            2,
+            &[
+                synthetic_macho_lc_uuid([0x33; 16]),
+                synthetic_macho_lc_code_signature(96, 32),
+            ],
+            b"signed-darwin-payload",
+        ),
+    )
+    .expect("write signed_in");
+    let signed_res = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        signed_in.to_str().expect("utf8"),
+        "--output",
+        signed_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(signed_res.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&signed_res.stderr).contains("macho-canonicalize-code-signed-binary-unsupported"),
+        "expected code-signed rejection: stderr={}",
+        String::from_utf8_lossy(&signed_res.stderr)
+    );
+    assert!(!signed_out.exists());
+
+    let non_macho = dir.path().join("not_macho.elf");
+    let non_macho_out = dir.path().join("not_macho_out");
+    fs::write(&non_macho, synthetic_elf64_le(&[(".text", 1, &[0x90, 0xc3])])).expect("write elf");
+    let non_macho_res = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        non_macho.to_str().expect("utf8"),
+        "--output",
+        non_macho_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(non_macho_res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&non_macho_res.stderr).contains("macho-canonicalize-not-macho64-le"));
+    assert!(!non_macho_out.exists());
+
+    let clobber = run_quorum(&[
+        "canonicalize-macho",
+        "--input",
+        raw_a.to_str().expect("utf8"),
+        "--output",
+        canon_a.to_str().expect("utf8"),
+    ]);
+    assert_eq!(clobber.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("already-exists"));
+
+    let bad_usage = run_quorum(&["canonicalize-macho", "--input", raw_a.to_str().expect("utf8")]);
+    assert_eq!(bad_usage.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn end_to_end_repro_probe_detects_compressed_dwarf_sections_on_real_rustc_binary() {
+    let rustc_path = find_executable_in_path("rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work_dir = dir.path().join("compressed-dwarf-work");
+    fs::create_dir_all(&work_dir).expect("create work_dir");
+    let src_path = work_dir.join("main.rs");
+    fs::write(
+        &src_path,
+        concat!(
+            "#[inline(never)]\n",
+            "fn value() -> u32 { 71 }\n",
+            "fn main() { println!(\"mantle-compressed-dwarf:{}\", value()); }\n",
+        ),
+    )
+    .expect("write main.rs");
+
+    let work_str = work_dir.to_str().expect("utf8 work_dir");
+    let src_str = src_path.to_str().expect("utf8 src_path");
+    let remap_arg = format!("--remap-path-prefix={work_str}=/build/work");
+
+    let bin_a = work_dir.join("compressed_bin_a");
+    let bin_a_str = bin_a.to_str().expect("utf8 bin_a");
+    let compile_a = Command::new(&rustc_path)
+        .current_dir(&work_dir)
+        .args([
+            "--crate-name",
+            "compressed_dwarf_demo",
+            "--crate-type",
+            "bin",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "link-arg=-Wl,--compress-debug-sections=zlib",
+            "-C",
+            "link-arg=-Wl,--build-id=0x1111111111111111111111111111111111111111",
+            &remap_arg,
+            "-o",
+            bin_a_str,
+            src_str,
+        ])
+        .output()
+        .expect("compile compressed debuginfo binary a");
+    assert!(compile_a.status.success(), "compile a failed: {}", String::from_utf8_lossy(&compile_a.stderr));
+
+    // 1. `repro-probe --scan-only` MUST surface `.debug_str` in `compressed_dwarf_sections` instead of
+    //    silently hiding compressed DWARF sections!
+    let scan_out = run_quorum(&["repro-probe", "--scan-only", bin_a_str]);
+    assert!(
+        scan_out.status.success(),
+        "repro-probe --scan-only on clean compressed debuginfo bin should exit 0: code={:?} stdout={} stderr={}",
+        scan_out.status.code(),
+        String::from_utf8_lossy(&scan_out.stdout),
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_report: EntropyScanReport = serde_json::from_slice(&scan_out.stdout).expect("parse EntropyScanReport");
+    assert!(scan_report.clean);
+    assert!(
+        scan_report.compressed_dwarf_sections.iter().any(|sec| sec == ".debug_str"),
+        "expected `.debug_str` in compressed_dwarf_sections: {:?}",
+        scan_report.compressed_dwarf_sections
+    );
+
+    // 2. Identical diff surfaces `compressed_dwarf_sections`.
+    let identical_diff_out = run_quorum(&["repro-probe", "--left", bin_a_str, "--right", bin_a_str]);
+    assert!(identical_diff_out.status.success());
+    let identical_diff: ReproDiffReport =
+        serde_json::from_slice(&identical_diff_out.stdout).expect("parse identical ReproDiffReport");
+    assert!(identical_diff.identical);
+    assert!(identical_diff.compressed_dwarf_sections.iter().any(|sec| sec == ".debug_str"));
+
+    // 3. Divergent diff (different build-ID) surfaces BOTH `compressed_dwarf_sections` AND a structured
+    //    compressed-DWARF `DivergenceFinding`.
+    let bin_b = work_dir.join("compressed_bin_b");
+    let bin_b_str = bin_b.to_str().expect("utf8 bin_b");
+    let compile_b = Command::new(&rustc_path)
+        .current_dir(&work_dir)
+        .args([
+            "--crate-name",
+            "compressed_dwarf_demo",
+            "--crate-type",
+            "bin",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "link-arg=-Wl,--compress-debug-sections=zlib",
+            "-C",
+            "link-arg=-Wl,--build-id=0x2222222222222222222222222222222222222222",
+            &remap_arg,
+            "-o",
+            bin_b_str,
+            src_str,
+        ])
+        .output()
+        .expect("compile compressed debuginfo binary b");
+    assert!(compile_b.status.success(), "compile b failed: {}", String::from_utf8_lossy(&compile_b.stderr));
+
+    let div_diff_out = run_quorum(&["repro-probe", "--left", bin_a_str, "--right", bin_b_str]);
+    assert_eq!(div_diff_out.status.code(), Some(EXIT_REPRODUCIBILITY_DIVERGENCE));
+    let div_diff: ReproDiffReport = serde_json::from_slice(&div_diff_out.stdout).expect("parse div ReproDiffReport");
+    assert!(!div_diff.identical);
+    assert!(div_diff.compressed_dwarf_sections.iter().any(|sec| sec == ".debug_str"));
+    assert!(
+        div_diff.findings.iter().any(|f| {
+            f.category == DivergenceCategory::DebugInfoDivergence
+                && f.summary.contains("compressed DWARF string section(s) present")
+                && f.summary.contains(".debug_str")
+        }),
+        "expected structured compressed DWARF finding on divergent binary: {:?}",
+        div_diff.findings
+    );
+}
+
+#[test]
+fn end_to_end_perturb_check_archives_plus_elf_leaves_unsigned_and_signed_macho_untouched() {
+    let rustc_path = find_executable_in_path("rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Compile a tiny portable Rust mock emitter (zero shell/python scripts) that copies a fixture
+    // file into `-o <OUT>` so `perturb-check --canonicalize-archives --canonicalize-elf` can be
+    // verified against BOTH unsigned and code-signed Mach-O 64-bit LE artifacts.
+    let emitter_src = dir.path().join("emit_fixture.rs");
+    let emitter_bin = dir.path().join("emit_fixture");
+    fs::write(
+        &emitter_src,
+        concat!(
+            "fn main() {\n",
+            "    let args: Vec<String> = std::env::args().collect();\n",
+            "    let src = &args[1];\n",
+            "    let out = &args[2];\n",
+            "    let bytes = std::fs::read(src).expect(\"read fixture\");\n",
+            "    std::fs::write(out, bytes).expect(\"write output\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write emit_fixture.rs");
+    let compile_emitter = Command::new(&rustc_path)
+        .args([
+            "--crate-name",
+            "emit_fixture",
+            "-o",
+            emitter_bin.to_str().expect("utf8 emitter_bin"),
+            emitter_src.to_str().expect("utf8 emitter_src"),
+        ])
+        .output()
+        .expect("compile emit_fixture");
+    assert!(
+        compile_emitter.status.success(),
+        "compile emit_fixture failed: {}",
+        String::from_utf8_lossy(&compile_emitter.stderr)
+    );
+
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+
+    // 1. Unsigned Mach-O 64-bit LE with LC_UUID (plus "ustar\0" at offset 257).
+    let mut unsigned_macho = synthetic_macho64_le(2, &[synthetic_macho_lc_uuid([0x11; 16])], b"darwin-arm64");
+    unsigned_macho.resize(512, 0);
+    unsigned_macho[257..263].copy_from_slice(b"ustar\0");
+    let unsigned_blake3 = blake3::hash(&unsigned_macho).to_hex().to_string();
+    fs::write(src_dir.join("unsigned.macho"), &unsigned_macho).expect("write unsigned.macho");
+
+    // 2. Code-signed Mach-O 64-bit LE with LC_UUID + LC_CODE_SIGNATURE (0x1D).
+    let signed_macho = synthetic_macho64_le(
+        2,
+        &[
+            synthetic_macho_lc_uuid([0x22; 16]),
+            synthetic_macho_lc_code_signature(96, 32),
+        ],
+        b"signed-darwin-arm64-payload-padding",
+    );
+    let signed_blake3 = blake3::hash(&signed_macho).to_hex().to_string();
+    fs::write(src_dir.join("signed.macho"), &signed_macho).expect("write signed.macho");
+
+    for (fixture_name, expected_blake3) in [("unsigned.macho", &unsigned_blake3), ("signed.macho", &signed_blake3)] {
+        let src_placeholder = format!("{{SRC}}/{fixture_name}");
+        let out = run_quorum(&[
+            "perturb-check",
+            "--source-dir",
+            src_dir.to_str().expect("utf8 src_dir"),
+            "--compiler",
+            emitter_bin.to_str().expect("utf8 emitter_bin"),
+            "--output-name",
+            "out.macho",
+            "--canonicalize-archives",
+            "--canonicalize-elf",
+            "--no-canonical-sandbox",
+            "--",
+            &src_placeholder,
+            "{OUT}/out.macho",
+        ]);
+        assert!(
+            out.status.success(),
+            "perturb-check --canonicalize-archives --canonicalize-elf must pass through {fixture_name} untouched: code={:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: PerturbCheckReport = serde_json::from_slice(&out.stdout).expect("parse PerturbCheckReport");
+        assert_eq!(report.verdict, PerturbCheckVerdict::ReproducibleBitForBit);
+        assert!(report.canonicalize_archives_enabled);
+        assert!(report.canonicalize_elf_enabled);
+        assert_eq!(
+            &report.artifact_a_blake3, expected_blake3,
+            "{fixture_name} must NOT be mutated when Mach-O canonicalization is not opted in"
+        );
+        assert_eq!(
+            &report.artifact_b_blake3, expected_blake3,
+            "{fixture_name} must NOT be mutated when Mach-O canonicalization is not opted in"
+        );
+    }
 }

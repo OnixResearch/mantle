@@ -59,15 +59,12 @@ use crunch_rust_cache::shared::SharedRustCachePolicy;
 use crunch_rust_cache_core::LocalCachePolicy;
 use crunch_rust_cache_core::canonical_ar::ArCanonicalizeOptions;
 use crunch_rust_cache_core::canonical_archive::ARCHIVE_DETECT_PREFIX_BYTES;
-#[cfg(test)]
 use crunch_rust_cache_core::canonical_archive::ArchiveFormat;
-use crunch_rust_cache_core::canonical_archive::ArtifactFormat;
 use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_archive;
-use crunch_rust_cache_core::canonical_archive::canonicalize_if_known_artifact;
 use crunch_rust_cache_core::canonical_archive::detect_archive_format;
-use crunch_rust_cache_core::canonical_archive::detect_artifact_format;
 use crunch_rust_cache_core::canonical_elf::canonicalize_elf64_le_build_id;
 use crunch_rust_cache_core::canonical_elf::has_elf64_le_header;
+use crunch_rust_cache_core::canonical_macho::has_macho64_le_header;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_GATE_LIMIT_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ARTIFACT_ENTROPY_LEAK_REASON_CODE;
 use crunch_rust_cache_core::canonical_remap::ArtifactEntropyCandidate;
@@ -1983,6 +1980,37 @@ fn canonicalize_staged_elf_outputs(stage_root: &Path, contracts: &[WrapperOutput
         .map_err(|_| Error::Core(ELF_CANONICALIZATION_FAILED_REASON_CODE.to_string()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedCanonicalizeKind {
+    Archive,
+    Elf64Le,
+}
+
+fn detect_staged_canonicalize_kind(
+    prefix: &[u8],
+    archives_enabled: bool,
+    elf_enabled: bool,
+) -> Option<StagedCanonicalizeKind> {
+    // Explicitly opt in ONLY to archive formats (`ar`, `zip`, `gzip`, `ustar`) and ELF64 LE
+    // so non-opted-in formats (such as Mach-O 64-bit LE, including code-signed Darwin binaries)
+    // are never mutated or rejected under `archives_enabled` / `elf_enabled`.
+    if elf_enabled && has_elf64_le_header(prefix) {
+        return Some(StagedCanonicalizeKind::Elf64Le);
+    }
+    if archives_enabled {
+        match detect_archive_format(prefix) {
+            Some(ArchiveFormat::Ar | ArchiveFormat::Zip | ArchiveFormat::Gzip) => {
+                return Some(StagedCanonicalizeKind::Archive);
+            }
+            Some(ArchiveFormat::UstarTar) if !has_macho64_le_header(prefix) => {
+                return Some(StagedCanonicalizeKind::Archive);
+            }
+            Some(ArchiveFormat::UstarTar) | None => {}
+        }
+    }
+    None
+}
+
 fn canonicalize_staged_outputs(
     stage_root: &Path,
     contracts: &[WrapperOutputContract],
@@ -2006,39 +2034,18 @@ fn canonicalize_staged_outputs(
             return Err(default_failure());
         }
         let prefix = read_staged_file_prefix(&staged_path).map_err(|_| default_failure())?;
-        let detected = match (archives_enabled, elf_enabled) {
-            (true, true) => detect_artifact_format(&prefix),
-            (true, false) => detect_archive_format(&prefix).map(|format| match format {
-                crunch_rust_cache_core::canonical_archive::ArchiveFormat::Ar => ArtifactFormat::Ar,
-                crunch_rust_cache_core::canonical_archive::ArchiveFormat::UstarTar => ArtifactFormat::UstarTar,
-                crunch_rust_cache_core::canonical_archive::ArchiveFormat::Zip => ArtifactFormat::Zip,
-                crunch_rust_cache_core::canonical_archive::ArchiveFormat::Gzip => ArtifactFormat::Gzip,
-            }),
-            (false, true) => has_elf64_le_header(&prefix).then_some(ArtifactFormat::Elf64Le),
-            (false, false) => None,
-        };
-        let Some(format) = detected else {
+        let Some(kind) = detect_staged_canonicalize_kind(&prefix, archives_enabled, elf_enabled) else {
             continue;
         };
-        let format_failure = || match format {
-            ArtifactFormat::Elf64Le => StagedCanonicalizeFailure::Elf,
-            _ => StagedCanonicalizeFailure::Archive,
+        let format_failure = || match kind {
+            StagedCanonicalizeKind::Elf64Le => StagedCanonicalizeFailure::Elf,
+            StagedCanonicalizeKind::Archive => StagedCanonicalizeFailure::Archive,
         };
         let limit = contract.max_bytes.min(max_artifact_bytes);
         let bytes = read_file_bounded(&staged_path, limit, "canonicalize-archive-staged-output")
             .map_err(|_| format_failure())?;
-        let (canonical_bytes, changed) = match (archives_enabled, elf_enabled) {
-            (true, true) => {
-                let Some((out, report)) = canonicalize_if_known_artifact(&bytes, ArCanonicalizeOptions {
-                    sort_regular_members: true,
-                })
-                .map_err(|_| format_failure())?
-                else {
-                    continue;
-                };
-                (out, report.changed)
-            }
-            (true, false) => {
+        let (canonical_bytes, changed) = match kind {
+            StagedCanonicalizeKind::Archive => {
                 let Some((out, report)) = canonicalize_if_known_archive(&bytes, ArCanonicalizeOptions {
                     sort_regular_members: true,
                 })
@@ -2048,11 +2055,10 @@ fn canonicalize_staged_outputs(
                 };
                 (out, report.changed)
             }
-            (false, true) => {
+            StagedCanonicalizeKind::Elf64Le => {
                 let (out, report) = canonicalize_elf64_le_build_id(&bytes).map_err(|_| format_failure())?;
                 (out, report.changed)
             }
-            (false, false) => continue,
         };
         if !changed {
             continue;
@@ -6457,6 +6463,78 @@ mod tests {
             max_bytes: 1_048_576,
         }];
         assert!(canonicalize_staged_elf_outputs(stage, &corrupt_contracts).is_err());
+    }
+
+    #[test]
+    fn canonicalize_staged_outputs_archive_plus_elf_mode_leaves_unsigned_and_signed_macho_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path();
+
+        // Unsigned Mach-O 64-bit LE with LC_UUID (plus "ustar\0" at offset 257 to prove
+        // Mach-O is neither mutated nor misclassified as USTAR).
+        let mut unsigned_macho = Vec::new();
+        unsigned_macho.extend_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64 LE
+        unsigned_macho.extend_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        unsigned_macho.extend_from_slice(&0u32.to_le_bytes()); // cpusubtype
+        unsigned_macho.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        unsigned_macho.extend_from_slice(&1u32.to_le_bytes()); // ncmds
+        unsigned_macho.extend_from_slice(&24u32.to_le_bytes()); // sizeofcmds
+        unsigned_macho.extend_from_slice(&0u32.to_le_bytes()); // flags
+        unsigned_macho.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        unsigned_macho.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+        unsigned_macho.extend_from_slice(&24u32.to_le_bytes()); // cmdsize
+        unsigned_macho.extend_from_slice(&[0x11; 16]);
+        unsigned_macho.resize(512, 0);
+        unsigned_macho[257..263].copy_from_slice(b"ustar\0");
+
+        // Code-signed Mach-O 64-bit LE containing LC_UUID + LC_CODE_SIGNATURE (0x1D).
+        let mut signed_macho = Vec::new();
+        signed_macho.extend_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        signed_macho.extend_from_slice(&0x0100_000Cu32.to_le_bytes());
+        signed_macho.extend_from_slice(&0u32.to_le_bytes());
+        signed_macho.extend_from_slice(&2u32.to_le_bytes());
+        signed_macho.extend_from_slice(&2u32.to_le_bytes()); // ncmds = 2
+        signed_macho.extend_from_slice(&40u32.to_le_bytes()); // sizeofcmds = 24 + 16
+        signed_macho.extend_from_slice(&0u32.to_le_bytes());
+        signed_macho.extend_from_slice(&0u32.to_le_bytes());
+        signed_macho.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+        signed_macho.extend_from_slice(&24u32.to_le_bytes());
+        signed_macho.extend_from_slice(&[0x22; 16]);
+        signed_macho.extend_from_slice(&0x1Du32.to_le_bytes()); // LC_CODE_SIGNATURE
+        signed_macho.extend_from_slice(&16u32.to_le_bytes());
+        signed_macho.extend_from_slice(&72u32.to_le_bytes());
+        signed_macho.extend_from_slice(&32u32.to_le_bytes());
+        signed_macho.extend_from_slice(&[0xAA; 32]);
+
+        let unsigned_path = stage.join("unsigned_darwin_app");
+        let signed_path = stage.join("signed_darwin_app");
+        fs::write(&unsigned_path, &unsigned_macho).unwrap();
+        fs::write(&signed_path, &signed_macho).unwrap();
+
+        let contracts = vec![
+            WrapperOutputContract {
+                staged_relative_path: "unsigned_darwin_app".to_string(),
+                destination_path: "/out/unsigned_darwin_app".to_string(),
+                kind: WrapperArtifactKind::File,
+                executable: true,
+                max_bytes: 1_048_576,
+            },
+            WrapperOutputContract {
+                staged_relative_path: "signed_darwin_app".to_string(),
+                destination_path: "/out/signed_darwin_app".to_string(),
+                kind: WrapperArtifactKind::File,
+                executable: true,
+                max_bytes: 1_048_576,
+            },
+        ];
+
+        // Under (archives_enabled = true, elf_enabled = true), BOTH unsigned and code-signed
+        // Mach-O 64-bit LE binaries MUST pass through untouched (Ok(false), zero mutation, zero error).
+        let changed = canonicalize_staged_outputs(stage, &contracts, true, true)
+            .expect("archives+elf mode must not reject Mach-O binaries");
+        assert!(!changed, "archives+elf mode must not mutate Mach-O binaries");
+        assert_eq!(fs::read(&unsigned_path).unwrap(), unsigned_macho);
+        assert_eq!(fs::read(&signed_path).unwrap(), signed_macho);
     }
 
     #[test]

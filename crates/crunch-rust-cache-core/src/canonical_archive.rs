@@ -39,6 +39,10 @@ use crate::canonical_gzip::GzipCanonicalizeError;
 use crate::canonical_gzip::GzipCanonicalizeReport;
 use crate::canonical_gzip::canonicalize_gzip_stream;
 use crate::canonical_gzip::has_gzip_header;
+use crate::canonical_macho::MachOCanonicalizeError;
+use crate::canonical_macho::MachOCanonicalizeReport;
+use crate::canonical_macho::canonicalize_macho64_le_uuid;
+use crate::canonical_macho::has_macho64_le_header;
 use crate::canonical_tar::TarCanonicalizeError;
 use crate::canonical_tar::TarCanonicalizeReport;
 use crate::canonical_tar::USTAR_BLOCK_BYTES;
@@ -53,8 +57,8 @@ use crate::canonical_zip::has_zip_header;
 /// reports.
 pub const ARCHIVE_CANONICALIZE_SCHEMA_V1: &str = "mantle.rust-cache.archive-canonicalize.v1";
 
-/// Schema identifier for canonical JSON 5-format artifact canonicalization
-/// reports (`ar`, `ustar-tar`, `zip`, `gzip`, and `elf64-le`).
+/// Schema identifier for canonical JSON 6-format artifact canonicalization
+/// reports (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`, and `macho64-le`).
 pub const ARTIFACT_CANONICALIZE_SCHEMA_V1: &str = "mantle.rust-cache.artifact-canonicalize.v1";
 
 /// Maximum leading prefix bytes required to detect any supported archive format
@@ -312,8 +316,9 @@ fn canonicalize_detected_archive(
     Ok((canonical_bytes, report))
 }
 
-/// Supported artifact formats for 5-format automatic canonicalization
-/// (`ar`, `ustar-tar`, `zip`, `gzip`, and 64-bit little-endian `elf64-le`).
+/// Supported artifact formats for 6-format automatic canonicalization
+/// (`ar`, `ustar-tar`, `zip`, `gzip`, 64-bit little-endian `elf64-le`, and
+/// 64-bit little-endian `macho64-le`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ArtifactFormat {
@@ -322,6 +327,8 @@ pub enum ArtifactFormat {
     Zip,
     Gzip,
     Elf64Le,
+    #[serde(rename = "macho64-le")]
+    MachO64Le,
 }
 
 impl ArtifactFormat {
@@ -334,6 +341,7 @@ impl ArtifactFormat {
             Self::Zip => "zip",
             Self::Gzip => "gzip",
             Self::Elf64Le => "elf64-le",
+            Self::MachO64Le => "macho64-le",
         }
     }
 }
@@ -354,6 +362,8 @@ pub enum ArtifactCanonicalizeDetail {
     Zip(ZipCanonicalizeReport),
     Gzip(GzipCanonicalizeReport),
     Elf64Le(ElfCanonicalizeReport),
+    #[serde(rename = "macho64-le")]
+    MachO64Le(MachOCanonicalizeReport),
 }
 
 /// Canonical JSON report emitted by [`canonicalize_known_artifact`] and
@@ -369,8 +379,9 @@ pub struct ArtifactCanonicalizeReport {
     pub detail: ArtifactCanonicalizeDetail,
 }
 
-/// Fail-closed validation or canonicalization error across all 5 supported
-/// artifact formats (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`).
+/// Fail-closed validation or canonicalization error across all 6 supported
+/// artifact formats (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`,
+/// `macho64-le`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactCanonicalizeError {
     UnsupportedFormat,
@@ -379,6 +390,7 @@ pub enum ArtifactCanonicalizeError {
     Zip(ZipCanonicalizeError),
     Gzip(GzipCanonicalizeError),
     Elf(ElfCanonicalizeError),
+    MachO(MachOCanonicalizeError),
 }
 
 impl ArtifactCanonicalizeError {
@@ -392,6 +404,7 @@ impl ArtifactCanonicalizeError {
             Self::Zip(error) => error.code(),
             Self::Gzip(error) => error.code(),
             Self::Elf(error) => error.code(),
+            Self::MachO(error) => error.code(),
         }
     }
 }
@@ -407,6 +420,7 @@ impl fmt::Display for ArtifactCanonicalizeError {
             Self::Zip(error) => fmt::Display::fmt(error, f),
             Self::Gzip(error) => fmt::Display::fmt(error, f),
             Self::Elf(error) => fmt::Display::fmt(error, f),
+            Self::MachO(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -420,6 +434,7 @@ impl core::error::Error for ArtifactCanonicalizeError {
             Self::Zip(error) => Some(error),
             Self::Gzip(error) => Some(error),
             Self::Elf(error) => Some(error),
+            Self::MachO(error) => Some(error),
         }
     }
 }
@@ -454,13 +469,20 @@ impl From<ElfCanonicalizeError> for ArtifactCanonicalizeError {
     }
 }
 
-/// Detect the artifact format from leading magic bytes across all 5 supported
+impl From<MachOCanonicalizeError> for ArtifactCanonicalizeError {
+    fn from(error: MachOCanonicalizeError) -> Self {
+        Self::MachO(error)
+    }
+}
+
+/// Detect the artifact format from leading magic bytes across all 6 supported
 /// formats in strict priority order (offset-0 magics before offset-257 USTAR):
 /// 1. GNU `ar` (`"!<arch>\n"` at offset 0)
 /// 2. ZIP (`PK\x03\x04` or `PK\x05\x06` at offset 0)
 /// 3. RFC-1952 Gzip (`0x1f 0x8b`, `CM == 8`, at least 10 bytes)
 /// 4. ELF64 LE (`\x7fELF`, class=2, data=1, version=1, at least 64 bytes)
-/// 5. POSIX USTAR tar (`"ustar\0"` or `"ustar "` at offset 257, at least 512 bytes)
+/// 5. Mach-O 64-bit LE (`0xFEEDFACF` LE, at least 32 bytes)
+/// 6. POSIX USTAR tar (`"ustar\0"` or `"ustar "` at offset 257, at least 512 bytes)
 #[must_use]
 pub fn detect_artifact_format(bytes: &[u8]) -> Option<ArtifactFormat> {
     if has_gnu_ar_magic(bytes) {
@@ -471,6 +493,8 @@ pub fn detect_artifact_format(bytes: &[u8]) -> Option<ArtifactFormat> {
         Some(ArtifactFormat::Gzip)
     } else if has_elf64_le_header(bytes) {
         Some(ArtifactFormat::Elf64Le)
+    } else if has_macho64_le_header(bytes) {
+        Some(ArtifactFormat::MachO64Le)
     } else if has_ustar_tar_header(bytes) {
         Some(ArtifactFormat::UstarTar)
     } else {
@@ -478,8 +502,8 @@ pub fn detect_artifact_format(bytes: &[u8]) -> Option<ArtifactFormat> {
     }
 }
 
-/// Detect and strictly canonicalize a known artifact across all 5 formats
-/// (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`).
+/// Detect and strictly canonicalize a known artifact across all 6 formats
+/// (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`, `macho64-le`).
 ///
 /// Fails closed with [`ArtifactCanonicalizeError::UnsupportedFormat`] on
 /// unrecognized inputs, and fails closed with the format-specific error on
@@ -492,12 +516,13 @@ pub fn canonicalize_known_artifact(
     canonicalize_detected_artifact(format, input, ar_options)
 }
 
-/// Canonicalize `input` when its leading magic matches any of the 5 supported
-/// formats (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`), or return `Ok(None)`
-/// untouched for other artifact types (`.rmeta`, JSON, dep-info, text).
+/// Canonicalize `input` when its leading magic matches any of the 6 supported
+/// formats (`ar`, `ustar-tar`, `zip`, `gzip`, `elf64-le`, `macho64-le`), or
+/// return `Ok(None)` untouched for other artifact types (`.rmeta`, JSON,
+/// dep-info, text).
 ///
-/// Recognized archives and ELF64 LE artifacts that are malformed or hostile
-/// ALWAYS fail closed with `Err(...)`.
+/// Recognized archives, ELF64 LE, and Mach-O 64-bit LE artifacts that are
+/// malformed, code-signed, or hostile ALWAYS fail closed with `Err(...)`.
 pub fn canonicalize_if_known_artifact(
     input: &[u8],
     ar_options: ArCanonicalizeOptions,
@@ -563,6 +588,16 @@ fn canonicalize_detected_artifact(
                 report.output_blake3.clone(),
                 report.changed,
                 ArtifactCanonicalizeDetail::Elf64Le(report),
+            )
+        }
+        ArtifactFormat::MachO64Le => {
+            let (out, report) = canonicalize_macho64_le_uuid(input)?;
+            (
+                out,
+                report.input_blake3.clone(),
+                report.output_blake3.clone(),
+                report.changed,
+                ArtifactCanonicalizeDetail::MachO64Le(report),
             )
         }
     };
@@ -1028,6 +1063,102 @@ mod tests {
             canonicalize_known_artifact(&corrupt_elf, ar_opts),
             Err(ArtifactCanonicalizeError::Elf(ElfCanonicalizeError::InvalidSectionTable {
                 detail: "missing-section-header-table"
+            }))
+        ));
+    }
+
+    fn build_non_canonical_macho64_le_with_uuid(uuid: [u8; 16], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 24 + body.len());
+        out.extend_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64 LE
+        out.extend_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        out.extend_from_slice(&0u32.to_le_bytes()); // cpusubtype
+        out.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        out.extend_from_slice(&1u32.to_le_bytes()); // ncmds
+        out.extend_from_slice(&24u32.to_le_bytes()); // sizeofcmds
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        out.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+        out.extend_from_slice(&24u32.to_le_bytes()); // cmdsize
+        out.extend_from_slice(&uuid);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn sixth_format_macho64_le_artifact_canonicalizer_priority_convergence_and_fail_closed() {
+        let ar_opts = ArCanonicalizeOptions {
+            sort_regular_members: true,
+        };
+
+        // Mach-O 64-bit LE offset-0 magic beats offset-257 USTAR magic.
+        let mut macho_with_ustar = vec![0u8; 512];
+        macho_with_ustar[0..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        macho_with_ustar[257..263].copy_from_slice(b"ustar\0");
+        assert_eq!(detect_artifact_format(&macho_with_ustar), Some(ArtifactFormat::MachO64Le));
+        // Archive-only detector still treats Mach-O as non-archive.
+        assert_eq!(detect_archive_format(&macho_with_ustar), Some(ArchiveFormat::UstarTar));
+
+        // 6-format canonicalization on Mach-O 64-bit LE with differing LC_UUIDs.
+        let macho_a = build_non_canonical_macho64_le_with_uuid([0x11; 16], b"darwin-arm64-code");
+        let macho_b = build_non_canonical_macho64_le_with_uuid([0x22; 16], b"darwin-arm64-code");
+        assert_eq!(detect_artifact_format(&macho_a), Some(ArtifactFormat::MachO64Le));
+        assert_eq!(detect_archive_format(&macho_a), None);
+
+        let (canon_a, rep_a) = canonicalize_known_artifact(&macho_a, ar_opts).expect("canon macho a");
+        let (canon_b, rep_b) = canonicalize_known_artifact(&macho_b, ar_opts).expect("canon macho b");
+        assert_eq!(rep_a.schema, ARTIFACT_CANONICALIZE_SCHEMA_V1);
+        assert_eq!(rep_a.format, ArtifactFormat::MachO64Le);
+        assert_eq!(rep_a.format.as_str(), "macho64-le");
+        assert!(rep_a.changed);
+        assert!(matches!(rep_a.detail, ArtifactCanonicalizeDetail::MachO64Le(_)));
+        assert_eq!(canon_a, canon_b);
+        assert_eq!(rep_a.output_blake3, rep_b.output_blake3);
+
+        // Pass 2 idempotence via canonicalize_if_known_artifact.
+        let (second, rep_second) = canonicalize_if_known_artifact(&canon_a, ar_opts)
+            .expect("second pass ok")
+            .expect("detected as macho");
+        assert!(!rep_second.changed);
+        assert_eq!(second, canon_a);
+
+        // Serde roundtrip uses stable kebab-case "macho64-le".
+        let encoded = serde_json::to_string(&rep_a).expect("serialize macho artifact report");
+        assert!(encoded.contains("\"format\":\"macho64-le\""));
+        assert!(encoded.contains("\"kind\":\"macho64-le\""));
+        let decoded: ArtifactCanonicalizeReport =
+            serde_json::from_str(&encoded).expect("deserialize macho artifact report");
+        assert_eq!(decoded, rep_a);
+
+        // Non-64-LE Mach-O (32-bit LE and fat binary) pass through Ok(None) and UnsupportedFormat.
+        let mut macho32 = vec![0u8; 64];
+        macho32[0..4].copy_from_slice(&[0xCE, 0xFA, 0xED, 0xFE]);
+        let mut fat = vec![0u8; 64];
+        fat[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        for passthrough in [macho32.as_slice(), fat.as_slice()] {
+            assert_eq!(canonicalize_if_known_artifact(passthrough, ar_opts).expect("passthrough ok"), None);
+            assert_eq!(
+                canonicalize_known_artifact(passthrough, ar_opts).expect_err("passthrough unsupported"),
+                ArtifactCanonicalizeError::UnsupportedFormat
+            );
+        }
+
+        // Code-signed Mach-O 64-bit LE fails closed in both functions.
+        let mut signed_macho = vec![0u8; 32 + 16];
+        signed_macho[0..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        signed_macho[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        signed_macho[20..24].copy_from_slice(&16u32.to_le_bytes()); // sizeofcmds = 16
+        signed_macho[32..36].copy_from_slice(&0x1Du32.to_le_bytes()); // LC_CODE_SIGNATURE
+        signed_macho[36..40].copy_from_slice(&16u32.to_le_bytes()); // cmdsize = 16
+        assert!(matches!(
+            canonicalize_if_known_artifact(&signed_macho, ar_opts),
+            Err(ArtifactCanonicalizeError::MachO(MachOCanonicalizeError::CodeSignedBinaryUnsupported {
+                command_index: 0
+            }))
+        ));
+        assert!(matches!(
+            canonicalize_known_artifact(&signed_macho, ar_opts),
+            Err(ArtifactCanonicalizeError::MachO(MachOCanonicalizeError::CodeSignedBinaryUnsupported {
+                command_index: 0
             }))
         ));
     }
