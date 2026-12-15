@@ -1,0 +1,21 @@
+## Why
+
+Wave 0 (`derive-world-mantle-vcs-core`) establishes basic BLAKE3 commit derivations (`drv_id -> tree_id`), sandbox replay, and Iroh CAS caching — yet single-host replay remains vulnerable to compromised builders, recipe hermeticity is assumed rather than adversarially attacked, Rust rebases still recompile downstream crates when only private function bodies change, binary/archive fixtures leak timestamps/UUIDs, peer sync still relies on coarse Git packfiles, cold Nickel evaluation slows large commit graphs, and the VCS/store verification engine still runs in a POSIX host process.
+
+`OnixResearch/mantle` (`ff3e06f3`) ALREADY contains pure `#![no_std]` implementations of every single primitive needed to close all seven gaps: Ed25519 multi-builder quorum receipts (`quorum.rs` + `mantle-rust-cache-quorum`), the adversarial `perturb-check` reproducibility oracle + DWARF5 entropy gate + `repro_diff.rs`, verified `.rmeta` Rust ABI early cutoff (`early_cutoff.rs`), 5-format `#![no_std]` artifact auto-canonicalizers (`canonical_{elf,macho,ar,tar,zip,gzip,archive}.rs`), Ed25519 QUIC FastCDC + Bao Merkle peer delta sync (`ALPN /onix/mantle-delta/1`, `--basis-from-store`), persistent incremental Nickel `eval-daemon` + `IncrementalEvalCache` + `CatalogLock`, and `#![no_std]` `mantle-store-contract` + `crunch-spacewasm`. Unifying these into `mantle-vcs` completes **Wave 7: Adversarially-Proved Quorum-Attested FastCDC/ABI Hyper-Store**.
+
+## What Changes
+
+- **Multi-Builder Ed25519 Quorum Commit Attestation (`quorum.rs` + `mantle-rust-cache-quorum`)**: Require N-of-M independent builder replays across `britton-desktop`, `aspen1..3`, and `britton-mac-pro` co-signing an Ed25519 quorum receipt before trunk promotion of critical derivations.
+- **Adversarial `perturb-check` Oracle + Fail-Closed Entropy Gate (`repro_diff.rs`, `canonical_remap.rs`)**: Actively attack every newly admitted floating tip or `hermetic_recipe` with path/clock/env/ordering perturbations and DWARF5 `debug_str`/`debug_line_str` leak checks, classifying any divergence via `repro_diff.rs`.
+- **Zero-Compile `.rmeta` Rust ABI Early-Cutoff Rebasing (`early_cutoff.rs`)**: Wire Mantle's `#![no_std]` `.rmeta` ABI digest index into `mantle-vcs` rebases so private-body edits yield zero-compile `LocalHit` across all downstream workspace crates and consumer repos.
+- **5-Format `#![no_std]` Auto-Canonicalization (`canonical_{elf,macho,ar,tar,zip,gzip,archive}.rs`)**: Normalize ELF64 (`PT_NOTE`), Mach-O 64-bit (`LC_UUID`), GNU `ar`, USTAR `tar`, ZIP, and RFC-1952 Gzip artifacts deterministically inside `mantle-vcs` tree hashing across `x86_64-linux`, `aarch64-linux`, and macOS.
+- **Ed25519 QUIC FastCDC + Bao Verified Peer Delta Sync (`ALPN /onix/mantle-delta/1`)**: Replace Git packfile transfer across fleet hosts with `mantle store delta sync --basis-from-store` (`--concurrency 1..=8`, single-flight coalescing, bounded verified-NAR LRU cache, Bao streaming verification).
+- **Millisecond 1,000-Commit Graph Evaluation (`eval-daemon` + `IncrementalEvalCache` + `CatalogLock`)**: Evaluate `mantle-vcs` Nickel derivation histories, OnixOS fleet-intent rebases, and Cairn policies through the persistent parallel `eval-daemon` with BLAKE3 transitive import caching.
+- **Proof-Carrying `#![no_std]` VCS & Store Trust Kernel (`mantle-store-contract` + `crunch-spacewasm`)**: Compile the pure `#![no_std]` store/canonicalizer/FastCDC/quorum/early-cutoff core into BOTH a Noble `.npkg` (Verus/Vermilion + triple-kernel Lean 4 verified) and a `spacewasm-molten-abi-bundle` / Lattice WASM Operation Pack.
+
+## Impact
+
+- **Crates**: `crates/mantle-store-contract`, `crates/crunch-rust-cache-core`, `crates/crunch-rustc-wrapper`, `crates/crunch-delta-core`, `crates/crunch-delta`, `crates/crunch-eval`, `crates/crunch-store`, `crates/crunch-spacewasm`, `crates/crunch-attestation-core`.
+- **Dependencies**: Depends on `derive-world-mantle-vcs-core`.
+- **Downstream Consumers**: `OnixResearch/kiln` (`derive-world-mantle-hyperstore`, `workflows/derive-world-wave7-mantle-hyperstore.ncl`, `workflows/derive-world-master.ncl`), `OnixResearch/noble-lang`, `OnixResearch/lattice`, `brittonr/aspen`, `onixcomputer/OnixOS`.
