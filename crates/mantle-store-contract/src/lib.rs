@@ -7,12 +7,34 @@
 
 extern crate alloc;
 
+pub mod trust_kernel;
+
 use alloc::string::String;
 use core::fmt;
 use core::str::FromStr;
 
 use serde::Deserialize;
 use serde::Serialize;
+
+pub use trust_kernel::TRUST_KERNEL_BLAKE3_HEX_LEN;
+pub use trust_kernel::TRUST_KERNEL_DELTA_ALPN;
+pub use trust_kernel::TRUST_KERNEL_ED25519_PUBKEY_HEX_LEN;
+pub use trust_kernel::TRUST_KERNEL_ED25519_SIG_HEX_LEN;
+pub use trust_kernel::TRUST_KERNEL_MAX_BUILDERS;
+pub use trust_kernel::TRUST_KERNEL_MAX_IDENTIFIER_BYTES;
+pub use trust_kernel::TRUST_KERNEL_MIN_BUILDERS;
+pub use trust_kernel::TRUST_KERNEL_NOBLE_ABI_ID;
+pub use trust_kernel::TRUST_KERNEL_QUORUM_STATUS_ATTESTED;
+pub use trust_kernel::TRUST_KERNEL_RECEIPT_SCHEMA_V1;
+pub use trust_kernel::TRUST_KERNEL_SPACEWASM_ABI_ID;
+pub use trust_kernel::TrustKernelQuorumAttestationV1;
+pub use trust_kernel::TrustKernelReceiptV1;
+pub use trust_kernel::TrustKernelTarget;
+pub use trust_kernel::TrustKernelVerificationError;
+pub use trust_kernel::TrustKernelVerificationPolicy;
+pub use trust_kernel::TrustKernelVerificationReport;
+pub use trust_kernel::verify_trust_kernel_receipt;
+pub use trust_kernel::verify_trust_kernel_receipt_with_verifier;
 
 /// Legacy v1 state schema (`store-identity.json` without `backend` field, unambiguously `Snix`).
 pub const STORE_STATE_SCHEMA: &str = "mantle-store-state-v1";
