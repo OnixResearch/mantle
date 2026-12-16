@@ -13,11 +13,26 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod early_cutoff;
 pub mod fastcdc;
 mod model;
 mod negotiation;
 mod planner;
 
+pub use early_cutoff::EARLY_CUTOFF_DIGEST_HEX_BYTES;
+pub use early_cutoff::EarlyCutoffDecision;
+pub use early_cutoff::EarlyCutoffError;
+pub use early_cutoff::EarlyCutoffIndex;
+pub use early_cutoff::MAX_EARLY_CUTOFF_MAPPINGS;
+pub use early_cutoff::MAX_REBASE_CHAIN_STEPS;
+pub use early_cutoff::MAX_STEP_DEPENDENCIES;
+pub use early_cutoff::RebaseCutoffPlan;
+pub use early_cutoff::RebaseStepInput;
+pub use early_cutoff::RebaseStepOutcome;
+pub use early_cutoff::format_delta_digest_hex;
+pub use early_cutoff::is_canonical_digest_hex;
+pub use early_cutoff::parse_delta_digest_hex;
+pub use early_cutoff::plan_rebase_early_cutoff;
 pub use fastcdc::BASIS_POINTS_SCALE;
 pub use fastcdc::ChunkDeltaPlan;
 pub use fastcdc::ChunkDeltaStats;

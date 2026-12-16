@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod canonical;
+pub mod commit_derivation;
 mod digest;
 mod error;
 mod policy;
@@ -28,6 +29,19 @@ pub use canonical::closure_attestation_canonical_bytes;
 pub use canonical::closure_attestation_canonical_digest;
 pub use canonical::project_attestation_canonical_bytes;
 pub use canonical::project_attestation_canonical_digest;
+pub use commit_derivation::COMMIT_DERIVATION_BLAKE3_HEX_LEN;
+pub use commit_derivation::COMMIT_DERIVATION_RECEIPT_DOMAIN_V1;
+pub use commit_derivation::COMMIT_DERIVATION_RECEIPT_SCHEMA_V1;
+pub use commit_derivation::CommitDerivationMode;
+pub use commit_derivation::CommitDerivationReceiptError;
+pub use commit_derivation::CommitDerivationReceiptInput;
+pub use commit_derivation::CommitDerivationReceiptV1;
+pub use commit_derivation::commit_derivation_receipt_canonical_bytes;
+pub use commit_derivation::commit_derivation_receipt_canonical_digest;
+pub use commit_derivation::emit_commit_derivation_receipt;
+pub use commit_derivation::is_canonical_blake3_hex;
+pub use commit_derivation::verify_commit_derivation_receipt;
+pub use commit_derivation::verify_commit_derivation_replay;
 pub use digest::AttestationDigest;
 pub use error::Error;
 pub use policy::POLICY_PROFILE_MAX_WITNESS_COUNT;

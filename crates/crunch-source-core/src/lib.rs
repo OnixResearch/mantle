@@ -17,10 +17,26 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod commit_derivation;
 mod digest;
 mod ingest;
 mod model;
 
+pub use commit_derivation::AdmittedCommitDerivation;
+pub use commit_derivation::COMMIT_DERIVATION_DOMAIN_V1;
+pub use commit_derivation::COMMIT_DERIVATION_SCHEMA_V1;
+pub use commit_derivation::CommitDerivationAdmissionResult;
+pub use commit_derivation::CommitDerivationMode;
+pub use commit_derivation::CommitDerivationTopology;
+pub use commit_derivation::CommitDerivationV1;
+pub use commit_derivation::FodInferenceProvenance;
+pub use commit_derivation::MAX_COMMIT_DERIVATION_PARENTS;
+pub use commit_derivation::MAX_FOD_SAMPLER_PARAM_BYTES;
+pub use commit_derivation::MAX_FOD_SAMPLER_PARAMS;
+pub use commit_derivation::admit_commit_derivation;
+pub use commit_derivation::commit_derivation_id;
+pub use commit_derivation::is_canonical_blake3_hex;
+pub use commit_derivation::validate_commit_derivation;
 pub use digest::Blake3Digest;
 pub use digest::domain_digest;
 pub use digest::observation_domain;

@@ -15,11 +15,13 @@ extern crate alloc;
 // r[impl mantle.build_interchange.contract]
 // r[impl mantle.build_interchange.boundary]
 mod admission;
+pub mod commit_derivation;
 mod identity;
 mod model;
 
 pub use admission::validate_observation;
 pub use admission::validate_request;
+pub use commit_derivation::*;
 pub use identity::observation_identity;
 pub use identity::request_identity;
 pub use model::*;

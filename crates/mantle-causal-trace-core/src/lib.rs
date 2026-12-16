@@ -8,6 +8,18 @@ use alloc::vec::Vec;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub mod early_cutoff;
+
+pub use early_cutoff::CausalEarlyCutoffIndex;
+pub use early_cutoff::EARLY_CUTOFF_DIGEST_HEX_BYTES;
+pub use early_cutoff::EARLY_CUTOFF_INDEX_SCHEMA;
+pub use early_cutoff::EarlyCutoffDecision;
+pub use early_cutoff::EarlyCutoffError;
+pub use early_cutoff::MAX_CAUSAL_DEPENDENCY_EDGES;
+pub use early_cutoff::MAX_EARLY_CUTOFF_MAPPINGS;
+pub use early_cutoff::RebaseConvergenceReport;
+pub use early_cutoff::is_canonical_blake3_hex;
+
 pub const SCHEMA: &str = "mantle-build-trace-v1";
 pub const CACHE_DIFF_SCHEMA: &str = "mantle-build-trace-cache-diff-v1";
 pub const MAX_ACTIONS: usize = 16_384;
