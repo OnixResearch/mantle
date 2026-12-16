@@ -12,8 +12,10 @@ artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git"
 artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", version = "0.1.0" }
 async-trait = "0.1"
 crunch-action-result-core = { path = "../crunch-action-result-core" }
+mantle-build-contract = { path = "../mantle-build-contract" }
 mantle-causal-trace-core = { path = "../mantle-causal-trace-core" }
 crunch-remote-core = { path = "../crunch-remote-core", features = ["serde"] }
+crunch-attestation-core = { path = "../crunch-attestation-core" }
 crunch-attestation = { path = "../crunch-attestation" }
 crunch-store = { path = "../crunch-store" }
 crunch-rustc-wrapper = { path = "../crunch-rustc-wrapper" }
