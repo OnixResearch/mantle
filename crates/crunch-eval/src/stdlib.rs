@@ -190,11 +190,8 @@ pub fn is_embedded_stdlib_forced() -> bool {
     force_embedded_stdlib_from_env()
 }
 
-/// Get the stdlib import path — tries source tree first, falls back to
-/// writing embedded files. Set `CRUNCH_FORCE_EMBEDDED_STDLIB=1` to force the
-/// embedded path even in a source checkout.
-pub fn stdlib_import_path() -> Result<PathBuf, std::io::Error> {
-    if !force_embedded_stdlib_from_env()
+fn stdlib_import_path_with_force(force_embedded: bool) -> Result<PathBuf, std::io::Error> {
+    if !force_embedded
         && let Some(source_dir) = source_stdlib_dir()
     {
         return Ok(source_dir);
@@ -202,11 +199,16 @@ pub fn stdlib_import_path() -> Result<PathBuf, std::io::Error> {
     write_stdlib(None)
 }
 
+/// Get the stdlib import path — tries source tree first, falls back to
+/// writing embedded files. Set `CRUNCH_FORCE_EMBEDDED_STDLIB=1` to force the
+/// embedded path even in a source checkout.
+pub fn stdlib_import_path() -> Result<PathBuf, std::io::Error> {
+    stdlib_import_path_with_force(force_embedded_stdlib_from_env())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    static STDLIB_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn write_stdlib_creates_all_files() {
@@ -297,20 +299,8 @@ mod tests {
 
     #[test]
     fn stdlib_import_path_can_force_embedded_copy() {
-        let _guard = STDLIB_ENV_MUTEX.lock().unwrap();
-        // SAFETY: test process serializes all environment mutation through
-        // STDLIB_ENV_MUTEX, and this test restores the variable before exit.
-        unsafe {
-            std::env::set_var("CRUNCH_FORCE_EMBEDDED_STDLIB", "1");
-        }
-
-        let path = stdlib_import_path().unwrap();
+        let path = stdlib_import_path_with_force(true).unwrap();
         let repo_dir = source_stdlib_dir().unwrap();
-
-        // SAFETY: same serialization + restoration argument as above.
-        unsafe {
-            std::env::remove_var("CRUNCH_FORCE_EMBEDDED_STDLIB");
-        }
 
         assert_ne!(path, repo_dir);
         assert!(path.join("fetch.ncl").exists());
