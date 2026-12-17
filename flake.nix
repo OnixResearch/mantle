@@ -1212,6 +1212,19 @@
           doCheck = false;
         };
 
+        mantleP2pHook = craneLib.buildPackage {
+          pname = "mantle-p2p-hook";
+          inherit
+            src
+            cargoArtifacts
+            cargoVendorDir
+            nativeBuildInputs
+            buildInputs
+            ;
+          cargoExtraArgs = "--locked -p crunch-nix-gateway --bin mantle-p2p-hook";
+          doCheck = false;
+        };
+
         kernelscriptCoreAdapter = craneLib.buildPackage {
           pname = "crunch-kernelscript-adapter";
           inherit
@@ -1615,6 +1628,7 @@
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           rustc-wrapper = rustcWrapper;
+          mantle-p2p-hook = mantleP2pHook;
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           android-apk-adapter = androidApkAdapter;
