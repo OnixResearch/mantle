@@ -811,3 +811,55 @@ fn p2p_hook_trusted_fleet_and_fail_closed_cli_boundaries() {
     assert_eq!(receipt_ok.verdict, "admitted");
     assert_eq!(receipt_ok.attesting_builders, vec!["aspen3".to_string()]);
 }
+
+#[test]
+fn p2p_hook_decodes_nix_2x_binary_try_wire_protocol() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("nix2x-wire.sock");
+    let _daemon = DaemonGuard::spawn(
+        sock.clone(),
+        &[
+            "--group=wheel",
+            "--admission-mode=quorum",
+            "--quorum-min-builders=2",
+        ],
+    );
+
+    // Exact Nix 2.34.8 HookInstance binary wire format:
+    //   settings preamble: u64(1) key val ... u64(0)
+    //   try question:      wire_string("try") + u64(am_willing) + wire_string(system)
+    //                      + wire_string(drv_path) + u64(feature_count) + wire_string(feat)...
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&1u64.to_le_bytes());
+    wire.extend_from_slice(&encode_wire_string("builders-use-substitutes").expect("encode key"));
+    wire.extend_from_slice(&encode_wire_string("false").expect("encode val"));
+    wire.extend_from_slice(&0u64.to_le_bytes());
+
+    wire.extend_from_slice(&encode_wire_string("try").expect("encode try verb"));
+    wire.extend_from_slice(&1u64.to_le_bytes()); // amWilling = 1 (local slot free)
+    wire.extend_from_slice(&encode_wire_string("x86_64-linux").expect("encode system"));
+    wire.extend_from_slice(
+        &encode_wire_string("/nix/store/2xdgrcmi2ncn4wna2zvfzls53jdyzrzs-hook-wire-probe.drv")
+            .expect("encode drv"),
+    );
+    wire.extend_from_slice(&1u64.to_le_bytes()); // 1 required feature
+    wire.extend_from_slice(&encode_wire_string("kvm").expect("encode feature"));
+
+    let out = run_hook_with_wire_stdin(
+        &sock,
+        &[
+            "--prefer=here",
+            "--admission-mode=quorum",
+            "--quorum-min-builders=2",
+            "--local-system=x86_64-linux",
+            "3", // trailing verbosity arg appended by nix-daemon
+        ],
+        &wire,
+    );
+    assert!(
+        out.status.success(),
+        "Nix 2.x binary try wire must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "# decline\n");
+}

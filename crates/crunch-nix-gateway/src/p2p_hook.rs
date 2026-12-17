@@ -1167,6 +1167,48 @@ fn read_settings_preamble(reader: &mut impl Read) -> io::Result<SettingsPreamble
     Ok((settings, None))
 }
 
+/// Maximum number of required features accepted in a single Nix binary `try` question.
+const MAX_TRY_REQUIRED_FEATURES: u64 = 1024;
+
+/// Decode Nix 2.x `HookInstance` binary `try` arguments following the `"try"` wire string:
+/// `u64(am_willing) + wire_string(system) + wire_string(drv_path) + StringSet(required_features)`.
+fn read_nix_binary_try_question(reader: &mut impl Read) -> io::Result<BuildQuestion> {
+    let free_slots_here = read_u64_opt(reader)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "EOF reading am_willing in Nix binary try question",
+        )
+    })?;
+    let system = read_wire_string(reader)?;
+    let derivation = read_wire_string(reader)?;
+    let feature_count = read_u64_opt(reader)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "EOF reading required_features count in Nix binary try question",
+        )
+    })?;
+    if feature_count > MAX_TRY_REQUIRED_FEATURES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("required_features count {feature_count} exceeds limit {MAX_TRY_REQUIRED_FEATURES}"),
+        ));
+    }
+    let mut required_features = BTreeSet::new();
+    for _ in 0..feature_count {
+        let feat = read_wire_string(reader)?;
+        let trimmed = feat.trim();
+        if !trimmed.is_empty() && trimmed != "-" {
+            required_features.insert(trimmed.to_string());
+        }
+    }
+    Ok(BuildQuestion {
+        free_slots_here,
+        system,
+        derivation,
+        required_features,
+    })
+}
+
 /// Parse one Nix `build-hook` `try <free_slots_here> <system> <derivation> [features]` question.
 pub fn parse_try_question(line: &str) -> Result<BuildQuestion, String> {
     let mut parts = line.split_whitespace();
@@ -1234,7 +1276,12 @@ pub fn run_hook(
             },
         };
 
-        let question = parse_try_question(&question_line)?;
+        let question = if question_line.trim() == "try" {
+            read_nix_binary_try_question(stdin)
+                .map_err(|e| format!("wire binary try decode error: {e}"))?
+        } else {
+            parse_try_question(&question_line)?
+        };
         let local_can_build_now =
             question.free_slots_here > 0 && question.system == config.local_system;
 
