@@ -9,6 +9,8 @@
 pub mod api;
 #[cfg(target_os = "linux")]
 pub mod mutation;
+#[cfg(unix)]
+pub mod p2p_hook;
 #[cfg(target_os = "linux")]
 pub mod replay;
 #[cfg(target_os = "linux")]

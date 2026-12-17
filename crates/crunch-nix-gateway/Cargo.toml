@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
+[[bin]]
+name = "mantle-p2p-hook"
+path = "src/bin/mantle-p2p-hook.rs"
+
 [dependencies]
 crunch-nix-gateway-core = { path = "../crunch-nix-gateway-core" }
+crunch-remote-core = { path = "../crunch-remote-core" }
 crunch-build = { path = "../crunch-build" }
 crunch-glue = { path = "../crunch-glue" }
 crunch-store = { path = "../crunch-store" }

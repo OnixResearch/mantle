@@ -2070,6 +2070,7 @@ dependencies = [
  "crunch-build",
  "crunch-glue",
  "crunch-nix-gateway-core",
+ "crunch-remote-core",
  "crunch-store",
  "ed25519-dalek",
  "fs2",
