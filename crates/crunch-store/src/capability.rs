@@ -1460,6 +1460,15 @@ mod tests {
                     pending.push(path);
                 } else {
                     assert!(metadata.is_file(), "unexpected store state member: {}", path.display());
+                    // Ignore Casita's ephemeral reader-lease heartbeat sidecar whose background
+                    // counter/timestamp ticks independently of durable store mutations.
+                    if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".online-pins.readers"))
+                    {
+                        continue;
+                    }
                     snapshot.insert(relative, Some(std::fs::read(path).unwrap()));
                 }
             }
