@@ -5,6 +5,8 @@
 //! belong to the host adapter; none of these decisions constitutes authority
 //! to bypass store verification or the durable-attempt fence.
 
+pub mod build_hook;
+
 pub const NIX_PROTOCOL_MAJOR: u8 = 1;
 pub const NIX_PROTOCOL_MINOR: u8 = 37;
 pub const MAX_CONNECTIONS: u32 = 32;
