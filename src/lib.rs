@@ -670,6 +670,7 @@ pub mod operator_contract;
     tigerstyle::raw_arithmetic_overflow
 )]
 mod operator_diagnostics;
+pub mod p2p_pool_offload;
 // The comparison report shell lands in task I5 of
 // `evaluate-picolibc-stagex-runtime`; until then only core tests consume it.
 #[allow(dead_code)]

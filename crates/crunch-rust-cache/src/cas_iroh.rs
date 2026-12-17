@@ -60,6 +60,7 @@ use crunch_rust_cache_core::cas_http::IROH_ENDPOINT_ID_BYTES;
 use crunch_rust_cache_core::cas_http::IROH_URI_SCHEME;
 use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
 use crunch_rust_cache_core::cas_http::MAX_HTTP_REQUEST_LINE_BYTES;
+use crunch_rust_cache_core::cas_http::SharedRustCasRoute;
 use crunch_rust_cache_core::cas_http::parse_cas_request_line;
 use crunch_rust_cache_core::cas_http::resolve_iroh_peer_endpoints;
 use crunch_rust_cache_core::cas_http::validate_iroh_cas_bind_addr;
@@ -138,6 +139,19 @@ pub trait IrohCasTransport: Send + Sync + fmt::Debug {
         id: &CasObjectId,
         bytes: &[u8],
     ) -> Result<(), CasServerError>;
+
+    /// Fetch a shared Rust cache resource (action lookup, candidate claim, signed envelope,
+    /// or BLAKE3-verified NAR object) from an Iroh peer over `alpn`.
+    ///
+    /// Returns `Ok(None)` on `404 Not Found`.
+    fn get_shared_rust(
+        &self,
+        _endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        _alpn: &str,
+        _route: &SharedRustCasRoute,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        Ok(None)
+    }
 }
 
 const MAX_IROH_KEY_FILE_BYTES: usize = 256;
@@ -767,6 +781,27 @@ impl IrohCasTransport for CasIrohClient {
         }
         Err(map_error_status(status, &body))
     }
+
+    fn get_shared_rust(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        alpn: &str,
+        route: &SharedRustCasRoute,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        let path = route.canonical_path();
+        let (status, body) = self.send_quic_request(endpoint_id, alpn, "GET", &path, &[])?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(map_error_status(status, &body));
+        }
+        validate_payload_size(body.len())?;
+        if let SharedRustCasRoute::Object { object_id } = route {
+            verify_object_digest(object_id, &body)?;
+        }
+        Ok(Some(body))
+    }
 }
 
 /// Build a `CasIrohClient` pre-populated with all remote `iroh://<64-hex>` peers from `manifest`
@@ -985,6 +1020,46 @@ fn process_legacy_quic_request(
                     let body = serde_json::to_vec(&StoredBody {
                         status: "stored",
                         id: id.to_string(),
+                        bytes: payload.len(),
+                    })
+                    .unwrap_or_default();
+                    (200, body)
+                }
+                Err(CasServerError::Protocol(err)) => {
+                    if matches!(err, CasHttpError::DigestMismatch { .. }) {
+                        metrics.record_blake3_rejection();
+                    }
+                    encode_error_response(&err)
+                }
+                Err(err) => encode_internal_error(&err.to_string()),
+            }
+        }
+        CasRequest::GetSharedRust(route) => match store.get_shared_rust(&route) {
+            Ok(Some(bytes)) => {
+                metrics.record_local_hit(bytes.len() as u64);
+                (200, bytes)
+            }
+            Ok(None) => {
+                metrics.record_miss();
+                encode_error_response(&CasHttpError::NotFound(route.canonical_path()))
+            }
+            Err(CasServerError::Protocol(err)) => {
+                if matches!(err, CasHttpError::DigestMismatch { .. }) {
+                    metrics.record_blake3_rejection();
+                }
+                encode_error_response(&err)
+            }
+            Err(err) => encode_internal_error(&err.to_string()),
+        },
+        CasRequest::PutSharedRust(route) => {
+            if let Err(err) = validate_payload_size(payload.len()) {
+                return encode_error_response(&err);
+            }
+            match store.put_shared_rust(&route, payload, false) {
+                Ok(()) => {
+                    let body = serde_json::to_vec(&StoredBody {
+                        status: "stored",
+                        id: route.canonical_path(),
                         bytes: payload.len(),
                     })
                     .unwrap_or_default();

@@ -42,6 +42,15 @@ pub const PROMETHEUS_METRICS_PATH: &str = "/metrics";
 /// Object endpoint path prefix.
 pub const CAS_OBJECTS_PREFIX: &str = "/v1/cas/objects/";
 
+/// Shared P2P Rust cache canonical prefix.
+pub const SHARED_RUST_V1_PREFIX: &str = "/mantle-rust-shared-v1/";
+
+/// Shared Rust cache HTTP client protocol directory prefix (`HttpRustResultSource` default root).
+pub const SHARED_RUST_UNIT_V1_PREFIX: &str = "/rust-unit-v1/";
+
+/// Shared Rust cache combined prefix when `HttpRustResultSource` base URL ends with `/mantle-rust-shared-v1`.
+pub const SHARED_RUST_COMBINED_PREFIX: &str = "/mantle-rust-shared-v1/rust-unit-v1/";
+
 /// Iroh ALPN identifier for Mantle peer CAS mesh transport.
 pub const IROH_CAS_ALPN: &str = "/onix/mantle-cas/1";
 
@@ -156,6 +165,47 @@ impl From<CasObjectId> for String {
     }
 }
 
+/// Pure typed routes for shared P2P Rust compilation cache (`/mantle-rust-shared-v1/...`
+/// and `/rust-unit-v1/...` spoken by `HttpRustResultSource`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedRustCasRoute {
+    /// `GET .../actions/<action_digest>.json` -> `SharedSourceLookup` JSON.
+    ActionLookup { action_id: CasObjectId },
+    /// `GET|PUT .../actions/<action_digest>/<envelope_digest>.json` -> immutable candidate claim JSON.
+    ActionCandidate {
+        action_id: CasObjectId,
+        envelope_id: CasObjectId,
+    },
+    /// `GET|PUT .../envelopes/<envelope_digest>.json` -> signed `SignedRustResultEnvelope` JSON.
+    Envelope { envelope_id: CasObjectId },
+    /// `GET|PUT .../objects/<object_digest>.nar` -> BLAKE3 content-addressed NAR bytes.
+    Object { object_id: CasObjectId },
+}
+
+impl SharedRustCasRoute {
+    /// Canonical wire path used for peer read-through over Iroh QUIC and HTTP.
+    #[must_use]
+    pub fn canonical_path(&self) -> String {
+        match self {
+            Self::ActionLookup { action_id } => format!("{SHARED_RUST_V1_PREFIX}actions/{action_id}.json"),
+            Self::ActionCandidate { action_id, envelope_id } => {
+                format!("{SHARED_RUST_V1_PREFIX}actions/{action_id}/{envelope_id}.json")
+            }
+            Self::Envelope { envelope_id } => format!("{SHARED_RUST_V1_PREFIX}envelopes/{envelope_id}.json"),
+            Self::Object { object_id } => format!("{SHARED_RUST_V1_PREFIX}objects/{object_id}.nar"),
+        }
+    }
+
+    /// HTTP `Content-Type` header for successful `GET` responses on this route.
+    #[must_use]
+    pub const fn content_type(&self) -> &'static str {
+        match self {
+            Self::ActionLookup { .. } | Self::ActionCandidate { .. } | Self::Envelope { .. } => "application/json",
+            Self::Object { .. } => "application/octet-stream",
+        }
+    }
+}
+
 /// Pure parsed CAS HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasRequest {
@@ -163,6 +213,8 @@ pub enum CasRequest {
     Metrics,
     GetObject(CasObjectId),
     PutObject(CasObjectId),
+    GetSharedRust(SharedRustCasRoute),
+    PutSharedRust(SharedRustCasRoute),
 }
 
 /// Pure CAS HTTP response model.
@@ -216,6 +268,7 @@ pub enum CasHttpError {
     NonTailscaleBind(String),
     MethodNotAllowed(String),
     NotFound(String),
+    PreconditionFailed(String),
     MalformedRequest(String),
 }
 
@@ -231,6 +284,7 @@ impl CasHttpError {
             Self::NonTailscaleBind(_) | Self::TransportPolicyRejected(_) => 403,
             Self::NotFound(_) => 404,
             Self::MethodNotAllowed(_) => 405,
+            Self::PreconditionFailed(_) => 412,
             Self::PayloadTooLarge { .. } => 413,
         }
     }
@@ -246,6 +300,7 @@ impl CasHttpError {
             Self::NonTailscaleBind(_) | Self::TransportPolicyRejected(_) => "Forbidden",
             Self::NotFound(_) => "Not Found",
             Self::MethodNotAllowed(_) => "Method Not Allowed",
+            Self::PreconditionFailed(_) => "Precondition Failed",
             Self::PayloadTooLarge { .. } => "Payload Too Large",
         }
     }
@@ -262,6 +317,7 @@ impl CasHttpError {
             Self::NonTailscaleBind(_) => "non-tailscale-bind",
             Self::MethodNotAllowed(_) => "method-not-allowed",
             Self::NotFound(_) => "not-found",
+            Self::PreconditionFailed(_) => "precondition-failed",
             Self::MalformedRequest(_) => "malformed-request",
         }
     }
@@ -286,6 +342,7 @@ impl fmt::Display for CasHttpError {
             Self::NonTailscaleBind(addr) => write!(formatter, "cas-http-non-tailscale-bind:{addr}"),
             Self::MethodNotAllowed(method) => write!(formatter, "cas-http-method-not-allowed:{method}"),
             Self::NotFound(target) => write!(formatter, "cas-http-not-found:{target}"),
+            Self::PreconditionFailed(target) => write!(formatter, "cas-http-precondition-failed:{target}"),
             Self::MalformedRequest(detail) => write!(formatter, "cas-http-malformed-request:{detail}"),
         }
     }
@@ -428,7 +485,79 @@ pub fn parse_cas_request(method: &str, path: &str) -> Result<CasRequest, CasHttp
         };
     }
 
+    if let Some(shared_rest) = path
+        .strip_prefix(SHARED_RUST_COMBINED_PREFIX)
+        .or_else(|| path.strip_prefix(SHARED_RUST_V1_PREFIX))
+        .or_else(|| path.strip_prefix(SHARED_RUST_UNIT_V1_PREFIX))
+    {
+        return parse_shared_rust_request(method, shared_rest);
+    }
+
     Err(CasHttpError::NotFound(path.to_string()))
+}
+
+fn parse_shared_rust_request(method: &str, rest: &str) -> Result<CasRequest, CasHttpError> {
+    if let Some(actions_rest) = rest.strip_prefix("actions/") {
+        if let Some((action_raw, candidate_file)) = actions_rest.split_once('/') {
+            if candidate_file.contains('/') {
+                return Err(CasHttpError::InvalidObjectId(actions_rest.to_string()));
+            }
+            let Some(envelope_raw) = candidate_file.strip_suffix(".json") else {
+                return Err(CasHttpError::NotFound(actions_rest.to_string()));
+            };
+            let action_id = CasObjectId::parse(action_raw)?;
+            let envelope_id = CasObjectId::parse(envelope_raw)?;
+            let route = SharedRustCasRoute::ActionCandidate { action_id, envelope_id };
+            return match method {
+                "GET" => Ok(CasRequest::GetSharedRust(route)),
+                "PUT" => Ok(CasRequest::PutSharedRust(route)),
+                other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
+            };
+        }
+        let Some(action_raw) = actions_rest.strip_suffix(".json") else {
+            return Err(CasHttpError::NotFound(actions_rest.to_string()));
+        };
+        let action_id = CasObjectId::parse(action_raw)?;
+        let route = SharedRustCasRoute::ActionLookup { action_id };
+        return match method {
+            "GET" => Ok(CasRequest::GetSharedRust(route)),
+            other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
+        };
+    }
+
+    if let Some(envelopes_rest) = rest.strip_prefix("envelopes/") {
+        if envelopes_rest.contains('/') {
+            return Err(CasHttpError::InvalidObjectId(envelopes_rest.to_string()));
+        }
+        let Some(envelope_raw) = envelopes_rest.strip_suffix(".json") else {
+            return Err(CasHttpError::NotFound(envelopes_rest.to_string()));
+        };
+        let envelope_id = CasObjectId::parse(envelope_raw)?;
+        let route = SharedRustCasRoute::Envelope { envelope_id };
+        return match method {
+            "GET" => Ok(CasRequest::GetSharedRust(route)),
+            "PUT" => Ok(CasRequest::PutSharedRust(route)),
+            other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
+        };
+    }
+
+    if let Some(objects_rest) = rest.strip_prefix("objects/") {
+        if objects_rest.contains('/') {
+            return Err(CasHttpError::InvalidObjectId(objects_rest.to_string()));
+        }
+        let Some(object_raw) = objects_rest.strip_suffix(".nar") else {
+            return Err(CasHttpError::NotFound(objects_rest.to_string()));
+        };
+        let object_id = CasObjectId::parse(object_raw)?;
+        let route = SharedRustCasRoute::Object { object_id };
+        return match method {
+            "GET" => Ok(CasRequest::GetSharedRust(route)),
+            "PUT" => Ok(CasRequest::PutSharedRust(route)),
+            other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
+        };
+    }
+
+    Err(CasHttpError::NotFound(rest.to_string()))
 }
 
 /// Parse a Tailscale HTTP peer endpoint (`http://<ip>[:port][/prefix]`) into a
@@ -1588,5 +1717,74 @@ mantle_cas_peer_hit_rate_permille 750\n";
             let err = parse_iroh_endpoint_hex(invalid).expect_err("invalid endpoint hex must fail closed");
             assert!(matches!(err, CasHttpError::InvalidIrohEndpoint(_)), "unexpected error for {invalid}: {err:?}");
         }
+    }
+
+    #[test]
+    fn parse_shared_rust_cache_routes_for_all_prefixes_and_methods() {
+        let action = CasObjectId::parse(&"a".repeat(64)).unwrap();
+        let envelope = CasObjectId::parse(&"b".repeat(64)).unwrap();
+        let object = CasObjectId::parse(&"c".repeat(64)).unwrap();
+
+        for prefix in [SHARED_RUST_V1_PREFIX, SHARED_RUST_UNIT_V1_PREFIX, SHARED_RUST_COMBINED_PREFIX] {
+            assert_eq!(
+                parse_cas_request("GET", &format!("{prefix}actions/{action}.json")).unwrap(),
+                CasRequest::GetSharedRust(SharedRustCasRoute::ActionLookup {
+                    action_id: action.clone(),
+                })
+            );
+            assert!(matches!(
+                parse_cas_request("PUT", &format!("{prefix}actions/{action}.json")),
+                Err(CasHttpError::MethodNotAllowed(_))
+            ));
+            assert_eq!(
+                parse_cas_request("GET", &format!("{prefix}actions/{action}/{envelope}.json")).unwrap(),
+                CasRequest::GetSharedRust(SharedRustCasRoute::ActionCandidate {
+                    action_id: action.clone(),
+                    envelope_id: envelope.clone(),
+                })
+            );
+            assert_eq!(
+                parse_cas_request("PUT", &format!("{prefix}actions/{action}/{envelope}.json")).unwrap(),
+                CasRequest::PutSharedRust(SharedRustCasRoute::ActionCandidate {
+                    action_id: action.clone(),
+                    envelope_id: envelope.clone(),
+                })
+            );
+            assert_eq!(
+                parse_cas_request("GET", &format!("{prefix}envelopes/{envelope}.json")).unwrap(),
+                CasRequest::GetSharedRust(SharedRustCasRoute::Envelope {
+                    envelope_id: envelope.clone(),
+                })
+            );
+            assert_eq!(
+                parse_cas_request("PUT", &format!("{prefix}envelopes/{envelope}.json")).unwrap(),
+                CasRequest::PutSharedRust(SharedRustCasRoute::Envelope {
+                    envelope_id: envelope.clone(),
+                })
+            );
+            assert_eq!(
+                parse_cas_request("GET", &format!("{prefix}objects/{object}.nar")).unwrap(),
+                CasRequest::GetSharedRust(SharedRustCasRoute::Object {
+                    object_id: object.clone(),
+                })
+            );
+            assert_eq!(
+                parse_cas_request("PUT", &format!("{prefix}objects/{object}.nar")).unwrap(),
+                CasRequest::PutSharedRust(SharedRustCasRoute::Object {
+                    object_id: object.clone(),
+                })
+            );
+        }
+
+        // Invalid digest fails closed
+        assert!(matches!(
+            parse_cas_request("GET", "/mantle-rust-shared-v1/objects/not-a-hex-digest.nar"),
+            Err(CasHttpError::InvalidObjectId(_))
+        ));
+        assert!(matches!(
+            parse_cas_request("GET", "/mantle-rust-shared-v1/actions/../evil.json"),
+            Err(CasHttpError::MalformedRequest(_))
+        ));
+        assert_eq!(CasHttpError::PreconditionFailed("exists".to_string()).status_code(), 412);
     }
 }

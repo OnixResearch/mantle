@@ -23,6 +23,7 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
 use crunch_rust_cache_core::cas_http::CAS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::CasFailoverDecision;
@@ -38,6 +39,7 @@ use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
 use crunch_rust_cache_core::cas_http::MAX_HTTP_HEADER_BYTES;
 use crunch_rust_cache_core::cas_http::PROMETHEUS_CONTENT_TYPE;
 use crunch_rust_cache_core::cas_http::PROMETHEUS_METRICS_PATH;
+use crunch_rust_cache_core::cas_http::SharedRustCasRoute;
 use crunch_rust_cache_core::cas_http::decide_peer_failover;
 use crunch_rust_cache_core::cas_http::parse_cas_request_line;
 use crunch_rust_cache_core::cas_http::parse_peer_http_endpoint;
@@ -45,6 +47,9 @@ use crunch_rust_cache_core::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache_core::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache_core::cas_http::validate_payload_size;
 use crunch_rust_cache_core::cas_http::verify_object_digest;
+use crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest;
+use crunch_rust_cache_core::fleet_peers::rank_peers_for_host;
+use crunch_rust_cache_core::shared::SHARED_RUST_ENVELOPE_REF_PREFIX;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -52,8 +57,14 @@ use thiserror::Error;
 
 use crate::cas_iroh::IrohCasTransport;
 use crate::cas_iroh::build_iroh_client_for_manifest;
+use crate::shared::MAX_SHARED_CANDIDATES;
+use crate::shared::MAX_SHARED_METADATA_BYTES;
+use crate::shared::SHARED_CANDIDATE_SCHEMA;
+use crate::shared::SharedRustCandidateClaim;
+use crate::shared::SharedSourceLookup;
 
 const OBJECTS_SUBDIR: &str = "objects";
+const SHARED_RUST_SUBDIR: &str = "mantle-rust-shared-v1";
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_WAKE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
@@ -269,6 +280,269 @@ impl CasDirectoryStore {
         assert!(target_path.is_file());
         Ok(())
     }
+
+    fn shared_rust_root(&self) -> PathBuf {
+        self.root.join(SHARED_RUST_SUBDIR)
+    }
+
+    fn shared_action_dir(&self, action_id: &CasObjectId) -> PathBuf {
+        self.shared_rust_root().join("actions").join(action_id.as_str())
+    }
+
+    fn shared_candidate_path(&self, action_id: &CasObjectId, envelope_id: &CasObjectId) -> PathBuf {
+        self.shared_action_dir(action_id).join(format!("{}.json", envelope_id.as_str()))
+    }
+
+    fn shared_envelope_path(&self, envelope_id: &CasObjectId) -> PathBuf {
+        self.shared_rust_root().join("envelopes").join(format!("{}.json", envelope_id.as_str()))
+    }
+
+    fn shared_object_path(&self, object_id: &CasObjectId) -> PathBuf {
+        self.shared_rust_root().join("objects").join(format!("{}.nar", object_id.as_str()))
+    }
+
+    /// List all locally stored candidate claims for `action_id`, sorted and deduplicated.
+    pub fn list_shared_candidates(
+        &self,
+        action_id: &CasObjectId,
+    ) -> Result<Vec<SharedRustCandidateClaim>, CasServerError> {
+        let dir = self.shared_action_dir(action_id);
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(CasServerError::Io {
+                    context: format!("read-shared-action-dir:{}", dir.display()),
+                    source,
+                });
+            }
+        };
+        let expected_action_ref = format!("{RUST_ACTION_REF_PREFIX}{}", action_id.as_str());
+        let mut claims = Vec::new();
+        for entry_res in read_dir {
+            if claims.len() >= MAX_SHARED_CANDIDATES {
+                break;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(Some(bytes)) = read_bounded_optional_file(&path, MAX_SHARED_METADATA_BYTES) else {
+                continue;
+            };
+            if let Ok(claim) = serde_json::from_slice::<SharedRustCandidateClaim>(&bytes)
+                && claim.schema == SHARED_CANDIDATE_SCHEMA
+                && claim.action_ref == expected_action_ref
+            {
+                claims.push(claim);
+            }
+        }
+        claims.sort();
+        claims.dedup();
+        Ok(claims)
+    }
+
+    /// Best-effort cache of peer-discovered candidate claims into the local shared Rust store.
+    pub fn cache_shared_candidates(&self, action_id: &CasObjectId, claims: &[SharedRustCandidateClaim]) {
+        let expected_action_ref = format!("{RUST_ACTION_REF_PREFIX}{}", action_id.as_str());
+        for claim in claims.iter().take(MAX_SHARED_CANDIDATES) {
+            if claim.schema != SHARED_CANDIDATE_SCHEMA || claim.action_ref != expected_action_ref {
+                continue;
+            }
+            let Some(env_hex) = claim.envelope_ref.strip_prefix(SHARED_RUST_ENVELOPE_REF_PREFIX) else {
+                continue;
+            };
+            let Ok(envelope_id) = CasObjectId::parse(env_hex) else {
+                continue;
+            };
+            if let Ok(bytes) = serde_json::to_vec(claim) {
+                let route = SharedRustCasRoute::ActionCandidate {
+                    action_id: action_id.clone(),
+                    envelope_id,
+                };
+                let _ = self.put_shared_rust(&route, &bytes, false);
+            }
+        }
+    }
+
+    /// Read a shared Rust cache entry from `<root>/mantle-rust-shared-v1/...`.
+    ///
+    /// For `SharedRustCasRoute::Object`, verifies BLAKE3 digest fail-closed.
+    /// For `SharedRustCasRoute::ActionLookup`, synthesizes `SharedSourceLookup` JSON
+    /// from locally stored candidate claims.
+    pub fn get_shared_rust(&self, route: &SharedRustCasRoute) -> Result<Option<Vec<u8>>, CasServerError> {
+        match route {
+            SharedRustCasRoute::ActionLookup { action_id } => {
+                let claims = self.list_shared_candidates(action_id)?;
+                if claims.is_empty() {
+                    return Ok(None);
+                }
+                let bytes = encode_shared_lookup_json(claims)?;
+                Ok(Some(bytes))
+            }
+            SharedRustCasRoute::ActionCandidate { action_id, envelope_id } => {
+                let path = self.shared_candidate_path(action_id, envelope_id);
+                read_bounded_optional_file(&path, MAX_SHARED_METADATA_BYTES)
+            }
+            SharedRustCasRoute::Envelope { envelope_id } => {
+                let path = self.shared_envelope_path(envelope_id);
+                read_bounded_optional_file(&path, MAX_SHARED_METADATA_BYTES)
+            }
+            SharedRustCasRoute::Object { object_id } => {
+                let path = self.shared_object_path(object_id);
+                let max_bytes = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
+                let Some(bytes) = read_bounded_optional_file(&path, max_bytes)? else {
+                    return Ok(None);
+                };
+                validate_payload_size(bytes.len())?;
+                verify_object_digest(object_id, &bytes)?;
+                Ok(Some(bytes))
+            }
+        }
+    }
+
+    /// Validate and atomically persist a shared Rust cache entry under
+    /// `<root>/mantle-rust-shared-v1/...`.
+    ///
+    /// Enforces `If-None-Match: *` immutability with `CasHttpError::PreconditionFailed`
+    /// (`412 Precondition Failed`) when `if_none_match` is `true` and the target already exists.
+    pub fn put_shared_rust(
+        &self,
+        route: &SharedRustCasRoute,
+        bytes: &[u8],
+        if_none_match: bool,
+    ) -> Result<(), CasServerError> {
+        if bytes.is_empty() {
+            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest("empty-shared-rust-body".to_string())));
+        }
+        let target_path = match route {
+            SharedRustCasRoute::ActionLookup { .. } => {
+                return Err(CasServerError::Protocol(CasHttpError::MethodNotAllowed("PUT".to_string())));
+            }
+            SharedRustCasRoute::ActionCandidate { action_id, envelope_id } => {
+                validate_shared_metadata_size(bytes.len())?;
+                let claim = serde_json::from_slice::<SharedRustCandidateClaim>(bytes).map_err(|_| {
+                    CasServerError::Protocol(CasHttpError::MalformedRequest("invalid-candidate-claim-json".to_string()))
+                })?;
+                let expected_action = format!("{RUST_ACTION_REF_PREFIX}{}", action_id.as_str());
+                let expected_envelope = format!("{SHARED_RUST_ENVELOPE_REF_PREFIX}{}", envelope_id.as_str());
+                if claim.schema != SHARED_CANDIDATE_SCHEMA
+                    || claim.action_ref != expected_action
+                    || claim.envelope_ref != expected_envelope
+                {
+                    return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                        "candidate-claim-route-mismatch".to_string(),
+                    )));
+                }
+                self.shared_candidate_path(action_id, envelope_id)
+            }
+            SharedRustCasRoute::Envelope { envelope_id } => {
+                validate_shared_metadata_size(bytes.len())?;
+                let _parsed = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| {
+                    CasServerError::Protocol(CasHttpError::MalformedRequest("invalid-envelope-json".to_string()))
+                })?;
+                self.shared_envelope_path(envelope_id)
+            }
+            SharedRustCasRoute::Object { object_id } => {
+                validate_payload_size(bytes.len())?;
+                verify_object_digest(object_id, bytes)?;
+                self.shared_object_path(object_id)
+            }
+        };
+
+        let parent = target_path.parent().ok_or_else(|| {
+            CasServerError::Protocol(CasHttpError::MalformedRequest("missing-shared-target-parent".to_string()))
+        })?;
+        fs::create_dir_all(parent).map_err(|source| CasServerError::Io {
+            context: format!("create-shared-rust-dir:{}", parent.display()),
+            source,
+        })?;
+
+        if if_none_match && target_path.exists() {
+            return Err(CasServerError::Protocol(CasHttpError::PreconditionFailed(route.canonical_path())));
+        }
+
+        let mut temp = NamedTempFile::new_in(parent).map_err(|source| CasServerError::Io {
+            context: format!("create-shared-rust-temp:{}", parent.display()),
+            source,
+        })?;
+        temp.write_all(bytes).map_err(|source| CasServerError::Io {
+            context: format!("write-shared-rust-temp:{}", target_path.display()),
+            source,
+        })?;
+        temp.as_file().sync_all().map_err(|source| CasServerError::Io {
+            context: format!("sync-shared-rust-temp:{}", target_path.display()),
+            source,
+        })?;
+        if if_none_match {
+            temp.persist_noclobber(&target_path).map_err(|error| {
+                if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    CasServerError::Protocol(CasHttpError::PreconditionFailed(route.canonical_path()))
+                } else {
+                    CasServerError::Io {
+                        context: format!("persist-shared-rust-noclobber:{}", target_path.display()),
+                        source: error.error,
+                    }
+                }
+            })?;
+        } else {
+            temp.persist(&target_path).map_err(|error| CasServerError::Io {
+                context: format!("persist-shared-rust:{}", target_path.display()),
+                source: error.error,
+            })?;
+        }
+        assert!(target_path.is_file());
+        Ok(())
+    }
+}
+
+fn validate_shared_metadata_size(size: usize) -> Result<(), CasServerError> {
+    let max_meta = usize::try_from(MAX_SHARED_METADATA_BYTES).unwrap_or(MAX_CAS_OBJECT_BYTES).min(MAX_CAS_OBJECT_BYTES);
+    if size > max_meta {
+        return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge { size, max: max_meta }));
+    }
+    Ok(())
+}
+
+fn read_bounded_optional_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, CasServerError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(CasServerError::Io {
+                context: format!("open-shared-rust-file:{}", path.display()),
+                source,
+            });
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| CasServerError::Io {
+        context: format!("read-shared-rust-file:{}", path.display()),
+        source,
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+            size: bytes.len(),
+            max: usize::try_from(max_bytes).unwrap_or(MAX_CAS_OBJECT_BYTES),
+        }));
+    }
+    Ok(Some(bytes))
+}
+
+fn encode_shared_lookup_json(mut candidates: Vec<SharedRustCandidateClaim>) -> Result<Vec<u8>, CasServerError> {
+    candidates.sort();
+    candidates.dedup();
+    candidates.truncate(MAX_SHARED_CANDIDATES);
+    let lookup = SharedSourceLookup {
+        candidates,
+        metadata_bytes: 0,
+    };
+    serde_json::to_vec(&lookup).map_err(|err| {
+        CasServerError::Protocol(CasHttpError::MalformedRequest(format!("encode-shared-lookup-json:{err}")))
+    })
 }
 
 /// Bounded 1-hop read-through peer fetch configuration for `CasHttpServer`.
@@ -830,6 +1104,148 @@ impl CasHttpClient {
         Ok(Some(body))
     }
 
+    fn get_shared_rust_http(
+        &self,
+        addr: SocketAddr,
+        prefix: &str,
+        route: &SharedRustCasRoute,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        self.ensure_http_transport_allowed(addr)?;
+        let validated = validate_cas_bind_addr(addr)?;
+        let path = format!("{prefix}{}", route.canonical_path());
+        let (status, body) = self.send_request(validated, "GET", &path, &[])?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(map_error_status(status, &body));
+        }
+        validate_payload_size(body.len())?;
+        if let SharedRustCasRoute::Object { object_id } = route {
+            verify_object_digest(object_id, &body)?;
+        }
+        Ok(Some(body))
+    }
+
+    /// Aggregate candidate claims for `action_id` across all ranked remote peers
+    /// over Iroh QUIC (`/onix/mantle-cas/1`) or Tailscale HTTP.
+    pub fn fetch_shared_rust_candidates_from_peers(
+        &self,
+        manifest: &FleetCasPeerManifest,
+        local_host: &str,
+        action_id: &CasObjectId,
+    ) -> Vec<SharedRustCandidateClaim> {
+        let route = SharedRustCasRoute::ActionLookup {
+            action_id: action_id.clone(),
+        };
+        let expected_action_ref = format!("{RUST_ACTION_REF_PREFIX}{}", action_id.as_str());
+        let ranked = rank_peers_for_host(manifest, local_host, None);
+        let mut merged = Vec::new();
+        for peer in ranked {
+            if merged.len() >= MAX_SHARED_CANDIDATES {
+                break;
+            }
+            let Ok(endpoint) = CasPeerEndpoint::parse(&peer.cache_endpoint) else {
+                continue;
+            };
+            if endpoint.validate_for_mode(self.transport_mode).is_err() {
+                continue;
+            }
+            let fetch_result = match endpoint {
+                CasPeerEndpoint::HttpTailnet { url } => {
+                    let Ok((peer_addr, prefix)) = parse_peer_http_endpoint(&url) else {
+                        continue;
+                    };
+                    self.get_shared_rust_http(SocketAddr::V4(peer_addr), &prefix, &route)
+                }
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
+                    let Some(transport) = &self.iroh_transport else {
+                        continue;
+                    };
+                    transport.get_shared_rust(&endpoint_id, alpn, &route)
+                }
+            };
+            let Ok(Some(bytes)) = fetch_result else {
+                continue;
+            };
+            let Ok(lookup) = serde_json::from_slice::<SharedSourceLookup>(&bytes) else {
+                continue;
+            };
+            for claim in lookup.candidates {
+                if merged.len() >= MAX_SHARED_CANDIDATES {
+                    break;
+                }
+                if claim.schema == SHARED_CANDIDATE_SCHEMA && claim.action_ref == expected_action_ref {
+                    merged.push(claim);
+                }
+            }
+        }
+        merged.sort();
+        merged.dedup();
+        merged
+    }
+
+    /// Bounded 1-hop read-through fetch for a shared Rust candidate, envelope, or
+    /// BLAKE3-verified NAR object across ranked remote peers.
+    pub fn fetch_shared_rust_from_peers(
+        &self,
+        manifest: &FleetCasPeerManifest,
+        local_host: &str,
+        route: &SharedRustCasRoute,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        let ranked = rank_peers_for_host(manifest, local_host, None);
+        let mut last_digest_error: Option<CasServerError> = None;
+
+        for (index, peer) in ranked.iter().enumerate() {
+            let has_remaining = index + 1 < ranked.len();
+            let endpoint = match CasPeerEndpoint::parse(&peer.cache_endpoint) {
+                Ok(endpoint) => endpoint,
+                Err(_) => continue,
+            };
+            if endpoint.validate_for_mode(self.transport_mode).is_err() {
+                continue;
+            }
+            let fetch_result = match endpoint {
+                CasPeerEndpoint::HttpTailnet { url } => {
+                    let Ok((peer_addr, prefix)) = parse_peer_http_endpoint(&url) else {
+                        continue;
+                    };
+                    self.get_shared_rust_http(SocketAddr::V4(peer_addr), &prefix, route)
+                }
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
+                    let Some(transport) = &self.iroh_transport else {
+                        continue;
+                    };
+                    transport.get_shared_rust(&endpoint_id, alpn, route)
+                }
+            };
+
+            match fetch_result {
+                Ok(Some(bytes)) => {
+                    self.metrics.record_peer_hit(bytes.len() as u64);
+                    return Ok(Some(bytes));
+                }
+                Ok(None) => continue,
+                Err(CasServerError::Protocol(CasHttpError::DigestMismatch { expected, actual })) => {
+                    self.metrics.record_blake3_rejection();
+                    last_digest_error =
+                        Some(CasServerError::Protocol(CasHttpError::DigestMismatch { expected, actual }));
+                    if has_remaining {
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+
+        self.metrics.record_miss();
+        if let Some(err) = last_digest_error {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
     fn send_request(
         &self,
         addr: SocketAddrV4,
@@ -917,6 +1333,10 @@ fn handle_connection(
         line.split_once(':')
             .is_some_and(|(name, val)| name.trim().eq_ignore_ascii_case("x-mantle-cas-no-forward") && val.trim() == "1")
     });
+    let if_none_match_any = header_lines.iter().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, val)| name.trim().eq_ignore_ascii_case("if-none-match") && val.trim() == "*")
+    });
     let content_length = match parse_content_length(header_lines.into_iter()) {
         Ok(len) => len,
         Err(error) => {
@@ -1000,6 +1420,118 @@ fn handle_connection(
                     let response_body = serde_json::to_vec(&StoredBody {
                         status: "stored",
                         id: id.to_string(),
+                        bytes: body.len(),
+                    })
+                    .unwrap_or_default();
+                    write_http_response(&mut stream, 200, "OK", "application/json", &response_body)
+                }
+                Err(CasServerError::Protocol(error)) => {
+                    if matches!(error, CasHttpError::DigestMismatch { .. }) {
+                        metrics.record_blake3_rejection();
+                    }
+                    write_error_response(&mut stream, &error)
+                }
+                Err(error) => write_internal_error(&mut stream, &error.to_string()),
+            }
+        }
+        CasRequest::GetSharedRust(route) => {
+            if let SharedRustCasRoute::ActionLookup { ref action_id } = route {
+                let mut candidates = match store.list_shared_candidates(action_id) {
+                    Ok(list) => list,
+                    Err(error) => return write_internal_error(&mut stream, &error.to_string()),
+                };
+                if !candidates.is_empty() {
+                    let body = match encode_shared_lookup_json(candidates) {
+                        Ok(bytes) => bytes,
+                        Err(CasServerError::Protocol(err)) => return write_error_response(&mut stream, &err),
+                        Err(err) => return write_internal_error(&mut stream, &err.to_string()),
+                    };
+                    metrics.record_local_hit(body.len() as u64);
+                    return write_http_response(&mut stream, 200, "OK", route.content_type(), &body);
+                }
+                if !no_forward && let Some(rt) = read_through {
+                    let peer_claims =
+                        rt.client.fetch_shared_rust_candidates_from_peers(&rt.manifest, &rt.local_host, action_id);
+                    if !peer_claims.is_empty() {
+                        store.cache_shared_candidates(action_id, &peer_claims);
+                        candidates.extend(peer_claims);
+                        let body = match encode_shared_lookup_json(candidates) {
+                            Ok(bytes) => bytes,
+                            Err(CasServerError::Protocol(err)) => return write_error_response(&mut stream, &err),
+                            Err(err) => return write_internal_error(&mut stream, &err.to_string()),
+                        };
+                        metrics.record_peer_hit(body.len() as u64);
+                        return write_http_response(&mut stream, 200, "OK", route.content_type(), &body);
+                    }
+                }
+                metrics.record_miss();
+                return write_error_response(&mut stream, &CasHttpError::NotFound(route.canonical_path()));
+            }
+
+            match store.get_shared_rust(&route) {
+                Ok(Some(bytes)) => {
+                    metrics.record_local_hit(bytes.len() as u64);
+                    write_http_response(&mut stream, 200, "OK", route.content_type(), &bytes)
+                }
+                Ok(None) => {
+                    if !no_forward && let Some(rt) = read_through {
+                        match rt.client.fetch_shared_rust_from_peers(&rt.manifest, &rt.local_host, &route) {
+                            Ok(Some(bytes)) => {
+                                let _ = store.put_shared_rust(&route, &bytes, false);
+                                return write_http_response(&mut stream, 200, "OK", route.content_type(), &bytes);
+                            }
+                            Ok(None) | Err(CasServerError::Protocol(CasHttpError::DigestMismatch { .. })) => {
+                                return write_error_response(
+                                    &mut stream,
+                                    &CasHttpError::NotFound(route.canonical_path()),
+                                );
+                            }
+                            Err(_) => {
+                                metrics.record_miss();
+                                return write_error_response(
+                                    &mut stream,
+                                    &CasHttpError::NotFound(route.canonical_path()),
+                                );
+                            }
+                        }
+                    }
+                    metrics.record_miss();
+                    write_error_response(&mut stream, &CasHttpError::NotFound(route.canonical_path()))
+                }
+                Err(CasServerError::Protocol(error)) => {
+                    if matches!(error, CasHttpError::DigestMismatch { .. }) {
+                        metrics.record_blake3_rejection();
+                    }
+                    write_error_response(&mut stream, &error)
+                }
+                Err(error) => write_internal_error(&mut stream, &error.to_string()),
+            }
+        }
+        CasRequest::PutSharedRust(route) => {
+            let Some(expected_len) = content_length else {
+                write_error_response(
+                    &mut stream,
+                    &CasHttpError::MalformedRequest("missing-content-length".to_string()),
+                )?;
+                return Ok(());
+            };
+            if let Err(error) = validate_payload_size(expected_len) {
+                write_error_response(&mut stream, &error)?;
+                return Ok(());
+            }
+            let body = match read_exact_body(&mut stream, body_prefix, expected_len) {
+                Ok(body) => body,
+                Err(CasServerError::Protocol(error)) => {
+                    write_error_response(&mut stream, &error)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            match store.put_shared_rust(&route, &body, if_none_match_any) {
+                Ok(()) => {
+                    let response_body = serde_json::to_vec(&StoredBody {
+                        status: "stored",
+                        id: route.canonical_path(),
                         bytes: body.len(),
                     })
                     .unwrap_or_default();
@@ -1215,6 +1747,7 @@ pub(crate) fn map_error_status(status: u16, body: &[u8]) -> CasServerError {
             "non-tailscale-bind" => Some(CasHttpError::NonTailscaleBind(parsed.detail)),
             "method-not-allowed" => Some(CasHttpError::MethodNotAllowed(parsed.detail)),
             "not-found" => Some(CasHttpError::NotFound(parsed.detail)),
+            "precondition-failed" => Some(CasHttpError::PreconditionFailed(parsed.detail)),
             "malformed-request" => Some(CasHttpError::MalformedRequest(parsed.detail)),
             _ => None,
         };
@@ -2243,5 +2776,272 @@ mod tests {
 
         server_b_iroh.shutdown();
         server_b_http.shutdown();
+    }
+
+    #[tokio::test]
+    async fn shared_rust_cache_two_node_iroh_quic_publish_and_verified_restore_e2e() {
+        use std::collections::BTreeMap;
+
+        use crunch_rust_cache_core::LocalCachePolicy;
+        use crunch_rust_cache_core::RustBuildFact;
+        use crunch_rust_cache_core::RustSemanticArgument;
+        use crunch_rust_cache_core::RustUnitActionInput;
+        use crunch_rust_cache_core::canonical_rust_action;
+        use crunch_rust_cache_core::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+        use crunch_rust_cache_core::shared::RustResultProducerIdentity;
+        use crunch_rust_cache_core::shared::RustResultTrustPolicy;
+        use crunch_rust_cache_core::shared::SHARED_RUST_TRUST_POLICY_SCHEMA;
+        use crunch_rust_cache_core::shared::TrustedRustResultKey;
+        use ed25519_dalek::SigningKey;
+        use snix_castore::blobservice::BlobService;
+        use snix_castore::blobservice::MemoryBlobService;
+        use snix_castore::directoryservice::DirectoryService;
+        use snix_castore::directoryservice::RedbDirectoryService;
+        use snix_castore::directoryservice::RedbDirectoryServiceConfig;
+
+        use crate::PublishRequest;
+        use crate::RustCache;
+        use crate::cas_iroh::CasIrohServer;
+        use crate::shared::HttpRustResultSource;
+        use crate::shared::RustResultSource;
+        use crate::shared::SHARED_CACHE_HIT;
+        use crate::shared::SharedPublishRequest;
+        use crate::shared::SharedRestoreRequest;
+        use crate::shared::SharedRustCachePolicy;
+
+        let root = TempDir::new().expect("tempdir");
+
+        // 1. Start Host A (`aspen1`): loopback HTTP + real Ed25519-pinned Iroh QUIC server.
+        let key_a = SigningKey::from_bytes(&[0x31_u8; 32]);
+        let cas_dir_a = root.path().join("cas-a");
+        let server_a_http = CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), cas_dir_a.clone())
+            .expect("bind host a http");
+        let server_a_iroh = CasIrohServer::bind_with_metrics(
+            SocketAddr::from_str("127.0.0.1:0").unwrap(),
+            cas_dir_a.clone(),
+            &key_a,
+            Arc::clone(server_a_http.metrics()),
+        )
+        .expect("bind host a iroh")
+        .spawn()
+        .expect("spawn host a iroh");
+        let handle_a_http = server_a_http.spawn().expect("spawn host a http");
+
+        // 2. Start Host B (`aspen2`): loopback HTTP with iroh-only read-through to Host A!
+        let key_b = SigningKey::from_bytes(&[0x32_u8; 32]);
+        let cas_dir_b = root.path().join("cas-b");
+        let iroh_b = CasIrohServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), cas_dir_b.clone(), &key_b)
+            .expect("bind host b iroh")
+            .spawn()
+            .expect("spawn host b iroh");
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "aspen1".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: server_a_iroh.iroh_uri(),
+                    iroh_port: Some(server_a_iroh.local_addr().port()),
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+                FleetCasPeer {
+                    host: "aspen2".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: iroh_b.iroh_uri(),
+                    iroh_port: Some(iroh_b.local_addr().port()),
+                    role: "worker".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                },
+            ],
+        };
+        let handle_b_http = CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), cas_dir_b.clone())
+            .expect("bind host b http")
+            .with_read_through(manifest, "aspen2".to_string())
+            .expect("wire iroh read-through on host b")
+            .spawn()
+            .expect("spawn host b http");
+
+        // 3. Build local RustCache instances for Host A (producer) and Host B (consumer).
+        let open_cache = |dir: PathBuf| async move {
+            fs::create_dir_all(&dir).unwrap();
+            let blobs: Arc<dyn BlobService> = Arc::new(MemoryBlobService::default());
+            let dirs: Arc<dyn DirectoryService> = Arc::new(
+                RedbDirectoryService::new(
+                    "shared-p2p-test".to_string(),
+                    RedbDirectoryServiceConfig {
+                        path: Some(dir.join("dirs.redb")),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            RustCache::new(dir.join("cache"), blobs, dirs).unwrap()
+        };
+        let cache_a = open_cache(root.path().join("rust-cache-a")).await;
+        let cache_b = open_cache(root.path().join("rust-cache-b")).await;
+
+        let digest = "a".repeat(crunch_rust_cache_core::BLAKE3_HEX_CHARS);
+        let action = canonical_rust_action(RustUnitActionInput {
+            unit_id: "p2p-unit".to_string(),
+            package_id: "p2p-pkg".to_string(),
+            crate_name: "p2p_crate".to_string(),
+            target_kind: "lib".to_string(),
+            execution_kind: "target".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            profile: "release".to_string(),
+            mode: "build".to_string(),
+            features: Vec::new(),
+            source_digest_blake3: digest.clone(),
+            compiler_digest_blake3: digest.clone(),
+            compiler_version_digest_blake3: digest.clone(),
+            toolchain_closure_digest_blake3: digest.clone(),
+            execution_platform_digest_blake3: digest.clone(),
+            semantic_arguments: vec![RustSemanticArgument {
+                value: "--crate-type=lib".to_string(),
+                contains_absolute_path: false,
+                absolute_paths_classified: false,
+            }],
+            admitted_environment: BTreeMap::new(),
+            dependency_artifacts: Vec::new(),
+            host_artifacts: Vec::new(),
+            build_script_facts: vec![RustBuildFact {
+                name: "none".to_string(),
+                value_digest_blake3: digest.clone(),
+            }],
+            native_link_facts: Vec::new(),
+            compiler_policy_digest_blake3: digest,
+        })
+        .unwrap();
+
+        let local_policy = LocalCachePolicy {
+            reads_enabled: true,
+            writes_enabled: true,
+            ..LocalCachePolicy::default()
+        };
+        let shared_policy = SharedRustCachePolicy {
+            reads_enabled: true,
+            publishes_enabled: true,
+            ..SharedRustCachePolicy::default()
+        };
+        let trust_policy = RustResultTrustPolicy {
+            schema: SHARED_RUST_TRUST_POLICY_SCHEMA.to_string(),
+            policy_id: "aspen-fleet-trust-v1".to_string(),
+            accepted_producer_policy_ids: vec!["aspen-rust-cache-v1".to_string()],
+            trusted_keys: vec![TrustedRustResultKey {
+                signer_name: "aspen1".to_string(),
+                verifier_key_hex: data_encoding::HEXLOWER.encode(key_a.verifying_key().as_bytes()),
+            }],
+        };
+
+        let producer_out = root.path().join("producer-out");
+        fs::create_dir_all(&producer_out).unwrap();
+        let artifact_payload = b"compiled-rlib-bytes-from-aspen1-p2p-mesh";
+        fs::write(producer_out.join("libp2p_crate.rlib"), artifact_payload).unwrap();
+        let receipt_ref = format!("mantle-rust-receipt://blake3/{}", "d".repeat(64));
+        let unit_result = cache_a
+            .publish(PublishRequest {
+                action: &action,
+                output_dir: &producer_out,
+                producer_receipt_ref: &receipt_ref,
+                policy: &local_policy,
+            })
+            .await
+            .expect("local publish on host a");
+
+        // 4. Host A publishes via HttpRustResultSource (PUT with If-None-Match: *) to Host A's cas-serve.
+        let url_a = format!("http://{}", handle_a_http.local_addr());
+        let source_a = HttpRustResultSource::new(&url_a, Duration::from_secs(10)).expect("source a");
+        let publish_report = cache_a
+            .publish_shared(&source_a, SharedPublishRequest {
+                result: &unit_result,
+                producer: RustResultProducerIdentity {
+                    producer_id: "mantle-rust-cache-daemon".to_string(),
+                    producer_policy_id: "aspen-rust-cache-v1".to_string(),
+                },
+                signer_name: "aspen1".to_string(),
+                signing_key: &key_a,
+                policy: &shared_policy,
+            })
+            .await
+            .expect("publish shared rust result to host a cas-serve");
+        assert_eq!(publish_report.publication_order, vec!["object", "envelope", "candidate"]);
+
+        // Re-publishing identical immutable artifacts exercises 412 Precondition Failed + GET verification!
+        cache_a
+            .publish_shared(&source_a, SharedPublishRequest {
+                result: &unit_result,
+                producer: RustResultProducerIdentity {
+                    producer_id: "mantle-rust-cache-daemon".to_string(),
+                    producer_policy_id: "aspen-rust-cache-v1".to_string(),
+                },
+                signer_name: "aspen1".to_string(),
+                signing_key: &key_a,
+                policy: &shared_policy,
+            })
+            .await
+            .expect("idempotent re-publish with If-None-Match: * must succeed");
+
+        // 5. Host B queries its OWN loopback cas-serve -> misses locally -> reads through over
+        //    Ed25519-pinned Iroh QUIC from Host A -> verifies Ed25519 signature & BLAKE3 -> HIT!
+        let url_b = format!("http://{}", handle_b_http.local_addr());
+        let source_b: Arc<dyn RustResultSource> =
+            Arc::new(HttpRustResultSource::new(&url_b, Duration::from_secs(10)).expect("source b"));
+        let consumer_out = root.path().join("consumer-out");
+        let restore_report = cache_b
+            .restore_shared(SharedRestoreRequest {
+                action: &action,
+                output_dir: &consumer_out,
+                local_policy: &local_policy,
+                shared_policy: &shared_policy,
+                trust_policy: &trust_policy,
+                sources: &[Arc::clone(&source_b)],
+            })
+            .await
+            .expect("host b restore_shared over iroh quic");
+
+        assert_eq!(restore_report.disposition, SHARED_CACHE_HIT, "report: {restore_report:?}");
+        assert!(!restore_report.compiler_executed);
+        assert!(restore_report.transferred_bytes > 0);
+        assert_eq!(fs::read(consumer_out.join("libp2p_crate.rlib")).unwrap(), artifact_payload);
+        assert!(handle_b_http.metrics().snapshot().peer_hits >= 1);
+
+        // 6. Shut down Host A completely; Host B must still serve the locally cached shared
+        //    result to a fresh consumer!
+        server_a_iroh.shutdown();
+        handle_a_http.shutdown();
+
+        let cache_b2 = open_cache(root.path().join("rust-cache-b2")).await;
+        let consumer_out_2 = root.path().join("consumer-out-2");
+        let cached_report = cache_b2
+            .restore_shared(SharedRestoreRequest {
+                action: &action,
+                output_dir: &consumer_out_2,
+                local_policy: &local_policy,
+                shared_policy: &shared_policy,
+                trust_policy: &trust_policy,
+                sources: &[source_b],
+            })
+            .await
+            .expect("host b local cache hit after host a shutdown");
+        assert_eq!(cached_report.disposition, SHARED_CACHE_HIT);
+        assert_eq!(fs::read(consumer_out_2.join("libp2p_crate.rlib")).unwrap(), artifact_payload);
+
+        iroh_b.shutdown();
+        handle_b_http.shutdown();
+
+        // 7. Pin exact source_id formula for http://127.0.0.1:7780 (used in mantle-rust-cache-policy.json).
+        let canonical_7780 = HttpRustResultSource::new("http://127.0.0.1:7780", Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            canonical_7780.source_id(),
+            "mantle-rust-source://blake3/3bb60c72c5c1a3ea54864cb56a7952f827fd309794b901886cc2d1dad9343e92"
+        );
     }
 }

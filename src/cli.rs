@@ -48,6 +48,7 @@ use crate::nix_free_demo_cmd;
 use crate::nix_gateway;
 use crate::operator_contract;
 use crate::operator_diagnostics;
+use crate::p2p_pool_offload;
 use crate::pin_import;
 use crate::portable_receipt;
 use crate::presentation;
@@ -590,6 +591,14 @@ pub(crate) enum Command {
         /// Caller-owned bearer descriptor for one pool endpoint; repeat per endpoint
         #[arg(long = "builder-ticket-fd", value_name = "ENDPOINT=FD", requires = "builder_pool")]
         builder_ticket_fds: Vec<String>,
+
+        /// Offload .ncl builds to the local Kiln P2P builder pool daemon over Unix socket
+        #[arg(long, value_enum, env = "MANTLE_P2P_OFFLOAD", default_value = "never")]
+        p2p_offload: p2p_pool_offload::P2pOffloadMode,
+
+        /// Unix domain socket path for the local Kiln P2P builder pool daemon
+        #[arg(long, env = "MANTLE_P2P_POOL_SOCKET", default_value = p2p_pool_offload::DEFAULT_P2P_POOL_SOCKET)]
+        p2p_pool_socket: PathBuf,
     },
 
     /// Build a portable WebAssembly component through the pinned production cohort.
@@ -5802,6 +5811,8 @@ struct BuildCommandInput<'a> {
     builder_pool: Option<&'a str>,
     builder_config: Option<&'a Path>,
     builder_ticket_fds: &'a [String],
+    p2p_offload: p2p_pool_offload::P2pOffloadMode,
+    p2p_pool_socket: &'a Path,
 }
 
 struct ParsedBuildRemoteFlags<'a> {
@@ -5943,6 +5954,8 @@ fn build_command_input<'a>(ctx: &'a RunContext, command: &'a Command) -> Result<
         jobs,
         substituters,
         no_substitute,
+        p2p_offload,
+        p2p_pool_socket,
         ..
     } = command
     else {
@@ -5989,6 +6002,8 @@ fn build_command_input<'a>(ctx: &'a RunContext, command: &'a Command) -> Result<
         builder_pool: remote.builder_pool,
         builder_config: remote.builder_config,
         builder_ticket_fds: remote.builder_ticket_fds,
+        p2p_offload: *p2p_offload,
+        p2p_pool_socket: p2p_pool_socket.as_path(),
     })
 }
 
@@ -6033,6 +6048,8 @@ struct PreparedBuildCommand<'a> {
     remote_plan_facts: Option<realization_routing::RemoteBuilderPlanFacts>,
     remote_selection: Option<RemoteBuildSelection>,
     pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
+    p2p_offload: p2p_pool_offload::P2pOffloadMode,
+    p2p_pool_socket: &'a Path,
 }
 
 fn validate_watch_build_input(input: &BuildCommandInput<'_>) -> Result<(), RunError> {
@@ -6352,6 +6369,8 @@ fn prepare_build_command<'a>(
         remote_plan_facts,
         remote_selection,
         pool_executor_factory: None,
+        p2p_offload: input.p2p_offload,
+        p2p_pool_socket: input.p2p_pool_socket,
     })
 }
 
@@ -6412,6 +6431,19 @@ fn run_file_build_target(prepared: &PreparedBuildCommand<'_>, path: &Path) -> Re
             import_entries: &nickel_search_dirs,
             ctx: prepared.ctx,
         });
+    }
+    if prepared.p2p_offload != p2p_pool_offload::P2pOffloadMode::Never
+        && !prepared.watch
+        && !prepared.fix
+        && prepared.pool_executor_factory.is_none()
+        && let Some(report) = p2p_pool_offload::try_p2p_pool_offload(
+            prepared.p2p_offload,
+            prepared.p2p_pool_socket,
+            path,
+            &prepared.ctx.store,
+        )?
+    {
+        return p2p_pool_offload::emit_p2p_offload_report(&report, prepared.output_mode);
     }
     run_local_file_build(prepared, path, &nickel_search_dirs, source_fetch_plan.as_ref())
 }
@@ -6544,6 +6576,11 @@ fn run_local_file_build(
 fn run_project_build_target(prepared: &PreparedBuildCommand<'_>) -> Result<(), RunError> {
     debug_assert!(prepared.ctx.store_prefix.starts_with('/'));
     debug_assert!(!matches!(prepared.target, project_build::BuildTarget::File(_)));
+    if prepared.p2p_offload == p2p_pool_offload::P2pOffloadMode::Always && !prepared.plan {
+        return Err(RunError::Build(
+            "--p2p-offload=always requires an explicit .ncl file target".to_string(),
+        ));
+    }
     let cwd = current_dir_or_error()?;
     let resolved = build_application::resolve_project_target(&prepared.target, &cwd, prepared.import_path_args)?;
     let expr = project_build::generate_extraction_expr(&resolved.root_file, &resolved.target);

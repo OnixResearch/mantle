@@ -3279,15 +3279,21 @@ fn publish_shared_result(
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey, Error> {
-    let key_limit_bytes = u64::try_from(SIGNING_KEY_HEX_BYTES)
+    // Allow up to 2 trailing newline bytes (\r\n or \n) on 64-char hex seed files
+    // such as `/var/lib/kiln-mantle/cas/iroh-secret.key`.
+    const MAX_HEX_KEY_TRAILING_BYTES: usize = 2;
+    let key_limit_bytes = u64::try_from(SIGNING_KEY_HEX_BYTES.saturating_add(MAX_HEX_KEY_TRAILING_BYTES))
         .map_err(|_| Error::Bound("rustc-wrapper-signing-key-limit-unrepresentable".to_string()))?;
     let bytes = read_file_bounded(path, key_limit_bytes, "rust-cache-signing-key")?;
     let key_bytes = if bytes.len() == SIGNING_KEY_BYTES {
         bytes
-    } else if bytes.len() == SIGNING_KEY_HEX_BYTES {
-        decode_hex(&bytes)?
     } else {
-        return Err(Error::Policy("rustc-wrapper-signing-key-size-invalid".to_string()));
+        let trimmed = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(&bytes);
+        if trimmed.len() == SIGNING_KEY_HEX_BYTES {
+            decode_hex(trimmed)?
+        } else {
+            return Err(Error::Policy("rustc-wrapper-signing-key-size-invalid".to_string()));
+        }
     };
     let key: [u8; SIGNING_KEY_BYTES] = key_bytes
         .try_into()
@@ -3823,6 +3829,14 @@ mod tests {
         let upper = vec![b'A'; SIGNING_KEY_HEX_BYTES];
         assert_eq!(decode_hex(&lower).unwrap().len(), SIGNING_KEY_BYTES);
         assert!(decode_hex(&upper).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let hex_with_newline = dir.path().join("iroh-secret.key");
+        let seed = [0xab_u8; SIGNING_KEY_BYTES];
+        let hex_text = format!("{}\n", data_encoding::HEXLOWER.encode(&seed));
+        fs::write(&hex_with_newline, hex_text.as_bytes()).unwrap();
+        let loaded = load_signing_key(&hex_with_newline).unwrap();
+        assert_eq!(loaded.to_bytes(), seed);
     }
 
     #[test]

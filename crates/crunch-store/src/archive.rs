@@ -222,7 +222,7 @@ pub async fn export_store_archive<W: AsyncWrite + Unpin + Send>(
     let planned = plan_export_closure(handle, roots, options).await?;
     let root_set = roots.iter().map(|pi| pi.store_path.to_string()).collect::<BTreeSet<_>>();
     let record_count = checked_record_count(planned.len())?;
-    let root_labels = roots.iter().map(|pi| pi.store_path.to_string()).collect::<Vec<_>>();
+    let root_labels = root_set.iter().cloned().collect::<Vec<_>>();
 
     writer.write_all(ARCHIVE_MAGIC).await.map_err(write_archive_error("writing archive magic"))?;
     write_frame(
@@ -248,10 +248,11 @@ pub async fn export_store_archive<W: AsyncWrite + Unpin + Send>(
     for path_info in &planned {
         handle.revalidate_overlay_bases()?;
         let rendered = render_payload_to_temp(handle, path_info).await?;
+        let canonical_path_info = canonicalize_export_path_info(path_info, options);
         write_frame(
             writer,
             &ArchiveFrame::Path(ArchivePathFrame {
-                path_info: path_info.clone(),
+                path_info: canonical_path_info,
                 root: root_set.contains(&path_info.store_path.to_string()),
                 payload_len: rendered.payload_len,
                 payload_blake3: rendered.payload_blake3.clone(),
@@ -853,6 +854,24 @@ fn validate_import_end(
     Ok(())
 }
 
+fn canonicalize_export_path_info(path_info: &PathInfo, options: &ArchiveExportOptions) -> PathInfo {
+    assert!(!path_info.store_path.name().is_empty(), "archive path name must not be empty");
+    let mut canonical = path_info.clone();
+    canonical.references.sort_by_key(|reference| reference.to_string());
+    canonical.references.dedup();
+    if options.trust_unsigned {
+        canonical.signatures.clear();
+    } else {
+        canonical.signatures.sort_by_key(|signature| signature.to_string());
+        canonical.signatures.dedup();
+    }
+    assert!(
+        !options.trust_unsigned || canonical.signatures.is_empty(),
+        "unsigned archive export must not embed host-local signatures"
+    );
+    canonical
+}
+
 fn summary_for_pathinfo(path_info: &PathInfo) -> ArchivePathSummary {
     ArchivePathSummary {
         store_path: path_info.store_path.to_string(),
@@ -1321,6 +1340,125 @@ mod tests {
             self.pos = end;
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn archive_export_is_bit_for_bit_deterministic_across_independent_stores() {
+        let host_a_dir = tempfile::tempdir().unwrap();
+        let host_a = open_test_store(host_a_dir.path(), "/mantle/store").await;
+
+        // Distinct per-host auto-generated signing keys (matching two independent hosts).
+        let key_a_raw = ed25519_dalek::SigningKey::from_bytes(&[0x11_u8; 32]);
+        let key_a = SigningKey::new("crunch-aspen1-1".to_string(), key_a_raw);
+        let key_b_raw = ed25519_dalek::SigningKey::from_bytes(&[0x22_u8; 32]);
+        let key_b = SigningKey::new("crunch-aspen3-1".to_string(), key_b_raw);
+
+        let mut dep_a1 = signed_pathinfo(&host_a, "det-dep-alpha", b"dep alpha bytes").await;
+        dep_a1.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_a1, &key_a);
+        let mut dep_a2 = signed_pathinfo(&host_a, "det-dep-beta", b"dep beta bytes").await;
+        dep_a2.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_a2, &key_a);
+        let mut root_a = signed_pathinfo(&host_a, "det-root", b"reproducible output").await;
+        root_a.references = vec![dep_a2.store_path.clone(), dep_a1.store_path.clone()];
+        root_a.signatures.clear();
+        sign_pathinfo_with_key(&mut root_a, &key_a);
+        host_a.pathinfo_service().put(dep_a1.clone()).await.unwrap();
+        host_a.pathinfo_service().put(dep_a2.clone()).await.unwrap();
+        host_a.pathinfo_service().put(root_a.clone()).await.unwrap();
+
+        let mut archive_a = Vec::new();
+        let report_a = export_store_archive(
+            &host_a,
+            &[root_a.clone(), dep_a1.clone()],
+            &mut archive_a,
+            &ArchiveExportOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        // Advance wall-clock between initializing the two fresh stores.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let host_b_dir = tempfile::tempdir().unwrap();
+        let host_b = open_test_store(host_b_dir.path(), "/mantle/store").await;
+        let mut dep_b1 = signed_pathinfo(&host_b, "det-dep-alpha", b"dep alpha bytes").await;
+        dep_b1.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_b1, &key_b);
+        let mut dep_b2 = signed_pathinfo(&host_b, "det-dep-beta", b"dep beta bytes").await;
+        dep_b2.signatures.clear();
+        sign_pathinfo_with_key(&mut dep_b2, &key_b);
+        let mut root_b = signed_pathinfo(&host_b, "det-root", b"reproducible output").await;
+        // Reversed reference order compared to host A.
+        root_b.references = vec![dep_b1.store_path.clone(), dep_b2.store_path.clone()];
+        root_b.signatures.clear();
+        sign_pathinfo_with_key(&mut root_b, &key_b);
+        host_b.pathinfo_service().put(dep_b1.clone()).await.unwrap();
+        host_b.pathinfo_service().put(dep_b2.clone()).await.unwrap();
+        host_b.pathinfo_service().put(root_b.clone()).await.unwrap();
+
+        let mut archive_b = Vec::new();
+        // Reversed root argument order compared to host A.
+        let report_b = export_store_archive(
+            &host_b,
+            &[dep_b1.clone(), root_b.clone()],
+            &mut archive_b,
+            &ArchiveExportOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(archive_a, archive_b, "unsigned archives across independent hosts must be bit-for-bit identical");
+        let sha_a: [u8; 32] = sha2::Sha256::digest(&archive_a).into();
+        let sha_b: [u8; 32] = sha2::Sha256::digest(&archive_b).into();
+        assert_eq!(sha_a, sha_b);
+
+        // Signed exports with shared key material and different root/signature orderings also match bit-for-bit.
+        let mut sorted_refs = vec![dep_a2.store_path.clone(), dep_a1.store_path.clone()];
+        sorted_refs.sort_by_key(|reference| reference.to_string());
+        let mut signed_a = signed_pathinfo(&host_a, "det-signed-root", b"signed deterministic bytes").await;
+        signed_a.references = sorted_refs.clone();
+        signed_a.signatures.clear();
+        sign_pathinfo(&mut signed_a);
+        sign_pathinfo_with_key(&mut signed_a, &key_a);
+        let dep_s1_a = signed_pathinfo(&host_a, "det-dep-alpha", b"dep alpha bytes").await;
+        let dep_s2_a = signed_pathinfo(&host_a, "det-dep-beta", b"dep beta bytes").await;
+        host_a.pathinfo_service().put(dep_s1_a.clone()).await.unwrap();
+        host_a.pathinfo_service().put(dep_s2_a.clone()).await.unwrap();
+        host_a.pathinfo_service().put(signed_a.clone()).await.unwrap();
+
+        let mut signed_b = signed_pathinfo(&host_b, "det-signed-root", b"signed deterministic bytes").await;
+        signed_b.references = sorted_refs;
+        signed_b.signatures.clear();
+        // Reversed signature insertion order compared to host A.
+        sign_pathinfo_with_key(&mut signed_b, &key_a);
+        sign_pathinfo(&mut signed_b);
+        let dep_s1_b = signed_pathinfo(&host_b, "det-dep-alpha", b"dep alpha bytes").await;
+        let dep_s2_b = signed_pathinfo(&host_b, "det-dep-beta", b"dep beta bytes").await;
+        host_b.pathinfo_service().put(dep_s1_b.clone()).await.unwrap();
+        host_b.pathinfo_service().put(dep_s2_b.clone()).await.unwrap();
+        host_b.pathinfo_service().put(signed_b.clone()).await.unwrap();
+
+        let mut signed_archive_a = Vec::new();
+        export_store_archive(
+            &host_a,
+            &[signed_a.clone(), dep_s1_a.clone()],
+            &mut signed_archive_a,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        let mut signed_archive_b = Vec::new();
+        export_store_archive(
+            &host_b,
+            &[dep_s1_b.clone(), signed_b.clone()],
+            &mut signed_archive_b,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+        assert_eq!(signed_archive_a, signed_archive_b, "signed archives must be canonical across root/signature order");
     }
 
     #[tokio::test]
