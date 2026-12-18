@@ -37,6 +37,7 @@ members = [
   "crates/mantle-causal-trace-core",
   "crates/mantle-drvcs-core",
   "crates/mantle-drvcs",
+  "crates/mantle-iroh-mesh",
   "crates/crunch-composition-core",
   "crates/crunch-nar",
   "crates/crunch-rust-cache-core",
@@ -287,6 +288,7 @@ path = "examples/projects/shared-action-result-roundtrip/publish.rs"
 [dependencies]
 crunch-nar = { path = "crates/crunch-nar" }
 mantle-build-contract = { path = "crates/mantle-build-contract" }
+mantle-iroh-mesh = { path = "crates/mantle-iroh-mesh" }
 mantle-application-contract = { path = "crates/mantle-application-contract" }
 mantle-rust-plan-core = { path = "crates/mantle-rust-plan-core" }
 mantle-rust-plan-app = { path = "crates/mantle-rust-plan-app" }

@@ -1920,10 +1920,26 @@ pub(crate) enum Command {
         action: MountAction,
     },
 
-    /// Start Mantle daemons (`cache`, `grpc`, `nix-daemon`, `eval`)
+    /// Start Mantle daemons (`cache`, `grpc`, `nix-daemon`, `eval`, `mesh`)
     Serve {
         #[command(subcommand)]
         action: ServeAction,
+    },
+
+    /// Share a local file over live Iroh P2P QUIC and mint a Bao-verified `BlobTicket`
+    Share {
+        /// Local file path to publish via `iroh-blobs`
+        path: PathBuf,
+    },
+
+    /// Download and Bao-verify a file from an Iroh `BlobTicket`
+    Pull {
+        /// `iroh-blobs` `BlobTicket` emitted by `mantle share`
+        ticket: String,
+
+        /// Destination file path for the verified download
+        #[arg(long, short = 'o')]
+        out: PathBuf,
     },
 
     /// ELF64 Shrinkwrap, `storeld` symbol indexing, and O(1) provenance stamping
@@ -2024,6 +2040,21 @@ pub(crate) enum ServeAction {
     },
     /// Start the persistent incremental Nickel evaluation daemon
     Eval(eval_daemon_cmd::EvalDaemonArgs),
+    /// Serve the unified Iroh 1.5.0 store, lookup, gossip, and eval-cache mesh
+    Mesh {
+        /// UDP port to bind for the Iroh QUIC endpoint (default: OS-assigned)
+        #[arg(long = "bind-port")]
+        bind_port: Option<u16>,
+        /// Path to the `onix.iroh-fleet.v1` allowlist JSON
+        #[arg(
+            long = "fleet-config",
+            default_value = mantle_iroh_mesh::store_mesh::DEFAULT_IROH_FLEET_CONFIG_PATH
+        )]
+        fleet_config: PathBuf,
+        /// Path to a 32-byte raw or 64-hex Ed25519 secret key (ephemeral if omitted)
+        #[arg(long = "secret-key")]
+        secret_key: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -5041,6 +5072,8 @@ fn enforce_portable_command_admission(
         | Command::Diff { .. }
         | Command::Mount { .. }
         | Command::Serve { .. }
+        | Command::Share { .. }
+        | Command::Pull { .. }
         | Command::Elf { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
@@ -5154,6 +5187,8 @@ fn command_root(command: &Command) -> &'static str {
         Command::Diff { .. } => "diff",
         Command::Mount { .. } => "mount",
         Command::Serve { .. } => "serve",
+        Command::Share { .. } => "share",
+        Command::Pull { .. } => "pull",
         Command::Elf { .. } => "elf",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
@@ -5236,6 +5271,8 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Diff { .. }
         | Command::Mount { .. }
         | Command::Serve { .. }
+        | Command::Share { .. }
+        | Command::Pull { .. }
         | Command::Elf { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
@@ -5367,6 +5404,8 @@ fn command_label(command: &Command) -> &'static str {
         Command::Diff { .. } => "diff",
         Command::Mount { .. } => "mount",
         Command::Serve { .. } => "serve",
+        Command::Share { .. } => "share",
+        Command::Pull { .. } => "pull",
         Command::Elf { .. } => "elf",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
@@ -6233,6 +6272,8 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Diff { before, after } => run_ux_diff_command(ctx, before, after),
         Command::Mount { action } => run_ux_mount_command(ctx, action),
         Command::Serve { action } => run_ux_serve_command(ctx, action),
+        Command::Share { path } => run_ux_share_command(ctx, path),
+        Command::Pull { ticket, out } => run_ux_pull_command(ctx, ticket, out),
         Command::Elf { action } => run_ux_elf_command(ctx, action),
         Command::Completions { shell } => run_ux_completions_command(shell),
         Command::InternalComplete { kind, prefix, limit } => run_ux_internal_complete_command(kind, prefix, *limit),
@@ -6551,7 +6592,184 @@ fn run_ux_serve_command(ctx: &RunContext, action: &ServeAction) -> Result<(), Ru
             ctx.store_source_admission().as_ref(),
             ctx.json,
         ),
+        ServeAction::Mesh {
+            bind_port,
+            fleet_config,
+            secret_key,
+        } => run_ux_serve_mesh(ctx, *bind_port, fleet_config, secret_key.as_deref()),
     }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn run_ux_serve_mesh(
+    ctx: &RunContext,
+    bind_port: Option<u16>,
+    fleet_config: &Path,
+    secret_key_path: Option<&Path>,
+) -> Result<(), RunError> {
+    let secret_key = mantle_iroh_mesh::load_or_generate_secret_key(secret_key_path)
+        .map_err(|err| RunError::Internal(err.to_string()))?;
+
+    let (policy, fleet_source) = if fleet_config.is_file() {
+        let raw = std::fs::read_to_string(fleet_config).map_err(|err| {
+            RunError::Internal(format!(
+                "failed to read fleet config {}: {err}",
+                fleet_config.display()
+            ))
+        })?;
+        let policy = mantle_iroh_mesh::store_mesh::StoreMeshPeerPolicy::from_fleet_json(&raw)
+            .map_err(|err| RunError::Internal(err.to_string()))?;
+        (policy, fleet_config.display().to_string())
+    } else {
+        let policy = mantle_iroh_mesh::store_mesh::StoreMeshPeerPolicy::from_endpoint_ids([
+            secret_key.public(),
+        ])
+        .map_err(|err| RunError::Internal(err.to_string()))?;
+        (policy, "self-only (fleet config absent)".to_string())
+    };
+
+    let config = mantle_iroh_mesh::UnifiedMeshConfig {
+        bind_port,
+        store_config: mantle_iroh_mesh::store_mesh::StoreMeshConfig::default(),
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;
+
+    rt.block_on(async move {
+        let node =
+            mantle_iroh_mesh::UnifiedMeshNode::bind_with_secret_key(secret_key, config, policy)
+                .await
+                .map_err(|err| RunError::Internal(err.to_string()))?;
+
+        let endpoint_id = node.endpoint_id().to_string();
+        let allowed_peers = node.policy().allowed_peers().len();
+        let alpns = [
+            std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_BLOBS_ALPN)
+                .unwrap_or("/onix/store-blobs/1"),
+            std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_LOOKUP_ALPN)
+                .unwrap_or("/onix/store-lookup/1"),
+            mantle_iroh_mesh::store_mesh::STORE_HAVE_SCHEMA,
+            std::str::from_utf8(mantle_iroh_mesh::eval_cache_mesh::EVAL_CACHE_ALPN)
+                .unwrap_or("/onix/eval-cache/1"),
+        ];
+
+        if ctx.json {
+            let payload = serde_json::json!({
+                "status": "listening",
+                "endpoint_id": endpoint_id,
+                "allowed_peers": allowed_peers,
+                "fleet_config": fleet_source,
+                "alpns": alpns,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!("mantle serve mesh listening");
+            println!("  endpoint_id:   {endpoint_id}");
+            println!("  fleet_config:  {fleet_source} ({allowed_peers} allowlisted peers)");
+            println!("  protocols:     {}", alpns.join(", "));
+            println!("  press Ctrl-C or send SIGTERM to stop");
+        }
+
+        wait_for_shutdown_signal().await;
+        node.shutdown().await;
+        Ok(())
+    })
+}
+
+fn run_ux_share_command(ctx: &RunContext, path: &Path) -> Result<(), RunError> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;
+
+    rt.block_on(async move {
+        let handle = mantle_iroh_mesh::start_sharing_file_ticket(path)
+            .await
+            .map_err(|err| RunError::Internal(err.to_string()))?;
+
+        if ctx.json {
+            let payload = serde_json::json!({
+                "ticket": handle.ticket,
+                "hash_hex": handle.hash_hex,
+                "bytes": handle.bytes,
+                "endpoint_id": handle.endpoint_id,
+                "path": path,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!("{}", handle.ticket);
+            eprintln!(
+                "sharing {} ({} bytes, blake3:{}) — press Ctrl-C to stop",
+                path.display(),
+                handle.bytes,
+                handle.hash_hex
+            );
+        }
+
+        wait_for_shutdown_signal().await;
+        handle.shutdown().await;
+        Ok(())
+    })
+}
+
+fn run_ux_pull_command(ctx: &RunContext, ticket: &str, out: &Path) -> Result<(), RunError> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;
+
+    let report = rt
+        .block_on(mantle_iroh_mesh::pull_blob_ticket_to_file(ticket, out))
+        .map_err(|err| RunError::Internal(err.to_string()))?;
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|err| RunError::Internal(err.to_string()))?
+        );
+    } else {
+        println!(
+            "pulled {} ({} bytes, blake3:{}) from {}",
+            report.out_path.display(),
+            report.bytes,
+            report.hash_hex,
+            report.endpoint_id
+        );
+    }
+    Ok(())
 }
 
 fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunError> {
@@ -18003,6 +18221,20 @@ mod eval_cache_cli_tests {
         assert!(parse_eval_args(&["mantle", "diff", "/nix/store/a", "/nix/store/b"]).is_ok());
         assert!(parse_eval_args(&["mantle", "mount", "omnibin", "--mountpoint", "/tmp/o"]).is_ok());
         assert!(parse_eval_args(&["mantle", "serve", "grpc", "--quorum-threshold", "2"]).is_ok());
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "serve",
+                "mesh",
+                "--bind-port",
+                "4433",
+                "--fleet-config",
+                "/etc/kiln/iroh-fleet.json",
+            ])
+            .is_ok()
+        );
+        assert!(parse_eval_args(&["mantle", "share", "./artifact.tar"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "pull", "blobdemo", "--out", "/tmp/out.tar"]).is_ok());
         assert!(parse_eval_args(&["mantle", "elf", "shrinkwrap", "/bin/sh", "--storeld"]).is_ok());
         assert!(parse_eval_args(&["mantle", "completions", "fish"]).is_ok());
         assert!(parse_eval_args(&["mantle", "_complete", "subcommands", "se"]).is_ok());

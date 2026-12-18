@@ -318,7 +318,9 @@ impl DirectoryPutter for ObjectStoreDirectoryPutter<'_> {
                 // Drain the graph in *Root-To-Leaves*, order, as that's how we write it to storage.
                 for directory in directory_graph.drain_root_to_leaves() {
                     directories_sink
-                        .send(postcard::to_stdvec(&proto::Directory::from(directory)).expect("serialize").into())
+                        .send(bytes::Bytes::from(
+                            postcard::to_stdvec(&proto::Directory::from(directory)).expect("serialize"),
+                        ))
                         .await?;
                 }
 

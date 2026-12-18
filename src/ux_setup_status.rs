@@ -172,6 +172,8 @@ pub struct StatusReport {
     pub project: ProjectStatus,
     pub zero_nix_mode: bool,
     pub sandbox_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_fleet: Option<mantle_iroh_mesh::FleetSummary>,
 }
 
 // ---------------------------------------------------------------------------
@@ -949,6 +951,9 @@ pub fn collect_status_report(cwd: &Path, state_dir: &Path, store_dir: &str) -> S
 
     let profile = detect_current_sandbox_profile(store_dir, "namespace", "none", &[]);
     let sandbox_hash = compute_sandbox_profile_hash(&profile);
+    let iroh_fleet = mantle_iroh_mesh::load_iroh_fleet_summary(Path::new(
+        mantle_iroh_mesh::store_mesh::DEFAULT_IROH_FLEET_CONFIG_PATH,
+    ));
 
     StatusReport {
         mantle_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -964,6 +969,7 @@ pub fn collect_status_report(cwd: &Path, state_dir: &Path, store_dir: &str) -> S
         project,
         zero_nix_mode,
         sandbox_hash,
+        iroh_fleet,
     }
 }
 
@@ -1317,6 +1323,33 @@ pub fn render_status_dashboard(report: &StatusReport, color: bool) -> String {
             "  {dot_color}●{reset} {:<14} {dot_color}{:<7}{reset} {}",
             daemon.name, state_label, daemon.detail
         );
+    }
+
+    // Iroh Fleet Mesh
+    let _ = writeln!(out, "{cyan}Iroh Fleet Mesh{reset}");
+    match &report.iroh_fleet {
+        Some(fleet) => {
+            let host_note = fleet
+                .host
+                .as_deref()
+                .map(|host| format!(" (host: {host})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {green}●{reset} {:<16} {} peers{host_note} {dim}({}){reset}",
+                "Fleet peers:",
+                fleet.peer_count,
+                fleet.config_path.display()
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  {dim}● {:<16} unconfigured ({}){reset}",
+                "Fleet peers:",
+                mantle_iroh_mesh::store_mesh::DEFAULT_IROH_FLEET_CONFIG_PATH
+            );
+        }
     }
 
     // Sandbox identity
@@ -1855,6 +1888,23 @@ tmpfs /tmp tmpfs rw,nosuid,nodev 0 0
 
         let colored = render_status_dashboard(&report, true);
         assert!(colored.contains('\x1b'), "colored output should include ANSI escapes");
+
+        // Verify live Iroh fleet peer visibility renders cleanly when present.
+        let mut with_fleet = report;
+        with_fleet.iroh_fleet = Some(mantle_iroh_mesh::FleetSummary {
+            config_path: PathBuf::from("/etc/kiln/iroh-fleet.json"),
+            host: Some("aspen3".to_string()),
+            peer_count: 4,
+            peers: vec![mantle_iroh_mesh::FleetPeerSummary {
+                host: "aspen1".to_string(),
+                endpoint_id: Some("aaaa".to_string()),
+                role: Some("builder".to_string()),
+                lan_ipv4: Some("10.0.0.1".to_string()),
+            }],
+        });
+        let fleet_plain = render_status_dashboard(&with_fleet, false);
+        assert!(fleet_plain.contains("Iroh Fleet Mesh"));
+        assert!(fleet_plain.contains("4 peers (host: aspen3)"));
     }
 
     #[test]

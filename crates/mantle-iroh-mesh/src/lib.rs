@@ -1,0 +1,497 @@
+//! Authoritative Mantle Iroh 1.5.0 mesh crate.
+//!
+//! Owns:
+//! - [`store_mesh`]: Bao-verified `iroh-blobs` store & generation mesh
+//!   (`/onix/store-blobs/1`, `/onix/store-lookup/1`, `onix.store-have.v1`).
+//! - [`eval_cache_mesh`]: Fleet-shared BLAKE3 eval-cache & drvcs-proof mesh
+//!   (`/onix/eval-cache/1`).
+//! - [`ticket_share`]: Live P2P `BlobTicket` sharing & Bao-verified pulling
+//!   (`mantle share` / `mantle pull`).
+//! - [`UnifiedMeshNode`]: Single live Iroh `Endpoint` + `Router` serving all four
+//!   Mantle mesh protocols simultaneously (`mantle serve mesh`).
+//! - [`load_iroh_fleet_summary`]: Read-only, non-fatal `/etc/kiln/iroh-fleet.json`
+//!   (`onix.iroh-fleet.v1`) fleet peer visibility for `mantle status`.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use iroh_blobs::store::mem::MemStore;
+use iroh_gossip::Gossip;
+use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteScope};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+pub mod eval_cache_mesh;
+pub mod store_mesh;
+pub mod ticket_share;
+
+use eval_cache_mesh::{BoundedEvalCacheStore, EVAL_CACHE_ALPN, EvalCacheMeshHandler};
+use store_mesh::{
+    AllowlistedBlobsProtocol, AllowlistedGossipProtocol, IrohFleetConfig, LocalStoreCatalog,
+    STORE_BLOBS_ALPN, STORE_LOOKUP_ALPN, StoreLookupProtocolHandler, StoreMeshConfig,
+    StoreMeshError, StoreMeshPeerPolicy, wait_for_endpoint_addrs,
+};
+pub use ticket_share::{
+    DEFAULT_TICKET_TRANSFER_TIMEOUT, MAX_TICKET_BLOB_BYTES, PullBlobReport, SharedBlobHandle,
+    TicketShareError, pull_blob_ticket_to_file, pull_blob_ticket_to_file_with_options,
+    start_sharing_file_ticket, start_sharing_file_ticket_with_options,
+};
+
+/// Canonical lowercase hex length of a 32-byte BLAKE3 digest.
+pub const BLAKE3_HEX_LEN: usize = 64;
+
+/// Maximum byte size accepted when reading `/etc/kiln/iroh-fleet.json` for status summaries.
+const MAX_FLEET_SUMMARY_JSON_BYTES: u64 = 1024 * 1024;
+
+/// Return `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
+#[must_use]
+pub fn is_canonical_blake3_hex(value: &str) -> bool {
+    value.len() == BLAKE3_HEX_LEN
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Compute the canonical lowercase 64-hex BLAKE3 digest of `input`.
+#[must_use]
+pub fn blake3_hash_hex(input: &[u8]) -> String {
+    blake3::hash(input).to_hex().to_string()
+}
+
+/// Decode a canonical lowercase 64-hex BLAKE3 digest into its 32-byte representation.
+#[must_use]
+pub fn parse_blake3_hex(hex: &str) -> Option<[u8; 32]> {
+    if !is_canonical_blake3_hex(hex) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = decode_lower_hex_nibble(bytes[idx * 2])?;
+        let lo = decode_lower_hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`) visibility
+// ---------------------------------------------------------------------------
+
+/// Summary of one peer entry from `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FleetPeerSummary {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ipv4: Option<String>,
+}
+
+/// Read-only fleet summary parsed from `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FleetSummary {
+    pub config_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub peer_count: usize,
+    pub peers: Vec<FleetPeerSummary>,
+}
+
+/// Read `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`) in read-only, non-fatal mode.
+///
+/// Returns `None` if the file does not exist, cannot be read, exceeds 1 MiB, or is not
+/// a valid `onix.iroh-fleet.v1` JSON document.
+#[must_use]
+pub fn load_iroh_fleet_summary(path: &Path) -> Option<FleetSummary> {
+    let file = File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_FLEET_SUMMARY_JSON_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_FLEET_SUMMARY_JSON_BYTES {
+        return None;
+    }
+
+    let cfg: IrohFleetConfig = serde_json::from_str(&raw).ok()?;
+    if let Some(schema) = cfg.schema.as_deref()
+        && schema != "onix.iroh-fleet.v1"
+    {
+        return None;
+    }
+
+    let peers: Vec<FleetPeerSummary> = cfg
+        .peers
+        .into_iter()
+        .map(|peer| {
+            let endpoint_id = peer
+                .mantle_endpoint_id
+                .or(peer.endpoint_id)
+                .or(peer.kiln_endpoint_id);
+            let host = peer
+                .host
+                .or_else(|| peer.lan_ipv4.clone())
+                .or_else(|| endpoint_id.clone())
+                .unwrap_or_else(|| "unknown".to_owned());
+            FleetPeerSummary {
+                host,
+                endpoint_id,
+                role: peer.role,
+                lan_ipv4: peer.lan_ipv4,
+            }
+        })
+        .collect();
+
+    let peer_count = peers.len().max(cfg.allowed_peers.len());
+
+    Some(FleetSummary {
+        config_path: path.to_path_buf(),
+        host: cfg.host,
+        peer_count,
+        peers,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unified Live Mesh Server (`mantle serve mesh`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`UnifiedMeshNode`].
+#[derive(Clone, Debug, Default)]
+pub struct UnifiedMeshConfig {
+    /// Optional explicit UDP bind port (defaults to OS-assigned ephemeral port).
+    pub bind_port: Option<u16>,
+    /// Underlying store-mesh configuration (timeouts, concurrency, relay, loopback).
+    pub store_config: StoreMeshConfig,
+}
+
+/// Load a 32-byte raw or 64-hex Ed25519 [`SecretKey`] from `path`, or generate a fresh
+/// ephemeral key when `path` is `None`.
+pub fn load_or_generate_secret_key(path: Option<&Path>) -> Result<SecretKey, StoreMeshError> {
+    let Some(path) = path else {
+        return Ok(SecretKey::generate());
+    };
+    let bytes = fs::read(path).map_err(|err| StoreMeshError::Io {
+        detail: format!("failed to read secret key {}: {err}", path.display()),
+    })?;
+    if bytes.len() == 32 {
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&bytes);
+        return Ok(SecretKey::from_bytes(&raw));
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let trimmed = text.trim();
+        if let Some(raw) = parse_blake3_hex(&trimmed.to_ascii_lowercase()) {
+            return Ok(SecretKey::from_bytes(&raw));
+        }
+    }
+    Err(StoreMeshError::InvalidFleetConfig {
+        detail: format!(
+            "secret key {} must be 32 raw bytes or 64 hex characters",
+            path.display()
+        ),
+    })
+}
+
+/// Unified live Iroh 1.5.0 mesh server serving all four Mantle mesh protocols on one
+/// [`iroh::Endpoint`] + [`iroh::protocol::Router`]:
+/// - `/onix/store-blobs/1` (Bao-verified `iroh-blobs` transfers)
+/// - `/onix/store-lookup/1` (framed store-path/BLAKE3 lookup)
+/// - `iroh-gossip` (`onix.store-have.v1` signed have announcements)
+/// - `/onix/eval-cache/1` (BLAKE3 eval-cache & drvcs-proof mesh)
+pub struct UnifiedMeshNode {
+    endpoint: Endpoint,
+    router: Router,
+    store: MemStore,
+    _kv: KvClient,
+    _write_scope: WriteScope,
+    policy: Arc<StoreMeshPeerPolicy>,
+    eval_cache: Arc<RwLock<BoundedEvalCacheStore>>,
+}
+
+impl fmt::Debug for UnifiedMeshNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnifiedMeshNode")
+            .field("endpoint_id", &self.endpoint.id().to_string())
+            .field("allowed_peers", &self.policy.allowed_peers().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnifiedMeshNode {
+    /// Bind and start a unified live mesh server with `secret_key`, `config`, and `policy`.
+    pub async fn bind_with_secret_key(
+        secret_key: SecretKey,
+        config: UnifiedMeshConfig,
+        policy: StoreMeshPeerPolicy,
+    ) -> Result<Self, StoreMeshError> {
+        config.store_config.validate()?;
+
+        let address_lookup = MemoryLookup::new();
+        let mut builder = if config.store_config.relay_enabled {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        };
+        builder = builder
+            .secret_key(secret_key.clone())
+            .address_lookup(address_lookup);
+
+        if config.store_config.bind_loopback_only {
+            let port = config.bind_port.unwrap_or(0);
+            let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            builder = builder
+                .bind_addr(loopback_v4)
+                .map_err(|err| StoreMeshError::Transport {
+                    detail: format!("bind_addr failed: {err}"),
+                })?;
+        } else if let Some(port) = config.bind_port {
+            let bind_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+            builder = builder
+                .bind_addr(bind_v4)
+                .map_err(|err| StoreMeshError::Transport {
+                    detail: format!("bind_addr failed: {err}"),
+                })?;
+        }
+
+        let endpoint = builder
+            .bind()
+            .await
+            .map_err(|err| StoreMeshError::Transport {
+                detail: format!("endpoint bind failed: {err}"),
+            })?;
+
+        wait_for_endpoint_addrs(&endpoint).await?;
+
+        let store = MemStore::new();
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let policy = Arc::new(policy);
+        let catalog = Arc::new(RwLock::new(LocalStoreCatalog::new(
+            config.store_config.max_local_published_artifacts,
+            config.store_config.max_local_published_bytes,
+        )));
+        let eval_cache = Arc::new(RwLock::new(BoundedEvalCacheStore::new()));
+
+        let blobs_handler = AllowlistedBlobsProtocol {
+            store: store.clone().into(),
+            policy: Arc::clone(&policy),
+            concurrency: Arc::new(Semaphore::new(
+                config.store_config.max_concurrent_blob_connections,
+            )),
+            transfer_timeout: config.store_config.rpc_timeout,
+        };
+        let lookup_handler = StoreLookupProtocolHandler {
+            policy: Arc::clone(&policy),
+            catalog,
+            concurrency: Arc::new(Semaphore::new(
+                config.store_config.max_concurrent_lookup_streams,
+            )),
+            rpc_timeout: config.store_config.rpc_timeout,
+        };
+        let gossip_handler = AllowlistedGossipProtocol {
+            gossip: gossip.clone(),
+            policy: Arc::clone(&policy),
+        };
+        let eval_cache_handler =
+            EvalCacheMeshHandler::new(Arc::clone(&eval_cache), Arc::clone(&policy))
+                .with_rpc_timeout(config.store_config.rpc_timeout);
+
+        let router = Router::builder(endpoint.clone())
+            .accept(STORE_BLOBS_ALPN, blobs_handler)
+            .accept(STORE_LOOKUP_ALPN, lookup_handler)
+            .accept(iroh_gossip::ALPN, gossip_handler)
+            .accept(EVAL_CACHE_ALPN, eval_cache_handler)
+            .spawn();
+
+        let topic = timeout(
+            config.store_config.rpc_timeout,
+            gossip.subscribe(config.store_config.gossip_topic_id, Vec::new()),
+        )
+        .await
+        .map_err(|_| StoreMeshError::Deadline)?
+        .map_err(|err| StoreMeshError::Transport {
+            detail: format!("gossip subscribe failed: {err}"),
+        })?;
+        let kv_config = KvConfig {
+            anti_entropy_interval: Duration::from_secs(5),
+            fast_anti_entropy_interval: Duration::from_millis(250),
+            expiry: Some(ExpiryConfig {
+                horizon: config.store_config.gossip_expiry_horizon,
+                check_interval: config.store_config.gossip_expiry_check_interval,
+            }),
+        };
+        let kv = KvClient::local(topic, kv_config);
+        let write_scope = kv.write(secret_key);
+
+        Ok(Self {
+            endpoint,
+            router,
+            store,
+            _kv: kv,
+            _write_scope: write_scope,
+            policy,
+            eval_cache,
+        })
+    }
+
+    /// Return this node's Ed25519 [`EndpointId`].
+    #[must_use]
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// Return this node's current [`EndpointAddr`].
+    #[must_use]
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    /// Return this node's active peer allowlist policy.
+    #[must_use]
+    pub fn policy(&self) -> &StoreMeshPeerPolicy {
+        &self.policy
+    }
+
+    /// Return the shared eval-cache store served on `/onix/eval-cache/1`.
+    #[must_use]
+    pub fn eval_cache(&self) -> &Arc<RwLock<BoundedEvalCacheStore>> {
+        &self.eval_cache
+    }
+
+    /// Gracefully shut down the router, store, and underlying Iroh endpoint.
+    pub async fn shutdown(self) {
+        let _ = self.router.shutdown().await;
+        let _ = self.store.shutdown().await;
+        self.endpoint.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn blake3_helpers_round_trip_and_reject_non_canonical() {
+        let digest = blake3_hash_hex(b"mantle-iroh-mesh");
+        assert_eq!(digest.len(), BLAKE3_HEX_LEN);
+        assert!(is_canonical_blake3_hex(&digest));
+        assert!(!is_canonical_blake3_hex(&digest.to_ascii_uppercase()));
+        assert!(!is_canonical_blake3_hex("deadbeef"));
+
+        let bytes = parse_blake3_hex(&digest).expect("parse canonical digest");
+        assert_eq!(bytes, *blake3::hash(b"mantle-iroh-mesh").as_bytes());
+        assert!(parse_blake3_hex(&digest.to_ascii_uppercase()).is_none());
+    }
+
+    #[test]
+    fn load_iroh_fleet_summary_handles_missing_and_valid_configs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("does-not-exist.json");
+        assert!(load_iroh_fleet_summary(&missing).is_none());
+
+        let invalid = tmp.path().join("bad.json");
+        fs::write(&invalid, "not-json").expect("write bad");
+        assert!(load_iroh_fleet_summary(&invalid).is_none());
+
+        let valid = tmp.path().join("iroh-fleet.json");
+        fs::write(
+            &valid,
+            r#"{
+                "schema": "onix.iroh-fleet.v1",
+                "host": "aspen3",
+                "peers": [
+                    { "host": "aspen1", "lan_ipv4": "10.0.0.1", "role": "builder", "mantle_endpoint_id": "aaaa" },
+                    { "host": "aspen2", "lan_ipv4": "10.0.0.2", "role": "cache", "endpoint_id": "bbbb" }
+                ],
+                "allowed_peers": ["aaaa", "bbbb"]
+            }"#,
+        )
+        .expect("write valid");
+
+        let summary = load_iroh_fleet_summary(&valid).expect("valid summary");
+        assert_eq!(summary.host.as_deref(), Some("aspen3"));
+        assert_eq!(summary.peer_count, 2);
+        assert_eq!(summary.peers.len(), 2);
+        assert_eq!(summary.peers[0].host, "aspen1");
+        assert_eq!(summary.peers[0].endpoint_id.as_deref(), Some("aaaa"));
+        assert_eq!(summary.peers[1].host, "aspen2");
+        assert_eq!(summary.peers[1].endpoint_id.as_deref(), Some("bbbb"));
+    }
+
+    #[tokio::test]
+    async fn live_loopback_blob_ticket_share_and_pull_e2e() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_path = tmp.path().join("payload.bin");
+        let dst_path = tmp.path().join("nested").join("pulled.bin");
+
+        // 96 KiB deterministic payload spanning multiple 16 KiB Bao chunk groups.
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &payload).expect("write source payload");
+
+        let handle = start_sharing_file_ticket_with_options(&src_path, false, true)
+            .await
+            .expect("start sharing file ticket");
+        assert_eq!(handle.bytes, payload.len() as u64);
+        assert_eq!(handle.hash_hex, blake3_hash_hex(&payload));
+        assert!(handle.ticket.starts_with("blob"));
+
+        let report = pull_blob_ticket_to_file_with_options(
+            &handle.ticket,
+            &dst_path,
+            false,
+            true,
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("pull blob ticket to file");
+
+        assert_eq!(report.hash_hex, handle.hash_hex);
+        assert_eq!(report.bytes, handle.bytes);
+        assert_eq!(report.endpoint_id, handle.endpoint_id);
+        assert_eq!(report.out_path, dst_path);
+
+        let pulled = fs::read(&dst_path).expect("read pulled file");
+        assert_eq!(pulled, payload);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unified_mesh_node_binds_all_protocols_on_loopback() {
+        let key = SecretKey::generate();
+        let policy = StoreMeshPeerPolicy::from_endpoint_ids([key.public()]).expect("policy");
+        let config = UnifiedMeshConfig {
+            bind_port: Some(0),
+            store_config: StoreMeshConfig::loopback(),
+        };
+        let node = UnifiedMeshNode::bind_with_secret_key(key.clone(), config, policy)
+            .await
+            .expect("bind unified mesh node");
+        assert_eq!(node.endpoint_id(), key.public());
+        assert!(!node.endpoint_addr().addrs.is_empty());
+        node.shutdown().await;
+    }
+}
