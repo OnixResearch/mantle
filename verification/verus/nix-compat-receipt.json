@@ -1,0 +1,43 @@
+{
+  "schema": "mantle.verus.nix_compat_receipt.v1",
+  "verus_version": "0.2026.05.17.e479cce",
+  "rust_toolchain": "1.95.0-x86_64-unknown-linux-gnu",
+  "zero_cheat_verified": true,
+  "forbidden_tokens_checked": [
+    "assume(",
+    "admit(",
+    "external_body",
+    "verifier::external",
+    "assume_specification",
+    "unsafe"
+  ],
+  "totals": {
+    "files": 3,
+    "verified": 75,
+    "errors": 0,
+    "cheat_tokens_found": 0
+  },
+  "proofs": [
+    {
+      "file": "verification/verus/nix_cache_protocol_proof.rs",
+      "sha256": "59d17e8eded6194251a0cfa972a183bce0da653814b1a5a39512c6a1c7405dd8",
+      "verified": 29,
+      "errors": 0,
+      "cheat_tokens_found": 0
+    },
+    {
+      "file": "verification/verus/nix_develop_isolation_proof.rs",
+      "sha256": "9d1677e692b8386a24dcf11c521efd0de1229554461b0685484df07813b22cab",
+      "verified": 29,
+      "errors": 0,
+      "cheat_tokens_found": 0
+    },
+    {
+      "file": "verification/verus/nix_ca_realisation_proof.rs",
+      "sha256": "26c930e32eb0fb4a44099574a99dbbeada0a05a03e3fca2be60431ad6c61dca6",
+      "verified": 17,
+      "errors": 0,
+      "cheat_tokens_found": 0
+    }
+  ]
+}
