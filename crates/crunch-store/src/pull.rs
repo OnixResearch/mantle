@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -28,12 +29,15 @@ use futures::TryStreamExt;
 use nix_compat::narinfo::NarInfo;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::nixbase32;
+use nix_compat::nixhash::CAHash;
 use nix_compat::nixhash::HashAlgo;
 use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use snix_castore::Node;
 use snix_castore::refscan::ReferencePattern;
 use snix_castore::refscan::ReferenceReader;
@@ -44,10 +48,13 @@ use snix_store::pathinfoservice::PathInfoService;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncSeekExt;
+use tokio::io::AsyncWriteExt;
 use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::Error;
+use crate::cache_auth::CacheAuthConfig;
 use crate::export::export_castore_to_disk;
 use crate::handle::StoreHandle;
 use crate::http_closure::HttpClosureLimits;
@@ -71,13 +78,135 @@ const HTTP_PULL_MAX_REDIRECT_HOPS: usize = 10;
 /// Default user-agent prefix for HTTP pull requests.
 const HTTP_PULL_USER_AGENT_PREFIX: &str = "crunch";
 /// Cache metadata file name.
-const NIX_CACHE_INFO_FILE_NAME: &str = "nix-cache-info";
+pub(crate) const NIX_CACHE_INFO_FILE_NAME: &str = "nix-cache-info";
+/// Default binary cache priority per the Nix binary cache specification (lower = higher priority).
+pub const DEFAULT_NIX_CACHE_PRIORITY: u32 = 40;
 /// Bound the physical NAR observation to the same 16 TiB limit as `store verify`.
 const MAX_PULL_NAR_OBSERVATION_BYTES: u64 = 17_592_186_044_416;
 /// Maximum bytes of a NAR refusal detail carried into an operator-visible error.
 const MAX_NAR_REFUSAL_DETAIL_BYTES: usize = 512;
 /// Bytes appended to a truncation message at the end of a bounded refusal detail.
 const NAR_REFUSAL_TRUNCATION_MARKER: &str = "...";
+
+/// Parsed metadata from a binary cache's `nix-cache-info` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixCacheInfo {
+    /// Declared `StoreDir:` prefix (e.g. `/nix/store` or `/mantle/store`).
+    pub store_dir: Option<String>,
+    /// Declared `Priority:` value (defaults to [`DEFAULT_NIX_CACHE_PRIORITY`] = 40; lower is preferred).
+    pub priority: u32,
+    /// Declared `WantMassQuery:` flag, if present.
+    pub want_mass_query: Option<bool>,
+}
+
+/// Typed integrity error raised when compressed transport bytes disagree with
+/// `.narinfo` `FileSize` or `FileHash` before or during decompression.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportIntegrityError {
+    #[error("file-size-mismatch: expected {expected} bytes, got {actual} bytes")]
+    FileSizeMismatch { expected: u64, actual: u64 },
+    #[error("file-hash-mismatch: expected sha256:{expected}, got sha256:{actual}")]
+    FileHashMismatch { expected: String, actual: String },
+}
+
+/// Losslessly extracted `.narinfo` metadata fields (`Deriver`, `CA`, and `System`).
+///
+/// `snix_store::path_info::PathInfo` stores `deriver` and `ca` directly; `system` is
+/// preserved here alongside them for callers and reports that retain full `.narinfo` fidelity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarinfoMetadata {
+    pub deriver: Option<StorePath<String>>,
+    pub ca: Option<CAHash>,
+    pub system: Option<String>,
+}
+
+/// Extract `Deriver`, `CA`, and `System` from a parsed [`NarInfo`].
+pub fn extract_narinfo_metadata(narinfo: &NarInfo<'_>) -> NarinfoMetadata {
+    NarinfoMetadata {
+        deriver: narinfo.deriver.as_ref().map(StorePath::to_owned),
+        ca: narinfo.ca.clone(),
+        system: narinfo.system.map(ToString::to_string),
+    }
+}
+
+/// Construct a [`PathInfo`] from a verified [`NarInfo`] and ingested NAR facts,
+/// preserving `references`, `signatures`, `deriver`, and `ca` losslessly.
+pub(crate) fn path_info_from_narinfo(
+    store_path: StorePath<String>,
+    node: Node,
+    nar_sha256: [u8; 32],
+    nar_size: u64,
+    narinfo: &NarInfo<'_>,
+) -> PathInfo {
+    let metadata = extract_narinfo_metadata(narinfo);
+    PathInfo {
+        store_path,
+        node,
+        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
+        nar_sha256,
+        nar_size,
+        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
+        deriver: metadata.deriver,
+        ca: metadata.ca,
+    }
+}
+
+/// Parse `StoreDir`, `Priority` (default 40), and `WantMassQuery` from a `nix-cache-info` document.
+pub fn parse_nix_cache_info(cache_info_text: &str) -> NixCacheInfo {
+    let mut store_dir = None;
+    let mut priority = DEFAULT_NIX_CACHE_PRIORITY;
+    let mut want_mass_query = None;
+
+    for raw_line in cache_info_text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(value) = trimmed.strip_prefix("StoreDir:") {
+            let parsed = value.trim();
+            if !parsed.is_empty() {
+                store_dir = Some(parsed.to_string());
+            }
+        } else if let Some(value) = trimmed.strip_prefix("Priority:") {
+            if let Ok(parsed) = value.trim().parse::<u32>() {
+                priority = parsed;
+            }
+        } else if let Some(value) = trimmed.strip_prefix("WantMassQuery:") {
+            match value.trim() {
+                "1" | "true" | "yes" => want_mass_query = Some(true),
+                "0" | "false" | "no" => want_mass_query = Some(false),
+                _ => {}
+            }
+        }
+    }
+
+    NixCacheInfo {
+        store_dir,
+        priority,
+        want_mass_query,
+    }
+}
+
+/// Enforce `StoreDir` compatibility between a cache's `nix-cache-info` and the active store prefix.
+///
+/// Fails closed with an actionable error naming both prefixes and suggesting `--nix-compat`
+/// whenever pulling `/nix/store` paths into a non-`/nix/store` prefix (such as `/mantle/store`).
+pub fn validate_store_dir_compatibility(
+    cache_label: &str,
+    remote_store_dir: &str,
+    local_store_dir: &str,
+) -> Result<(), Error> {
+    if remote_store_dir == local_store_dir {
+        return Ok(());
+    }
+    if remote_store_dir == nix_compat::store_path::STORE_DIR {
+        return Err(Error::Store(format!(
+            "remote cache {cache_label} uses StoreDir {remote_store_dir}, expected {local_store_dir}; \
+             pass --nix-compat (or configure store_dir={remote_store_dir}) to pull {remote_store_dir} paths"
+        )));
+    }
+    Err(Error::Store(format!(
+        "remote cache {cache_label} uses StoreDir {remote_store_dir}, expected {local_store_dir}; \
+         store prefixes must match"
+    )))
+}
 
 /// Options controlling pull behavior.
 #[derive(Debug, Clone)]
@@ -196,7 +325,7 @@ fn http_pull_user_agent() -> String {
     format!("{HTTP_PULL_USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn build_http_pull_client() -> Result<reqwest::Client, Error> {
+pub(crate) fn build_http_pull_client() -> Result<reqwest::Client, Error> {
     let config = http_pull_client_config();
     reqwest::Client::builder()
         .user_agent(http_pull_user_agent())
@@ -215,7 +344,7 @@ fn is_allowed_plain_http_ipv4(ip: std::net::Ipv4Addr) -> bool {
     is_loopback || is_tailscale_cgnat || is_rfc1918
 }
 
-fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
+pub(crate) fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
     if !matches!(cache_url.scheme(), "http" | "https") {
         return Err(Error::Store(format!("HTTP pull requires http:// or https:// source, got {}", cache_url.scheme())));
     }
@@ -240,6 +369,30 @@ fn validate_http_cache_url(cache_url: &Url) -> Result<(), Error> {
 }
 
 // r[impl cache_substitution.transport_normalization]
+fn multi_frame_bzip2_decoder<R>(reader: R) -> async_compression::tokio::bufread::BzDecoder<R>
+where R: AsyncBufRead {
+    let mut decoder = async_compression::tokio::bufread::BzDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
+}
+
+// r[impl cache_substitution.transport_normalization]
+fn multi_frame_gzip_decoder<R>(reader: R) -> async_compression::tokio::bufread::GzipDecoder<R>
+where R: AsyncBufRead {
+    let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
+}
+
+// r[impl cache_substitution.transport_normalization]
+fn multi_frame_xz_decoder<R>(reader: R) -> async_compression::tokio::bufread::XzDecoder<R>
+where R: AsyncBufRead {
+    let mut decoder = async_compression::tokio::bufread::XzDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
+}
+
+// r[impl cache_substitution.transport_normalization]
 fn multi_frame_zstd_decoder<R>(reader: R) -> async_compression::tokio::bufread::ZstdDecoder<R>
 where R: AsyncBufRead {
     let mut decoder = async_compression::tokio::bufread::ZstdDecoder::new(reader);
@@ -250,20 +403,25 @@ where R: AsyncBufRead {
 // r[impl cache_substitution.transport_normalization]
 /// Decode cache transport bytes before ingesting and hashing the signed NAR.
 /// NarHash covers the uncompressed NAR, not the URL payload.
-fn decoded_nar_reader<R>(reader: R, compression: Option<&str>) -> Option<Box<dyn AsyncRead + Send + Unpin>>
+///
+/// Note on `br` (brotli): `brotli` is not present in the offline workspace `Cargo.lock`,
+/// so `Some("br")` is explicitly rejected with a clean unsupported-compression error rather
+/// than adding an unvendored crate dependency.
+pub(crate) fn decoded_nar_reader<R>(reader: R, compression: Option<&str>) -> Option<Box<dyn AsyncRead + Send + Unpin>>
 where R: AsyncBufRead + Send + Unpin + 'static {
     match compression {
         None => Some(Box::new(reader)),
-        Some("bzip2") => Some(Box::new(async_compression::tokio::bufread::BzDecoder::new(reader))),
-        Some("gzip") => Some(Box::new(async_compression::tokio::bufread::GzipDecoder::new(reader))),
-        Some("xz") => Some(Box::new(async_compression::tokio::bufread::XzDecoder::new(reader))),
+        Some("bzip2") => Some(Box::new(multi_frame_bzip2_decoder(reader))),
+        Some("gzip") => Some(Box::new(multi_frame_gzip_decoder(reader))),
+        Some("xz") => Some(Box::new(multi_frame_xz_decoder(reader))),
         Some("zstd") => Some(Box::new(multi_frame_zstd_decoder(reader))),
+        Some("br") => None,
         Some(_) => None,
     }
 }
 
 // r[impl cache_substitution.transport_normalization]
-fn normalize_http_cache_base_url(cache_url: &Url) -> Url {
+pub(crate) fn normalize_http_cache_base_url(cache_url: &Url) -> Url {
     let mut normalized = cache_url.clone();
     normalized.set_query(None);
     normalized.set_fragment(None);
@@ -274,40 +432,27 @@ fn normalize_http_cache_base_url(cache_url: &Url) -> Url {
     normalized
 }
 
-fn narinfo_url_for_digest(cache_url: &Url, digest: [u8; 20]) -> Result<Url, Error> {
+pub(crate) fn narinfo_url_for_digest(cache_url: &Url, digest: [u8; 20]) -> Result<Url, Error> {
     let narinfo_name = format!("{}.narinfo", nixbase32::encode(&digest));
     cache_url
         .join(&narinfo_name)
         .map_err(|e| Error::Store(format!("joining cache URL {cache_url} with {narinfo_name}: {e}")))
 }
 
-fn nix_cache_info_url(cache_url: &Url) -> Result<Url, Error> {
+pub(crate) fn nix_cache_info_url(cache_url: &Url) -> Result<Url, Error> {
     cache_url
         .join(NIX_CACHE_INFO_FILE_NAME)
         .map_err(|e| Error::Store(format!("joining cache URL {cache_url} with {NIX_CACHE_INFO_FILE_NAME}: {e}")))
 }
 
-fn parse_store_dir_from_nix_cache_info(cache_info_text: &str) -> Option<String> {
-    for raw_line in cache_info_text.lines() {
-        let trimmed = raw_line.trim();
-        let Some(store_dir_value) = trimmed.strip_prefix("StoreDir:") else {
-            continue;
-        };
-        let parsed_store_dir = store_dir_value.trim();
-        if !parsed_store_dir.is_empty() {
-            return Some(parsed_store_dir.to_string());
-        }
-    }
-    None
-}
-
-async fn fetch_remote_nix_cache_info(client: &reqwest::Client, cache_url: &Url) -> Result<Option<String>, String> {
+async fn fetch_remote_nix_cache_info(
+    client: &reqwest::Client,
+    cache_url: &Url,
+    auth: &CacheAuthConfig,
+) -> Result<Option<NixCacheInfo>, String> {
     let cache_info_url = nix_cache_info_url(cache_url).map_err(|e| e.to_string())?;
-    let response = client
-        .get(cache_info_url.clone())
-        .send()
-        .await
-        .map_err(|e| format!("requesting {cache_info_url}: {e}"))?;
+    let request = auth.apply_to_http_request(client.get(cache_info_url.clone()), &cache_info_url);
+    let response = request.send().await.map_err(|e| format!("requesting {cache_info_url}: {e}"))?;
 
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -317,22 +462,23 @@ async fn fetch_remote_nix_cache_info(client: &reqwest::Client, cache_url: &Url) 
     }
 
     let cache_info_text = response.text().await.map_err(|e| format!("reading {cache_info_url}: {e}"))?;
-    parse_store_dir_from_nix_cache_info(&cache_info_text)
-        .ok_or_else(|| format!("{cache_info_url} does not contain a parseable StoreDir"))
-        .map(Some)
+    let parsed = parse_nix_cache_info(&cache_info_text);
+    if parsed.store_dir.is_none() {
+        return Err(format!("{cache_info_url} does not contain a parseable StoreDir"));
+    }
+    Ok(Some(parsed))
 }
 
 async fn validate_remote_store_dir(
     client: &reqwest::Client,
     cache_url: &Url,
     local_store_dir: &str,
+    auth: &CacheAuthConfig,
 ) -> Result<(), Error> {
-    match fetch_remote_nix_cache_info(client, cache_url).await {
-        Ok(Some(remote_store_dir)) => {
-            if remote_store_dir != local_store_dir {
-                return Err(Error::Store(format!(
-                    "remote cache {cache_url} uses StoreDir {remote_store_dir}, expected {local_store_dir}"
-                )));
+    match fetch_remote_nix_cache_info(client, cache_url, auth).await {
+        Ok(Some(cache_info)) => {
+            if let Some(remote_store_dir) = cache_info.store_dir.as_deref() {
+                validate_store_dir_compatibility(cache_url.as_str(), remote_store_dir, local_store_dir)?;
             }
         }
         Ok(None) => {
@@ -345,7 +491,7 @@ async fn validate_remote_store_dir(
     Ok(())
 }
 
-fn verify_narinfo_signatures(narinfo: &NarInfo<'_>, store_dir: &str, options: &PullOptions) -> bool {
+pub(crate) fn verify_narinfo_signatures(narinfo: &NarInfo<'_>, store_dir: &str, options: &PullOptions) -> bool {
     if options.trust_unsigned {
         return true;
     }
@@ -360,8 +506,9 @@ async fn fetch_http_narinfo_text(
     client: &reqwest::Client,
     cache_url: &Url,
     digest: [u8; 20],
+    auth: &CacheAuthConfig,
 ) -> Result<Option<String>, String> {
-    fetch_http_narinfo_text_bounded(client, cache_url, digest, MAX_HTTP_CLOSURE_NARINFO_BYTES).await
+    fetch_http_narinfo_text_bounded(client, cache_url, digest, MAX_HTTP_CLOSURE_NARINFO_BYTES, auth).await
 }
 
 async fn fetch_http_narinfo_text_bounded(
@@ -369,16 +516,14 @@ async fn fetch_http_narinfo_text_bounded(
     cache_url: &Url,
     digest: [u8; 20],
     max_bytes: u64,
+    auth: &CacheAuthConfig,
 ) -> Result<Option<String>, String> {
     if max_bytes == 0 {
         return Err("narinfo byte limit must be positive".to_string());
     }
     let narinfo_url = narinfo_url_for_digest(cache_url, digest).map_err(|error| error.to_string())?;
-    let response = client
-        .get(narinfo_url.clone())
-        .send()
-        .await
-        .map_err(|error| format!("requesting {narinfo_url}: {error}"))?;
+    let request = auth.apply_to_http_request(client.get(narinfo_url.clone()), &narinfo_url);
+    let response = request.send().await.map_err(|error| format!("requesting {narinfo_url}: {error}"))?;
 
     if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
         return Ok(None);
@@ -408,7 +553,7 @@ async fn fetch_http_narinfo_text_bounded(
     Ok(Some(text))
 }
 
-fn resolve_relative_nar_url(cache_url: &Url, narinfo_url_field: &str) -> Result<Url, String> {
+pub(crate) fn resolve_relative_nar_url(cache_url: &Url, narinfo_url_field: &str) -> Result<Url, String> {
     let has_scheme = Url::parse(narinfo_url_field).is_ok();
     if has_scheme || narinfo_url_field.starts_with("//") || narinfo_url_field.starts_with('/') {
         return Err(format!("narinfo URL must be relative, got {narinfo_url_field}"));
@@ -424,6 +569,18 @@ pub async fn import_paths_from_http_cache(
     paths: &[StorePath<String>],
     options: &PullOptions,
 ) -> Result<PullReport, Error> {
+    let auth = CacheAuthConfig::default();
+    import_paths_from_http_cache_with_auth(handle, cache_url, paths, options, &auth).await
+}
+
+/// Import specific store paths from an HTTP(S) binary cache with optional authentication.
+pub async fn import_paths_from_http_cache_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    paths: &[StorePath<String>],
+    options: &PullOptions,
+    auth: &CacheAuthConfig,
+) -> Result<PullReport, Error> {
     assert!(!cache_url.as_str().is_empty(), "cache URL must not be empty");
     assert!(paths.len() <= MAX_PULL_PATHS, "pull batch exceeds limit of {MAX_PULL_PATHS}");
     let _source_lease = handle.admit_http_source(cache_url)?;
@@ -433,7 +590,7 @@ pub async fn import_paths_from_http_cache(
 
     let client = build_http_pull_client()?;
     let normalized_cache_url = normalize_http_cache_base_url(cache_url);
-    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir()).await?;
+    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir(), auth).await?;
 
     let mut pull_result = empty_pull_report(paths.len());
     let context = HttpPullContext {
@@ -441,6 +598,7 @@ pub async fn import_paths_from_http_cache(
         client: &client,
         cache_url: &normalized_cache_url,
         options,
+        auth,
     };
 
     for requested_path in paths {
@@ -464,6 +622,18 @@ pub async fn import_http_cache_closure(
     import_http_cache_closures(handle, cache_url, std::slice::from_ref(root), options, limits).await
 }
 
+/// Discover and import one complete signed HTTP cache closure with optional authentication.
+pub async fn import_http_cache_closure_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    root: &StorePath<String>,
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
+) -> Result<HttpClosurePullReport, Error> {
+    import_http_cache_closures_with_auth(handle, cache_url, std::slice::from_ref(root), options, limits, auth).await
+}
+
 /// Discover and import one or more complete signed HTTP cache closures in one batch.
 ///
 /// Shares a single HTTP client (keep-alive) across all roots, deduplicates shared
@@ -476,7 +646,20 @@ pub async fn import_http_cache_closures(
     options: &PullOptions,
     limits: HttpClosureLimits,
 ) -> Result<HttpClosurePullReport, Error> {
-    import_http_cache_closure_with_validator(handle, cache_url, roots, options, limits, |_| Ok(())).await
+    let auth = CacheAuthConfig::default();
+    import_http_cache_closures_with_auth(handle, cache_url, roots, options, limits, &auth).await
+}
+
+/// Discover and import one or more complete signed HTTP cache closures with optional authentication.
+pub async fn import_http_cache_closures_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
+) -> Result<HttpClosurePullReport, Error> {
+    import_http_cache_closure_with_validator_and_auth(handle, cache_url, roots, options, limits, auth, |_| Ok(())).await
 }
 
 /// Discover and validate the complete metadata closure before content import.
@@ -486,6 +669,24 @@ pub async fn import_http_cache_closure_with_validator<F>(
     roots: &[StorePath<String>],
     options: &PullOptions,
     limits: HttpClosureLimits,
+    validate_plan: F,
+) -> Result<HttpClosurePullReport, Error>
+where
+    F: FnOnce(&HttpClosurePlan) -> Result<(), String>,
+{
+    let auth = CacheAuthConfig::default();
+    import_http_cache_closure_with_validator_and_auth(handle, cache_url, roots, options, limits, &auth, validate_plan)
+        .await
+}
+
+/// Discover and validate the complete metadata closure before content import, with authentication.
+pub async fn import_http_cache_closure_with_validator_and_auth<F>(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    roots: &[StorePath<String>],
+    options: &PullOptions,
+    limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
     validate_plan: F,
 ) -> Result<HttpClosurePullReport, Error>
 where
@@ -529,15 +730,16 @@ where
     }
 
     let client = build_http_pull_client()?;
-    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir()).await?;
+    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir(), auth).await?;
 
     let discovered =
-        discover_http_cache_closure(handle, &client, &normalized_cache_url, roots, options, limits).await?;
+        discover_http_cache_closure(handle, &client, &normalized_cache_url, roots, options, limits, auth).await?;
     if !verify_http_closure_plan_identity(&discovered.plan).map_err(http_closure_plan_error)? {
         return Err(Error::Store("http-closure-plan-identity-mismatch".to_string()));
     }
     validate_plan(&discovered.plan).map_err(Error::Store)?;
-    let report = import_discovered_http_closure(handle, &client, &normalized_cache_url, options, discovered).await?;
+    let report =
+        import_discovered_http_closure(handle, &client, &normalized_cache_url, options, auth, discovered).await?;
     handle.revalidate_overlay_bases()?;
     Ok(report)
 }
@@ -552,6 +754,18 @@ pub async fn probe_http_cache_path(
     path: &StorePath<String>,
     options: &PullOptions,
 ) -> Result<bool, Error> {
+    let auth = CacheAuthConfig::default();
+    probe_http_cache_path_with_auth(handle, cache_url, path, options, &auth).await
+}
+
+/// Probe whether one path is offered by an authenticated signed HTTP cache, without importing content.
+pub async fn probe_http_cache_path_with_auth(
+    handle: &StoreHandle,
+    cache_url: &Url,
+    path: &StorePath<String>,
+    options: &PullOptions,
+    auth: &CacheAuthConfig,
+) -> Result<bool, Error> {
     assert!(!cache_url.as_str().is_empty(), "cache URL must not be empty");
     if options.trusted_public_keys.is_empty() {
         assert!(options.trust_unsigned, "probe requires a trust set");
@@ -560,12 +774,13 @@ pub async fn probe_http_cache_path(
     validate_http_cache_url(cache_url)?;
     let client = build_http_pull_client()?;
     let normalized_cache_url = normalize_http_cache_base_url(cache_url);
-    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir()).await?;
+    validate_remote_store_dir(&client, &normalized_cache_url, handle.store_dir(), auth).await?;
     match fetch_http_narinfo_text_bounded(
         &client,
         &normalized_cache_url,
         *path.digest(),
         MAX_HTTP_CLOSURE_NARINFO_BYTES,
+        auth,
     )
     .await
     {
@@ -625,7 +840,7 @@ fn pathinfo_has_duplicate_references(references: &[StorePath<String>]) -> bool {
     false
 }
 
-async fn local_closure_observation(
+pub(crate) async fn local_closure_observation(
     handle: &StoreHandle,
     requested_path: &StorePath<String>,
     options: &PullOptions,
@@ -696,7 +911,7 @@ async fn try_resolve_local_complete_closure(
     Ok(Some((plan, local_members)))
 }
 
-async fn ensure_local_path_materialized(handle: &StoreHandle, path_info: &PathInfo) -> Result<(), Error> {
+pub(crate) async fn ensure_local_path_materialized(handle: &StoreHandle, path_info: &PathInfo) -> Result<(), Error> {
     let abs_path = path_info.store_path.to_absolute_path_with_prefix(handle.output_dir_str());
     match std::fs::symlink_metadata(Path::new(&abs_path)) {
         Ok(_) => Ok(()),
@@ -714,6 +929,7 @@ async fn discover_http_cache_closure(
     roots: &[StorePath<String>],
     options: &PullOptions,
     limits: HttpClosureLimits,
+    auth: &CacheAuthConfig,
 ) -> Result<DiscoveredHttpClosure, Error> {
     let store_dir = handle.store_dir();
     let trust_policy_blake3 = http_pull_trust_policy_blake3(options)?;
@@ -734,7 +950,8 @@ async fn discover_http_cache_closure(
             members.insert(map_key, DiscoveredClosureMember::LocalComplete(Box::new(path_info)));
             continue;
         }
-        let text = fetch_required_closure_narinfo(client, cache_url, &request.path, limits.max_narinfo_bytes).await?;
+        let text =
+            fetch_required_closure_narinfo(client, cache_url, &request.path, limits.max_narinfo_bytes, auth).await?;
         let observation = strict_http_closure_observation(&text, &request.path, store_dir, options)?;
         builder.observe(observation).map_err(http_closure_plan_error)?;
         members.insert(
@@ -759,8 +976,9 @@ async fn fetch_required_closure_narinfo(
     cache_url: &Url,
     path: &StorePath<String>,
     max_bytes: u64,
+    auth: &CacheAuthConfig,
 ) -> Result<String, Error> {
-    match fetch_http_narinfo_text_bounded(client, cache_url, *path.digest(), max_bytes).await {
+    match fetch_http_narinfo_text_bounded(client, cache_url, *path.digest(), max_bytes, auth).await {
         Ok(Some(text)) => Ok(text),
         Ok(None) => Err(Error::Store(format!("http-closure-missing-narinfo: {path}"))),
         Err(detail) => Err(Error::Store(format!("http-closure-narinfo-fetch-failed: {path}: {detail}"))),
@@ -802,6 +1020,7 @@ async fn import_discovered_http_closure(
     client: &reqwest::Client,
     cache_url: &Url,
     options: &PullOptions,
+    auth: &CacheAuthConfig,
     discovered: DiscoveredHttpClosure,
 ) -> Result<HttpClosurePullReport, Error> {
     let mut pull = empty_pull_report(discovered.plan.members.len());
@@ -811,6 +1030,7 @@ async fn import_discovered_http_closure(
         client,
         cache_url,
         options,
+        auth,
     };
 
     for member in &discovered.plan.members {
@@ -927,7 +1147,7 @@ fn ensure_pathinfo_matches_plan(
     Ok(())
 }
 
-fn verify_pathinfo_signatures(path_info: &PathInfo, store_dir: &str, options: &PullOptions) -> bool {
+pub(crate) fn verify_pathinfo_signatures(path_info: &PathInfo, store_dir: &str, options: &PullOptions) -> bool {
     if options.trust_unsigned {
         return true;
     }
@@ -987,16 +1207,13 @@ async fn import_planned_http_member(
     if ingested.nar_sha256 != narinfo.nar_hash || ingested.nar_size_bytes != narinfo.nar_size {
         return Err(Error::Store(format!("http-closure-nar-facts-mismatch: {}", member.store_path)));
     }
-    let path_info = PathInfo {
-        store_path: discovered.path.clone(),
-        node: ingested.node,
-        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
-        nar_sha256: ingested.nar_sha256,
-        nar_size: ingested.nar_size_bytes,
-        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
-        deriver: narinfo.deriver.as_ref().map(StorePath::to_owned),
-        ca: narinfo.ca.clone(),
-    };
+    let path_info = path_info_from_narinfo(
+        discovered.path.clone(),
+        ingested.node,
+        ingested.nar_sha256,
+        ingested.nar_size_bytes,
+        &narinfo,
+    );
     persist_pulled_admission(
         context.handle,
         PulledPathAdmission {
@@ -1084,6 +1301,7 @@ struct HttpPullContext<'a> {
     client: &'a reqwest::Client,
     cache_url: &'a Url,
     options: &'a PullOptions,
+    auth: &'a CacheAuthConfig,
 }
 
 async fn pull_single_http_path(
@@ -1135,16 +1353,13 @@ async fn pull_single_http_path(
         result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
         return Ok(());
     }
-    let path_info = PathInfo {
-        store_path: requested_path.clone(),
-        node: ingested.node,
-        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
-        nar_sha256: ingested.nar_sha256,
-        nar_size: ingested.nar_size_bytes,
-        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
-        deriver: narinfo.deriver.as_ref().map(StorePath::to_owned),
-        ca: narinfo.ca.clone(),
-    };
+    let path_info = path_info_from_narinfo(
+        requested_path.clone(),
+        ingested.node,
+        ingested.nar_sha256,
+        ingested.nar_size_bytes,
+        &narinfo,
+    );
     persist_pulled_admission(
         context.handle,
         PulledPathAdmission {
@@ -1164,7 +1379,7 @@ async fn fetch_http_narinfo_for_path(
 ) -> Option<String> {
     assert!(!requested_path_text.is_empty());
     assert!(matches!(context.cache_url.scheme(), "http" | "https"));
-    match fetch_http_narinfo_text(context.client, context.cache_url, requested_digest).await {
+    match fetch_http_narinfo_text(context.client, context.cache_url, requested_digest, context.auth).await {
         Ok(Some(text)) => Some(text),
         Ok(None) => {
             result.skipped_missing_nar_count = result.skipped_missing_nar_count.saturating_add(1);
@@ -1213,16 +1428,16 @@ fn parse_http_narinfo<'a>(input: HttpNarinfoParseInput<'a>, result: &mut PullRep
 }
 
 #[derive(Debug)]
-struct IngestedNar {
-    node: Node,
-    nar_sha256: [u8; 32],
-    nar_size_bytes: u64,
+pub(crate) struct IngestedNar {
+    pub(crate) node: Node,
+    pub(crate) nar_sha256: [u8; 32],
+    pub(crate) nar_size_bytes: u64,
 }
 
 /// Why one HTTP NAR ingestion was refused.
 // r[impl foreign_derivation_import.content_admission_diagnostics]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NarRefusal {
+pub(crate) struct NarRefusal {
     /// Stable kebab-case refusal class.
     class: &'static str,
     /// Bounded operator-facing detail, never empty.
@@ -1230,7 +1445,7 @@ struct NarRefusal {
 }
 
 impl NarRefusal {
-    fn new(class: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(class: &'static str, detail: impl Into<String>) -> Self {
         assert!(!class.is_empty(), "NAR refusal class must not be empty");
         assert!(
             MAX_NAR_REFUSAL_DETAIL_BYTES > NAR_REFUSAL_TRUNCATION_MARKER.len(),
@@ -1241,7 +1456,7 @@ impl NarRefusal {
         Self { class, detail }
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         assert!(!self.class.is_empty());
         assert!(!self.detail.is_empty());
         format!("{}: {}", self.class, self.detail)
@@ -1250,9 +1465,299 @@ impl NarRefusal {
 
 /// Outcome of one HTTP NAR download and ingestion attempt.
 #[derive(Debug)]
-enum NarIngestion {
+pub(crate) enum NarIngestion {
     Ingested(IngestedNar),
     Refused(NarRefusal),
+}
+
+/// Maximum compressed NAR bytes buffered in memory during pre-decompression `FileHash`/`FileSize`
+/// verification before spilling cleanly to an unlinked temporary file.
+const TRANSPORT_VERIFY_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+/// Chunk size used when streaming-verifying local cache NAR files before decompression.
+const TRANSPORT_VERIFY_FILE_CHUNK_BYTES: usize = 64 * 1024;
+
+enum VerifiedTransportPayload {
+    Memory(Vec<u8>),
+    TempFile(tokio::fs::File),
+}
+
+fn check_transport_integrity(
+    expected_size: Option<u64>,
+    expected_hash: Option<[u8; 32]>,
+    actual_size: u64,
+    actual_hash: [u8; 32],
+) -> Result<(), TransportIntegrityError> {
+    if let Some(expected) = expected_size
+        && actual_size != expected
+    {
+        return Err(TransportIntegrityError::FileSizeMismatch {
+            expected,
+            actual: actual_size,
+        });
+    }
+    if let Some(expected) = expected_hash
+        && actual_hash != expected
+    {
+        return Err(TransportIntegrityError::FileHashMismatch {
+            expected: nixbase32::encode(&expected),
+            actual: nixbase32::encode(&actual_hash),
+        });
+    }
+    Ok(())
+}
+
+/// Download and verify compressed HTTP response bytes against `.narinfo` `FileSize` and `FileHash`
+/// BEFORE handing any bytes to a decompressor.
+async fn read_and_verify_http_transport(
+    nar_response: reqwest::Response,
+    expected_size: Option<u64>,
+    expected_hash: Option<[u8; 32]>,
+    nar_url_label: &str,
+) -> Result<VerifiedTransportPayload, NarRefusal> {
+    if let (Some(expected), Some(content_len)) = (expected_size, nar_response.content_length())
+        && content_len != expected
+    {
+        let integrity_err = TransportIntegrityError::FileSizeMismatch {
+            expected,
+            actual: content_len,
+        };
+        return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let initial_cap = expected_size
+        .and_then(|size| usize::try_from(size).ok())
+        .map_or(0, |size| size.min(TRANSPORT_VERIFY_MEMORY_LIMIT_BYTES));
+    let mut mem_buf: Vec<u8> = Vec::with_capacity(initial_cap);
+    let mut spill_file: Option<tokio::fs::File> = None;
+
+    let mut stream = nar_response.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|error| {
+            NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {}", error.without_url()))
+        })?;
+        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        total_bytes = total_bytes.saturating_add(chunk_len);
+        if let Some(expected) = expected_size
+            && total_bytes > expected
+        {
+            let integrity_err = TransportIntegrityError::FileSizeMismatch {
+                expected,
+                actual: total_bytes,
+            };
+            return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
+        }
+        if total_bytes > MAX_PULL_NAR_OBSERVATION_BYTES {
+            return Err(NarRefusal::new(
+                "nar-ingestion-failed",
+                format!("{nar_url_label}: compressed payload exceeds maximum size"),
+            ));
+        }
+
+        hasher.update(&chunk);
+
+        if let Some(file) = spill_file.as_mut() {
+            file.write_all(&chunk).await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: staging transport bytes: {error}"))
+            })?;
+        } else if mem_buf.len().saturating_add(chunk.len()) <= TRANSPORT_VERIFY_MEMORY_LIMIT_BYTES {
+            mem_buf.extend_from_slice(&chunk);
+        } else {
+            let std_file = tempfile::tempfile().map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: creating staging temp file: {error}"))
+            })?;
+            let mut file = tokio::fs::File::from_std(std_file);
+            if !mem_buf.is_empty() {
+                file.write_all(&mem_buf).await.map_err(|error| {
+                    NarRefusal::new(
+                        "nar-ingestion-failed",
+                        format!("{nar_url_label}: flushing staged transport bytes: {error}"),
+                    )
+                })?;
+                mem_buf.clear();
+                mem_buf.shrink_to_fit();
+            }
+            file.write_all(&chunk).await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: staging transport bytes: {error}"))
+            })?;
+            spill_file = Some(file);
+        }
+    }
+
+    let actual_hash: [u8; 32] = hasher.finalize().into();
+    if let Err(integrity_err) = check_transport_integrity(expected_size, expected_hash, total_bytes, actual_hash) {
+        return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
+    }
+
+    match spill_file {
+        Some(mut file) => {
+            file.flush().await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: flushing staging temp file: {error}"))
+            })?;
+            file.seek(SeekFrom::Start(0)).await.map_err(|error| {
+                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: rewinding staging temp file: {error}"))
+            })?;
+            Ok(VerifiedTransportPayload::TempFile(file))
+        }
+        None => Ok(VerifiedTransportPayload::Memory(mem_buf)),
+    }
+}
+
+/// Verify a local cache NAR file's exact byte length (`FileSize`) and SHA-256 (`FileHash`)
+/// BEFORE decompressing, then rewind to offset 0.
+pub(crate) async fn verify_local_file_transport(
+    file: &mut tokio::fs::File,
+    expected_size: Option<u64>,
+    expected_hash: Option<[u8; 32]>,
+) -> Result<(), TransportIntegrityError> {
+    if expected_size.is_none() && expected_hash.is_none() {
+        return Ok(());
+    }
+    if let (Some(expected), Ok(meta)) = (expected_size, file.metadata().await)
+        && meta.len() != expected
+    {
+        return Err(TransportIntegrityError::FileSizeMismatch {
+            expected,
+            actual: meta.len(),
+        });
+    }
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut buf = vec![0u8; TRANSPORT_VERIFY_FILE_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if let Some(expected) = expected_size
+            && total_bytes > expected
+        {
+            return Err(TransportIntegrityError::FileSizeMismatch {
+                expected,
+                actual: total_bytes,
+            });
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hash: [u8; 32] = hasher.finalize().into();
+    check_transport_integrity(expected_size, expected_hash, total_bytes, actual_hash)?;
+    let _ = file.seek(SeekFrom::Start(0)).await;
+    Ok(())
+}
+
+fn unsupported_compression_detail(compression: Option<&str>) -> String {
+    match compression {
+        Some("br") => "unsupported compression \"br\" (brotli feature not enabled in offline build)".to_string(),
+        other => format!("unsupported compression {other:?}"),
+    }
+}
+
+/// Decompress and ingest an already transport-verified (or unpinned) NAR reader, verifying
+/// uncompressed `NarSize` and `NarHash` against the signed `.narinfo`.
+pub(crate) async fn ingest_decoded_nar_reader(
+    handle: &StoreHandle,
+    nar_reader: Box<dyn AsyncRead + Send + Unpin>,
+    narinfo: &NarInfo<'_>,
+    source_label: &str,
+) -> Result<IngestedNar, NarRefusal> {
+    let nar_read_limit = narinfo.nar_size.saturating_add(1);
+    let mut bounded_nar_reader = nar_reader.take(nar_read_limit);
+    let ingestion = ingest_nar_and_hash(
+        handle.blob_service(),
+        handle.directory_service(),
+        &mut bounded_nar_reader,
+        &narinfo.ca,
+    )
+    .await;
+    match ingestion {
+        Ok((node, nar_sha256, nar_size_bytes)) => {
+            // Drain any remaining decompressed byte so truncated multi-frame streams or
+            // trailing decompressed data beyond NarSize are caught deterministically.
+            let mut trailing = [0u8; 1];
+            match bounded_nar_reader.read(&mut trailing).await {
+                Ok(0) => {}
+                Ok(_) => {
+                    return Err(NarRefusal::new(
+                        "nar-ingestion-failed",
+                        format!("{source_label}: decompressed stream exceeds declared NarSize {}", narinfo.nar_size),
+                    ));
+                }
+                Err(error) => {
+                    return Err(NarRefusal::new("nar-ingestion-failed", format!("{source_label}: {error}")));
+                }
+            }
+            Ok(IngestedNar {
+                node,
+                nar_sha256,
+                nar_size_bytes,
+            })
+        }
+        Err(error) => Err(NarRefusal::new("nar-ingestion-failed", format!("{source_label}: {error}"))),
+    }
+}
+
+/// Verify compressed transport bytes (`FileSize`/`FileHash` when present), decompress, and ingest
+/// a successful HTTP `reqwest::Response` into castore.
+pub(crate) async fn ingest_verified_http_response(
+    handle: &StoreHandle,
+    nar_response: reqwest::Response,
+    narinfo: &NarInfo<'_>,
+    requested_path_text: &str,
+    result: &mut PullReport,
+) -> Result<NarIngestion, Error> {
+    if narinfo.compression.is_some()
+        && decoded_nar_reader(tokio::io::BufReader::new(std::io::Cursor::new(Vec::<u8>::new())), narinfo.compression)
+            .is_none()
+    {
+        tracing::warn!(requested_path = %requested_path_text, "unsupported HTTP NAR compression: {:?}", narinfo.compression);
+        result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
+        return Ok(NarIngestion::Refused(NarRefusal::new(
+            "nar-compression-unsupported",
+            unsupported_compression_detail(narinfo.compression),
+        )));
+    }
+
+    let nar_reader: Box<dyn AsyncRead + Send + Unpin> =
+        if narinfo.file_hash.is_some() || narinfo.file_size.is_some() {
+            let verified =
+                match read_and_verify_http_transport(nar_response, narinfo.file_size, narinfo.file_hash, narinfo.url)
+                    .await
+                {
+                    Ok(payload) => payload,
+                    Err(refusal) => {
+                        tracing::warn!(requested_path = %requested_path_text, "HTTP NAR transport verification failed: {}", refusal.render());
+                        result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+                        return Ok(NarIngestion::Refused(refusal));
+                    }
+                };
+            match verified {
+                VerifiedTransportPayload::Memory(bytes) => {
+                    let reader = tokio::io::BufReader::new(std::io::Cursor::new(bytes));
+                    decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+                }
+                VerifiedTransportPayload::TempFile(file) => {
+                    let reader = tokio::io::BufReader::new(file);
+                    decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+                }
+            }
+        } else {
+            // A cache URL can carry userinfo or query tokens; the stream error must not echo it.
+            let response_stream =
+                nar_response.bytes_stream().map_err(|error| std::io::Error::other(error.without_url().to_string()));
+            let response_reader = tokio::io::BufReader::new(StreamReader::new(response_stream));
+            decoded_nar_reader(response_reader, narinfo.compression).expect("compression pre-checked above")
+        };
+
+    match ingest_decoded_nar_reader(handle, nar_reader, narinfo, narinfo.url).await {
+        Ok(ingested) => Ok(NarIngestion::Ingested(ingested)),
+        Err(refusal) => {
+            tracing::warn!(requested_path = %requested_path_text, "HTTP NAR ingestion failed: {}", refusal.render());
+            result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+            Ok(NarIngestion::Refused(refusal))
+        }
+    }
 }
 
 fn bounded_nar_refusal_detail(detail: &str) -> String {
@@ -1288,7 +1793,8 @@ async fn ingest_http_nar(
             return Ok(NarIngestion::Refused(NarRefusal::new("nar-url-rejected", detail)));
         }
     };
-    let nar_response = match context.client.get(nar_url.clone()).send().await {
+    let request = context.auth.apply_to_http_request(context.client.get(nar_url.clone()), &nar_url);
+    let nar_response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) if response.status().is_redirection() => {
             tracing::warn!(requested_path = %requested_path_text, nar_url = %nar_url, "HTTP NAR redirect rejected with status {}", response.status());
@@ -1309,42 +1815,11 @@ async fn ingest_http_nar(
             return Ok(NarIngestion::Refused(NarRefusal::new("nar-request-failed", detail)));
         }
     };
-    // A cache URL can carry userinfo or query tokens; the stream error must not echo it.
-    let response_stream =
-        nar_response.bytes_stream().map_err(|error| std::io::Error::other(error.without_url().to_string()));
-    let response_reader = tokio::io::BufReader::new(StreamReader::new(response_stream));
-    let Some(nar_reader) = decoded_nar_reader(response_reader, narinfo.compression) else {
-        tracing::warn!(requested_path = %requested_path_text, "unsupported HTTP NAR compression: {:?}", narinfo.compression);
-        result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
-        let detail = format!("unsupported compression {:?}", narinfo.compression);
-        return Ok(NarIngestion::Refused(NarRefusal::new("nar-compression-unsupported", detail)));
-    };
-    let nar_read_limit = narinfo.nar_size.saturating_add(1);
-    let mut bounded_nar_reader = nar_reader.take(nar_read_limit);
-    let ingestion = ingest_nar_and_hash(
-        context.handle.blob_service(),
-        context.handle.directory_service(),
-        &mut bounded_nar_reader,
-        &narinfo.ca,
-    )
-    .await;
-    match ingestion {
-        Ok((node, nar_sha256, nar_size_bytes)) => Ok(NarIngestion::Ingested(IngestedNar {
-            node,
-            nar_sha256,
-            nar_size_bytes,
-        })),
-        Err(error) => {
-            tracing::warn!(requested_path = %requested_path_text, nar_url = %nar_url, "HTTP NAR ingestion failed: {error}");
-            result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
-            let detail = format!("{}: {error}", narinfo.url);
-            Ok(NarIngestion::Refused(NarRefusal::new("nar-ingestion-failed", detail)))
-        }
-    }
+    ingest_verified_http_response(context.handle, nar_response, narinfo, requested_path_text, result).await
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PullTransport {
+pub(crate) enum PullTransport {
     Directory,
     Http,
     CatalogDelta,
@@ -1376,7 +1851,7 @@ struct PulledPathAdmission {
     transport: PullTransport,
 }
 
-async fn materialized_nar_matches(path: &Path, path_info: &PathInfo) -> Result<bool, Error> {
+pub(crate) async fn materialized_nar_matches(path: &Path, path_info: &PathInfo) -> Result<bool, Error> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1550,7 +2025,7 @@ impl PullExportPublication<'_> {
     }
 }
 
-async fn export_admitted_path(
+pub(crate) async fn export_admitted_path(
     handle: &StoreHandle,
     path_info: &PathInfo,
     transport: PullTransport,
@@ -1687,16 +2162,13 @@ async fn pull_single_narinfo(
         result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
         return Ok(());
     }
-    let path_info = PathInfo {
-        store_path: narinfo.store_path.to_owned(),
-        node: ingested.node,
-        references: narinfo.references.iter().map(StorePath::to_owned).collect(),
-        nar_sha256: ingested.nar_sha256,
-        nar_size: ingested.nar_size_bytes,
-        signatures: narinfo.signatures.iter().map(|signature| signature.to_owned()).collect(),
-        deriver: narinfo.deriver.map(|deriver| deriver.to_owned()),
-        ca: narinfo.ca.clone(),
-    };
+    let path_info = path_info_from_narinfo(
+        narinfo.store_path.to_owned(),
+        ingested.node,
+        ingested.nar_sha256,
+        ingested.nar_size_bytes,
+        &narinfo,
+    );
     persist_pulled_admission(
         context.handle,
         PulledPathAdmission {
@@ -1798,31 +2270,28 @@ async fn ingest_directory_nar(
 ) -> Result<Option<IngestedNar>, Error> {
     assert!(!nar_file_path.as_os_str().is_empty());
     assert!(!narinfo.store_path.name().is_empty());
-    let nar_file = tokio::fs::File::open(nar_file_path)
+    let mut nar_file = tokio::fs::File::open(nar_file_path)
         .await
         .map_err(|error| Error::Store(format!("opening NAR {}: {error}", nar_file_path.display())))?;
+    if let Err(integrity_err) = verify_local_file_transport(&mut nar_file, narinfo.file_size, narinfo.file_hash).await {
+        tracing::warn!(path = %nar_file_path.display(), "directory NAR transport verification failed: {integrity_err}");
+        result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+        return Ok(None);
+    }
     let nar_reader = tokio::io::BufReader::new(nar_file);
     let Some(nar_reader) = decoded_nar_reader(nar_reader, narinfo.compression) else {
-        tracing::warn!(path = %nar_file_path.display(), "unsupported file cache NAR compression: {:?}", narinfo.compression);
+        tracing::warn!(
+            path = %nar_file_path.display(),
+            "{}",
+            unsupported_compression_detail(narinfo.compression)
+        );
         result.skipped_parse_error_count = result.skipped_parse_error_count.saturating_add(1);
         return Ok(None);
     };
-    let mut bounded_nar_reader = nar_reader.take(narinfo.nar_size.saturating_add(1));
-    let ingestion = ingest_nar_and_hash(
-        context.handle.blob_service(),
-        context.handle.directory_service(),
-        &mut bounded_nar_reader,
-        &narinfo.ca,
-    )
-    .await;
-    match ingestion {
-        Ok((node, nar_sha256, nar_size_bytes)) => Ok(Some(IngestedNar {
-            node,
-            nar_sha256,
-            nar_size_bytes,
-        })),
-        Err(error) => {
-            tracing::warn!(path = %nar_file_path.display(), "NAR ingestion failed (corrupt data?): {error}");
+    match ingest_decoded_nar_reader(context.handle, nar_reader, narinfo, narinfo.url).await {
+        Ok(ingested) => Ok(Some(ingested)),
+        Err(refusal) => {
+            tracing::warn!(path = %nar_file_path.display(), "NAR ingestion failed (corrupt data?): {}", refusal.render());
             result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
             Ok(None)
         }
@@ -2023,8 +2492,9 @@ fn validate_catalog_nar_import_items(
     store_dir: &str,
 ) -> Result<Vec<ValidatedCatalogNarImportItem>, Error> {
     assert!(!store_dir.is_empty(), "store_dir must not be empty");
+    type SeenCatalogNarEntry = ([u8; CATALOG_BLAKE3_DIGEST_BYTES], Option<[u8; 32]>, String);
     let mut validated = Vec::with_capacity(items.len());
-    let mut seen: BTreeMap<[u8; 20], ([u8; CATALOG_BLAKE3_DIGEST_BYTES], Option<[u8; 32]>, String)> = BTreeMap::new();
+    let mut seen: BTreeMap<[u8; 20], SeenCatalogNarEntry> = BTreeMap::new();
 
     for item in items {
         if item.nar_file.as_os_str().is_empty() {
@@ -2186,7 +2656,7 @@ async fn verify_nar_blake3_and_scan_references(
     let matched_keys: BTreeSet<String> = scanner.finalise();
     let mut references: Vec<StorePath<String>> =
         matched_keys.iter().filter_map(|matched_key| candidate_map.get(matched_key).cloned()).collect();
-    references.sort_by(|left, right| left.to_string().cmp(&right.to_string()));
+    references.sort_by_key(ToString::to_string);
     references.dedup_by(|left, right| left.digest() == right.digest());
 
     Ok((total_bytes, references))
@@ -3752,11 +4222,13 @@ mod tests {
         let pull_store = open_test_store(&tmp.path().join("pull-redaction")).await;
         let client = reqwest::Client::new();
         let options = default_pull_options();
+        let auth = CacheAuthConfig::default();
         let context = HttpPullContext {
             handle: &pull_store,
             client: &client,
             cache_url: &cache_url,
             options: &options,
+            auth: &auth,
         };
         let narinfo = NarInfo::parse_with_store_dir(&narinfo_text, pull_store.store_dir()).unwrap();
         let mut report = empty_pull_report(1);
@@ -5584,5 +6056,294 @@ mod tests {
         };
         let err = import_verified_catalog_nars(&target_store, &[wrong_b3_item]).await.unwrap_err();
         assert!(err.to_string().contains("BLAKE3 verification"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn http_closure_rejects_tampered_file_hash_and_file_size_on_compressed_zstd_and_xz_nars() {
+        for (label, compression, ext) in [("zstd", "zstd", "zst"), ("xz", "xz", "xz")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let push_store = open_test_store(&tmp.path().join("push")).await;
+            let pi = make_signed_pathinfo(&push_store, &format!("tamper-{label}"), b"compressed integrity payload")
+                .await;
+            let cache_dir = tmp.path().join("cache");
+            export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
+                .await
+                .unwrap();
+
+            let raw_nar = std::fs::read(
+                cache_dir.join("nar").join(format!("{}.nar", nixbase32::encode(&pi.nar_sha256))),
+            )
+            .unwrap();
+            let compressed = match compression {
+                "zstd" => compress_zstd(&raw_nar),
+                "xz" => {
+                    let mut enc = XzEncoder::new(Vec::new(), 6);
+                    enc.write_all(&raw_nar).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => unreachable!(),
+            };
+
+            let nar_rel_url = format!("nar/compressed-{label}.nar.{ext}");
+            let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
+            let base_narinfo = std::fs::read_to_string(&narinfo_path).unwrap();
+            let updated = replace_narinfo_field(&base_narinfo, "URL", &nar_rel_url);
+            let updated = replace_narinfo_field(&updated, "Compression", compression);
+            let updated =
+                replace_narinfo_field(&updated, "FileHash", &format!("sha256:{}", nix_base32_sha256(&compressed)));
+            let updated = replace_narinfo_field(&updated, "FileSize", &compressed.len().to_string());
+
+            // Case 1: Same FileSize, 1 bit flipped -> must fail with typed file-hash-mismatch!
+            let mut tampered_hash_bytes = compressed.clone();
+            tampered_hash_bytes[0] ^= 0xff;
+            let mut routes_hash = BTreeMap::new();
+            routes_hash.insert(
+                format!("/{NIX_CACHE_INFO_FILE_NAME}"),
+                HttpResponse::ok_text("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n".to_string()),
+            );
+            routes_hash.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::ok_text(updated.clone()));
+            routes_hash.insert(format!("/{nar_rel_url}"), HttpResponse::ok_bytes(tampered_hash_bytes));
+            let server_hash = HttpTestServer::spawn(routes_hash);
+            let pull_store_hash = open_test_store(&tmp.path().join("pull-hash")).await;
+
+            let err_hash = import_http_cache_closure(
+                &pull_store_hash,
+                &server_hash.base_url,
+                &pi.store_path,
+                &default_pull_options(),
+                HttpClosureLimits::default(),
+            )
+            .await
+            .unwrap_err();
+            let msg_hash = err_hash.to_string();
+            assert!(
+                msg_hash.contains("file-hash-mismatch"),
+                "[{label}] expected file-hash-mismatch error, got: {msg_hash}"
+            );
+            assert!(pull_store_hash.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().is_none());
+
+            // Case 2: Extra trailing byte -> must fail before decompression with typed file-size-mismatch!
+            let mut tampered_size_bytes = compressed.clone();
+            tampered_size_bytes.push(0x00);
+            let mut routes_size = BTreeMap::new();
+            routes_size.insert(
+                format!("/{NIX_CACHE_INFO_FILE_NAME}"),
+                HttpResponse::ok_text("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n".to_string()),
+            );
+            routes_size.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::ok_text(updated));
+            routes_size.insert(format!("/{nar_rel_url}"), HttpResponse::ok_bytes(tampered_size_bytes));
+            let server_size = HttpTestServer::spawn(routes_size);
+            let pull_store_size = open_test_store(&tmp.path().join("pull-size")).await;
+
+            let err_size = import_http_cache_closure(
+                &pull_store_size,
+                &server_size.base_url,
+                &pi.store_path,
+                &default_pull_options(),
+                HttpClosureLimits::default(),
+            )
+            .await
+            .unwrap_err();
+            let msg_size = err_size.to_string();
+            assert!(
+                msg_size.contains("file-size-mismatch"),
+                "[{label}] expected file-size-mismatch error, got: {msg_size}"
+            );
+            assert!(pull_store_size.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_pull_store_dir_nix_into_mantle_suggests_nix_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "nix-compat-hint", b"payload").await;
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
+            .await
+            .unwrap();
+        let routes = cache_routes(&cache_dir);
+        let server = HttpTestServer::spawn(routes);
+
+        let pull_store = open_test_store_with_store_dir(&tmp.path().join("pull"), "/mantle/store").await;
+        let error = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains("uses StoreDir /nix/store"), "msg: {msg}");
+        assert!(msg.contains("/mantle/store"), "msg: {msg}");
+        assert!(msg.contains("--nix-compat"), "msg: {msg}");
+        assert_eq!(server.stats().narinfo_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn http_pull_preserves_deriver_ca_and_extracts_system_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let mut pi = make_signed_pathinfo(&push_store, "metadata-fidelity", b"metadata body").await;
+        let deriver = StorePath::from_name_and_digest_fixed("metadata-fidelity", [5u8; 20]).unwrap();
+        let ca = CAHash::Text([0x44u8; 32]);
+        pi.deriver = Some(deriver.clone());
+        pi.ca = Some(ca.clone());
+
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
+            .await
+            .unwrap();
+        let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
+        let mut narinfo_text = std::fs::read_to_string(&narinfo_path).unwrap();
+        narinfo_text.push_str("System: aarch64-linux\n");
+        std::fs::write(&narinfo_path, &narinfo_text).unwrap();
+
+        let parsed = NarInfo::parse_with_store_dir(&narinfo_text, "/nix/store").unwrap();
+        let extracted = extract_narinfo_metadata(&parsed);
+        assert_eq!(extracted.deriver, Some(deriver.clone()));
+        assert_eq!(extracted.ca, Some(ca.clone()));
+        assert_eq!(extracted.system.as_deref(), Some("aarch64-linux"));
+
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull")).await;
+        let report = import_paths_from_http_cache(
+            &pull_store,
+            &server.base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.imported_count, 1);
+
+        let persisted = pull_store.pathinfo_service().get(*pi.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(persisted.deriver, Some(deriver));
+        assert_eq!(persisted.ca, Some(ca));
+    }
+
+    #[tokio::test]
+    async fn http_closure_rejects_brotli_compression_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "brotli-check", b"brotli").await;
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
+            .await
+            .unwrap();
+        let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
+        let narinfo_text = std::fs::read_to_string(&narinfo_path).unwrap();
+        let updated = replace_narinfo_field(&narinfo_text, "Compression", "br");
+        std::fs::write(&narinfo_path, updated).unwrap();
+
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let pull_store = open_test_store(&tmp.path().join("pull")).await;
+        let err = import_http_cache_closure(
+            &pull_store,
+            &server.base_url,
+            &pi.store_path,
+            &default_pull_options(),
+            HttpClosureLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("nar-compression-unsupported"), "msg: {msg}");
+        assert!(msg.contains("\"br\""), "msg: {msg}");
+    }
+
+    #[tokio::test]
+    async fn http_pull_with_auth_injects_bearer_token_on_authenticated_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "auth-pkg", b"protected payload").await;
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
+            .await
+            .unwrap();
+
+        // Spawn a minimal auth-enforcing HTTP server (401 without token, 200 with Bearer).
+        let routes = cache_routes(&cache_dir);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let server_handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        let has_token = req
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer secret-cache-token"));
+                        if !has_token {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
+                            );
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        if let Some(HttpResponse::Fixed { status_line, headers, body }) = routes.get(path) {
+                            let mut out = format!(
+                                "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            for (k, v) in headers {
+                                out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                            }
+                            out.extend_from_slice(b"\r\n");
+                            out.extend_from_slice(body);
+                            let _ = stream.write_all(&out);
+                            let _ = stream.flush();
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            );
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            }
+        });
+
+        let base_url = Url::parse(&format!("http://{addr}/")).unwrap();
+
+        // 1. Without auth -> fails (401 on narinfo).
+        let unauth_store = open_test_store(&tmp.path().join("pull-unauth")).await;
+        let unauth_report = import_paths_from_http_cache(
+            &unauth_store,
+            &base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unauth_report.imported_count, 0);
+
+        // 2. With Bearer token -> succeeds!
+        let auth_store = open_test_store(&tmp.path().join("pull-auth")).await;
+        let auth = CacheAuthConfig::new().with_bearer_token(base_url.as_str(), "secret-cache-token");
+        let auth_report = import_paths_from_http_cache_with_auth(
+            &auth_store,
+            &base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+            &auth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth_report.imported_count, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        server_handle.join().unwrap();
     }
 }
