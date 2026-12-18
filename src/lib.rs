@@ -988,6 +988,7 @@ mod semantic_graph_cmd;
 #[allow(tigerstyle::raw_arithmetic_overflow)]
 mod shared_rust_signing_key;
 mod shell_cmd;
+pub mod shell_profile_pin;
 pub mod signing_key;
 mod source_built_fixed_point;
 mod source_built_fixed_point_action_trust;
