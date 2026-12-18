@@ -2314,6 +2314,7 @@ name = "crunch-shell-core"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "proptest",
  "serde",
  "serde_json",
 ]

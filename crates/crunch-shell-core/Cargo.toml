@@ -10,3 +10,4 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 pretty_assertions = "1.0"
+proptest = "1.11"
