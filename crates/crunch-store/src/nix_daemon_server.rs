@@ -1,0 +1,1955 @@
+//! Native Nix worker-protocol (`nix-daemon`) Unix-domain-socket server backed by Mantle's
+//! [`StoreHandle`].
+//!
+//! Unpatched Nix clients (`nix --store unix:///...`, `nix-direnv`, `devenv`, `nh`, `cachix`,
+//! `iets --builder unix:///...`) can speak the authentic binary worker protocol (up to 1.37)
+//! directly to Mantle with no C++ `nix-daemon` in the loop.
+//!
+//! Read-side opcodes delegate to the existing [`NixRemoteService`] (Verus-backed `StoreHandle`
+//! lookups, `host_store_root` read-through, and `MultiCacheClient` substitution), so the gRPC and
+//! Unix-socket front-ends share one semantics. Write-side opcodes (`wopAddToStoreNar`,
+//! `wopAddMultipleToStore`) verify the NAR SHA-256/size before ingesting into the castore and
+//! persisting `PathInfo`. `wopBuildDerivation` is forwarded to an optional
+//! [`BuildDerivationHook`].
+
+use std::collections::BTreeMap;
+use std::io;
+use std::io::Cursor;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+use futures::StreamExt;
+use nix_compat::narinfo::NarInfo;
+use nix_compat::narinfo::Signature;
+use nix_compat::nixbase32;
+use nix_compat::nixhash::CAHash;
+use nix_compat::nixhash::HashAlgo;
+use nix_compat::nixhash::NixHash;
+use nix_compat::store_path::StorePath;
+use sha2::Digest as _;
+use sha2::Sha256;
+use snix_store::nar::ingest_nar_and_hash;
+use snix_store::path_info::PathInfo;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::io::BufWriter;
+use tokio::net::UnixListener;
+use tokio::net::UnixStream;
+use tokio::task::JoinSet;
+use tonic::Request;
+use tonic::Status;
+
+use crate::Error as StoreError;
+use crate::StoreHandle;
+use crate::export_castore_to_disk;
+use crate::nix_grpc_server::BuildDerivationHook;
+use crate::nix_grpc_server::BuildDerivationHookRequest;
+use crate::nix_grpc_server::NixGrpcServerConfig;
+use crate::nix_grpc_server::NixRemoteService;
+use crate::nix_grpc_server::WireBasicDerivation;
+use crate::nix_grpc_server::WireBasicDerivationOutput;
+use crate::nix_grpc_server::WireBuildResult;
+use crate::nix_grpc_server::WireUnkeyedValidPathInfo;
+use crate::nix_grpc_server::WireValidPathInfo;
+use crate::nix_grpc_server::decode_valid_path_info;
+use crate::nix_grpc_server::encode_basic_derivation;
+use crate::nix_grpc_server::proto::FetchNarsRequest;
+use crate::nix_grpc_server::proto::QueryMissingRequest;
+use crate::nix_grpc_server::proto::QueryPathInfosRequest;
+use crate::nix_grpc_server::proto::QueryValidPathsRequest;
+use crate::nix_grpc_server::proto::nix_remote_server::NixRemote;
+
+// ── Protocol constants ───────────────────────────────────────────────────────
+
+/// Client hello magic (`"cxin"`).
+pub const WORKER_MAGIC_1: u64 = 0x6e69_7863;
+/// Server hello magic (`"oixd"`).
+pub const WORKER_MAGIC_2: u64 = 0x6478_696f;
+/// Highest worker protocol version spoken by this server (1.37).
+pub const SERVER_PROTOCOL_VERSION: u64 = (1 << 8) | 37;
+/// Oldest client protocol minor accepted (framed NAR uploads require >= 1.23).
+pub const MIN_CLIENT_PROTOCOL_MINOR: u64 = 23;
+/// Daemon version string reported to clients at protocol >= 1.33.
+pub const DAEMON_VERSION: &str = "mantle 0.1.0 (nix-compat 2.36.0)";
+
+/// Log-line stderr frame.
+pub const STDERR_NEXT: u64 = 0x6f6c_6d67;
+/// End-of-work stderr frame; the opcode reply payload follows.
+pub const STDERR_LAST: u64 = 0x616c_7473;
+/// Error stderr frame.
+pub const STDERR_ERROR: u64 = 0x6378_7470;
+
+/// Worker opcodes understood by [`start_nix_daemon_server`].
+pub mod opcode {
+    pub const IS_VALID_PATH: u64 = 1;
+    pub const ENSURE_PATH: u64 = 10;
+    pub const ADD_TEMP_ROOT: u64 = 11;
+    pub const SET_OPTIONS: u64 = 19;
+    pub const QUERY_PATH_INFO: u64 = 26;
+    pub const QUERY_PATH_FROM_HASH_PART: u64 = 29;
+    pub const QUERY_SUBSTITUTABLE_PATH_INFOS: u64 = 30;
+    pub const QUERY_VALID_PATHS: u64 = 31;
+    pub const QUERY_SUBSTITUTABLE_PATHS: u64 = 32;
+    pub const BUILD_DERIVATION: u64 = 36;
+    pub const NAR_FROM_PATH: u64 = 38;
+    pub const ADD_TO_STORE_NAR: u64 = 39;
+    pub const QUERY_MISSING: u64 = 40;
+    pub const ADD_MULTIPLE_TO_STORE: u64 = 44;
+}
+
+const MAX_WIRE_STRING_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WIRE_LIST_ITEMS: u64 = 1_048_576;
+const MAX_FRAMED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_ADD_MULTIPLE_ENTRIES: u64 = 65_536;
+const NIX_HASH_PART_LEN: usize = 32;
+const PLACEHOLDER_DRV_HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+const fn proto_minor(version: u64) -> u64 {
+    version & 0xff
+}
+
+// ── Public configuration / handle ────────────────────────────────────────────
+
+/// Configuration for [`start_nix_daemon_server`].
+#[derive(Clone, Debug)]
+pub struct NixDaemonServerConfig {
+    /// Unix-domain socket path to bind (stale sockets at this path are replaced).
+    pub socket_path: PathBuf,
+    /// Logical store prefix (typically `"/nix/store"`).
+    pub store_dir: String,
+    /// Whether connecting clients are reported as trusted (`1`) or untrusted (`2`).
+    pub trusted: bool,
+    /// Optional binary cache substituter URLs (`http://`, `https://`, `file://`, or local dirs).
+    pub substituters: Vec<String>,
+    /// Optional trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification.
+    pub trusted_public_keys: Vec<String>,
+    /// Optional host store directory used as read-through fallback and materialization target.
+    pub host_store_root: Option<PathBuf>,
+    /// Optional derivation build log directory.
+    pub build_logs_dir: Option<PathBuf>,
+}
+
+impl Default for NixDaemonServerConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: Self::default_socket_path(),
+            store_dir: "/nix/store".to_string(),
+            trusted: true,
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            host_store_root: None,
+            build_logs_dir: None,
+        }
+    }
+}
+
+impl NixDaemonServerConfig {
+    /// `$XDG_RUNTIME_DIR/mantle-nix-daemon.sock`, falling back to the system temp dir.
+    #[must_use]
+    pub fn default_socket_path() -> PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("mantle-nix-daemon.sock")
+    }
+
+    /// Default configuration using `store`'s store prefix.
+    #[must_use]
+    pub fn for_store(store: &StoreHandle) -> Self {
+        Self {
+            store_dir: store.store_dir().to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Convert into the equivalent [`NixGrpcServerConfig`] shared with the gRPC remote store and
+    /// [`BuildDerivationHook`] builders.
+    #[must_use]
+    pub fn grpc_config(&self) -> NixGrpcServerConfig {
+        NixGrpcServerConfig {
+            store_dir: self.store_dir.clone(),
+            trusted: self.trusted,
+            substituters: self.substituters.clone(),
+            trusted_public_keys: self.trusted_public_keys.clone(),
+            host_store_root: self.host_store_root.clone(),
+            build_logs_dir: self.build_logs_dir.clone(),
+        }
+    }
+}
+
+/// Handle to a running background Nix worker-protocol Unix-socket server.
+pub struct NixDaemonServerHandle {
+    socket_path: PathBuf,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl NixDaemonServerHandle {
+    /// Bound Unix socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// `unix:///...` store URL suitable for `nix --store` / `iets --builder`.
+    #[must_use]
+    pub fn unix_url(&self) -> String {
+        format!("unix://{}", self.socket_path.display())
+    }
+
+    /// Stop accepting connections, abort in-flight connections, and remove the socket file.
+    pub async fn shutdown(mut self) -> Result<(), StoreError> {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            match task.await {
+                Ok(()) => {}
+                Err(err) if err.is_cancelled() => {}
+                Err(err) => return Err(StoreError::Store(format!("nix daemon server task panicked: {err}"))),
+            }
+        }
+        remove_socket_file(&self.socket_path)
+    }
+}
+
+impl Drop for NixDaemonServerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = remove_socket_file(&self.socket_path);
+        }
+    }
+}
+
+fn remove_socket_file(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::Store(format!(
+            "removing nix daemon socket '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn prepare_socket_path(path: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            StoreError::Store(format!("creating nix daemon socket dir '{}': {err}", parent.display()))
+        })?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            if meta.file_type().is_socket() {
+                remove_socket_file(path)
+            } else {
+                Err(StoreError::Store(format!(
+                    "nix daemon socket path '{}' exists and is not a socket",
+                    path.display()
+                )))
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::Store(format!(
+            "inspecting nix daemon socket path '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Bind `config.socket_path` and serve the Nix worker protocol backed by `store` in the
+/// background. An optional `build_hook` executes `wopBuildDerivation`.
+pub async fn start_nix_daemon_server(
+    store: StoreHandle,
+    config: NixDaemonServerConfig,
+    build_hook: Option<Arc<dyn BuildDerivationHook>>,
+) -> Result<NixDaemonServerHandle, StoreError> {
+    start_nix_daemon_server_with_arc(Arc::new(store), config, build_hook).await
+}
+
+/// Bind `config.socket_path` and serve the Nix worker protocol backed by a shared `Arc<StoreHandle>`
+/// (so the server and its [`BuildDerivationHook`] can share one opened store handle).
+pub async fn start_nix_daemon_server_with_arc(
+    store: Arc<StoreHandle>,
+    config: NixDaemonServerConfig,
+    build_hook: Option<Arc<dyn BuildDerivationHook>>,
+) -> Result<NixDaemonServerHandle, StoreError> {
+    if config.store_dir.is_empty() || !config.store_dir.starts_with('/') {
+        return Err(StoreError::Store(format!(
+            "nix daemon server store_dir must be an absolute path, got {:?}",
+            config.store_dir
+        )));
+    }
+    if !config.socket_path.is_absolute() {
+        return Err(StoreError::Store(format!(
+            "nix daemon socket path must be absolute, got '{}'",
+            config.socket_path.display()
+        )));
+    }
+    prepare_socket_path(&config.socket_path)?;
+    let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
+        StoreError::Store(format!(
+            "binding nix daemon socket '{}': {err}",
+            config.socket_path.display()
+        ))
+    })?;
+
+    let mut service = NixRemoteService::new(Arc::clone(&store), config.grpc_config());
+    if let Some(hook) = &build_hook {
+        service = service.with_build_hook(Arc::clone(hook));
+    }
+    let socket_path = config.socket_path.clone();
+    let ctx = Arc::new(DaemonContext {
+        store,
+        service,
+        config,
+        build_hook,
+        http: reqwest::Client::new(),
+        next_assign_id: AtomicU64::new(1),
+    });
+
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            while connections.try_join_next().is_some() {}
+            match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    let ctx = Arc::clone(&ctx);
+                    connections.spawn(async move {
+                        if let Err(err) = ctx.serve_connection(stream).await {
+                            tracing::debug!("nix_daemon_server: connection closed with error: {err}");
+                        }
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!("nix_daemon_server: accept failed: {err}");
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    });
+
+    Ok(NixDaemonServerHandle {
+        socket_path,
+        task: Some(task),
+    })
+}
+
+// ── Wire helpers ─────────────────────────────────────────────────────────────
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u64(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+    let rem = bytes.len() % 8;
+    if rem != 0 {
+        out.extend_from_slice(&[0u8; 8][..8 - rem]);
+    }
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_bytes(out, s.as_bytes());
+}
+
+fn put_strs<S: AsRef<str>>(out: &mut Vec<u8>, items: &[S]) {
+    put_u64(out, items.len() as u64);
+    for item in items {
+        put_str(out, item.as_ref());
+    }
+}
+
+async fn read_u64<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf).await?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+async fn read_bool<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<bool> {
+    Ok(read_u64(r).await? != 0)
+}
+
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+async fn read_bytes<R: AsyncRead + Unpin>(r: &mut R, max_len: u64) -> io::Result<Vec<u8>> {
+    let len = read_u64(r).await?;
+    if len > max_len {
+        return Err(invalid_data(format!("wire string length {len} exceeds maximum {max_len}")));
+    }
+    let len = usize::try_from(len).map_err(|_| invalid_data("wire string length exceeds address space"))?;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    let rem = len % 8;
+    if rem != 0 {
+        let mut pad = [0u8; 8];
+        r.read_exact(&mut pad[..8 - rem]).await?;
+        if pad[..8 - rem].iter().any(|&b| b != 0) {
+            return Err(invalid_data("non-zero padding in Nix wire string"));
+        }
+    }
+    Ok(buf)
+}
+
+async fn read_string<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
+    let bytes = read_bytes(r, MAX_WIRE_STRING_BYTES).await?;
+    String::from_utf8(bytes).map_err(|err| invalid_data(format!("non-UTF-8 wire string: {err}")))
+}
+
+async fn read_count<R: AsyncRead + Unpin>(r: &mut R, what: &str) -> io::Result<usize> {
+    let count = read_u64(r).await?;
+    if count > MAX_WIRE_LIST_ITEMS {
+        return Err(invalid_data(format!("{what} count {count} exceeds maximum {MAX_WIRE_LIST_ITEMS}")));
+    }
+    usize::try_from(count).map_err(|_| invalid_data(format!("{what} count exceeds address space")))
+}
+
+async fn read_strings<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<String>> {
+    let count = read_count(r, "wire string list").await?;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        out.push(read_string(r).await?);
+    }
+    Ok(out)
+}
+
+/// Read a Nix `FramedSource` stream (`u64 len` + `len` raw bytes, terminated by a zero length).
+async fn read_framed<R: AsyncRead + Unpin>(r: &mut R, max_total: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let len = read_u64(r).await?;
+        if len == 0 {
+            return Ok(out);
+        }
+        if (out.len() as u64).saturating_add(len) > max_total {
+            return Err(invalid_data(format!("framed stream exceeds limit of {max_total} bytes")));
+        }
+        let len = usize::try_from(len).map_err(|_| invalid_data("frame length exceeds address space"))?;
+        let start = out.len();
+        out.resize(start + len, 0);
+        r.read_exact(&mut out[start..]).await?;
+    }
+}
+
+async fn read_unkeyed_valid_path_info<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<WireUnkeyedValidPathInfo> {
+    let deriver = read_string(r).await?;
+    let nar_hash_hex = read_string(r).await?;
+    let references = read_strings(r).await?;
+    let registration_time = read_u64(r).await?;
+    let nar_size = read_u64(r).await?;
+    let ultimate = read_bool(r).await?;
+    let sigs = read_strings(r).await?;
+    let ca = read_string(r).await?;
+    Ok(WireUnkeyedValidPathInfo {
+        deriver,
+        nar_hash_hex,
+        references,
+        registration_time,
+        nar_size,
+        ultimate,
+        sigs,
+        ca,
+    })
+}
+
+async fn read_basic_derivation<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<WireBasicDerivation> {
+    let output_count = read_count(r, "BasicDerivation outputs").await?;
+    let mut outputs = Vec::with_capacity(output_count.min(64));
+    for _ in 0..output_count {
+        outputs.push(WireBasicDerivationOutput {
+            name: read_string(r).await?,
+            path: read_string(r).await?,
+            hash_algo: read_string(r).await?,
+            hash: read_string(r).await?,
+        });
+    }
+    let input_srcs = read_strings(r).await?;
+    let platform = read_string(r).await?;
+    let builder = read_string(r).await?;
+    let args = read_strings(r).await?;
+    let env_count = read_count(r, "BasicDerivation env").await?;
+    let mut env = BTreeMap::new();
+    for _ in 0..env_count {
+        let key = read_string(r).await?;
+        let value = read_string(r).await?;
+        env.insert(key, value);
+    }
+    Ok(WireBasicDerivation {
+        outputs,
+        input_srcs,
+        platform,
+        builder,
+        args,
+        env,
+    })
+}
+
+fn put_error(out: &mut Vec<u8>, version: u64, msg: &str) {
+    put_u64(out, STDERR_ERROR);
+    if proto_minor(version) >= 26 {
+        put_str(out, "Error");
+        put_u64(out, 0); // lvlError
+        put_str(out, "Error");
+        put_str(out, msg);
+        put_u64(out, 0); // no position
+        put_u64(out, 0); // no traces
+    } else {
+        put_str(out, msg);
+        put_u64(out, 1);
+    }
+}
+
+fn put_opt_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            put_u64(out, 1);
+            put_u64(out, v);
+        }
+        None => put_u64(out, 0),
+    }
+}
+
+/// Encode a `BuildResult` honoring the negotiated protocol version.
+fn put_build_result(out: &mut Vec<u8>, version: u64, result: &WireBuildResult) {
+    let minor = proto_minor(version);
+    put_u64(out, result.status);
+    put_str(out, &result.error_msg);
+    if minor >= 29 {
+        put_u64(out, result.times_built);
+        put_u64(out, u64::from(result.is_non_deterministic));
+        put_u64(out, result.start_time);
+        put_u64(out, result.stop_time);
+    }
+    if minor >= 37 {
+        put_opt_u64(out, result.cpu_user_us);
+        put_opt_u64(out, result.cpu_system_us);
+    }
+    if minor >= 28 {
+        put_u64(out, result.built_outputs.len() as u64);
+        for (out_name, out_path) in &result.built_outputs {
+            let id = format!("{PLACEHOLDER_DRV_HASH}!{out_name}");
+            let json = serde_json::json!({
+                "id": id,
+                "outPath": out_path,
+                "signatures": [],
+                "dependentRealisations": {},
+            })
+            .to_string();
+            put_str(out, &id);
+            put_str(out, &json);
+        }
+    }
+}
+
+// ── Errors ───────────────────────────────────────────────────────────────────
+
+/// Per-opcode failure classification.
+#[derive(Debug)]
+enum DaemonError {
+    /// Transport failure: the connection is dropped without a reply.
+    Io(io::Error),
+    /// Request fully consumed; reply with `STDERR_ERROR` and keep serving the connection.
+    Op(String),
+    /// Request framing unknown; reply with `STDERR_ERROR` and close the connection.
+    Fatal(String),
+}
+
+impl From<io::Error> for DaemonError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<Status> for DaemonError {
+    fn from(status: Status) -> Self {
+        Self::Op(status.message().to_string())
+    }
+}
+
+type OpResult = Result<(), DaemonError>;
+
+// ── Server context ───────────────────────────────────────────────────────────
+
+struct DaemonContext {
+    store: Arc<StoreHandle>,
+    service: NixRemoteService,
+    config: NixDaemonServerConfig,
+    build_hook: Option<Arc<dyn BuildDerivationHook>>,
+    http: reqwest::Client,
+    next_assign_id: AtomicU64,
+}
+
+/// Per-connection negotiated state.
+struct ConnState {
+    version: u64,
+    max_silent_time: u64,
+    build_timeout: u64,
+    overrides: BTreeMap<String, String>,
+}
+
+struct SubstitutableInfo {
+    deriver: String,
+    references: Vec<String>,
+    download_size: u64,
+    nar_size: u64,
+}
+
+impl DaemonContext {
+    fn store_dir(&self) -> &str {
+        self.config.store_dir.trim_end_matches('/')
+    }
+
+    fn full_path(&self, base: &str) -> String {
+        format!("{}/{base}", self.store_dir())
+    }
+
+    fn parse_store_path(&self, raw: &str) -> Result<StorePath<String>, DaemonError> {
+        let store_dir = self.store_dir();
+        let trimmed = raw.trim();
+        let base = match trimmed.strip_prefix(store_dir).and_then(|rest| rest.strip_prefix('/')) {
+            Some(rest) => rest,
+            None if trimmed.starts_with('/') => {
+                return Err(DaemonError::Op(format!(
+                    "path '{trimmed}' is not in the Nix store '{store_dir}'"
+                )));
+            }
+            None => trimmed,
+        };
+        if base.is_empty() || base.contains('/') || base.contains('\0') {
+            return Err(DaemonError::Op(format!("invalid store path '{raw}'")));
+        }
+        StorePath::from_bytes(base.as_bytes())
+            .map_err(|err| DaemonError::Op(format!("invalid store path '{raw}': {err}")))
+    }
+
+    async fn serve_connection(&self, stream: UnixStream) -> io::Result<()> {
+        let (read_half, write_half) = stream.into_split();
+        let mut r = BufReader::new(read_half);
+        let mut w = BufWriter::new(write_half);
+        let version = self.handshake(&mut r, &mut w).await?;
+        let mut state = ConnState {
+            version,
+            max_silent_time: 0,
+            build_timeout: 0,
+            overrides: BTreeMap::new(),
+        };
+        loop {
+            let op = match read_u64(&mut r).await {
+                Ok(op) => op,
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            match self.dispatch(op, &mut state, &mut r, &mut w).await {
+                Ok(()) => {}
+                Err(DaemonError::Io(err)) => return Err(err),
+                Err(DaemonError::Op(msg)) => {
+                    tracing::debug!("nix_daemon_server: opcode {op} failed: {msg}");
+                    let mut out = Vec::new();
+                    put_error(&mut out, state.version, &msg);
+                    w.write_all(&out).await?;
+                    w.flush().await?;
+                }
+                Err(DaemonError::Fatal(msg)) => {
+                    tracing::debug!("nix_daemon_server: fatal error on opcode {op}: {msg}");
+                    let mut out = Vec::new();
+                    put_error(&mut out, state.version, &msg);
+                    w.write_all(&out).await?;
+                    w.flush().await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    async fn handshake<R, W>(&self, r: &mut R, w: &mut W) -> io::Result<u64>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let magic = read_u64(r).await?;
+        if magic != WORKER_MAGIC_1 {
+            return Err(invalid_data(format!("protocol mismatch: bad client magic {magic:#x}")));
+        }
+        let mut out = Vec::with_capacity(16);
+        put_u64(&mut out, WORKER_MAGIC_2);
+        put_u64(&mut out, SERVER_PROTOCOL_VERSION);
+        w.write_all(&out).await?;
+        w.flush().await?;
+
+        let client_version = read_u64(r).await?;
+        if client_version >> 8 != 1 || proto_minor(client_version) < MIN_CLIENT_PROTOCOL_MINOR {
+            return Err(invalid_data(format!(
+                "unsupported client protocol version {}.{} (need >= 1.{MIN_CLIENT_PROTOCOL_MINOR})",
+                client_version >> 8,
+                proto_minor(client_version)
+            )));
+        }
+        let negotiated = client_version.min(SERVER_PROTOCOL_VERSION);
+        let minor = proto_minor(negotiated);
+        if minor >= 14 && read_bool(r).await? {
+            let _cpu_affinity = read_u64(r).await?;
+        }
+        if minor >= 11 {
+            let _reserve_space = read_bool(r).await?;
+        }
+        out.clear();
+        if minor >= 33 {
+            put_str(&mut out, DAEMON_VERSION);
+        }
+        if minor >= 35 {
+            put_u64(&mut out, if self.config.trusted { 1 } else { 2 });
+        }
+        put_u64(&mut out, STDERR_LAST);
+        w.write_all(&out).await?;
+        w.flush().await?;
+        Ok(negotiated)
+    }
+
+    async fn dispatch<R, W>(&self, op: u64, state: &mut ConnState, r: &mut R, w: &mut W) -> OpResult
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let mut out = Vec::new();
+        match op {
+            opcode::IS_VALID_PATH => {
+                let path = read_string(r).await?;
+                let valid = !self.query_valid(vec![path], false).await?.is_empty();
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, u64::from(valid));
+            }
+            opcode::ENSURE_PATH => {
+                let path = read_string(r).await?;
+                if self.query_valid(vec![path.clone()], true).await?.is_empty() {
+                    return Err(DaemonError::Op(format!(
+                        "path '{path}' is not valid and could not be substituted"
+                    )));
+                }
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, 1);
+            }
+            opcode::ADD_TEMP_ROOT => {
+                let path = read_string(r).await?;
+                self.parse_store_path(&path)?;
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, 1);
+            }
+            opcode::SET_OPTIONS => {
+                self.read_set_options(state, r).await?;
+                put_u64(&mut out, STDERR_LAST);
+            }
+            opcode::QUERY_PATH_INFO => {
+                let path = read_string(r).await?;
+                let info = self.query_path_info_bytes(&path).await?;
+                put_u64(&mut out, STDERR_LAST);
+                match info {
+                    Some(bytes) => {
+                        put_u64(&mut out, 1);
+                        out.extend_from_slice(&bytes);
+                    }
+                    None => put_u64(&mut out, 0),
+                }
+            }
+            opcode::QUERY_PATH_FROM_HASH_PART => {
+                let hash_part = read_string(r).await?;
+                let found = self.query_path_from_hash_part(&hash_part).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_str(&mut out, &found);
+            }
+            opcode::QUERY_SUBSTITUTABLE_PATH_INFOS => {
+                let paths = if proto_minor(state.version) >= 22 {
+                    let count = read_count(r, "StorePathCAMap").await?;
+                    let mut paths = Vec::with_capacity(count.min(1024));
+                    for _ in 0..count {
+                        let path = read_string(r).await?;
+                        let _ca = read_string(r).await?;
+                        paths.push(path);
+                    }
+                    paths
+                } else {
+                    read_strings(r).await?
+                };
+                let mut entries = Vec::new();
+                for raw in &paths {
+                    let sp = self.parse_store_path(raw)?;
+                    if let Some(info) = self.probe_substituters(&sp).await {
+                        entries.push((self.full_path(&sp.to_string()), info));
+                    }
+                }
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, entries.len() as u64);
+                for (path, info) in &entries {
+                    put_str(&mut out, path);
+                    put_str(&mut out, &info.deriver);
+                    put_strs(&mut out, &info.references);
+                    put_u64(&mut out, info.download_size);
+                    put_u64(&mut out, info.nar_size);
+                }
+            }
+            opcode::QUERY_VALID_PATHS => {
+                let paths = read_strings(r).await?;
+                let substitute = if proto_minor(state.version) >= 27 {
+                    read_bool(r).await?
+                } else {
+                    false
+                };
+                let valid = self.query_valid(paths, substitute).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_strs(&mut out, &valid);
+            }
+            opcode::QUERY_SUBSTITUTABLE_PATHS => {
+                let paths = read_strings(r).await?;
+                let mut found = Vec::new();
+                for raw in &paths {
+                    let sp = self.parse_store_path(raw)?;
+                    if self.probe_substituters(&sp).await.is_some() {
+                        found.push(self.full_path(&sp.to_string()));
+                    }
+                }
+                put_u64(&mut out, STDERR_LAST);
+                put_strs(&mut out, &found);
+            }
+            opcode::BUILD_DERIVATION => {
+                let drv_path = read_string(r).await?;
+                let drv = read_basic_derivation(r).await?;
+                let build_mode = read_u64(r).await?;
+                self.build_derivation(state, &drv_path, drv, build_mode, w).await?;
+                return Ok(());
+            }
+            opcode::NAR_FROM_PATH => {
+                let path = read_string(r).await?;
+                let nar = self.nar_from_path(&path).await?;
+                put_u64(&mut out, STDERR_LAST);
+                w.write_all(&out).await?;
+                w.write_all(&nar).await?;
+                w.flush().await?;
+                return Ok(());
+            }
+            opcode::ADD_TO_STORE_NAR => {
+                let path = read_string(r).await?;
+                let info = read_unkeyed_valid_path_info(r).await?;
+                let repair = read_bool(r).await?;
+                let _dont_check_sigs = read_bool(r).await?;
+                let nar = read_framed(r, MAX_FRAMED_BYTES).await?;
+                self.ingest_wire_path(&WireValidPathInfo { path, info }, &nar, repair).await?;
+                put_u64(&mut out, STDERR_LAST);
+            }
+            opcode::QUERY_MISSING => {
+                let targets = read_strings(r).await?;
+                let reply = self
+                    .service
+                    .query_missing(Request::new(QueryMissingRequest { targets }))
+                    .await?
+                    .into_inner();
+                put_u64(&mut out, STDERR_LAST);
+                put_strs(&mut out, &reply.will_build);
+                put_strs(&mut out, &reply.will_substitute);
+                put_strs(&mut out, &reply.unknown);
+                put_u64(&mut out, reply.download_size);
+                put_u64(&mut out, reply.nar_size);
+            }
+            opcode::ADD_MULTIPLE_TO_STORE => {
+                let repair = read_bool(r).await?;
+                let _dont_check_sigs = read_bool(r).await?;
+                let payload = read_framed(r, MAX_FRAMED_BYTES).await?;
+                self.add_multiple(&payload, repair).await?;
+                put_u64(&mut out, STDERR_LAST);
+            }
+            other => {
+                return Err(DaemonError::Fatal(format!(
+                    "invalid or unsupported worker operation {other}"
+                )));
+            }
+        }
+        w.write_all(&out).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    async fn read_set_options<R: AsyncRead + Unpin>(&self, state: &mut ConnState, r: &mut R) -> io::Result<()> {
+        let _keep_failed = read_bool(r).await?;
+        let _keep_going = read_bool(r).await?;
+        let _try_fallback = read_bool(r).await?;
+        let _verbosity = read_u64(r).await?;
+        let _max_build_jobs = read_u64(r).await?;
+        state.max_silent_time = read_u64(r).await?;
+        let _use_build_hook = read_u64(r).await?;
+        let _verbose_build = read_bool(r).await?;
+        let _log_type = read_u64(r).await?;
+        let _print_build_trace = read_u64(r).await?;
+        let _build_cores = read_u64(r).await?;
+        let _use_substitutes = read_bool(r).await?;
+        if proto_minor(state.version) >= 12 {
+            let count = read_count(r, "SetOptions overrides").await?;
+            for _ in 0..count {
+                let name = read_string(r).await?;
+                let value = read_string(r).await?;
+                state.overrides.insert(name, value);
+            }
+        }
+        if let Some(timeout) = state.overrides.get("timeout").and_then(|v| v.parse::<u64>().ok()) {
+            state.build_timeout = timeout;
+        }
+        if let Some(silent) = state.overrides.get("max-silent-time").and_then(|v| v.parse::<u64>().ok()) {
+            state.max_silent_time = silent;
+        }
+        Ok(())
+    }
+
+    /// Returns full store paths of the valid subset of `paths`, preserving request order.
+    async fn query_valid(&self, paths: Vec<String>, substitute: bool) -> Result<Vec<String>, DaemonError> {
+        for raw in &paths {
+            self.parse_store_path(raw)?;
+        }
+        let reply = self
+            .service
+            .query_valid_paths(Request::new(QueryValidPathsRequest { paths, substitute }))
+            .await?
+            .into_inner();
+        Ok(reply.paths.iter().map(|base| self.full_path(base)).collect())
+    }
+
+    async fn query_path_info_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, DaemonError> {
+        self.parse_store_path(path)?;
+        let reply = self
+            .service
+            .query_path_infos(Request::new(QueryPathInfosRequest {
+                paths: vec![path.to_string()],
+            }))
+            .await?
+            .into_inner();
+        Ok(reply.infos.into_iter().next().map(|pi| pi.info))
+    }
+
+    async fn query_path_from_hash_part(&self, hash_part: &str) -> Result<String, DaemonError> {
+        if hash_part.len() != NIX_HASH_PART_LEN {
+            return Ok(String::new());
+        }
+        let Ok(digest) = nixbase32::decode_fixed::<20>(hash_part) else {
+            return Ok(String::new());
+        };
+        let found = self
+            .store
+            .pathinfo_service()
+            .get(digest)
+            .await
+            .map_err(|err| DaemonError::Op(format!("pathinfo lookup failed for hash part {hash_part}: {err}")))?;
+        if let Some(pi) = found {
+            return Ok(self.full_path(&pi.store_path.to_string()));
+        }
+        if let Some(root) = &self.config.host_store_root {
+            let prefix = format!("{hash_part}-");
+            if let Ok(mut entries) = tokio::fs::read_dir(root).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    if name.starts_with(&prefix) && StorePath::<String>::from_bytes(name.as_bytes()).is_ok() {
+                        return Ok(self.full_path(name));
+                    }
+                }
+            }
+        }
+        Ok(String::new())
+    }
+
+    async fn probe_substituters(&self, sp: &StorePath<String>) -> Option<SubstitutableInfo> {
+        let store_dir = self.store_dir();
+        let hash_b32 = nixbase32::encode(sp.digest());
+        for raw_url in &self.config.substituters {
+            let trimmed = raw_url.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let url = format!("{trimmed}/{hash_b32}.narinfo");
+                match self.http.get(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+                    _ => None,
+                }
+            } else {
+                let dir = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+                tokio::fs::read_to_string(Path::new(dir).join(format!("{hash_b32}.narinfo")))
+                    .await
+                    .ok()
+            };
+            let Some(text) = text else { continue };
+            let Ok(parsed) = NarInfo::parse_with_store_dir(&text, store_dir) else {
+                continue;
+            };
+            if parsed.store_path.digest() != sp.digest() {
+                continue;
+            }
+            let deriver = parsed
+                .deriver
+                .as_ref()
+                .map(|drv| {
+                    let base = drv.to_string();
+                    if base.ends_with(".drv") {
+                        self.full_path(&base)
+                    } else {
+                        self.full_path(&format!("{base}.drv"))
+                    }
+                })
+                .unwrap_or_default();
+            let references = parsed.references.iter().map(|r| self.full_path(&r.to_string())).collect();
+            return Some(SubstitutableInfo {
+                deriver,
+                references,
+                download_size: parsed.file_size.unwrap_or(parsed.nar_size),
+                nar_size: parsed.nar_size,
+            });
+        }
+        None
+    }
+
+    async fn nar_from_path(&self, path: &str) -> Result<Vec<u8>, DaemonError> {
+        self.parse_store_path(path)?;
+        let mut stream = self
+            .service
+            .fetch_nars(Request::new(FetchNarsRequest {
+                paths: vec![path.to_string()],
+            }))
+            .await?
+            .into_inner();
+        let mut compressed = Vec::new();
+        while let Some(frame) = stream.next().await {
+            compressed.extend_from_slice(&frame?.data);
+        }
+        tokio::task::spawn_blocking(move || zstd::stream::decode_all(Cursor::new(compressed)))
+            .await
+            .map_err(|err| DaemonError::Op(format!("NAR decompression task panicked: {err}")))?
+            .map_err(|err| DaemonError::Op(format!("decompressing NAR for '{path}': {err}")))
+    }
+
+    async fn build_derivation<W: AsyncWrite + Unpin>(
+        &self,
+        state: &ConnState,
+        drv_path: &str,
+        drv: WireBasicDerivation,
+        build_mode: u64,
+        w: &mut W,
+    ) -> OpResult {
+        let sp = self.parse_store_path(drv_path)?;
+        if !sp.name().ends_with(".drv") {
+            return Err(DaemonError::Op(format!("derivation path '{drv_path}' must end with '.drv'")));
+        }
+        let Some(hook) = &self.build_hook else {
+            return Err(DaemonError::Op(
+                "no BuildDerivationHook attached to Mantle nix daemon server".to_string(),
+            ));
+        };
+        let mut drv_wire_bytes = Vec::new();
+        encode_basic_derivation(&mut drv_wire_bytes, &drv)?;
+        let request = BuildDerivationHookRequest {
+            drv_path: sp.to_string(),
+            drv_wire_bytes,
+            parsed_drv: drv,
+            build_mode: u32::try_from(build_mode)
+                .map_err(|_| DaemonError::Op(format!("invalid build mode {build_mode}")))?,
+            protocol: u32::try_from(state.version).unwrap_or(u32::MAX),
+            assign_id: self.next_assign_id.fetch_add(1, Ordering::Relaxed),
+            build_timeout: state.build_timeout,
+            max_silent_time: state.max_silent_time,
+        };
+        let output = hook.build_derivation(request).await?;
+
+        let mut out = Vec::new();
+        for phase in &output.phases {
+            put_u64(&mut out, STDERR_NEXT);
+            put_str(&mut out, &format!("Running phase: {phase}\n"));
+        }
+        for line in &output.log_lines {
+            let mut text = String::from_utf8_lossy(line).into_owned();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            put_u64(&mut out, STDERR_NEXT);
+            put_str(&mut out, &text);
+        }
+        put_u64(&mut out, STDERR_LAST);
+        put_build_result(&mut out, state.version, &output.result);
+        w.write_all(&out).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    async fn add_multiple(&self, payload: &[u8], repair: bool) -> OpResult {
+        let mut cursor = Cursor::new(payload);
+        let mut count_buf = [0u8; 8];
+        std::io::Read::read_exact(&mut cursor, &mut count_buf)
+            .map_err(|err| DaemonError::Op(format!("reading AddMultipleToStore count: {err}")))?;
+        let count = u64::from_le_bytes(count_buf);
+        if count > MAX_ADD_MULTIPLE_ENTRIES {
+            return Err(DaemonError::Op(format!(
+                "AddMultipleToStore entry count {count} exceeds limit {MAX_ADD_MULTIPLE_ENTRIES}"
+            )));
+        }
+        for idx in 0..count {
+            let vpi = decode_valid_path_info(&mut cursor)
+                .map_err(|err| DaemonError::Op(format!("decoding ValidPathInfo at index {idx}: {err}")))?;
+            let nar_len = usize::try_from(vpi.info.nar_size)
+                .map_err(|_| DaemonError::Op(format!("nar_size overflow for {}", vpi.path)))?;
+            let pos = usize::try_from(cursor.position()).unwrap_or(payload.len());
+            let end = pos
+                .checked_add(nar_len)
+                .filter(|end| *end <= payload.len())
+                .ok_or_else(|| DaemonError::Op(format!("truncated NAR payload for {}", vpi.path)))?;
+            self.ingest_wire_path(&vpi, &payload[pos..end], repair).await?;
+            cursor.set_position(end as u64);
+        }
+        Ok(())
+    }
+
+    async fn ingest_wire_path(&self, vpi: &WireValidPathInfo, nar: &[u8], repair: bool) -> OpResult {
+        let store_dir = self.store_dir().to_string();
+        let store_path = self.parse_store_path(&vpi.path)?;
+        if !self.config.trusted && vpi.info.sigs.is_empty() && vpi.info.ca.is_empty() {
+            return Err(DaemonError::Op(format!(
+                "untrusted client cannot add unsigned input-addressed path '{}'",
+                vpi.path
+            )));
+        }
+        if !repair
+            && let Some(existing) = self
+                .store
+                .pathinfo_service()
+                .get(*store_path.digest())
+                .await
+                .map_err(|err| DaemonError::Op(format!("pathinfo lookup failed for {store_path}: {err}")))?
+            && existing.store_path == store_path
+        {
+            return Ok(());
+        }
+
+        let expected_sha256 = parse_nar_hash_sha256(&vpi.info.nar_hash_hex)
+            .map_err(|err| DaemonError::Op(format!("invalid narHash for {store_path}: {err}")))?;
+        if nar.len() as u64 != vpi.info.nar_size {
+            return Err(DaemonError::Op(format!(
+                "NAR size mismatch for {store_path}: declared {}, received {}",
+                vpi.info.nar_size,
+                nar.len()
+            )));
+        }
+        let observed: [u8; 32] = Sha256::digest(nar).into();
+        if observed != expected_sha256 {
+            return Err(DaemonError::Op(format!(
+                "NAR hash mismatch for {store_path}: expected {}, observed {}",
+                data_encoding::HEXLOWER.encode(&expected_sha256),
+                data_encoding::HEXLOWER.encode(&observed),
+            )));
+        }
+        let ca = if vpi.info.ca.is_empty() {
+            None
+        } else {
+            Some(CAHash::from_nix_hex_str(&vpi.info.ca).ok_or_else(|| {
+                DaemonError::Op(format!("invalid CA field '{}' for {store_path}", vpi.info.ca))
+            })?)
+        };
+
+        let mut reader = Cursor::new(nar);
+        let (node, ingested_sha256, ingested_size) =
+            ingest_nar_and_hash(self.store.blob_service(), self.store.directory_service(), &mut reader, &ca)
+                .await
+                .map_err(|err| DaemonError::Op(format!("NAR ingestion failed for {store_path}: {err}")))?;
+        if ingested_sha256 != expected_sha256 || ingested_size != vpi.info.nar_size {
+            return Err(DaemonError::Op(format!("ingested NAR digest/size mismatch for {store_path}")));
+        }
+
+        let mut references = Vec::with_capacity(vpi.info.references.len());
+        for raw in &vpi.info.references {
+            references.push(self.parse_store_path(raw)?);
+        }
+        let deriver = if vpi.info.deriver.is_empty() {
+            None
+        } else {
+            let base = vpi
+                .info
+                .deriver
+                .strip_prefix(store_dir.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(&vpi.info.deriver);
+            let normalized = base.strip_suffix(".drv").unwrap_or(base);
+            Some(StorePath::from_bytes(normalized.as_bytes()).map_err(|err| {
+                DaemonError::Op(format!("invalid deriver '{}': {err}", vpi.info.deriver))
+            })?)
+        };
+        let mut signatures = Vec::with_capacity(vpi.info.sigs.len());
+        for raw in &vpi.info.sigs {
+            signatures.push(
+                Signature::<String>::parse(raw)
+                    .map_err(|err| DaemonError::Op(format!("invalid signature '{raw}' for {store_path}: {err}")))?,
+            );
+        }
+
+        self.store
+            .pathinfo_service()
+            .put(PathInfo {
+                store_path: store_path.clone(),
+                node: node.clone(),
+                references,
+                nar_size: ingested_size,
+                nar_sha256: ingested_sha256,
+                signatures,
+                deriver,
+                ca,
+            })
+            .await
+            .map_err(|err| DaemonError::Op(format!("persisting PathInfo for {store_path}: {err}")))?;
+
+        if let Some(host_root) = &self.config.host_store_root {
+            let dest = host_root.join(store_path.to_string());
+            let exists = std::fs::symlink_metadata(&dest).is_ok();
+            if repair && exists {
+                let _ = remove_path_any(&dest);
+            }
+            if repair || !exists {
+                let dest_str = dest.to_string_lossy().into_owned();
+                let bs = self.store.blob_service();
+                let ds = self.store.directory_service();
+                export_castore_to_disk(&node, &dest_str, &bs, &ds).await.map_err(|err| {
+                    DaemonError::Op(format!("materializing {store_path} into host_store_root: {err}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_nar_hash_sha256(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(trimmed.as_bytes())
+            .map_err(|err| format!("hex decode failed: {err}"))?;
+        return bytes.try_into().map_err(|_| "expected 32-byte sha256 digest".to_string());
+    }
+    match NixHash::from_str(trimmed, Some(HashAlgo::Sha256)) {
+        Ok(NixHash::Sha256(digest)) => Ok(digest),
+        Ok(other) => Err(format!("expected sha256 nar hash, got {other}")),
+        Err(err) => Err(format!("invalid sha256 nar hash '{trimmed}': {err}")),
+    }
+}
+
+fn remove_path_any(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use nix_compat::narinfo::SigningKey;
+    use snix_castore::B3Digest;
+    use snix_castore::Node;
+    use tokio::net::unix::OwnedReadHalf;
+    use tokio::net::unix::OwnedWriteHalf;
+
+    use crate::StoreBackend;
+    use crate::StoreConfig;
+    use crate::StoreFallbackMode;
+    use crate::nix_grpc_server::BuildDerivationHookOutput;
+    use crate::nix_grpc_server::encode_valid_path_info;
+    use crate::source_admission::TestSourceAdmission;
+
+    const V137: u64 = (1 << 8) | 37;
+
+    async fn open_test_store(dir: &Path) -> StoreHandle {
+        let state_dir = dir.join("state");
+        let output_dir = dir.join("output");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&output_dir).unwrap();
+        StoreHandle::open(StoreConfig {
+            backend: StoreBackend::Snix,
+            state_dir,
+            output_dir,
+            remote_cache_urls: Vec::new(),
+            fallback_mode: StoreFallbackMode::Practical,
+            store_dir: "/nix/store".to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: Some(Arc::new(TestSourceAdmission)),
+        })
+        .await
+        .unwrap()
+    }
+
+    fn make_store_path(name: &str, seed: u8) -> StorePath<String> {
+        let mut digest = [seed; 20];
+        for (idx, b) in name.as_bytes().iter().enumerate().take(20) {
+            digest[idx] ^= *b;
+        }
+        StorePath::from_name_and_digest_fixed(name, digest).unwrap()
+    }
+
+    async fn ingest_blob(store: &StoreHandle, content: &[u8]) -> B3Digest {
+        let mut writer = store.blob_service().open_write().await;
+        writer.write_all(content).await.unwrap();
+        writer.close().await.unwrap()
+    }
+
+    async fn put_file_path(
+        store: &StoreHandle,
+        name: &str,
+        seed: u8,
+        content: &[u8],
+        references: Vec<StorePath<String>>,
+        deriver: Option<StorePath<String>>,
+    ) -> PathInfo {
+        let digest = ingest_blob(store, content).await;
+        let node = Node::File {
+            digest,
+            size: content.len() as u64,
+            executable: false,
+        };
+        let mut nar = Vec::new();
+        store.render_nar(&node, &mut nar).await.unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let signing_key = SigningKey::new("test-cache-1".to_string(), key);
+        let mut pi = PathInfo {
+            store_path: make_store_path(name, seed),
+            node,
+            references,
+            nar_size: nar.len() as u64,
+            nar_sha256: Sha256::digest(&nar).into(),
+            signatures: Vec::new(),
+            deriver,
+            ca: None,
+        };
+        let mut narinfo = pi.to_narinfo();
+        narinfo.add_signature_with_store_dir(&signing_key, store.store_dir());
+        pi.signatures = narinfo.signatures.into_iter().map(|s| s.to_owned()).collect();
+        store.pathinfo_service().put(pi.clone()).await.unwrap();
+        pi
+    }
+
+    async fn render(store: &StoreHandle, pi: &PathInfo) -> Vec<u8> {
+        let mut nar = Vec::new();
+        store.render_nar(&pi.node, &mut nar).await.unwrap();
+        nar
+    }
+
+    fn wire_info(pi: &PathInfo) -> WireUnkeyedValidPathInfo {
+        WireUnkeyedValidPathInfo {
+            deriver: pi
+                .deriver
+                .as_ref()
+                .map(|d| format!("/nix/store/{d}.drv"))
+                .unwrap_or_default(),
+            nar_hash_hex: data_encoding::HEXLOWER.encode(&pi.nar_sha256),
+            references: pi.references.iter().map(|r| format!("/nix/store/{r}")).collect(),
+            registration_time: 0,
+            nar_size: pi.nar_size,
+            ultimate: false,
+            sigs: pi.signatures.iter().map(ToString::to_string).collect(),
+            ca: String::new(),
+        }
+    }
+
+    fn full(sp: &StorePath<String>) -> String {
+        format!("/nix/store/{sp}")
+    }
+
+    fn daemon_config(dir: &Path) -> NixDaemonServerConfig {
+        NixDaemonServerConfig {
+            socket_path: dir.join("daemon.sock"),
+            ..NixDaemonServerConfig::default()
+        }
+    }
+
+    /// Minimal Nix worker-protocol client used to drive the daemon over a real Unix socket.
+    struct TestClient {
+        r: BufReader<OwnedReadHalf>,
+        w: OwnedWriteHalf,
+        version: u64,
+        daemon_version: Option<String>,
+        trust: Option<u64>,
+    }
+
+    impl TestClient {
+        async fn connect(path: &Path, version: u64) -> Self {
+            let stream = UnixStream::connect(path).await.unwrap();
+            let (rh, wh) = stream.into_split();
+            let mut client = Self {
+                r: BufReader::new(rh),
+                w: wh,
+                version,
+                daemon_version: None,
+                trust: None,
+            };
+            client.send_u64(WORKER_MAGIC_1).await;
+            assert_eq!(client.u64().await, WORKER_MAGIC_2);
+            let server_version = client.u64().await;
+            assert_eq!(server_version, SERVER_PROTOCOL_VERSION);
+            let negotiated = version.min(server_version);
+            client.version = negotiated;
+            let mut out = Vec::new();
+            put_u64(&mut out, version);
+            put_u64(&mut out, 0); // no CPU affinity
+            put_u64(&mut out, 0); // reserveSpace = false
+            client.send(&out).await;
+            if proto_minor(negotiated) >= 33 {
+                client.daemon_version = Some(client.string().await);
+            }
+            if proto_minor(negotiated) >= 35 {
+                client.trust = Some(client.u64().await);
+            }
+            assert_eq!(client.u64().await, STDERR_LAST);
+            client
+        }
+
+        async fn send(&mut self, bytes: &[u8]) {
+            self.w.write_all(bytes).await.unwrap();
+            self.w.flush().await.unwrap();
+        }
+
+        async fn send_u64(&mut self, v: u64) {
+            self.send(&v.to_le_bytes()).await;
+        }
+
+        async fn u64(&mut self) -> u64 {
+            read_u64(&mut self.r).await.unwrap()
+        }
+
+        async fn string(&mut self) -> String {
+            read_string(&mut self.r).await.unwrap()
+        }
+
+        async fn strings(&mut self) -> Vec<String> {
+            read_strings(&mut self.r).await.unwrap()
+        }
+
+        /// Drain stderr frames until `STDERR_LAST` (Ok(logs)) or `STDERR_ERROR` (Err(msg)).
+        async fn stderr(&mut self) -> Result<Vec<String>, String> {
+            let mut logs = Vec::new();
+            loop {
+                match self.u64().await {
+                    STDERR_LAST => return Ok(logs),
+                    STDERR_NEXT => logs.push(self.string().await),
+                    STDERR_ERROR => {
+                        assert_eq!(self.string().await, "Error");
+                        let _level = self.u64().await;
+                        let _name = self.string().await;
+                        let msg = self.string().await;
+                        assert_eq!(self.u64().await, 0);
+                        assert_eq!(self.u64().await, 0);
+                        return Err(msg);
+                    }
+                    other => panic!("unexpected stderr frame {other:#x}"),
+                }
+            }
+        }
+
+        async fn op_with_path(&mut self, op: u64, path: &str) -> Result<Vec<String>, String> {
+            let mut out = Vec::new();
+            put_u64(&mut out, op);
+            put_str(&mut out, path);
+            self.send(&out).await;
+            self.stderr().await
+        }
+
+        async fn is_valid_path(&mut self, path: &str) -> bool {
+            self.op_with_path(opcode::IS_VALID_PATH, path).await.unwrap();
+            self.u64().await == 1
+        }
+
+        async fn set_options(&mut self, overrides: &[(&str, &str)]) {
+            let mut out = Vec::new();
+            put_u64(&mut out, opcode::SET_OPTIONS);
+            for v in [0u64, 0, 0, 3, 4, 0, 0, 0, 0, 0, 8, 1] {
+                put_u64(&mut out, v);
+            }
+            put_u64(&mut out, overrides.len() as u64);
+            for (k, v) in overrides {
+                put_str(&mut out, k);
+                put_str(&mut out, v);
+            }
+            self.send(&out).await;
+            assert_eq!(self.stderr().await, Ok(vec![]));
+        }
+
+        async fn query_valid_paths(&mut self, paths: &[String], substitute: bool) -> Vec<String> {
+            let mut out = Vec::new();
+            put_u64(&mut out, opcode::QUERY_VALID_PATHS);
+            put_strs(&mut out, paths);
+            put_u64(&mut out, u64::from(substitute));
+            self.send(&out).await;
+            self.stderr().await.unwrap();
+            self.strings().await
+        }
+
+        async fn nar_from_path(&mut self, path: &str, nar_size: u64) -> Vec<u8> {
+            self.op_with_path(opcode::NAR_FROM_PATH, path).await.unwrap();
+            let mut nar = vec![0u8; usize::try_from(nar_size).unwrap()];
+            self.r.read_exact(&mut nar).await.unwrap();
+            nar
+        }
+
+        fn put_framed(out: &mut Vec<u8>, data: &[u8], chunk: usize) {
+            for piece in data.chunks(chunk) {
+                put_u64(out, piece.len() as u64);
+                out.extend_from_slice(piece);
+            }
+            put_u64(out, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_set_options_is_valid_and_query_path_info_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let dep = put_file_path(&store, "dep-1.0", 0x11, b"dep-body", vec![], None).await;
+        let drv = make_store_path("app-1.0", 0x22);
+        let app = put_file_path(&store, "app-1.0", 0x33, b"app-body", vec![dep.store_path.clone()], Some(drv)).await;
+        let missing = make_store_path("missing-1.0", 0x44);
+
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
+        assert!(handle.unix_url().starts_with("unix:///"));
+        assert!(handle.socket_path().exists());
+
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        assert_eq!(client.version, V137);
+        assert_eq!(client.daemon_version.as_deref(), Some(DAEMON_VERSION));
+        assert_eq!(client.trust, Some(1));
+
+        client.set_options(&[("timeout", "60"), ("max-silent-time", "30")]).await;
+        assert!(client.is_valid_path(&full(&app.store_path)).await);
+        assert!(client.is_valid_path(&full(&dep.store_path)).await);
+        assert!(!client.is_valid_path(&full(&missing)).await);
+
+        // QueryPathInfo hit: valid flag + exact UnkeyedValidPathInfo framing.
+        client.op_with_path(opcode::QUERY_PATH_INFO, &full(&app.store_path)).await.unwrap();
+        assert_eq!(client.u64().await, 1);
+        let info = read_unkeyed_valid_path_info(&mut client.r).await.unwrap();
+        assert_eq!(info.nar_hash_hex, data_encoding::HEXLOWER.encode(&app.nar_sha256));
+        assert_eq!(info.nar_size, app.nar_size);
+        assert_eq!(info.references, vec![full(&dep.store_path)]);
+        assert!(info.deriver.ends_with("app-1.0.drv"), "deriver {}", info.deriver);
+        assert_eq!(info.sigs.len(), 1);
+
+        // QueryPathInfo miss.
+        client.op_with_path(opcode::QUERY_PATH_INFO, &full(&missing)).await.unwrap();
+        assert_eq!(client.u64().await, 0);
+
+        // Path outside the store is a recoverable STDERR_ERROR; connection stays usable.
+        let err = client.op_with_path(opcode::QUERY_PATH_INFO, "/tmp/not-a-store-path").await.unwrap_err();
+        assert!(err.contains("not in the Nix store"), "{err}");
+        assert!(client.is_valid_path(&full(&app.store_path)).await);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_path_from_hash_part_and_query_valid_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let a = put_file_path(&store, "a-1.0", 0x51, b"a", vec![], None).await;
+        let b = put_file_path(&store, "b-1.0", 0x52, b"b", vec![], None).await;
+        let missing = make_store_path("missing-2.0", 0x53);
+
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+
+        let hash_part = nixbase32::encode(a.store_path.digest());
+        client.op_with_path(opcode::QUERY_PATH_FROM_HASH_PART, &hash_part).await.unwrap();
+        assert_eq!(client.string().await, full(&a.store_path));
+
+        let missing_hash = nixbase32::encode(missing.digest());
+        client.op_with_path(opcode::QUERY_PATH_FROM_HASH_PART, &missing_hash).await.unwrap();
+        assert_eq!(client.string().await, "");
+
+        let valid = client
+            .query_valid_paths(&[full(&b.store_path), full(&missing), full(&a.store_path)], false)
+            .await;
+        assert_eq!(valid, vec![full(&b.store_path), full(&a.store_path)]);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nar_from_path_streams_exact_nar_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let content = vec![0xABu8; 300_000];
+        let pi = put_file_path(&store, "big-1.0", 0x61, &content, vec![], None).await;
+        let expected = render(&store, &pi).await;
+
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        let nar = client.nar_from_path(&full(&pi.store_path), pi.nar_size).await;
+        assert_eq!(nar, expected);
+        // Connection remains in sync after the raw NAR payload.
+        assert!(client.is_valid_path(&full(&pi.store_path)).await);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_to_store_nar_upload_then_is_valid_and_nar_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = open_test_store(&tmp.path().join("src")).await;
+        let dst = open_test_store(&tmp.path().join("dst")).await;
+        let pi = put_file_path(&src, "upload-1.0", 0x71, b"uploaded-content\n", vec![], None).await;
+        let nar = render(&src, &pi).await;
+
+        let handle = start_nix_daemon_server(dst, daemon_config(tmp.path()), None).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        assert!(!client.is_valid_path(&full(&pi.store_path)).await);
+
+        let mut out = Vec::new();
+        put_u64(&mut out, opcode::ADD_TO_STORE_NAR);
+        put_str(&mut out, &full(&pi.store_path));
+        crate::nix_grpc_server::encode_unkeyed_valid_path_info(&mut out, &wire_info(&pi)).unwrap();
+        put_u64(&mut out, 0); // repair
+        put_u64(&mut out, 0); // dontCheckSigs
+        TestClient::put_framed(&mut out, &nar, 7);
+        client.send(&out).await;
+        assert_eq!(client.stderr().await, Ok(vec![]));
+
+        assert!(client.is_valid_path(&full(&pi.store_path)).await);
+        assert_eq!(client.nar_from_path(&full(&pi.store_path), pi.nar_size).await, nar);
+
+        // Tampered upload (wrong narHash) is rejected without desyncing the connection.
+        let bad = put_file_path(&src, "bad-1.0", 0x72, b"bad-content", vec![], None).await;
+        let bad_nar = render(&src, &bad).await;
+        let mut bad_info = wire_info(&bad);
+        bad_info.nar_hash_hex = "0".repeat(64);
+        let mut out = Vec::new();
+        put_u64(&mut out, opcode::ADD_TO_STORE_NAR);
+        put_str(&mut out, &full(&bad.store_path));
+        crate::nix_grpc_server::encode_unkeyed_valid_path_info(&mut out, &bad_info).unwrap();
+        put_u64(&mut out, 0);
+        put_u64(&mut out, 0);
+        TestClient::put_framed(&mut out, &bad_nar, 4096);
+        client.send(&out).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("NAR hash mismatch"), "{err}");
+        assert!(!client.is_valid_path(&full(&bad.store_path)).await);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_multiple_to_store_ingests_all_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = open_test_store(&tmp.path().join("src")).await;
+        let dst = open_test_store(&tmp.path().join("dst")).await;
+        let dep = put_file_path(&src, "mdep-1.0", 0x81, b"mdep", vec![], None).await;
+        let app = put_file_path(&src, "mapp-1.0", 0x82, b"mapp", vec![dep.store_path.clone()], None).await;
+
+        let mut payload = Vec::new();
+        put_u64(&mut payload, 2);
+        for pi in [&dep, &app] {
+            encode_valid_path_info(
+                &mut payload,
+                &WireValidPathInfo {
+                    path: full(&pi.store_path),
+                    info: wire_info(pi),
+                },
+            )
+            .unwrap();
+            payload.extend_from_slice(&render(&src, pi).await);
+        }
+
+        let handle = start_nix_daemon_server(dst, daemon_config(tmp.path()), None).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        let mut out = Vec::new();
+        put_u64(&mut out, opcode::ADD_MULTIPLE_TO_STORE);
+        put_u64(&mut out, 0);
+        put_u64(&mut out, 0);
+        TestClient::put_framed(&mut out, &payload, 100);
+        client.send(&out).await;
+        assert_eq!(client.stderr().await, Ok(vec![]));
+
+        let valid = client
+            .query_valid_paths(&[full(&dep.store_path), full(&app.store_path)], false)
+            .await;
+        assert_eq!(valid, vec![full(&dep.store_path), full(&app.store_path)]);
+
+        client.op_with_path(opcode::QUERY_PATH_INFO, &full(&app.store_path)).await.unwrap();
+        assert_eq!(client.u64().await, 1);
+        let info = read_unkeyed_valid_path_info(&mut client.r).await.unwrap();
+        assert_eq!(info.references, vec![full(&dep.store_path)]);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    struct StubHook;
+
+    #[async_trait::async_trait]
+    impl BuildDerivationHook for StubHook {
+        async fn build_derivation(
+            &self,
+            request: BuildDerivationHookRequest,
+        ) -> Result<BuildDerivationHookOutput, Status> {
+            assert_eq!(request.parsed_drv.builder, "/bin/sh");
+            assert_eq!(request.max_silent_time, 30);
+            assert_eq!(request.build_timeout, 60);
+            assert_eq!(request.protocol, u32::try_from(V137).unwrap());
+            let out_path = request.parsed_drv.outputs[0].path.clone();
+            Ok(BuildDerivationHookOutput {
+                phases: vec!["buildPhase".to_string()],
+                log_lines: vec![b"hello from stub".to_vec()],
+                result: WireBuildResult {
+                    status: 0,
+                    times_built: 1,
+                    start_time: 10,
+                    stop_time: 20,
+                    cpu_user_us: Some(5),
+                    built_outputs: BTreeMap::from([("out".to_string(), out_path)]),
+                    ..WireBuildResult::default()
+                },
+                outputs: Vec::new(),
+            })
+        }
+    }
+
+    fn put_test_drv(out: &mut Vec<u8>, drv_path: &str, out_path: &str) {
+        put_u64(out, opcode::BUILD_DERIVATION);
+        put_str(out, drv_path);
+        encode_basic_derivation(
+            out,
+            &WireBasicDerivation {
+                outputs: vec![WireBasicDerivationOutput {
+                    name: "out".to_string(),
+                    path: out_path.to_string(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                }],
+                input_srcs: vec![],
+                platform: "x86_64-linux".to_string(),
+                builder: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo hi > $out".to_string()],
+                env: BTreeMap::from([("out".to_string(), out_path.to_string())]),
+            },
+        )
+        .unwrap();
+        put_u64(out, 0); // bmNormal
+    }
+
+    #[tokio::test]
+    async fn build_derivation_streams_logs_and_build_result_via_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let drv = full(&make_store_path("hello-1.0.drv", 0x91));
+        let out_path = full(&make_store_path("hello-1.0", 0x92));
+
+        let hook: Arc<dyn BuildDerivationHook> = Arc::new(StubHook);
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), Some(hook)).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        client.set_options(&[("timeout", "60"), ("max-silent-time", "30")]).await;
+
+        let mut out = Vec::new();
+        put_test_drv(&mut out, &drv, &out_path);
+        client.send(&out).await;
+        let logs = client.stderr().await.unwrap();
+        assert_eq!(logs, vec!["Running phase: buildPhase\n".to_string(), "hello from stub\n".to_string()]);
+
+        // BuildResult @ 1.37
+        assert_eq!(client.u64().await, 0); // status Built
+        assert_eq!(client.string().await, "");
+        assert_eq!(client.u64().await, 1); // timesBuilt
+        assert_eq!(client.u64().await, 0); // isNonDeterministic
+        assert_eq!(client.u64().await, 10);
+        assert_eq!(client.u64().await, 20);
+        assert_eq!(client.u64().await, 1);
+        assert_eq!(client.u64().await, 5); // cpuUser
+        assert_eq!(client.u64().await, 0); // cpuSystem absent
+        assert_eq!(client.u64().await, 1);
+        let id = client.string().await;
+        assert!(id.ends_with("!out"), "{id}");
+        let json: serde_json::Value = serde_json::from_str(&client.string().await).unwrap();
+        assert_eq!(json["outPath"], out_path.as_str());
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_derivation_without_hook_returns_stderr_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        let mut out = Vec::new();
+        put_test_drv(
+            &mut out,
+            &full(&make_store_path("x-1.0.drv", 0x93)),
+            &full(&make_store_path("x-1.0", 0x94)),
+        );
+        client.send(&out).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("no BuildDerivationHook"), "{err}");
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_path_and_substitutable_queries_via_loopback_nix_cache_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = open_test_store(&tmp.path().join("src")).await;
+        let dst = open_test_store(&tmp.path().join("dst")).await;
+        let cached = put_file_path(&src, "cached-1.0", 0xA1, b"substitutable-content\n", vec![], None).await;
+        let unknown = make_store_path("unknown-1.0", 0xA2);
+        let expected_nar = render(&src, &cached).await;
+
+        let cache_config = crate::nix_cache_server::NixCacheServerConfig::for_store(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            &src,
+        );
+        let cache = crate::nix_cache_server::spawn_nix_cache_server(Arc::new(src), cache_config)
+            .await
+            .unwrap();
+
+        let config = NixDaemonServerConfig {
+            substituters: vec![cache.base_url()],
+            ..daemon_config(tmp.path())
+        };
+        let handle = start_nix_daemon_server(dst, config, None).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+
+        // QuerySubstitutablePaths
+        let mut out = Vec::new();
+        put_u64(&mut out, opcode::QUERY_SUBSTITUTABLE_PATHS);
+        put_strs(&mut out, &[full(&cached.store_path), full(&unknown)]);
+        client.send(&out).await;
+        client.stderr().await.unwrap();
+        assert_eq!(client.strings().await, vec![full(&cached.store_path)]);
+
+        // QuerySubstitutablePathInfos (StorePathCAMap at >= 1.22)
+        let mut out = Vec::new();
+        put_u64(&mut out, opcode::QUERY_SUBSTITUTABLE_PATH_INFOS);
+        put_u64(&mut out, 2);
+        for p in [full(&cached.store_path), full(&unknown)] {
+            put_str(&mut out, &p);
+            put_str(&mut out, "");
+        }
+        client.send(&out).await;
+        client.stderr().await.unwrap();
+        assert_eq!(client.u64().await, 1);
+        assert_eq!(client.string().await, full(&cached.store_path));
+        let _deriver = client.string().await;
+        assert!(client.strings().await.is_empty());
+        assert!(client.u64().await > 0);
+        assert_eq!(client.u64().await, cached.nar_size);
+
+        // QueryMissing
+        let mut out = Vec::new();
+        put_u64(&mut out, opcode::QUERY_MISSING);
+        put_strs(&mut out, &[full(&cached.store_path), full(&unknown)]);
+        client.send(&out).await;
+        client.stderr().await.unwrap();
+        assert!(client.strings().await.is_empty());
+        assert_eq!(client.strings().await, vec![full(&cached.store_path)]);
+        assert_eq!(client.strings().await, vec![full(&unknown)]);
+        assert!(client.u64().await > 0);
+        assert_eq!(client.u64().await, cached.nar_size);
+
+        // EnsurePath pulls through the HTTP substituter.
+        assert!(!client.is_valid_path(&full(&cached.store_path)).await);
+        client.op_with_path(opcode::ENSURE_PATH, &full(&cached.store_path)).await.unwrap();
+        assert_eq!(client.u64().await, 1);
+        assert!(client.is_valid_path(&full(&cached.store_path)).await);
+        assert_eq!(client.nar_from_path(&full(&cached.store_path), cached.nar_size).await, expected_nar);
+
+        // EnsurePath on an unknown path fails cleanly.
+        let err = client.op_with_path(opcode::ENSURE_PATH, &full(&unknown)).await.unwrap_err();
+        assert!(err.contains("could not be substituted"), "{err}");
+
+        handle.shutdown().await.unwrap();
+        cache.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_opcode_returns_error_and_listener_keeps_serving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let pi = put_file_path(&store, "alive-1.0", 0xB1, b"alive", vec![], None).await;
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
+
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        client.send_u64(9999).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("9999"), "{err}");
+        // Server closes the desynced connection.
+        let mut buf = [0u8; 1];
+        assert_eq!(client.r.read(&mut buf).await.unwrap(), 0);
+
+        let mut fresh = TestClient::connect(handle.socket_path(), V137).await;
+        assert!(fresh.is_valid_path(&full(&pi.store_path)).await);
+
+        // Bad magic is rejected without killing the listener.
+        let mut bad = UnixStream::connect(handle.socket_path()).await.unwrap();
+        bad.write_all(&0xdead_beef_u64.to_le_bytes()).await.unwrap();
+        assert_eq!(bad.read(&mut buf).await.unwrap(), 0);
+
+        let mut again = TestClient::connect(handle.socket_path(), V137).await;
+        assert!(again.is_valid_path(&full(&pi.store_path)).await);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn older_protocol_negotiation_omits_version_and_trust_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let pi = put_file_path(&store, "old-1.0", 0xC1, b"old", vec![], None).await;
+        let config = NixDaemonServerConfig {
+            trusted: false,
+            ..daemon_config(tmp.path())
+        };
+        let handle = start_nix_daemon_server(store, config, None).await.unwrap();
+
+        let mut c132 = TestClient::connect(handle.socket_path(), (1 << 8) | 32).await;
+        assert_eq!(c132.version, (1 << 8) | 32);
+        assert!(c132.daemon_version.is_none());
+        assert!(c132.trust.is_none());
+        assert!(c132.is_valid_path(&full(&pi.store_path)).await);
+
+        let c135 = TestClient::connect(handle.socket_path(), (1 << 8) | 35).await;
+        assert_eq!(c135.daemon_version.as_deref(), Some(DAEMON_VERSION));
+        assert_eq!(c135.trust, Some(2));
+
+        // Newer client (1.38) negotiates down to 1.37.
+        let c138 = TestClient::connect(handle.socket_path(), (1 << 8) | 38).await;
+        assert_eq!(c138.version, V137);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_removes_socket_and_stale_socket_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = daemon_config(tmp.path());
+        let socket = config.socket_path.clone();
+        // Stale socket left by a crashed daemon.
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
+
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let handle = start_nix_daemon_server(store, config, None).await.unwrap();
+        assert_eq!(handle.unix_url(), format!("unix://{}", socket.display()));
+        let _client = TestClient::connect(&socket, V137).await;
+        handle.shutdown().await.unwrap();
+        assert!(!socket.exists());
+
+        // Regular files are never clobbered.
+        std::fs::write(&socket, b"not a socket").unwrap();
+        let store = open_test_store(&tmp.path().join("store2")).await;
+        let err = start_nix_daemon_server(store, daemon_config(tmp.path()), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not a socket"), "{err}");
+    }
+}

@@ -366,3 +366,6 @@ pub use snix_store::path_info::PathInfo;
 pub use source_admission::StoreSource;
 pub use source_admission::StoreSourceAdmission;
 pub use source_admission::StoreSourceLease;
+
+pub mod lazy_store;
+pub mod nix_daemon_server;

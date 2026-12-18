@@ -44,12 +44,14 @@ use crate::generated_file_check;
 use crate::host_environment;
 use crate::iets_bridge;
 use crate::log_cmd;
+use crate::mantle_ux;
 use crate::mantlepkgs_cmd;
 use crate::native_toolchain_closure;
 use crate::nickel_export;
 use crate::nix_free_demo_cmd;
 #[cfg(target_os = "linux")]
 use crate::nix_gateway;
+use crate::nix_index_db;
 use crate::nixpkgs_adhoc;
 use crate::operator_contract;
 use crate::operator_diagnostics;
@@ -465,6 +467,64 @@ pub(crate) enum NixpkgsIndexCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub(crate) enum NixIndexCommand {
+    /// Locate nixpkgs attribute(s) providing an executable binary name (sub-5ms offline binary search)
+    Locate {
+        /// Target system triple (default: current host system, e.g. `x86_64-linux`)
+        #[arg(long)]
+        system: Option<String>,
+
+        /// Override canonical nix-index JSON path
+        #[arg(long)]
+        index: Option<PathBuf>,
+
+        /// Executable binary name to locate (e.g. `rg`, `dig`)
+        binary: String,
+    },
+
+    /// Build a local canonical nix-index database by scanning store directories and catalogs
+    Build {
+        /// Store directory to scan for `*/bin/*` executables (repeatable; defaults to `/nix/store` and user-store)
+        #[arg(long = "store-dir")]
+        store_dir: Vec<PathBuf>,
+
+        /// Structured package catalog or existing nix-index file to seed (repeatable)
+        #[arg(long = "catalog")]
+        catalog: Vec<PathBuf>,
+
+        /// Override output canonical nix-index JSON path
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Target system triple when deriving the default output path
+        #[arg(long)]
+        system: Option<String>,
+    },
+
+    /// Download and install an upstream `nix-index-database` archive or index into the local cache
+    Sync {
+        /// Optional source URL (`https://...`, `file://...`, or local path; defaults to nix-index-database release)
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Override output canonical nix-index JSON path
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Target system triple (default: current host system, e.g. `x86_64-linux`)
+        #[arg(long)]
+        system: Option<String>,
+    },
+
+    /// Emit a `command-not-found` shell hook (`bash`, `zsh`, or `fish`) backed by `mantle nix-index locate`
+    Hook {
+        /// Target shell (`bash`, `zsh`, or `fish`)
+        #[arg(value_name = "SHELL")]
+        shell: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub(crate) enum DirenvCommand {
     /// Fast-path content-addressed shell environment export (sub-5ms warm cache hit, zero `.direnv/` clutter)
     Export {
@@ -545,6 +605,10 @@ pub(crate) enum Command {
         #[arg(long)]
         fix: bool,
 
+        /// Automatically rewrite FOD hash mismatches in the .ncl source and retry the build (up to 3 passes)
+        #[arg(long)]
+        fix_hashes: bool,
+
         /// Show planned per-root actions without building or mutating local store state
         #[arg(long)]
         plan: bool,
@@ -553,7 +617,7 @@ pub(crate) enum Command {
         #[arg(
             long,
             conflicts_with_all = [
-                "fix", "plan", "offline_source_preflight", "offline_source_manifest", "offline_source_manifest_blake3", "interchange_dir",
+                "fix", "fix_hashes", "plan", "offline_source_preflight", "offline_source_manifest", "offline_source_manifest_blake3", "interchange_dir",
                 "causal_trace", "evaluation_stream", "impure", "builder",
                 "ticket_fd", "builder_program", "builder_args", "trusted_builder_keys",
                 "remote_delta", "remote_observability_config",
@@ -571,7 +635,7 @@ pub(crate) enum Command {
 
         /// Signed store catalog of all lock-driven child fixed-output sources
         #[arg(long, requires = "offline_source_manifest_blake3",
-              conflicts_with_all = ["fix", "plan", "watch", "builder", "impure", "trust_unsigned", "evaluation_stream"])]
+              conflicts_with_all = ["fix", "fix_hashes", "plan", "watch", "builder", "impure", "trust_unsigned", "evaluation_stream"])]
         offline_source_manifest: Option<PathBuf>,
 
         /// Out-of-band BLAKE3 of the signed, complete child-source catalog
@@ -583,11 +647,11 @@ pub(crate) enum Command {
         interchange_dir: Option<PathBuf>,
 
         /// Write an opt-in causal scheduler diagnostic under the state directory logs
-        #[arg(long, conflicts_with_all = ["fix", "plan", "builder", "evaluation_stream"])]
+        #[arg(long, conflicts_with_all = ["fix", "fix_hashes", "plan", "builder", "evaluation_stream"])]
         causal_trace: bool,
 
         /// Emit the bounded mantle-evaluation-stream-v1 NDJSON contract on stdout
-        #[arg(long, conflicts_with_all = ["fix", "plan", "builder"])]
+        #[arg(long, conflicts_with_all = ["fix", "fix_hashes", "plan", "builder"])]
         evaluation_stream: bool,
 
         /// Explicit execution-only compiler cache/socket policy JSON (local, non-proof builds only)
@@ -700,7 +764,7 @@ pub(crate) enum Command {
             conflicts_with_all = [
                 "builder", "watch", "impure", "strict_hermetic",
                 "evaluation_stream", "compile_driver_runtime", "rust_wait_diagnostics",
-                "offline_source_preflight", "fix",
+                "offline_source_preflight", "fix", "fix_hashes",
             ]
         )]
         builder_pool: Option<String>,
@@ -1643,6 +1707,29 @@ pub(crate) enum Command {
     NixpkgsIndex {
         #[command(subcommand)]
         command: NixpkgsIndexCommand,
+    },
+
+    /// Offline binary-to-nixpkgs attribute index (`locate`, `build`, `sync`, `hook`)
+    #[command(name = "nix-index")]
+    NixIndex {
+        #[command(subcommand)]
+        command: NixIndexCommand,
+    },
+
+    /// Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix `crunch.ncl`
+    #[command(name = "migrate-flake")]
+    MigrateFlake {
+        /// Output Nickel file path (default: `crunch.ncl` in the current directory)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Optional devShell selector name (e.g. `default` or `.#dev`)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Overwrite an existing output file
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -3603,6 +3690,68 @@ pub enum StoreAction {
         /// Optional directory containing derivation build logs
         #[arg(long)]
         build_logs_dir: Option<PathBuf>,
+
+        /// Print socket-activated `systemd --user` unit files (`mantle-grpc-store.socket` + `.service`) and exit
+        #[arg(long)]
+        emit_systemd_user: bool,
+    },
+    /// Serve the authentic Nix worker-protocol (`nix-daemon`) Unix-domain socket backed by Mantle
+    ServeNixDaemon {
+        /// Unix-domain socket path to bind (default: `$XDG_RUNTIME_DIR/mantle-nix-daemon.sock`)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Optional local host store directory (e.g. `/nix/store`) for read-through fallback
+        #[arg(long)]
+        host_store: Option<PathBuf>,
+
+        /// Binary cache substituter URLs (repeatable)
+        #[arg(long = "substituter")]
+        substituters: Vec<String>,
+
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification (repeatable)
+        #[arg(long = "trusted-public-key")]
+        trusted_public_keys: Vec<String>,
+
+        /// Advertise connecting clients as trusted (`1`) rather than untrusted (`2`)
+        #[arg(long)]
+        trusted: bool,
+
+        /// Optional directory containing derivation build logs
+        #[arg(long)]
+        build_logs_dir: Option<PathBuf>,
+    },
+    /// Hydrate transitive closure metadata (`.narinfo` + `.ls` only, zero `.nar` downloads) for lazy store mounting
+    LazyHydrate {
+        /// Binary cache substituter URLs (repeatable; defaults to `https://cache.nixos.org`)
+        #[arg(long = "substituter")]
+        substituters: Vec<String>,
+
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for `.narinfo` signature verification (repeatable)
+        #[arg(long = "trusted-public-key")]
+        trusted_public_keys: Vec<String>,
+
+        /// Render a lazy-mount plan targeting this mountpoint directory
+        #[arg(long)]
+        mount_plan: Option<PathBuf>,
+
+        /// Root store paths (`<store-dir>/<hash>-<name>` or `<hash>-<name>`) to hydrate
+        #[arg(required = true)]
+        store_paths: Vec<String>,
+    },
+    /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
+    PublishUserStore {
+        /// Target directory for `nix-cache-info`, `.narinfo`, `nar/*.nar.zst`, and `.ls`
+        #[arg(long)]
+        cache_dir: PathBuf,
+
+        /// Optional Nix-format Ed25519 signing key file (`<name>:<base64>`)
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+
+        /// Logical store paths (`<store-prefix>/<hash>-<name>`) to publish
+        #[arg(required = true)]
+        paths: Vec<String>,
     },
     /// Export, import, or list a Mantle-native single-file store archive
     Archive {
@@ -4430,6 +4579,8 @@ fn enforce_portable_command_admission(
         | Command::Compat { .. }
         | Command::Direnv { .. }
         | Command::NixpkgsIndex { .. }
+        | Command::NixIndex { .. }
+        | Command::MigrateFlake { .. }
     ) {
         return Ok(());
     }
@@ -4527,6 +4678,8 @@ fn command_root(command: &Command) -> &'static str {
         Command::Compat { .. } => "compat",
         Command::Direnv { .. } => "direnv",
         Command::NixpkgsIndex { .. } => "nixpkgs-index",
+        Command::NixIndex { .. } => "nix-index",
+        Command::MigrateFlake { .. } => "migrate-flake",
     }
 }
 
@@ -4590,7 +4743,11 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         Command::EvaluatorWorker | Command::EvaluatorWorkerFixture { .. } => CommandFamily::Evaluation,
         Command::RemoteSecretWorker { .. } => CommandFamily::RemoteExecution,
         Command::BootstrapPin { .. } => CommandFamily::Bootstrap,
-        Command::Compat { .. } | Command::Direnv { .. } | Command::NixpkgsIndex { .. } => CommandFamily::Realization,
+        Command::Compat { .. }
+        | Command::Direnv { .. }
+        | Command::NixpkgsIndex { .. }
+        | Command::NixIndex { .. }
+        | Command::MigrateFlake { .. } => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
     };
@@ -4706,6 +4863,8 @@ fn command_label(command: &Command) -> &'static str {
         Command::Compat { .. } => "compat",
         Command::Direnv { .. } => "direnv",
         Command::NixpkgsIndex { .. } => "nixpkgs-index",
+        Command::NixIndex { .. } => "nix-index",
+        Command::MigrateFlake { .. } => "migrate-flake",
     }
 }
 
@@ -4977,6 +5136,9 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::Pull { .. } => "store.pull",
         StoreAction::ServeNixCache { .. } => "store.serve-nix-cache",
         StoreAction::ServeGrpc { .. } => "store.serve-grpc",
+        StoreAction::ServeNixDaemon { .. } => "store.serve-nix-daemon",
+        StoreAction::LazyHydrate { .. } => "store.lazy-hydrate",
+        StoreAction::PublishUserStore { .. } => "store.publish-user-store",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
         StoreAction::Delta { action } => store_delta_command_label(action),
@@ -5516,6 +5678,10 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Compat { command } => run_compat_command(ctx, command),
         Command::Direnv { command } => run_direnv_command(args, command),
         Command::NixpkgsIndex { command } => run_nixpkgs_index_command(ctx, command),
+        Command::NixIndex { command } => run_nix_index_command(ctx, command),
+        Command::MigrateFlake { output, name, force } => {
+            run_migrate_flake_command(ctx, output.as_deref(), name.as_deref(), *force)
+        }
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
 }
@@ -6175,6 +6341,7 @@ struct BuildCommandInput<'a> {
     file: Option<&'a Path>,
     import_paths: &'a [PathBuf],
     fix: bool,
+    fix_hashes: bool,
     plan: bool,
     watch: bool,
     incremental: bool,
@@ -6340,6 +6507,7 @@ fn build_command_input<'a>(ctx: &'a RunContext, command: &'a Command) -> Result<
         file,
         import_paths,
         fix,
+        fix_hashes,
         plan,
         watch,
         incremental,
@@ -6366,6 +6534,7 @@ fn build_command_input<'a>(ctx: &'a RunContext, command: &'a Command) -> Result<
         file: file.as_deref(),
         import_paths,
         fix: *fix,
+        fix_hashes: *fix_hashes,
         plan: *plan,
         watch: *watch,
         incremental: *incremental,
@@ -6424,6 +6593,7 @@ struct PreparedBuildCommand<'a> {
     target: project_build::BuildTarget,
     import_path_args: &'a [PathBuf],
     fix: bool,
+    fix_hashes: bool,
     watch: bool,
     incremental: bool,
     plan: bool,
@@ -6473,8 +6643,11 @@ fn validate_watch_build_input(input: &BuildCommandInput<'_>) -> Result<(), RunEr
     if input.hermeticity.impure {
         return Err(RunError::Build("--watch cannot use --impure host execution".to_string()));
     }
-    let is_watch_mode_disallowed =
-        input.fix || input.plan || input.offline_source_preflight || input.interchange_dir.is_some();
+    let is_watch_mode_disallowed = input.fix
+        || input.fix_hashes
+        || input.plan
+        || input.offline_source_preflight
+        || input.interchange_dir.is_some();
     if is_watch_mode_disallowed || input.causal_trace || input.output_mode != BuildOutputMode::Human {
         return Err(RunError::Build("--watch supports only human, local file builds without --fix, --plan, source preflight, interchange, or causal trace".to_string()));
     }
@@ -6662,6 +6835,7 @@ fn validate_offline_vendor_build_input(ctx: &RunContext, input: &BuildCommandInp
         || input.trusted_public_keys.is_empty()
         || !ctx.base_state_dirs.is_empty()
         || input.fix
+        || input.fix_hashes
         || input.plan
         || input.watch
         || input.remote_builder.is_some()
@@ -6709,10 +6883,12 @@ fn prepare_remote_build_selection_for_command(
     if let Some(selection) = remote_selection.as_mut() {
         selection.resource_requirements = requirements;
     }
-    if remote_selection.is_some() && input.fix {
-        return Err(RunError::Internal("remote build dispatch does not support --fix yet".to_string()));
+    if remote_selection.is_some() && (input.fix || input.fix_hashes) {
+        return Err(RunError::Internal(
+            "remote build dispatch does not support --fix or --fix-hashes yet".to_string(),
+        ));
     }
-    debug_assert!(remote_selection.is_none() || !input.fix);
+    debug_assert!(remote_selection.is_none() || (!input.fix && !input.fix_hashes));
     Ok((remote_plan_facts, remote_selection))
 }
 
@@ -6745,6 +6921,7 @@ fn prepare_build_command<'a>(
         target: project_build::parse_build_target(input.file),
         import_path_args: input.import_paths,
         fix: input.fix,
+        fix_hashes: input.fix_hashes,
         watch: input.watch,
         incremental: input.incremental,
         plan: input.plan,
@@ -6831,6 +7008,7 @@ fn run_file_build_target(prepared: &PreparedBuildCommand<'_>, path: &Path) -> Re
     if prepared.p2p_offload != p2p_pool_offload::P2pOffloadMode::Never
         && !prepared.watch
         && !prepared.fix
+        && !prepared.fix_hashes
         && prepared.pool_executor_factory.is_none()
         && let Some(report) = p2p_pool_offload::try_p2p_pool_offload(
             prepared.p2p_offload,
@@ -6914,8 +7092,9 @@ fn run_local_file_build(
         source_fetch_plan.map(|plan| plan.overrides.clone()).unwrap_or_default(),
         signed_offline_vendor_overrides(prepared)?,
     )?;
-    if !source_overrides.is_empty() {
-        return build_cmd::cmd_build_with_source_fetch_overrides(
+    let fix_hashes_source = prepared.fix_hashes.then_some(path);
+    if !source_overrides.is_empty() || fix_hashes_source.is_some() {
+        return build_cmd::cmd_build_with_source_fetch_overrides_and_fix_hashes(
             path,
             import_entries,
             &prepared.ctx.store,
@@ -6925,6 +7104,7 @@ fn run_local_file_build(
             prepared.ctx.store_backend,
             prepared.ctx.verbose,
             prepared.fix,
+            fix_hashes_source,
             prepared.max_jobs,
             &prepared.substituter_urls,
             prepared.signing_key,
@@ -7031,6 +7211,7 @@ fn run_project_build_target(prepared: &PreparedBuildCommand<'_>) -> Result<(), R
         prepared,
         source_fetch_overrides: source_overrides,
         root_registration,
+        fix_hashes_source: prepared.fix_hashes.then_some(resolved.root_file.as_path()),
     })
 }
 
@@ -10769,6 +10950,124 @@ fn run_nixpkgs_index_command(ctx: &RunContext, command: &NixpkgsIndexCommand) ->
     }
 }
 
+fn run_nix_index_command(ctx: &RunContext, command: &NixIndexCommand) -> Result<(), RunError> {
+    match command {
+        NixIndexCommand::Locate { system, index, binary } => {
+            let effective_system = system.clone().unwrap_or_else(shell_cmd::current_host_system);
+            let matches = nix_index_db::lookup_binary_in_nix_index(binary, &effective_system, index.as_deref())?;
+            if ctx.json {
+                let json = serde_json::to_string_pretty(&matches)
+                    .map_err(|err| RunError::Internal(format!("serializing nix-index locate matches: {err}")))?;
+                println!("{json}");
+            } else {
+                print!("{}", nix_index_db::render_locate_output(&matches));
+            }
+            Ok(())
+        }
+        NixIndexCommand::Build {
+            store_dir,
+            catalog,
+            output,
+            system,
+        } => {
+            let effective_system = system.clone().unwrap_or_else(shell_cmd::current_host_system);
+            let out_path = output
+                .clone()
+                .or_else(|| nix_index_db::default_nix_index_path(&effective_system))
+                .ok_or_else(|| {
+                    RunError::Internal(
+                        "cannot determine default nix-index output path: set HOME/XDG_CACHE_HOME or pass --output"
+                            .to_string(),
+                    )
+                })?;
+            let store_dirs = if store_dir.is_empty() {
+                vec![PathBuf::from("/nix/store"), nixpkgs_adhoc::default_user_store_dir()]
+            } else {
+                store_dir.clone()
+            };
+            let count = nix_index_db::build_local_nix_index(&store_dirs, catalog, &out_path)?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "output": out_path,
+                    "system": effective_system,
+                    "entries": count,
+                });
+                let json = serde_json::to_string_pretty(&payload)
+                    .map_err(|err| RunError::Internal(format!("serializing nix-index build report: {err}")))?;
+                println!("{json}");
+            } else {
+                println!("built nix-index {} ({count} entries)", out_path.display());
+            }
+            Ok(())
+        }
+        NixIndexCommand::Sync { url, output, system } => {
+            let effective_system = system.clone().unwrap_or_else(shell_cmd::current_host_system);
+            let out_path = output
+                .clone()
+                .or_else(|| nix_index_db::default_nix_index_path(&effective_system))
+                .ok_or_else(|| {
+                    RunError::Internal(
+                        "cannot determine default nix-index output path: set HOME/XDG_CACHE_HOME or pass --output"
+                            .to_string(),
+                    )
+                })?;
+            let installed = nix_index_db::sync_upstream_nix_index_db(&effective_system, url.as_deref(), &out_path)?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "output": installed,
+                    "system": effective_system,
+                    "url": url.clone().unwrap_or_else(|| nix_index_db::default_upstream_nix_index_url(&effective_system)),
+                });
+                let json = serde_json::to_string_pretty(&payload)
+                    .map_err(|err| RunError::Internal(format!("serializing nix-index sync report: {err}")))?;
+                println!("{json}");
+            } else {
+                println!("synced nix-index database to {}", installed.display());
+            }
+            Ok(())
+        }
+        NixIndexCommand::Hook { shell } => {
+            let rendered = nix_index_db::render_command_not_found_hook(shell)?;
+            print!("{rendered}");
+            Ok(())
+        }
+    }
+}
+
+fn run_migrate_flake_command(
+    ctx: &RunContext,
+    output: Option<&Path>,
+    name: Option<&str>,
+    force: bool,
+) -> Result<(), RunError> {
+    let cwd = current_dir_or_error()?;
+    let lock = shell_cmd::resolve_project_devshell_lock_for_migration(&cwd, name, ctx.verbose)?;
+    let out_path = output.unwrap_or_else(|| Path::new("crunch.ncl"));
+    let written = mantle_ux::migrate_devshell_to_crunch_ncl(&cwd, &lock, out_path, force)?;
+    if ctx.json {
+        let payload = serde_json::json!({
+            "output": written,
+            "devshell": lock.name,
+            "system": lock.system,
+            "store_paths": lock.store_paths.len(),
+            "env_vars": lock.sidecar.env.len(),
+            "path_entries": lock.sidecar.path_entries.len(),
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing migrate-flake report: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "migrated devShell '{}' ({} store path(s), {} env var(s)) to {}",
+            lock.name,
+            lock.store_paths.len(),
+            lock.sidecar.env.len(),
+            written.display(),
+        );
+    }
+    Ok(())
+}
+
 fn run_compat_command(ctx: &RunContext, command: &CompatCommand) -> Result<(), RunError> {
     match command {
         CompatCommand::Devenv { args } => {
@@ -12101,6 +12400,7 @@ struct InlineBuildRequest<'a> {
     prepared: &'a PreparedBuildCommand<'a>,
     source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
     root_registration: crunch_store::RootRegistration,
+    fix_hashes_source: Option<&'a Path>,
 }
 
 /// Build from an inline Nickel expression string (for project selectors).
@@ -12109,7 +12409,7 @@ fn build_from_expr(request: InlineBuildRequest<'_>) -> Result<(), RunError> {
     debug_assert!(request.prepared.max_jobs > 0, "max_jobs must be positive");
     debug_assert!(request.prepared.ctx.store_prefix.starts_with('/'), "store prefix must be absolute");
     let root = expression_scratch::InlineRoot::stage(request.expr)?;
-    build_cmd::cmd_build_with_source_fetch_overrides(
+    build_cmd::cmd_build_with_source_fetch_overrides_and_fix_hashes(
         root.path(),
         request.import_entries,
         &request.prepared.ctx.store,
@@ -12119,6 +12419,7 @@ fn build_from_expr(request: InlineBuildRequest<'_>) -> Result<(), RunError> {
         request.prepared.ctx.store_backend,
         request.prepared.ctx.verbose,
         request.prepared.fix,
+        request.fix_hashes_source,
         request.prepared.max_jobs,
         &request.prepared.substituter_urls,
         request.prepared.signing_key,
@@ -15881,6 +16182,7 @@ mod eval_cache_cli_tests {
                         trusted_public_keys,
                         trusted,
                         build_logs_dir,
+                        emit_systemd_user,
                     },
             } => {
                 assert_eq!(bind, "127.0.0.1:50051".parse::<SocketAddr>().unwrap());
@@ -15889,6 +16191,7 @@ mod eval_cache_cli_tests {
                 assert!(trusted_public_keys.is_empty());
                 assert!(!trusted);
                 assert_eq!(build_logs_dir, None);
+                assert!(!emit_systemd_user);
             }
             other => panic!("expected StoreAction::ServeGrpc, got {other:?}"),
         }
@@ -15910,6 +16213,7 @@ mod eval_cache_cli_tests {
             "--trusted",
             "--build-logs-dir",
             "/var/log/nix/drvs",
+            "--emit-systemd-user",
         ])
         .expect("store serve-grpc with all flags must parse");
         match full_grpc.command {
@@ -15922,6 +16226,7 @@ mod eval_cache_cli_tests {
                         trusted_public_keys,
                         trusted,
                         build_logs_dir,
+                        emit_systemd_user,
                     },
             } => {
                 assert_eq!(bind, "0.0.0.0:50052".parse::<SocketAddr>().unwrap());
@@ -15939,6 +16244,7 @@ mod eval_cache_cli_tests {
                 );
                 assert!(trusted);
                 assert_eq!(build_logs_dir, Some(PathBuf::from("/var/log/nix/drvs")));
+                assert!(emit_systemd_user);
             }
             other => panic!("expected StoreAction::ServeGrpc, got {other:?}"),
         }
@@ -16085,5 +16391,288 @@ mod eval_cache_cli_tests {
             }
             other => panic!("expected NixpkgsIndexCommand::Sync, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn store_serve_nix_daemon_parses_defaults_and_flags() {
+        let default_daemon = parse_eval_args(&["mantle", "store", "serve-nix-daemon"])
+            .expect("store serve-nix-daemon defaults must parse");
+        match default_daemon.command {
+            Command::Store {
+                action:
+                    StoreAction::ServeNixDaemon {
+                        socket,
+                        host_store,
+                        substituters,
+                        trusted_public_keys,
+                        trusted,
+                        build_logs_dir,
+                    },
+            } => {
+                assert_eq!(socket, None);
+                assert_eq!(host_store, None);
+                assert!(substituters.is_empty());
+                assert!(trusted_public_keys.is_empty());
+                assert!(!trusted);
+                assert_eq!(build_logs_dir, None);
+            }
+            other => panic!("expected StoreAction::ServeNixDaemon, got {other:?}"),
+        }
+
+        let full_daemon = parse_eval_args(&[
+            "mantle",
+            "store",
+            "serve-nix-daemon",
+            "--socket",
+            "/run/user/1000/mantle-nix-daemon.sock",
+            "--host-store",
+            "/nix/store",
+            "--substituter",
+            "https://cache.nixos.org",
+            "--trusted-public-key",
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+            "--trusted",
+            "--build-logs-dir",
+            "/tmp/nix-logs",
+        ])
+        .expect("store serve-nix-daemon with flags must parse");
+        match full_daemon.command {
+            Command::Store {
+                action:
+                    StoreAction::ServeNixDaemon {
+                        socket,
+                        host_store,
+                        substituters,
+                        trusted_public_keys,
+                        trusted,
+                        build_logs_dir,
+                    },
+            } => {
+                assert_eq!(socket, Some(PathBuf::from("/run/user/1000/mantle-nix-daemon.sock")));
+                assert_eq!(host_store, Some(PathBuf::from("/nix/store")));
+                assert_eq!(substituters, vec!["https://cache.nixos.org".to_string()]);
+                assert_eq!(
+                    trusted_public_keys,
+                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
+                );
+                assert!(trusted);
+                assert_eq!(build_logs_dir, Some(PathBuf::from("/tmp/nix-logs")));
+            }
+            other => panic!("expected StoreAction::ServeNixDaemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn store_lazy_hydrate_and_publish_user_store_parse_flags() {
+        let lazy = parse_eval_args(&[
+            "mantle",
+            "store",
+            "lazy-hydrate",
+            "--substituter",
+            "https://cache.nixos.org",
+            "--trusted-public-key",
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+            "--mount-plan",
+            "/tmp/lazy-store",
+            "--json",
+            "/nix/store/00000000000000000000000000000000-hello",
+            "/nix/store/11111111111111111111111111111111-world",
+        ])
+        .expect("store lazy-hydrate must parse");
+        assert!(lazy.json);
+        match lazy.command {
+            Command::Store {
+                action:
+                    StoreAction::LazyHydrate {
+                        substituters,
+                        trusted_public_keys,
+                        mount_plan,
+                        store_paths,
+                    },
+            } => {
+                assert_eq!(substituters, vec!["https://cache.nixos.org".to_string()]);
+                assert_eq!(
+                    trusted_public_keys,
+                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
+                );
+                assert_eq!(mount_plan, Some(PathBuf::from("/tmp/lazy-store")));
+                assert_eq!(
+                    store_paths,
+                    vec![
+                        "/nix/store/00000000000000000000000000000000-hello".to_string(),
+                        "/nix/store/11111111111111111111111111111111-world".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected StoreAction::LazyHydrate, got {other:?}"),
+        }
+
+        let publish = parse_eval_args(&[
+            "mantle",
+            "store",
+            "publish-user-store",
+            "--cache-dir",
+            "/tmp/lan-cache",
+            "--signing-key",
+            "/tmp/cache.sec",
+            "/nix/store/00000000000000000000000000000000-hello",
+        ])
+        .expect("store publish-user-store must parse");
+        match publish.command {
+            Command::Store {
+                action:
+                    StoreAction::PublishUserStore {
+                        cache_dir,
+                        signing_key,
+                        paths,
+                    },
+            } => {
+                assert_eq!(cache_dir, PathBuf::from("/tmp/lan-cache"));
+                assert_eq!(signing_key, Some(PathBuf::from("/tmp/cache.sec")));
+                assert_eq!(paths, vec!["/nix/store/00000000000000000000000000000000-hello".to_string()]);
+            }
+            other => panic!("expected StoreAction::PublishUserStore, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nix_index_subcommands_parse_locate_build_sync_and_hook() {
+        let locate = parse_eval_args(&["mantle", "nix-index", "locate", "--json", "--", "rg"])
+            .expect("nix-index locate must parse");
+        assert!(locate.json);
+        match locate.command {
+            Command::NixIndex {
+                command: NixIndexCommand::Locate { system, index, binary },
+            } => {
+                assert_eq!(system, None);
+                assert_eq!(index, None);
+                assert_eq!(binary, "rg");
+            }
+            other => panic!("expected NixIndexCommand::Locate, got {other:?}"),
+        }
+
+        let build = parse_eval_args(&[
+            "mantle",
+            "nix-index",
+            "build",
+            "--store-dir",
+            "/nix/store",
+            "--store-dir",
+            "/tmp/user-store",
+            "--catalog",
+            "/etc/onixos/packages.json",
+            "--output",
+            "/tmp/nix-index.json",
+        ])
+        .expect("nix-index build must parse");
+        match build.command {
+            Command::NixIndex {
+                command:
+                    NixIndexCommand::Build {
+                        store_dir,
+                        catalog,
+                        output,
+                        system,
+                    },
+            } => {
+                assert_eq!(store_dir, vec![PathBuf::from("/nix/store"), PathBuf::from("/tmp/user-store")]);
+                assert_eq!(catalog, vec![PathBuf::from("/etc/onixos/packages.json")]);
+                assert_eq!(output, Some(PathBuf::from("/tmp/nix-index.json")));
+                assert_eq!(system, None);
+            }
+            other => panic!("expected NixIndexCommand::Build, got {other:?}"),
+        }
+
+        let sync = parse_eval_args(&[
+            "mantle",
+            "nix-index",
+            "sync",
+            "--url",
+            "file:///tmp/index-x86_64-linux",
+            "--output",
+            "/tmp/synced.json",
+        ])
+        .expect("nix-index sync must parse");
+        match sync.command {
+            Command::NixIndex {
+                command: NixIndexCommand::Sync { url, output, system },
+            } => {
+                assert_eq!(url.as_deref(), Some("file:///tmp/index-x86_64-linux"));
+                assert_eq!(output, Some(PathBuf::from("/tmp/synced.json")));
+                assert_eq!(system, None);
+            }
+            other => panic!("expected NixIndexCommand::Sync, got {other:?}"),
+        }
+
+        for shell in ["bash", "zsh", "fish"] {
+            let hook = parse_eval_args(&["mantle", "nix-index", "hook", shell])
+                .expect("nix-index hook must parse");
+            match hook.command {
+                Command::NixIndex {
+                    command: NixIndexCommand::Hook { shell: parsed_shell },
+                } => assert_eq!(parsed_shell, shell),
+                other => panic!("expected NixIndexCommand::Hook, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn migrate_flake_and_build_fix_hashes_parse_cleanly() {
+        let migrate_default = parse_eval_args(&["mantle", "migrate-flake"])
+            .expect("migrate-flake defaults must parse");
+        match migrate_default.command {
+            Command::MigrateFlake { output, name, force } => {
+                assert_eq!(output, None);
+                assert_eq!(name, None);
+                assert!(!force);
+            }
+            other => panic!("expected Command::MigrateFlake, got {other:?}"),
+        }
+
+        let migrate_full = parse_eval_args(&[
+            "mantle",
+            "migrate-flake",
+            "--output",
+            "custom.ncl",
+            "--name",
+            "dev",
+            "--force",
+        ])
+        .expect("migrate-flake with flags must parse");
+        match migrate_full.command {
+            Command::MigrateFlake { output, name, force } => {
+                assert_eq!(output, Some(PathBuf::from("custom.ncl")));
+                assert_eq!(name.as_deref(), Some("dev"));
+                assert!(force);
+            }
+            other => panic!("expected Command::MigrateFlake, got {other:?}"),
+        }
+
+        let build_fix = parse_eval_args(&["mantle", "build", "pkg.ncl", "--fix-hashes"])
+            .expect("build --fix-hashes must parse");
+        match build_fix.command {
+            Command::Build {
+                file,
+                fix,
+                fix_hashes,
+                ..
+            } => {
+                assert_eq!(file, Some(PathBuf::from("pkg.ncl")));
+                assert!(!fix);
+                assert!(fix_hashes);
+            }
+            other => panic!("expected Command::Build, got {other:?}"),
+        }
+
+        assert!(
+            parse_eval_args(&["mantle", "build", "pkg.ncl", "--fix-hashes", "--watch"]).is_err(),
+            "build --fix-hashes must conflict with --watch"
+        );
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| Args::command().debug_assert())
+            .expect("spawn debug_assert thread")
+            .join()
+            .expect("Args::command().debug_assert() must pass without flag conflicts");
     }
 }

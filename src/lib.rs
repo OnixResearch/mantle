@@ -1829,3 +1829,7 @@ pub(crate) use cli::source_root_provider_store_name;
 pub(crate) use cli::standard_remote_transfer_policy;
 pub(crate) use cli::unix_time_now_s;
 pub use errors::RunError;
+
+pub mod mantle_ux;
+pub mod nix_grpc_builder;
+pub mod nix_index_db;

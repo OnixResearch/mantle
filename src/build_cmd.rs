@@ -195,6 +195,9 @@ pub fn cmd_build(
     )
 }
 
+/// Maximum number of `--fix-hashes` rewrite-and-retry passes per `mantle build`.
+pub(crate) const MAX_FIX_HASHES_RETRIES: usize = 3;
+
 // Stable CLI shell: source-fetch overrides extend the same compatibility boundary.
 #[allow(
     clippy::too_many_arguments,
@@ -212,6 +215,70 @@ pub fn cmd_build_with_source_fetch_overrides(
     backend: crunch_store::StoreBackend,
     verbose: bool,
     fix: bool,
+    max_jobs: u32,
+    substituter_urls: &[String],
+    signing_key_path: Option<&Path>,
+    trusted_public_keys: Option<&[nix_compat::narinfo::VerifyingKey]>,
+    trust_unsigned: bool,
+    hermeticity_mode: HermeticityMode,
+    output_mode: BuildOutputMode,
+    interchange_dir: Option<&Path>,
+    causal_trace: bool,
+    source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
+    base_state_dirs: Vec<PathBuf>,
+    root_registration: Option<crunch_store::RootRegistration>,
+    compile_driver_runtime: Option<crunch_build::compile_driver::CompileDriverRuntime>,
+    rust_wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
+    source_admission: Option<std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
+) -> Result<(), RunError> {
+    cmd_build_with_source_fetch_overrides_and_fix_hashes(
+        file,
+        import_paths,
+        output_dir,
+        state_dir,
+        logs_dir,
+        store_dir,
+        backend,
+        verbose,
+        fix,
+        None,
+        max_jobs,
+        substituter_urls,
+        signing_key_path,
+        trusted_public_keys,
+        trust_unsigned,
+        hermeticity_mode,
+        output_mode,
+        interchange_dir,
+        causal_trace,
+        source_fetch_overrides,
+        base_state_dirs,
+        root_registration,
+        compile_driver_runtime,
+        rust_wait_runtime,
+        source_admission,
+        pool_executor_factory,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    tigerstyle::ambiguous_params,
+    tigerstyle::too_many_parameters,
+    reason = "stable positional CLI adapter delegates immediately to the named BuildConfig boundary"
+)]
+pub(crate) fn cmd_build_with_source_fetch_overrides_and_fix_hashes(
+    file: &Path,
+    import_paths: &[OsString],
+    output_dir: &Path,
+    state_dir: &Path,
+    logs_dir: &Path,
+    store_dir: &str,
+    backend: crunch_store::StoreBackend,
+    verbose: bool,
+    fix: bool,
+    fix_hashes_source: Option<&Path>,
     max_jobs: u32,
     substituter_urls: &[String],
     signing_key_path: Option<&Path>,
@@ -294,8 +361,101 @@ pub fn cmd_build_with_source_fetch_overrides(
             prebuild_report.as_ref(),
         );
     }
+    if let Some(source_file) = fix_hashes_source {
+        let mut last_result = None;
+        for pass in 0..=MAX_FIX_HASHES_RETRIES {
+            let (result, prebuild_report) = run_build_with_prebuild_substitution(&config)?;
+            if result.failed.is_empty() || pass == MAX_FIX_HASHES_RETRIES {
+                last_result = Some((result, prebuild_report));
+                break;
+            }
+            let mismatches = collect_fod_hash_mismatches_for_fix_hashes(&result);
+            if mismatches.is_empty() {
+                last_result = Some((result, prebuild_report));
+                break;
+            }
+            let fix_report = crate::mantle_ux::apply_fod_hash_fixes(source_file, &mismatches)?;
+            if !fix_report.rewritten {
+                last_result = Some((result, prebuild_report));
+                break;
+            }
+            eprintln!(
+                "fix-hashes (pass {}/{}): rewrote {} hash(es) in {}; retrying build...",
+                pass + 1,
+                MAX_FIX_HASHES_RETRIES,
+                fix_report.edits.len(),
+                fix_report.source_file.display(),
+            );
+            for edit in &fix_report.edits {
+                eprintln!(
+                    "  {}:{}:{}: {} -> {}",
+                    fix_report.source_file.display(),
+                    edit.line,
+                    edit.column,
+                    edit.old,
+                    edit.new,
+                );
+            }
+        }
+        let (result, prebuild_report) = last_result.ok_or_else(|| {
+            RunError::Internal("fix-hashes retry loop completed without a build result".to_string())
+        })?;
+        return report_build_result_with_substitution(
+            &config,
+            &result,
+            fix,
+            output_mode,
+            logs_dir,
+            prebuild_report.as_ref(),
+        );
+    }
     let (result, prebuild_report) = run_build_with_prebuild_substitution(&config)?;
     report_build_result_with_substitution(&config, &result, fix, output_mode, logs_dir, prebuild_report.as_ref())
+}
+
+fn collect_fod_hash_mismatches_for_fix_hashes(result: &PipelineResult) -> Vec<crate::mantle_ux::FodHashMismatch> {
+    let mut mismatches: Vec<crate::mantle_ux::FodHashMismatch> = Vec::new();
+    let mut push_unique = |candidate: crate::mantle_ux::FodHashMismatch| {
+        if !mismatches
+            .iter()
+            .any(|existing| existing.specified == candidate.specified && existing.got == candidate.got)
+        {
+            mismatches.push(candidate);
+        }
+    };
+
+    for failed in &result.failed {
+        if let Some(m) = &failed.fod_mismatch {
+            push_unique(crate::mantle_ux::FodHashMismatch {
+                specified: m.expected_sri.clone(),
+                got: m.actual_sri.clone(),
+                drv_path: Some(failed.origin_drv_key.clone()),
+            });
+        }
+    }
+    for m in &result.fod_mismatches {
+        push_unique(crate::mantle_ux::FodHashMismatch {
+            specified: m.expected_sri.clone(),
+            got: m.actual_sri.clone(),
+            drv_path: None,
+        });
+    }
+
+    let mut combined_logs = String::new();
+    for failed in &result.failed {
+        combined_logs.push_str(&failed.error);
+        combined_logs.push('\n');
+        combined_logs.push_str(&failed.origin_error);
+        combined_logs.push('\n');
+        if let Some(log) = &failed.build_log {
+            combined_logs.push_str(log);
+            combined_logs.push('\n');
+        }
+    }
+    for parsed in crate::mantle_ux::parse_fod_hash_mismatches(&combined_logs) {
+        push_unique(parsed);
+    }
+    mismatches
 }
 
 /// The common local file build configuration. Watch and one-shot use the

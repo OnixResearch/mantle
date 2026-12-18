@@ -393,9 +393,24 @@ pub fn default_adhoc_resolve_options(store_prefix: &str, system: &str) -> AdhocR
 /// 1. Structured JSON index lookup (checking `store_prefix` and `user_store_dir`),
 /// 2. Live store directory scan across BOTH `store_prefix` and `user_store_dir`,
 /// 3. Live Hydra resolution (`hydra.nixos.org`) with atomic local index cache upsert.
+///
+/// When a spec names a *binary* rather than an attribute (e.g. `nixpkgs#rg`) and Tiers 1-2
+/// miss, the offline nix-index ([`crate::nix_index_db`], `MANTLE_NIX_INDEX_DB` or
+/// `${XDG_CACHE_HOME:-$HOME/.cache}/mantle/nix-index/<system>.json`) maps it to the
+/// providing attribute (`ripgrep`) and pins `binary = "rg"` before Tier 3 is attempted.
 pub fn resolve_adhoc_packages(
     specs: &[AdhocPkgRequest],
     opts: &AdhocResolveOptions,
+) -> Result<Vec<ResolvedAdhocPkg>, RunError> {
+    resolve_adhoc_packages_with_nix_index(specs, opts, None)
+}
+
+/// [`resolve_adhoc_packages`] with an explicit nix-index path (`None` uses the default
+/// `MANTLE_NIX_INDEX_DB` / XDG cache location plus built-in aliases).
+pub fn resolve_adhoc_packages_with_nix_index(
+    specs: &[AdhocPkgRequest],
+    opts: &AdhocResolveOptions,
+    nix_index_path: Option<&Path>,
 ) -> Result<Vec<ResolvedAdhocPkg>, RunError> {
     if opts.store_prefix.is_empty() || !opts.store_prefix.starts_with('/') {
         return Err(RunError::Internal(format!(
@@ -417,7 +432,43 @@ pub fn resolve_adhoc_packages(
     let mut store_scan_cache: Option<Vec<StoreScanEntry>> = None;
     let mut resolved = Vec::with_capacity(specs.len());
 
-    for spec in specs {
+    for original_spec in specs {
+        // Binary-name fallback via the offline nix-index (`rg` -> `ripgrep`).
+        let alias = nix_index_alias_for(
+            original_spec,
+            opts,
+            &index_entries,
+            &mut store_scan_cache,
+            nix_index_path,
+        );
+        let aliased_spec;
+        let spec = match alias {
+            Some(NixIndexAlias {
+                spec: alias_spec,
+                local_store_path: Some((logical_path, overlay)),
+            }) => {
+                resolved.push(ResolvedAdhocPkg {
+                    attr: alias_spec.attr,
+                    store_path: logical_path,
+                    main_program: None,
+                    binary: alias_spec.binary,
+                    tier: AdhocResolutionTier::LiveStoreScan,
+                    materialized: true,
+                    missing_store_paths: Vec::new(),
+                    needs_overlay: overlay.is_some(),
+                    overlay_store_dir: overlay,
+                });
+                continue;
+            }
+            Some(NixIndexAlias {
+                spec: alias_spec,
+                local_store_path: None,
+            }) => {
+                aliased_spec = alias_spec;
+                &aliased_spec
+            }
+            None => original_spec,
+        };
         // Tier 1: Structured index lookup.
         if let Some(indexed) = index_entries.get(&spec.attr) {
             let local_path = map_store_path_to_prefix(&indexed.store_path, store_prefix);
@@ -491,14 +542,7 @@ pub fn resolve_adhoc_packages(
         }
 
         // Tier 2: Live store directory scan across BOTH `store_prefix` AND `user_store_dir`.
-        let entries = match &store_scan_cache {
-            Some(cached) => cached,
-            None => {
-                let scanned = scan_store_entries_with_user_store(Path::new(store_prefix), &opts.user_store_dir);
-                store_scan_cache = Some(scanned);
-                store_scan_cache.as_deref().unwrap_or(&[])
-            }
-        };
+        let entries = store_scan_entries_cached(&mut store_scan_cache, store_prefix, &opts.user_store_dir);
 
         if let Some(best) = select_best_store_candidate(&spec.attr, entries) {
             let (logical_store_path, needs_overlay, overlay_store_dir) = if best.from_user_store {
@@ -730,6 +774,93 @@ pub fn collect_missing_store_paths(pkgs: &[ResolvedAdhocPkg]) -> Vec<String> {
     out
 }
 
+/// Upper bound for a dedicated store runtime to finish in-flight `redb` blocking work
+/// (WAL flush / final commit) during shutdown.
+const STORE_RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+const REDB_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
+const REDB_GOD_BYTE_OFFSET: usize = 9;
+const REDB_RECOVERY_REQUIRED_BIT: u8 = 0b10;
+const REDB_STATE_FILES: &[&str] = &["pathinfo.redb", "directories.redb"];
+
+/// Return the persistent `crunch_store` state directory backing an unprivileged user store
+/// (`<user_store_dir>/../.mantle-user-store-state/<blake3(store_prefix \0 user_store_dir)[..16]>`),
+/// matching the layout used by ad-hoc / devShell delta materialisation.
+pub fn user_store_state_dir(store_prefix: &str, user_store_dir: &Path) -> PathBuf {
+    let prefix = store_prefix.trim_end_matches('/');
+    let state_key = blake3::hash(format!("{prefix}\0{}", user_store_dir.display()).as_bytes())
+        .to_hex()
+        .to_string();
+    let parent = user_store_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/tmp"));
+    parent.join(".mantle-user-store-state").join(&state_key[..16])
+}
+
+/// True when `path` is a `redb` database whose header still carries the
+/// "recovery required" flag, i.e. the last writer did not shut it down cleanly and the next
+/// open will log `Database ... not shutdown cleanly. Repairing`.
+pub fn redb_needs_repair(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; REDB_GOD_BYTE_OFFSET + 1];
+    if file.read_exact(&mut header).is_err() || header[..REDB_MAGIC.len()] != REDB_MAGIC {
+        return false;
+    }
+    header[REDB_GOD_BYTE_OFFSET] & REDB_RECOVERY_REQUIRED_BIT != 0
+}
+
+/// List every `crunch_store` `redb` database under `state_dir` that was not shut down cleanly.
+pub fn redb_files_needing_repair(state_dir: &Path) -> Vec<PathBuf> {
+    REDB_STATE_FILES
+        .iter()
+        .map(|name| state_dir.join(name))
+        .filter(|path| redb_needs_repair(path))
+        .collect()
+}
+
+/// Open a [`StoreHandle`] for `config` on a dedicated OS thread + current-thread tokio
+/// runtime, run `op` with ownership of the handle, then tear everything down
+/// deterministically before returning:
+///
+/// 1. the handle is moved into `op`, so it (and every `redb::Database` it owns) is dropped
+///    as soon as `op`'s future completes, even on error;
+/// 2. the runtime is shut down with [`tokio::runtime::Runtime::shutdown_timeout`], which
+///    waits for in-flight `spawn_blocking` `redb` commits to finish;
+/// 3. the worker thread is joined, so no store state outlives this call (safe to `exec()`
+///    or `std::process::exit` immediately afterwards).
+///
+/// Works both from synchronous code and from inside an existing tokio runtime. `T` must
+/// not retain store services (`Arc<dyn PathInfoService>` etc.).
+pub fn run_with_store_handle_blocking<T, F, Fut>(config: crunch_store::StoreConfig, op: F) -> Result<T, RunError>
+where
+    T: Send + 'static,
+    F: FnOnce(StoreHandle) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, RunError>> + 'static,
+{
+    let worker = std::thread::Builder::new()
+        .name("mantle-store-handle".to_string())
+        .spawn(move || -> Result<T, RunError> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| RunError::Internal(format!("creating store runtime: {err}")))?;
+            let result = rt.block_on(async move {
+                let handle = StoreHandle::open(config)
+                    .await
+                    .map_err(|err| RunError::Internal(format!("opening store handle: {err}")))?;
+                op(handle).await
+            });
+            rt.shutdown_timeout(Duration::from_secs(STORE_RUNTIME_SHUTDOWN_TIMEOUT_SECS));
+            result
+        })
+        .map_err(|err| RunError::Internal(format!("spawning store runtime thread: {err}")))?;
+    worker
+        .join()
+        .map_err(|_| RunError::Internal("store runtime thread panicked".to_string()))?
+}
+
 /// Synchronously materialize all missing ad-hoc packages and their **missing transitive closures**
 /// from configured substituters (with Ed25519 signature verification), skipping any closure path
 /// that already exists on disk in `opts.store_prefix` OR `opts.user_store_dir`.
@@ -738,6 +869,11 @@ pub fn collect_missing_store_paths(pkgs: &[ResolvedAdhocPkg]) -> Vec<String> {
 /// When `opts.store_prefix` is read-only (e.g. `/nix/store` `0:30000 1775`), only the minimal
 /// missing delta is materialized into `opts.user_store_dir` and `used_user_store_overlay` is set
 /// to `true`.
+///
+/// The delta pull runs on a dedicated scoped OS thread whose tokio runtime and every
+/// `StoreHandle` / `redb::Database` it opens are fully dropped and joined before this function
+/// returns, so callers may `exec()` straight into the package without leaving the user-store
+/// `redb` state flagged "not shutdown cleanly".
 pub fn materialize_adhoc_packages_sync(
     pkgs: &mut [ResolvedAdhocPkg],
     opts: &AdhocResolveOptions,
@@ -788,7 +924,14 @@ pub fn materialize_adhoc_packages_sync(
         gc_root_dir: None,
         verbose: false,
     };
-    let outcome = pull_missing_store_paths_delta(&pull_req)?;
+    let outcome = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("mantle-adhoc-materialise".to_string())
+            .spawn_scoped(scope, || pull_missing_store_paths_delta(&pull_req))
+            .map_err(|err| RunError::Internal(format!("spawning ad-hoc materialisation thread: {err}")))?
+            .join()
+            .map_err(|_| RunError::Internal("ad-hoc materialisation thread panicked".to_string()))?
+    })?;
     if let Some(preflight_err) = outcome.preflight_error
         && outcome.pulled_paths.is_empty()
     {
@@ -1695,6 +1838,111 @@ fn split_valid_nix_store_basename(basename: &str) -> Option<&str> {
 
 fn is_nix_base32_byte(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
+}
+
+/// Return the `<name>` part of a valid `<32-char-nixbase32>-<name>` store basename.
+pub(crate) fn split_store_basename(basename: &str) -> Option<&str> {
+    split_valid_nix_store_basename(basename)
+}
+
+/// Load `(attr, store_path, main_program)` triples from a structured package catalog
+/// (simple mantle nixpkgs index or OnixOS `onixos-host-package-index-v1`) for `system`.
+pub(crate) fn load_catalog_attr_entries(
+    catalog: &Path,
+    system: &str,
+) -> Result<Vec<(String, String, Option<String>)>, RunError> {
+    Ok(load_merged_package_indexes(std::slice::from_ref(&catalog.to_path_buf()), system)?
+        .into_iter()
+        .map(|(attr, entry)| (attr, entry.store_path, entry.main_program))
+        .collect())
+}
+
+fn store_scan_entries_cached<'a>(
+    cache: &'a mut Option<Vec<StoreScanEntry>>,
+    store_prefix: &str,
+    user_store_dir: &Path,
+) -> &'a [StoreScanEntry] {
+    cache.get_or_insert_with(|| scan_store_entries_with_user_store(Path::new(store_prefix), user_store_dir))
+}
+
+/// Binary-name alias produced by the offline nix-index fallback.
+struct NixIndexAlias {
+    /// Rewritten request (`attr = "ripgrep"`, `binary = Some("rg")`).
+    spec: AdhocPkgRequest,
+    /// Already-materialized `(logical_store_path, overlay_store_dir)` from the index entry.
+    local_store_path: Option<(PathBuf, Option<PathBuf>)>,
+}
+
+/// Consult the offline nix-index when `spec.attr` misses Tier 1 and Tier 2 and looks like a
+/// binary name provided by a differently named attribute (`rg` -> `ripgrep`).
+fn nix_index_alias_for(
+    spec: &AdhocPkgRequest,
+    opts: &AdhocResolveOptions,
+    index_entries: &BTreeMap<String, IndexedPkgEntry>,
+    store_scan_cache: &mut Option<Vec<StoreScanEntry>>,
+    nix_index_path: Option<&Path>,
+) -> Option<NixIndexAlias> {
+    if index_entries.contains_key(&spec.attr) || validate_binary_name(&spec.attr).is_err() {
+        return None;
+    }
+    let store_prefix = opts.store_prefix.trim_end_matches('/');
+    let entries = store_scan_entries_cached(store_scan_cache, store_prefix, &opts.user_store_dir);
+    if select_best_store_candidate(&spec.attr, entries).is_some() {
+        return None;
+    }
+
+    let matches = crate::nix_index_db::lookup_binary_in_nix_index(&spec.attr, &opts.system, nix_index_path).ok()?;
+    let binary = spec.binary.clone().unwrap_or_else(|| spec.attr.clone());
+    let candidates: Vec<_> = matches
+        .into_iter()
+        .filter(|m| m.attr != spec.attr && validate_package_attr(&m.attr, &m.attr).is_ok())
+        .collect();
+
+    let local_for = |m: &crate::nix_index_db::NixIndexMatch| -> Option<(PathBuf, Option<PathBuf>)> {
+        let raw = m.store_path.as_deref()?;
+        let direct = PathBuf::from(raw);
+        let mapped = map_store_path_to_prefix(raw, store_prefix);
+        let in_user_store = store_path_in_user_store(&mapped, &opts.user_store_dir);
+        let has_binary = |root: &Path| is_executable_file(&root.join("bin").join(&binary));
+        if direct.starts_with(&opts.user_store_dir) && has_binary(&direct) {
+            let basename = direct.file_name()?;
+            return Some((PathBuf::from(store_prefix).join(basename), Some(opts.user_store_dir.clone())));
+        }
+        if has_binary(&mapped) {
+            return Some((mapped, None));
+        }
+        if has_binary(&direct) {
+            return Some((direct, None));
+        }
+        if let Some(user_path) = in_user_store
+            && has_binary(&user_path)
+        {
+            return Some((mapped, Some(opts.user_store_dir.clone())));
+        }
+        None
+    };
+
+    let mut best: Option<NixIndexAlias> = None;
+    for candidate in &candidates {
+        let local = local_for(candidate);
+        let known = local.is_some()
+            || index_entries.contains_key(&candidate.attr)
+            || select_best_store_candidate(&candidate.attr, entries).is_some();
+        let alias = NixIndexAlias {
+            spec: AdhocPkgRequest {
+                attr: candidate.attr.clone(),
+                binary: Some(binary.clone()),
+            },
+            local_store_path: local,
+        };
+        if known {
+            return Some(alias);
+        }
+        if best.is_none() {
+            best = Some(alias);
+        }
+    }
+    best
 }
 
 fn select_best_store_candidate<'a>(attr: &str, entries: &'a [StoreScanEntry]) -> Option<&'a StoreScanEntry> {
@@ -2907,6 +3155,30 @@ mod tests {
         assert_eq!(pkgs[0].overlay_store_dir.as_deref(), Some(user_store.as_path()));
         assert!(pkgs[0].missing_store_paths.is_empty());
 
+        // The user-store `redb` state must be closed cleanly before materialisation returns
+        // (zero `not shutdown cleanly. Repairing` warnings on the next open / exec).
+        let state_dir = user_store_state_dir(&store_prefix, &user_store);
+        assert!(state_dir.join("pathinfo.redb").is_file(), "{}", state_dir.display());
+        assert!(state_dir.join("directories.redb").is_file());
+        assert_eq!(redb_files_needing_repair(&state_dir), Vec::<PathBuf>::new());
+
+        // Reopening the state finds the materialized path info with no repair required.
+        let root_digest = *root_sp.digest();
+        let reopened = run_with_store_handle_blocking(
+            StoreConfig::new(StoreBackend::Snix, state_dir.clone(), user_store.clone(), store_prefix.clone()),
+            move |handle| async move {
+                Ok(handle
+                    .pathinfo_service()
+                    .get(root_digest)
+                    .await
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+                    .map(|pi| pi.store_path.to_string()))
+            },
+        )
+        .unwrap();
+        assert_eq!(reopened.as_deref(), Some(root_sp.to_string().as_str()));
+        assert_eq!(redb_files_needing_repair(&state_dir), Vec::<PathBuf>::new());
+
         server_handle.shutdown().await.unwrap();
     }
 
@@ -2980,5 +3252,221 @@ mod tests {
             observed.contains("host_visible=yes"),
             "expected real host /nix/store to remain visible under overlayfs, got: {observed}"
         );
+    }
+
+    fn offline_opts(store: &Path, user_store: &Path) -> AdhocResolveOptions {
+        AdhocResolveOptions {
+            store_prefix: store.to_string_lossy().into_owned(),
+            system: "x86_64-linux".to_string(),
+            index_paths: Vec::new(),
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            offline: true,
+            hydra_base_url: String::new(),
+            user_store_dir: user_store.to_path_buf(),
+            cache_index_path: None,
+        }
+    }
+
+    #[test]
+    fn nix_index_fallback_resolves_binary_names_to_providing_attrs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let user_store = tmp.path().join("user-store");
+        fs::create_dir_all(&user_store).unwrap();
+        let rg_root = create_fake_store_pkg(&store, &format!("{HASH_A}-ripgrep-14.1.0"), &["rg"]);
+        create_fake_store_pkg(&user_store, &format!("{HASH_B}-bind-9.18.28-dnsutils"), &["dig", "nslookup"]);
+        create_fake_store_pkg(&store, &format!("{HASH_C}-cowsay-3.8.4"), &["cowsay"]);
+
+        let index = tmp.path().join("nix-index").join("x86_64-linux.json");
+        crate::nix_index_db::build_local_nix_index(&[store.clone(), user_store.clone()], &[], &index).unwrap();
+        let opts = offline_opts(&store, &user_store);
+
+        // `nixpkgs#rg` -> `ripgrep` with `binary = "rg"`, resolved from the indexed store path.
+        let spec = parse_package_spec("nixpkgs#rg").unwrap();
+        let resolved = resolve_adhoc_packages_with_nix_index(&[spec], &opts, Some(&index)).unwrap();
+        assert_eq!(resolved[0].attr, "ripgrep");
+        assert_eq!(resolved[0].binary.as_deref(), Some("rg"));
+        assert_eq!(resolved[0].store_path, rg_root);
+        assert!(!resolved[0].needs_overlay);
+        assert_eq!(resolve_adhoc_run_binary(&resolved[0]).unwrap(), rg_root.join("bin").join("rg"));
+
+        // User-store providers are surfaced at their logical `<store_prefix>/<basename>` path.
+        let spec = parse_package_spec("dig").unwrap();
+        let resolved = resolve_adhoc_packages_with_nix_index(&[spec], &opts, Some(&index)).unwrap();
+        assert_eq!(resolved[0].attr, "bind.dnsutils");
+        assert_eq!(resolved[0].binary.as_deref(), Some("dig"));
+        assert_eq!(resolved[0].store_path, store.join(format!("{HASH_B}-bind-9.18.28-dnsutils")));
+        assert!(resolved[0].needs_overlay);
+        let (logical, physical) = resolve_adhoc_run_binary_with_overlay(&resolved[0], None).unwrap();
+        assert_eq!(logical, store.join(format!("{HASH_B}-bind-9.18.28-dnsutils")).join("bin").join("dig"));
+        assert_eq!(
+            physical,
+            user_store.join(format!("{HASH_B}-bind-9.18.28-dnsutils")).join("bin").join("dig")
+        );
+
+        // Direct attribute hits never consult the index.
+        let spec = parse_package_spec("cowsay").unwrap();
+        let resolved = resolve_adhoc_packages_with_nix_index(&[spec], &opts, Some(&index)).unwrap();
+        assert_eq!(resolved[0].attr, "cowsay");
+        assert_eq!(resolved[0].binary, None);
+        assert_eq!(resolved[0].tier, AdhocResolutionTier::LiveStoreScan);
+
+        // Alias-only entries (no store path) re-enter Tier 2 under the providing attribute.
+        let alias_only = tmp.path().join("alias.json");
+        fs::write(&alias_only, r#"{"rg":"ripgrep"}"#).unwrap();
+        let spec = parse_package_spec("rg").unwrap();
+        let resolved = resolve_adhoc_packages_with_nix_index(&[spec], &opts, Some(&alias_only)).unwrap();
+        assert_eq!(resolved[0].attr, "ripgrep");
+        assert_eq!(resolved[0].binary.as_deref(), Some("rg"));
+        assert_eq!(resolved[0].store_path, rg_root);
+
+        // Unknown binaries still fail cleanly offline.
+        let spec = parse_package_spec("definitely-not-a-binary").unwrap();
+        assert!(resolve_adhoc_packages_with_nix_index(&[spec], &opts, Some(&index)).is_err());
+    }
+
+    #[test]
+    fn redb_needs_repair_detects_recovery_flag_only_on_redb_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clean = tmp.path().join("pathinfo.redb");
+        let dirty = tmp.path().join("directories.redb");
+        let mut header = REDB_MAGIC.to_vec();
+        header.push(0b100);
+        header.extend_from_slice(&[0u8; 64]);
+        fs::write(&clean, &header).unwrap();
+        header[REDB_GOD_BYTE_OFFSET] |= REDB_RECOVERY_REQUIRED_BIT;
+        fs::write(&dirty, &header).unwrap();
+        assert!(!redb_needs_repair(&clean));
+        assert!(redb_needs_repair(&dirty));
+        assert_eq!(redb_files_needing_repair(tmp.path()), vec![dirty]);
+        let not_redb = tmp.path().join("other");
+        fs::write(&not_redb, [0xFFu8; 32]).unwrap();
+        assert!(!redb_needs_repair(&not_redb));
+        assert!(!redb_needs_repair(&tmp.path().join("missing")));
+    }
+
+    #[test]
+    fn user_store_state_dir_is_stable_and_scoped_per_prefix() {
+        let usd = Path::new("/home/u/.local/share/mantle/user-store");
+        let a = user_store_state_dir("/nix/store/", usd);
+        let b = user_store_state_dir("/nix/store", usd);
+        let c = user_store_state_dir("/mantle/store", usd);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("/home/u/.local/share/mantle/.mantle-user-store-state"));
+        assert_eq!(a.file_name().unwrap().len(), 16);
+    }
+
+    async fn put_test_path(handle: &StoreHandle, name: &str, seed: u8, contents: &[u8]) -> StorePath<String> {
+        use snix_castore::Node;
+        use snix_castore::blobservice::BlobService;
+        use snix_store::path_info::PathInfo;
+        use snix_store::pathinfoservice::PathInfoService;
+        use tokio::io::AsyncWriteExt;
+
+        let mut writer = handle.blob_service().open_write().await;
+        writer.write_all(contents).await.unwrap();
+        let digest = writer.close().await.unwrap();
+        let node = Node::File {
+            digest,
+            size: contents.len() as u64,
+            executable: false,
+        };
+        let (mut nar_reader, nar_writer) = tokio::io::duplex(64 * 1024);
+        let node_clone = node.clone();
+        let bs = handle.blob_service();
+        let ds = handle.directory_service();
+        let write_task =
+            tokio::spawn(async move { snix_store::nar::write_nar(nar_writer, &node_clone, bs, ds).await });
+        let mut nar = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut nar_reader, &mut nar).await.unwrap();
+        write_task.await.unwrap().unwrap();
+        let nar_sha256: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&nar).into()
+        };
+        let sp = StorePath::<String>::from_name_and_digest_fixed(name, [seed; 20]).unwrap();
+        handle
+            .pathinfo_service()
+            .put(PathInfo {
+                store_path: sp.clone(),
+                node,
+                references: Vec::new(),
+                nar_sha256,
+                nar_size: nar.len() as u64,
+                signatures: Vec::new(),
+                deriver: None,
+                ca: None,
+            })
+            .await
+            .unwrap();
+        sp
+    }
+
+    fn store_handle_round_trip_leaves_redb_clean() {
+        use crunch_store::StoreBackend;
+        use crunch_store::StoreConfig;
+        use snix_store::pathinfoservice::PathInfoService;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let output = tmp.path().join("output");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&output).unwrap();
+        let prefix = tmp.path().join("store").to_string_lossy().into_owned();
+
+        for round in 0u8..3 {
+            let config = StoreConfig::new(StoreBackend::Snix, state.clone(), output.clone(), prefix.clone());
+            let stored = run_with_store_handle_blocking(config, move |handle| async move {
+                let sp = put_test_path(&handle, &format!("hygiene-{round}"), 40 + round, b"payload").await;
+                Ok(sp.to_string())
+            })
+            .unwrap();
+            assert!(stored.ends_with(&format!("hygiene-{round}")));
+            assert_eq!(redb_files_needing_repair(&state), Vec::<PathBuf>::new(), "round {round}");
+        }
+
+        // Every write is durable and visible after a clean reopen.
+        let config = StoreConfig::new(StoreBackend::Snix, state.clone(), output.clone(), prefix.clone());
+        let found = run_with_store_handle_blocking(config, |handle| async move {
+            let mut names = Vec::new();
+            for round in 0u8..3 {
+                if let Some(pi) = handle
+                    .pathinfo_service()
+                    .get([40 + round; 20])
+                    .await
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+                {
+                    names.push(pi.store_path.name().to_string());
+                }
+            }
+            Ok(names)
+        })
+        .unwrap();
+        assert_eq!(found, vec!["hygiene-0", "hygiene-1", "hygiene-2"]);
+        assert_eq!(redb_files_needing_repair(&state), Vec::<PathBuf>::new());
+
+        // Errors inside `op` still drop the handle and close redb cleanly.
+        let config = StoreConfig::new(StoreBackend::Snix, state.clone(), output, prefix);
+        let err =
+            run_with_store_handle_blocking(config, |_handle| async move { Err::<(), _>(RunError::Build("boom".to_string())) })
+                .unwrap_err();
+        assert_eq!(err.message(), "boom");
+        assert_eq!(redb_files_needing_repair(&state), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn run_with_store_handle_blocking_closes_redb_cleanly_from_sync_code() {
+        store_handle_round_trip_leaves_redb_clean();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_with_store_handle_blocking_closes_redb_cleanly_inside_tokio_runtime() {
+        // Called directly from an async context: the dedicated store thread must not nest runtimes.
+        store_handle_round_trip_leaves_redb_clean();
+        tokio::task::spawn_blocking(store_handle_round_trip_leaves_redb_clean)
+            .await
+            .unwrap();
     }
 }

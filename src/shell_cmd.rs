@@ -273,6 +273,35 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
     load_shell_sidecar(&out_path)
 }
 
+/// Resolve a project's `flake.nix` / `devenv.nix` devShell lock for `mantle migrate-flake`
+/// using the full zero-Nix resolution chain (local lock / devenv bridge -> git worktree
+/// inheritance -> DevShell CAS -> daemon-free `iets` cold flake eval -> remote eval).
+pub(crate) fn resolve_project_devshell_lock_for_migration(
+    project_dir: &Path,
+    name: Option<&str>,
+    is_verbose: bool,
+) -> Result<crate::flake_devshell_bridge::FlakeDevShellLock, RunError> {
+    let system = current_host_system();
+    if let Some(local_lock) =
+        crate::devenv_bridge::try_fallback_devshell_without_crunch_ncl(project_dir, name, &system)?
+    {
+        best_effort_store_devshell_cas(project_dir, &local_lock, &system, is_verbose);
+        return Ok(local_lock);
+    }
+    if let Some((accelerated_lock, should_populate_cas)) =
+        try_accelerate_bridged_devshell(project_dir, name, &system, is_verbose)?
+    {
+        if should_populate_cas {
+            best_effort_store_devshell_cas(project_dir, &accelerated_lock, &system, is_verbose);
+        }
+        return Ok(accelerated_lock);
+    }
+    Err(RunError::Eval(format!(
+        "could not resolve a flake.nix, devenv.nix, or devShell lock in '{}' for migration",
+        project_dir.display()
+    )))
+}
+
 /// Fast ambient host environment snapshot (no observation overhead) for `direnv export`.
 pub(crate) fn snapshot_host_env_fast() -> HostEnv {
     let env: BTreeMap<String, String> = std::env::vars().collect();

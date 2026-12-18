@@ -3,7 +3,9 @@
 //! Keeps a clean LGPL-safe process boundary: Mantle never links `iets` as a library,
 //! instead invoking the external `iets` binary (`IETS_BIN` > `$HOME/.local/bin/iets` > `PATH`)
 //! for local Nix expression evaluation, flake attribute evaluation, derivation instantiation
-//! (`iets plumbing resolve`), and `devShell` environment capture (`iets print-dev-env --json`).
+//! (`iets plumbing resolve`), and daemon-free `devShell` environment capture
+//! (`iets plumbing resolve --prefixes dev-shell --dump-drvs`, parsed via `nix_compat` ATerm, with
+//! `iets print-dev-env --json` as a daemon-backed fallback).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -16,15 +18,21 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+use std::process::Stdio;
 
 use crunch_shell::ShellSidecar;
+use nix_compat::derivation::Derivation;
 
+use crate::devshell_realise::RealiseOptions;
+use crate::devshell_realise::ensure_devshell_store_paths_materialized;
 use crate::errors::RunError;
 use crate::flake_devshell_bridge::FLAKE_DEVSHELL_LOCK_SCHEMA;
 use crate::flake_devshell_bridge::FlakeDevShellLock;
 use crate::flake_devshell_bridge::hash_flake_lock_bytes;
 use crate::flake_devshell_bridge::import_from_nix_print_dev_env_json;
+use crate::flake_devshell_bridge::is_nix_sandbox_internal_var;
 use crate::flake_devshell_bridge::validate_devshell_name;
+use crate::nixpkgs_adhoc::default_user_store_dir;
 
 const IETS_BIN_ENV: &str = "IETS_BIN";
 const SUPPORTED_SIDECAR_VERSION: u32 = 1;
@@ -42,6 +50,40 @@ const MAX_TARGET_BYTES: usize = 2048;
 const MAX_ENV_VARS: usize = 4096;
 const MAX_PATH_ENTRIES: usize = 4096;
 const MAX_STORE_PATHS: usize = 16_384;
+const MAX_DRV_BYTES: usize = 64 * 1024 * 1024;
+
+const DEFAULT_DEVSHELL_NAME: &str = "default";
+const RESOLVE_PREFIXES_DEV_SHELL: &str = "dev-shell";
+const RESOLVE_PREFIXES_NONE: &str = "none";
+const STRUCTURED_ATTRS_JSON_KEY: &str = "__json";
+const CAPTURE_VAR_PREFIX: &str = "__MANTLE_IETS_";
+
+/// Derivation env keys whose whitespace-separated store paths contribute `<pkg>/bin` PATH entries.
+const DEVSHELL_BIN_INPUT_KEYS: &[&str] = &[
+    "nativeBuildInputs",
+    "buildInputs",
+    "propagatedNativeBuildInputs",
+    "propagatedBuildInputs",
+    "packages",
+    "depsBuildBuild",
+    "depsHostHost",
+];
+
+/// Sources `$stdenv/setup` (no phases, no `shellHook`) and dumps every exported variable as
+/// NUL-separated `KEY=VALUE` records to fd 3. All setup output is silenced; stderr goes to a log.
+const STDENV_SETUP_CAPTURE_SCRIPT: &str = r#"exec 3>"$__MANTLE_IETS_CAPTURE_OUT" 1>/dev/null 2>"$__MANTLE_IETS_CAPTURE_LOG" </dev/null
+export -n __MANTLE_IETS_CAPTURE_OUT __MANTLE_IETS_CAPTURE_LOG
+cd "$NIX_BUILD_TOP" || exit 97
+[ -f "$stdenv/setup" ] || exit 96
+source "$stdenv/setup" || exit 98
+set +eu
+IFS=$' \t\n'
+compgen -e >/dev/null 2>&1 || exit 99
+for __mantle_iets_var in $(compgen -e); do
+  printf '%s=%s\0' "$__mantle_iets_var" "${!__mantle_iets_var}" >&3
+done
+exit 0
+"#;
 
 const SANDBOX_TRANSIENT_VARS: &[&str] = &[
     "HOME",
@@ -140,14 +182,19 @@ fn require_iets_bin() -> Result<PathBuf, RunError> {
     })
 }
 
-/// Evaluate a flake `devShell` via `iets print-dev-env` and parse it into a cacheable
-/// [`FlakeDevShellLock`].
+/// Evaluate a flake `devShell` into a cacheable [`FlakeDevShellLock`], daemon-free first.
 ///
-/// Invokes `iets print-dev-env --json [--builder <grpc_store_url>] <installable>` in
-/// `project_dir`, accepts either JSON (`--json`) or bash script output, strips Nix sandbox
-/// variables (such as `HOME=/homeless-shelter`, `NIX_BUILD_TOP`, `TMPDIR`), computes
-/// `flake_lock_blake3` from `project_dir/flake.lock` when present, and collects all
-/// referenced `/nix/store/<hash>-<name>` paths.
+/// 1. **Daemon-free cold path** ([`eval_devshell_via_iets_dump_drvs`]): runs
+///    `iets plumbing resolve --prefixes dev-shell --dump-drvs <tmpdir> <installable>`, parses the
+///    dumped root `.drv` ATerm with `nix_compat`, resolves every input derivation output, and
+///    (when `stdenv` is materialized locally) captures the full `stdenv/setup` environment.
+/// 2. **Legacy fallback**: when the cold path fails, invokes
+///    `iets print-dev-env --json [--builder <grpc_store_url>] <installable>` (which needs a Nix
+///    daemon or remote builder) and parses JSON or bash script output.
+///
+/// Both paths strip Nix sandbox variables (such as `HOME=/homeless-shelter`, `NIX_BUILD_TOP`,
+/// `TMPDIR`), compute `flake_lock_blake3` from `project_dir/flake.lock` when present, and collect
+/// all referenced `/nix/store/<hash>-<name>` paths.
 pub fn eval_devshell_via_iets(
     project_dir: &Path,
     name: Option<&str>,
@@ -157,17 +204,72 @@ pub fn eval_devshell_via_iets(
     let iets_bin = require_iets_bin()?;
     validate_system(system)?;
 
+    let plan = build_devshell_resolve_plan(name, system, host_nix_system().as_deref())?;
     let (resolved_name, installable) = build_devshell_installable(name, system)?;
-    let args = build_print_dev_env_args(&installable, grpc_store_url)?;
-    let output = run_iets_command(&iets_bin, &args, project_dir, "print-dev-env")?;
-
+    let print_dev_env_args = build_print_dev_env_args(&installable, grpc_store_url)?;
     let flake_lock_bytes = read_optional_flake_lock(project_dir)?;
+
+    let resolve_err =
+        match resolve_devshell_lock_with_plan(&iets_bin, project_dir, &plan, system, flake_lock_bytes.as_deref()) {
+            Ok(lock) => return Ok(lock),
+            Err(err) => err,
+        };
+
+    let output = run_iets_command(&iets_bin, &print_dev_env_args, project_dir, "print-dev-env").map_err(|pde_err| {
+        RunError::Eval(format!(
+            "daemon-free iets plumbing resolve failed: {resolve_err}; legacy iets print-dev-env fallback failed: {pde_err}"
+        ))
+    })?;
     parse_iets_print_dev_env_output(
         &output.stdout,
         &resolved_name,
         system,
         flake_lock_bytes.as_deref(),
     )
+}
+
+/// Evaluate a flake `devShell` with ZERO Nix daemon via
+/// `iets plumbing resolve --prefixes <dev-shell|none> --dump-drvs <tmpdir> <installable>`.
+///
+/// The root `.drv` and its input derivations are read from the dump directory (falling back to
+/// `/nix/store/<basename>` when already present there) and parsed via
+/// `nix_compat::derivation::Derivation::from_aterm_bytes`. The lock is built from the derivation
+/// environment (non-internal variables, `shellHook`, and `<pkg>/bin` PATH entries for every
+/// `nativeBuildInputs`/`buildInputs`/`propagatedBuildInputs`/`packages`/`depsBuildBuild`/
+/// `depsHostHost` package). When the `stdenv` output and the builder `bash` are present in
+/// `/nix/store` or the unprivileged user store, `stdenv/setup` is additionally sourced in a
+/// cleared environment (inside the user-store overlay when needed) to capture setup-hook exports
+/// (`PKG_CONFIG_PATH`, `CC`, `NIX_CFLAGS_COMPILE`, ...); any capture failure falls back cleanly to
+/// the ATerm-derived lock.
+pub fn eval_devshell_via_iets_dump_drvs(
+    project_dir: &Path,
+    name: Option<&str>,
+    system: &str,
+) -> Result<FlakeDevShellLock, RunError> {
+    let iets_bin = require_iets_bin()?;
+    validate_system(system)?;
+    let plan = build_devshell_resolve_plan(name, system, host_nix_system().as_deref())?;
+    let flake_lock_bytes = read_optional_flake_lock(project_dir)?;
+    resolve_devshell_lock_with_plan(&iets_bin, project_dir, &plan, system, flake_lock_bytes.as_deref())
+}
+
+/// Build a [`FlakeDevShellLock`] purely from `iets plumbing resolve --dump-drvs` output: the root
+/// devShell derivation `root_drv_path` (an absolute `/nix/store/<hash>-<name>.drv` path) and the
+/// `dump_dir` holding its ATerm closure. Performs no process execution (no `stdenv/setup`
+/// capture), so the result is deterministic for a given derivation closure.
+pub fn devshell_lock_from_dumped_drvs(
+    dump_dir: &Path,
+    root_drv_path: &str,
+    name: &str,
+    system: &str,
+    flake_lock_bytes: Option<&[u8]>,
+) -> Result<FlakeDevShellLock, RunError> {
+    validate_devshell_name(name).map_err(RunError::from)?;
+    validate_system(system)?;
+    let parsed = parse_dumped_devshell_drv(dump_dir, root_drv_path)?;
+    let mut lock = build_aterm_devshell_lock(&parsed, name, system, flake_lock_bytes)?;
+    sanitize_devshell_lock(&mut lock);
+    Ok(lock)
 }
 
 /// Evaluate an inline Nix expression locally via `iets eval [--json|--raw] --expr <expr>`
@@ -270,6 +372,649 @@ pub fn parse_iets_print_dev_env_output(
 
     sanitize_devshell_lock(&mut lock);
     Ok(lock)
+}
+
+// ── Daemon-free `plumbing resolve --dump-drvs` devShell pipeline ─────────────
+
+/// How a devShell selector maps onto an `iets plumbing resolve` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DevShellResolvePlan {
+    name: String,
+    prefixes: &'static str,
+    installable: String,
+}
+
+/// Root devShell derivation parsed from a `--dump-drvs` directory.
+#[derive(Debug, Clone, Default)]
+struct ParsedDevShellDrv {
+    root_drv_path: String,
+    builder: String,
+    /// Flattened derivation environment (structured-attrs `__json` expanded).
+    env: BTreeMap<String, String>,
+    structured_attrs: bool,
+    output_names: BTreeSet<String>,
+    root_output_paths: BTreeSet<String>,
+    /// Output store paths of every `(input_drv, outputs)` pair of the root derivation.
+    input_output_paths: BTreeSet<String>,
+    /// Plain `inputSrcs` store paths of the root derivation.
+    input_sources: BTreeSet<String>,
+}
+
+/// Environment captured by sourcing `stdenv/setup` in a cleared bash environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StdenvSetupCapture {
+    env: BTreeMap<String, String>,
+    path_entries: Vec<PathBuf>,
+}
+
+fn host_nix_system() -> Option<String> {
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "x86" => "i686",
+        "riscv64" => "riscv64",
+        _ => return None,
+    };
+    let os = match env::consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        _ => return None,
+    };
+    Some(format!("{arch}-{os}"))
+}
+
+fn build_devshell_resolve_plan(
+    name: Option<&str>,
+    system: &str,
+    host_system: Option<&str>,
+) -> Result<DevShellResolvePlan, RunError> {
+    validate_system(system)?;
+    let is_host = host_system == Some(system);
+    let default_plan = |loc: &str| {
+        if is_host {
+            DevShellResolvePlan {
+                name: DEFAULT_DEVSHELL_NAME.to_string(),
+                prefixes: RESOLVE_PREFIXES_DEV_SHELL,
+                installable: loc.to_string(),
+            }
+        } else {
+            DevShellResolvePlan {
+                name: DEFAULT_DEVSHELL_NAME.to_string(),
+                prefixes: RESOLVE_PREFIXES_NONE,
+                installable: format!("{loc}#devShells.{system}.{DEFAULT_DEVSHELL_NAME}"),
+            }
+        }
+    };
+
+    let raw = name.map(str::trim).filter(|s| !s.is_empty());
+    match raw {
+        None => Ok(default_plan(".")),
+        Some(spec) if spec == DEFAULT_DEVSHELL_NAME => Ok(default_plan(".")),
+        Some(spec) => {
+            if let Some((loc, frag)) = spec.split_once('#') {
+                validate_target_arg(spec, "devShell flake reference")?;
+                let loc = if loc.is_empty() { "." } else { loc };
+                if frag.is_empty() {
+                    return Ok(default_plan(loc));
+                }
+                let derived_name = frag
+                    .rsplit('.')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_DEVSHELL_NAME);
+                validate_devshell_name(derived_name).map_err(RunError::from)?;
+                Ok(DevShellResolvePlan {
+                    name: derived_name.to_string(),
+                    prefixes: RESOLVE_PREFIXES_DEV_SHELL,
+                    installable: format!("{loc}#{frag}"),
+                })
+            } else {
+                validate_devshell_name(spec).map_err(RunError::from)?;
+                if is_host {
+                    Ok(DevShellResolvePlan {
+                        name: spec.to_string(),
+                        prefixes: RESOLVE_PREFIXES_DEV_SHELL,
+                        installable: format!(".#{spec}"),
+                    })
+                } else {
+                    Ok(DevShellResolvePlan {
+                        name: spec.to_string(),
+                        prefixes: RESOLVE_PREFIXES_NONE,
+                        installable: format!(".#devShells.{system}.{spec}"),
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn build_resolve_devshell_args(plan: &DevShellResolvePlan, dump_drvs_dir: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("plumbing"),
+        OsString::from("resolve"),
+        OsString::from("--prefixes"),
+        OsString::from(plan.prefixes),
+        OsString::from("--dump-drvs"),
+        dump_drvs_dir.as_os_str().to_os_string(),
+        OsString::from(&plan.installable),
+    ]
+}
+
+fn resolve_devshell_lock_with_plan(
+    iets_bin: &Path,
+    project_dir: &Path,
+    plan: &DevShellResolvePlan,
+    system: &str,
+    flake_lock_bytes: Option<&[u8]>,
+) -> Result<FlakeDevShellLock, RunError> {
+    let dump_dir = tempfile::Builder::new()
+        .prefix("mantle-iets-drvs-")
+        .tempdir()
+        .map_err(|err| RunError::Internal(format!("failed to create iets --dump-drvs tempdir: {err}")))?;
+    let args = build_resolve_devshell_args(plan, dump_dir.path());
+    let output = run_iets_command(iets_bin, &args, project_dir, "plumbing resolve")?;
+    let roots = parse_instantiate_output(&output.stdout, &plan.installable)?;
+    let root = roots
+        .first()
+        .and_then(|p| p.to_str())
+        .ok_or_else(|| RunError::Eval(format!("iets plumbing resolve returned no usable root for '{}'", plan.installable)))?
+        .to_string();
+
+    let parsed = parse_dumped_devshell_drv(dump_dir.path(), &root)?;
+    let mut lock = build_aterm_devshell_lock(&parsed, &plan.name, system, flake_lock_bytes)?;
+    if let Ok(Some(capture)) = capture_stdenv_setup_env(project_dir, &parsed) {
+        merge_stdenv_capture(&mut lock, capture)?;
+    }
+    sanitize_devshell_lock(&mut lock);
+    Ok(lock)
+}
+
+fn drv_parse_error_summary(err: &nix_compat::derivation::ParserError<&[u8]>) -> String {
+    match err {
+        nix_compat::derivation::ParserError::Parser(nom_err) => format!("parse error ({:?})", nom_err.code),
+        nix_compat::derivation::ParserError::Incomplete => "premature EOF".to_string(),
+        nix_compat::derivation::ParserError::Validation(inner) => format!("validation error: {inner}"),
+    }
+}
+
+fn read_dumped_drv(dump_dir: &Path, drv_path: &str) -> Result<Derivation, RunError> {
+    let basename = Path::new(drv_path)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|b| b.ends_with(NIX_DERIVATION_SUFFIX) && !b.starts_with('.'))
+        .ok_or_else(|| RunError::Eval(format!("invalid derivation path '{drv_path}'")))?;
+
+    let dumped = dump_dir.join(basename);
+    let candidate = if dumped.is_file() {
+        dumped
+    } else {
+        let in_store = Path::new(NIX_STORE_PREFIX).join(basename);
+        if in_store.is_file() {
+            in_store
+        } else {
+            return Err(RunError::Eval(format!(
+                "derivation '{drv_path}' not found in iets dump dir '{}' or {NIX_STORE_PREFIX}",
+                dump_dir.display()
+            )));
+        }
+    };
+
+    let meta = fs::metadata(&candidate)
+        .map_err(|err| RunError::Internal(format!("failed to stat '{}': {err}", candidate.display())))?;
+    if usize::try_from(meta.len()).unwrap_or(usize::MAX) > MAX_DRV_BYTES {
+        return Err(RunError::Eval(format!(
+            "derivation '{}' exceeds limit of {MAX_DRV_BYTES} bytes",
+            candidate.display()
+        )));
+    }
+    let bytes = fs::read(&candidate)
+        .map_err(|err| RunError::Internal(format!("failed to read '{}': {err}", candidate.display())))?;
+    Derivation::from_aterm_bytes(&bytes).map_err(|err| {
+        RunError::Eval(format!(
+            "failed to parse derivation ATerm '{}': {}",
+            candidate.display(),
+            drv_parse_error_summary(&err)
+        ))
+    })
+}
+
+fn json_value_to_env_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(if *b { "1".to_string() } else { String::new() }),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Null => Some(String::new()),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => parts.push(s.clone()),
+                    serde_json::Value::Number(n) => parts.push(n.to_string()),
+                    serde_json::Value::Bool(b) => parts.push(if *b { "1".to_string() } else { String::new() }),
+                    _ => return None,
+                }
+            }
+            Some(parts.join(" "))
+        }
+        serde_json::Value::Object(_) => None,
+    }
+}
+
+fn flatten_derivation_env(drv: &Derivation) -> Result<(BTreeMap<String, String>, bool), RunError> {
+    let mut env = BTreeMap::new();
+    for (key, val) in &drv.environment {
+        env.insert(key.clone(), String::from_utf8_lossy(&val[..]).into_owned());
+    }
+    let Some(json_text) = env.remove(STRUCTURED_ATTRS_JSON_KEY) else {
+        return Ok((env, false));
+    };
+    let value: serde_json::Value = serde_json::from_str(&json_text)
+        .map_err(|err| RunError::Eval(format!("invalid structured-attrs __json in devShell derivation: {err}")))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| RunError::Eval("structured-attrs __json is not a JSON object".to_string()))?;
+    for (key, val) in obj {
+        if let Some(s) = json_value_to_env_string(val) {
+            env.insert(key.clone(), s);
+        }
+    }
+    Ok((env, true))
+}
+
+fn parse_dumped_devshell_drv(dump_dir: &Path, root_drv_path: &str) -> Result<ParsedDevShellDrv, RunError> {
+    let drv = read_dumped_drv(dump_dir, root_drv_path)?;
+    let (env, structured_attrs) = flatten_derivation_env(&drv)?;
+
+    let mut root_output_paths = BTreeSet::new();
+    for output in drv.outputs.values() {
+        let path = output.path_str();
+        if !path.is_empty() {
+            root_output_paths.insert(path.into_owned());
+        }
+    }
+
+    let mut input_output_paths = BTreeSet::new();
+    for (sub_drv_path, out_names) in &drv.input_derivations {
+        let sub_abs = sub_drv_path.to_absolute_path();
+        let sub_drv = read_dumped_drv(dump_dir, &sub_abs)?;
+        for out_name in out_names {
+            let output = sub_drv.outputs.get(out_name).ok_or_else(|| {
+                RunError::Eval(format!("input derivation '{sub_abs}' has no output named '{out_name}'"))
+            })?;
+            let path = output.path_str();
+            if path.is_empty() {
+                continue; // floating content-addressed output: path unknown until built
+            }
+            if !input_output_paths.contains(path.as_ref()) && input_output_paths.len() >= MAX_STORE_PATHS {
+                return Err(RunError::Eval(format!(
+                    "devShell input output count exceeds limit of {MAX_STORE_PATHS}"
+                )));
+            }
+            input_output_paths.insert(path.into_owned());
+        }
+    }
+
+    let input_sources = drv.input_sources.iter().map(|p| p.to_absolute_path()).collect();
+
+    Ok(ParsedDevShellDrv {
+        root_drv_path: root_drv_path.to_string(),
+        builder: drv.builder.clone(),
+        env,
+        structured_attrs,
+        output_names: drv.outputs.keys().cloned().collect(),
+        root_output_paths,
+        input_output_paths,
+        input_sources,
+    })
+}
+
+fn is_valid_env_identifier(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// First `/nix/store/<hash>-<name>` root contained in `text`, if any.
+fn store_path_root(text: &str) -> Option<String> {
+    let mut found = BTreeSet::new();
+    scan_nix_store_paths(text, &mut found).ok()?;
+    let rel = text.find(NIX_STORE_PREFIX)?;
+    found.into_iter().find(|root| text[rel..].starts_with(root.as_str()))
+}
+
+fn push_path_entry(
+    entry: &str,
+    entries: &mut Vec<PathBuf>,
+    seen: &mut BTreeSet<String>,
+) -> Result<(), RunError> {
+    if crate::flake_devshell_bridge::is_nix_sandbox_path_entry(entry)
+        || entry.starts_with('$')
+        || entry.starts_with(NIX_HOMELESS_SHELTER)
+    {
+        return Ok(());
+    }
+    if seen.insert(entry.to_string()) {
+        if entries.len() >= MAX_PATH_ENTRIES {
+            return Err(RunError::Eval(format!(
+                "devShell PATH entry count exceeds limit of {MAX_PATH_ENTRIES}"
+            )));
+        }
+        entries.push(PathBuf::from(entry));
+    }
+    Ok(())
+}
+
+fn devshell_bin_path_entries(env: &BTreeMap<String, String>) -> Result<Vec<PathBuf>, RunError> {
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for key in DEVSHELL_BIN_INPUT_KEYS {
+        let Some(val) = env.get(*key) else {
+            continue;
+        };
+        for token in val.split_whitespace() {
+            if let Some(root) = store_path_root(token)
+                && root == token
+            {
+                push_path_entry(&format!("{root}/bin"), &mut entries, &mut seen)?;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn build_aterm_devshell_lock(
+    parsed: &ParsedDevShellDrv,
+    name: &str,
+    system: &str,
+    flake_lock_bytes: Option<&[u8]>,
+) -> Result<FlakeDevShellLock, RunError> {
+    let mut env = BTreeMap::new();
+    let mut hook = None;
+    let mut path_entries = devshell_bin_path_entries(&parsed.env)?;
+    let mut path_seen: BTreeSet<String> =
+        path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+
+    for (key, val) in &parsed.env {
+        if key == "shellHook" {
+            if !val.trim().is_empty() {
+                hook = Some(val.clone());
+            }
+            continue;
+        }
+        if key == "PATH" {
+            for seg in val.split(':') {
+                push_path_entry(seg.trim(), &mut path_entries, &mut path_seen)?;
+            }
+            continue;
+        }
+        if key.starts_with("__")
+            || !is_valid_env_identifier(key)
+            || parsed.output_names.contains(key)
+            || is_nix_sandbox_internal_var(key, val)
+            || is_sandbox_transient_var(key)
+        {
+            continue;
+        }
+        if env.len() >= MAX_ENV_VARS {
+            return Err(RunError::Eval(format!(
+                "devShell env var count exceeds limit of {MAX_ENV_VARS}"
+            )));
+        }
+        env.insert(key.clone(), val.clone());
+    }
+
+    let mut lock = FlakeDevShellLock {
+        schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+        name: name.to_string(),
+        system: system.to_string(),
+        flake_lock_blake3: flake_lock_bytes.map(hash_flake_lock_bytes),
+        drv_path: Some(parsed.root_drv_path.clone()),
+        store_paths: Vec::new(),
+        sidecar: ShellSidecar {
+            version: SUPPORTED_SIDECAR_VERSION,
+            env,
+            path_entries,
+            hook,
+        },
+    };
+    recompute_devshell_store_paths(&mut lock, parsed)?;
+    Ok(lock)
+}
+
+/// `store_paths` = `input_sources` + every resolved input-derivation output + every store path
+/// referenced by the retained env, PATH entries, and `shellHook`, minus the root devShell's own
+/// never-built outputs.
+fn recompute_devshell_store_paths(lock: &mut FlakeDevShellLock, parsed: &ParsedDevShellDrv) -> Result<(), RunError> {
+    let mut store_paths: BTreeSet<String> = parsed.input_sources.clone();
+    store_paths.extend(parsed.input_output_paths.iter().cloned());
+    for val in lock.sidecar.env.values() {
+        scan_nix_store_paths(val, &mut store_paths)?;
+    }
+    for entry in &lock.sidecar.path_entries {
+        scan_nix_store_paths(&entry.to_string_lossy(), &mut store_paths)?;
+    }
+    if let Some(hook) = &lock.sidecar.hook {
+        scan_nix_store_paths(hook, &mut store_paths)?;
+    }
+    for root_out in &parsed.root_output_paths {
+        store_paths.remove(root_out);
+    }
+    if store_paths.len() > MAX_STORE_PATHS {
+        return Err(RunError::Eval(format!(
+            "devShell store_paths count exceeds limit of {MAX_STORE_PATHS}"
+        )));
+    }
+    lock.store_paths = store_paths.into_iter().collect();
+    Ok(())
+}
+
+/// Source `$stdenv/setup` in a cleared environment seeded from the derivation env and capture
+/// every exported variable. Returns `Ok(None)` when `stdenv`, the builder `bash`, or any input
+/// derivation output is not present in `/nix/store` or the unprivileged user store, or for
+/// structured-attrs derivations.
+fn capture_stdenv_setup_env(
+    project_dir: &Path,
+    parsed: &ParsedDevShellDrv,
+) -> Result<Option<StdenvSetupCapture>, RunError> {
+    if parsed.structured_attrs {
+        return Ok(None);
+    }
+    let Some(stdenv) = parsed.env.get("stdenv").and_then(|s| store_path_root(s).filter(|r| r == s)) else {
+        return Ok(None);
+    };
+    let builder = parsed.builder.as_str();
+    let Some(builder_root) = store_path_root(builder) else {
+        return Ok(None);
+    };
+    if !builder.ends_with("/bash") {
+        return Ok(None);
+    }
+
+    let mut required_paths = BTreeSet::new();
+    required_paths.insert(stdenv);
+    required_paths.insert(builder_root);
+    required_paths.extend(parsed.input_output_paths.iter().cloned());
+
+    let probe = FlakeDevShellLock {
+        schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+        name: DEFAULT_DEVSHELL_NAME.to_string(),
+        system: String::new(),
+        flake_lock_blake3: None,
+        drv_path: None,
+        store_paths: required_paths.into_iter().collect(),
+        sidecar: ShellSidecar {
+            version: SUPPORTED_SIDECAR_VERSION,
+            env: BTreeMap::new(),
+            path_entries: Vec::new(),
+            hook: None,
+        },
+    };
+    let opts = RealiseOptions {
+        store_prefix: NIX_STORE_PREFIX.trim_end_matches('/').to_string(),
+        substituters: Vec::new(),
+        trusted_public_keys: Vec::new(),
+        gc_root_dir: None,
+        user_store_dir: Some(default_user_store_dir()),
+        offline: true,
+        verbose: false,
+    };
+    let report = ensure_devshell_store_paths_materialized(project_dir, &probe, &opts)?;
+    if !report.missing_unresolved.is_empty() {
+        return Ok(None);
+    }
+
+    let scratch = tempfile::Builder::new()
+        .prefix("mantle-stdenv-capture-")
+        .tempdir()
+        .map_err(|err| RunError::Internal(format!("failed to create stdenv capture tempdir: {err}")))?;
+    let build_top = scratch.path().join("build");
+    let outputs_dir = scratch.path().join("outputs");
+    fs::create_dir_all(&build_top)
+        .map_err(|err| RunError::Internal(format!("failed to create '{}': {err}", build_top.display())))?;
+    let capture_path = scratch.path().join("capture.env0");
+    let log_path = scratch.path().join("capture.log");
+    let build_top_str = build_top.to_string_lossy().into_owned();
+
+    let mut env = parsed.env.clone();
+    for key in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP"] {
+        env.insert(key.to_string(), build_top_str.clone());
+    }
+    env.insert("HOME".to_string(), NIX_HOMELESS_SHELTER.to_string());
+    env.insert("PATH".to_string(), NIX_PATH_NOT_SET_SENTINEL.to_string());
+    env.insert("NIX_STORE".to_string(), NIX_STORE_PREFIX.trim_end_matches('/').to_string());
+    env.insert("NIX_BUILD_CORES".to_string(), "1".to_string());
+    for out_name in &parsed.output_names {
+        env.insert(out_name.clone(), outputs_dir.join(out_name).to_string_lossy().into_owned());
+    }
+    env.insert(
+        format!("{CAPTURE_VAR_PREFIX}CAPTURE_OUT"),
+        capture_path.to_string_lossy().into_owned(),
+    );
+    env.insert(format!("{CAPTURE_VAR_PREFIX}CAPTURE_LOG"), log_path.to_string_lossy().into_owned());
+    let args = vec![OsString::from("-c"), OsString::from(STDENV_SETUP_CAPTURE_SCRIPT)];
+
+    let code = match report.user_store_dir.as_deref().filter(|_| report.used_user_store) {
+        Some(user_store) => crate::nixpkgs_adhoc::exec_in_user_store_overlay(
+            user_store,
+            NIX_STORE_PREFIX.trim_end_matches('/'),
+            Path::new(builder),
+            &args,
+            &env,
+            true,
+        )?,
+        None => {
+            let status = Command::new(builder)
+                .args(&args)
+                .env_clear()
+                .envs(&env)
+                .current_dir(&build_top)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|err| RunError::Internal(format!("failed to spawn '{builder}' for stdenv capture: {err}")))?;
+            status.code().unwrap_or(1)
+        }
+    };
+    if code != 0 {
+        let log = fs::read(&log_path).unwrap_or_default();
+        return Err(RunError::Eval(format!(
+            "stdenv/setup capture exited with {code}: {}",
+            truncate_stderr(&log)
+        )));
+    }
+
+    let bytes = fs::read(&capture_path)
+        .map_err(|err| RunError::Internal(format!("failed to read '{}': {err}", capture_path.display())))?;
+    let scratch_marker = scratch.path().to_string_lossy().into_owned();
+    parse_stdenv_setup_capture(&bytes, &scratch_marker, &parsed.output_names).map(Some)
+}
+
+/// Parse NUL-separated `KEY=VALUE` records emitted by [`STDENV_SETUP_CAPTURE_SCRIPT`], dropping
+/// capture plumbing, sandbox internals, and anything pointing into the scratch directory.
+fn parse_stdenv_setup_capture(
+    bytes: &[u8],
+    scratch_marker: &str,
+    output_names: &BTreeSet<String>,
+) -> Result<StdenvSetupCapture, RunError> {
+    if bytes.len() > MAX_PRINT_DEV_ENV_BYTES {
+        return Err(RunError::Eval(format!(
+            "stdenv/setup capture ({} bytes) exceeds limit of {MAX_PRINT_DEV_ENV_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    let mut capture = StdenvSetupCapture::default();
+    let mut path_seen = BTreeSet::new();
+    for record in bytes.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let Some((key, val)) = text.split_once('=') else {
+            continue;
+        };
+        let in_scratch = |s: &str| !scratch_marker.is_empty() && s.contains(scratch_marker);
+        if !is_valid_env_identifier(key)
+            || key.starts_with(CAPTURE_VAR_PREFIX)
+            || key == "shellHook"
+            || output_names.contains(key)
+        {
+            continue;
+        }
+        if key == "PATH" {
+            for seg in val.split(':').map(str::trim).filter(|s| !in_scratch(s)) {
+                push_path_entry(seg, &mut capture.path_entries, &mut path_seen)?;
+            }
+            continue;
+        }
+        if in_scratch(val) {
+            continue;
+        }
+        if key.starts_with("__") || is_nix_sandbox_internal_var(key, val) || is_sandbox_transient_var(key) {
+            continue;
+        }
+        if capture.env.len() >= MAX_ENV_VARS {
+            return Err(RunError::Eval(format!(
+                "stdenv/setup capture env var count exceeds limit of {MAX_ENV_VARS}"
+            )));
+        }
+        capture.env.insert(key.to_string(), val.to_string());
+    }
+    Ok(capture)
+}
+
+/// Merge a `stdenv/setup` capture over the ATerm-derived lock: captured exports override, and the
+/// ATerm `<pkg>/bin` entries (valid even for not-yet-materialized packages) stay first in PATH.
+fn merge_stdenv_capture(lock: &mut FlakeDevShellLock, capture: StdenvSetupCapture) -> Result<(), RunError> {
+    for (key, val) in capture.env {
+        if !lock.sidecar.env.contains_key(&key) && lock.sidecar.env.len() >= MAX_ENV_VARS {
+            return Err(RunError::Eval(format!(
+                "devShell env var count exceeds limit of {MAX_ENV_VARS}"
+            )));
+        }
+        lock.sidecar.env.insert(key, val);
+    }
+    let mut seen: BTreeSet<String> =
+        lock.sidecar.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    for entry in capture.path_entries {
+        push_path_entry(&entry.to_string_lossy(), &mut lock.sidecar.path_entries, &mut seen)?;
+    }
+    let mut store_paths: BTreeSet<String> = lock.store_paths.iter().cloned().collect();
+    for val in lock.sidecar.env.values() {
+        scan_nix_store_paths(val, &mut store_paths)?;
+    }
+    for entry in &lock.sidecar.path_entries {
+        scan_nix_store_paths(&entry.to_string_lossy(), &mut store_paths)?;
+    }
+    if store_paths.len() > MAX_STORE_PATHS {
+        return Err(RunError::Eval(format!(
+            "devShell store_paths count exceeds limit of {MAX_STORE_PATHS}"
+        )));
+    }
+    lock.store_paths = store_paths.into_iter().collect();
+    Ok(())
 }
 
 // ── Argument builders & command execution ────────────────────────────────────
@@ -860,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_devshell_via_iets_parses_json_records_args_and_strips_sandbox_vars() {
+    fn eval_devshell_via_iets_falls_back_to_print_dev_env_json_and_strips_sandbox_vars() {
         let _env_lock = lock_process_env();
         let tmp = tempfile::tempdir().unwrap();
         let project_dir = tmp.path().join("proj");
@@ -869,8 +1614,10 @@ mod tests {
         fs::write(project_dir.join("flake.lock"), flake_lock_bytes).unwrap();
 
         let args_log = tmp.path().join("args.log");
+        let resolve_log = tmp.path().join("resolve.log");
         let stub_script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat <<'EOF'\n{}\nEOF\n",
+            "#!/bin/sh\nif [ \"$1\" = plumbing ]; then printf '%s\\n' \"$@\" > \"{}\"; echo 'resolve: simulated failure' >&2; exit 1; fi\nprintf '%s\\n' \"$@\" > \"{}\"\ncat <<'EOF'\n{}\nEOF\n",
+            resolve_log.display(),
             args_log.display(),
             r#"{
               "variables": {
@@ -911,6 +1658,17 @@ mod tests {
             ]
         );
 
+        // The daemon-free resolve path was attempted first, with a dedicated --dump-drvs dir.
+        let resolve_args: Vec<String> = fs::read_to_string(&resolve_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(resolve_args.len(), 7);
+        assert_eq!(&resolve_args[..4], &["plumbing", "resolve", "--prefixes", if host_nix_system().as_deref() == Some("x86_64-linux") { "dev-shell" } else { "none" }]);
+        assert_eq!(resolve_args[4], "--dump-drvs");
+        assert!(resolve_args[5].contains("mantle-iets-drvs-"));
+
         assert_eq!(lock.name, "ci");
         assert_eq!(lock.system, "x86_64-linux");
         assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flake_lock_bytes)));
@@ -929,13 +1687,14 @@ mod tests {
     }
 
     #[test]
-    fn eval_devshell_via_iets_parses_bash_script_output_and_strips_homeless_shelter() {
+    fn eval_devshell_via_iets_falls_back_to_print_dev_env_bash_and_strips_homeless_shelter() {
         let _env_lock = lock_process_env();
         let tmp = tempfile::tempdir().unwrap();
         let project_dir = tmp.path().join("proj-sh");
         fs::create_dir_all(&project_dir).unwrap();
 
         let stub_script = r#"#!/bin/sh
+if [ "$1" = plumbing ]; then echo 'error: print-dev-env needs a Nix daemon' >&2; exit 1; fi
 cat <<'EOF'
 export HOME='/homeless-shelter'
 declare -x NIX_BUILD_TOP='/build'
@@ -1066,5 +1825,497 @@ esac
         let drv_name = drvs[0].file_name().unwrap().to_str().unwrap();
         assert!(drv_name.ends_with("-mantle-iets-smoke.drv"));
         assert!(dump_dir.join(drv_name).is_file());
+    }
+
+    // ── Daemon-free `plumbing resolve --dump-drvs` fixtures ──────────────────
+
+    fn sp(c: char, name: &str) -> String {
+        format!("/nix/store/{}-{name}", c.to_string().repeat(32))
+    }
+
+    fn aterm_str(s: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn aterm_drv(
+        outputs: &[(&str, &str)],
+        input_drvs: &[(&str, &[&str])],
+        srcs: &[&str],
+        builder: &str,
+        env: &[(&str, &str)],
+    ) -> String {
+        let outs: Vec<String> = outputs
+            .iter()
+            .map(|(n, p)| format!("({},{},\"\",\"\")", aterm_str(n), aterm_str(p)))
+            .collect();
+        let mut inputs: Vec<(&str, &[&str])> = input_drvs.to_vec();
+        inputs.sort_by(|a, b| a.0.cmp(b.0));
+        let ins: Vec<String> = inputs
+            .iter()
+            .map(|(d, o)| {
+                let names: Vec<String> = o.iter().map(|n| aterm_str(n)).collect();
+                format!("({},[{}])", aterm_str(d), names.join(","))
+            })
+            .collect();
+        let mut srcs: Vec<&str> = srcs.to_vec();
+        srcs.sort_unstable();
+        let src_list: Vec<String> = srcs.iter().map(|s| aterm_str(s)).collect();
+        let mut env: Vec<(&str, &str)> = env.to_vec();
+        env.sort_by(|a, b| a.0.cmp(b.0));
+        let env_list: Vec<String> = env
+            .iter()
+            .map(|(k, v)| format!("({},{})", aterm_str(k), aterm_str(v)))
+            .collect();
+        format!(
+            "Derive([{}],[{}],[{}],\"x86_64-linux\",{},[\"-e\"],[{}])",
+            outs.join(","),
+            ins.join(","),
+            src_list.join(","),
+            aterm_str(builder),
+            env_list.join(",")
+        )
+    }
+
+    struct DevShellFixture {
+        root_drv: String,
+        stdenv_out: String,
+        rustc_out: String,
+        curl_dev_out: String,
+        root_out: String,
+        builder_src: String,
+    }
+
+    /// Writes a realistic mkShell-style ATerm closure (root + stdenv + rustc + multi-output curl)
+    /// into `dir`. All store paths are fake, so no `stdenv/setup` capture can run.
+    fn write_devshell_fixture(dir: &Path) -> DevShellFixture {
+        let root_drv = sp('1', "nix-shell.drv");
+        let root_out = sp('2', "nix-shell");
+        let stdenv_drv = sp('3', "stdenv-linux.drv");
+        let stdenv_out = sp('4', "stdenv-linux");
+        let rustc_drv = sp('5', "rustc-1.85.drv");
+        let rustc_out = sp('6', "rustc-1.85");
+        let curl_drv = sp('7', "curl-8.drv");
+        let curl_out = sp('8', "curl-8");
+        let curl_dev_out = sp('9', "curl-8-dev");
+        let builder_src = sp('a', "default-builder.sh");
+        let bash = format!("{}/bin/bash", sp('b', "bash-5.3"));
+
+        let leaf = |out: &[(&str, &str)]| aterm_drv(out, &[], &[], &bash, &[("name", "leaf")]);
+        let base = |p: &str| Path::new(p).file_name().unwrap().to_str().unwrap().to_string();
+        fs::write(dir.join(base(&stdenv_drv)), leaf(&[("out", &stdenv_out)])).unwrap();
+        fs::write(dir.join(base(&rustc_drv)), leaf(&[("out", &rustc_out)])).unwrap();
+        fs::write(dir.join(base(&curl_drv)), leaf(&[("dev", &curl_dev_out), ("out", &curl_out)])).unwrap();
+
+        let native = format!("{rustc_out} {curl_dev_out}");
+        let rust_src = format!("{rustc_out}/lib/rustlib/src");
+        let root = aterm_drv(
+            &[("out", &root_out)],
+            &[
+                (stdenv_drv.as_str(), &["out"]),
+                (rustc_drv.as_str(), &["out"]),
+                (curl_drv.as_str(), &["dev"]),
+            ],
+            &[&builder_src],
+            &bash,
+            &[
+                ("CARGO_TERM_COLOR", "always"),
+                ("RUST_SRC_PATH", &rust_src),
+                ("TMPDIR", "/build"),
+                ("__structuredAttrs", ""),
+                ("bad-key", "x"),
+                ("buildInputs", ""),
+                ("builder", &bash),
+                ("name", "nix-shell"),
+                ("nativeBuildInputs", &native),
+                ("out", &root_out),
+                ("outputs", "out"),
+                ("shellHook", "echo hello\nexport FOO=\"bar\""),
+                ("stdenv", &stdenv_out),
+                ("system", "x86_64-linux"),
+            ],
+        );
+        fs::write(dir.join(base(&root_drv)), root).unwrap();
+
+        DevShellFixture {
+            root_drv,
+            stdenv_out,
+            rustc_out,
+            curl_dev_out,
+            root_out,
+            builder_src,
+        }
+    }
+
+    fn assert_fixture_lock(lock: &FlakeDevShellLock, fx: &DevShellFixture) {
+        let env_keys: Vec<&str> = lock.sidecar.env.keys().map(String::as_str).collect();
+        assert_eq!(env_keys, vec!["CARGO_TERM_COLOR", "RUST_SRC_PATH"]);
+        assert_eq!(
+            lock.sidecar.env.get("RUST_SRC_PATH").cloned(),
+            Some(format!("{}/lib/rustlib/src", fx.rustc_out))
+        );
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("echo hello\nexport FOO=\"bar\""));
+        assert_eq!(
+            lock.sidecar.path_entries,
+            vec![
+                PathBuf::from(format!("{}/bin", fx.rustc_out)),
+                PathBuf::from(format!("{}/bin", fx.curl_dev_out)),
+            ]
+        );
+        let mut expected_paths = vec![
+            fx.builder_src.clone(),
+            fx.stdenv_out.clone(),
+            fx.rustc_out.clone(),
+            fx.curl_dev_out.clone(),
+        ];
+        expected_paths.sort();
+        assert_eq!(lock.store_paths, expected_paths);
+        assert!(!lock.store_paths.contains(&fx.root_out));
+        assert!(lock.store_paths.contains(&fx.builder_src));
+        assert_eq!(lock.drv_path.as_deref(), Some(fx.root_drv.as_str()));
+    }
+
+    #[test]
+    fn devshell_lock_from_dumped_drvs_parses_aterm_closure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_devshell_fixture(tmp.path());
+        let flk = br#"{"nodes":{},"root":"root","version":7}"#;
+        let lock = devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", Some(flk))
+            .unwrap();
+        assert_eq!(lock.schema, FLAKE_DEVSHELL_LOCK_SCHEMA);
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.system, "x86_64-linux");
+        assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flk)));
+        assert_fixture_lock(&lock, &fx);
+
+        // Deterministic: identical closure ⇒ identical lock.
+        let again = devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", Some(flk))
+            .unwrap();
+        assert_eq!(lock, again);
+    }
+
+    #[test]
+    fn devshell_lock_from_dumped_drvs_rejects_missing_input_drv_and_bad_aterm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_devshell_fixture(tmp.path());
+        fs::remove_file(tmp.path().join(Path::new(&sp('5', "rustc-1.85.drv")).file_name().unwrap())).unwrap();
+        let err = devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rustc-1.85.drv"), "{err}");
+
+        let bad = sp('c', "broken.drv");
+        fs::write(tmp.path().join(Path::new(&bad).file_name().unwrap()), "Derive(([garbage").unwrap();
+        let err = devshell_lock_from_dumped_drvs(tmp.path(), &bad, "default", "x86_64-linux", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to parse derivation ATerm"), "{err}");
+
+        assert!(devshell_lock_from_dumped_drvs(tmp.path(), "../etc/passwd", "default", "x86_64-linux", None).is_err());
+    }
+
+    #[test]
+    fn devshell_lock_from_dumped_drvs_expands_structured_attrs_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = sp('d', "structured-shell.drv");
+        let bash = format!("{}/bin/bash", sp('b', "bash-5.3"));
+        let tool = sp('f', "tool-1.0");
+        let json = format!(
+            r#"{{"name":"structured-shell","nativeBuildInputs":["{tool}"],"MY_FLAG":true,"JOBS":4,"shellHook":"echo structured","nested":{{"x":1}}}}"#
+        );
+        let drv = aterm_drv(&[("out", &sp('g', "structured-shell"))], &[], &[], &bash, &[("__json", &json)]);
+        fs::write(tmp.path().join(Path::new(&root).file_name().unwrap()), drv).unwrap();
+
+        let lock = devshell_lock_from_dumped_drvs(tmp.path(), &root, "default", "x86_64-linux", None).unwrap();
+        assert_eq!(lock.sidecar.env.get("MY_FLAG").map(String::as_str), Some("1"));
+        assert_eq!(lock.sidecar.env.get("JOBS").map(String::as_str), Some("4"));
+        assert!(!lock.sidecar.env.contains_key("nested"));
+        assert!(!lock.sidecar.env.contains_key("__json"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("echo structured"));
+        assert_eq!(lock.sidecar.path_entries, vec![PathBuf::from(format!("{tool}/bin"))]);
+        assert_eq!(lock.store_paths, vec![tool]);
+    }
+
+    #[test]
+    fn devshell_resolve_plan_uses_dev_shell_prefixes_or_explicit_attr() {
+        let host = Some("x86_64-linux");
+        let plan = |name: Option<&str>, system: &str| build_devshell_resolve_plan(name, system, host).unwrap();
+
+        let p = plan(None, "x86_64-linux");
+        assert_eq!((p.name.as_str(), p.prefixes, p.installable.as_str()), ("default", "dev-shell", "."));
+        let p = plan(Some("default"), "x86_64-linux");
+        assert_eq!((p.name.as_str(), p.prefixes, p.installable.as_str()), ("default", "dev-shell", "."));
+        let p = plan(Some("ci"), "x86_64-linux");
+        assert_eq!((p.name.as_str(), p.prefixes, p.installable.as_str()), ("ci", "dev-shell", ".#ci"));
+        let p = plan(Some("ci"), "aarch64-darwin");
+        assert_eq!(
+            (p.name.as_str(), p.prefixes, p.installable.as_str()),
+            ("ci", "none", ".#devShells.aarch64-darwin.ci")
+        );
+        let p = plan(None, "aarch64-darwin");
+        assert_eq!(
+            (p.name.as_str(), p.prefixes, p.installable.as_str()),
+            ("default", "none", ".#devShells.aarch64-darwin.default")
+        );
+        let p = plan(Some("github:o/r#devShells.x86_64-linux.lint"), "x86_64-linux");
+        assert_eq!(
+            (p.name.as_str(), p.prefixes, p.installable.as_str()),
+            ("lint", "dev-shell", "github:o/r#devShells.x86_64-linux.lint")
+        );
+        let p = plan(Some("../other#"), "x86_64-linux");
+        assert_eq!((p.name.as_str(), p.prefixes, p.installable.as_str()), ("default", "dev-shell", "../other"));
+
+        assert!(build_devshell_resolve_plan(Some("../evil"), "x86_64-linux", host).is_err());
+        assert!(build_devshell_resolve_plan(None, "--system", host).is_err());
+
+        let args = build_resolve_devshell_args(&plan(None, "x86_64-linux"), Path::new("/tmp/d"));
+        assert_eq!(
+            args,
+            ["plumbing", "resolve", "--prefixes", "dev-shell", "--dump-drvs", "/tmp/d", "."]
+                .map(OsString::from)
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn eval_devshell_via_iets_dump_drvs_via_stub_records_args_and_builds_lock() {
+        let _env_lock = lock_process_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_dir = tmp.path().join("fixture");
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let fx = write_devshell_fixture(&fixture_dir);
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        let flk = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        fs::write(project_dir.join("flake.lock"), flk).unwrap();
+
+        let args_log = tmp.path().join("args.log");
+        let stub_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> "{log}"
+[ "$1" = plumbing ] || {{ echo 'print-dev-env needs a Nix daemon' >&2; exit 1; }}
+dump=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--dump-drvs" ] && dump="$a"
+  prev="$a"
+done
+[ -n "$dump" ] || exit 3
+cp "{fixture}"/*.drv "$dump"/
+printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[{{"attr":"devShells.x86_64-linux.default","drv":"{root}","output":null}}]}}\n' "$dump"
+"#,
+            log = args_log.display(),
+            fixture = fixture_dir.display(),
+            root = fx.root_drv,
+        );
+        let stub = write_executable_stub(tmp.path(), "iets-resolve-stub", &stub_script);
+        let _guard = EnvVarGuard::set(IETS_BIN_ENV, stub.as_os_str());
+
+        let lock = eval_devshell_via_iets(&project_dir, None, "x86_64-linux", Some("ssh-ng://builder")).unwrap();
+        let recorded: Vec<String> = fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        // Exactly one iets invocation: the daemon-free resolve (no print-dev-env fallback).
+        assert_eq!(recorded.len(), 7, "{recorded:?}");
+        assert_eq!(recorded[0], "plumbing");
+        assert_eq!(recorded[1], "resolve");
+        assert_eq!(recorded[4], "--dump-drvs");
+        assert_eq!(recorded[6], if recorded[3] == "dev-shell" { "." } else { ".#devShells.x86_64-linux.default" });
+
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flk)));
+        assert_fixture_lock(&lock, &fx);
+
+        // The daemon-free-only API surfaces the same lock and never falls back.
+        let direct = eval_devshell_via_iets_dump_drvs(&project_dir, Some("default"), "x86_64-linux").unwrap();
+        assert_eq!(direct, lock);
+        // Temporary --dump-drvs directories are cleaned up.
+        assert!(!Path::new(&recorded[5]).exists());
+    }
+
+    #[test]
+    fn stdenv_setup_capture_parses_nul_records_and_merges_over_aterm_lock() {
+        let scratch = "/tmp/mantle-stdenv-capture-XYZ";
+        let coreutils = sp('h', "coreutils-9.5");
+        let pc = sp('i', "pkg-config-wrapper");
+        let mut raw = Vec::new();
+        for rec in [
+            format!("PATH={pc}/bin:{coreutils}/bin:/path-not-set:{scratch}/build/bin"),
+            "CC=gcc".to_string(),
+            format!("NIX_BUILD_TOP={scratch}/build"),
+            format!("out={scratch}/outputs/out"),
+            format!("__MANTLE_IETS_CAPTURE_OUT={scratch}/capture.env0"),
+            format!("PKG_CONFIG_PATH={pc}/lib/pkgconfig"),
+            "HOME=/homeless-shelter".to_string(),
+            "shellHook=echo should-not-override".to_string(),
+            "SHLVL=1".to_string(),
+            "MULTI=line1\nline2".to_string(),
+            "bad-key=1".to_string(),
+        ] {
+            raw.extend_from_slice(rec.as_bytes());
+            raw.push(0);
+        }
+        let outputs: BTreeSet<String> = ["out".to_string()].into_iter().collect();
+        let capture = parse_stdenv_setup_capture(&raw, scratch, &outputs).unwrap();
+        let keys: Vec<&str> = capture.env.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["CC", "MULTI", "PKG_CONFIG_PATH"]);
+        assert_eq!(capture.env.get("MULTI").map(String::as_str), Some("line1\nline2"));
+        assert_eq!(
+            capture.path_entries,
+            vec![PathBuf::from(format!("{pc}/bin")), PathBuf::from(format!("{coreutils}/bin"))]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_devshell_fixture(tmp.path());
+        let mut lock =
+            devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", None).unwrap();
+        merge_stdenv_capture(&mut lock, capture).unwrap();
+        assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("gcc"));
+        assert_eq!(lock.sidecar.env.get("CARGO_TERM_COLOR").map(String::as_str), Some("always"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("echo hello\nexport FOO=\"bar\""));
+        assert_eq!(
+            lock.sidecar.path_entries,
+            vec![
+                PathBuf::from(format!("{}/bin", fx.rustc_out)),
+                PathBuf::from(format!("{}/bin", fx.curl_dev_out)),
+                PathBuf::from(format!("{pc}/bin")),
+                PathBuf::from(format!("{coreutils}/bin")),
+            ]
+        );
+        assert!(lock.store_paths.contains(&coreutils));
+        assert!(lock.store_paths.contains(&pc));
+        assert!(lock.store_paths.contains(&fx.stdenv_out));
+    }
+
+    /// Live proof: cold flake devShell resolution of a real flake with ZERO Nix daemon
+    /// (NIX_REMOTE / NIX_DAEMON_SOCKET_PATH pointed at nonexistent sockets).
+    #[test]
+    fn live_iets_daemon_free_devshell_resolve_vermilion() {
+        let _env_lock = lock_process_env();
+        let live_bin = PathBuf::from("/home/brittonr/.local/bin/iets");
+        let project = PathBuf::from("/home/brittonr/git/brittonr/vermilion");
+        if !is_executable_file(&live_bin) || !project.join("flake.nix").is_file() {
+            return;
+        }
+        let _bin = EnvVarGuard::set(IETS_BIN_ENV, live_bin.as_os_str());
+        let _remote = EnvVarGuard::set("NIX_REMOTE", OsStr::new("unix:///nonexistent/mantle-no-daemon.sock"));
+        let _sock = EnvVarGuard::set("NIX_DAEMON_SOCKET_PATH", OsStr::new("/nonexistent/mantle-no-daemon.sock"));
+
+        let lock = eval_devshell_via_iets_dump_drvs(&project, None, "x86_64-linux").unwrap();
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.system, "x86_64-linux");
+        assert!(lock.flake_lock_blake3.is_some());
+        let drv_path = lock.drv_path.as_deref().unwrap();
+        assert!(drv_path.starts_with(NIX_STORE_PREFIX) && drv_path.ends_with("-nix-shell.drv"), "{drv_path}");
+        assert_eq!(lock.sidecar.env.get("CARGO_TARGET_DIR").map(String::as_str), Some("target"));
+        assert!(lock.sidecar.env.get("VERMILION_Z3").is_some_and(|v| v.ends_with("/bin/z3")));
+        assert!(lock.sidecar.hook.as_deref().is_some_and(|h| h.contains("rustup")));
+        for internal in ["out", "builder", "stdenv", "nativeBuildInputs", "HOME", "NIX_BUILD_TOP", "TMPDIR"] {
+            assert!(!lock.sidecar.env.contains_key(internal), "{internal} leaked");
+        }
+        let path_strs: Vec<String> =
+            lock.sidecar.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        for tool in ["-rustup-", "-git-", "-nodejs-", "-verus-z3-"] {
+            assert!(path_strs.iter().any(|p| p.contains(tool) && p.ends_with("/bin")), "{tool} missing: {path_strs:?}");
+        }
+        assert!(lock.store_paths.iter().any(|p| p.ends_with("-stdenv-linux")));
+        assert!(lock.store_paths.iter().all(|p| p.starts_with(NIX_STORE_PREFIX) && !p.ends_with(".drv")));
+
+        // When stdenv AND every resolved input package are materialized locally, stdenv/setup
+        // capture runs and contributes stdenv's initialPath (coreutils, etc.). When inputs are
+        // cold (not yet materialized), it falls back cleanly to the ATerm-derived lock.
+        let all_inputs_present = lock.store_paths.iter().all(|p| Path::new(p).exists());
+        let has_coreutils = path_strs.iter().any(|p| p.contains("-coreutils-"));
+        eprintln!(
+            "vermilion daemon-free devShell: {} env vars, {} PATH entries, {} store paths, all_inputs_present={}, stdenv capture={}",
+            lock.sidecar.env.len(),
+            path_strs.len(),
+            lock.store_paths.len(),
+            all_inputs_present,
+            has_coreutils
+        );
+        if all_inputs_present {
+            assert!(has_coreutils, "stdenv/setup capture expected coreutils in PATH: {path_strs:?}");
+        }
+    }
+
+    /// Exercises the live `stdenv/setup` capture path against an already-materialized
+    /// `/nix/store/*-stdenv-linux` + `/nix/store/*-bash-*/bin/bash` when present on the host.
+    #[test]
+    fn live_stdenv_setup_capture_runs_when_stdenv_and_bash_exist() {
+        let Ok(entries) = fs::read_dir("/nix/store") else {
+            return;
+        };
+        let mut stdenv_path: Option<String> = None;
+        let mut bash_path: Option<String> = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            if stdenv_path.is_none()
+                && name.ends_with("-stdenv-linux")
+                && p.join("setup").is_file()
+            {
+                stdenv_path = Some(p.to_string_lossy().into_owned());
+            } else if bash_path.is_none()
+                && name.contains("-bash-")
+                && !name.ends_with(".drv")
+                && p.join("bin/bash").is_file()
+            {
+                bash_path = Some(p.join("bin/bash").to_string_lossy().into_owned());
+            }
+            if stdenv_path.is_some() && bash_path.is_some() {
+                break;
+            }
+        }
+        let (Some(stdenv), Some(builder)) = (stdenv_path, bash_path) else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("stdenv".to_string(), stdenv.clone());
+        env.insert("builder".to_string(), builder.clone());
+        env.insert("name".to_string(), "mantle-stdenv-smoke".to_string());
+        env.insert("outputs".to_string(), "out".to_string());
+        env.insert("nativeBuildInputs".to_string(), String::new());
+        env.insert("buildInputs".to_string(), String::new());
+        env.insert("CUSTOM_MANTLE_VAR".to_string(), "preserved".to_string());
+
+        let parsed = ParsedDevShellDrv {
+            root_drv_path: sp('1', "mantle-stdenv-smoke.drv"),
+            builder,
+            env,
+            structured_attrs: false,
+            output_names: ["out".to_string()].into_iter().collect(),
+            root_output_paths: BTreeSet::new(),
+            input_output_paths: [stdenv].into_iter().collect(),
+            input_sources: BTreeSet::new(),
+        };
+
+        let capture = capture_stdenv_setup_env(tmp.path(), &parsed)
+            .expect("stdenv/setup capture should succeed")
+            .expect("stdenv and bash exist on disk");
+        assert_eq!(capture.env.get("CUSTOM_MANTLE_VAR").map(String::as_str), Some("preserved"));
+        let path_strs: Vec<String> =
+            capture.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert!(
+            path_strs.iter().any(|p| p.contains("-coreutils-")),
+            "expected coreutils in captured stdenv/setup PATH: {path_strs:?}"
+        );
     }
 }

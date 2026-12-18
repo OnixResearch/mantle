@@ -5967,6 +5967,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "tonic 0.14.5",
  "tracing",
  "tracing-subscriber",
  "transactional-reconciliation-core",
@@ -5974,6 +5975,7 @@ dependencies = [
  "url",
  "valence-core",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -6019,6 +6021,15 @@ dependencies = [
 name = "mantle-causal-trace-core"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mantle-drvcs-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "serde",
  "serde_json",
 ]

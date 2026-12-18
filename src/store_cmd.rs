@@ -61,7 +61,11 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
             closure: *closure,
             http: from.iter().any(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("s3://")),
         },
-        Action::ServeNixCache { .. } | Action::ServeGrpc { .. } => StoreLeaf::List,
+        Action::ServeNixCache { .. }
+        | Action::ServeGrpc { .. }
+        | Action::ServeNixDaemon { .. }
+        | Action::LazyHydrate { .. }
+        | Action::PublishUserStore { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
             crate::StoreCompositionAction::Realize { .. } => StoreLeaf::CompositionRealize,
@@ -167,6 +171,14 @@ pub fn cmd_store(
         )
     {
         return crate::store_delta_cmd::run(action.clone(), is_json_output);
+    }
+    if let crate::StoreAction::PublishUserStore {
+        paths,
+        cache_dir,
+        signing_key,
+    } = action
+    {
+        return cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json_output);
     }
     let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
@@ -433,6 +445,7 @@ async fn cmd_store_mutation_or_transfer(
             trusted_public_keys,
             trusted,
             build_logs_dir,
+            emit_systemd_user,
         } => {
             cmd_store_serve_grpc_action(context, StoreServeGrpcAction {
                 bind,
@@ -441,8 +454,53 @@ async fn cmd_store_mutation_or_transfer(
                 trusted_public_keys,
                 trusted,
                 build_logs_dir,
+                emit_systemd_user,
             })
             .await
+        }
+        crate::StoreAction::ServeNixDaemon {
+            socket,
+            host_store,
+            substituters,
+            trusted_public_keys,
+            trusted,
+            build_logs_dir,
+        } => {
+            cmd_store_serve_nix_daemon_action(context, StoreServeNixDaemonAction {
+                socket,
+                host_store,
+                substituters,
+                trusted_public_keys,
+                trusted,
+                build_logs_dir,
+            })
+            .await
+        }
+        crate::StoreAction::LazyHydrate {
+            store_paths,
+            substituters,
+            trusted_public_keys,
+            mount_plan,
+        } => {
+            cmd_store_lazy_hydrate_action(context, StoreLazyHydrateAction {
+                store_paths,
+                substituters,
+                trusted_public_keys,
+                mount_plan,
+            })
+            .await
+        }
+        crate::StoreAction::PublishUserStore {
+            paths,
+            cache_dir,
+            signing_key,
+        } => {
+            let is_json = context.is_json_output;
+            tokio::task::spawn_blocking(move || {
+                cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json)
+            })
+            .await
+            .map_err(|err| RunError::Internal(format!("publish-user-store task failed: {err}")))?
         }
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
@@ -670,6 +728,23 @@ struct StoreServeGrpcAction {
     trusted_public_keys: Vec<String>,
     trusted: bool,
     build_logs_dir: Option<PathBuf>,
+    emit_systemd_user: bool,
+}
+
+struct StoreServeNixDaemonAction {
+    socket: Option<PathBuf>,
+    host_store: Option<PathBuf>,
+    substituters: Vec<String>,
+    trusted_public_keys: Vec<String>,
+    trusted: bool,
+    build_logs_dir: Option<PathBuf>,
+}
+
+struct StoreLazyHydrateAction {
+    store_paths: Vec<String>,
+    substituters: Vec<String>,
+    trusted_public_keys: Vec<String>,
+    mount_plan: Option<PathBuf>,
 }
 
 async fn cmd_store_verify_action(context: StoreCommandContext<'_>, action: StoreVerifyAction) -> Result<(), RunError> {
@@ -1034,11 +1109,66 @@ async fn cmd_store_serve_nix_cache_action(
     Ok(())
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::SignalKind;
+        use tokio::signal::unix::signal;
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 async fn cmd_store_serve_grpc_action(
     context: StoreCommandContext<'_>,
     action: StoreServeGrpcAction,
 ) -> Result<(), RunError> {
-    let store = open_store(context).await?;
+    if action.emit_systemd_user {
+        let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
+        let host_store = action
+            .host_store
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(context.store_dir));
+        let (socket_unit, service_unit) = crate::nix_grpc_builder::render_grpc_systemd_user_units(
+            &mantle_bin,
+            &action.bind.to_string(),
+            &host_store,
+        );
+        if context.is_json_output {
+            let payload = serde_json::json!({
+                "socket_unit_name": crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
+                "socket_unit": socket_unit,
+                "service_unit_name": crate::nix_grpc_builder::GRPC_STORE_SERVICE_UNIT,
+                "service_unit": service_unit,
+            });
+            let json = serde_json::to_string_pretty(&payload)
+                .map_err(|err| RunError::Internal(format!("serializing systemd user units: {err}")))?;
+            println!("{json}");
+        } else {
+            println!(
+                "# ~/.config/systemd/user/{}\n{socket_unit}\n# ~/.config/systemd/user/{}\n{service_unit}",
+                crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
+                crate::nix_grpc_builder::GRPC_STORE_SERVICE_UNIT,
+            );
+        }
+        return Ok(());
+    }
+
+    let store = std::sync::Arc::new(open_store(context).await?);
     let mut trusted_public_keys = action.trusted_public_keys;
     if trusted_public_keys.is_empty() && action.substituters.iter().any(|u| u.contains("cache.nixos.org")) {
         trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
@@ -1051,7 +1181,40 @@ async fn cmd_store_serve_grpc_action(
         host_store_root: action.host_store,
         build_logs_dir: action.build_logs_dir,
     };
-    let handle = crunch_store::nix_grpc_server::start_nix_grpc_server(store, config, action.bind)
+    let user_store_dir = crate::nixpkgs_adhoc::default_user_store_dir();
+    let hook: std::sync::Arc<dyn crunch_store::nix_grpc_server::BuildDerivationHook> = std::sync::Arc::new(
+        crate::nix_grpc_builder::MantleBuildDerivationHook::from_grpc_config(
+            std::sync::Arc::clone(&store),
+            &config,
+            user_store_dir,
+        ),
+    );
+    let adopted_listener = crate::nix_grpc_builder::take_systemd_activation_listener()
+        .map_err(|e| RunError::Build(format!("adopting systemd socket-activated listener: {e}")))?;
+    if let Some(listener) = adopted_listener {
+        let handle = crate::nix_grpc_builder::start_nix_grpc_server_on_listener(
+            store,
+            config,
+            listener,
+            Some(hook),
+        )
+        .await
+        .map_err(|e| RunError::Build(format!("starting socket-activated Nix remote gRPC server: {e}")))?;
+        eprintln!(
+            "serving Nix remote gRPC store on {} (systemd socket-activated, StoreDir={}, trusted={})",
+            handle.grpc_url(),
+            context.store_dir,
+            action.trusted,
+        );
+        wait_for_shutdown_signal().await;
+        handle
+            .shutdown()
+            .await
+            .map_err(|e| RunError::Build(format!("shutting down Nix remote gRPC server: {e}")))?;
+        return Ok(());
+    }
+
+    let handle = crunch_store::nix_grpc_server::start_nix_grpc_server_with_hook(store, config, action.bind, hook)
         .await
         .map_err(|e| RunError::Build(format!("starting Nix remote gRPC server: {e}")))?;
     eprintln!(
@@ -1060,11 +1223,175 @@ async fn cmd_store_serve_grpc_action(
         context.store_dir,
         action.trusted,
     );
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
     handle
         .shutdown()
         .await
         .map_err(|e| RunError::Build(format!("shutting down Nix remote gRPC server: {e}")))?;
+    Ok(())
+}
+
+async fn cmd_store_serve_nix_daemon_action(
+    context: StoreCommandContext<'_>,
+    action: StoreServeNixDaemonAction,
+) -> Result<(), RunError> {
+    let store = std::sync::Arc::new(open_store(context).await?);
+    let mut trusted_public_keys = action.trusted_public_keys;
+    if trusted_public_keys.is_empty() && action.substituters.iter().any(|u| u.contains("cache.nixos.org")) {
+        trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
+    }
+    let raw_socket = action
+        .socket
+        .unwrap_or_else(crunch_store::nix_daemon_server::NixDaemonServerConfig::default_socket_path);
+    let socket_path = if raw_socket.is_absolute() {
+        raw_socket
+    } else {
+        std::env::current_dir()
+            .map_err(|e| RunError::Internal(format!("reading current directory for daemon socket: {e}")))?
+            .join(raw_socket)
+    };
+    let config = crunch_store::nix_daemon_server::NixDaemonServerConfig {
+        socket_path,
+        store_dir: store.store_dir().to_string(),
+        trusted: action.trusted,
+        substituters: action.substituters,
+        trusted_public_keys,
+        host_store_root: action.host_store,
+        build_logs_dir: action.build_logs_dir,
+    };
+    let user_store_dir = crate::nixpkgs_adhoc::default_user_store_dir();
+    let hook: std::sync::Arc<dyn crunch_store::nix_grpc_server::BuildDerivationHook> = std::sync::Arc::new(
+        crate::nix_grpc_builder::MantleBuildDerivationHook::from_grpc_config(
+            std::sync::Arc::clone(&store),
+            &config.grpc_config(),
+            user_store_dir,
+        ),
+    );
+    let handle = crunch_store::nix_daemon_server::start_nix_daemon_server_with_arc(store, config, Some(hook))
+        .await
+        .map_err(|e| RunError::Build(format!("starting Nix worker-protocol daemon server: {e}")))?;
+    eprintln!(
+        "serving Nix worker-protocol daemon on {} (StoreDir={}, trusted={})",
+        handle.unix_url(),
+        context.store_dir,
+        action.trusted,
+    );
+    wait_for_shutdown_signal().await;
+    handle
+        .shutdown()
+        .await
+        .map_err(|e| RunError::Build(format!("shutting down Nix worker-protocol daemon server: {e}")))?;
+    Ok(())
+}
+
+async fn cmd_store_lazy_hydrate_action(
+    context: StoreCommandContext<'_>,
+    action: StoreLazyHydrateAction,
+) -> Result<(), RunError> {
+    let effective_store_dir = if context.store_dir == "/mantle/store"
+        && action
+            .store_paths
+            .iter()
+            .all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
+    {
+        "/nix/store".to_string()
+    } else {
+        context.store_dir.to_string()
+    };
+    let substituters = if action.substituters.is_empty() {
+        vec!["https://cache.nixos.org".to_string()]
+    } else {
+        action.substituters
+    };
+    let mut trusted_public_keys = action.trusted_public_keys;
+    if trusted_public_keys.is_empty() && substituters.iter().any(|u| u.contains("cache.nixos.org")) {
+        trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
+    }
+    let config = crunch_store::lazy_store::LazyStoreConfig {
+        store_dir: effective_store_dir,
+        host_store_root: context.output_dir.to_path_buf(),
+        user_store_dir: crate::nixpkgs_adhoc::default_user_store_dir(),
+        metadata_cache_dir: context.state_dir.join("lazy-metadata"),
+        substituters,
+        trusted_public_keys,
+        prefetch_background: false,
+    };
+    let report = crunch_store::lazy_store::hydrate_lazy_closure_metadata(&action.store_paths, &config)
+        .await
+        .map_err(|e| RunError::Build(format!("lazy closure metadata hydration failed: {e}")))?;
+    let fuse_available = crunch_store::lazy_store::check_fuse_available();
+    let mount_plan_rendered = action.mount_plan.as_deref().map(|mountpoint| {
+        crunch_store::lazy_store::render_lazy_mount_plan(&config, &report, mountpoint, fuse_available)
+    });
+    if context.is_json_output {
+        let payload = serde_json::json!({
+            "store_dir": config.store_dir,
+            "metadata_cache_dir": config.metadata_cache_dir,
+            "total_paths": report.total_paths,
+            "already_local": report.already_local,
+            "lazy_hydrated": report.lazy_hydrated,
+            "metadata_cache_hits": report.metadata_cache_hits,
+            "metadata_bytes_fetched": report.metadata_bytes_fetched,
+            "nar_bytes_fetched": report.nar_bytes_fetched,
+            "deferred_nar_bytes": report.deferred_nar_bytes,
+            "elapsed_ms": report.elapsed_ms,
+            "local_paths": report.local_paths,
+            "lazy_paths": report.paths.iter().map(|p| serde_json::json!({
+                "store_path": p.store_path,
+                "nar_hash": p.nar_hash,
+                "nar_size": p.nar_size,
+                "references": p.references,
+                "substituter": p.substituter,
+            })).collect::<Vec<_>>(),
+            "fuse_available": fuse_available,
+            "mount_plan": mount_plan_rendered,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing lazy hydration report: {err}")))?;
+        println!("{json}");
+        return Ok(());
+    }
+    println!(
+        "lazy-hydrated {} path(s) ({} lazy, {} already local, {} metadata cache hits; {} metadata bytes fetched in {} ms, {} NAR bytes deferred)",
+        report.total_paths,
+        report.lazy_hydrated,
+        report.already_local,
+        report.metadata_cache_hits,
+        report.metadata_bytes_fetched,
+        report.elapsed_ms,
+        report.deferred_nar_bytes,
+    );
+    if let Some(plan_text) = mount_plan_rendered {
+        print!("{plan_text}");
+    }
+    Ok(())
+}
+
+fn cmd_store_publish_user_store_sync(
+    paths: &[String],
+    cache_dir: &Path,
+    signing_key: Option<&Path>,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    let user_store = crate::nixpkgs_adhoc::default_user_store_dir();
+    let published =
+        crate::mantle_ux::publish_user_store_paths_to_cache_dir(&user_store, paths, cache_dir, signing_key)?;
+    if is_json_output {
+        let payload = serde_json::json!({
+            "user_store": user_store,
+            "cache_dir": cache_dir,
+            "published_paths": published,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing publish-user-store report: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "published {published} user-store path(s) from {} to {}",
+            user_store.display(),
+            cache_dir.display(),
+        );
+    }
     Ok(())
 }
 

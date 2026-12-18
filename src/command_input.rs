@@ -107,6 +107,9 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::Pull { .. }
         | StoreAction::ServeNixCache { .. }
         | StoreAction::ServeGrpc { .. }
+        | StoreAction::ServeNixDaemon { .. }
+        | StoreAction::LazyHydrate { .. }
+        | StoreAction::PublishUserStore { .. }
         | StoreAction::Archive { .. }
         | StoreAction::Composition { .. }
         | StoreAction::Delta { .. } => StoreCommandAdmission::NotAdministered,
