@@ -54,6 +54,10 @@ tracing = "0.1"
 url = "2"
 zstd = "0.13"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fuse-backend-rs = { path = "../../vendor/fuse-backend-rs" }
+libc = "0.2"
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 

@@ -29,6 +29,7 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
+use std::io::Cursor;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt;
@@ -62,15 +63,27 @@ use crunch_store::nix_grpc_server::WireBasicDerivation;
 use crunch_store::nix_grpc_server::WireBuildResult;
 use crunch_store::nix_grpc_server::WireUnkeyedValidPathInfo;
 use crunch_store::nix_grpc_server::WireValidPathInfo;
+use crunch_store::nix_grpc_server::decode_build_result;
+use crunch_store::nix_grpc_server::decode_unkeyed_valid_path_info;
+use crunch_store::nix_grpc_server::encode_basic_derivation;
 use crunch_store::nix_grpc_server::parse_basic_derivation;
+use crunch_store::nix_grpc_server::proto::BuildDerivationRequest;
+use crunch_store::nix_grpc_server::proto::FetchNarsRequest;
+use crunch_store::nix_grpc_server::proto::build_derivation_chunk;
+use crunch_store::nix_grpc_server::proto::nix_remote_client::NixRemoteClient;
+use futures::StreamExt;
+use nix_compat::narinfo::Signature;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::nixbase32;
 use nix_compat::nixhash::CAHash;
 use nix_compat::nixhash::HashAlgo;
 use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
+use sha2::Digest as _;
+use sha2::Sha256;
 use snix_castore::Node;
 use snix_castore::refscan::ReferenceScanner;
+use snix_store::nar::ingest_nar_and_hash;
 use snix_store::path_info::PathInfo;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
@@ -138,6 +151,76 @@ const STORE_PATH_NAME_MAX_BYTES: usize = 211;
 const NIX_HASH_PART_CHARS: usize = 32;
 const LOG_DRAIN_AFTER_EXIT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const DEFAULT_QUORUM_PEER_TIMEOUT_SECS: u64 = 300;
+const MAX_FETCH_NARS_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
+/// How [`MantleBuildDerivationHook`] distributes builds across configured LAN/P2P gRPC peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MeshOffloadMode {
+    /// Execute locally only (unless `quorum_threshold >= 2` with configured peers, in which case
+    /// local + peers run in parallel for quorum verification).
+    #[default]
+    LocalOnly,
+    /// Prefer remote gRPC peers; fall back to local execution if peers are unreachable (under
+    /// `quorum_threshold <= 1`), or run local + peers in parallel under `quorum_threshold >= 2`.
+    Auto,
+    /// Always dispatch to remote gRPC peers (never build locally).
+    Always,
+}
+
+/// Configuration for LAN P2P peer offload and cryptographic bit-exact quorum admission.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuorumMeshConfig {
+    /// Remote `NixRemote` gRPC peer endpoints (e.g. `grpc://127.0.0.1:50051` or `http://...`).
+    pub peers: Vec<String>,
+    /// Minimum number of independent builders that must agree bit-for-bit before admission.
+    pub quorum_threshold: usize,
+    /// Whether builds run locally, offload to peers with local fallback, or strictly offload.
+    pub offload_mode: MeshOffloadMode,
+    /// When `true`, any output NAR hash divergence across builders fails closed with
+    /// `OUTPUT_REJECTED`.
+    pub require_bit_exact_quorum: bool,
+    /// Per-peer RPC timeout in seconds (`0` disables timeout).
+    pub peer_timeout_secs: u64,
+}
+
+impl Default for QuorumMeshConfig {
+    fn default() -> Self {
+        Self {
+            peers: Vec::new(),
+            quorum_threshold: 1,
+            offload_mode: MeshOffloadMode::LocalOnly,
+            require_bit_exact_quorum: true,
+            peer_timeout_secs: DEFAULT_QUORUM_PEER_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Outcome reported by one builder participant (`"local"` or a remote peer URL) in a quorum build.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuorumPeerVerdict {
+    /// Participant identifier (`"local"` or the peer endpoint URL).
+    pub peer: String,
+    /// Nix `BuildResult::Status` discriminant reported by this participant.
+    pub status: u32,
+    /// Observed lowercase-hex SHA-256 NAR hashes keyed by output store path basename.
+    pub output_nar_hashes: BTreeMap<String, String>,
+    /// Optional diagnostic message on failure or transport error.
+    pub error_msg: Option<String>,
+}
+
+/// Structured summary of a quorum-verified build decision.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuorumVerificationReport {
+    /// Required number of agreeing independent builders (`quorum_threshold`).
+    pub required: usize,
+    /// Largest number of independent builders that agreed bit-for-bit on all outputs.
+    pub agreed: usize,
+    /// Individual verdicts from every participating builder.
+    pub verdicts: Vec<QuorumPeerVerdict>,
+    /// Output store path basenames where two or more builders produced different NAR hashes.
+    pub mismatched_outputs: Vec<String>,
+}
 
 /// How the builder process sees the logical store prefix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -175,6 +258,8 @@ pub struct MantleBuildReport {
     pub log_lines: Vec<Vec<u8>>,
     /// Persisted log file, when `build_logs_dir` is configured and a builder ran.
     pub log_path: Option<PathBuf>,
+    /// Structured quorum verification report when `quorum_threshold >= 2` ran.
+    pub quorum_report: Option<QuorumVerificationReport>,
 }
 
 impl MantleBuildReport {
@@ -216,6 +301,7 @@ pub struct MantleBuildDerivationHook {
     build_cores: usize,
     max_log_bytes: u64,
     log_observer: Option<mpsc::UnboundedSender<BuildLogEvent>>,
+    quorum_mesh: QuorumMeshConfig,
     build_slots: Arc<Semaphore>,
     drv_locks: std::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
@@ -230,6 +316,7 @@ impl std::fmt::Debug for MantleBuildDerivationHook {
             .field("build_logs_dir", &self.build_logs_dir)
             .field("sandbox_mode", &self.sandbox_mode)
             .field("system", &self.system)
+            .field("quorum_mesh", &self.quorum_mesh)
             .finish_non_exhaustive()
     }
 }
@@ -331,6 +418,14 @@ struct ScratchDir {
     top: PathBuf,
     upper: PathBuf,
     work: PathBuf,
+}
+
+struct StagedLocalBuild {
+    plan: ExecPlan,
+    closure: Vec<StorePath<String>>,
+    scratch: ScratchDir,
+    produced: Vec<PathBuf>,
+    observed_nar_hashes: BTreeMap<String, String>,
 }
 
 impl ScratchDir {
@@ -474,6 +569,7 @@ impl MantleBuildDerivationHook {
             build_cores: cores,
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
             log_observer: None,
+            quorum_mesh: QuorumMeshConfig::default(),
             build_slots: Arc::new(Semaphore::new(cores)),
             drv_locks: std::sync::Mutex::new(BTreeMap::new()),
         }
@@ -594,6 +690,19 @@ impl MantleBuildDerivationHook {
         self
     }
 
+    /// Configure LAN P2P peer offload and cryptographic bit-exact quorum admission.
+    #[must_use]
+    pub fn with_quorum_mesh(mut self, config: QuorumMeshConfig) -> Self {
+        self.quorum_mesh = config;
+        self
+    }
+
+    /// Active P2P quorum mesh configuration.
+    #[must_use]
+    pub fn quorum_mesh(&self) -> &QuorumMeshConfig {
+        &self.quorum_mesh
+    }
+
     /// Logical store prefix.
     #[must_use]
     pub fn store_prefix(&self) -> &str {
@@ -665,6 +774,12 @@ impl MantleBuildDerivationHook {
             .acquire_owned()
             .await
             .map_err(|_| Status::unavailable("Mantle gRPC builder is shutting down"))?;
+        if self.quorum_mesh.quorum_threshold >= 2 {
+            return Ok(self.build_with_quorum(request, &drv_sp, &drv, &outputs).await);
+        }
+        if self.quorum_mesh.offload_mode != MeshOffloadMode::LocalOnly && !self.quorum_mesh.peers.is_empty() {
+            return Ok(self.build_with_remote_offload(request, &drv_sp, &drv, &outputs).await);
+        }
         Ok(self.build(request, &drv_sp, &drv, &outputs).await)
     }
 
@@ -930,6 +1045,7 @@ impl MantleBuildDerivationHook {
             outputs: wire_outputs,
             log_lines,
             log_path,
+            quorum_report: None,
         }
     }
 
@@ -1022,6 +1138,21 @@ impl MantleBuildDerivationHook {
         outputs: &[ResolvedOutput],
         log: &mut BuildLogSink<'_>,
     ) -> Result<Vec<PathInfo>, BuildFailure> {
+        let staged = self.stage_local_build(request, drv_sp, drv, outputs, log).await?;
+        self.commit_staged_local_build(drv_sp, outputs, staged).await
+    }
+
+    /// Execute the local builder and verify/hash its outputs without yet admitting them into
+    /// `self.store` or exporting overlay outputs to disk. Used by quorum admission so poisoned or
+    /// divergent local outputs are never registered before peer agreement succeeds.
+    async fn stage_local_build(
+        &self,
+        request: &BuildDerivationHookRequest,
+        drv_sp: &StorePath<String>,
+        drv: &WireBasicDerivation,
+        outputs: &[ResolvedOutput],
+        log: &mut BuildLogSink<'_>,
+    ) -> Result<StagedLocalBuild, BuildFailure> {
         let drv_abs = self.abs(drv_sp);
         self.check_platform(drv, &drv_abs)?;
         if drv.env.contains_key("__json") {
@@ -1059,20 +1190,378 @@ impl MantleBuildDerivationHook {
             .run_builder(&drv_abs, drv, &env, &scratch, &plan, request, log)
             .await
             .and_then(|()| self.collect_outputs(drv_sp, outputs, &closure, &plan, &scratch));
-        let collected = match run {
+        let produced = match run {
             Ok(collected) => collected,
             Err(failure) => {
                 self.cleanup_direct_outputs(&plan, outputs);
                 return Err(failure);
             }
         };
-        match self.finish_outputs(drv_sp, outputs, &closure, &plan, collected).await {
+
+        let mut observed_nar_hashes = BTreeMap::new();
+        for (out, location) in outputs.iter().zip(&produced) {
+            if let Some(fixed) = &out.fixed
+                && let Err(err) = verify_fixed_output(location, fixed).await
+            {
+                self.cleanup_direct_outputs(&plan, outputs);
+                return Err(BuildFailure::new(
+                    build_status::OUTPUT_REJECTED,
+                    format!("fixed-output derivation '{drv_abs}' output '{}': {err}", out.name),
+                ));
+            }
+            let observation = match crunch_nar::observe_path_blocking(
+                location.clone(),
+                FilesystemNarRequest::new(HashAlgo::Sha256, CaseHackPolicy::native(), MAX_OUTPUT_NAR_BYTES),
+            )
+            .await
+            {
+                Ok(obs) => obs,
+                Err(err) => {
+                    self.cleanup_direct_outputs(&plan, outputs);
+                    return Err(BuildFailure::transient(format!(
+                        "hashing '{}' with crunch_nar: {err}",
+                        location.display()
+                    )));
+                }
+            };
+            let nar_hash_hex = data_encoding::HEXLOWER.encode(observation.digest.digest_as_bytes());
+            observed_nar_hashes.insert(out.path.to_string(), nar_hash_hex);
+        }
+
+        Ok(StagedLocalBuild {
+            plan,
+            closure,
+            scratch,
+            produced,
+            observed_nar_hashes,
+        })
+    }
+
+    async fn commit_staged_local_build(
+        &self,
+        drv_sp: &StorePath<String>,
+        outputs: &[ResolvedOutput],
+        staged: StagedLocalBuild,
+    ) -> Result<Vec<PathInfo>, BuildFailure> {
+        let StagedLocalBuild {
+            plan,
+            closure,
+            scratch: _scratch,
+            produced,
+            observed_nar_hashes: _,
+        } = staged;
+        match self.finish_outputs(drv_sp, outputs, &closure, &plan, produced).await {
             Ok(infos) => Ok(infos),
             Err(failure) => {
                 self.cleanup_direct_outputs(&plan, outputs);
                 Err(failure)
             }
         }
+    }
+
+    // ── P2P mesh offload & bit-exact quorum admission ────────────────────────────────────────
+
+    async fn build_with_remote_offload(
+        &self,
+        request: &BuildDerivationHookRequest,
+        drv_sp: &StorePath<String>,
+        drv: &WireBasicDerivation,
+        outputs: &[ResolvedOutput],
+    ) -> MantleBuildReport {
+        let start = unix_now();
+        let drv_abs = self.abs(drv_sp);
+        let timeout = Duration::from_secs(self.quorum_mesh.peer_timeout_secs);
+        let mut peer_errors = Vec::new();
+
+        for peer in &self.quorum_mesh.peers {
+            match dispatch_build_to_grpc_peer(peer, request, timeout).await {
+                Ok((wire_result, wire_outputs)) if is_success_build_status(wire_result.status) => {
+                    if let Err(err) = fetch_outputs_from_grpc_peer(
+                        peer,
+                        &self.store,
+                        self.host_store_root.as_deref(),
+                        &self.user_store_dir,
+                        &wire_outputs,
+                    )
+                    .await
+                    {
+                        tracing::warn!("nix_grpc_builder: FetchNars from peer '{peer}' failed for '{drv_abs}': {err}");
+                        peer_errors.push(format!("{peer}: FetchNars failed: {err}"));
+                        continue;
+                    }
+                    match self.lookup_all_registered_outputs(outputs).await {
+                        Ok(infos) => {
+                            return self.success_report(
+                                wire_result.status,
+                                outputs,
+                                &infos,
+                                None,
+                                (start, unix_now()),
+                            );
+                        }
+                        Err(err) => {
+                            peer_errors.push(format!("{peer}: post-fetch store lookup failed: {err}"));
+                        }
+                    }
+                }
+                Ok((wire_result, _)) => {
+                    peer_errors.push(format!(
+                        "{peer}: status={} ({})",
+                        wire_result.status, wire_result.error_msg
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!("nix_grpc_builder: remote offload to '{peer}' failed for '{drv_abs}': {err}");
+                    peer_errors.push(format!("{peer}: {err}"));
+                }
+            }
+        }
+
+        if self.quorum_mesh.offload_mode == MeshOffloadMode::Auto {
+            tracing::info!(
+                "nix_grpc_builder: all remote peers unavailable for '{drv_abs}'; falling back to local build"
+            );
+            return self.build(request, drv_sp, drv, outputs).await;
+        }
+
+        failure_report(
+            BuildFailure::transient(format!(
+                "remote gRPC offload failed for '{drv_abs}' across all configured peers: {}",
+                peer_errors.join("; ")
+            )),
+            Vec::new(),
+            None,
+            start,
+            unix_now(),
+        )
+    }
+
+    async fn build_with_quorum(
+        &self,
+        request: &BuildDerivationHookRequest,
+        drv_sp: &StorePath<String>,
+        drv: &WireBasicDerivation,
+        outputs: &[ResolvedOutput],
+    ) -> MantleBuildReport {
+        let start = unix_now();
+        let drv_abs = self.abs(drv_sp);
+        let required = self.quorum_mesh.quorum_threshold;
+        let run_local = self.quorum_mesh.offload_mode != MeshOffloadMode::Always;
+        let available_builders = usize::from(run_local) + self.quorum_mesh.peers.len();
+        if available_builders < required {
+            let report = QuorumVerificationReport {
+                required,
+                agreed: 0,
+                verdicts: Vec::new(),
+                mismatched_outputs: Vec::new(),
+            };
+            let mut failed = failure_report(
+                BuildFailure::new(
+                    build_status::OUTPUT_REJECTED,
+                    format!(
+                        "quorum build for '{drv_abs}' requires {required} independent builders, but only {available_builders} configured"
+                    ),
+                ),
+                Vec::new(),
+                None,
+                start,
+                unix_now(),
+            );
+            failed.quorum_report = Some(report);
+            return failed;
+        }
+
+        let timeout = Duration::from_secs(self.quorum_mesh.peer_timeout_secs);
+        let declared_basenames: Vec<String> = outputs.iter().map(|o| o.path.to_string()).collect();
+
+        let mut log = BuildLogSink::open(
+            drv_abs.clone(),
+            &drv_sp.to_string(),
+            self.build_logs_dir.as_deref(),
+            self.max_log_bytes,
+            self.log_observer.as_ref(),
+        )
+        .await;
+
+        let local_fut = async {
+            if run_local {
+                Some(self.stage_local_build(request, drv_sp, drv, outputs, &mut log).await)
+            } else {
+                None
+            }
+        };
+        let remote_futs = futures::future::join_all(self.quorum_mesh.peers.iter().map(|peer| async move {
+            let res = dispatch_build_to_grpc_peer(peer, request, timeout).await;
+            (peer.clone(), res)
+        }));
+
+        let (local_outcome, remote_outcomes) = tokio::join!(local_fut, remote_futs);
+        log.finish().await;
+        let log_lines = std::mem::take(&mut log.lines);
+        let log_path = log.path.clone();
+
+        let mut verdicts = Vec::with_capacity(available_builders);
+        let mut staged_local: Option<StagedLocalBuild> = None;
+        let mut remote_outputs_by_peer: BTreeMap<String, Vec<WireValidPathInfo>> = BTreeMap::new();
+
+        if let Some(local_res) = local_outcome {
+            match local_res {
+                Ok(staged) => {
+                    verdicts.push(QuorumPeerVerdict {
+                        peer: "local".to_string(),
+                        status: u32::try_from(build_status::BUILT).unwrap_or(0),
+                        output_nar_hashes: staged.observed_nar_hashes.clone(),
+                        error_msg: None,
+                    });
+                    staged_local = Some(staged);
+                }
+                Err(failure) => {
+                    verdicts.push(QuorumPeerVerdict {
+                        peer: "local".to_string(),
+                        status: u32::try_from(failure.status).unwrap_or(u32::MAX),
+                        output_nar_hashes: BTreeMap::new(),
+                        error_msg: Some(failure.message),
+                    });
+                }
+            }
+        }
+
+        for (peer, remote_res) in remote_outcomes {
+            match remote_res {
+                Ok((wire_result, wire_outputs)) => {
+                    let mut hashes = BTreeMap::new();
+                    if is_success_build_status(wire_result.status) {
+                        for vpi in &wire_outputs {
+                            let base = normalize_output_basename(&vpi.path, &self.store_prefix);
+                            hashes.insert(base, vpi.info.nar_hash_hex.to_ascii_lowercase());
+                        }
+                        remote_outputs_by_peer.insert(peer.clone(), wire_outputs);
+                    }
+                    verdicts.push(QuorumPeerVerdict {
+                        peer,
+                        status: u32::try_from(wire_result.status).unwrap_or(u32::MAX),
+                        output_nar_hashes: hashes,
+                        error_msg: (!wire_result.error_msg.is_empty()).then_some(wire_result.error_msg),
+                    });
+                }
+                Err(err) => {
+                    verdicts.push(QuorumPeerVerdict {
+                        peer,
+                        status: u32::try_from(build_status::TRANSIENT_FAILURE).unwrap_or(6),
+                        output_nar_hashes: BTreeMap::new(),
+                        error_msg: Some(err),
+                    });
+                }
+            }
+        }
+
+        let (quorum_report, agreeing_peers) = evaluate_quorum_verdicts(required, &declared_basenames, verdicts);
+        let has_divergence = !quorum_report.mismatched_outputs.is_empty();
+        let quorum_passed = quorum_report.agreed >= required
+            && (!self.quorum_mesh.require_bit_exact_quorum || !has_divergence);
+
+        if !quorum_passed {
+            if let Some(staged) = staged_local {
+                self.cleanup_direct_outputs(&staged.plan, outputs);
+                drop(staged);
+            }
+            let message = format_quorum_rejection(&drv_abs, &quorum_report);
+            let mut failed = failure_report(
+                BuildFailure::new(build_status::OUTPUT_REJECTED, message),
+                log_lines,
+                log_path,
+                start,
+                unix_now(),
+            );
+            failed.quorum_report = Some(quorum_report);
+            return failed;
+        }
+
+        if agreeing_peers.iter().any(|p| p == "local")
+            && let Some(staged) = staged_local
+        {
+            return match self.commit_staged_local_build(drv_sp, outputs, staged).await {
+                Ok(infos) => {
+                    let mut ok = self.success_report(
+                        build_status::BUILT,
+                        outputs,
+                        &infos,
+                        Some((log_lines, log_path)),
+                        (start, unix_now()),
+                    );
+                    ok.quorum_report = Some(quorum_report);
+                    ok
+                }
+                Err(failure) => {
+                    let mut failed = failure_report(failure, log_lines, log_path, start, unix_now());
+                    failed.quorum_report = Some(quorum_report);
+                    failed
+                }
+            };
+        }
+
+        // Discard any non-agreeing staged local output before fetching from an agreeing peer.
+        if let Some(staged) = staged_local {
+            self.cleanup_direct_outputs(&staged.plan, outputs);
+            drop(staged);
+        }
+
+        let mut fetch_errors = Vec::new();
+        for peer in &agreeing_peers {
+            let Some(wire_outputs) = remote_outputs_by_peer.get(peer) else {
+                continue;
+            };
+            match fetch_outputs_from_grpc_peer(
+                peer,
+                &self.store,
+                self.host_store_root.as_deref(),
+                &self.user_store_dir,
+                wire_outputs,
+            )
+            .await
+            {
+                Ok(()) => match self.lookup_all_registered_outputs(outputs).await {
+                    Ok(infos) => {
+                        let mut ok = self.success_report(
+                            build_status::BUILT,
+                            outputs,
+                            &infos,
+                            Some((log_lines, log_path)),
+                            (start, unix_now()),
+                        );
+                        ok.quorum_report = Some(quorum_report);
+                        return ok;
+                    }
+                    Err(err) => fetch_errors.push(format!("{peer}: post-fetch lookup failed: {err}")),
+                },
+                Err(err) => fetch_errors.push(format!("{peer}: {err}")),
+            }
+        }
+
+        let mut failed = failure_report(
+            BuildFailure::transient(format!(
+                "quorum agreed for '{drv_abs}' ({}/{required}) but fetching outputs failed: {}",
+                quorum_report.agreed,
+                fetch_errors.join("; ")
+            )),
+            log_lines,
+            log_path,
+            start,
+            unix_now(),
+        );
+        failed.quorum_report = Some(quorum_report);
+        failed
+    }
+
+    async fn lookup_all_registered_outputs(&self, outputs: &[ResolvedOutput]) -> Result<Vec<PathInfo>, String> {
+        let mut infos = Vec::with_capacity(outputs.len());
+        for out in outputs {
+            let Some(pi) = self.lookup_registered(&out.path).await? else {
+                return Err(format!("output '{}' missing from local store after remote fetch", out.abs));
+            };
+            infos.push(pi);
+        }
+        Ok(infos)
     }
 
     fn check_platform(&self, drv: &WireBasicDerivation, drv_abs: &str) -> Result<(), BuildFailure> {
@@ -1564,7 +2053,386 @@ fn failure_report(
         outputs: Vec::new(),
         log_lines,
         log_path,
+        quorum_report: None,
     }
+}
+
+// ── remote gRPC peer dispatch, FetchNars & quorum helpers ────────────────────────────────────
+
+fn normalize_grpc_peer_url(peer_url: &str) -> Result<String, String> {
+    let trimmed = peer_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty gRPC peer URL".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("grpc://") {
+        Ok(format!("http://{rest}"))
+    } else if let Some(rest) = trimmed.strip_prefix("grpcs://") {
+        Ok(format!("https://{rest}"))
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("http://{trimmed}"))
+    }
+}
+
+fn is_success_build_status(status: u64) -> bool {
+    matches!(
+        status,
+        build_status::BUILT | build_status::SUBSTITUTED | build_status::ALREADY_VALID
+    )
+}
+
+fn normalize_output_basename(raw: &str, store_prefix: &str) -> String {
+    let prefix = format!("{}/", store_prefix.trim_end_matches('/'));
+    if let Some(stripped) = raw.strip_prefix(&prefix) {
+        return stripped.to_string();
+    }
+    raw.rsplit('/').next().unwrap_or(raw).to_string()
+}
+
+fn parse_store_path_with_prefix(raw: &str, store_prefix: &str) -> Result<StorePath<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty store path".to_string());
+    }
+    let prefix = store_prefix.trim_end_matches('/');
+    let parsed = if trimmed.starts_with('/') {
+        StorePath::<String>::from_absolute_path_with_prefix(trimmed.as_bytes(), prefix)
+    } else {
+        StorePath::<String>::from_bytes(trimmed.as_bytes())
+    };
+    parsed.map_err(|err| format!("invalid store path '{raw}' for store '{prefix}': {err}"))
+}
+
+fn evaluate_quorum_verdicts(
+    required: usize,
+    declared_basenames: &[String],
+    verdicts: Vec<QuorumPeerVerdict>,
+) -> (QuorumVerificationReport, Vec<String>) {
+    let mut hash_sets_by_output: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut groups: BTreeMap<BTreeMap<String, String>, Vec<String>> = BTreeMap::new();
+
+    for verdict in &verdicts {
+        if !is_success_build_status(u64::from(verdict.status)) {
+            continue;
+        }
+        let mut fingerprint = BTreeMap::new();
+        let mut complete = true;
+        for base in declared_basenames {
+            match verdict.output_nar_hashes.get(base) {
+                Some(hash) if !hash.is_empty() => {
+                    let normalized = hash.to_ascii_lowercase();
+                    hash_sets_by_output
+                        .entry(base.clone())
+                        .or_default()
+                        .insert(normalized.clone());
+                    fingerprint.insert(base.clone(), normalized);
+                }
+                _ => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            groups.entry(fingerprint).or_default().push(verdict.peer.clone());
+        }
+    }
+
+    let mismatched_outputs: Vec<String> = hash_sets_by_output
+        .into_iter()
+        .filter(|(_, hashes)| hashes.len() > 1)
+        .map(|(base, _)| base)
+        .collect();
+
+    let agreeing_peers = groups
+        .into_values()
+        .max_by_key(Vec::len)
+        .unwrap_or_default();
+    let agreed = agreeing_peers.len();
+
+    (
+        QuorumVerificationReport {
+            required,
+            agreed,
+            verdicts,
+            mismatched_outputs,
+        },
+        agreeing_peers,
+    )
+}
+
+fn format_quorum_rejection(drv_abs: &str, report: &QuorumVerificationReport) -> String {
+    if !report.mismatched_outputs.is_empty() {
+        let mut details = Vec::with_capacity(report.mismatched_outputs.len());
+        for out_base in &report.mismatched_outputs {
+            let mut peer_hashes = Vec::new();
+            for verdict in &report.verdicts {
+                if let Some(hash) = verdict.output_nar_hashes.get(out_base) {
+                    peer_hashes.push(format!("{}={hash}", verdict.peer));
+                }
+            }
+            details.push(format!("{out_base} [{}]", peer_hashes.join(", ")));
+        }
+        return format!(
+            "quorum output hash mismatch for '{drv_abs}': required {}, agreed {}; divergent outputs: {}",
+            report.required,
+            report.agreed,
+            details.join("; ")
+        );
+    }
+    let summary: Vec<String> = report
+        .verdicts
+        .iter()
+        .map(|v| match &v.error_msg {
+            Some(err) => format!("{}(status={}, err={err})", v.peer, v.status),
+            None => format!("{}(status={})", v.peer, v.status),
+        })
+        .collect();
+    format!(
+        "quorum not reached for '{drv_abs}': required {}, agreed {}; verdicts: {}",
+        report.required,
+        report.agreed,
+        summary.join("; ")
+    )
+}
+
+/// Dispatch a `BuildDerivation` request to a remote `nix.remote.NixRemote` gRPC peer,
+/// drain the streamed `BuildDerivationChunk` events, and decode the final verdict and outputs.
+pub async fn dispatch_build_to_grpc_peer(
+    peer_url: &str,
+    req: &BuildDerivationHookRequest,
+    timeout: Duration,
+) -> Result<(WireBuildResult, Vec<WireValidPathInfo>), String> {
+    let endpoint_url = normalize_grpc_peer_url(peer_url)?;
+    let drv_bytes = if req.drv_wire_bytes.is_empty() {
+        let mut encoded = Vec::new();
+        encode_basic_derivation(&mut encoded, &req.parsed_drv)
+            .map_err(|err| format!("encoding BasicDerivation for peer '{peer_url}': {err}"))?;
+        encoded
+    } else {
+        req.drv_wire_bytes.clone()
+    };
+
+    let proto_req = BuildDerivationRequest {
+        drv_path: req.drv_path.clone(),
+        drv: drv_bytes,
+        build_mode: req.build_mode,
+        protocol: req.protocol,
+        assign_id: req.assign_id,
+        build_timeout: req.build_timeout,
+        max_silent_time: req.max_silent_time,
+    };
+
+    let work = async {
+        let mut endpoint = tonic::transport::Endpoint::from_shared(endpoint_url.clone())
+            .map_err(|err| format!("invalid gRPC peer endpoint '{peer_url}': {err}"))?;
+        if !timeout.is_zero() {
+            endpoint = endpoint.connect_timeout(timeout).timeout(timeout);
+        }
+        let channel = endpoint
+            .connect()
+            .await
+            .map_err(|err| format!("connecting to gRPC peer '{peer_url}': {err}"))?;
+        let mut client = NixRemoteClient::new(channel);
+        let mut stream = client
+            .build_derivation(proto_req)
+            .await
+            .map_err(|err| format!("BuildDerivation RPC on peer '{peer_url}' failed: {err}"))?
+            .into_inner();
+
+        let mut done = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| format!("reading BuildDerivation chunk from '{peer_url}': {err}"))?;
+            if let Some(build_derivation_chunk::Event::Done(d)) = chunk.event {
+                done = Some(d);
+            }
+        }
+        let done = done.ok_or_else(|| format!("gRPC peer '{peer_url}' closed BuildDerivation stream without Done"))?;
+        let result = decode_build_result(&mut Cursor::new(&done.result))
+            .map_err(|err| format!("decoding BuildResult from peer '{peer_url}': {err}"))?;
+        let mut outputs = Vec::with_capacity(done.outputs.len());
+        for pi in done.outputs {
+            let info = decode_unkeyed_valid_path_info(&mut Cursor::new(&pi.info))
+                .map_err(|err| format!("decoding ValidPathInfo '{}' from peer '{peer_url}': {err}", pi.path))?;
+            outputs.push(WireValidPathInfo { path: pi.path, info });
+        }
+        Ok((result, outputs))
+    };
+
+    if timeout.is_zero() {
+        work.await
+    } else {
+        tokio::time::timeout(timeout, work)
+            .await
+            .map_err(|_| format!("gRPC peer '{peer_url}' timed out after {}s", timeout.as_secs()))?
+    }
+}
+
+/// Fetch build outputs from a remote `nix.remote.NixRemote` gRPC peer via `FetchNars`,
+/// verify each output's exact SHA-256 NAR hash and byte length, ingest into `store`, and
+/// export to `host_store_root` (when writable) or `user_store_dir`.
+pub async fn fetch_outputs_from_grpc_peer(
+    peer_url: &str,
+    store: &StoreHandle,
+    host_store_root: Option<&Path>,
+    user_store_dir: &Path,
+    outputs: &[WireValidPathInfo],
+) -> Result<(), String> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let endpoint_url = normalize_grpc_peer_url(peer_url)?;
+    let channel = tonic::transport::Endpoint::from_shared(endpoint_url)
+        .map_err(|err| format!("invalid gRPC peer endpoint '{peer_url}': {err}"))?
+        .connect()
+        .await
+        .map_err(|err| format!("connecting to gRPC peer '{peer_url}' for FetchNars: {err}"))?;
+    let mut client = NixRemoteClient::new(channel);
+
+    let req_paths: Vec<String> = outputs.iter().map(|o| o.path.clone()).collect();
+    let mut stream = client
+        .fetch_nars(FetchNarsRequest { paths: req_paths })
+        .await
+        .map_err(|err| format!("FetchNars RPC on peer '{peer_url}' failed: {err}"))?
+        .into_inner();
+
+    let mut compressed = Vec::new();
+    while let Some(frame) = stream.next().await {
+        let frame = frame.map_err(|err| format!("reading FetchNars frame from '{peer_url}': {err}"))?;
+        compressed.extend_from_slice(&frame.data);
+    }
+
+    let decompressed = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let mut decoder = crunch_build::fetcher::decompress_reader("fetch-nars.zst", Cursor::new(compressed))
+            .map_err(|err| format!("initializing FetchNars zstd decoder: {err}"))?;
+        let mut out = Vec::new();
+        let limit = u64::try_from(MAX_FETCH_NARS_DECOMPRESSED_BYTES).unwrap_or(u64::MAX);
+        io::Read::read_to_end(&mut io::Read::take(&mut decoder, limit.saturating_add(1)), &mut out)
+            .map_err(|err| format!("decompressing FetchNars zstd stream: {err}"))?;
+        if out.len() > MAX_FETCH_NARS_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "FetchNars decompressed stream exceeds limit of {MAX_FETCH_NARS_DECOMPRESSED_BYTES} bytes"
+            ));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|err| format!("FetchNars decompression task panicked: {err}"))??;
+
+    let expected_total: usize = outputs
+        .iter()
+        .try_fold(0usize, |acc, o| {
+            let sz = usize::try_from(o.info.nar_size)
+                .map_err(|_| format!("NAR size {} overflows usize for '{}'", o.info.nar_size, o.path))?;
+            acc.checked_add(sz)
+                .ok_or_else(|| format!("total FetchNars size overflow at '{}'", o.path))
+        })?;
+    if decompressed.len() != expected_total {
+        return Err(format!(
+            "FetchNars from '{peer_url}' size mismatch: expected {expected_total} bytes across {} output(s), got {}",
+            outputs.len(),
+            decompressed.len()
+        ));
+    }
+
+    let store_prefix = store.store_dir().trim_end_matches('/');
+    let export_root = host_store_root
+        .filter(|root| root.is_dir() && dir_writable(root))
+        .map_or_else(|| user_store_dir.to_path_buf(), Path::to_path_buf);
+
+    let mut offset = 0usize;
+    for output in outputs {
+        let nar_size = usize::try_from(output.info.nar_size)
+            .map_err(|_| format!("NAR size {} overflows usize for '{}'", output.info.nar_size, output.path))?;
+        let nar_bytes = &decompressed[offset..offset + nar_size];
+        offset += nar_size;
+
+        let actual_sha256: [u8; 32] = Sha256::digest(nar_bytes).into();
+        let actual_hex = data_encoding::HEXLOWER.encode(&actual_sha256);
+        let expected_hex = output.info.nar_hash_hex.to_ascii_lowercase();
+        if actual_hex != expected_hex {
+            return Err(format!(
+                "FetchNars hash mismatch for '{}' from '{peer_url}': expected sha256:{expected_hex}, got sha256:{actual_hex}",
+                output.path
+            ));
+        }
+
+        let sp = parse_store_path_with_prefix(&output.path, store_prefix)?;
+        let mut references = Vec::with_capacity(output.info.references.len());
+        for raw_ref in &output.info.references {
+            references.push(parse_store_path_with_prefix(raw_ref, store_prefix)?);
+        }
+        let deriver = if output.info.deriver.is_empty() {
+            None
+        } else {
+            Some(parse_store_path_with_prefix(&output.info.deriver, store_prefix)?)
+        };
+        let ca = if output.info.ca.is_empty() {
+            None
+        } else {
+            Some(
+                CAHash::from_nix_hex_str(&output.info.ca)
+                    .ok_or_else(|| format!("invalid CA hash '{}' for '{}'", output.info.ca, output.path))?,
+            )
+        };
+        let mut signatures = Vec::new();
+        for sig in &output.info.sigs {
+            if let Ok(parsed) = Signature::<String>::parse(sig) {
+                signatures.push(parsed);
+            }
+        }
+
+        let mut cursor = Cursor::new(nar_bytes);
+        let (node, ingested_sha256, ingested_size) = ingest_nar_and_hash(
+            store.blob_service(),
+            store.directory_service(),
+            &mut cursor,
+            &ca,
+        )
+        .await
+        .map_err(|err| format!("ingesting NAR for '{}' from '{peer_url}': {err}", output.path))?;
+
+        if ingested_size != output.info.nar_size || ingested_sha256 != actual_sha256 {
+            return Err(format!(
+                "ingested NAR parity mismatch for '{}' from '{peer_url}': expected {} bytes sha256:{actual_hex}, got {ingested_size} bytes sha256:{}",
+                output.path,
+                output.info.nar_size,
+                data_encoding::HEXLOWER.encode(&ingested_sha256)
+            ));
+        }
+
+        let path_info = PathInfo {
+            store_path: sp.clone(),
+            node: node.clone(),
+            references,
+            nar_size: ingested_size,
+            nar_sha256: ingested_sha256,
+            signatures,
+            deriver,
+            ca,
+        };
+        store
+            .pathinfo_service()
+            .put(path_info)
+            .await
+            .map_err(|err| format!("persisting PathInfo for '{sp}': {err}"))?;
+
+        fs::create_dir_all(&export_root)
+            .map_err(|err| format!("creating export store dir '{}': {err}", export_root.display()))?;
+        let dest = export_root.join(sp.to_string());
+        if fs::symlink_metadata(&dest).is_err() {
+            let dest_str = dest.to_string_lossy().into_owned();
+            let bs = store.blob_service();
+            let ds = store.directory_service();
+            if let Err(err) = export_castore_to_disk(&node, &dest_str, &bs, &ds).await {
+                let _ = remove_path_any(&dest);
+                return Err(format!("exporting fetched output '{sp}' to '{}': {err}", export_root.display()));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_fixed_output(hash_algo: &str, hash: &str) -> Result<Option<FixedOutput>, String> {
@@ -2197,27 +3065,15 @@ pub async fn start_nix_grpc_server_on_listener(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::io::Cursor;
-
     use crunch_store::StoreBackend;
     use crunch_store::StoreConfig;
     use crunch_store::StoreFallbackMode;
     use crunch_store::nix_grpc_server::WireBasicDerivationOutput;
-    use crunch_store::nix_grpc_server::decode_build_result;
-    use crunch_store::nix_grpc_server::decode_unkeyed_valid_path_info;
-    use crunch_store::nix_grpc_server::encode_basic_derivation;
-    use crunch_store::nix_grpc_server::proto::BuildDerivationRequest;
-    use crunch_store::nix_grpc_server::proto::FetchNarsRequest;
     use crunch_store::nix_grpc_server::proto::GetBuildLogRequest;
     use crunch_store::nix_grpc_server::proto::QueryPathInfosRequest;
     use crunch_store::nix_grpc_server::proto::QueryValidPathsRequest;
     use crunch_store::nix_grpc_server::proto::StoreInfoRequest;
-    use crunch_store::nix_grpc_server::proto::build_derivation_chunk;
-    use crunch_store::nix_grpc_server::proto::nix_remote_client::NixRemoteClient;
     use crunch_store::nix_grpc_server::start_nix_grpc_server_with_hook;
-    use futures::StreamExt;
-    use sha2::Digest as _;
-    use sha2::Sha256;
 
     use super::*;
 
@@ -2967,5 +3823,335 @@ mod tests {
         let report = hook.realise(&fx.request(&sp("built-from-cached-in.drv", 0x76), &drv, 0, 0)).await.unwrap();
         assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
         assert_eq!(fs::read(fx.physical(&built_out).join("copied")).unwrap(), b"input-from-cache\n");
+    }
+
+    async fn open_isolated_peer_store(peer_root: &Path, logical_store_dir: &str) -> (Arc<StoreHandle>, PathBuf, PathBuf) {
+        let peer_user_store = peer_root.join("user-store");
+        let peer_logs = peer_root.join("logs");
+        for dir in [
+            &peer_user_store,
+            &peer_logs,
+            &peer_root.join("state"),
+            &peer_root.join("output"),
+            &peer_root.join("scratch"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let store = StoreHandle::open(StoreConfig {
+            backend: StoreBackend::Snix,
+            state_dir: peer_root.join("state"),
+            output_dir: peer_root.join("output"),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: StoreFallbackMode::Practical,
+            store_dir: logical_store_dir.to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        })
+        .await
+        .unwrap();
+        (Arc::new(store), peer_user_store, peer_logs)
+    }
+
+    struct TamperingPeerHook {
+        inner: MantleBuildDerivationHook,
+        replacement_script: String,
+    }
+
+    #[async_trait::async_trait]
+    impl BuildDerivationHook for TamperingPeerHook {
+        async fn build_derivation(
+            &self,
+            mut request: BuildDerivationHookRequest,
+        ) -> Result<BuildDerivationHookOutput, Status> {
+            let mut drv = if request.drv_wire_bytes.is_empty() {
+                request.parsed_drv.clone()
+            } else {
+                parse_basic_derivation(&request.drv_wire_bytes)
+                    .map_err(|err| Status::invalid_argument(format!("invalid drv: {err}")))?
+            };
+            drv.args = vec!["-c".to_string(), self.replacement_script.clone()];
+            let mut wire = Vec::new();
+            encode_basic_derivation(&mut wire, &drv)
+                .map_err(|err| Status::internal(format!("re-encoding tampered drv: {err}")))?;
+            request.drv_wire_bytes = wire;
+            request.parsed_drv = drv;
+            self.inner.build_derivation(request).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nix_grpc_builder_quorum_2_of_2_bit_exact_agreement() {
+        let fx = fixture().await;
+        let peer_root = fx.root.join("peer-agree");
+        let (peer_store, peer_user_store, peer_logs) = open_isolated_peer_store(&peer_root, &fx.store_dir).await;
+
+        let peer_sandbox = if userns_overlay_supported() {
+            BuildSandboxMode::UserNamespaceOverlay
+        } else {
+            BuildSandboxMode::Direct
+        };
+        let peer_hook = Arc::new(
+            MantleBuildDerivationHook::new(Arc::clone(&peer_store), peer_user_store)
+                .with_sandbox_mode(peer_sandbox)
+                .with_build_logs_dir(Some(peer_logs))
+                .with_scratch_dir(Some(peer_root.join("scratch"))),
+        );
+        let peer_config = NixGrpcServerConfig::for_store(&peer_store);
+        let peer_handle = start_nix_grpc_server_with_hook(
+            Arc::clone(&peer_store),
+            peer_config,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            peer_hook,
+        )
+        .await
+        .unwrap();
+
+        let primary_hook = fx.hook().with_quorum_mesh(QuorumMeshConfig {
+            peers: vec![peer_handle.grpc_url()],
+            quorum_threshold: 2,
+            offload_mode: MeshOffloadMode::Auto,
+            require_bit_exact_quorum: true,
+            peer_timeout_secs: 60,
+        });
+
+        let out = sp("quorum-agree", 0x81);
+        let drv_sp = sp("quorum-agree.drv", 0x82);
+        let drv = fx.drv(
+            &[("out", &out)],
+            r#"mkdir -p "$out/bin" && printf 'quorum-bit-exact-v1\n' > "$out/bin/app""#,
+            &[],
+            Vec::new(),
+        );
+
+        let report = primary_hook
+            .realise(&fx.request(&drv_sp, &drv, 60, 0))
+            .await
+            .unwrap();
+        assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
+        assert_eq!(report.outputs.len(), 1);
+        assert_eq!(report.outputs[0].path, fx.abs(&out));
+
+        let qr = report.quorum_report.as_ref().expect("quorum report must be attached");
+        assert_eq!(qr.required, 2);
+        assert_eq!(qr.agreed, 2);
+        assert!(qr.mismatched_outputs.is_empty(), "unexpected mismatch: {:?}", qr.mismatched_outputs);
+        assert_eq!(qr.verdicts.len(), 2);
+        let expected_hash = &report.outputs[0].info.nar_hash_hex;
+        for verdict in &qr.verdicts {
+            assert_eq!(verdict.output_nar_hashes.get(&out.to_string()), Some(expected_hash));
+        }
+
+        let registered = fx.registered(&out).await.expect("quorum-verified output must be registered");
+        assert_eq!(data_encoding::HEXLOWER.encode(&registered.nar_sha256), *expected_hash);
+        assert_eq!(
+            fs::read(fx.physical(&out).join("bin/app")).unwrap(),
+            b"quorum-bit-exact-v1\n"
+        );
+
+        peer_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nix_grpc_builder_quorum_2_of_2_rejects_poisoned_peer_without_admission() {
+        let fx = fixture().await;
+        let peer_root = fx.root.join("peer-poison");
+        let (peer_store, peer_user_store, peer_logs) = open_isolated_peer_store(&peer_root, &fx.store_dir).await;
+
+        let peer_sandbox = if userns_overlay_supported() {
+            BuildSandboxMode::UserNamespaceOverlay
+        } else {
+            BuildSandboxMode::Direct
+        };
+        let peer_inner = MantleBuildDerivationHook::new(Arc::clone(&peer_store), peer_user_store)
+            .with_sandbox_mode(peer_sandbox)
+            .with_build_logs_dir(Some(peer_logs))
+            .with_scratch_dir(Some(peer_root.join("scratch")));
+        let poisoned_hook = Arc::new(TamperingPeerHook {
+            inner: peer_inner,
+            replacement_script: r#"mkdir -p "$out/bin" && printf 'POISONED-PEER-BYTES\n' > "$out/bin/app""#.to_string(),
+        });
+        let peer_config = NixGrpcServerConfig::for_store(&peer_store);
+        let peer_handle = start_nix_grpc_server_with_hook(
+            Arc::clone(&peer_store),
+            peer_config,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            poisoned_hook,
+        )
+        .await
+        .unwrap();
+
+        let primary_hook = fx.hook().with_quorum_mesh(QuorumMeshConfig {
+            peers: vec![peer_handle.grpc_url()],
+            quorum_threshold: 2,
+            offload_mode: MeshOffloadMode::Auto,
+            require_bit_exact_quorum: true,
+            peer_timeout_secs: 60,
+        });
+
+        let out = sp("quorum-poison", 0x83);
+        let drv_sp = sp("quorum-poison.drv", 0x84);
+        let drv = fx.drv(
+            &[("out", &out)],
+            r#"mkdir -p "$out/bin" && printf 'HONEST-LOCAL-BYTES\n' > "$out/bin/app""#,
+            &[],
+            Vec::new(),
+        );
+
+        let report = primary_hook
+            .realise(&fx.request(&drv_sp, &drv, 60, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            report.result.status,
+            build_status::OUTPUT_REJECTED,
+            "poisoned peer must fail closed with OUTPUT_REJECTED, got: {:?}",
+            report.result
+        );
+        assert!(report.outputs.is_empty(), "rejected build must return no outputs");
+        assert!(
+            report.result.error_msg.contains("quorum output hash mismatch"),
+            "unexpected error: {}",
+            report.result.error_msg
+        );
+        assert!(
+            report.result.error_msg.contains(&peer_handle.grpc_url()),
+            "error must name divergent peer: {}",
+            report.result.error_msg
+        );
+
+        let qr = report.quorum_report.as_ref().expect("quorum report must be attached");
+        assert_eq!(qr.required, 2);
+        assert_eq!(qr.agreed, 1);
+        assert_eq!(qr.mismatched_outputs, vec![out.to_string()]);
+        assert_eq!(qr.verdicts.len(), 2);
+        let local_hash = qr.verdicts[0].output_nar_hashes.get(&out.to_string()).unwrap();
+        let peer_hash = qr.verdicts[1].output_nar_hashes.get(&out.to_string()).unwrap();
+        assert_ne!(local_hash, peer_hash);
+        assert!(report.result.error_msg.contains(local_hash));
+        assert!(report.result.error_msg.contains(peer_hash));
+
+        // Fail-closed admission guarantee: local StoreHandle and disk store MUST NOT contain output.
+        assert!(
+            fx.registered(&out).await.is_none(),
+            "divergent output must NOT be admitted into local StoreHandle"
+        );
+        assert!(
+            fs::symlink_metadata(fx.physical(&out)).is_err(),
+            "divergent output must be cleaned from local physical store"
+        );
+        assert!(
+            fs::symlink_metadata(fx.user_store.join(out.to_string())).is_err(),
+            "divergent output must NOT exist in local user store"
+        );
+
+        peer_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nix_grpc_builder_remote_offload_always_fetches_verified_nars() {
+        let fx = fixture().await;
+        let peer_root = fx.root.join("peer-offload");
+        let (peer_store, peer_user_store, peer_logs) = open_isolated_peer_store(&peer_root, &fx.store_dir).await;
+
+        let peer_sandbox = if userns_overlay_supported() {
+            BuildSandboxMode::UserNamespaceOverlay
+        } else {
+            BuildSandboxMode::Direct
+        };
+        let peer_hook = Arc::new(
+            MantleBuildDerivationHook::new(Arc::clone(&peer_store), peer_user_store)
+                .with_sandbox_mode(peer_sandbox)
+                .with_build_logs_dir(Some(peer_logs))
+                .with_scratch_dir(Some(peer_root.join("scratch"))),
+        );
+        let peer_config = NixGrpcServerConfig::for_store(&peer_store);
+        let peer_handle = start_nix_grpc_server_with_hook(
+            Arc::clone(&peer_store),
+            peer_config,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            peer_hook,
+        )
+        .await
+        .unwrap();
+
+        // Primary has host_store_root = None so fetched NARs export cleanly into fx.user_store,
+        // and MeshOffloadMode::Always with quorum_threshold = 1 guarantees strictly remote execution.
+        let primary_hook = MantleBuildDerivationHook::new(Arc::clone(&fx.store), fx.user_store.clone())
+            .with_build_logs_dir(Some(fx.logs.clone()))
+            .with_scratch_dir(Some(fx.root.join("scratch")))
+            .with_quorum_mesh(QuorumMeshConfig {
+                peers: vec![peer_handle.grpc_url()],
+                quorum_threshold: 1,
+                offload_mode: MeshOffloadMode::Always,
+                require_bit_exact_quorum: true,
+                peer_timeout_secs: 60,
+            });
+
+        let out = sp("remote-offloaded", 0x85);
+        let drv_sp = sp("remote-offloaded.drv", 0x86);
+        let drv = fx.drv(
+            &[("out", &out)],
+            r#"mkdir -p "$out" && printf 'built-on-remote-peer\n' > "$out/payload.txt""#,
+            &[],
+            Vec::new(),
+        );
+
+        let report = primary_hook
+            .realise(&fx.request(&drv_sp, &drv, 60, 0))
+            .await
+            .unwrap();
+        assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
+        assert_eq!(report.outputs.len(), 1);
+        assert!(
+            !fx.logs.join(format!("{drv_sp}.log")).exists(),
+            "local builder must not have executed under MeshOffloadMode::Always"
+        );
+
+        let registered = fx
+            .registered(&out)
+            .await
+            .expect("offloaded output must be ingested into local StoreHandle via FetchNars");
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&registered.nar_sha256),
+            report.outputs[0].info.nar_hash_hex
+        );
+        assert_eq!(
+            fs::read(fx.user_store.join(out.to_string()).join("payload.txt")).unwrap(),
+            b"built-on-remote-peer\n"
+        );
+
+        peer_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nix_grpc_builder_remote_offload_auto_falls_back_to_local_when_peer_unreachable() {
+        let fx = fixture().await;
+        let primary_hook = fx.hook().with_quorum_mesh(QuorumMeshConfig {
+            peers: vec!["grpc://127.0.0.1:1".to_string()],
+            quorum_threshold: 1,
+            offload_mode: MeshOffloadMode::Auto,
+            require_bit_exact_quorum: true,
+            peer_timeout_secs: 2,
+        });
+
+        let out = sp("auto-fallback", 0x87);
+        let drv_sp = sp("auto-fallback.drv", 0x88);
+        let drv = fx.drv(
+            &[("out", &out)],
+            r#"mkdir -p "$out" && printf 'local-fallback-ok\n' > "$out/msg""#,
+            &[],
+            Vec::new(),
+        );
+
+        let report = primary_hook
+            .realise(&fx.request(&drv_sp, &drv, 60, 0))
+            .await
+            .unwrap();
+        assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
+        assert!(fx.registered(&out).await.is_some());
+        assert_eq!(
+            fs::read(fx.physical(&out).join("msg")).unwrap(),
+            b"local-fallback-ok\n"
+        );
     }
 }

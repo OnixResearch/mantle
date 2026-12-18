@@ -222,6 +222,26 @@ pub(crate) enum OperatorContractMode {
     Check,
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshOffloadModeArg {
+    /// Execute locally only (unless `quorum_threshold >= 2` with configured peers).
+    LocalOnly,
+    /// Prefer remote gRPC peers; fall back to local execution if peers are unreachable.
+    Auto,
+    /// Always dispatch to remote gRPC peers (never build locally).
+    Always,
+}
+
+impl MeshOffloadModeArg {
+    pub(crate) fn into_mesh_offload_mode(self) -> crate::nix_grpc_builder::MeshOffloadMode {
+        match self {
+            Self::LocalOnly => crate::nix_grpc_builder::MeshOffloadMode::LocalOnly,
+            Self::Auto => crate::nix_grpc_builder::MeshOffloadMode::Auto,
+            Self::Always => crate::nix_grpc_builder::MeshOffloadMode::Always,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum RustCacheAction {
     /// Serve bounded rustc wrapper requests from one user-owned cache daemon.
@@ -384,6 +404,36 @@ pub(crate) enum RustCacheAction {
         /// Persist into castore and PathInfo without materializing files under `--store`.
         #[arg(long)]
         no_materialize: bool,
+    },
+
+    /// Emit shell environment exports activating `mantle-rustc-wrapper` and fleet P2P rust-cache.
+    Activate {
+        /// Output shell format (`sh`, `bash`, `zsh`, `fish`, `nu`, `json`).
+        #[arg(long, default_value = "sh")]
+        format: String,
+
+        /// Fleet P2P `crunch-rust-cache` peer endpoints (repeatable).
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+
+        /// Disable `.rmeta` ABI early-cutoff downstream rebuild elision.
+        #[arg(long)]
+        no_early_cutoff: bool,
+
+        /// Disable canonical ELF build-id / archive normalization.
+        #[arg(long)]
+        no_canonical_elf: bool,
+
+        /// Minimum number of agreeing P2P cache peers for quorum-verified promotion (`0` = disabled).
+        #[arg(long, default_value_t = 1)]
+        quorum_peers: usize,
+    },
+
+    /// Inspect local rust-cache storage metrics and probe configured fleet P2P peers.
+    FleetStatus {
+        /// Fleet P2P `crunch-rust-cache` peer endpoints (repeatable).
+        #[arg(long = "peer")]
+        peers: Vec<String>,
     },
 }
 
@@ -3694,6 +3744,22 @@ pub enum StoreAction {
         /// Print socket-activated `systemd --user` unit files (`mantle-grpc-store.socket` + `.service`) and exit
         #[arg(long)]
         emit_systemd_user: bool,
+
+        /// Minimum number of independent builders that must agree bit-for-bit before admission
+        #[arg(long, default_value_t = 1)]
+        quorum_threshold: usize,
+
+        /// Remote `NixRemote` gRPC peer endpoints for quorum / P2P offload (repeatable)
+        #[arg(long = "quorum-peer")]
+        quorum_peers: Vec<String>,
+
+        /// Peer offload policy (`local-only`, `auto`, `always`)
+        #[arg(long, value_enum, default_value_t = MeshOffloadModeArg::LocalOnly)]
+        offload_mode: MeshOffloadModeArg,
+
+        /// Per-peer gRPC RPC timeout in seconds (`0` disables timeout)
+        #[arg(long, default_value_t = 120)]
+        peer_timeout_secs: u64,
     },
     /// Serve the authentic Nix worker-protocol (`nix-daemon`) Unix-domain socket backed by Mantle
     ServeNixDaemon {
@@ -3720,6 +3786,22 @@ pub enum StoreAction {
         /// Optional directory containing derivation build logs
         #[arg(long)]
         build_logs_dir: Option<PathBuf>,
+
+        /// Minimum number of independent builders that must agree bit-for-bit before admission
+        #[arg(long, default_value_t = 1)]
+        quorum_threshold: usize,
+
+        /// Remote `NixRemote` gRPC peer endpoints for quorum / P2P offload (repeatable)
+        #[arg(long = "quorum-peer")]
+        quorum_peers: Vec<String>,
+
+        /// Peer offload policy (`local-only`, `auto`, `always`)
+        #[arg(long, value_enum, default_value_t = MeshOffloadModeArg::LocalOnly)]
+        offload_mode: MeshOffloadModeArg,
+
+        /// Per-peer gRPC RPC timeout in seconds (`0` disables timeout)
+        #[arg(long, default_value_t = 120)]
+        peer_timeout_secs: u64,
     },
     /// Hydrate transitive closure metadata (`.narinfo` + `.ls` only, zero `.nar` downloads) for lazy store mounting
     LazyHydrate {
@@ -3736,6 +3818,32 @@ pub enum StoreAction {
         mount_plan: Option<PathBuf>,
 
         /// Root store paths (`<store-dir>/<hash>-<name>` or `<hash>-<name>`) to hydrate
+        #[arg(required = true)]
+        store_paths: Vec<String>,
+    },
+    /// Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration, on-demand NAR materialization)
+    LazyMount {
+        /// Mountpoint directory for the live lazy FUSE store
+        #[arg(long)]
+        mountpoint: PathBuf,
+
+        /// Binary cache substituter URLs (repeatable; defaults to `https://cache.nixos.org`)
+        #[arg(long = "substituter")]
+        substituters: Vec<String>,
+
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for `.narinfo` signature verification (repeatable)
+        #[arg(long = "trusted-public-key")]
+        trusted_public_keys: Vec<String>,
+
+        /// Number of FUSE worker threads servicing `/dev/fuse`
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+
+        /// Start background NAR prefetching after mounting
+        #[arg(long)]
+        prefetch_background: bool,
+
+        /// Root store paths (`<store-dir>/<hash>-<name>` or `<hash>-<name>`) to hydrate and expose
         #[arg(required = true)]
         store_paths: Vec<String>,
     },
@@ -5138,6 +5246,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::ServeGrpc { .. } => "store.serve-grpc",
         StoreAction::ServeNixDaemon { .. } => "store.serve-nix-daemon",
         StoreAction::LazyHydrate { .. } => "store.lazy-hydrate",
+        StoreAction::LazyMount { .. } => "store.lazy-mount",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
@@ -5880,6 +5989,41 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             is_trust_unsigned: *trust_unsigned,
             is_materialize: !*no_materialize,
         }),
+        RustCacheAction::Activate {
+            format,
+            peers,
+            no_early_cutoff,
+            no_canonical_elf,
+            quorum_peers,
+        } => {
+            let wrapper_bin = crate::rust_cache_fleet::resolve_rustc_wrapper_bin()
+                .unwrap_or_else(|| PathBuf::from(crate::rust_cache_fleet::RUSTC_WRAPPER_BIN_NAME));
+            let cfg = crate::rust_cache_fleet::RustCacheFleetConfig {
+                wrapper_bin,
+                state_dir: ctx.resolved_state_dir.join("rust-cache"),
+                peers: peers.clone(),
+                enable_early_cutoff: !*no_early_cutoff,
+                enable_canonical_elf: !*no_canonical_elf,
+                quorum_peers: *quorum_peers,
+            };
+            let rendered = crate::rust_cache_fleet::render_rust_cache_activation_env(&cfg, format)?;
+            if rendered.ends_with('\n') {
+                print!("{rendered}");
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+        RustCacheAction::FleetStatus { peers } => {
+            let state_dir = ctx.resolved_state_dir.join("rust-cache");
+            let status = crate::rust_cache_fleet::inspect_rust_cache_fleet_status(&state_dir, peers);
+            if ctx.json {
+                println!("{}", status.to_json_pretty()?);
+            } else {
+                print!("{}", status.format_human_table());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -16183,6 +16327,10 @@ mod eval_cache_cli_tests {
                         trusted,
                         build_logs_dir,
                         emit_systemd_user,
+                        quorum_threshold,
+                        quorum_peers,
+                        offload_mode,
+                        peer_timeout_secs,
                     },
             } => {
                 assert_eq!(bind, "127.0.0.1:50051".parse::<SocketAddr>().unwrap());
@@ -16192,6 +16340,10 @@ mod eval_cache_cli_tests {
                 assert!(!trusted);
                 assert_eq!(build_logs_dir, None);
                 assert!(!emit_systemd_user);
+                assert_eq!(quorum_threshold, 1);
+                assert!(quorum_peers.is_empty());
+                assert_eq!(offload_mode, MeshOffloadModeArg::LocalOnly);
+                assert_eq!(peer_timeout_secs, 120);
             }
             other => panic!("expected StoreAction::ServeGrpc, got {other:?}"),
         }
@@ -16214,6 +16366,16 @@ mod eval_cache_cli_tests {
             "--build-logs-dir",
             "/var/log/nix/drvs",
             "--emit-systemd-user",
+            "--quorum-threshold",
+            "2",
+            "--quorum-peer",
+            "grpc://10.0.0.2:50051",
+            "--quorum-peer",
+            "grpc://10.0.0.3:50051",
+            "--offload-mode",
+            "auto",
+            "--peer-timeout-secs",
+            "45",
         ])
         .expect("store serve-grpc with all flags must parse");
         match full_grpc.command {
@@ -16227,6 +16389,10 @@ mod eval_cache_cli_tests {
                         trusted,
                         build_logs_dir,
                         emit_systemd_user,
+                        quorum_threshold,
+                        quorum_peers,
+                        offload_mode,
+                        peer_timeout_secs,
                     },
             } => {
                 assert_eq!(bind, "0.0.0.0:50052".parse::<SocketAddr>().unwrap());
@@ -16245,6 +16411,16 @@ mod eval_cache_cli_tests {
                 assert!(trusted);
                 assert_eq!(build_logs_dir, Some(PathBuf::from("/var/log/nix/drvs")));
                 assert!(emit_systemd_user);
+                assert_eq!(quorum_threshold, 2);
+                assert_eq!(
+                    quorum_peers,
+                    vec![
+                        "grpc://10.0.0.2:50051".to_string(),
+                        "grpc://10.0.0.3:50051".to_string(),
+                    ]
+                );
+                assert_eq!(offload_mode, MeshOffloadModeArg::Auto);
+                assert_eq!(peer_timeout_secs, 45);
             }
             other => panic!("expected StoreAction::ServeGrpc, got {other:?}"),
         }
@@ -16407,6 +16583,10 @@ mod eval_cache_cli_tests {
                         trusted_public_keys,
                         trusted,
                         build_logs_dir,
+                        quorum_threshold,
+                        quorum_peers,
+                        offload_mode,
+                        peer_timeout_secs,
                     },
             } => {
                 assert_eq!(socket, None);
@@ -16415,6 +16595,10 @@ mod eval_cache_cli_tests {
                 assert!(trusted_public_keys.is_empty());
                 assert!(!trusted);
                 assert_eq!(build_logs_dir, None);
+                assert_eq!(quorum_threshold, 1);
+                assert!(quorum_peers.is_empty());
+                assert_eq!(offload_mode, MeshOffloadModeArg::LocalOnly);
+                assert_eq!(peer_timeout_secs, 120);
             }
             other => panic!("expected StoreAction::ServeNixDaemon, got {other:?}"),
         }
@@ -16434,6 +16618,14 @@ mod eval_cache_cli_tests {
             "--trusted",
             "--build-logs-dir",
             "/tmp/nix-logs",
+            "--quorum-threshold",
+            "2",
+            "--quorum-peer",
+            "grpc://10.0.0.2:50051",
+            "--offload-mode",
+            "always",
+            "--peer-timeout-secs",
+            "60",
         ])
         .expect("store serve-nix-daemon with flags must parse");
         match full_daemon.command {
@@ -16446,6 +16638,10 @@ mod eval_cache_cli_tests {
                         trusted_public_keys,
                         trusted,
                         build_logs_dir,
+                        quorum_threshold,
+                        quorum_peers,
+                        offload_mode,
+                        peer_timeout_secs,
                     },
             } => {
                 assert_eq!(socket, Some(PathBuf::from("/run/user/1000/mantle-nix-daemon.sock")));
@@ -16457,8 +16653,131 @@ mod eval_cache_cli_tests {
                 );
                 assert!(trusted);
                 assert_eq!(build_logs_dir, Some(PathBuf::from("/tmp/nix-logs")));
+                assert_eq!(quorum_threshold, 2);
+                assert_eq!(quorum_peers, vec!["grpc://10.0.0.2:50051".to_string()]);
+                assert_eq!(offload_mode, MeshOffloadModeArg::Always);
+                assert_eq!(peer_timeout_secs, 60);
             }
             other => panic!("expected StoreAction::ServeNixDaemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn leapfrog_cli_subcommands_parse_and_command_debug_assert_passes() {
+        use clap::CommandFactory;
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| Args::command().debug_assert())
+            .expect("spawn debug_assert thread")
+            .join()
+            .expect("Args::command().debug_assert() must pass");
+
+        // 1. store lazy-mount
+        let lazy_mount = parse_eval_args(&[
+            "mantle",
+            "store",
+            "lazy-mount",
+            "--mountpoint",
+            "/tmp/lazy-nix-store",
+            "--substituter",
+            "https://cache.nixos.org",
+            "--trusted-public-key",
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+            "--threads",
+            "8",
+            "--prefetch-background",
+            "/nix/store/00000000000000000000000000000000-hello",
+        ])
+        .expect("store lazy-mount must parse");
+        match lazy_mount.command {
+            Command::Store {
+                action:
+                    StoreAction::LazyMount {
+                        mountpoint,
+                        substituters,
+                        trusted_public_keys,
+                        threads,
+                        prefetch_background,
+                        store_paths,
+                    },
+            } => {
+                assert_eq!(mountpoint, PathBuf::from("/tmp/lazy-nix-store"));
+                assert_eq!(substituters, vec!["https://cache.nixos.org".to_string()]);
+                assert_eq!(
+                    trusted_public_keys,
+                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
+                );
+                assert_eq!(threads, 8);
+                assert!(prefetch_background);
+                assert_eq!(
+                    store_paths,
+                    vec!["/nix/store/00000000000000000000000000000000-hello".to_string()]
+                );
+            }
+            other => panic!("expected StoreAction::LazyMount, got {other:?}"),
+        }
+
+        // 2. rust-cache activate
+        let activate = parse_eval_args(&[
+            "mantle",
+            "rust-cache",
+            "activate",
+            "--format",
+            "fish",
+            "--peer",
+            "http://100.64.0.10:7780",
+            "--peer",
+            "http://100.64.0.11:7780",
+            "--no-early-cutoff",
+            "--no-canonical-elf",
+            "--quorum-peers",
+            "2",
+        ])
+        .expect("rust-cache activate must parse");
+        match activate.command {
+            Command::RustCache {
+                action:
+                    RustCacheAction::Activate {
+                        format,
+                        peers,
+                        no_early_cutoff,
+                        no_canonical_elf,
+                        quorum_peers,
+                    },
+            } => {
+                assert_eq!(format, "fish");
+                assert_eq!(
+                    peers,
+                    vec![
+                        "http://100.64.0.10:7780".to_string(),
+                        "http://100.64.0.11:7780".to_string(),
+                    ]
+                );
+                assert!(no_early_cutoff);
+                assert!(no_canonical_elf);
+                assert_eq!(quorum_peers, 2);
+            }
+            other => panic!("expected RustCacheAction::Activate, got {other:?}"),
+        }
+
+        // 3. rust-cache fleet-status
+        let fleet_status = parse_eval_args(&[
+            "mantle",
+            "--json",
+            "rust-cache",
+            "fleet-status",
+            "--peer",
+            "http://100.64.0.10:7780",
+        ])
+        .expect("rust-cache fleet-status must parse");
+        assert!(fleet_status.json);
+        match fleet_status.command {
+            Command::RustCache {
+                action: RustCacheAction::FleetStatus { peers },
+            } => {
+                assert_eq!(peers, vec!["http://100.64.0.10:7780".to_string()]);
+            }
+            other => panic!("expected RustCacheAction::FleetStatus, got {other:?}"),
         }
     }
 

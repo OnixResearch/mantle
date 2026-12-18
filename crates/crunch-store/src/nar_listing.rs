@@ -86,7 +86,7 @@ pub enum NarListingNode {
         size: u64,
         #[serde(default, skip_serializing_if = "is_false")]
         executable: bool,
-        #[serde(rename = "narOffset")]
+        #[serde(default, rename = "narOffset")]
         nar_offset: u64,
     },
     Symlink {
@@ -578,6 +578,61 @@ mod tests {
         let bad = r#"{"version":2,"root":{"type":"symlink","target":"x"}}"#;
         let err = NarListing::from_json_str(bad).unwrap_err();
         assert!(err.to_string().contains("unsupported NAR listing version"));
+    }
+
+    #[test]
+    fn from_json_roundtrips_with_and_without_nar_offset() {
+        // With explicit narOffset
+        let with_offset = r#"{"version":1,"root":{"type":"directory","entries":{"a":{"type":"regular","size":42,"executable":true,"narOffset":288},"b":{"type":"regular","size":7,"narOffset":512}}}}"#;
+        let parsed_with = NarListing::from_json_str(with_offset).expect("must parse .ls with narOffset");
+        let reserialized = parsed_with.to_json_string().unwrap();
+        let reparsed = NarListing::from_json_str(&reserialized).unwrap();
+        assert_eq!(parsed_with, reparsed);
+        let NarListingNode::Directory { entries } = &reparsed.root else {
+            panic!("expected root directory");
+        };
+        assert_eq!(
+            entries.get("a"),
+            Some(&NarListingNode::Regular {
+                size: 42,
+                executable: true,
+                nar_offset: 288,
+            })
+        );
+        assert_eq!(
+            entries.get("b"),
+            Some(&NarListingNode::Regular {
+                size: 7,
+                executable: false,
+                nar_offset: 512,
+            })
+        );
+
+        // Without narOffset (legacy / Harmonia-minimal .ls JSON)
+        let without_offset = r#"{"version":1,"root":{"type":"directory","entries":{"README":{"type":"regular","size":19},"run":{"type":"regular","size":10,"executable":true}}}}"#;
+        let parsed_without = NarListing::from_json_str(without_offset).expect("must parse .ls without narOffset");
+        let NarListingNode::Directory { entries: entries_no_off } = &parsed_without.root else {
+            panic!("expected root directory");
+        };
+        assert_eq!(
+            entries_no_off.get("README"),
+            Some(&NarListingNode::Regular {
+                size: 19,
+                executable: false,
+                nar_offset: 0,
+            })
+        );
+        assert_eq!(
+            entries_no_off.get("run"),
+            Some(&NarListingNode::Regular {
+                size: 10,
+                executable: true,
+                nar_offset: 0,
+            })
+        );
+        // Round-trip reserialization succeeds cleanly.
+        let roundtrip_without = NarListing::from_json_str(&parsed_without.to_json_string().unwrap()).unwrap();
+        assert_eq!(parsed_without, roundtrip_without);
     }
 
     #[tokio::test]

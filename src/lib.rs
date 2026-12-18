@@ -912,6 +912,7 @@ mod remote_transfer;
 mod run_binary_selection;
 mod rust_bootstrap_patch_plan;
 mod rust_cache_cas_cmd;
+pub mod rust_cache_fleet;
 // Rust-plan compatibility receipts expose wide Cargo-shaped adapters and preserve detailed typed
 // failures.
 #[allow(dead_code, clippy::result_large_err, clippy::too_many_arguments)]

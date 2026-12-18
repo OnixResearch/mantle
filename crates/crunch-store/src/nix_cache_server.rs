@@ -5,7 +5,6 @@
 //! over [`tokio::net::TcpListener`] with zero additional HTTP framework
 //! dependencies.
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
@@ -30,9 +29,6 @@ use nix_compat::store_path::StorePathRef;
 use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha256;
-use snix_castore::B3Digest;
-use snix_castore::Directory;
-use snix_castore::Node;
 use snix_store::nar::ingest_nar_and_hash;
 use snix_store::path_info::PathInfo;
 use tokio::io::AsyncBufReadExt;
@@ -69,8 +65,6 @@ const MAX_FILE_HASH_INDEX_ENTRIES: usize = 65_536;
 const MAX_STAGED_NARS: usize = 64;
 const MAX_STAGED_NAR_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PATHINFO_SCAN_ENTRIES: usize = 1_000_000;
-const MAX_LS_DEPTH: usize = 256;
-const MAX_LS_NODES: usize = 1_000_000;
 const IDLE_READ_TIMEOUT_SECS: u64 = 30;
 const BODY_READ_TIMEOUT_SECS: u64 = 300;
 const MAX_REQUESTS_PER_CONNECTION: usize = 10_000;
@@ -1373,32 +1367,6 @@ async fn handle_get_nar(state: &ServerState, name: &str) -> HttpResponse {
 
 // ── NAR listing (.ls) ───────────────────────────────────────────────────────
 
-#[derive(Serialize)]
-struct NarListing {
-    version: u32,
-    root: NarListingNode,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum NarListingNode {
-    Directory {
-        entries: BTreeMap<String, NarListingNode>,
-    },
-    Regular {
-        size: u64,
-        #[serde(skip_serializing_if = "is_false")]
-        executable: bool,
-    },
-    Symlink {
-        target: String,
-    },
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 async fn handle_get_nar_listing(state: &ServerState, hash_str: &str) -> HttpResponse {
     let Some(digest) = decode_store_path_digest(hash_str) else {
         return HttpResponse::not_found("unknown store path hash\n");
@@ -1410,89 +1378,14 @@ async fn handle_get_nar_listing(state: &ServerState, hash_str: &str) -> HttpResp
         Err(err) => return HttpResponse::internal_error(format!("pathinfo lookup failed: {err}\n")),
     };
 
-    let root = match build_nar_listing_node(state, &path_info.node).await {
-        Ok(node) => node,
+    let listing = match crate::nar_listing::build_nar_listing(&state.store, &path_info.node).await {
+        Ok(listing) => listing,
         Err(err) => return HttpResponse::internal_error(format!("failed to build NAR listing: {err}\n")),
     };
 
-    let listing = NarListing { version: 1, root };
-    match serde_json::to_vec(&listing) {
+    match listing.to_json_bytes() {
         Ok(json) => HttpResponse::ok("application/json", "public, max-age=31536000, immutable", json),
         Err(err) => HttpResponse::internal_error(format!("failed to serialize NAR listing: {err}\n")),
-    }
-}
-
-async fn build_nar_listing_node(state: &ServerState, root_node: &Node) -> Result<NarListingNode, Error> {
-    let directory_service = state.store.directory_service();
-    let mut dirs: HashMap<B3Digest, Directory> = HashMap::new();
-    let mut worklist: Vec<(B3Digest, usize)> = Vec::new();
-    let mut visited_nodes: usize = 0;
-
-    if let Node::Directory { digest, .. } = root_node {
-        worklist.push((*digest, 0));
-    }
-
-    while let Some((digest, depth)) = worklist.pop() {
-        if depth > MAX_LS_DEPTH {
-            return Err(Error::DirectoryService(format!(
-                "NAR listing directory depth exceeds {MAX_LS_DEPTH}"
-            )));
-        }
-        if dirs.contains_key(&digest) {
-            continue;
-        }
-        let dir = directory_service
-            .get(&digest)
-            .await
-            .map_err(|err| Error::DirectoryService(format!("fetching directory {digest}: {err}")))?
-            .ok_or_else(|| Error::DirectoryService(format!("missing directory {digest} in castore")))?;
-
-        for (_name, child) in dir.nodes() {
-            visited_nodes = visited_nodes.saturating_add(1);
-            if visited_nodes > MAX_LS_NODES {
-                return Err(Error::DirectoryService(format!(
-                    "NAR listing node count exceeds {MAX_LS_NODES}"
-                )));
-            }
-            if let Node::Directory { digest: child_digest, .. } = child {
-                worklist.push((*child_digest, depth.saturating_add(1)));
-            }
-        }
-        dirs.insert(digest, dir);
-    }
-
-    assemble_listing_node(root_node, &dirs, 0)
-}
-
-fn assemble_listing_node(
-    node: &Node,
-    dirs: &HashMap<B3Digest, Directory>,
-    depth: usize,
-) -> Result<NarListingNode, Error> {
-    if depth > MAX_LS_DEPTH {
-        return Err(Error::DirectoryService(format!(
-            "NAR listing directory depth exceeds {MAX_LS_DEPTH}"
-        )));
-    }
-    match node {
-        Node::File { size, executable, .. } => Ok(NarListingNode::Regular {
-            size: *size,
-            executable: *executable,
-        }),
-        Node::Symlink { target } => Ok(NarListingNode::Symlink {
-            target: String::from_utf8_lossy(target.as_ref()).into_owned(),
-        }),
-        Node::Directory { digest, .. } => {
-            let dir = dirs
-                .get(digest)
-                .ok_or_else(|| Error::DirectoryService(format!("missing directory {digest}")))?;
-            let mut entries = BTreeMap::new();
-            for (name, child) in dir.nodes() {
-                let name_str = String::from_utf8_lossy(name.as_ref()).into_owned();
-                entries.insert(name_str, assemble_listing_node(child, dirs, depth.saturating_add(1))?);
-            }
-            Ok(NarListingNode::Directory { entries })
-        }
     }
 }
 
@@ -1808,6 +1701,7 @@ async fn handle_put_realisation(state: &ServerState, id: &str, body: Vec<u8>) ->
 #[cfg(test)]
 mod tests {
     use nix_compat::narinfo::VerifyingKey;
+    use snix_castore::B3Digest;
     use snix_castore::Directory;
     use snix_castore::Node;
     use snix_castore::PathComponent;
@@ -2108,18 +2002,33 @@ mod tests {
             assert_eq!(raw_nar_bytes.as_ref(), decompressed.as_slice());
         }
 
-        // 4. GET /<hash>.ls JSON listing from castore
+        // 4. GET /<hash>.ls JSON listing from castore (including exact narOffset)
         let ls_resp = client.get(format!("{base}/{app_hash}.ls")).send().await.unwrap();
         assert_eq!(ls_resp.status(), 200);
         assert_eq!(ls_resp.headers().get("content-type").unwrap().to_str().unwrap(), "application/json");
-        let ls_json: serde_json::Value = ls_resp.json().await.unwrap();
+        let ls_text = ls_resp.text().await.unwrap();
+        let parsed_listing = crate::nar_listing::NarListing::from_json_str(&ls_text).unwrap();
+        assert_eq!(parsed_listing.version, 1);
+        let ls_json: serde_json::Value = serde_json::from_str(&ls_text).unwrap();
         assert_eq!(ls_json["version"], 1);
         assert_eq!(ls_json["root"]["type"], "directory");
         assert_eq!(ls_json["root"]["entries"]["bin"]["type"], "directory");
         assert_eq!(ls_json["root"]["entries"]["bin"]["entries"]["app"]["type"], "regular");
         assert_eq!(ls_json["root"]["entries"]["bin"]["entries"]["app"]["executable"], true);
+        assert!(
+            ls_json["root"]["entries"]["bin"]["entries"]["app"]["narOffset"]
+                .as_u64()
+                .is_some_and(|offset| offset > 0),
+            "expected positive narOffset for bin/app in {ls_text}"
+        );
         assert_eq!(ls_json["root"]["entries"]["README"]["type"], "regular");
         assert!(ls_json["root"]["entries"]["README"].get("executable").is_none());
+        assert!(
+            ls_json["root"]["entries"]["README"]["narOffset"]
+                .as_u64()
+                .is_some_and(|offset| offset > 0),
+            "expected positive narOffset for README in {ls_text}"
+        );
         assert_eq!(ls_json["root"]["entries"]["current"]["type"], "symlink");
         assert_eq!(ls_json["root"]["entries"]["current"]["target"], "bin/app");
 

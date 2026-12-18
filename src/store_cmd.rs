@@ -65,6 +65,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::ServeGrpc { .. }
         | Action::ServeNixDaemon { .. }
         | Action::LazyHydrate { .. }
+        | Action::LazyMount { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
@@ -446,6 +447,10 @@ async fn cmd_store_mutation_or_transfer(
             trusted,
             build_logs_dir,
             emit_systemd_user,
+            quorum_threshold,
+            quorum_peers,
+            offload_mode,
+            peer_timeout_secs,
         } => {
             cmd_store_serve_grpc_action(context, StoreServeGrpcAction {
                 bind,
@@ -455,6 +460,10 @@ async fn cmd_store_mutation_or_transfer(
                 trusted,
                 build_logs_dir,
                 emit_systemd_user,
+                quorum_threshold,
+                quorum_peers,
+                offload_mode: offload_mode.into_mesh_offload_mode(),
+                peer_timeout_secs,
             })
             .await
         }
@@ -465,6 +474,10 @@ async fn cmd_store_mutation_or_transfer(
             trusted_public_keys,
             trusted,
             build_logs_dir,
+            quorum_threshold,
+            quorum_peers,
+            offload_mode,
+            peer_timeout_secs,
         } => {
             cmd_store_serve_nix_daemon_action(context, StoreServeNixDaemonAction {
                 socket,
@@ -473,6 +486,10 @@ async fn cmd_store_mutation_or_transfer(
                 trusted_public_keys,
                 trusted,
                 build_logs_dir,
+                quorum_threshold,
+                quorum_peers,
+                offload_mode: offload_mode.into_mesh_offload_mode(),
+                peer_timeout_secs,
             })
             .await
         }
@@ -487,6 +504,24 @@ async fn cmd_store_mutation_or_transfer(
                 substituters,
                 trusted_public_keys,
                 mount_plan,
+            })
+            .await
+        }
+        crate::StoreAction::LazyMount {
+            mountpoint,
+            store_paths,
+            substituters,
+            trusted_public_keys,
+            threads,
+            prefetch_background,
+        } => {
+            cmd_store_lazy_mount_action(context, StoreLazyMountAction {
+                mountpoint,
+                store_paths,
+                substituters,
+                trusted_public_keys,
+                threads,
+                prefetch_background,
             })
             .await
         }
@@ -729,6 +764,10 @@ struct StoreServeGrpcAction {
     trusted: bool,
     build_logs_dir: Option<PathBuf>,
     emit_systemd_user: bool,
+    quorum_threshold: usize,
+    quorum_peers: Vec<String>,
+    offload_mode: crate::nix_grpc_builder::MeshOffloadMode,
+    peer_timeout_secs: u64,
 }
 
 struct StoreServeNixDaemonAction {
@@ -738,6 +777,10 @@ struct StoreServeNixDaemonAction {
     trusted_public_keys: Vec<String>,
     trusted: bool,
     build_logs_dir: Option<PathBuf>,
+    quorum_threshold: usize,
+    quorum_peers: Vec<String>,
+    offload_mode: crate::nix_grpc_builder::MeshOffloadMode,
+    peer_timeout_secs: u64,
 }
 
 struct StoreLazyHydrateAction {
@@ -745,6 +788,15 @@ struct StoreLazyHydrateAction {
     substituters: Vec<String>,
     trusted_public_keys: Vec<String>,
     mount_plan: Option<PathBuf>,
+}
+
+struct StoreLazyMountAction {
+    mountpoint: PathBuf,
+    store_paths: Vec<String>,
+    substituters: Vec<String>,
+    trusted_public_keys: Vec<String>,
+    threads: usize,
+    prefetch_background: bool,
 }
 
 async fn cmd_store_verify_action(context: StoreCommandContext<'_>, action: StoreVerifyAction) -> Result<(), RunError> {
@@ -1182,12 +1234,20 @@ async fn cmd_store_serve_grpc_action(
         build_logs_dir: action.build_logs_dir,
     };
     let user_store_dir = crate::nixpkgs_adhoc::default_user_store_dir();
+    let quorum_cfg = crate::nix_grpc_builder::QuorumMeshConfig {
+        peers: action.quorum_peers,
+        quorum_threshold: action.quorum_threshold,
+        offload_mode: action.offload_mode,
+        require_bit_exact_quorum: true,
+        peer_timeout_secs: action.peer_timeout_secs,
+    };
     let hook: std::sync::Arc<dyn crunch_store::nix_grpc_server::BuildDerivationHook> = std::sync::Arc::new(
         crate::nix_grpc_builder::MantleBuildDerivationHook::from_grpc_config(
             std::sync::Arc::clone(&store),
             &config,
             user_store_dir,
-        ),
+        )
+        .with_quorum_mesh(quorum_cfg),
     );
     let adopted_listener = crate::nix_grpc_builder::take_systemd_activation_listener()
         .map_err(|e| RunError::Build(format!("adopting systemd socket-activated listener: {e}")))?;
@@ -1260,12 +1320,20 @@ async fn cmd_store_serve_nix_daemon_action(
         build_logs_dir: action.build_logs_dir,
     };
     let user_store_dir = crate::nixpkgs_adhoc::default_user_store_dir();
+    let quorum_cfg = crate::nix_grpc_builder::QuorumMeshConfig {
+        peers: action.quorum_peers,
+        quorum_threshold: action.quorum_threshold,
+        offload_mode: action.offload_mode,
+        require_bit_exact_quorum: true,
+        peer_timeout_secs: action.peer_timeout_secs,
+    };
     let hook: std::sync::Arc<dyn crunch_store::nix_grpc_server::BuildDerivationHook> = std::sync::Arc::new(
         crate::nix_grpc_builder::MantleBuildDerivationHook::from_grpc_config(
             std::sync::Arc::clone(&store),
             &config.grpc_config(),
             user_store_dir,
-        ),
+        )
+        .with_quorum_mesh(quorum_cfg),
     );
     let handle = crunch_store::nix_daemon_server::start_nix_daemon_server_with_arc(store, config, Some(hook))
         .await
@@ -1365,6 +1433,108 @@ async fn cmd_store_lazy_hydrate_action(
         print!("{plan_text}");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn cmd_store_lazy_mount_action(
+    context: StoreCommandContext<'_>,
+    action: StoreLazyMountAction,
+) -> Result<(), RunError> {
+    let effective_store_dir = if context.store_dir == "/mantle/store"
+        && action
+            .store_paths
+            .iter()
+            .all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
+    {
+        "/nix/store".to_string()
+    } else {
+        context.store_dir.to_string()
+    };
+    let substituters = if action.substituters.is_empty() {
+        vec!["https://cache.nixos.org".to_string()]
+    } else {
+        action.substituters
+    };
+    let mut trusted_public_keys = action.trusted_public_keys;
+    if trusted_public_keys.is_empty() && substituters.iter().any(|u| u.contains("cache.nixos.org")) {
+        trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
+    }
+    let config = crunch_store::lazy_store::LazyStoreConfig {
+        store_dir: effective_store_dir,
+        host_store_root: context.output_dir.to_path_buf(),
+        user_store_dir: crate::nixpkgs_adhoc::default_user_store_dir(),
+        metadata_cache_dir: context.state_dir.join("lazy-metadata"),
+        substituters,
+        trusted_public_keys,
+        prefetch_background: action.prefetch_background,
+    };
+    let report = crunch_store::lazy_store::hydrate_lazy_closure_metadata(&action.store_paths, &config)
+        .await
+        .map_err(|e| RunError::Build(format!("lazy closure metadata hydration failed: {e}")))?;
+    let backend = std::sync::Arc::new(
+        crunch_store::lazy_store::LazyStoreBackend::from_report(config, &report)
+            .map_err(|e| RunError::Build(format!("initializing lazy store backend: {e}")))?,
+    );
+    let _prefetch_handle = if action.prefetch_background {
+        backend.start_configured_prefetch()
+    } else {
+        None
+    };
+    std::fs::create_dir_all(&action.mountpoint).map_err(|e| {
+        RunError::Build(format!("creating lazy FUSE mountpoint {}: {e}", action.mountpoint.display()))
+    })?;
+    let handle = crunch_store::lazy_fuse::mount_lazy_fuse_store(
+        std::sync::Arc::clone(&backend),
+        &action.mountpoint,
+        tokio::runtime::Handle::current(),
+        action.threads,
+    )
+    .map_err(|e| RunError::Build(format!("mounting lazy FUSE 3 store: {e}")))?;
+
+    if context.is_json_output {
+        let payload = serde_json::json!({
+            "mountpoint": handle.mountpoint(),
+            "total_paths": report.total_paths,
+            "already_local": report.already_local,
+            "lazy_hydrated": report.lazy_hydrated,
+            "metadata_cache_hits": report.metadata_cache_hits,
+            "metadata_bytes_fetched": report.metadata_bytes_fetched,
+            "deferred_nar_bytes": report.deferred_nar_bytes,
+            "elapsed_ms": report.elapsed_ms,
+            "threads": action.threads.max(1),
+            "prefetch_background": action.prefetch_background,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing lazy mount status: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "mounted lazy FUSE 3 store at {} ({} path(s): {} lazy, {} already local; {} metadata bytes fetched in {} ms, {} NAR bytes deferred, {} worker thread(s), prefetch_background={})",
+            handle.mountpoint().display(),
+            report.total_paths,
+            report.lazy_hydrated,
+            report.already_local,
+            report.metadata_bytes_fetched,
+            report.elapsed_ms,
+            report.deferred_nar_bytes,
+            action.threads.max(1),
+            action.prefetch_background,
+        );
+    }
+
+    wait_for_shutdown_signal().await;
+    handle
+        .unmount()
+        .map_err(|e| RunError::Build(format!("unmounting lazy FUSE 3 store: {e}")))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn cmd_store_lazy_mount_action(
+    _context: StoreCommandContext<'_>,
+    _action: StoreLazyMountAction,
+) -> Result<(), RunError> {
+    Err(RunError::Build("store lazy-mount requires Linux FUSE 3 support".to_string()))
 }
 
 fn cmd_store_publish_user_store_sync(

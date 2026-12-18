@@ -109,6 +109,7 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::ServeGrpc { .. }
         | StoreAction::ServeNixDaemon { .. }
         | StoreAction::LazyHydrate { .. }
+        | StoreAction::LazyMount { .. }
         | StoreAction::PublishUserStore { .. }
         | StoreAction::Archive { .. }
         | StoreAction::Composition { .. }

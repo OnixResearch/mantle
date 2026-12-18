@@ -367,5 +367,7 @@ pub use source_admission::StoreSource;
 pub use source_admission::StoreSourceAdmission;
 pub use source_admission::StoreSourceLease;
 
+#[cfg(target_os = "linux")]
+pub mod lazy_fuse;
 pub mod lazy_store;
 pub mod nix_daemon_server;
