@@ -1969,8 +1969,75 @@ pub(crate) enum Command {
         limit: usize,
     },
 
+    /// Query the build target graph (`//...`, `deps()`, `rdeps()`, `somepath()`, `allpaths()`, `kind()`, `+`/`-`/`^`)
+    Query {
+        /// Query DSL expression (e.g. `rdeps(//..., //crates/crunch-store:crunch-store)`)
+        expr: String,
+
+        /// Cargo workspace root to scan without acquiring Cargo's lock (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Optional pre-serialized target graph JSON file (mutually exclusive with `--workspace`)
+        #[arg(long, conflicts_with = "workspace")]
+        graph: Option<PathBuf>,
+
+        /// Emit Graphviz DOT output instead of target labels
+        #[arg(long)]
+        dot: bool,
+    },
+
+    /// Zero-contention IDE project generators (`rust-project.json` for `rust-analyzer`)
+    Ide {
+        #[command(subcommand)]
+        action: IdeAction,
+    },
+
+    /// Content-addressed, auto-sharded, flake-retrying test runner with deterministic replay bundles
+    #[command(name = "test-cached")]
+    TestCached {
+        /// Logical test name (defaults to executable basename)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// CAS test cache directory (defaults to `<state-dir>/cas-test-cache`)
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+
+        /// Directory for deterministic `mantle.flake-replay.v1` bundles on flake/failure
+        #[arg(long = "replay-dir")]
+        replay_dir: Option<PathBuf>,
+
+        /// Number of deterministic execution shards
+        #[arg(long, default_value_t = 1)]
+        shards: usize,
+
+        /// Maximum flake retries on non-zero exit
+        #[arg(long, default_value_t = 1)]
+        retries: u32,
+
+        /// Test command and arguments (after `--`)
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum IdeAction {
+    /// Emit a zero-contention `rust-project.json` for `rust-analyzer` directly from workspace TOMLs
+    #[command(name = "rust-project")]
+    RustProject {
+        /// Cargo workspace root directory (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Optional destination path (prints to stdout when omitted)
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2000,6 +2067,21 @@ pub(crate) enum MountAction {
         mantle_bin: Option<PathBuf>,
         #[arg(long = "store-prefix", default_value = "/nix/store")]
         store_prefix: String,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// Mount a zero-materialization FUSE 3 virtual output tree backed by Bao/Iroh `BlobTicket`s
+    Virtual {
+        /// Path to a `mantle.virtual-output.v1` JSON manifest
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Mountpoint directory for the read-only virtual output tree
+        #[arg(long)]
+        mountpoint: PathBuf,
+        /// Local blob cache directory for faulted Bao-verified files
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+        /// Number of FUSE worker threads
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
@@ -5077,6 +5159,9 @@ fn enforce_portable_command_admission(
         | Command::Elf { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
+        | Command::Query { .. }
+        | Command::Ide { .. }
+        | Command::TestCached { .. }
         | Command::Plumbing
     ) {
         return Ok(());
@@ -5192,6 +5277,9 @@ fn command_root(command: &Command) -> &'static str {
         Command::Elf { .. } => "elf",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
+        Command::Query { .. } => "query",
+        Command::Ide { .. } => "ide",
+        Command::TestCached { .. } => "test-cached",
         Command::Plumbing => "plumbing",
     }
 }
@@ -5276,6 +5364,9 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Elf { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
+        | Command::Query { .. }
+        | Command::Ide { .. }
+        | Command::TestCached { .. }
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
@@ -5409,6 +5500,9 @@ fn command_label(command: &Command) -> &'static str {
         Command::Elf { .. } => "elf",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
+        Command::Query { .. } => "query",
+        Command::Ide { .. } => "ide",
+        Command::TestCached { .. } => "test-cached",
         Command::Plumbing => "plumbing",
     }
 }
@@ -6277,6 +6371,29 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Elf { action } => run_ux_elf_command(ctx, action),
         Command::Completions { shell } => run_ux_completions_command(shell),
         Command::InternalComplete { kind, prefix, limit } => run_ux_internal_complete_command(kind, prefix, *limit),
+        Command::Query {
+            expr,
+            workspace,
+            graph,
+            dot,
+        } => run_ux_query_command(ctx, expr, workspace.as_deref(), graph.as_deref(), *dot),
+        Command::Ide { action } => run_ux_ide_command(ctx, action),
+        Command::TestCached {
+            name,
+            cache_dir,
+            replay_dir,
+            shards,
+            retries,
+            command,
+        } => run_ux_test_cached_command(
+            ctx,
+            name.as_deref(),
+            cache_dir.as_deref(),
+            replay_dir.as_deref(),
+            *shards,
+            *retries,
+            command,
+        ),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
@@ -6500,6 +6617,14 @@ fn run_ux_mount_command(ctx: &RunContext, action: &MountAction) -> Result<(), Ru
             store_prefix: store_prefix.clone(),
             threads: *threads,
         },
+        MountAction::Virtual {
+            manifest,
+            mountpoint,
+            cache_dir,
+            threads,
+        } => {
+            return run_ux_mount_virtual_command(ctx, manifest, mountpoint, cache_dir.as_deref(), *threads);
+        }
     };
     store_cmd::cmd_store(
         store_action,
@@ -6823,6 +6948,236 @@ fn run_ux_internal_complete_command(kind: &str, prefix: &str, limit: usize) -> R
         println!("{item}");
     }
     Ok(())
+}
+
+fn run_ux_query_command(
+    ctx: &RunContext,
+    expr: &str,
+    workspace: Option<&Path>,
+    graph_file: Option<&Path>,
+    emit_dot: bool,
+) -> Result<(), RunError> {
+    let graph = match graph_file {
+        Some(path) => crate::graph_query_ide::BuildTargetGraph::from_json_file(path)?,
+        None => {
+            let root = match workspace {
+                Some(dir) => dir.to_path_buf(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            crate::graph_query_ide::BuildTargetGraph::from_cargo_workspace(&root)?
+        }
+    };
+    let result = crate::graph_query_ide::eval_graph_query(&graph, expr)?;
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&result)
+            .map_err(|err| RunError::Internal(format!("serializing query result: {err}")))?;
+        println!("{json}");
+    } else if emit_dot {
+        print!("{}", crate::graph_query_ide::render_query_dot(&graph, &result));
+    } else {
+        print!("{}", crate::graph_query_ide::render_query_text(&result));
+    }
+    Ok(())
+}
+
+fn run_ux_ide_command(ctx: &RunContext, action: &IdeAction) -> Result<(), RunError> {
+    match action {
+        IdeAction::RustProject { workspace, out } => {
+            let root = match workspace {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            let project = crate::graph_query_ide::generate_rust_project_json(&root)?;
+            let rendered = serde_json::to_string_pretty(&project)
+                .map_err(|err| RunError::Internal(format!("serializing rust-project.json: {err}")))?;
+            if let Some(path) = out {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        RunError::Internal(format!("creating parent directory {}: {err}", parent.display()))
+                    })?;
+                }
+                std::fs::write(path, format!("{rendered}\n"))
+                    .map_err(|err| RunError::Internal(format!("writing {}: {err}", path.display())))?;
+                if ctx.json {
+                    let crate_count = project.get("crates").and_then(|v| v.as_array()).map_or(0, Vec::len);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "out": path,
+                            "crates": crate_count,
+                        }))
+                        .map_err(|err| RunError::Internal(err.to_string()))?
+                    );
+                } else {
+                    let crate_count = project.get("crates").and_then(|v| v.as_array()).map_or(0, Vec::len);
+                    println!("wrote {} ({crate_count} crate(s))", path.display());
+                }
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_ux_test_cached_command(
+    ctx: &RunContext,
+    name: Option<&str>,
+    cache_dir: Option<&Path>,
+    replay_dir: Option<&Path>,
+    shards: usize,
+    retries: u32,
+    command: &[String],
+) -> Result<(), RunError> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
+    let exe_str = command
+        .first()
+        .ok_or_else(|| RunError::Build("test-cached requires a test command after `--`".to_string()))?;
+    let test_name = name
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            Path::new(exe_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("test")
+                .to_string()
+        });
+    let bin_bytes = std::fs::read(exe_str).unwrap_or_else(|_| command.join("\0").into_bytes());
+    let test_binary_blake3 = format!("blake3:{}", blake3::hash(&bin_bytes).to_hex());
+    let sandbox_profile = crate::sandbox_profile_hash::detect_current_sandbox_profile(
+        &ctx.store_prefix,
+        "host",
+        "inherited",
+        &[],
+    );
+    let sandbox_profile_hash = crate::sandbox_profile_hash::compute_sandbox_profile_hash(&sandbox_profile);
+    let cas_cmd = crate::cas_test_runner::CasTestCommand {
+        test_name,
+        argv: command.to_vec(),
+        cwd,
+        test_binary_blake3,
+        env: std::collections::BTreeMap::new(),
+    };
+    let config = crate::cas_test_runner::CasTestRunConfig {
+        cache_dir: cache_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.resolved_state_dir.join("cas-test-cache")),
+        shards: shards.max(1),
+        max_flake_retries: retries,
+        sandbox_profile_hash,
+        replay_bundle_dir: replay_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.resolved_state_dir.join("flake-replays")),
+    };
+    let report = crate::cas_test_runner::run_cas_sharded_test_commands(&[cas_cmd], &config)?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|err| RunError::Internal(format!("serializing cas test report: {err}")))?
+        );
+    } else {
+        println!(
+            "test-cached: passed={}/{} cache_hits={} executed={} flaky_recovered={} ({} ms)",
+            report.passed,
+            report.total,
+            report.cache_hits,
+            report.executed,
+            report.flaky_recovered,
+            report.elapsed_ms,
+        );
+        for bundle in &report.replay_bundles {
+            println!("  replay bundle: {}", bundle.display());
+        }
+    }
+    if report.failed > 0 {
+        return Err(RunError::Build(format!(
+            "{} cached test(s) failed ({} replay bundle(s) written)",
+            report.failed,
+            report.replay_bundles.len()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_ux_mount_virtual_command(
+    ctx: &RunContext,
+    manifest_path: &Path,
+    mountpoint: &Path,
+    cache_dir: Option<&Path>,
+    threads: usize,
+) -> Result<(), RunError> {
+    use std::io::Write as _;
+
+    let raw = std::fs::read(manifest_path)
+        .map_err(|err| RunError::Internal(format!("reading virtual manifest {}: {err}", manifest_path.display())))?;
+    let manifest: crate::zero_mat_fuse::VirtualOutputManifest = serde_json::from_slice(&raw)
+        .map_err(|err| RunError::Internal(format!("parsing virtual manifest {}: {err}", manifest_path.display())))?;
+    let effective_cache = cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ctx.resolved_state_dir.join("zero-mat-cache"));
+    let fetcher = std::sync::Arc::new(crate::zero_mat_fuse::IrohTicketBaoFetcher::new(effective_cache)?);
+    std::fs::create_dir_all(mountpoint)
+        .map_err(|err| RunError::Build(format!("creating virtual mountpoint {}: {err}", mountpoint.display())))?;
+    let handle = crate::zero_mat_fuse::mount_zero_mat_fuse(manifest, fetcher, mountpoint, threads.max(1))?;
+
+    if ctx.json {
+        let metrics = handle.metrics();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mountpoint": handle.mountpoint(),
+                "files_exposed": metrics.files_exposed,
+                "files_faulted": metrics.files_faulted,
+                "threads": threads.max(1),
+            }))
+            .map_err(|err| RunError::Internal(err.to_string()))?
+        );
+    } else {
+        println!(
+            "mounted zero-materialization FUSE 3 tree at {} ({} virtual file(s), 0 bytes faulted)",
+            handle.mountpoint().display(),
+            handle.metrics().files_exposed,
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("creating signal runtime: {err}")))?;
+    rt.block_on(async {
+        #[cfg(unix)]
+        {
+            if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    });
+    handle.unmount()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_ux_mount_virtual_command(
+    _ctx: &RunContext,
+    _manifest_path: &Path,
+    _mountpoint: &Path,
+    _cache_dir: Option<&Path>,
+    _threads: usize,
+) -> Result<(), RunError> {
+    Err(RunError::Build("mount virtual requires Linux FUSE 3 support".to_string()))
 }
 
 fn run_ux_plumbing_command() -> Result<(), RunError> {
@@ -18238,6 +18593,10 @@ mod eval_cache_cli_tests {
         assert!(parse_eval_args(&["mantle", "elf", "shrinkwrap", "/bin/sh", "--storeld"]).is_ok());
         assert!(parse_eval_args(&["mantle", "completions", "fish"]).is_ok());
         assert!(parse_eval_args(&["mantle", "_complete", "subcommands", "se"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "query", "rdeps(//..., //crates/crunch-store:crunch-store)", "--dot"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "ide", "rust-project", "--out", "/tmp/rust-project.json"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "mount", "virtual", "--manifest", "/tmp/m.json", "--mountpoint", "/tmp/v"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "test-cached", "--name", "smoke", "--", "/bin/true"]).is_ok());
         assert!(parse_eval_args(&["mantle", "plumbing"]).is_ok());
         // Hidden plumbing commands remain 100% callable for backwards compatibility.
         assert!(parse_eval_args(&["mantle", "migrate-flake"]).is_ok());

@@ -1831,13 +1831,19 @@ pub(crate) use cli::standard_remote_transfer_policy;
 pub(crate) use cli::unix_time_now_s;
 pub use errors::RunError;
 
+pub mod cas_test_runner;
 pub mod elf_shrinkwrap;
+pub mod graph_query_ide;
+pub mod hybrid_exec;
 pub mod mantle_ux;
 pub mod nix_grpc_builder;
 pub mod nix_index_db;
 #[cfg(target_os = "linux")]
 pub mod omnibin_fuse;
+pub mod rust_pipelining;
 pub mod sandbox_profile_hash;
 pub mod ux_diagnostics;
 pub mod ux_packages;
 pub mod ux_setup_status;
+#[cfg(target_os = "linux")]
+pub mod zero_mat_fuse;

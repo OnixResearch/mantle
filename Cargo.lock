@@ -6754,6 +6754,7 @@ dependencies = [
  "mantle-build-contract",
  "mantle-cargo-build-bundle-core",
  "mantle-causal-trace-core",
+ "mantle-dice",
  "mantle-iroh-mesh",
  "mantle-lock-vendor-core",
  "mantle-portable-client-core",
@@ -6837,6 +6838,17 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mantle-dice"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
