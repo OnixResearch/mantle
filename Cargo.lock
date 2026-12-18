@@ -5937,6 +5937,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fs2",
+ "fuse-backend-rs",
  "futures",
  "libc",
  "mantle-application-contract",

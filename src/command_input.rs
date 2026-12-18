@@ -110,6 +110,11 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::ServeNixDaemon { .. }
         | StoreAction::LazyHydrate { .. }
         | StoreAction::LazyMount { .. }
+        | StoreAction::OmnibinMount { .. }
+        | StoreAction::SandboxHash { .. }
+        | StoreAction::ElfShrinkwrap { .. }
+        | StoreAction::ElfStampProvenance { .. }
+        | StoreAction::ElfReadProvenance { .. }
         | StoreAction::PublishUserStore { .. }
         | StoreAction::Archive { .. }
         | StoreAction::Composition { .. }

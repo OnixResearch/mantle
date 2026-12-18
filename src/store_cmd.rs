@@ -66,6 +66,11 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::ServeNixDaemon { .. }
         | Action::LazyHydrate { .. }
         | Action::LazyMount { .. }
+        | Action::OmnibinMount { .. }
+        | Action::SandboxHash { .. }
+        | Action::ElfShrinkwrap { .. }
+        | Action::ElfStampProvenance { .. }
+        | Action::ElfReadProvenance { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
@@ -525,6 +530,40 @@ async fn cmd_store_mutation_or_transfer(
             })
             .await
         }
+        crate::StoreAction::OmnibinMount {
+            mountpoint,
+            index,
+            mantle_bin,
+            store_prefix,
+            threads,
+        } => {
+            cmd_store_omnibin_mount_action(context, StoreOmnibinMountAction {
+                mountpoint,
+                index,
+                mantle_bin,
+                store_prefix,
+                threads,
+            })
+            .await
+        }
+        crate::StoreAction::SandboxHash {
+            sandbox_mode,
+            network_mode,
+            mounted_host_paths,
+        } => cmd_store_sandbox_hash_action(context, &sandbox_mode, &network_mode, &mounted_host_paths),
+        crate::StoreAction::ElfShrinkwrap {
+            elf_path,
+            store_prefix,
+            storeld,
+        } => cmd_store_elf_shrinkwrap_action(context, &elf_path, &store_prefix, storeld),
+        crate::StoreAction::ElfStampProvenance {
+            elf_path,
+            payload,
+            payload_file,
+        } => cmd_store_elf_stamp_provenance_action(context, &elf_path, payload.as_deref(), payload_file.as_deref()),
+        crate::StoreAction::ElfReadProvenance { elf_path } => {
+            cmd_store_elf_read_provenance_action(context, &elf_path)
+        }
         crate::StoreAction::PublishUserStore {
             paths,
             cache_dir,
@@ -797,6 +836,14 @@ struct StoreLazyMountAction {
     trusted_public_keys: Vec<String>,
     threads: usize,
     prefetch_background: bool,
+}
+
+struct StoreOmnibinMountAction {
+    mountpoint: PathBuf,
+    index: Option<PathBuf>,
+    mantle_bin: Option<PathBuf>,
+    store_prefix: String,
+    threads: usize,
 }
 
 async fn cmd_store_verify_action(context: StoreCommandContext<'_>, action: StoreVerifyAction) -> Result<(), RunError> {
@@ -1535,6 +1582,228 @@ async fn cmd_store_lazy_mount_action(
     _action: StoreLazyMountAction,
 ) -> Result<(), RunError> {
     Err(RunError::Build("store lazy-mount requires Linux FUSE 3 support".to_string()))
+}
+
+#[cfg(target_os = "linux")]
+async fn cmd_store_omnibin_mount_action(
+    context: StoreCommandContext<'_>,
+    action: StoreOmnibinMountAction,
+) -> Result<(), RunError> {
+    use std::io::Write as _;
+
+    let system = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let index_path = match action.index {
+        Some(path) => path,
+        None => crate::nix_index_db::default_nix_index_path(&system).ok_or_else(|| {
+            RunError::Build("could not resolve default nix-index path; pass --index <PATH>".to_string())
+        })?,
+    };
+    let mantle_bin = match action.mantle_bin {
+        Some(path) => path,
+        None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle")),
+    };
+    let config = crate::omnibin_fuse::OmnibinConfig {
+        index_path: index_path.clone(),
+        mantle_bin: mantle_bin.clone(),
+        store_prefix: action.store_prefix.clone(),
+        num_threads: action.threads.max(1),
+    };
+    std::fs::create_dir_all(&action.mountpoint).map_err(|e| {
+        RunError::Build(format!("creating omnibin FUSE mountpoint {}: {e}", action.mountpoint.display()))
+    })?;
+    let handle = crate::omnibin_fuse::mount_omnibin_fuse(config, &action.mountpoint)?;
+
+    if context.is_json_output {
+        let payload = serde_json::json!({
+            "mountpoint": handle.mountpoint(),
+            "index_path": index_path,
+            "mantle_bin": mantle_bin,
+            "store_prefix": action.store_prefix,
+            "entry_count": handle.entry_count(),
+            "threads": action.threads.max(1),
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing omnibin mount status: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "mounted omnibin FUSE 3 $PATH directory at {} ({} binary(ies) from {}, {} worker thread(s))",
+            handle.mountpoint().display(),
+            handle.entry_count(),
+            index_path.display(),
+            action.threads.max(1),
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    wait_for_shutdown_signal().await;
+    handle.unmount()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn cmd_store_omnibin_mount_action(
+    _context: StoreCommandContext<'_>,
+    _action: StoreOmnibinMountAction,
+) -> Result<(), RunError> {
+    Err(RunError::Build("store omnibin-mount requires Linux FUSE 3 support".to_string()))
+}
+
+fn cmd_store_sandbox_hash_action(
+    context: StoreCommandContext<'_>,
+    sandbox_mode: &str,
+    network_mode: &str,
+    mounted_host_paths: &[PathBuf],
+) -> Result<(), RunError> {
+    let profile = crate::sandbox_profile_hash::detect_current_sandbox_profile(
+        context.store_dir,
+        sandbox_mode,
+        network_mode,
+        mounted_host_paths,
+    );
+    let digest = crate::sandbox_profile_hash::compute_sandbox_profile_hash(&profile);
+    if context.is_json_output {
+        let payload = serde_json::json!({
+            "domain": crate::sandbox_profile_hash::SANDBOX_PROFILE_DOMAIN,
+            "digest": digest,
+            "profile": profile,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing sandbox hash output: {err}")))?;
+        println!("{json}");
+    } else {
+        println!("{digest}");
+        println!(
+            "mode={} network={} store={} mounts={} env_keys={} seccomp={}",
+            profile.sandbox_mode,
+            profile.network_mode,
+            profile.store_prefix,
+            profile.mounted_host_paths.len(),
+            profile.exposed_env_keys.len(),
+            profile.seccomp_profile.as_deref().unwrap_or("none"),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_store_elf_shrinkwrap_action(
+    context: StoreCommandContext<'_>,
+    elf_path: &Path,
+    store_prefix: &str,
+    include_storeld: bool,
+) -> Result<(), RunError> {
+    let plan = crate::elf_shrinkwrap::inspect_and_plan_shrinkwrap_file(elf_path, store_prefix)?;
+    let storeld = if include_storeld {
+        Some(crate::elf_shrinkwrap::build_storeld_table_for_elf64(elf_path, store_prefix)?)
+    } else {
+        None
+    };
+    if context.is_json_output {
+        let payload = serde_json::json!({
+            "shrinkwrap": plan,
+            "storeld": storeld,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing elf-shrinkwrap output: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "elf={} resolved_needed={} unresolved_needed={} runpath_dirs={} eliminated_probes={}",
+            plan.elf_path.display(),
+            plan.resolved_needed.len(),
+            plan.unresolved_needed.len(),
+            plan.runpath_dirs.len(),
+            plan.eliminated_runpath_probes,
+        );
+        for entry in &plan.resolved_needed {
+            println!("  {} -> {}", entry.original_needed, entry.resolved_store_path);
+        }
+        if let Some(table) = storeld {
+            println!(
+                "storeld schema={} libraries={} resolved_symbols={}",
+                table.schema,
+                table.libraries.len(),
+                table.symbol_count,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_store_elf_stamp_provenance_action(
+    context: StoreCommandContext<'_>,
+    elf_path: &Path,
+    payload: Option<&str>,
+    payload_file: Option<&Path>,
+) -> Result<(), RunError> {
+    let bytes = match (payload, payload_file) {
+        (Some(inline), None) => inline.as_bytes().to_vec(),
+        (None, Some(path)) => std::fs::read(path).map_err(|err| {
+            RunError::Internal(format!("reading provenance payload file {}: {err}", path.display()))
+        })?,
+        (None, None) => {
+            return Err(RunError::Build(
+                "elf-stamp-provenance requires either --payload <STRING> or --payload-file <PATH>".to_string(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(RunError::Build(
+                "--payload and --payload-file are mutually exclusive".to_string(),
+            ));
+        }
+    };
+    let report = crate::elf_shrinkwrap::stamp_elf_provenance_constant_memory(elf_path, &bytes)?;
+    if context.is_json_output {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| RunError::Internal(format!("serializing elf-stamp-provenance report: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "stamped {} section={} payload_bytes={} note_offset={} size={}->{}",
+            report.elf_path.display(),
+            report.section_name,
+            report.payload_bytes,
+            report.note_offset,
+            report.file_size_before,
+            report.file_size_after,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_store_elf_read_provenance_action(
+    context: StoreCommandContext<'_>,
+    elf_path: &Path,
+) -> Result<(), RunError> {
+    let maybe_bytes = crate::elf_shrinkwrap::read_elf_provenance_constant_memory(elf_path)?;
+    if context.is_json_output {
+        let payload = match &maybe_bytes {
+            Some(bytes) => serde_json::json!({
+                "elf_path": elf_path,
+                "section_name": crate::elf_shrinkwrap::PROVENANCE_NOTE_SECTION,
+                "found": true,
+                "payload_bytes": bytes.len(),
+                "payload_utf8": String::from_utf8(bytes.clone()).ok(),
+            }),
+            None => serde_json::json!({
+                "elf_path": elf_path,
+                "section_name": crate::elf_shrinkwrap::PROVENANCE_NOTE_SECTION,
+                "found": false,
+            }),
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing elf-read-provenance output: {err}")))?;
+        println!("{json}");
+    } else {
+        match maybe_bytes {
+            Some(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => println!("{text}"),
+                Err(err) => println!("<{} raw binary bytes>", err.into_bytes().len()),
+            },
+            None => println!("no {} section found in {}", crate::elf_shrinkwrap::PROVENANCE_NOTE_SECTION, elf_path.display()),
+        }
+    }
+    Ok(())
 }
 
 fn cmd_store_publish_user_store_sync(

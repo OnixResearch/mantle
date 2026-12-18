@@ -3847,6 +3847,73 @@ pub enum StoreAction {
         #[arg(required = true)]
         store_paths: Vec<String>,
     },
+    /// Mount a read-only `omnibin` FUSE 3 `$PATH` directory exposing all indexed nixpkgs binaries with zero disk usage until executed
+    OmnibinMount {
+        /// Mountpoint directory for the virtual `bin/` FUSE 3 directory
+        #[arg(long)]
+        mountpoint: PathBuf,
+
+        /// Path to the `nix-index` JSON database (defaults to the system index path)
+        #[arg(long)]
+        index: Option<PathBuf>,
+
+        /// Path to the `mantle` executable invoked for unmaterialized binaries (defaults to current executable)
+        #[arg(long = "mantle-bin")]
+        mantle_bin: Option<PathBuf>,
+
+        /// Store prefix for local materialized executables (defaults to `/nix/store`)
+        #[arg(long = "store-prefix", default_value = "/nix/store")]
+        store_prefix: String,
+
+        /// Number of FUSE worker threads servicing `/dev/fuse`
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// Compute the canonical BLAKE3 sandbox-as-input profile digest (`mantle.sandbox-profile.v1`) for this host/process
+    SandboxHash {
+        /// Sandbox isolation mode label recorded in the digest
+        #[arg(long = "sandbox-mode", default_value = "namespace")]
+        sandbox_mode: String,
+
+        /// Sandbox network policy label recorded in the digest
+        #[arg(long = "network-mode", default_value = "none")]
+        network_mode: String,
+
+        /// Host paths mounted into the sandbox (repeatable)
+        #[arg(long = "mount")]
+        mounted_host_paths: Vec<PathBuf>,
+    },
+    /// Inspect an ELF64 binary for Shrinkwrap `DT_NEEDED` resolution and optional `storeld` symbol offset indexing
+    ElfShrinkwrap {
+        /// Path to the ELF64 binary to inspect
+        elf_path: PathBuf,
+
+        /// Immutable store prefix used to resolve `DT_NEEDED` libraries
+        #[arg(long = "store-prefix", default_value = "/nix/store")]
+        store_prefix: String,
+
+        /// Also compute the pre-resolved `storeld` symbol offset table across immutable `DT_NEEDED` libraries
+        #[arg(long)]
+        storeld: bool,
+    },
+    /// Stamp a `.note.mantle.provenance` section into an ELF64 binary in O(1) constant memory
+    ElfStampProvenance {
+        /// Path to the ELF64 binary to stamp in place
+        elf_path: PathBuf,
+
+        /// Inline UTF-8 provenance payload (mutually exclusive with `--payload-file`)
+        #[arg(long, conflicts_with = "payload_file")]
+        payload: Option<String>,
+
+        /// Path to a file whose raw bytes will be stamped as provenance (mutually exclusive with `--payload`)
+        #[arg(long = "payload-file", conflicts_with = "payload")]
+        payload_file: Option<PathBuf>,
+    },
+    /// Read the `.note.mantle.provenance` section from an ELF64 binary in O(1) constant memory
+    ElfReadProvenance {
+        /// Path to the ELF64 binary to inspect
+        elf_path: PathBuf,
+    },
     /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
     PublishUserStore {
         /// Target directory for `nix-cache-info`, `.narinfo`, `nar/*.nar.zst`, and `.ls`
@@ -5247,6 +5314,11 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::ServeNixDaemon { .. } => "store.serve-nix-daemon",
         StoreAction::LazyHydrate { .. } => "store.lazy-hydrate",
         StoreAction::LazyMount { .. } => "store.lazy-mount",
+        StoreAction::OmnibinMount { .. } => "store.omnibin-mount",
+        StoreAction::SandboxHash { .. } => "store.sandbox-hash",
+        StoreAction::ElfShrinkwrap { .. } => "store.elf-shrinkwrap",
+        StoreAction::ElfStampProvenance { .. } => "store.elf-stamp-provenance",
+        StoreAction::ElfReadProvenance { .. } => "store.elf-read-provenance",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
@@ -16993,5 +17065,158 @@ mod eval_cache_cli_tests {
             .expect("spawn debug_assert thread")
             .join()
             .expect("Args::command().debug_assert() must pass without flag conflicts");
+    }
+
+    #[test]
+    fn fzak_tier1_store_subcommands_parse_and_debug_assert() {
+        let omnibin = parse_eval_args(&[
+            "mantle",
+            "store",
+            "omnibin-mount",
+            "--mountpoint",
+            "/tmp/omnibin",
+            "--index",
+            "/tmp/index.json",
+            "--mantle-bin",
+            "/usr/local/bin/mantle",
+            "--store-prefix",
+            "/nix/store",
+            "--threads",
+            "2",
+        ])
+        .expect("store omnibin-mount must parse");
+        match omnibin.command {
+            Command::Store {
+                action:
+                    StoreAction::OmnibinMount {
+                        mountpoint,
+                        index,
+                        mantle_bin,
+                        store_prefix,
+                        threads,
+                    },
+            } => {
+                assert_eq!(mountpoint, PathBuf::from("/tmp/omnibin"));
+                assert_eq!(index, Some(PathBuf::from("/tmp/index.json")));
+                assert_eq!(mantle_bin, Some(PathBuf::from("/usr/local/bin/mantle")));
+                assert_eq!(store_prefix, "/nix/store");
+                assert_eq!(threads, 2);
+            }
+            other => panic!("expected StoreAction::OmnibinMount, got {other:?}"),
+        }
+
+        let sandbox_hash = parse_eval_args(&[
+            "mantle",
+            "--json",
+            "store",
+            "sandbox-hash",
+            "--sandbox-mode",
+            "namespace",
+            "--network-mode",
+            "none",
+            "--mount",
+            "/nix/store",
+        ])
+        .expect("store sandbox-hash must parse");
+        assert!(sandbox_hash.json);
+        match sandbox_hash.command {
+            Command::Store {
+                action:
+                    StoreAction::SandboxHash {
+                        sandbox_mode,
+                        network_mode,
+                        mounted_host_paths,
+                    },
+            } => {
+                assert_eq!(sandbox_mode, "namespace");
+                assert_eq!(network_mode, "none");
+                assert_eq!(mounted_host_paths, vec![PathBuf::from("/nix/store")]);
+            }
+            other => panic!("expected StoreAction::SandboxHash, got {other:?}"),
+        }
+
+        let shrinkwrap = parse_eval_args(&[
+            "mantle",
+            "store",
+            "elf-shrinkwrap",
+            "/bin/sh",
+            "--store-prefix",
+            "/nix/store",
+            "--storeld",
+        ])
+        .expect("store elf-shrinkwrap must parse");
+        match shrinkwrap.command {
+            Command::Store {
+                action:
+                    StoreAction::ElfShrinkwrap {
+                        elf_path,
+                        store_prefix,
+                        storeld,
+                    },
+            } => {
+                assert_eq!(elf_path, PathBuf::from("/bin/sh"));
+                assert_eq!(store_prefix, "/nix/store");
+                assert!(storeld);
+            }
+            other => panic!("expected StoreAction::ElfShrinkwrap, got {other:?}"),
+        }
+
+        let stamp = parse_eval_args(&[
+            "mantle",
+            "store",
+            "elf-stamp-provenance",
+            "/tmp/app",
+            "--payload",
+            "{\"drv\":\"abc\"}",
+        ])
+        .expect("store elf-stamp-provenance must parse");
+        match stamp.command {
+            Command::Store {
+                action:
+                    StoreAction::ElfStampProvenance {
+                        elf_path,
+                        payload,
+                        payload_file,
+                    },
+            } => {
+                assert_eq!(elf_path, PathBuf::from("/tmp/app"));
+                assert_eq!(payload.as_deref(), Some("{\"drv\":\"abc\"}"));
+                assert!(payload_file.is_none());
+            }
+            other => panic!("expected StoreAction::ElfStampProvenance, got {other:?}"),
+        }
+
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "store",
+                "elf-stamp-provenance",
+                "/tmp/app",
+                "--payload",
+                "a",
+                "--payload-file",
+                "/tmp/p",
+            ])
+            .is_err(),
+            "--payload and --payload-file must conflict"
+        );
+
+        let read_prov = parse_eval_args(&["mantle", "store", "elf-read-provenance", "/tmp/app"])
+            .expect("store elf-read-provenance must parse");
+        match read_prov.command {
+            Command::Store {
+                action: StoreAction::ElfReadProvenance { elf_path },
+            } => {
+                assert_eq!(elf_path, PathBuf::from("/tmp/app"));
+            }
+            other => panic!("expected StoreAction::ElfReadProvenance, got {other:?}"),
+        }
+
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| Args::command().debug_assert())
+            .expect("spawn debug_assert thread")
+            .join()
+            .expect("Args::command().debug_assert() must pass");
     }
 }
