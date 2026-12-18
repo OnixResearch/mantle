@@ -2,10 +2,16 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+pub use crunch_shell_core::EnvIsolationMode;
+pub use crunch_shell_core::PRINT_ENV_JSON_SCHEMA;
+pub use crunch_shell_core::PrintEnvFormat;
+pub use crunch_shell_core::PrintEnvPayload;
+pub use crunch_shell_core::ShellEnvOptions;
 pub use crunch_shell_core::ShellError;
 use crunch_shell_core::ShellSidecar as CoreShellSidecar;
 pub use crunch_shell_core::ShellWarning;
 use crunch_shell_core::parse_shell_sidecar_json;
+pub use crunch_shell_core::render_direnv_stdlib;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -53,6 +59,10 @@ pub struct ActivationPlan {
     pub hook: Option<String>,
     pub exec_target: ExecTarget,
     pub warnings: Vec<ShellWarning>,
+    #[serde(default)]
+    pub clear_host_env: bool,
+    #[serde(default)]
+    pub keep_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

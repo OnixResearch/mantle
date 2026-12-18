@@ -9,6 +9,9 @@ pub enum ShellError {
     TooManyEnvVars { count: u32, limit: u32 },
     TooManyPathEntries { count: u32, limit: u32 },
     NonUtf8Path { kind: String, value: String },
+    InvalidEnvVarName { name: String },
+    UnsupportedPrintEnvFormat { format: String },
+    RenderError(String),
 }
 
 impl fmt::Display for ShellError {
@@ -26,6 +29,13 @@ impl fmt::Display for ShellError {
                 write!(formatter, "too many PATH entries after composition ({count} > {limit})")
             }
             Self::NonUtf8Path { kind, value } => write!(formatter, "non-UTF-8 {kind}: {value}"),
+            Self::InvalidEnvVarName { name } => write!(formatter, "invalid environment variable name: {name:?}"),
+            Self::UnsupportedPrintEnvFormat { format } => {
+                write!(formatter, "unsupported --print-env format {format:?} (expected sh, nu, or json)")
+            }
+            Self::RenderError(message) => write!(formatter, "failed to render shell environment: {message}"),
         }
     }
 }
+
+impl core::error::Error for ShellError {}

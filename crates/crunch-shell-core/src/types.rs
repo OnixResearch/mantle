@@ -31,7 +31,9 @@ struct RawShellSidecar {
 
 impl<'de> Deserialize<'de> for ShellSidecar {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         let raw = RawShellSidecar::deserialize(deserializer)?;
         Ok(Self {
             version: raw.version,
@@ -75,12 +77,63 @@ pub enum ShellWarning {
     ProtectedVarSkipped { key: String },
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EnvIsolationMode {
+    #[default]
+    Impure,
+    Pure {
+        keep: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShellEnvOptions {
+    pub isolation: EnvIsolationMode,
+}
+
+impl ShellEnvOptions {
+    pub const fn impure() -> Self {
+        Self {
+            isolation: EnvIsolationMode::Impure,
+        }
+    }
+
+    pub const fn pure(keep: Vec<String>) -> Self {
+        Self {
+            isolation: EnvIsolationMode::Pure { keep },
+        }
+    }
+
+    pub fn from_flags(ignore_environment: bool, keep: Vec<String>) -> Self {
+        if ignore_environment {
+            Self::pure(keep)
+        } else {
+            Self::impure()
+        }
+    }
+
+    pub const fn is_pure(&self) -> bool {
+        matches!(self.isolation, EnvIsolationMode::Pure { .. })
+    }
+
+    pub fn keep_vars(&self) -> &[String] {
+        match &self.isolation {
+            EnvIsolationMode::Impure => &[],
+            EnvIsolationMode::Pure { keep } => keep.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivationPlan {
     pub env: BTreeMap<String, String>,
     pub path_entries: Vec<String>,
     pub hook: Option<String>,
     pub warnings: Vec<ShellWarning>,
+    #[serde(default)]
+    pub clear_host_env: bool,
+    #[serde(default)]
+    pub keep_env: Vec<String>,
 }
 
 #[cfg(test)]
@@ -93,6 +146,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use super::ActivationPlan;
     use super::parse_shell_sidecar_json;
     use crate::ShellError;
 
@@ -145,5 +199,19 @@ mod tests {
         assert_eq!(sidecar.env.len(), 2);
         assert_eq!(sidecar.path_entries, vec!["/crunch/store/rg/bin".to_string(), "/crunch/store/fd/bin".to_string()]);
         assert_eq!(sidecar.hook.as_deref(), Some("echo welcome"));
+    }
+
+    #[test]
+    fn activation_plan_deserializes_legacy_json_without_isolation_fields() {
+        let legacy_json = r#"{
+            "env": {"RUST_LOG": "info"},
+            "path_entries": ["/store/bin"],
+            "hook": null,
+            "warnings": []
+        }"#;
+        let plan: ActivationPlan = serde_json::from_str(legacy_json).unwrap();
+        assert!(!plan.clear_host_env);
+        assert!(plan.keep_env.is_empty());
+        assert_eq!(plan.env.get("RUST_LOG").map(String::as_str), Some("info"));
     }
 }

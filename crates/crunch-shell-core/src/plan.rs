@@ -5,13 +5,20 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::ActivationPlan;
+use crate::EnvIsolationMode;
 use crate::HostEnv;
+use crate::ShellEnvOptions;
 use crate::ShellError;
 use crate::ShellSidecar;
 use crate::ShellWarning;
 use crate::limits::count_with_overflow_marker;
 
 const PROTECTED_VARS: &[&str] = &["HOME", "USER", "TERM", "LOGNAME", "DISPLAY", "LANG", "SHELL"];
+const IN_MANTLE_SHELL_VAR: &str = "IN_MANTLE_SHELL";
+const IN_MANTLE_SHELL_VALUE: &str = "1";
+const IN_NIX_SHELL_VAR: &str = "IN_NIX_SHELL";
+const IN_NIX_SHELL_IMPURE: &str = "impure";
+const IN_NIX_SHELL_PURE: &str = "pure";
 const MAX_PATH_ENTRIES: u32 = 4096;
 const MAX_ENV_VARS: u32 = 4096;
 const MAX_WARNINGS: u32 = 256;
@@ -22,13 +29,30 @@ pub fn compute_activation(
     output_path: String,
     with_paths: Vec<String>,
 ) -> Result<ActivationPlan, ShellError> {
+    compute_activation_with_options(sidecar, host_env, output_path, with_paths, ShellEnvOptions::impure())
+}
+
+pub fn compute_activation_with_options(
+    sidecar: ShellSidecar,
+    host_env: HostEnv,
+    output_path: String,
+    with_paths: Vec<String>,
+    options: ShellEnvOptions,
+) -> Result<ActivationPlan, ShellError> {
     debug_assert_eq!(sidecar.version, 1, "caller must validate sidecar version");
     assert!(!output_path.is_empty(), "output path must not be empty");
     assert!(output_path.starts_with('/'), "output path must be absolute");
     assert!(entries_are_non_empty(&with_paths), "with path entries must not be empty");
 
-    let (env, warnings) = build_activation_env(&sidecar, &host_env, &output_path)?;
-    let path_entries = compose_activation_path(&with_paths, &sidecar.path_entries, &host_env.path_entries)?;
+    let (clear_host_env, keep_env) = match &options.isolation {
+        EnvIsolationMode::Impure => (false, Vec::new()),
+        EnvIsolationMode::Pure { keep } => (true, validate_and_dedup_keep_vars(keep)?),
+    };
+
+    let (env, warnings) = build_activation_env(&sidecar, &host_env, &output_path, clear_host_env, &keep_env)?;
+    let inherit_host_path = !clear_host_env || keep_env.iter().any(|var_name| var_name == "PATH");
+    let host_path_entries: &[String] = if inherit_host_path { &host_env.path_entries } else { &[] };
+    let path_entries = compose_activation_path(&with_paths, &sidecar.path_entries, host_path_entries)?;
     let hook = sidecar.hook.clone();
 
     Ok(ActivationPlan {
@@ -36,13 +60,43 @@ pub fn compute_activation(
         path_entries,
         hook,
         warnings,
+        clear_host_env,
+        keep_env,
     })
+}
+
+pub(crate) fn validate_env_var_name(name: &str) -> Result<(), ShellError> {
+    if name.is_empty() || name.contains('=') || name.contains('\0') {
+        return Err(ShellError::InvalidEnvVarName { name: name.to_string() });
+    }
+    Ok(())
+}
+
+fn validate_and_dedup_keep_vars(keep: &[String]) -> Result<Vec<String>, ShellError> {
+    let keep_count = count_with_overflow_marker(keep.len(), MAX_ENV_VARS);
+    if keep_count > MAX_ENV_VARS {
+        return Err(ShellError::TooManyEnvVars {
+            count: keep_count,
+            limit: MAX_ENV_VARS,
+        });
+    }
+    let mut seen = BTreeSet::new();
+    let mut validated = Vec::with_capacity(keep.len());
+    for var_name in keep {
+        validate_env_var_name(var_name)?;
+        if seen.insert(var_name.clone()) {
+            validated.push(var_name.clone());
+        }
+    }
+    Ok(validated)
 }
 
 fn build_activation_env(
     sidecar: &ShellSidecar,
     host_env: &HostEnv,
     output_path: &str,
+    clear_host_env: bool,
+    keep_env: &[String],
 ) -> Result<(BTreeMap<String, String>, Vec<ShellWarning>), ShellError> {
     let mut env = BTreeMap::new();
     let mut warnings = Vec::with_capacity(usize_limit_from_u32(MAX_WARNINGS));
@@ -60,13 +114,31 @@ fn build_activation_env(
         checked_insert_env(&mut env, key.clone(), value.clone())?;
     }
 
-    for protected_key in PROTECTED_VARS {
-        if let Some(value) = host_env.env.get(*protected_key) {
-            checked_insert_env(&mut env, (*protected_key).to_string(), value.clone())?;
+    if clear_host_env {
+        for keep_key in keep_env {
+            if keep_key == "PATH" {
+                continue;
+            }
+            if let Some(value) = host_env.env.get(keep_key) {
+                checked_insert_env(&mut env, keep_key.clone(), value.clone())?;
+            }
+        }
+    } else {
+        for protected_key in PROTECTED_VARS {
+            if let Some(value) = host_env.env.get(*protected_key) {
+                checked_insert_env(&mut env, (*protected_key).to_string(), value.clone())?;
+            }
         }
     }
 
     checked_insert_env(&mut env, "CRUNCH_SHELL".to_string(), output_path.to_string())?;
+    checked_insert_env(&mut env, IN_MANTLE_SHELL_VAR.to_string(), IN_MANTLE_SHELL_VALUE.to_string())?;
+    let nix_shell_mode = if clear_host_env {
+        IN_NIX_SHELL_PURE
+    } else {
+        IN_NIX_SHELL_IMPURE
+    };
+    checked_insert_env(&mut env, IN_NIX_SHELL_VAR.to_string(), nix_shell_mode.to_string())?;
     Ok((env, warnings))
 }
 
@@ -150,7 +222,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::compute_activation;
+    use super::compute_activation_with_options;
     use crate::HostEnv;
+    use crate::ShellEnvOptions;
     use crate::ShellError;
     use crate::ShellSidecar;
     use crate::ShellWarning;
@@ -220,13 +294,16 @@ mod tests {
         let host_env = host(&[("PATH", "/usr/bin:/bin")], &["/usr/bin", "/bin"]);
         let with_paths = vec!["/store/A/bin".into(), "/store/B/bin".into()];
         let plan = compute_activation(sidecar, host_env, "/out".to_string(), with_paths).unwrap();
-        assert_eq!(plan.path_entries, vec![
-            "/store/A/bin".to_string(),
-            "/store/B/bin".to_string(),
-            "/store/C/bin".to_string(),
-            "/usr/bin".to_string(),
-            "/bin".to_string(),
-        ]);
+        assert_eq!(
+            plan.path_entries,
+            vec![
+                "/store/A/bin".to_string(),
+                "/store/B/bin".to_string(),
+                "/store/C/bin".to_string(),
+                "/usr/bin".to_string(),
+                "/bin".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -284,5 +361,148 @@ mod tests {
         let plan = compute_activation(sidecar, host_env, "/out".to_string(), Vec::new()).unwrap();
         assert!(!plan.env.contains_key("DISPLAY"));
         assert!(plan.warnings.contains(&ShellWarning::ProtectedVarSkipped { key: "DISPLAY".into() }));
+    }
+
+    #[test]
+    fn impure_mode_sets_shell_markers_and_does_not_clear_host_env() {
+        let sidecar = sidecar_v1(
+            [
+                ("RUST_LOG".into(), "info".into()),
+                ("IN_NIX_SHELL".into(), "spoofed".into()),
+            ]
+            .into(),
+            vec!["/store/tool/bin".into()],
+            None,
+        );
+        let host_env = host(&[("PATH", "/usr/bin"), ("HOME", "/home/alice")], &["/usr/bin"]);
+        let plan = compute_activation(sidecar, host_env, "/store/myshell".to_string(), Vec::new()).unwrap();
+
+        assert!(!plan.clear_host_env);
+        assert!(plan.keep_env.is_empty());
+        assert_eq!(plan.env.get("IN_MANTLE_SHELL").map(String::as_str), Some("1"));
+        assert_eq!(plan.env.get("IN_NIX_SHELL").map(String::as_str), Some("impure"));
+        assert_eq!(plan.env.get("HOME").map(String::as_str), Some("/home/alice"));
+        assert_eq!(plan.path_entries, vec!["/store/tool/bin".to_string(), "/usr/bin".to_string()]);
+    }
+
+    #[test]
+    fn pure_mode_strips_ambient_vars_and_builds_pure_path() {
+        let sidecar = sidecar_v1([("RUST_LOG".into(), "debug".into())].into(), vec!["/store/tool/bin".into()], None);
+        let host_env = host(
+            &[
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", "/home/alice"),
+                ("USER", "alice"),
+                ("TERM", "xterm-256color"),
+                ("SECRET_TOKEN", "do-not-leak"),
+                ("SSH_AUTH_SOCK", "/run/ssh.sock"),
+            ],
+            &["/usr/bin", "/bin"],
+        );
+        let options = ShellEnvOptions::pure(vec![
+            "TERM".to_string(),
+            "SSH_AUTH_SOCK".to_string(),
+            "TERM".to_string(),
+            "UNSET_VAR".to_string(),
+        ]);
+        let with_paths = vec!["/store/extra/bin".to_string()];
+        let plan =
+            compute_activation_with_options(sidecar, host_env, "/store/myshell".to_string(), with_paths, options)
+                .unwrap();
+
+        assert!(plan.clear_host_env);
+        assert_eq!(plan.keep_env, vec!["TERM".to_string(), "SSH_AUTH_SOCK".to_string(), "UNSET_VAR".to_string()]);
+        assert_eq!(plan.env.get("RUST_LOG").map(String::as_str), Some("debug"));
+        assert_eq!(plan.env.get("TERM").map(String::as_str), Some("xterm-256color"));
+        assert_eq!(plan.env.get("SSH_AUTH_SOCK").map(String::as_str), Some("/run/ssh.sock"));
+        assert_eq!(plan.env.get("CRUNCH_SHELL").map(String::as_str), Some("/store/myshell"));
+        assert_eq!(plan.env.get("IN_MANTLE_SHELL").map(String::as_str), Some("1"));
+        assert_eq!(plan.env.get("IN_NIX_SHELL").map(String::as_str), Some("pure"));
+
+        assert!(!plan.env.contains_key("HOME"));
+        assert!(!plan.env.contains_key("USER"));
+        assert!(!plan.env.contains_key("SECRET_TOKEN"));
+        assert!(!plan.env.contains_key("UNSET_VAR"));
+        assert!(!plan.env.contains_key("PATH"));
+        assert_eq!(plan.path_entries, vec!["/store/extra/bin".to_string(), "/store/tool/bin".to_string()]);
+    }
+
+    #[test]
+    fn pure_mode_inherits_host_path_only_when_path_is_kept() {
+        let sidecar = sidecar_v1(BTreeMap::new(), vec!["/store/tool/bin".into()], None);
+        let host_env = host(&[("PATH", "/usr/bin:/bin")], &["/usr/bin", "/bin"]);
+        let options = ShellEnvOptions::pure(vec!["PATH".to_string()]);
+        let plan =
+            compute_activation_with_options(sidecar, host_env, "/store/myshell".to_string(), Vec::new(), options)
+                .unwrap();
+
+        assert!(plan.clear_host_env);
+        assert_eq!(plan.keep_env, vec!["PATH".to_string()]);
+        assert!(!plan.env.contains_key("PATH"));
+        assert_eq!(
+            plan.path_entries,
+            vec![
+                "/store/tool/bin".to_string(),
+                "/usr/bin".to_string(),
+                "/bin".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn pure_mode_empty_devshell_path_without_keep_path_fails_closed() {
+        let sidecar = sidecar_v1(BTreeMap::new(), Vec::new(), None);
+        let host_env = host(&[("PATH", "/usr/bin")], &["/usr/bin"]);
+        let options = ShellEnvOptions::pure(vec!["TERM".to_string()]);
+        let err = compute_activation_with_options(sidecar, host_env, "/store/myshell".to_string(), Vec::new(), options)
+            .unwrap_err();
+        assert_eq!(err, ShellError::EmptyPath);
+    }
+
+    #[test]
+    fn pure_mode_rejects_invalid_keep_env_var_names() {
+        for invalid in ["", "FOO=BAR", "FOO\0BAR", "=", "\0"] {
+            let sidecar = sidecar_v1(BTreeMap::new(), vec!["/store/tool/bin".into()], None);
+            let host_env = host(&[("PATH", "/usr/bin")], &["/usr/bin"]);
+            let options = ShellEnvOptions::pure(vec![invalid.to_string()]);
+            let err =
+                compute_activation_with_options(sidecar, host_env, "/store/myshell".to_string(), Vec::new(), options)
+                    .unwrap_err();
+            assert_eq!(
+                err,
+                ShellError::InvalidEnvVarName {
+                    name: invalid.to_string(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn pure_mode_overrides_spoofed_shell_markers() {
+        let sidecar = sidecar_v1(
+            [
+                ("IN_MANTLE_SHELL".into(), "0".into()),
+                ("IN_NIX_SHELL".into(), "impure".into()),
+                ("CRUNCH_SHELL".into(), "/fake".into()),
+            ]
+            .into(),
+            vec!["/store/tool/bin".into()],
+            None,
+        );
+        let host_env = host(
+            &[
+                ("PATH", "/usr/bin"),
+                ("IN_NIX_SHELL", "impure"),
+                ("IN_MANTLE_SHELL", "0"),
+            ],
+            &["/usr/bin"],
+        );
+        let options = ShellEnvOptions::pure(vec!["IN_NIX_SHELL".to_string(), "IN_MANTLE_SHELL".to_string()]);
+        let plan =
+            compute_activation_with_options(sidecar, host_env, "/store/real".to_string(), Vec::new(), options).unwrap();
+
+        assert_eq!(plan.env.get("CRUNCH_SHELL").map(String::as_str), Some("/store/real"));
+        assert_eq!(plan.env.get("IN_MANTLE_SHELL").map(String::as_str), Some("1"));
+        assert_eq!(plan.env.get("IN_NIX_SHELL").map(String::as_str), Some("pure"));
     }
 }

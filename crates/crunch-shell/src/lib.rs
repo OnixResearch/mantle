@@ -1,11 +1,20 @@
 mod adapter;
 mod types;
 
+pub use adapter::apply_activation_env;
 pub use adapter::compute_activation;
+pub use adapter::compute_activation_with_options;
+pub use adapter::render_print_env;
 pub use types::ActivationPlan;
+pub use types::EnvIsolationMode;
 pub use types::ExecMode;
 pub use types::ExecTarget;
 pub use types::HostEnv;
+pub use types::PRINT_ENV_JSON_SCHEMA;
+pub use types::PrintEnvFormat;
+pub use types::PrintEnvPayload;
+pub use types::ShellEnvOptions;
 pub use types::ShellError;
 pub use types::ShellSidecar;
 pub use types::ShellWarning;
+pub use types::render_direnv_stdlib;
