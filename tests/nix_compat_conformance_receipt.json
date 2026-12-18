@@ -1,0 +1,148 @@
+{
+  "schema": "mantle.nix-oracle-conformance.v1",
+  "nix_version": "nix (Nix) 2.36.0",
+  "mantle_binary": "/home/brittonr/.local/bin/mantle",
+  "mantle_version": "mantle 0.1.0",
+  "checks": {
+    "check_1_key_interop": {
+      "passed": true,
+      "summary": "Nix key generate-secret accepted by mantle store sign and verified strictly by nix copy + nix store verify",
+      "details": {
+        "nix_key_1": "oracle-test-1:sR9303hJz0S3rw0Qmv+oihTUScT/oiz7Lnxg7LW18OA=",
+        "mantle_signed_key_3": "oracle-store-sign-3:WmMROAs1nAYAIFmW36mfMOA5N//cfxgoPleGdavb/gs="
+      }
+    },
+    "check_2_http_path_info": {
+      "passed": true,
+      "summary": "nix path-info --store http:// parsed narHash, narSize, references, deriver, compression=zstd, and oracle-test-1 signature",
+      "details": {
+        "narHash": "sha256-1ADORRPZTq4E7uLb+DOR8j1TbHr+jJKZmrD6IYfSEMk=",
+        "narSize": 1360,
+        "references": [
+          "j4pc6bglpr9zismwp7vzwxchms37219z-oracle-leaf"
+        ],
+        "deriver": "min4v4bpprjm04ag3c0kb7234vc5mb9n-oracle-root.drv",
+        "compression": "zstd"
+      }
+    },
+    "check_3_http_store_ls": {
+      "passed": true,
+      "summary": "nix store ls --long --recursive against Mantle /<hash>.ls matches local Nix store byte-for-byte",
+      "details": {
+        "listing": "dr-xr-xr-x                    0 ./bin\n-r-xr-xr-x                  106 ./bin/oracle-tool\ndr-xr-xr-x                    0 ./share\ndr-xr-xr-x                    0 ./share/docs\n-r--r--r--                   15 ./share/docs/README.txt\nlrwxrwxrwx                    0 ./share/docs/tool-link -> ../../bin/oracle-tool"
+      }
+    },
+    "check_4_http_copy_and_verify": {
+      "passed": true,
+      "summary": "nix copy + strict nix store verify passed for both serve-nix-cache --compression zstd and --compression none with byte-identical closures",
+      "details": {
+        "compressions_verified": [
+          "zstd",
+          "none"
+        ],
+        "require_sigs": true,
+        "byte_identical": true
+      }
+    },
+    "check_5_http_push_and_verify": {
+      "passed": true,
+      "summary": "Authenticated mantle store push (zstd + --emit-listings) served to nix copy, nix store verify, and nix store ls; unauthenticated PUT rejected with 401",
+      "details": {
+        "unauth_put_http_status": 401,
+        "compression": "zstd",
+        "listings_verified": true
+      }
+    },
+    "check_6_local_push_zstd_xz": {
+      "passed": true,
+      "summary": "mantle store push --to <dir> in both zstd and xz read, copied, and strictly signature-verified by nix 2.36.0",
+      "details": {
+        "compressions_verified": [
+          "zstd",
+          "xz"
+        ],
+        "byte_identical": true
+      }
+    },
+    "check_7_reverse_nix_to_mantle": {
+      "passed": true,
+      "summary": "Mantle strictly verified and pulled Nix-produced signed zstd and xz caches with byte-identical files and identical NAR SHA-256",
+      "details": {
+        "compressions_verified": [
+          "zstd",
+          "xz"
+        ],
+        "root_nar_sri": "sha256-1ADORRPZTq4E7uLb+DOR8j1TbHr+jJKZmrD6IYfSEMk=",
+        "leaf_nar_sri": "sha256-kVapSRJe1dQX+KziwCWiS2vXOmuDQDjy1zGAm1y1ui8=",
+        "byte_identical": true
+      }
+    },
+    "check_8_negative_trust": {
+      "passed": true,
+      "summary": "Both upstream nix copy and mantle store pull rejected key1-signed cache when only key2 was trusted",
+      "details": {
+        "nix_rejected_wrong_key": true,
+        "mantle_rejected_wrong_key": true,
+        "mantle_imported": 0,
+        "mantle_skipped_untrusted": 5
+      }
+    },
+    "check_9_nar_hash_and_ls_parity": {
+      "passed": true,
+      "summary": "100% exact equality for NarHash (SRI + Nix base32) and .ls output across regular, executable, symlink, leaf dir, and nested dir store paths",
+      "details": {
+        "paths_verified": 5,
+        "paths": [
+          {
+            "path": "flvdjppvp4kc6j8iw3d2crxyphgycxqh-oracle-regular",
+            "nar_sha256_base32": "1yjk9rn9wqd9jcn69n3p7g4m48aryhzg8kczx39v7vsikgqhqg5a",
+            "nar_sha256_sri": "sha256-qjwM8ZtR77PT6J9N9D70WSFSyTt32GQsk6lhnmxOU/o=",
+            "ls_exact_match": true
+          },
+          {
+            "path": "w1kqmzrn1lqwb5xzrscjwl7lw8xwyb9z-oracle-exec",
+            "nar_sha256_base32": "06d14a8k6j3851kg9xp2dzvw8m37ilwm9fll8rblni6za51vn1qg",
+            "nar_sha256_sri": "sha256-Dwe7Q1HfREtXRpS6VDmNZ1TE92/i9vRmKGhIM5EioRk=",
+            "ls_exact_match": true
+          },
+          {
+            "path": "3gqynhsg026z69akmsvi5yzz55hcsdjy-oracle-symlink",
+            "nar_sha256_base32": "0im2ml93wkvyg9lmxjr30m9224brlhxa1cwh7imgw32hqgmg54ql",
+            "nar_sha256_sri": "sha256-FJPy6sNQDP5qPJCzoDqkeREhUgUjy15pen5PPhKtokY=",
+            "ls_exact_match": true
+          },
+          {
+            "path": "j4pc6bglpr9zismwp7vzwxchms37219z-oracle-leaf",
+            "nar_sha256_base32": "0bxsnmf9p01iszr3hh43dcxdfssbl8jw1qmcz0bx9may294sjmli",
+            "nar_sha256_sri": "sha256-kVapSRJe1dQX+KziwCWiS2vXOmuDQDjy1zGAm1y1ui8=",
+            "ls_exact_match": true
+          },
+          {
+            "path": "52bcjdwk36vac96qd0rmgpxr9rq0i2fd-oracle-root",
+            "nar_sha256_base32": "1j8hsa3j3ymhkacr537yg9n56ggjj4rzinz2xq2awknr2d2ww06l",
+            "nar_sha256_sri": "sha256-1ADORRPZTq4E7uLb+DOR8j1TbHr+jJKZmrD6IYfSEMk=",
+            "ls_exact_match": true
+          }
+        ]
+      }
+    },
+    "check_10_devshell_equivalence": {
+      "passed": true,
+      "summary": "mantle develop --from-nix-dev-env and --from-flake-lock match nix print-dev-env/develop on stripped ambient env, kept HOME, dev vars, PATH tool resolution, and IN_NIX_SHELL=pure",
+      "details": {
+        "nix_develop_probe": "IN_NIX_SHELL=impure|IN_MANTLE_SHELL=|ORACLE_DEV_VAR=oracle_conformance_value_42|ORACLE_EXTRA=pure_shell_verified|LEAK=|HOME=/home/brittonr|TOOL=/nix/store/cb987zkxvsv0490753ilrvn5yk7ylgxi-coreutils-9.12/bin/sha256sum",
+        "mantle_develop_probe": "IN_NIX_SHELL=pure|IN_MANTLE_SHELL=1|ORACLE_DEV_VAR=oracle_conformance_value_42|ORACLE_EXTRA=pure_shell_verified|LEAK=|HOME=/home/brittonr|TOOL=/nix/store/cb987zkxvsv0490753ilrvn5yk7ylgxi-coreutils-9.12/bin/sha256sum",
+        "mantle_lock_probe": "IN_NIX_SHELL=pure|IN_MANTLE_SHELL=1|ORACLE_DEV_VAR=oracle_conformance_value_42|ORACLE_EXTRA=pure_shell_verified|LEAK=|HOME=/home/brittonr|TOOL=/nix/store/cb987zkxvsv0490753ilrvn5yk7ylgxi-coreutils-9.12/bin/sha256sum"
+      }
+    }
+  },
+  "passed": 10,
+  "total": 10,
+  "failed_checks": [],
+  "non_claims": [
+    "Compression: br (brotli) binary cache transport is not implemented or claimed",
+    "ssh-ng:// Nix daemon wire protocol and remote nix-daemon build multiplexing are outside scope",
+    "Direct C++ Nix .nix language evaluation is not performed by Mantle (requires nix print-dev-env --json, foreign drv JSON, or cached FlakeDevShellLock)",
+    "shellHook side-effect exports in mantle shell/develop execute in a dedicated hook subshell rather than mutating the parent process environment of -c commands"
+  ]
+}
