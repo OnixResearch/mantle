@@ -1267,7 +1267,7 @@ pub(crate) enum Command {
         shared_rust_cache_offline: bool,
     },
 
-    /// Enter a development shell from the compatibility-named crunch.ncl devShells
+    /// Enter a development shell from crunch.ncl devShells or a bridged Nix flake devShell
     Shell {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
@@ -1293,7 +1293,7 @@ pub(crate) enum Command {
         trust_unsigned: bool,
 
         /// Execute a command inside the shell environment and exit
-        #[arg(long, conflicts_with = "run_script", num_args = 1.., value_name = "CMD")]
+        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., value_name = "CMD")]
         command: Vec<OsString>,
 
         /// Pass a script string to $SHELL -c inside the shell environment
@@ -1311,9 +1311,49 @@ pub(crate) enum Command {
         /// Make hook failure fatal (exit immediately)
         #[arg(long)]
         strict_hooks: bool,
+
+        /// Clear the ambient host environment (pure shell mode, like `nix develop -i`)
+        #[arg(short = 'i', long = "ignore-environment")]
+        ignore_environment: bool,
+
+        /// Keep specific environment variable(s) when using `-i`/`--ignore-environment` (repeatable, like `nix develop -k`)
+        #[arg(short = 'k', long = "keep", value_name = "VAR")]
+        keep_env: Vec<String>,
+
+        /// Print shell environment exports instead of spawning a shell (`sh`, `nu`, or `json`; like `nix print-dev-env`)
+        #[arg(long = "print-env", value_name = "FORMAT")]
+        print_env: Option<String>,
+
+        /// Print the `use_mantle()` direnv stdlib hook for `~/.config/direnv/direnvrc` and exit
+        #[arg(long = "direnv-hook")]
+        direnv_hook: bool,
+
+        /// Pin the active devShell closure as a retained GC root symlink (like `nix develop --profile`)
+        #[arg(long = "profile", value_name = "PATH")]
+        profile: Option<PathBuf>,
+
+        /// Load a cached zero-Nix flake devShell lock file (`.mantle/devshell-lock/<name>.json`)
+        #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv"])]
+        from_flake_lock: Option<PathBuf>,
+
+        /// Import a `nix print-dev-env --json` file into a zero-Nix Mantle devShell
+        #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv"])]
+        from_nix_dev_env: Option<PathBuf>,
+
+        /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle devShell
+        #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env"])]
+        from_foreign_drv: Option<PathBuf>,
+
+        /// Write imported flake devShell lock file atomically into `<DIR>/<name>.json`
+        #[arg(long = "write-flake-lock", value_name = "DIR")]
+        write_flake_lock: Option<PathBuf>,
+
+        /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake devShell and exit
+        #[arg(long = "emit-crunch-ncl")]
+        emit_crunch_ncl: bool,
     },
 
-    /// Alias for `shell` (deprecated, use `crunch shell`)
+    /// Compatibility alias for `mantle shell` (mirroring `nix develop`)
     Develop {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
@@ -1337,6 +1377,30 @@ pub(crate) enum Command {
         /// Accept unsigned/unverified PathInfo on cache hits
         #[arg(long)]
         trust_unsigned: bool,
+
+        /// Execute a command inside the shell environment and exit
+        #[arg(long, short = 'c', num_args = 1.., value_name = "CMD")]
+        command: Vec<OsString>,
+
+        /// Clear the ambient host environment (pure shell mode, like `nix develop -i`)
+        #[arg(short = 'i', long = "ignore-environment")]
+        ignore_environment: bool,
+
+        /// Keep specific environment variable(s) when using `-i`/`--ignore-environment`
+        #[arg(short = 'k', long = "keep", value_name = "VAR")]
+        keep_env: Vec<String>,
+
+        /// Print shell environment exports instead of spawning a shell (`sh`, `nu`, or `json`)
+        #[arg(long = "print-env", value_name = "FORMAT")]
+        print_env: Option<String>,
+
+        /// Pin the active devShell closure as a retained GC root symlink
+        #[arg(long = "profile", value_name = "PATH")]
+        profile: Option<PathBuf>,
+
+        /// Load a cached zero-Nix flake devShell lock file (`.mantle/devshell-lock/<name>.json`)
+        #[arg(long = "from-flake-lock", value_name = "PATH")]
+        from_flake_lock: Option<PathBuf>,
     },
 
     /// Build and run an executable from a project package or .ncl file
@@ -10103,6 +10167,16 @@ fn run_shell_from_command(ctx: &RunContext, command: &Command) -> Result<(), Run
             with_paths,
             no_hook,
             strict_hooks,
+            ignore_environment,
+            keep_env,
+            print_env,
+            direnv_hook,
+            profile,
+            from_flake_lock,
+            from_nix_dev_env,
+            from_foreign_drv,
+            write_flake_lock,
+            emit_crunch_ncl,
         } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
             name: name.as_deref(),
             import_paths,
@@ -10114,6 +10188,16 @@ fn run_shell_from_command(ctx: &RunContext, command: &Command) -> Result<(), Run
             with_paths,
             hook_execution: shell_cmd::HookExecutionMode::from(*no_hook),
             strict_hooks: shell_cmd::StrictHookMode::from(*strict_hooks),
+            ignore_environment: *ignore_environment,
+            keep_env,
+            print_env: print_env.as_deref(),
+            direnv_hook: *direnv_hook,
+            profile: profile.as_deref(),
+            from_flake_lock: from_flake_lock.as_deref(),
+            from_nix_dev_env: from_nix_dev_env.as_deref(),
+            from_foreign_drv: from_foreign_drv.as_deref(),
+            write_flake_lock: write_flake_lock.as_deref(),
+            emit_crunch_ncl: *emit_crunch_ncl,
             output_dir: &ctx.store,
             state_dir: &ctx.resolved_state_dir,
             store_prefix: &ctx.store_prefix,
@@ -10134,46 +10218,42 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
             no_substitute: _,
             signing_key,
             trust_unsigned,
-        } => run_develop_command(DevelopCommandRequest {
-            ctx,
+            command: cmd_argv,
+            ignore_environment,
+            keep_env,
+            print_env,
+            profile,
+            from_flake_lock,
+        } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
             name: name.as_deref(),
             import_paths,
             jobs: *jobs,
             signing_key: signing_key.as_deref(),
-            trust_unsigned: *trust_unsigned,
+            is_unsigned_trusted: *trust_unsigned,
+            command_argv: cmd_argv,
+            run_script: None,
+            with_paths: &[],
+            hook_execution: shell_cmd::HookExecutionMode::from(false),
+            strict_hooks: shell_cmd::StrictHookMode::from(false),
+            ignore_environment: *ignore_environment,
+            keep_env,
+            print_env: print_env.as_deref(),
+            direnv_hook: false,
+            profile: profile.as_deref(),
+            from_flake_lock: from_flake_lock.as_deref(),
+            from_nix_dev_env: None,
+            from_foreign_drv: None,
+            write_flake_lock: None,
+            emit_crunch_ncl: false,
+            output_dir: &ctx.store,
+            state_dir: &ctx.resolved_state_dir,
+            store_prefix: &ctx.store_prefix,
+            backend: ctx.store_backend,
+            is_verbose: ctx.verbose,
+            source_admission: ctx.store_source_admission().as_ref(),
         }),
         _ => Err(RunError::Internal("develop helper requires a develop command".to_string())),
     }
-}
-
-struct DevelopCommandRequest<'a> {
-    ctx: &'a RunContext,
-    name: Option<&'a str>,
-    import_paths: &'a [PathBuf],
-    jobs: Option<u32>,
-    signing_key: Option<&'a Path>,
-    trust_unsigned: bool,
-}
-
-fn run_develop_command(request: DevelopCommandRequest<'_>) -> Result<(), RunError> {
-    shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
-        name: request.name,
-        import_paths: request.import_paths,
-        jobs: request.jobs,
-        signing_key: request.signing_key,
-        is_unsigned_trusted: request.trust_unsigned,
-        command_argv: &[],
-        run_script: None,
-        with_paths: &[],
-        hook_execution: shell_cmd::HookExecutionMode::from(false),
-        strict_hooks: shell_cmd::StrictHookMode::from(false),
-        output_dir: &request.ctx.store,
-        state_dir: &request.ctx.resolved_state_dir,
-        store_prefix: &request.ctx.store_prefix,
-        backend: request.ctx.store_backend,
-        is_verbose: request.ctx.verbose,
-        source_admission: request.ctx.store_source_admission().as_ref(),
-    })
 }
 
 fn run_run_from_command(ctx: &RunContext, command: &Command) -> Result<(), RunError> {

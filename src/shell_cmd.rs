@@ -4,11 +4,17 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crunch_shell::ActivationPlan;
+use crunch_shell::EnvIsolationMode;
 use crunch_shell::ExecMode;
 use crunch_shell::ExecTarget;
 use crunch_shell::HostEnv;
+use crunch_shell::PrintEnvFormat;
+use crunch_shell::ShellEnvOptions;
 use crunch_shell::ShellSidecar;
-use crunch_shell::compute_activation;
+use crunch_shell::apply_activation_env;
+use crunch_shell::compute_activation_with_options;
+use crunch_shell::render_direnv_stdlib;
+use crunch_shell::render_print_env;
 
 use crate::errors::RunError;
 use crate::project_build;
@@ -57,6 +63,16 @@ pub(crate) struct ShellCommandRequest<'a> {
     pub(crate) with_paths: &'a [PathBuf],
     pub(crate) hook_execution: HookExecutionMode,
     pub(crate) strict_hooks: StrictHookMode,
+    pub(crate) ignore_environment: bool,
+    pub(crate) keep_env: &'a [String],
+    pub(crate) print_env: Option<&'a str>,
+    pub(crate) direnv_hook: bool,
+    pub(crate) profile: Option<&'a Path>,
+    pub(crate) from_flake_lock: Option<&'a Path>,
+    pub(crate) from_nix_dev_env: Option<&'a Path>,
+    pub(crate) from_foreign_drv: Option<&'a Path>,
+    pub(crate) write_flake_lock: Option<&'a Path>,
+    pub(crate) emit_crunch_ncl: bool,
     pub(crate) output_dir: &'a Path,
     pub(crate) state_dir: &'a Path,
     pub(crate) store_prefix: &'a str,
@@ -65,38 +81,103 @@ pub(crate) struct ShellCommandRequest<'a> {
     pub(crate) source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
 }
 
-/// Read the sidecar from a built shell output, snapshot the host env,
-/// compute the activation plan, and exec into the result.
+/// Read the sidecar from a built shell output (or bridged Nix flake devShell),
+/// snapshot the host env, optionally pin `--profile`, print `--print-env`,
+/// or compute the activation plan and exec into the result.
 pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError> {
     debug_assert!(!request.store_prefix.is_empty());
     debug_assert!(request.store_prefix.starts_with('/'));
+    if request.direnv_hook {
+        print!("{}", render_direnv_stdlib());
+        return Ok(());
+    }
     if matches!(request.command_argv.first(), Some(first) if first.is_empty()) {
         return Err(RunError::Internal("--command requires a non-empty program name".into()));
     }
 
-    let out_path = build_shell_target(BuildShellTargetRequest {
-        name: request.name,
-        import_paths: request.import_paths,
-        jobs: request.jobs,
-        signing_key: request.signing_key,
-        is_unsigned_trusted: request.is_unsigned_trusted,
-        output_dir: request.output_dir,
-        state_dir: request.state_dir,
-        store_prefix: request.store_prefix,
-        backend: request.backend,
-        is_verbose: request.is_verbose,
-        source_admission: request.source_admission,
-    })?;
-    let output_str = out_path.to_string_lossy();
-    debug_assert!(!output_str.is_empty());
+    let print_env_fmt = match request.print_env {
+        Some(raw) => Some(raw.parse::<PrintEnvFormat>().map_err(|e| RunError::Internal(format!("--print-env: {e}")))?),
+        None => None,
+    };
 
-    let sidecar = load_shell_sidecar(&out_path)?;
+    let (sidecar, output_str, physical_target, mut tracked_store_paths) =
+        if request.from_flake_lock.is_some()
+            || request.from_nix_dev_env.is_some()
+            || request.from_foreign_drv.is_some()
+        {
+            let lock = resolve_bridged_flake_devshell(&request)?;
+            if let Some(lock_dir) = request.write_flake_lock {
+                let written = crate::flake_devshell_bridge::write_devshell_lock(lock_dir, &lock)?;
+                eprintln!("wrote flake devShell lock: {}", written.display());
+            }
+            if request.emit_crunch_ncl {
+                print!("{}", crate::flake_devshell_bridge::render_crunch_devshell_ncl(&lock));
+                return Ok(());
+            }
+            let primary = lock
+                .store_paths
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{}/flake-devshell-{}", request.store_prefix, lock.name));
+            let target = PathBuf::from(&primary);
+            (lock.sidecar, primary, target, lock.store_paths)
+        } else {
+            let out_path = build_shell_target(BuildShellTargetRequest {
+                name: request.name,
+                import_paths: request.import_paths,
+                jobs: request.jobs,
+                signing_key: request.signing_key,
+                is_unsigned_trusted: request.is_unsigned_trusted,
+                output_dir: request.output_dir,
+                state_dir: request.state_dir,
+                store_prefix: request.store_prefix,
+                backend: request.backend,
+                is_verbose: request.is_verbose,
+                source_admission: request.source_admission,
+            })?;
+            let output_str = out_path.to_string_lossy().into_owned();
+            debug_assert!(!output_str.is_empty());
+            let sidecar = load_shell_sidecar(&out_path)?;
+            let mut store_paths = Vec::new();
+            if let Some(base) = out_path.file_name().and_then(|n| n.to_str()) {
+                store_paths.push(format!("{}/{}", request.store_prefix.trim_end_matches('/'), base));
+            }
+            (sidecar, output_str, out_path, store_paths)
+        };
+
+    for wp in request.with_paths {
+        let s = wp.to_string_lossy();
+        if s.starts_with(request.store_prefix) {
+            tracked_store_paths.push(s.into_owned());
+        }
+    }
+
+    if let Some(profile_path) = request.profile {
+        pin_shell_profile(&request, profile_path, &physical_target, &tracked_store_paths)?;
+    }
+
     let host_env = snapshot_host_env()?;
     let exec_mode = resolve_shell_exec_mode(request.command_argv, request.run_script);
     validate_with_paths(request.with_paths)?;
 
-    let plan = compute_activation(&sidecar, &host_env, &output_str, request.with_paths, &exec_mode)
-        .map_err(|e| RunError::Internal(format!("activation: {e}")))?;
+    let env_options = ShellEnvOptions {
+        isolation: if request.ignore_environment {
+            EnvIsolationMode::Pure {
+                keep: request.keep_env.to_vec(),
+            }
+        } else {
+            EnvIsolationMode::Impure
+        },
+    };
+    let plan = compute_activation_with_options(
+        &sidecar,
+        &host_env,
+        &output_str,
+        request.with_paths,
+        &exec_mode,
+        &env_options,
+    )
+    .map_err(|e| RunError::Internal(format!("activation: {e}")))?;
     debug_assert_eq!(
         matches!(&exec_mode, ExecMode::Interactive),
         matches!(&plan.exec_target, ExecTarget::Interactive { .. })
@@ -106,11 +187,100 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
         eprintln!("warning: {warning:?}");
     }
 
+    if let Some(fmt) = print_env_fmt {
+        let rendered = render_print_env(&plan, fmt, &tracked_store_paths)
+            .map_err(|e| RunError::Internal(format!("rendering --print-env: {e}")))?;
+        print!("{rendered}");
+        return Ok(());
+    }
+
     if let Some(hook) = select_executable_hook(request.hook_execution, plan.hook.as_deref()) {
         exec_hook(hook, &plan, &host_env.shell, request.strict_hooks)?;
     }
 
     exec_plan(&plan)
+}
+
+fn resolve_bridged_flake_devshell(
+    request: &ShellCommandRequest<'_>,
+) -> Result<crate::flake_devshell_bridge::FlakeDevShellLock, RunError> {
+    let shell_name = request
+        .name
+        .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake_lock_bytes = std::fs::read("flake.lock").ok();
+
+    if let Some(lock_path) = request.from_flake_lock {
+        return Ok(crate::flake_devshell_bridge::load_devshell_lock(lock_path)?);
+    }
+    if let Some(dev_env_path) = request.from_nix_dev_env {
+        let bytes = std::fs::read(dev_env_path)
+            .map_err(|e| RunError::Internal(format!("reading {}: {e}", dev_env_path.display())))?;
+        return Ok(crate::flake_devshell_bridge::import_from_nix_print_dev_env_json(
+            &bytes,
+            shell_name,
+            &system,
+            flake_lock_bytes.as_deref(),
+        )?);
+    }
+    if let Some(drv_path) = request.from_foreign_drv {
+        let bytes = std::fs::read(drv_path)
+            .map_err(|e| RunError::Internal(format!("reading {}: {e}", drv_path.display())))?;
+        return Ok(crate::flake_devshell_bridge::import_from_foreign_drv_json(
+            &bytes,
+            shell_name,
+            &system,
+            flake_lock_bytes.as_deref(),
+        )?);
+    }
+    Err(RunError::Internal("no bridged flake devShell input specified".into()))
+}
+
+fn pin_shell_profile(
+    request: &ShellCommandRequest<'_>,
+    profile_path: &Path,
+    physical_target: &Path,
+    store_paths: &[String],
+) -> Result<(), RunError> {
+    if store_paths.is_empty() {
+        return Err(RunError::Internal("--profile requires at least one store path to pin".into()));
+    }
+    let shell_name = request.name.unwrap_or("default").to_string();
+    let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
+    rt.block_on(async {
+        let _guard = crunch_store::StoreMutationGuard::try_acquire_for(request.state_dir, "shell-profile-pin")
+            .map_err(|e| RunError::Build(format!("acquiring store lock for --profile: {e}")))?;
+        let store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
+            backend: request.backend,
+            state_dir: request.state_dir.to_path_buf(),
+            output_dir: request.output_dir.to_path_buf(),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: crunch_store::StoreFallbackMode::Practical,
+            store_dir: request.store_prefix.to_string(),
+            base_state_dirs: Vec::new(),
+            source_admission: request.source_admission.cloned(),
+        })
+        .await
+        .map_err(|e| RunError::Build(format!("opening store for --profile: {e}")))?;
+        let pin_req = crate::shell_profile_pin::ShellProfilePinRequest {
+            profile_path: profile_path.to_path_buf(),
+            shell_name,
+            store_paths: store_paths.to_vec(),
+            physical_target: physical_target.to_path_buf(),
+        };
+        let report = crate::shell_profile_pin::pin_devshell_profile(&store, &pin_req).await?;
+        if request.is_verbose {
+            eprintln!(
+                "pinned devShell profile {} ({} root(s), {} released)",
+                report.profile_path.display(),
+                report.pinned_store_paths.len(),
+                report.released_store_paths.len(),
+            );
+        }
+        Ok(())
+    })
 }
 
 fn select_executable_hook(hook_execution: HookExecutionMode, hook: Option<&str>) -> Option<&str> {
@@ -378,16 +548,11 @@ fn exec_hook(
     let shell = resolve_hook_shell(&plan.exec_target, host_shell);
     debug_assert!(!shell.as_os_str().is_empty());
 
-    let env_path = std::env::join_paths(&plan.path)
-        .map_err(|error| RunError::Internal(format!("joining shell activation PATH: {error}")))?;
-
     let effects = crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Child)?;
-    let status = std::process::Command::new(&shell)
-        .arg("-c")
-        .arg(hook)
-        .envs(&plan.env)
-        .env("PATH", &env_path)
-        .status();
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.arg("-c").arg(hook);
+    apply_activation_env(&mut cmd, plan).map_err(|e| RunError::Internal(format!("applying shell hook env: {e}")))?;
+    let status = cmd.status();
     crate::build_observation::classify(
         &effects,
         "realization-child",
@@ -551,11 +716,10 @@ fn exec_plan(plan: &ActivationPlan) -> Result<(), RunError> {
     if let Some(banner) = prepared.banner {
         eprintln!("{banner}");
     }
-    let status = std::process::Command::new(&prepared.program)
-        .args(&prepared.args)
-        .envs(&plan.env)
-        .env("PATH", &env_path)
-        .status();
+    let mut cmd = std::process::Command::new(&prepared.program);
+    cmd.args(&prepared.args);
+    apply_activation_env(&mut cmd, plan).map_err(|e| RunError::Internal(format!("applying shell exec env: {e}")))?;
+    let status = cmd.status();
     crate::build_observation::classify(
         &effects,
         "realization-child",
@@ -791,6 +955,16 @@ mod tests {
             with_paths: &[],
             hook_execution: HookExecutionMode::from(true),
             strict_hooks: StrictHookMode::from(false),
+            ignore_environment: false,
+            keep_env: &[],
+            print_env: None,
+            direnv_hook: false,
+            profile: None,
+            from_flake_lock: None,
+            from_nix_dev_env: None,
+            from_foreign_drv: None,
+            write_flake_lock: None,
+            emit_crunch_ncl: false,
             output_dir: Path::new("/tmp/out"),
             state_dir: Path::new("/tmp/state"),
             store_prefix: "relative/store",
@@ -838,6 +1012,8 @@ mod tests {
                 argv: vec![OsString::from("true")],
             },
             warnings: Vec::new(),
+            clear_host_env: false,
+            keep_env: Vec::new(),
         };
         let _ = exec_hook("", &plan, Path::new("/bin/sh"), StrictHookMode::from(false));
     }
@@ -854,6 +1030,8 @@ mod tests {
                 argv: vec![OsString::from("true")],
             },
             warnings: Vec::new(),
+            clear_host_env: false,
+            keep_env: Vec::new(),
         };
         let _ = exec_hook("echo hi", &plan, Path::new(""), StrictHookMode::from(false));
     }
