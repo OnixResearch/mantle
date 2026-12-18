@@ -67,10 +67,13 @@ pub(crate) struct ShellCommandRequest<'a> {
     pub(crate) keep_env: &'a [String],
     pub(crate) print_env: Option<&'a str>,
     pub(crate) direnv_hook: bool,
+    pub(crate) direnv_install: Option<Option<&'a Path>>,
     pub(crate) profile: Option<&'a Path>,
     pub(crate) from_flake_lock: Option<&'a Path>,
     pub(crate) from_nix_dev_env: Option<&'a Path>,
     pub(crate) from_foreign_drv: Option<&'a Path>,
+    pub(crate) from_devenv: Option<&'a Path>,
+    pub(crate) auto_discover: bool,
     pub(crate) write_flake_lock: Option<&'a Path>,
     pub(crate) emit_crunch_ncl: bool,
     pub(crate) output_dir: &'a Path,
@@ -81,7 +84,7 @@ pub(crate) struct ShellCommandRequest<'a> {
     pub(crate) source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
 }
 
-/// Read the sidecar from a built shell output (or bridged Nix flake devShell),
+/// Read the sidecar from a built shell output (or bridged Nix flake / devenv devShell),
 /// snapshot the host env, optionally pin `--profile`, print `--print-env`,
 /// or compute the activation plan and exec into the result.
 pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError> {
@@ -89,6 +92,12 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
     debug_assert!(request.store_prefix.starts_with('/'));
     if request.direnv_hook {
         print!("{}", render_direnv_stdlib());
+        return Ok(());
+    }
+    if let Some(maybe_install_path) = request.direnv_install {
+        let target_path = resolve_direnv_install_path(maybe_install_path)?;
+        install_direnv_stdlib(&target_path)?;
+        println!("installed mantle direnv stdlib to {}", target_path.display());
         return Ok(());
     }
     if matches!(request.command_argv.first(), Some(first) if first.is_empty()) {
@@ -100,50 +109,46 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
         None => None,
     };
 
-    let (sidecar, output_str, physical_target, mut tracked_store_paths) =
-        if request.from_flake_lock.is_some()
-            || request.from_nix_dev_env.is_some()
-            || request.from_foreign_drv.is_some()
-        {
-            let lock = resolve_bridged_flake_devshell(&request)?;
-            if let Some(lock_dir) = request.write_flake_lock {
-                let written = crate::flake_devshell_bridge::write_devshell_lock(lock_dir, &lock)?;
-                eprintln!("wrote flake devShell lock: {}", written.display());
-            }
-            if request.emit_crunch_ncl {
-                print!("{}", crate::flake_devshell_bridge::render_crunch_devshell_ncl(&lock));
-                return Ok(());
-            }
-            let primary = lock
-                .store_paths
-                .first()
-                .cloned()
-                .unwrap_or_else(|| format!("{}/flake-devshell-{}", request.store_prefix, lock.name));
-            let target = PathBuf::from(&primary);
-            (lock.sidecar, primary, target, lock.store_paths)
-        } else {
-            let out_path = build_shell_target(BuildShellTargetRequest {
-                name: request.name,
-                import_paths: request.import_paths,
-                jobs: request.jobs,
-                signing_key: request.signing_key,
-                is_unsigned_trusted: request.is_unsigned_trusted,
-                output_dir: request.output_dir,
-                state_dir: request.state_dir,
-                store_prefix: request.store_prefix,
-                backend: request.backend,
-                is_verbose: request.is_verbose,
-                source_admission: request.source_admission,
-            })?;
-            let output_str = out_path.to_string_lossy().into_owned();
-            debug_assert!(!output_str.is_empty());
-            let sidecar = load_shell_sidecar(&out_path)?;
-            let mut store_paths = Vec::new();
-            if let Some(base) = out_path.file_name().and_then(|n| n.to_str()) {
-                store_paths.push(format!("{}/{}", request.store_prefix.trim_end_matches('/'), base));
-            }
-            (sidecar, output_str, out_path, store_paths)
-        };
+    let bridged_lock = resolve_optional_bridged_devshell(&request)?;
+    let (sidecar, output_str, physical_target, mut tracked_store_paths) = if let Some(lock) = bridged_lock {
+        if let Some(lock_dir) = request.write_flake_lock {
+            let written = crate::flake_devshell_bridge::write_devshell_lock(lock_dir, &lock)?;
+            eprintln!("wrote flake devShell lock: {}", written.display());
+        }
+        if request.emit_crunch_ncl {
+            print!("{}", crate::flake_devshell_bridge::render_crunch_devshell_ncl(&lock));
+            return Ok(());
+        }
+        let primary = lock
+            .store_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("{}/flake-devshell-{}", request.store_prefix, lock.name));
+        let target = PathBuf::from(&primary);
+        (lock.sidecar, primary, target, lock.store_paths)
+    } else {
+        let out_path = build_shell_target(BuildShellTargetRequest {
+            name: request.name,
+            import_paths: request.import_paths,
+            jobs: request.jobs,
+            signing_key: request.signing_key,
+            is_unsigned_trusted: request.is_unsigned_trusted,
+            output_dir: request.output_dir,
+            state_dir: request.state_dir,
+            store_prefix: request.store_prefix,
+            backend: request.backend,
+            is_verbose: request.is_verbose,
+            source_admission: request.source_admission,
+        })?;
+        let output_str = out_path.to_string_lossy().into_owned();
+        debug_assert!(!output_str.is_empty());
+        let sidecar = load_shell_sidecar(&out_path)?;
+        let mut store_paths = Vec::new();
+        if let Some(base) = out_path.file_name().and_then(|n| n.to_str()) {
+            store_paths.push(format!("{}/{}", request.store_prefix.trim_end_matches('/'), base));
+        }
+        (sidecar, output_str, out_path, store_paths)
+    };
 
     for wp in request.with_paths {
         let s = wp.to_string_lossy();
@@ -201,6 +206,94 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
     exec_plan(&plan)
 }
 
+fn resolve_direnv_install_path(raw_path: Option<&Path>) -> Result<PathBuf, RunError> {
+    if let Some(explicit) = raw_path
+        && !explicit.as_os_str().is_empty()
+    {
+        return Ok(explicit.to_path_buf());
+    }
+    if let Ok(xdg_config_home) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg_config_home.is_empty()
+    {
+        return Ok(PathBuf::from(xdg_config_home).join("direnv").join("lib").join("zz-mantle-direnv.sh"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".config").join("direnv").join("lib").join("zz-mantle-direnv.sh"));
+    }
+    Err(RunError::Internal(
+        "cannot determine default direnv stdlib path: neither XDG_CONFIG_HOME nor HOME is set; \
+         pass an explicit path to --direnv-install <PATH>"
+            .into(),
+    ))
+}
+
+fn install_direnv_stdlib(target_path: &Path) -> Result<(), RunError> {
+    use std::io::Write;
+
+    let parent_dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent_dir)
+        .map_err(|e| RunError::Internal(format!("creating direnv lib directory '{}': {e}", parent_dir.display())))?;
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(".zz-mantle-direnv.tmp.")
+        .suffix(".sh")
+        .tempfile_in(parent_dir)
+        .map_err(|e| RunError::Internal(format!("creating temp file in '{}': {e}", parent_dir.display())))?;
+
+    temp.as_file_mut()
+        .write_all(render_direnv_stdlib().as_bytes())
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| RunError::Internal(format!("writing direnv stdlib temp file: {e}")))?;
+
+    temp.persist(target_path)
+        .map_err(|e| RunError::Internal(format!("atomically installing direnv stdlib to '{}': {}", target_path.display(), e.error)))?;
+    debug_assert!(target_path.is_file());
+    Ok(())
+}
+
+fn resolve_optional_bridged_devshell(
+    request: &ShellCommandRequest<'_>,
+) -> Result<Option<crate::flake_devshell_bridge::FlakeDevShellLock>, RunError> {
+    if request.from_flake_lock.is_some()
+        || request.from_nix_dev_env.is_some()
+        || request.from_foreign_drv.is_some()
+        || request.from_devenv.is_some()
+    {
+        return Ok(Some(resolve_bridged_flake_devshell(request)?));
+    }
+
+    let cwd = crate::current_dir_or_error()?;
+    let system = current_host_system();
+
+    if request.auto_discover {
+        return match crate::devenv_bridge::auto_discover_devshell(&cwd, request.name, &system)? {
+            crate::devenv_bridge::AutoDiscovery::FlakeLock { lock, .. }
+            | crate::devenv_bridge::AutoDiscovery::Devenv { lock, .. } => Ok(Some(lock)),
+            crate::devenv_bridge::AutoDiscovery::CrunchNcl(_) => Ok(None),
+        };
+    }
+
+    // Keep explicit `crunch.ncl` / `mantle-project.ncl` first so existing native Mantle repos
+    // behave 100% unchanged; when absent in cwd, seamlessly fall back to cached locks / devenv.
+    let has_native_project_in_cwd = cwd.join("crunch.ncl").is_file() || cwd.join("mantle-project.ncl").is_file();
+    let is_explicit_ncl_file = request.name.is_some_and(|raw| raw.ends_with(".ncl") && Path::new(raw).is_file());
+    if !has_native_project_in_cwd && !is_explicit_ncl_file {
+        return Ok(crate::devenv_bridge::try_fallback_devshell_without_crunch_ncl(&cwd, request.name, &system)?);
+    }
+
+    Ok(None)
+}
+
+fn current_host_system() -> String {
+    let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
+    format!("{}-{os}", std::env::consts::ARCH)
+}
+
 fn resolve_bridged_flake_devshell(
     request: &ShellCommandRequest<'_>,
 ) -> Result<crate::flake_devshell_bridge::FlakeDevShellLock, RunError> {
@@ -209,7 +302,7 @@ fn resolve_bridged_flake_devshell(
         .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
-    let system = format!("{}-linux", std::env::consts::ARCH);
+    let system = current_host_system();
     let flake_lock_bytes = std::fs::read("flake.lock").ok();
 
     if let Some(lock_path) = request.from_flake_lock {
@@ -235,7 +328,20 @@ fn resolve_bridged_flake_devshell(
             flake_lock_bytes.as_deref(),
         )?);
     }
-    Err(RunError::Internal("no bridged flake devShell input specified".into()))
+    if let Some(devenv_path) = request.from_devenv {
+        let cwd = crate::current_dir_or_error()?;
+        let mut lock = crate::devenv_bridge::import_from_devenv_path(devenv_path, &cwd, &system)?;
+        if let Some(explicit_name) = request
+            .name
+            .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
+            .filter(|s| !s.is_empty())
+        {
+            crate::flake_devshell_bridge::validate_devshell_name(explicit_name)?;
+            lock.name = explicit_name.to_string();
+        }
+        return Ok(lock);
+    }
+    Err(RunError::Internal("no bridged flake or devenv devShell input specified".into()))
 }
 
 fn pin_shell_profile(
@@ -959,10 +1065,13 @@ mod tests {
             keep_env: &[],
             print_env: None,
             direnv_hook: false,
+            direnv_install: None,
             profile: None,
             from_flake_lock: None,
             from_nix_dev_env: None,
             from_foreign_drv: None,
+            from_devenv: None,
+            auto_discover: false,
             write_flake_lock: None,
             emit_crunch_ncl: false,
             output_dir: Path::new("/tmp/out"),
@@ -1102,5 +1211,81 @@ mod tests {
         assert_eq!(select_executable_hook(HookExecutionMode::from(false), None), None);
         assert_eq!(select_executable_hook(HookExecutionMode::from(false), Some("")), None);
         assert_eq!(select_executable_hook(HookExecutionMode::from(false), Some("export FOO=1")), Some("export FOO=1"));
+    }
+
+    #[test]
+    fn install_direnv_stdlib_writes_atomically_and_overwrites_cleanly() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let target = tmp.path().join("nested/direnv/lib/zz-mantle-direnv.sh");
+
+        install_direnv_stdlib(&target).expect("first install must succeed");
+        let content = std::fs::read_to_string(&target).expect("read installed stdlib");
+        assert_eq!(content, render_direnv_stdlib());
+
+        // Overwriting an existing file must replace atomically without leaving temp artifacts.
+        std::fs::write(&target, b"# stale\n").expect("seed stale content");
+        install_direnv_stdlib(&target).expect("overwrite install must succeed");
+        let refreshed = std::fs::read_to_string(&target).expect("read refreshed stdlib");
+        assert_eq!(refreshed, render_direnv_stdlib());
+
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .expect("list direnv lib dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn resolve_direnv_install_path_preserves_explicit_path() {
+        let explicit = Path::new("/tmp/custom-mantle-direnv.sh");
+        assert_eq!(resolve_direnv_install_path(Some(explicit)).expect("explicit path"), explicit);
+    }
+
+    #[test]
+    fn cmd_shell_from_devenv_writes_lock_and_prints_env() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let profile_bin = tmp.path().join(".devenv/profile/bin");
+        std::fs::create_dir_all(&profile_bin).expect("create profile bin");
+        std::fs::write(tmp.path().join("devenv.nix"), b"{ ... }: {}\n").expect("write devenv.nix");
+        let lock_dir = tmp.path().join(".mantle/devshell-lock");
+
+        cmd_shell(ShellCommandRequest {
+            name: None,
+            import_paths: &[],
+            jobs: None,
+            signing_key: None,
+            is_unsigned_trusted: false,
+            command_argv: &[],
+            run_script: None,
+            with_paths: &[],
+            hook_execution: HookExecutionMode::from(true),
+            strict_hooks: StrictHookMode::from(false),
+            ignore_environment: false,
+            keep_env: &[],
+            print_env: Some("sh"),
+            direnv_hook: false,
+            direnv_install: None,
+            profile: None,
+            from_flake_lock: None,
+            from_nix_dev_env: None,
+            from_foreign_drv: None,
+            from_devenv: Some(tmp.path()),
+            auto_discover: false,
+            write_flake_lock: Some(&lock_dir),
+            emit_crunch_ncl: false,
+            output_dir: tmp.path(),
+            state_dir: tmp.path(),
+            store_prefix: "/nix/store",
+            backend: crunch_store::StoreBackend::Snix,
+            is_verbose: false,
+            source_admission: None,
+        })
+        .expect("cmd_shell --from-devenv --print-env sh should succeed");
+
+        let written_lock = lock_dir.join("devenv.json");
+        assert!(written_lock.is_file(), "expected {} to be written", written_lock.display());
+        let loaded = crate::flake_devshell_bridge::load_devshell_lock(&written_lock).expect("load devenv lock");
+        assert_eq!(loaded.name, "devenv");
+        assert!(crate::devenv_bridge::is_devenv_lock_fresh(&loaded, tmp.path()).expect("check freshness"));
     }
 }

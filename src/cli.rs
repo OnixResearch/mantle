@@ -1293,7 +1293,7 @@ pub(crate) enum Command {
         trust_unsigned: bool,
 
         /// Execute a command inside the shell environment and exit (captures trailing args verbatim, like `nix develop -c`)
-        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true, value_name = "CMD")]
+        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
         command: Vec<OsString>,
 
         /// Pass a script string to $SHELL -c inside the shell environment
@@ -1328,21 +1328,33 @@ pub(crate) enum Command {
         #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
         direnv_hook: bool,
 
+        /// Atomically install the Mantle direnv stdlib hook (default: `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
+        #[arg(long = "direnv-install", value_name = "PATH", num_args = 0..=1, require_equals = false)]
+        direnv_install: Option<Option<PathBuf>>,
+
         /// Pin the active devShell closure as a retained GC root symlink (like `nix develop --profile`)
         #[arg(long = "profile", value_name = "PATH")]
         profile: Option<PathBuf>,
 
         /// Load a cached zero-Nix flake devShell lock file (`.mantle/devshell-lock/<name>.json`)
-        #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv"])]
+        #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv", "from_devenv", "auto"])]
         from_flake_lock: Option<PathBuf>,
 
         /// Import a `nix print-dev-env --json` file into a zero-Nix Mantle devShell
-        #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv"])]
+        #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv", "from_devenv", "auto"])]
         from_nix_dev_env: Option<PathBuf>,
 
         /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle devShell
-        #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env"])]
+        #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_devenv", "auto"])]
         from_foreign_drv: Option<PathBuf>,
+
+        /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv print-dev-env` file (JSON or shell script)
+        #[arg(long = "from-devenv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "auto"])]
+        from_devenv: Option<PathBuf>,
+
+        /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`, `crunch.ncl`, then `.devenv/profile`
+        #[arg(long = "auto", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "from_devenv"])]
+        auto: bool,
 
         /// Write imported flake devShell lock file atomically into `<DIR>/<name>.json`
         #[arg(long = "write-flake-lock", value_name = "DIR")]
@@ -1379,7 +1391,7 @@ pub(crate) enum Command {
         trust_unsigned: bool,
 
         /// Execute a command inside the shell environment and exit (captures trailing args verbatim, like `nix develop -c`)
-        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true, value_name = "CMD")]
+        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
         command: Vec<OsString>,
 
         /// Pass a script string to $SHELL -c inside the shell environment
@@ -1414,21 +1426,33 @@ pub(crate) enum Command {
         #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
         direnv_hook: bool,
 
+        /// Atomically install the Mantle direnv stdlib hook (default: `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
+        #[arg(long = "direnv-install", value_name = "PATH", num_args = 0..=1, require_equals = false)]
+        direnv_install: Option<Option<PathBuf>>,
+
         /// Pin the active devShell closure as a retained GC root symlink
         #[arg(long = "profile", value_name = "PATH")]
         profile: Option<PathBuf>,
 
         /// Load a cached zero-Nix flake devShell lock file (`.mantle/devshell-lock/<name>.json`)
-        #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv"])]
+        #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv", "from_devenv", "auto"])]
         from_flake_lock: Option<PathBuf>,
 
         /// Import a `nix print-dev-env --json` file into a zero-Nix Mantle devShell
-        #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv"])]
+        #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv", "from_devenv", "auto"])]
         from_nix_dev_env: Option<PathBuf>,
 
         /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle devShell
-        #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env"])]
+        #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_devenv", "auto"])]
         from_foreign_drv: Option<PathBuf>,
+
+        /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv print-dev-env` file (JSON or shell script)
+        #[arg(long = "from-devenv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "auto"])]
+        from_devenv: Option<PathBuf>,
+
+        /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`, `crunch.ncl`, then `.devenv/profile`
+        #[arg(long = "auto", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "from_devenv"])]
+        auto: bool,
 
         /// Write imported flake devShell lock file atomically into `<DIR>/<name>.json`
         #[arg(long = "write-flake-lock", value_name = "DIR")]
@@ -10207,10 +10231,13 @@ fn run_shell_from_command(ctx: &RunContext, command: &Command) -> Result<(), Run
             keep_env,
             print_env,
             direnv_hook,
+            direnv_install,
             profile,
             from_flake_lock,
             from_nix_dev_env,
             from_foreign_drv,
+            from_devenv,
+            auto,
             write_flake_lock,
             emit_crunch_ncl,
         } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
@@ -10228,10 +10255,13 @@ fn run_shell_from_command(ctx: &RunContext, command: &Command) -> Result<(), Run
             keep_env,
             print_env: print_env.as_deref(),
             direnv_hook: *direnv_hook,
+            direnv_install: direnv_install.as_ref().map(|opt| opt.as_deref()),
             profile: profile.as_deref(),
             from_flake_lock: from_flake_lock.as_deref(),
             from_nix_dev_env: from_nix_dev_env.as_deref(),
             from_foreign_drv: from_foreign_drv.as_deref(),
+            from_devenv: from_devenv.as_deref(),
+            auto_discover: *auto,
             write_flake_lock: write_flake_lock.as_deref(),
             emit_crunch_ncl: *emit_crunch_ncl,
             output_dir: &ctx.store,
@@ -10263,10 +10293,13 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
             keep_env,
             print_env,
             direnv_hook,
+            direnv_install,
             profile,
             from_flake_lock,
             from_nix_dev_env,
             from_foreign_drv,
+            from_devenv,
+            auto,
             write_flake_lock,
             emit_crunch_ncl,
         } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
@@ -10284,10 +10317,13 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
             keep_env,
             print_env: print_env.as_deref(),
             direnv_hook: *direnv_hook,
+            direnv_install: direnv_install.as_ref().map(|opt| opt.as_deref()),
             profile: profile.as_deref(),
             from_flake_lock: from_flake_lock.as_deref(),
             from_nix_dev_env: from_nix_dev_env.as_deref(),
             from_foreign_drv: from_foreign_drv.as_deref(),
+            from_devenv: from_devenv.as_deref(),
+            auto_discover: *auto,
             write_flake_lock: write_flake_lock.as_deref(),
             emit_crunch_ncl: *emit_crunch_ncl,
             output_dir: &ctx.store,
@@ -14254,6 +14290,87 @@ mod eval_cache_cli_tests {
                 other => panic!("expected EvalDaemonAction::Ping, got {other:?}"),
             },
             other => panic!("expected Command::EvalDaemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_and_develop_parse_from_devenv_auto_and_direnv_install() {
+        for subcmd in ["shell", "develop"] {
+            let devenv_args = parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--print-env", "sh"])
+                .expect("from-devenv must parse");
+            match devenv_args.command {
+                Command::Shell {
+                    from_devenv,
+                    auto,
+                    direnv_install,
+                    ..
+                }
+                | Command::Develop {
+                    from_devenv,
+                    auto,
+                    direnv_install,
+                    ..
+                } => {
+                    assert_eq!(from_devenv, Some(PathBuf::from(".")));
+                    assert!(!auto);
+                    assert_eq!(direnv_install, None);
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+
+            let install_default = parse_eval_args(&["mantle", subcmd, "--direnv-install"])
+                .expect("bare --direnv-install must parse");
+            match install_default.command {
+                Command::Shell { direnv_install, .. } | Command::Develop { direnv_install, .. } => {
+                    assert_eq!(direnv_install, Some(None));
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+
+            let install_explicit = parse_eval_args(&["mantle", subcmd, "--direnv-install", "/tmp/mantle-direnv.sh"])
+                .expect("--direnv-install with explicit path must parse");
+            match install_explicit.command {
+                Command::Shell { direnv_install, .. } | Command::Develop { direnv_install, .. } => {
+                    assert_eq!(direnv_install, Some(Some(PathBuf::from("/tmp/mantle-direnv.sh"))));
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+
+            let auto_args = parse_eval_args(&["mantle", subcmd, "--auto"]).expect("--auto must parse");
+            match auto_args.command {
+                Command::Shell { auto, .. } | Command::Develop { auto, .. } => {
+                    assert!(auto);
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+
+            let cmd_args = parse_eval_args(&["mantle", subcmd, "-c", "/bin/sh", "-c", "echo hi", "--flag"])
+                .expect("-c with trailing hyphenated args must parse");
+            match cmd_args.command {
+                Command::Shell { command, .. } | Command::Develop { command, .. } => {
+                    assert_eq!(
+                        command,
+                        vec![
+                            OsString::from("/bin/sh"),
+                            OsString::from("-c"),
+                            OsString::from("echo hi"),
+                            OsString::from("--flag"),
+                        ]
+                    );
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+
+            // Mutual exclusion between --from-devenv and other --from-* flags.
+            assert!(
+                parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-flake-lock", "a.json"]).is_err()
+            );
+            assert!(
+                parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-nix-dev-env", "a.json"]).is_err()
+            );
+            assert!(
+                parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-foreign-drv", "a.json"]).is_err()
+            );
         }
     }
 }

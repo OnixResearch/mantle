@@ -220,6 +220,7 @@ mod command_input;
     tigerstyle::raw_arithmetic_overflow
 )]
 mod content_bound_requirement_evidence;
+pub mod devenv_bridge;
 // Core tests for the distributed-evaluation feasibility assessment; the probe
 // shell (`distributed_eval_assess`) is the only other consumer.
 #[allow(dead_code)]
