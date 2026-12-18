@@ -59,8 +59,9 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         Action::Push { .. } => StoreLeaf::Push,
         Action::Pull { from, closure, .. } => StoreLeaf::Pull {
             closure: *closure,
-            http: from.starts_with("http://") || from.starts_with("https://"),
+            http: from.iter().any(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("s3://")),
         },
+        Action::ServeNixCache { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
             crate::StoreCompositionAction::Realize { .. } => StoreLeaf::CompositionRealize,
@@ -359,12 +360,22 @@ async fn cmd_store_mutation_or_transfer(
             to,
             all,
             trust_unsigned,
+            compression,
+            bearer_token,
+            signing_key,
+            emit_listings,
+            force,
             paths,
         } => {
             cmd_store_push_action(context, StorePushAction {
-                destination_dir: to,
+                destination: to,
                 is_all: all,
                 is_trust_unsigned: trust_unsigned,
+                compression,
+                bearer_token,
+                signing_key,
+                emit_listings,
+                force,
                 paths,
             })
             .await
@@ -375,17 +386,43 @@ async fn cmd_store_mutation_or_transfer(
             closure,
             trust_unsigned,
             trusted_public_keys,
+            netrc,
+            bearer_token,
             foreign_realization_receipt,
             paths,
         } => {
             cmd_store_pull_action(context, StorePullAction {
-                source_url: from,
+                source_urls: from,
                 is_all: all,
                 is_closure: closure,
                 is_trust_unsigned: trust_unsigned,
                 trusted_public_keys,
+                netrc,
+                bearer_tokens: bearer_token,
                 foreign_realization_receipt,
                 paths,
+            })
+            .await
+        }
+        crate::StoreAction::ServeNixCache {
+            bind,
+            priority,
+            compression,
+            signing_key,
+            allow_upload,
+            upload_bearer_token,
+            log_dir,
+            realisations_dir,
+        } => {
+            cmd_store_serve_nix_cache_action(context, StoreServeNixCacheAction {
+                bind,
+                priority,
+                compression,
+                signing_key,
+                allow_upload,
+                upload_bearer_token,
+                log_dir,
+                realisations_dir,
             })
             .await
         }
@@ -574,20 +611,38 @@ struct StoreVerifyAction {
 }
 
 struct StorePushAction {
-    destination_dir: PathBuf,
+    destination: String,
     is_all: bool,
     is_trust_unsigned: bool,
+    compression: String,
+    bearer_token: Option<String>,
+    signing_key: Option<PathBuf>,
+    emit_listings: bool,
+    force: bool,
     paths: Vec<String>,
 }
 
 struct StorePullAction {
-    source_url: String,
+    source_urls: Vec<String>,
     is_all: bool,
     is_closure: bool,
     is_trust_unsigned: bool,
     trusted_public_keys: Vec<String>,
+    netrc: Option<PathBuf>,
+    bearer_tokens: Vec<String>,
     foreign_realization_receipt: Option<PathBuf>,
     paths: Vec<String>,
+}
+
+struct StoreServeNixCacheAction {
+    bind: std::net::SocketAddr,
+    priority: u32,
+    compression: String,
+    signing_key: Option<PathBuf>,
+    allow_upload: bool,
+    upload_bearer_token: Option<String>,
+    log_dir: Option<PathBuf>,
+    realisations_dir: Option<PathBuf>,
 }
 
 async fn cmd_store_verify_action(context: StoreCommandContext<'_>, action: StoreVerifyAction) -> Result<(), RunError> {
@@ -606,11 +661,152 @@ async fn cmd_store_verify_action(context: StoreCommandContext<'_>, action: Store
     .await
 }
 
+fn parse_push_compression(raw: &str) -> Result<crunch_store::PushCompression, RunError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(crunch_store::PushCompression::None),
+        "zstd" | "zst" => Ok(crunch_store::PushCompression::Zstd { level: 3 }),
+        "xz" => Ok(crunch_store::PushCompression::Xz { level: 6 }),
+        other => Err(RunError::Internal(format!(
+            "unsupported push compression '{other}'; expected one of: none, zstd, xz"
+        ))),
+    }
+}
+
+fn parse_serve_compression(raw: &str) -> Result<crunch_store::nix_cache_server::ServeCompression, RunError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(crunch_store::nix_cache_server::ServeCompression::None),
+        "zstd" | "zst" => Ok(crunch_store::nix_cache_server::ServeCompression::Zstd { level: 3 }),
+        other => Err(RunError::Internal(format!(
+            "unsupported serve compression '{other}'; expected one of: zstd, none"
+        ))),
+    }
+}
+
+fn build_cache_auth_config(
+    netrc: Option<&Path>,
+    bearer_tokens: &[String],
+) -> Result<crunch_store::CacheAuthConfig, RunError> {
+    let mut auth = crunch_store::CacheAuthConfig::from_env()
+        .map_err(|e| RunError::Internal(format!("loading cache auth from env: {e}")))?;
+    if let Some(netrc_path) = netrc {
+        auth.load_netrc_file(netrc_path)
+            .map_err(|e| RunError::Internal(format!("loading netrc {}: {e}", netrc_path.display())))?;
+    }
+    for entry in bearer_tokens {
+        let Some((target, token)) = entry.split_once('=') else {
+            return Err(RunError::Internal(format!(
+                "invalid --bearer-token entry '{entry}'; expected HOST=TOKEN or URL=TOKEN"
+            )));
+        };
+        auth = auth.with_bearer_token(target.trim(), token.trim());
+    }
+    Ok(auth)
+}
+
 async fn cmd_store_push_action(context: StoreCommandContext<'_>, action: StorePushAction) -> Result<(), RunError> {
     let _guard = store_mutation_guard(context, "mantle store push")?;
     let store = open_store_under_guard(context, &_guard).await?;
+    let compression = parse_push_compression(&action.compression)?;
+    let is_remote = action.destination.starts_with("http://")
+        || action.destination.starts_with("https://")
+        || action.destination.starts_with("s3://");
+    let use_extended_dir = !is_remote
+        && (compression != crunch_store::PushCompression::None
+            || action.emit_listings
+            || action.signing_key.is_some()
+            || action.force);
+
+    if is_remote || use_extended_dir {
+        if action.paths.is_empty() && !action.is_all {
+            return Err(RunError::Internal("provide store paths or use --all".to_string()));
+        }
+        let selected = if action.is_all {
+            collect_all_pathinfos(&store).await?
+        } else {
+            collect_matching_pathinfos(&store, &action.paths).await?
+        };
+        if selected.is_empty() {
+            eprintln!("no matching paths found");
+            return Ok(());
+        }
+        let signing_key = if let Some(ref key_path) = action.signing_key {
+            Some(load_or_generate_signing_keypair(Some(key_path), context.state_dir, false)?.signing_key)
+        } else {
+            None
+        };
+        let s3_credentials = if action.destination.starts_with("s3://") {
+            crunch_store::cache_auth::S3Credentials::from_env().map(|c| crunch_store::S3Credentials {
+                access_key_id: c.access_key_id,
+                secret_access_key: c.secret_access_key,
+                session_token: c.session_token,
+            })
+        } else {
+            None
+        };
+        let http_options = crunch_store::HttpPushOptions {
+            trust_unsigned: action.is_trust_unsigned,
+            compression,
+            force: action.force,
+            emit_listings: action.emit_listings,
+            bearer_token: action.bearer_token,
+            s3_credentials,
+            signing_key,
+            realisations: Vec::new(),
+            priority: 40,
+        };
+        let summary = if is_remote {
+            crunch_store::push_paths_to_http_cache(&store, &selected, &action.destination, &http_options)
+                .await
+                .map_err(|e| RunError::Internal(format!("push: {e}")))?
+        } else {
+            crunch_store::export_paths_to_cache_dir_with_options(
+                &store,
+                &selected,
+                Path::new(&action.destination),
+                &http_options,
+            )
+            .await
+            .map_err(|e| RunError::Internal(format!("push: {e}")))?
+        };
+        for pushed in &summary.paths {
+            println!("PUSH {}", pushed.store_path);
+        }
+        if context.is_json_output {
+            let payload = serde_json::json!({
+                "uploaded": summary.uploaded,
+                "skipped_present": summary.skipped_present,
+                "skipped_unsigned": summary.skipped_unsigned,
+                "compressed_bytes": summary.compressed_bytes,
+                "nar_bytes": summary.nar_bytes,
+                "listings_emitted": summary.listings_emitted,
+                "realisations_emitted": summary.realisations_emitted,
+                "paths": summary.paths.iter().map(|p| serde_json::json!({
+                    "store_path": p.store_path,
+                    "nar_hash_hex": p.nar_hash_hex,
+                    "nar_size": p.nar_size,
+                })).collect::<Vec<_>>(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| RunError::Internal(format!("serializing push summary: {e}")))?
+            );
+        } else {
+            eprintln!(
+                "uploaded={} skipped_present={} skipped_unsigned={} compressed_bytes={} nar_bytes={} listings={}",
+                summary.uploaded,
+                summary.skipped_present,
+                summary.skipped_unsigned,
+                summary.compressed_bytes,
+                summary.nar_bytes,
+                summary.listings_emitted,
+            );
+        }
+        return Ok(());
+    }
+
     cmd_store_push(&store, context.plan, StorePushRequest {
-        destination_dir: &action.destination_dir,
+        destination_dir: Path::new(&action.destination),
         is_all: action.is_all,
         is_trust_unsigned: action.is_trust_unsigned,
         paths: &action.paths,
@@ -619,6 +815,9 @@ async fn cmd_store_push_action(context: StoreCommandContext<'_>, action: StorePu
 }
 
 async fn cmd_store_pull_action(context: StoreCommandContext<'_>, action: StorePullAction) -> Result<(), RunError> {
+    if action.source_urls.is_empty() {
+        return Err(RunError::Internal("at least one --from binary cache source is required".to_string()));
+    }
     let paths = resolve_foreign_receipt_pull_paths(
         &action.paths,
         action.foreign_realization_receipt.as_deref(),
@@ -626,8 +825,129 @@ async fn cmd_store_pull_action(context: StoreCommandContext<'_>, action: StorePu
     )?;
     let _guard = store_mutation_guard(context, "mantle store pull")?;
     let store = open_store_under_guard(context, &_guard).await?;
+
+    let use_multi_cache = action.source_urls.len() > 1
+        || action.source_urls.iter().any(|u| u.starts_with("s3://") || u.starts_with("file://"))
+        || action.netrc.is_some()
+        || !action.bearer_tokens.is_empty();
+
+    if use_multi_cache {
+        if action.is_all {
+            return Err(RunError::Internal(
+                "--all is only supported for a single local directory cache; specify explicit store paths".to_string(),
+            ));
+        }
+        if paths.is_empty() {
+            return Err(RunError::Internal("provide one or more explicit store paths to pull".to_string()));
+        }
+        let parsed_paths = parse_http_pull_paths(&paths, store.store_dir())?;
+        let auth = build_cache_auth_config(action.netrc.as_deref(), &action.bearer_tokens)?;
+        let pull_opts = resolve_pull_options(
+            &StorePullRequest {
+                source_url: &action.source_urls[0],
+                is_all: action.is_all,
+                is_closure: action.is_closure,
+                is_trust_unsigned: action.is_trust_unsigned,
+                explicit_trusted_public_keys: &action.trusted_public_keys,
+                paths: &paths,
+                state_dir: context.state_dir,
+            },
+            store.backend(),
+        )?;
+        let multi_opts = crunch_store::MultiCachePullOptions {
+            cache_urls: action.source_urls.clone(),
+            trusted_public_keys: pull_opts.trusted_public_keys,
+            auth,
+            trust_unsigned: action.is_trust_unsigned,
+            store_prefix: store.store_dir().to_string(),
+        };
+        if action.is_closure {
+            let report = crunch_store::import_multi_cache_closures(
+                &store,
+                &parsed_paths,
+                multi_opts,
+                crunch_store::HttpClosureLimits::default(),
+            )
+            .await
+            .map_err(|e| RunError::Build(format!("multi-cache closure pull: {e}")))?;
+            for item in &report.pull.paths {
+                println!("PULL {} (from {})", item.store_path, item.source_cache);
+            }
+            if context.is_json_output {
+                let payload = serde_json::json!({
+                    "imported": report.pull.imported_count,
+                    "skipped_present": report.pull.skipped_already_present_count,
+                    "reused_complete": report.reused_complete_count,
+                    "roots_admitted": report.roots_admitted,
+                    "members": report.ingestion_order.len(),
+                    "caches_queried": report.resolved_caches.len(),
+                    "negative_404_hits": report.pull.negative_cache_hits,
+                    "nar_bytes": report.pull.total_nar_bytes,
+                    "paths": report.pull.paths.iter().map(|p| serde_json::json!({
+                        "store_path": p.store_path,
+                        "source_cache": p.source_cache,
+                        "nar_size": p.nar_size,
+                    })).collect::<Vec<_>>(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| RunError::Internal(format!("serializing multi-cache closure report: {e}")))?
+                );
+            } else {
+                eprintln!(
+                    "imported={} skipped_present={} members={} caches_queried={} negative_404_hits={} nar_bytes={}",
+                    report.pull.imported_count,
+                    report.pull.skipped_already_present_count,
+                    report.ingestion_order.len(),
+                    report.resolved_caches.len(),
+                    report.pull.negative_cache_hits,
+                    report.pull.total_nar_bytes,
+                );
+            }
+        } else {
+            let report = crunch_store::import_paths_from_multi_cache(&store, &parsed_paths, multi_opts)
+                .await
+                .map_err(|e| RunError::Build(format!("multi-cache pull: {e}")))?;
+            for item in &report.paths {
+                println!("PULL {} (from {})", item.store_path, item.source_cache);
+            }
+            if context.is_json_output {
+                let payload = serde_json::json!({
+                    "imported": report.imported_count,
+                    "skipped_present": report.skipped_already_present_count,
+                    "missing": report.skipped_missing_count,
+                    "caches_queried": report.resolved_caches.len(),
+                    "negative_404_hits": report.negative_cache_hits,
+                    "nar_bytes": report.total_nar_bytes,
+                    "paths": report.paths.iter().map(|p| serde_json::json!({
+                        "store_path": p.store_path,
+                        "source_cache": p.source_cache,
+                        "nar_size": p.nar_size,
+                    })).collect::<Vec<_>>(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| RunError::Internal(format!("serializing multi-cache pull report: {e}")))?
+                );
+            } else {
+                eprintln!(
+                    "imported={} skipped_present={} missing={} caches_queried={} negative_404_hits={} nar_bytes={}",
+                    report.imported_count,
+                    report.skipped_already_present_count,
+                    report.skipped_missing_count,
+                    report.resolved_caches.len(),
+                    report.negative_cache_hits,
+                    report.total_nar_bytes,
+                );
+            }
+        }
+        return Ok(());
+    }
+
     cmd_store_pull(&store, context.plan.operation, StorePullRequest {
-        source_url: &action.source_url,
+        source_url: &action.source_urls[0],
         is_all: action.is_all,
         is_closure: action.is_closure,
         is_trust_unsigned: action.is_trust_unsigned,
@@ -636,6 +956,55 @@ async fn cmd_store_pull_action(context: StoreCommandContext<'_>, action: StorePu
         state_dir: context.state_dir,
     })
     .await
+}
+
+async fn cmd_store_serve_nix_cache_action(
+    context: StoreCommandContext<'_>,
+    action: StoreServeNixCacheAction,
+) -> Result<(), RunError> {
+    let compression = parse_serve_compression(&action.compression)?;
+    let signing_key = if let Some(ref key_path) = action.signing_key {
+        Some(load_or_generate_signing_keypair(Some(key_path), context.state_dir, false)?.signing_key)
+    } else {
+        None
+    };
+    let _guard = if action.allow_upload {
+        Some(store_mutation_guard(context, "mantle store serve-nix-cache --allow-upload")?)
+    } else {
+        None
+    };
+    let store = if let Some(ref g) = _guard {
+        open_store_under_guard(context, g).await?
+    } else {
+        open_store(context).await?
+    };
+    let config = crunch_store::nix_cache_server::NixCacheServerConfig {
+        bind: action.bind,
+        store_dir: store.store_dir().to_string(),
+        priority: action.priority,
+        compression,
+        signing_key,
+        allow_upload: action.allow_upload,
+        upload_bearer_token: action.upload_bearer_token,
+        log_dir: action.log_dir,
+        realisations_dir: action.realisations_dir,
+    };
+    let handle = crunch_store::nix_cache_server::spawn_nix_cache_server(std::sync::Arc::new(store), config)
+        .await
+        .map_err(|e| RunError::Build(format!("starting Nix HTTP binary cache server: {e}")))?;
+    eprintln!(
+        "serving Nix binary cache on http://{} (StoreDir={}, Priority={}, allow_upload={})",
+        handle.addr(),
+        context.store_dir,
+        action.priority,
+        action.allow_upload,
+    );
+    let _ = tokio::signal::ctrl_c().await;
+    handle
+        .shutdown()
+        .await
+        .map_err(|e| RunError::Build(format!("shutting down Nix HTTP binary cache server: {e}")))?;
+    Ok(())
 }
 
 fn resolve_foreign_receipt_pull_paths(

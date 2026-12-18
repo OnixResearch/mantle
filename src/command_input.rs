@@ -105,6 +105,7 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::RepairFinalNar { .. }
         | StoreAction::Push { .. }
         | StoreAction::Pull { .. }
+        | StoreAction::ServeNixCache { .. }
         | StoreAction::Archive { .. }
         | StoreAction::Composition { .. }
         | StoreAction::Delta { .. } => StoreCommandAdmission::NotAdministered,
@@ -276,11 +277,13 @@ mod tests {
             assert_eq!(admit_store_action(&action), StoreCommandAdmission::NotAdministered);
         }
         let pull = StoreAction::Pull {
-            from: String::from("/tmp/cache"),
+            from: vec![String::from("/tmp/cache")],
             all: false,
             closure: false,
             trust_unsigned: false,
             trusted_public_keys: Vec::new(),
+            netrc: None,
+            bearer_token: Vec::new(),
             foreign_realization_receipt: None,
             paths: vec![String::from("/mantle/store/aaaaaaaa")],
         };

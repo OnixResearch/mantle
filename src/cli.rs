@@ -3198,11 +3198,11 @@ pub enum StoreAction {
         #[arg(long)]
         signing_key: Option<std::path::PathBuf>,
     },
-    /// Push store paths to a binary cache directory
+    /// Push store paths to a local binary cache directory, HTTP(S) cache, or S3/R2 bucket
     Push {
-        /// Target directory for the binary cache
+        /// Target binary cache directory or URL (`http://`, `https://`, `s3://bucket[/prefix]?endpoint=...`)
         #[arg(long)]
-        to: std::path::PathBuf,
+        to: String,
 
         /// Push all signed paths
         #[arg(long)]
@@ -3212,20 +3212,40 @@ pub enum StoreAction {
         #[arg(long)]
         trust_unsigned: bool,
 
+        /// NAR transport compression (`none`, `zstd`, or `xz`)
+        #[arg(long, default_value = "none")]
+        compression: String,
+
+        /// Optional Bearer token for authenticated HTTP(S) binary caches
+        #[arg(long)]
+        bearer_token: Option<String>,
+
+        /// Optional path to a Nix-format ed25519 signing keypair file to sign narinfos before upload
+        #[arg(long)]
+        signing_key: Option<std::path::PathBuf>,
+
+        /// Emit `<hash>.ls` Nix NAR directory listing JSON alongside `.narinfo`
+        #[arg(long)]
+        emit_listings: bool,
+
+        /// Re-upload even if `<hash>.narinfo` already exists at destination
+        #[arg(long)]
+        force: bool,
+
         /// Store paths to push (full or fragment)
         paths: Vec<String>,
     },
-    /// Pull (import) store paths from a binary cache directory or HTTP cache URL
+    /// Pull (import) store paths from one or more binary cache directories, HTTP(S) caches, or S3/R2 buckets
     Pull {
-        /// Source binary cache directory or HTTP/HTTPS cache URL
-        #[arg(long)]
-        from: String,
+        /// Source binary cache directory or URL (`http://`, `https://`, `s3://`, `file://`); repeatable for priority-ordered multi-substituter cascades
+        #[arg(long, required = true)]
+        from: Vec<String>,
 
         /// Import all paths from the cache directory
         #[arg(long)]
         all: bool,
 
-        /// Recursively import one or more complete signed HTTP runtime closures
+        /// Recursively import one or more complete signed runtime closures (supports cross-cache resolution across multiple `--from` caches)
         #[arg(long, conflicts_with = "all")]
         closure: bool,
 
@@ -3237,12 +3257,54 @@ pub enum StoreAction {
         #[arg(long, value_delimiter = ',')]
         trusted_public_keys: Vec<String>,
 
+        /// Optional `.netrc` file for authenticated HTTP(S) binary caches
+        #[arg(long)]
+        netrc: Option<PathBuf>,
+
+        /// Optional per-host/URL Bearer token (`HOST=TOKEN` or `URL=TOKEN`); repeatable
+        #[arg(long = "bearer-token")]
+        bearer_token: Vec<String>,
+
         /// Use selected root paths from a complete foreign realization receipt
         #[arg(long = "foreign-realization-receipt", requires = "closure", conflicts_with_all = ["all", "paths"])]
         foreign_realization_receipt: Option<PathBuf>,
 
         /// Store paths to import (full or fragment)
         paths: Vec<String>,
+    },
+    /// Serve a Harmonia-compatible Nix HTTP binary cache directly from Mantle's store
+    ServeNixCache {
+        /// Socket address to bind (e.g. `127.0.0.1:5000` or `0.0.0.0:5000`)
+        #[arg(long, default_value = "127.0.0.1:5000")]
+        bind: std::net::SocketAddr,
+
+        /// Cache priority advertised in `/nix-cache-info` (lower = higher priority)
+        #[arg(long, default_value_t = 30)]
+        priority: u32,
+
+        /// NAR transport compression (`zstd` or `none`)
+        #[arg(long, default_value = "zstd")]
+        compression: String,
+
+        /// Optional Nix-format ed25519 signing keypair file for live `.narinfo` signing
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+
+        /// Enable authenticated `PUT` upload endpoints (`/nar/...`, `/<hash>.narinfo`, `/realisations/<id>.doi`)
+        #[arg(long)]
+        allow_upload: bool,
+
+        /// Required Bearer token for `PUT` upload endpoints when `--allow-upload` is enabled
+        #[arg(long)]
+        upload_bearer_token: Option<String>,
+
+        /// Optional directory containing build logs served at `GET /log/<hash>`
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+
+        /// Optional directory for CA realisations served/stored at `/realisations/<id>.doi`
+        #[arg(long)]
+        realisations_dir: Option<PathBuf>,
     },
     /// Export, import, or list a Mantle-native single-file store archive
     Archive {
@@ -4592,6 +4654,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::RepairFinalNar { .. } => "store.repair-final-nar",
         StoreAction::Push { .. } => "store.push",
         StoreAction::Pull { .. } => "store.pull",
+        StoreAction::ServeNixCache { .. } => "store.serve-nix-cache",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
         StoreAction::Delta { action } => store_delta_command_label(action),
@@ -4827,8 +4890,16 @@ fn apply_store_mode_fields(modes: &mut RuntimeFingerprintModeFields, action: &St
         StoreAction::Sign { signing_key, .. } | StoreAction::RepairFinalNar { signing_key, .. } => {
             modes.signing_key_selected = Some(signing_key.is_some());
         }
-        StoreAction::Push { trust_unsigned, .. } => {
+        StoreAction::Push {
+            trust_unsigned,
+            signing_key,
+            ..
+        } => {
             modes.trust_unsigned = Some(*trust_unsigned);
+            modes.signing_key_selected = Some(signing_key.is_some());
+        }
+        StoreAction::ServeNixCache { signing_key, .. } => {
+            modes.signing_key_selected = Some(signing_key.is_some());
         }
         StoreAction::Pull {
             trust_unsigned,
