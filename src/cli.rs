@@ -27,6 +27,8 @@ use crate::cargo_import_cli;
 use crate::catalog_cmd;
 use crate::child_exec;
 use crate::command_input;
+use crate::compat_shims;
+use crate::direnv_fast;
 use crate::elf_dynamic_fixup_shell;
 use crate::eval_daemon_cmd;
 use crate::evaluation_cmd;
@@ -46,6 +48,7 @@ use crate::nickel_export;
 use crate::nix_free_demo_cmd;
 #[cfg(target_os = "linux")]
 use crate::nix_gateway;
+use crate::nixpkgs_adhoc;
 use crate::operator_contract;
 use crate::operator_diagnostics;
 use crate::p2p_pool_offload;
@@ -377,6 +380,81 @@ pub(crate) enum RustCacheAction {
         /// Persist into castore and PathInfo without materializing files under `--store`.
         #[arg(long)]
         no_materialize: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CompatCommand {
+    /// Zero-Nix drop-in `devenv` compatibility shim (`direnvrc`, `version`, `info`, `print-dev-env`, `shell`, `tasks`, `up`, `processes`)
+    #[command(disable_help_flag = true)]
+    Devenv {
+        /// Arguments passed verbatim to the zero-Nix `devenv` compat handler
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Zero-Nix drop-in `nix` compatibility shim (`develop`, `print-dev-env`, `shell`, `run`, `--version`)
+    #[command(disable_help_flag = true)]
+    Nix {
+        /// Arguments passed verbatim to the zero-Nix `nix` compat translator
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Zero-Nix drop-in `nix-shell` compatibility shim (`-p`, `--run`, `--command`, `--pure`, `--version`)
+    #[command(name = "nix-shell", disable_help_flag = true)]
+    NixShell {
+        /// Arguments passed verbatim to the zero-Nix `nix-shell` compat translator
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Atomically install guarded `devenv`, `nix`, and `nix-shell` POSIX shims into a bin directory
+    Install {
+        /// Target bin directory (default: `$HOME/.local/bin`)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+
+        /// Overwrite existing non-Mantle binaries at target paths
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum DirenvCommand {
+    /// Fast-path content-addressed shell environment export (sub-5ms warm cache hit, zero `.direnv/` clutter)
+    Export {
+        /// Target shell export format (`sh`, `bash`, `zsh`, `fish`, `nu`, `json`)
+        #[arg(long, default_value = "sh")]
+        format: String,
+
+        /// DevShell selector name (e.g. `default` or `.#dev`)
+        #[arg(long)]
+        selector: Option<String>,
+
+        /// Explicit flake devShell lock path (`.mantle/devshell-lock/<name>.json`)
+        #[arg(long)]
+        from_flake_lock: Option<PathBuf>,
+
+        /// Explicit `devenv` project directory or capture path
+        #[arg(long)]
+        from_devenv: Option<PathBuf>,
+
+        /// Bypass the XDG content-addressed direnv cache
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Additional positional selector or pass-through arguments included in cache key
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra_args: Vec<String>,
+    },
+
+    /// Emit a direct zero-direnv native shell auto-activation hook (`nu`, `zsh`, `fish`, `bash`, `sh`)
+    Hook {
+        /// Target shell (`nu`, `zsh`, `fish`, `bash`, `sh`)
+        #[arg(value_name = "SHELL")]
+        shell: String,
     },
 }
 
@@ -1272,6 +1350,10 @@ pub(crate) enum Command {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
 
+        /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep jq`)
+        #[arg(short = 'p', long = "packages", value_name = "PKG", num_args = 1..)]
+        packages: Vec<String>,
+
         /// Additional import paths for Nickel
         #[arg(long = "import-path", short = 'I')]
         import_paths: Vec<PathBuf>,
@@ -1369,6 +1451,10 @@ pub(crate) enum Command {
     Develop {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
+
+        /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep jq`)
+        #[arg(short = 'p', long = "packages", value_name = "PKG", num_args = 1..)]
+        packages: Vec<String>,
 
         /// Additional import paths for Nickel
         #[arg(long = "import-path", short = 'I')]
@@ -1495,6 +1581,18 @@ pub(crate) enum Command {
         /// Arguments to pass to the executable (after --)
         #[arg(last = true)]
         run_args: Vec<String>,
+    },
+
+    /// Zero-Nix drop-in compatibility shims (`devenv`, `nix`, `nix-shell`, `install`)
+    Compat {
+        #[command(subcommand)]
+        command: CompatCommand,
+    },
+
+    /// Sub-5ms native direnv export cache and direct zero-direnv shell hooks (`nu`, `zsh`, `fish`, `bash`, `sh`)
+    Direnv {
+        #[command(subcommand)]
+        command: DirenvCommand,
     },
 }
 
@@ -3797,6 +3895,9 @@ pub(crate) fn unix_time_now_s() -> Result<u64, RunError> {
 }
 
 pub fn main() -> ExitCode {
+    if let Some(code) = try_fast_direnv_export_main() {
+        return code;
+    }
     let args = Args::parse();
     debug_assert!(std::env::args_os().len() >= 1);
     if has_conflicting_machine_output_modes(&args) {
@@ -4154,6 +4255,12 @@ fn run(args: Args) -> Result<(), RunError> {
 }
 
 fn run_for_platform(args: Args, platform: mantle_portable_client_core::PlatformFamily) -> Result<(), RunError> {
+    // Sub-5ms warm fast path: `mantle direnv export` / `mantle direnv hook` MUST NOT construct
+    // or open any store/state/project evaluator on a cache hit. Only on a cache miss inside the
+    // `compute_env` closure does `run_direnv_command` call `build_run_context`.
+    if let Command::Direnv { command } = &args.command {
+        return run_direnv_command(&args, command);
+    }
     let ctx = build_run_context(&args)?;
     debug_assert!(ctx.store_prefix.starts_with('/'));
     debug_assert_eq!(ctx.json, args.json);
@@ -4240,7 +4347,10 @@ fn enforce_portable_command_admission(
     platform: mantle_portable_client_core::PlatformFamily,
     command: &Command,
 ) -> Result<(), RunError> {
-    if matches!(command, Command::Catalog(_) | Command::EvalDaemon(_)) {
+    if matches!(
+        command,
+        Command::Catalog(_) | Command::EvalDaemon(_) | Command::Compat { .. } | Command::Direnv { .. }
+    ) {
         return Ok(());
     }
     let root = command_root(command);
@@ -4334,6 +4444,8 @@ fn command_root(command: &Command) -> &'static str {
         Command::Shell { .. } => "shell",
         Command::Develop { .. } => "develop",
         Command::Run { .. } => "run",
+        Command::Compat { .. } => "compat",
+        Command::Direnv { .. } => "direnv",
     }
 }
 
@@ -4397,6 +4509,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         Command::EvaluatorWorker | Command::EvaluatorWorkerFixture { .. } => CommandFamily::Evaluation,
         Command::RemoteSecretWorker { .. } => CommandFamily::RemoteExecution,
         Command::BootstrapPin { .. } => CommandFamily::Bootstrap,
+        Command::Compat { .. } | Command::Direnv { .. } => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
     };
@@ -4509,6 +4622,8 @@ fn command_label(command: &Command) -> &'static str {
         Command::Shell { .. } => "shell",
         Command::Develop { .. } => "develop",
         Command::Run { .. } => "run",
+        Command::Compat { .. } => "compat",
+        Command::Direnv { .. } => "direnv",
     }
 }
 
@@ -5315,6 +5430,8 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             command_input::admit_run_realization(name.as_deref(), *jobs)?;
             run_run_from_command(ctx, &args.command)
         }
+        Command::Compat { command } => run_compat_command(ctx, command),
+        Command::Direnv { command } => run_direnv_command(args, command),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
 }
@@ -10217,6 +10334,7 @@ fn run_shell_from_command(ctx: &RunContext, command: &Command) -> Result<(), Run
     match command {
         Command::Shell {
             name,
+            packages,
             import_paths,
             jobs,
             no_substitute: _,
@@ -10242,6 +10360,7 @@ fn run_shell_from_command(ctx: &RunContext, command: &Command) -> Result<(), Run
             emit_crunch_ncl,
         } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
             name: name.as_deref(),
+            packages,
             import_paths,
             jobs: *jobs,
             signing_key: signing_key.as_deref(),
@@ -10279,6 +10398,7 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
     match command {
         Command::Develop {
             name,
+            packages,
             import_paths,
             jobs,
             no_substitute: _,
@@ -10304,6 +10424,7 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
             emit_crunch_ncl,
         } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
             name: name.as_deref(),
+            packages,
             import_paths,
             jobs: *jobs,
             signing_key: signing_key.as_deref(),
@@ -10335,6 +10456,471 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
         }),
         _ => Err(RunError::Internal("develop helper requires a develop command".to_string())),
     }
+}
+
+fn try_fast_direnv_export_main() -> Option<ExitCode> {
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().ok())
+        .collect::<Option<Vec<_>>>()?;
+
+    let mut idx = 0usize;
+    let mut nix_compat = false;
+    if raw_args.get(idx).map(String::as_str) == Some("--nix-compat") {
+        nix_compat = true;
+        idx += 1;
+    }
+    if raw_args.get(idx).map(String::as_str) != Some("direnv")
+        || raw_args.get(idx + 1).map(String::as_str) != Some("export")
+    {
+        return None;
+    }
+    idx += 2;
+
+    let mut format = String::from("sh");
+    let mut selector: Option<String> = None;
+    let mut from_flake_lock: Option<PathBuf> = None;
+    let mut from_devenv: Option<PathBuf> = None;
+    let mut extra_args: Vec<String> = Vec::new();
+
+    while idx < raw_args.len() {
+        let tok = raw_args[idx].as_str();
+        if tok == "-h" || tok == "--help" || tok == "--no-cache" {
+            return None;
+        }
+        if !extra_args.is_empty() {
+            extra_args.push(raw_args[idx].clone());
+            idx += 1;
+            continue;
+        }
+        if tok == "--format" {
+            format = raw_args.get(idx + 1)?.clone();
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--format=") {
+            format = val.to_string();
+            idx += 1;
+        } else if tok == "--selector" {
+            selector = Some(raw_args.get(idx + 1)?.clone());
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--selector=") {
+            selector = Some(val.to_string());
+            idx += 1;
+        } else if tok == "--from-flake-lock" {
+            from_flake_lock = Some(PathBuf::from(raw_args.get(idx + 1)?));
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--from-flake-lock=") {
+            from_flake_lock = Some(PathBuf::from(val));
+            idx += 1;
+        } else if tok == "--from-devenv" {
+            from_devenv = Some(PathBuf::from(raw_args.get(idx + 1)?));
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--from-devenv=") {
+            from_devenv = Some(PathBuf::from(val));
+            idx += 1;
+        } else if tok == "--nix-compat" {
+            nix_compat = true;
+            idx += 1;
+        } else if tok == "--verbose" || tok == "-v" || tok == "--json" || tok == "--store" || tok == "--store-prefix" || tok == "--state-dir" {
+            return None;
+        } else {
+            extra_args.push(raw_args[idx].clone());
+            idx += 1;
+        }
+    }
+
+    let fmt: direnv_fast::DirenvShellFormat = format.parse().ok()?;
+    let cfg = direnv_fast::DirenvFastCacheConfig::from_env();
+    if cfg.no_cache {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let effective_selector = selector.clone().or_else(|| {
+        extra_args
+            .first()
+            .filter(|s| !s.starts_with('-'))
+            .cloned()
+    });
+
+    let mut cache_extra_args = extra_args;
+    if let Some(lock_path) = from_flake_lock {
+        cache_extra_args.push(format!("--from-flake-lock={}", lock_path.display()));
+    }
+    if let Some(devenv_path) = from_devenv {
+        cache_extra_args.push(format!("--from-devenv={}", devenv_path.display()));
+    }
+    if nix_compat {
+        cache_extra_args.push("--nix-compat".to_string());
+    }
+
+    let hit = direnv_fast::try_direnv_cache_hit(
+        &cwd,
+        fmt,
+        effective_selector.as_deref(),
+        &cache_extra_args,
+        &cfg,
+    )
+    .ok()??;
+    print!("{}", hit.output);
+    Some(ExitCode::from(0))
+}
+
+fn run_direnv_command(args: &Args, command: &DirenvCommand) -> Result<(), RunError> {
+    match command {
+        DirenvCommand::Hook { shell } => {
+            let fmt: direnv_fast::DirenvShellFormat = shell.parse()?;
+            let hook = direnv_fast::render_native_shell_hook(fmt)?;
+            print!("{hook}");
+            Ok(())
+        }
+        DirenvCommand::Export {
+            format,
+            selector,
+            from_flake_lock,
+            from_devenv,
+            no_cache,
+            extra_args,
+        } => {
+            let fmt: direnv_fast::DirenvShellFormat = format.parse()?;
+            let cwd = current_dir_or_error()?;
+            let mut cfg = direnv_fast::DirenvFastCacheConfig::from_env();
+            if *no_cache {
+                cfg.no_cache = true;
+            }
+            let effective_selector = selector
+                .as_deref()
+                .or_else(|| extra_args.first().map(String::as_str).filter(|s| !s.starts_with('-')));
+
+            let mut cache_extra_args = extra_args.clone();
+            if let Some(lock_path) = from_flake_lock {
+                cache_extra_args.push(format!("--from-flake-lock={}", lock_path.display()));
+            }
+            if let Some(devenv_path) = from_devenv {
+                cache_extra_args.push(format!("--from-devenv={}", devenv_path.display()));
+            }
+            if args.nix_compat {
+                cache_extra_args.push("--nix-compat".to_string());
+            }
+
+            let result = direnv_fast::direnv_export_cached(
+                &cwd,
+                fmt,
+                effective_selector,
+                &cache_extra_args,
+                &cfg,
+                || {
+                    let ctx = build_run_context(args)?;
+                    let sidecar = shell_cmd::compute_bridged_or_project_sidecar_for_direnv(
+                        &shell_cmd::DirenvResolveRequest {
+                            project_dir: &cwd,
+                            selector: effective_selector,
+                            from_flake_lock: from_flake_lock.as_deref(),
+                            from_devenv: from_devenv.as_deref(),
+                            output_dir: &ctx.store,
+                            state_dir: &ctx.resolved_state_dir,
+                            store_prefix: &ctx.store_prefix,
+                            backend: ctx.store_backend,
+                            is_verbose: ctx.verbose,
+                            source_admission: ctx.store_source_admission().as_ref(),
+                        },
+                    )?;
+                    let host_env = shell_cmd::snapshot_host_env_fast();
+                    direnv_fast::render_sidecar_for_shell(&sidecar, &host_env, fmt)
+                },
+            )?;
+            print!("{}", result.output);
+            Ok(())
+        }
+    }
+}
+
+fn run_compat_command(ctx: &RunContext, command: &CompatCommand) -> Result<(), RunError> {
+    match command {
+        CompatCommand::Devenv { args } => {
+            let cwd = current_dir_or_error()?;
+            let system = shell_cmd::current_host_system();
+            let code = compat_shims::cmd_compat_devenv(args, &cwd, &system)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        CompatCommand::Nix { args } => dispatch_nix_compat(ctx, "nix", args),
+        CompatCommand::NixShell { args } => dispatch_nix_compat(ctx, "nix-shell", args),
+        CompatCommand::Install { bin_dir, force } => {
+            let target_dir = match bin_dir {
+                Some(dir) => dir.clone(),
+                None => {
+                    let home = std::env::var_os("HOME").ok_or_else(|| {
+                        RunError::Internal(
+                            "cannot determine default compat shim directory: HOME is not set; pass --bin-dir <DIR>"
+                                .to_string(),
+                        )
+                    })?;
+                    PathBuf::from(home).join(".local").join("bin")
+                }
+            };
+            let mantle_bin = std::env::current_exe()
+                .map_err(|err| RunError::Internal(format!("resolving current mantle executable: {err}")))?;
+            let installed = compat_shims::cmd_compat_install(&target_dir, &mantle_bin, *force)?;
+            for shim_path in &installed {
+                println!("installed compat shim: {}", shim_path.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn normalize_nix_compat_flake_ref(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
+    }
+    if let Some((_, frag)) = trimmed.split_once('#') {
+        let leaf = frag.rsplit('.').next().unwrap_or(frag).trim();
+        if leaf.is_empty() {
+            None
+        } else {
+            Some(leaf.to_string())
+        }
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Result<(), RunError> {
+    let action = compat_shims::translate_nix_compat_args(program, args)?;
+    let effective_store_prefix = if ctx.store_prefix == "/mantle/store" && Path::new("/nix/store").is_dir() {
+        "/nix/store"
+    } else {
+        ctx.store_prefix.as_str()
+    };
+    let source_admission = ctx.store_source_admission();
+
+    match action {
+        compat_shims::NixCompatAction::Version => {
+            println!("nix (Mantle zero-Nix compat) 2.36.0");
+            Ok(())
+        }
+        compat_shims::NixCompatAction::PassthroughError { subcommand, hint } => {
+            if subcommand.is_empty() {
+                Err(RunError::Internal(hint))
+            } else {
+                Err(RunError::Internal(format!("nix {subcommand}: {hint}")))
+            }
+        }
+        compat_shims::NixCompatAction::PrintDevEnv { json, flake_ref } => {
+            let normalized_name = normalize_nix_compat_flake_ref(flake_ref.as_deref());
+            let format = if json { "json" } else { "sh" };
+            shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
+                name: normalized_name.as_deref(),
+                packages: &[],
+                import_paths: &[],
+                jobs: None,
+                signing_key: None,
+                is_unsigned_trusted: false,
+                command_argv: &[],
+                run_script: None,
+                with_paths: &[],
+                hook_execution: shell_cmd::HookExecutionMode::from(true),
+                strict_hooks: shell_cmd::StrictHookMode::from(false),
+                ignore_environment: false,
+                keep_env: &[],
+                print_env: Some(format),
+                direnv_hook: false,
+                direnv_install: None,
+                profile: None,
+                from_flake_lock: None,
+                from_nix_dev_env: None,
+                from_foreign_drv: None,
+                from_devenv: None,
+                auto_discover: false,
+                write_flake_lock: None,
+                emit_crunch_ncl: false,
+                output_dir: &ctx.store,
+                state_dir: &ctx.resolved_state_dir,
+                store_prefix: effective_store_prefix,
+                backend: ctx.store_backend,
+                is_verbose: ctx.verbose,
+                source_admission: source_admission.as_ref(),
+            })
+        }
+        compat_shims::NixCompatAction::AdhocShell {
+            packages,
+            command,
+            pure,
+        } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
+            name: None,
+            packages: &packages,
+            import_paths: &[],
+            jobs: None,
+            signing_key: None,
+            is_unsigned_trusted: false,
+            command_argv: &command,
+            run_script: None,
+            with_paths: &[],
+            hook_execution: shell_cmd::HookExecutionMode::from(false),
+            strict_hooks: shell_cmd::StrictHookMode::from(false),
+            ignore_environment: pure,
+            keep_env: &[],
+            print_env: None,
+            direnv_hook: false,
+            direnv_install: None,
+            profile: None,
+            from_flake_lock: None,
+            from_nix_dev_env: None,
+            from_foreign_drv: None,
+            from_devenv: None,
+            auto_discover: false,
+            write_flake_lock: None,
+            emit_crunch_ncl: false,
+            output_dir: &ctx.store,
+            state_dir: &ctx.resolved_state_dir,
+            store_prefix: effective_store_prefix,
+            backend: ctx.store_backend,
+            is_verbose: ctx.verbose,
+            source_admission: source_admission.as_ref(),
+        }),
+        compat_shims::NixCompatAction::AdhocRun {
+            package,
+            args: run_args,
+        } => run_adhoc_package(
+            &shell_cmd::AdhocResolveContext {
+                store_prefix: effective_store_prefix,
+                output_dir: &ctx.store,
+                state_dir: &ctx.resolved_state_dir,
+                backend: ctx.store_backend,
+                is_unsigned_trusted: false,
+                is_verbose: ctx.verbose,
+                source_admission: source_admission.as_ref(),
+            },
+            &package,
+            None,
+            &run_args,
+        ),
+        compat_shims::NixCompatAction::Develop { args: dev_args } => {
+            let mut flake_ref: Option<String> = None;
+            let mut ignore_environment = false;
+            let mut keep_env: Vec<String> = Vec::new();
+            let mut profile: Option<PathBuf> = None;
+            let mut command_argv: Vec<OsString> = Vec::new();
+            let mut run_script: Option<String> = None;
+
+            let mut idx = 0usize;
+            while idx < dev_args.len() {
+                let raw = dev_args[idx].to_string_lossy();
+                match raw.as_ref() {
+                    "-i" | "--ignore-environment" | "--pure" => {
+                        ignore_environment = true;
+                        idx += 1;
+                    }
+                    "-k" | "--keep" => {
+                        if idx + 1 < dev_args.len() {
+                            keep_env.push(dev_args[idx + 1].to_string_lossy().into_owned());
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    "--profile" => {
+                        if idx + 1 < dev_args.len() {
+                            profile = Some(PathBuf::from(&dev_args[idx + 1]));
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    "-c" | "--command" => {
+                        command_argv.extend_from_slice(&dev_args[idx + 1..]);
+                        break;
+                    }
+                    "--run" => {
+                        if idx + 1 < dev_args.len() {
+                            run_script = Some(dev_args[idx + 1].to_string_lossy().into_owned());
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    "--" => {
+                        command_argv.extend_from_slice(&dev_args[idx + 1..]);
+                        break;
+                    }
+                    "--extra-experimental-features" | "--experimental-features" | "--store" => {
+                        idx += 2;
+                    }
+                    "--option" => {
+                        idx += 3;
+                    }
+                    _ if raw.starts_with('-') => {
+                        idx += 1;
+                    }
+                    _ => {
+                        if flake_ref.is_none() {
+                            flake_ref = Some(raw.into_owned());
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+
+            let normalized_name = normalize_nix_compat_flake_ref(flake_ref.as_deref());
+            shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
+                name: normalized_name.as_deref(),
+                packages: &[],
+                import_paths: &[],
+                jobs: None,
+                signing_key: None,
+                is_unsigned_trusted: false,
+                command_argv: &command_argv,
+                run_script: run_script.as_deref(),
+                with_paths: &[],
+                hook_execution: shell_cmd::HookExecutionMode::from(false),
+                strict_hooks: shell_cmd::StrictHookMode::from(false),
+                ignore_environment,
+                keep_env: &keep_env,
+                print_env: None,
+                direnv_hook: false,
+                direnv_install: None,
+                profile: profile.as_deref(),
+                from_flake_lock: None,
+                from_nix_dev_env: None,
+                from_foreign_drv: None,
+                from_devenv: None,
+                auto_discover: false,
+                write_flake_lock: None,
+                emit_crunch_ncl: false,
+                output_dir: &ctx.store,
+                state_dir: &ctx.resolved_state_dir,
+                store_prefix: effective_store_prefix,
+                backend: ctx.store_backend,
+                is_verbose: ctx.verbose,
+                source_admission: source_admission.as_ref(),
+            })
+        }
+    }
+}
+
+fn run_adhoc_package(
+    ctx: &shell_cmd::AdhocResolveContext<'_>,
+    package: &str,
+    explicit_bin: Option<&str>,
+    args: &[OsString],
+) -> Result<(), RunError> {
+    let specs = vec![package.to_string()];
+    let (resolved, _) = shell_cmd::resolve_adhoc_packages_and_materialize(&specs, explicit_bin, ctx)?;
+    let pkg = resolved
+        .first()
+        .ok_or_else(|| RunError::Internal(format!("package '{package}' resolved to empty package list")))?;
+    let exe_path = nixpkgs_adhoc::resolve_adhoc_run_binary(pkg)?;
+    let status = std::process::Command::new(&exe_path)
+        .args(args)
+        .status()
+        .map_err(|err| RunError::Internal(format!("exec {}: {err}", exe_path.display())))?;
+    let code = child_exec::child_exit_code(status);
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn run_run_from_command(ctx: &RunContext, command: &Command) -> Result<(), RunError> {
@@ -11163,10 +11749,45 @@ struct RunCommandRequest<'a> {
     verbose: bool,
 }
 
+fn is_explicit_adhoc_run_spec(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.contains('#') && !trimmed.starts_with(".#") && !explicit_run_file_target(trimmed)
+}
+
 fn cmd_run(request: RunCommandRequest<'_>) -> Result<(), RunError> {
     debug_assert!(request.store_prefix.starts_with('/'));
     debug_assert!(!request.output_dir.as_os_str().is_empty());
     let cwd = current_dir_or_error()?;
+
+    if let Some(raw_name) = request.name {
+        let should_dispatch_adhoc = if is_explicit_adhoc_run_spec(raw_name) {
+            true
+        } else if !explicit_run_file_target(raw_name) && !raw_name.starts_with(".#") {
+            let probe_target = name_to_build_target(Some(raw_name));
+            build_application::resolve_project_target(&probe_target, &cwd, request.import_paths).is_err()
+        } else {
+            false
+        };
+
+        if should_dispatch_adhoc {
+            let os_args: Vec<OsString> = request.run_args.iter().map(OsString::from).collect();
+            return run_adhoc_package(
+                &shell_cmd::AdhocResolveContext {
+                    store_prefix: request.store_prefix,
+                    output_dir: request.output_dir,
+                    state_dir: request.state_dir,
+                    backend: request.backend,
+                    is_unsigned_trusted: request.trust_unsigned,
+                    is_verbose: request.verbose,
+                    source_admission: request.source_admission,
+                },
+                raw_name,
+                request.bin,
+                &os_args,
+            );
+        }
+    }
+
     let target = name_to_build_target(request.name);
     let target_label = request.name.unwrap_or("default").to_string();
     let settings = RunBuildSettings {
@@ -14371,6 +14992,228 @@ mod eval_cache_cli_tests {
             assert!(
                 parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-foreign-drv", "a.json"]).is_err()
             );
+
+            // Ad-hoc `-p` / `--packages` zero-Nix shell parsing.
+            let adhoc_short = parse_eval_args(&["mantle", subcmd, "-p", "ripgrep", "jq", "-c", "rg", "--version"])
+                .expect("-p with multiple packages and -c must parse");
+            match adhoc_short.command {
+                Command::Shell { packages, command, .. } | Command::Develop { packages, command, .. } => {
+                    assert_eq!(packages, vec!["ripgrep".to_string(), "jq".to_string()]);
+                    assert_eq!(command, vec![OsString::from("rg"), OsString::from("--version")]);
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+
+            let adhoc_long = parse_eval_args(&["mantle", subcmd, "--packages", "nixpkgs#jq", "fd"])
+                .expect("--packages must parse");
+            match adhoc_long.command {
+                Command::Shell { packages, .. } | Command::Develop { packages, .. } => {
+                    assert_eq!(packages, vec!["nixpkgs#jq".to_string(), "fd".to_string()]);
+                }
+                other => panic!("expected Shell or Develop, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn run_parses_adhoc_nixpkgs_and_trailing_args() {
+        let parsed = parse_eval_args(&["mantle", "run", "nixpkgs#jq", "--", "-n", "1 + 1"])
+            .expect("mantle run nixpkgs#jq -- -n '1 + 1' must parse");
+        match parsed.command {
+            Command::Run { name, run_args, .. } => {
+                assert_eq!(name.as_deref(), Some("nixpkgs#jq"));
+                assert_eq!(run_args, vec!["-n".to_string(), "1 + 1".to_string()]);
+            }
+            other => panic!("expected Command::Run, got {other:?}"),
+        }
+
+        let bare = parse_eval_args(&["mantle", "run", "jq", "--", "--version"]).expect("bare run must parse");
+        match bare.command {
+            Command::Run { name, run_args, .. } => {
+                assert_eq!(name.as_deref(), Some("jq"));
+                assert_eq!(run_args, vec!["--version".to_string()]);
+            }
+            other => panic!("expected Command::Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compat_subcommands_parse_verbatim_including_help_and_version() {
+        let devenv_help = parse_eval_args(&["mantle", "compat", "devenv", "--help"])
+            .expect("compat devenv --help must pass through");
+        match devenv_help.command {
+            Command::Compat {
+                command: CompatCommand::Devenv { args },
+            } => assert_eq!(args, vec![OsString::from("--help")]),
+            other => panic!("expected CompatCommand::Devenv, got {other:?}"),
+        }
+
+        let devenv_ver = parse_eval_args(&["mantle", "compat", "devenv", "--version"])
+            .expect("compat devenv --version must pass through");
+        match devenv_ver.command {
+            Command::Compat {
+                command: CompatCommand::Devenv { args },
+            } => assert_eq!(args, vec![OsString::from("--version")]),
+            other => panic!("expected CompatCommand::Devenv, got {other:?}"),
+        }
+
+        let devenv_json = parse_eval_args(&["mantle", "compat", "devenv", "print-dev-env", "--json"])
+            .expect("compat devenv print-dev-env --json must pass through");
+        match devenv_json.command {
+            Command::Compat {
+                command: CompatCommand::Devenv { args },
+            } => assert_eq!(args, vec![OsString::from("print-dev-env"), OsString::from("--json")]),
+            other => panic!("expected CompatCommand::Devenv, got {other:?}"),
+        }
+
+        let nix_ver = parse_eval_args(&["mantle", "compat", "nix", "--version"])
+            .expect("compat nix --version must pass through");
+        match nix_ver.command {
+            Command::Compat {
+                command: CompatCommand::Nix { args },
+            } => assert_eq!(args, vec![OsString::from("--version")]),
+            other => panic!("expected CompatCommand::Nix, got {other:?}"),
+        }
+
+        let nix_print_json = parse_eval_args(&["mantle", "compat", "nix", "print-dev-env", "--json"])
+            .expect("compat nix print-dev-env --json must pass through");
+        match nix_print_json.command {
+            Command::Compat {
+                command: CompatCommand::Nix { args },
+            } => assert_eq!(args, vec![OsString::from("print-dev-env"), OsString::from("--json")]),
+            other => panic!("expected CompatCommand::Nix, got {other:?}"),
+        }
+
+        let nix_shell = parse_eval_args(&["mantle", "compat", "nix-shell", "-p", "ripgrep", "jq", "--pure", "--run", "rg --version"])
+            .expect("compat nix-shell -p must parse");
+        match nix_shell.command {
+            Command::Compat {
+                command: CompatCommand::NixShell { args },
+            } => assert_eq!(
+                args,
+                vec![
+                    OsString::from("-p"),
+                    OsString::from("ripgrep"),
+                    OsString::from("jq"),
+                    OsString::from("--pure"),
+                    OsString::from("--run"),
+                    OsString::from("rg --version"),
+                ]
+            ),
+            other => panic!("expected CompatCommand::NixShell, got {other:?}"),
+        }
+
+        let install_default = parse_eval_args(&["mantle", "compat", "install"]).expect("compat install must parse");
+        match install_default.command {
+            Command::Compat {
+                command: CompatCommand::Install { bin_dir, force },
+            } => {
+                assert_eq!(bin_dir, None);
+                assert!(!force);
+            }
+            other => panic!("expected CompatCommand::Install, got {other:?}"),
+        }
+
+        let install_custom = parse_eval_args(&["mantle", "compat", "install", "--bin-dir", "/tmp/shims", "--force"])
+            .expect("compat install with flags must parse");
+        match install_custom.command {
+            Command::Compat {
+                command: CompatCommand::Install { bin_dir, force },
+            } => {
+                assert_eq!(bin_dir, Some(PathBuf::from("/tmp/shims")));
+                assert!(force);
+            }
+            other => panic!("expected CompatCommand::Install, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn direnv_export_and_hook_subcommands_parse() {
+        let default_export = parse_eval_args(&["mantle", "direnv", "export"]).expect("direnv export must parse");
+        match default_export.command {
+            Command::Direnv {
+                command:
+                    DirenvCommand::Export {
+                        format,
+                        selector,
+                        from_flake_lock,
+                        from_devenv,
+                        no_cache,
+                        extra_args,
+                    },
+            } => {
+                assert_eq!(format, "sh");
+                assert_eq!(selector, None);
+                assert_eq!(from_flake_lock, None);
+                assert_eq!(from_devenv, None);
+                assert!(!no_cache);
+                assert!(extra_args.is_empty());
+            }
+            other => panic!("expected DirenvCommand::Export, got {other:?}"),
+        }
+
+        let full_export = parse_eval_args(&[
+            "mantle",
+            "--nix-compat",
+            "direnv",
+            "export",
+            "--format",
+            "json",
+            "--selector",
+            "dev",
+            "--from-flake-lock",
+            ".mantle/devshell-lock/dev.json",
+            "--no-cache",
+        ])
+        .expect("direnv export with flags must parse");
+        assert!(full_export.nix_compat);
+        match full_export.command {
+            Command::Direnv {
+                command:
+                    DirenvCommand::Export {
+                        format,
+                        selector,
+                        from_flake_lock,
+                        from_devenv,
+                        no_cache,
+                        extra_args,
+                    },
+            } => {
+                assert_eq!(format, "json");
+                assert_eq!(selector.as_deref(), Some("dev"));
+                assert_eq!(from_flake_lock, Some(PathBuf::from(".mantle/devshell-lock/dev.json")));
+                assert_eq!(from_devenv, None);
+                assert!(no_cache);
+                assert!(extra_args.is_empty());
+            }
+            other => panic!("expected DirenvCommand::Export, got {other:?}"),
+        }
+
+        let devenv_export = parse_eval_args(&[
+            "mantle",
+            "direnv",
+            "export",
+            "--format",
+            "sh",
+            "--from-devenv",
+            ".",
+        ])
+        .expect("direnv export --from-devenv . must parse");
+        match devenv_export.command {
+            Command::Direnv {
+                command: DirenvCommand::Export { from_devenv, .. },
+            } => assert_eq!(from_devenv, Some(PathBuf::from("."))),
+            other => panic!("expected DirenvCommand::Export, got {other:?}"),
+        }
+
+        for shell in ["nu", "zsh", "fish", "bash", "sh"] {
+            let hook = parse_eval_args(&["mantle", "direnv", "hook", shell]).expect("direnv hook must parse");
+            match hook.command {
+                Command::Direnv {
+                    command: DirenvCommand::Hook { shell: parsed_shell },
+                } => assert_eq!(parsed_shell, shell),
+                other => panic!("expected DirenvCommand::Hook, got {other:?}"),
+            }
         }
     }
 }

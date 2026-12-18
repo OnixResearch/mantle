@@ -211,6 +211,7 @@ mod cli;
 // consolidation; scheduled for standalone hardening pass.
 #[allow(tigerstyle::bool_naming)]
 mod command_input;
+pub mod compat_shims;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(
@@ -221,6 +222,8 @@ mod command_input;
 )]
 mod content_bound_requirement_evidence;
 pub mod devenv_bridge;
+pub mod devshell_realise;
+pub mod direnv_fast;
 // Core tests for the distributed-evaluation feasibility assessment; the probe
 // shell (`distributed_eval_assess`) is the only other consumer.
 #[allow(dead_code)]
@@ -645,6 +648,7 @@ mod nix_producer;
     tigerstyle::unbounded_loop
 )]
 mod nix_producer_shell;
+pub mod nixpkgs_adhoc;
 pub mod oci_projection;
 mod oci_projection_shell;
 pub mod oci_registry;

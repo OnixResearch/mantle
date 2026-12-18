@@ -122,6 +122,25 @@ _mantle_hash_inputs() {
   printf '%s\n' "${hash_line%% *}"
 }
 
+_mantle_run_direnv_export() {
+  local mantle_bin="$1"
+  shift
+
+  if [ -d /nix/store ]; then
+    if [ -n "${MANTLE_DIRENV_NO_CACHE:-}" ]; then
+      "$mantle_bin" --nix-compat direnv export --format sh --no-cache "$@"
+    else
+      "$mantle_bin" --nix-compat direnv export --format sh "$@"
+    fi
+  else
+    if [ -n "${MANTLE_DIRENV_NO_CACHE:-}" ]; then
+      "$mantle_bin" direnv export --format sh --no-cache "$@"
+    else
+      "$mantle_bin" direnv export --format sh "$@"
+    fi
+  fi
+}
+
 _mantle_run_print_env() {
   local mantle_bin="$1"
   local profile="$2"
@@ -150,10 +169,6 @@ use_mantle() {
     return 1
   fi
 
-  local profile_dir="${PWD}/.direnv"
-  local profile="${profile_dir}/mantle-profile"
-  mkdir -p "$profile_dir"
-
   if command -v watch_file >/dev/null 2>&1; then
     watch_file crunch.ncl
     watch_file crunch.lock
@@ -181,16 +196,39 @@ use_mantle() {
   local arg
   local has_explicit_profile=0
   local has_explicit_from=0
+  local can_use_fast_export=1
   for arg in "$@"; do
     case "$arg" in
       --profile | --profile=*)
         has_explicit_profile=1
+        can_use_fast_export=0
         ;;
-      --from-flake-lock | --from-flake-lock=* | --from-nix-dev-env | --from-nix-dev-env=* | --from-foreign-drv | --from-foreign-drv=* | --from-devenv | --from-devenv=*)
+      --from-flake-lock | --from-flake-lock=* | --from-devenv | --from-devenv=*)
         has_explicit_from=1
+        ;;
+      --from-nix-dev-env | --from-nix-dev-env=* | --from-foreign-drv | --from-foreign-drv=*)
+        has_explicit_from=1
+        can_use_fast_export=0
+        ;;
+      -i | --ignore-environment | -k | --keep | --keep=* | --with | --with=* | --no-hook | --strict-hooks | --write-flake-lock | --write-flake-lock=* | --emit-crunch-ncl | -p | --packages | --packages=*)
+        can_use_fast_export=0
         ;;
     esac
   done
+
+  # Sub-5ms native Rust fast path: XDG content-addressed cache with zero `.direnv/` clutter.
+  # Automatically falls back to `_mantle_run_print_env` for older `mantle` binaries or legacy flags.
+  if [ "$can_use_fast_export" = "1" ]; then
+    local fast_env=""
+    if fast_env="$(_mantle_run_direnv_export "$mantle_bin" "$@" 2>/dev/null)" && [ -n "$fast_env" ]; then
+      eval "$fast_env"
+      return 0
+    fi
+  fi
+
+  local profile_dir="${PWD}/.direnv"
+  local profile="${profile_dir}/mantle-profile"
+  mkdir -p "$profile_dir"
 
   local use_profile=0
   if [ "$has_explicit_profile" = "0" ] && [ "$has_explicit_from" = "0" ]; then
@@ -801,6 +839,8 @@ mod tests {
         assert!(stdlib.contains("sha256sum"));
         assert!(stdlib.contains("--profile"));
         assert!(stdlib.contains("--print-env sh"));
+        assert!(stdlib.contains("direnv export --format sh"));
+        assert!(stdlib.contains("_mantle_run_direnv_export"));
         assert!(stdlib.contains("--nix-compat"));
         assert!(stdlib.contains("--from-devenv ."));
         assert!(stdlib.contains("MANTLE_DIRENV_PREFER"));
@@ -886,32 +926,58 @@ export HOME="$tmpdir/fakehome"
 export MANTLE_NIX_DAEMON_SOCKET="$tmpdir/no-nix-daemon.sock"
 unset MANTLE_BIN || true
 
-# 1. Test use_flake routing to .mantle/devshell-lock/dev.json + warm cache hit.
+# 1. Test native `direnv export --format sh` fast path with zero `.direnv/` clutter.
 mkdir -p .mantle/devshell-lock
 printf '{{"schema":"mantle.flake-devshell-lock.v1"}}\n' > .mantle/devshell-lock/dev.json
 use_flake .#dev
 [ "$(cat "$count_file")" = "1" ]
 case "$MANTLE_STUB_ARGS" in
-  *"--from-flake-lock .mantle/devshell-lock/dev.json"*) ;;
-  *) echo "unexpected args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
+  *"direnv export --format sh --from-flake-lock .mantle/devshell-lock/dev.json"*) ;;
+  *) echo "unexpected fast-path args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
 esac
+[ ! -e .direnv ]
 
-# Warm cache hit must NOT invoke mantle a second time.
-MANTLE_STUB_ARGS="cleared"
-use_flake .#dev
-[ "$(cat "$count_file")" = "1" ]
-case "$MANTLE_STUB_ARGS" in
-  *"--from-flake-lock .mantle/devshell-lock/dev.json"*) ;;
-  *) echo "cache did not restore args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
-esac
-
-# 2. Test use_devenv routing to .devenv/profile via --from-devenv .
+# 2. Test use_devenv routing to .devenv/profile via fast path with zero `.direnv/` clutter.
 mkdir -p .devenv/profile/bin
 use_devenv
 [ "$(cat "$count_file")" = "2" ]
 case "$MANTLE_STUB_ARGS" in
-  *"--from-devenv ."*) ;;
-  *) echo "unexpected devenv args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
+  *"direnv export --format sh --from-devenv ."*) ;;
+  *) echo "unexpected devenv fast-path args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
+esac
+[ ! -e .direnv ]
+
+# 3. Test automatic fallback to `_mantle_run_print_env` + `.direnv/mantle-cache-*.sh`
+# when an older `mantle` binary does not support `direnv export`.
+legacy_count="$tmpdir/legacy_invocations"
+printf '0' > "$legacy_count"
+cat > "$tmpdir/fakehome/.local/bin/mantle" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "direnv" ]; then
+    exit 2
+  fi
+done
+n="\$(cat "$legacy_count")"
+printf '%d' "\$((n + 1))" > "$legacy_count"
+printf "export MANTLE_STUB_ARGS='%s'\n" "\$*"
+EOF
+chmod +x "$tmpdir/fakehome/.local/bin/mantle"
+
+use_flake .#dev
+[ "$(cat "$legacy_count")" = "1" ]
+case "$MANTLE_STUB_ARGS" in
+  *"shell --print-env sh --from-flake-lock .mantle/devshell-lock/dev.json"*) ;;
+  *) echo "unexpected fallback args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
+esac
+
+# Warm legacy cache hit must NOT invoke legacy print-env a second time.
+MANTLE_STUB_ARGS="cleared"
+use_flake .#dev
+[ "$(cat "$legacy_count")" = "1" ]
+case "$MANTLE_STUB_ARGS" in
+  *"shell --print-env sh --from-flake-lock .mantle/devshell-lock/dev.json"*) ;;
+  *) echo "cache did not restore args: $MANTLE_STUB_ARGS" >&2; exit 1 ;;
 esac
 "#
         );
@@ -963,7 +1029,7 @@ __MANTLE_STUB_EOF__
 chmod +x "$HOME/.local/bin/mantle"
 export MANTLE_BIN="$HOME/.local/bin/mantle"
 
-# Test 1: Unmodified `use flake` .envrc with `.mantle/devshell-lock/default.json`
+# Test 1: Unmodified `use flake` .envrc with `.mantle/devshell-lock/default.json` (fast path, zero `.direnv/` clutter)
 printf '{{"schema":"mantle.flake-devshell-lock.v1"}}\n' > "$tmpdir/flake-proj/.mantle/devshell-lock/default.json"
 printf 'use flake\n' > "$tmpdir/flake-proj/.envrc"
 (
@@ -973,13 +1039,13 @@ printf 'use flake\n' > "$tmpdir/flake-proj/.envrc"
   eval "$exports"
   [ "${{MANTLE_LIVE_DIRENV:-}}" = "ok" ]
   case "${{MANTLE_LIVE_ARGS:-}}" in
-    *"--from-flake-lock .mantle/devshell-lock/default.json"*) ;;
+    *"direnv export --format sh --from-flake-lock .mantle/devshell-lock/default.json"*) ;;
     *) echo "unexpected flake direnv args: ${{MANTLE_LIVE_ARGS:-}}" >&2; exit 1 ;;
   esac
-  ls .direnv/mantle-cache-*.sh >/dev/null
+  [ ! -e .direnv ]
 )
 
-# Test 2: Unmodified `use devenv` .envrc with `.devenv/profile`
+# Test 2: Unmodified `use devenv` .envrc with `.devenv/profile` (fast path, zero `.direnv/` clutter)
 printf 'use devenv\n' > "$tmpdir/devenv-proj/.envrc"
 (
   cd "$tmpdir/devenv-proj"
@@ -988,10 +1054,10 @@ printf 'use devenv\n' > "$tmpdir/devenv-proj/.envrc"
   eval "$exports"
   [ "${{MANTLE_LIVE_DIRENV:-}}" = "ok" ]
   case "${{MANTLE_LIVE_ARGS:-}}" in
-    *"--from-devenv ."*) ;;
+    *"direnv export --format sh --from-devenv ."*) ;;
     *) echo "unexpected devenv direnv args: ${{MANTLE_LIVE_ARGS:-}}" >&2; exit 1 ;;
   esac
-  ls .direnv/mantle-cache-*.sh >/dev/null
+  [ ! -e .direnv ]
 )
 "#
         );
