@@ -28,6 +28,7 @@ use crate::catalog_cmd;
 use crate::child_exec;
 use crate::command_input;
 use crate::compat_shims;
+use crate::devshell_realise;
 use crate::direnv_fast;
 use crate::elf_dynamic_fixup_shell;
 use crate::eval_daemon_cmd;
@@ -41,6 +42,7 @@ use crate::full_source_provider;
 use crate::full_source_rust_binding_shell;
 use crate::generated_file_check;
 use crate::host_environment;
+use crate::iets_bridge;
 use crate::log_cmd;
 use crate::mantlepkgs_cmd;
 use crate::native_toolchain_closure;
@@ -409,7 +411,23 @@ pub(crate) enum CompatCommand {
         args: Vec<OsString>,
     },
 
-    /// Atomically install guarded `devenv`, `nix`, and `nix-shell` POSIX shims into a bin directory
+    /// Zero-Nix drop-in `nix-store` compatibility shim (`--query`, `--dump`, `--restore`, `--add`, `--realise`, `--version`)
+    #[command(name = "nix-store", disable_help_flag = true)]
+    NixStore {
+        /// Arguments passed verbatim to the zero-Nix `nix-store` compat handler
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Zero-Nix drop-in `nix-prefetch-url` compatibility shim (`--type`, `--unpack`, `--print-path`, `--name`)
+    #[command(name = "nix-prefetch-url", disable_help_flag = true)]
+    NixPrefetchUrl {
+        /// Arguments passed verbatim to the zero-Nix `nix-prefetch-url` compat handler
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Atomically install guarded `devenv`, `nix`, `nix-shell`, `nix-store`, and `nix-prefetch-url` POSIX shims into a bin directory
     Install {
         /// Target bin directory (default: `$HOME/.local/bin`)
         #[arg(long)]
@@ -418,6 +436,31 @@ pub(crate) enum CompatCommand {
         /// Overwrite existing non-Mantle binaries at target paths
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum NixpkgsIndexCommand {
+    /// Synchronize the persistent local nixpkgs index from OnixOS/structured catalogs and live Hydra
+    Sync {
+        /// Target system triple (default: current host system, e.g. `x86_64-linux`)
+        #[arg(long)]
+        system: Option<String>,
+
+        /// Structured catalog JSON file(s) to seed into the local index (repeatable)
+        #[arg(long = "catalog")]
+        catalogs: Vec<PathBuf>,
+
+        /// Override output index JSON path
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Seed from local catalogs only without querying live Hydra
+        #[arg(long)]
+        offline: bool,
+
+        /// Optional nixpkgs package attribute names to resolve live from Hydra
+        attrs: Vec<String>,
     },
 }
 
@@ -1593,6 +1636,13 @@ pub(crate) enum Command {
     Direnv {
         #[command(subcommand)]
         command: DirenvCommand,
+    },
+
+    /// Manage the local persistent nixpkgs package index (OnixOS catalogs + live Hydra resolution)
+    #[command(name = "nixpkgs-index")]
+    NixpkgsIndex {
+        #[command(subcommand)]
+        command: NixpkgsIndexCommand,
     },
 }
 
@@ -3528,6 +3578,32 @@ pub enum StoreAction {
         #[arg(long)]
         realisations_dir: Option<PathBuf>,
     },
+    /// Serve a `nix.remote.NixRemote` gRPC store endpoint for `iets --builder grpc://...`
+    ServeGrpc {
+        /// Socket address to bind (e.g. `127.0.0.1:50051` or `0.0.0.0:50051`)
+        #[arg(long, default_value = "127.0.0.1:50051")]
+        bind: std::net::SocketAddr,
+
+        /// Optional local host store directory (e.g. `/nix/store`) for read-through fallback
+        #[arg(long)]
+        host_store: Option<PathBuf>,
+
+        /// Binary cache substituter URLs (repeatable)
+        #[arg(long = "substituter")]
+        substituters: Vec<String>,
+
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification (repeatable)
+        #[arg(long = "trusted-public-key")]
+        trusted_public_keys: Vec<String>,
+
+        /// Advertise this store as trusted in `StoreInfo`
+        #[arg(long)]
+        trusted: bool,
+
+        /// Optional directory containing derivation build logs
+        #[arg(long)]
+        build_logs_dir: Option<PathBuf>,
+    },
     /// Export, import, or list a Mantle-native single-file store archive
     Archive {
         #[command(subcommand)]
@@ -4349,7 +4425,11 @@ fn enforce_portable_command_admission(
 ) -> Result<(), RunError> {
     if matches!(
         command,
-        Command::Catalog(_) | Command::EvalDaemon(_) | Command::Compat { .. } | Command::Direnv { .. }
+        Command::Catalog(_)
+        | Command::EvalDaemon(_)
+        | Command::Compat { .. }
+        | Command::Direnv { .. }
+        | Command::NixpkgsIndex { .. }
     ) {
         return Ok(());
     }
@@ -4446,6 +4526,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Run { .. } => "run",
         Command::Compat { .. } => "compat",
         Command::Direnv { .. } => "direnv",
+        Command::NixpkgsIndex { .. } => "nixpkgs-index",
     }
 }
 
@@ -4509,7 +4590,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         Command::EvaluatorWorker | Command::EvaluatorWorkerFixture { .. } => CommandFamily::Evaluation,
         Command::RemoteSecretWorker { .. } => CommandFamily::RemoteExecution,
         Command::BootstrapPin { .. } => CommandFamily::Bootstrap,
-        Command::Compat { .. } | Command::Direnv { .. } => CommandFamily::Realization,
+        Command::Compat { .. } | Command::Direnv { .. } | Command::NixpkgsIndex { .. } => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
     };
@@ -4624,6 +4705,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Run { .. } => "run",
         Command::Compat { .. } => "compat",
         Command::Direnv { .. } => "direnv",
+        Command::NixpkgsIndex { .. } => "nixpkgs-index",
     }
 }
 
@@ -4894,6 +4976,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::Push { .. } => "store.push",
         StoreAction::Pull { .. } => "store.pull",
         StoreAction::ServeNixCache { .. } => "store.serve-nix-cache",
+        StoreAction::ServeGrpc { .. } => "store.serve-grpc",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
         StoreAction::Delta { action } => store_delta_command_label(action),
@@ -5432,6 +5515,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         }
         Command::Compat { command } => run_compat_command(ctx, command),
         Command::Direnv { command } => run_direnv_command(args, command),
+        Command::NixpkgsIndex { command } => run_nixpkgs_index_command(ctx, command),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
 }
@@ -10633,19 +10717,69 @@ fn run_direnv_command(args: &Args, command: &DirenvCommand) -> Result<(), RunErr
     }
 }
 
+fn exit_if_nonzero(code: i32) -> Result<(), RunError> {
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn run_nixpkgs_index_command(ctx: &RunContext, command: &NixpkgsIndexCommand) -> Result<(), RunError> {
+    match command {
+        NixpkgsIndexCommand::Sync {
+            system,
+            catalogs,
+            output,
+            offline,
+            attrs,
+        } => {
+            let effective_system = system.clone().unwrap_or_else(shell_cmd::current_host_system);
+            let effective_store_prefix = if ctx.store_prefix == "/mantle/store" && Path::new("/nix/store").is_dir() {
+                "/nix/store"
+            } else {
+                ctx.store_prefix.as_str()
+            };
+            let mut opts = nixpkgs_adhoc::default_adhoc_resolve_options(effective_store_prefix, &effective_system);
+            if *offline {
+                opts.offline = true;
+            }
+            if let Some(out_path) = output {
+                opts.cache_index_path = Some(out_path.clone());
+            }
+            let report = nixpkgs_adhoc::sync_nixpkgs_index(&effective_system, attrs, catalogs, &opts)?;
+            if ctx.json {
+                let json = serde_json::to_string_pretty(&report)
+                    .map_err(|err| RunError::Internal(format!("serializing nixpkgs index sync report: {err}")))?;
+                println!("{json}");
+            } else {
+                println!(
+                    "synced nixpkgs index {} (system={}, seeded_from_catalogs={}, resolved_from_hydra={}, total_entries={})",
+                    report.index_path.display(),
+                    report.system,
+                    report.seeded_from_catalogs,
+                    report.resolved_from_hydra,
+                    report.total_entries,
+                );
+                for (attr, err) in &report.failed_attrs {
+                    eprintln!("warning: failed to resolve nixpkgs attr '{attr}': {err}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run_compat_command(ctx: &RunContext, command: &CompatCommand) -> Result<(), RunError> {
     match command {
         CompatCommand::Devenv { args } => {
             let cwd = current_dir_or_error()?;
             let system = shell_cmd::current_host_system();
-            let code = compat_shims::cmd_compat_devenv(args, &cwd, &system)?;
-            if code != 0 {
-                std::process::exit(code);
-            }
-            Ok(())
+            exit_if_nonzero(compat_shims::cmd_compat_devenv(args, &cwd, &system)?)
         }
         CompatCommand::Nix { args } => dispatch_nix_compat(ctx, "nix", args),
         CompatCommand::NixShell { args } => dispatch_nix_compat(ctx, "nix-shell", args),
+        CompatCommand::NixStore { args } => dispatch_nix_compat(ctx, "nix-store", args),
+        CompatCommand::NixPrefetchUrl { args } => dispatch_nix_compat(ctx, "nix-prefetch-url", args),
         CompatCommand::Install { bin_dir, force } => {
             let target_dir = match bin_dir {
                 Some(dir) => dir.clone(),
@@ -10687,8 +10821,468 @@ fn normalize_nix_compat_flake_ref(raw: Option<&str>) -> Option<String> {
     }
 }
 
+fn dispatch_compat_nix_eval(args: &[OsString]) -> Result<(), RunError> {
+    let cwd = current_dir_or_error()?;
+    let mut expr: Option<String> = None;
+    let mut raw = false;
+    let mut json = false;
+    let mut has_file = false;
+    let mut installables: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--expr" => {
+                if let Some(val) = args.get(idx + 1) {
+                    expr = Some(val.to_string_lossy().into_owned());
+                }
+                idx += 2;
+            }
+            "--file" | "-f" => {
+                has_file = true;
+                idx += 2;
+            }
+            "--raw" => {
+                raw = true;
+                idx += 1;
+            }
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            "--extra-experimental-features" | "--experimental-features" | "--store" | "--apply" => {
+                idx += 2;
+            }
+            "--option" => {
+                idx += 3;
+            }
+            _ if arg.starts_with("--expr=") => {
+                expr = arg.strip_prefix("--expr=").map(str::to_string);
+                idx += 1;
+            }
+            _ if arg.starts_with("--file=") => {
+                has_file = true;
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                idx += 1;
+            }
+            _ => {
+                installables.push(arg.into_owned());
+                idx += 1;
+            }
+        }
+    }
+
+    let iets_available = iets_bridge::resolve_iets_bin().is_some() && std::env::var_os("MANTLE_NO_IETS").is_none();
+
+    if let Some(expr_src) = expr.as_deref()
+        && installables.is_empty()
+        && !has_file
+    {
+        if let Ok(rendered) = compat_shims::render_nix_eval_expr(expr_src, raw, json) {
+            print!("{rendered}");
+            return Ok(());
+        }
+        if iets_available && let Ok(out) = iets_bridge::eval_expr_via_iets(expr_src, json, raw, &cwd) {
+            print!("{out}");
+            return Ok(());
+        }
+        return exit_if_nonzero(compat_shims::cmd_compat_nix_eval(args)?);
+    }
+
+    if iets_available
+        && !has_file
+        && expr.is_none()
+        && installables.len() == 1
+        && let Ok(out) = iets_bridge::eval_flake_attr_via_iets(&installables[0], json, raw, &cwd)
+    {
+        print!("{out}");
+        return Ok(());
+    }
+
+    if iets_available
+        && has_file
+        && let Some(iets_bin) = iets_bridge::resolve_iets_bin()
+    {
+        let status = std::process::Command::new(&iets_bin)
+            .arg("eval")
+            .args(args)
+            .current_dir(&cwd)
+            .status()
+            .map_err(|err| RunError::Internal(format!("spawning '{}' eval: {err}", iets_bin.display())))?;
+        if status.success() {
+            return Ok(());
+        }
+    }
+
+    exit_if_nonzero(compat_shims::cmd_compat_nix_eval(args)?)
+}
+
+fn dispatch_compat_store_passthrough(
+    ctx: &RunContext,
+    effective_store_prefix: &str,
+    source_admission: Option<&Arc<dyn crunch_store::StoreSourceAdmission>>,
+    subcommand: &str,
+    args: &[OsString],
+) -> Result<(), RunError> {
+    let action = match subcommand {
+        "verify" => {
+            let mut path: Option<String> = None;
+            let mut signing_key: Option<PathBuf> = None;
+            let mut trusted_public_keys: Vec<String> = Vec::new();
+            let mut trust_unsigned = false;
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let raw = args[idx].to_string_lossy();
+                match raw.as_ref() {
+                    "--no-trust" | "--no-check-sigs" | "--trust-unsigned" => {
+                        trust_unsigned = true;
+                        idx += 1;
+                    }
+                    "--key-file" | "--signing-key" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            signing_key = Some(PathBuf::from(val));
+                        }
+                        idx += 2;
+                    }
+                    "--trusted-public-keys" | "--trusted-public-key" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            trusted_public_keys.extend(
+                                val.to_string_lossy()
+                                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string),
+                            );
+                        }
+                        idx += 2;
+                    }
+                    "--store" | "--sigs-needed" => {
+                        idx += 2;
+                    }
+                    _ if raw.starts_with('-') => {
+                        idx += 1;
+                    }
+                    _ => {
+                        if path.is_none() {
+                            path = Some(raw.into_owned());
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            StoreAction::Verify {
+                path,
+                signing_key,
+                trusted_public_keys,
+                trust_unsigned,
+            }
+        }
+        "sign" => {
+            let mut path: Option<String> = None;
+            let mut all = false;
+            let mut signing_key: Option<PathBuf> = None;
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let raw = args[idx].to_string_lossy();
+                match raw.as_ref() {
+                    "--all" => {
+                        all = true;
+                        idx += 1;
+                    }
+                    "-k" | "--key-file" | "--signing-key" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            signing_key = Some(PathBuf::from(val));
+                        }
+                        idx += 2;
+                    }
+                    "--store" => {
+                        idx += 2;
+                    }
+                    _ if raw.starts_with('-') => {
+                        idx += 1;
+                    }
+                    _ => {
+                        if path.is_none() {
+                            path = Some(raw.into_owned());
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            StoreAction::Sign {
+                path,
+                all,
+                signing_key,
+            }
+        }
+        "gc" => {
+            let mut execute = false;
+            let mut plan_id: Option<String> = None;
+            let mut legacy_dry_run = false;
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let raw = args[idx].to_string_lossy();
+                match raw.as_ref() {
+                    "--execute" => {
+                        execute = true;
+                        idx += 1;
+                    }
+                    "--dry-run" => {
+                        legacy_dry_run = true;
+                        idx += 1;
+                    }
+                    "--plan-id" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            plan_id = Some(val.to_string_lossy().into_owned());
+                        }
+                        idx += 2;
+                    }
+                    "--store" | "--max" => {
+                        idx += 2;
+                    }
+                    _ => {
+                        idx += 1;
+                    }
+                }
+            }
+            StoreAction::Gc {
+                execute,
+                plan_id,
+                legacy_dry_run,
+            }
+        }
+        other => {
+            return Err(RunError::Internal(format!(
+                "unsupported `nix store {other}` passthrough subcommand; use `mantle store`"
+            )));
+        }
+    };
+
+    store_cmd::cmd_store(
+        action,
+        &ctx.store,
+        &ctx.resolved_state_dir,
+        ctx.store_backend,
+        effective_store_prefix,
+        &ctx.base_state_dirs,
+        source_admission,
+        ctx.json,
+    )
+}
+
+fn is_local_store_url(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed.is_empty()
+        || trimmed == "auto"
+        || trimmed == "local"
+        || trimmed == "daemon"
+        || trimmed.starts_with("local?")
+}
+
+fn dispatch_compat_nix_copy(
+    ctx: &RunContext,
+    effective_store_prefix: &str,
+    source_admission: Option<&Arc<dyn crunch_store::StoreSourceAdmission>>,
+    from: Option<String>,
+    to: Option<String>,
+    no_check_sigs: bool,
+    paths: Vec<String>,
+) -> Result<(), RunError> {
+    let from_is_remote = from.as_deref().is_some_and(|s| !is_local_store_url(s));
+    let to_is_remote = to.as_deref().is_some_and(|s| !is_local_store_url(s));
+
+    let action = if to_is_remote && !from_is_remote {
+        let target = to.unwrap_or_default();
+        StoreAction::Push {
+            to: target,
+            all: paths.is_empty(),
+            trust_unsigned: no_check_sigs,
+            compression: "zstd".to_string(),
+            bearer_token: None,
+            signing_key: None,
+            emit_listings: false,
+            force: false,
+            paths,
+        }
+    } else if let Some(source) = from.filter(|s| !is_local_store_url(s)) {
+        StoreAction::Pull {
+            from: vec![source],
+            all: paths.is_empty(),
+            closure: !paths.is_empty(),
+            trust_unsigned: no_check_sigs,
+            trusted_public_keys: Vec::new(),
+            netrc: None,
+            bearer_token: Vec::new(),
+            foreign_realization_receipt: None,
+            paths,
+        }
+    } else {
+        return Err(RunError::Internal(
+            "`nix copy` requires a remote `--from <URL>` (for pull) or `--to <URL>` (for push)".to_string(),
+        ));
+    };
+
+    store_cmd::cmd_store(
+        action,
+        &ctx.store,
+        &ctx.resolved_state_dir,
+        ctx.store_backend,
+        effective_store_prefix,
+        &ctx.base_state_dirs,
+        source_admission,
+        ctx.json,
+    )
+}
+
+fn dispatch_compat_build_drv(
+    ctx: &RunContext,
+    effective_store_prefix: &str,
+    source_admission: Option<&Arc<dyn crunch_store::StoreSourceAdmission>>,
+    drv_paths: &[String],
+    args: &[OsString],
+) -> Result<(), RunError> {
+    let mut no_link = false;
+    let mut out_link = PathBuf::from("result");
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args[idx].to_string_lossy();
+        match raw.as_ref() {
+            "--no-link" => {
+                no_link = true;
+                idx += 1;
+            }
+            "-o" | "--out-link" => {
+                if let Some(val) = args.get(idx + 1) {
+                    out_link = PathBuf::from(val);
+                }
+                idx += 2;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    let mut all_outputs: Vec<String> = Vec::new();
+    let mut drv_mappings: Vec<String> = Vec::new();
+    for raw_drv in drv_paths {
+        let drv_file = Path::new(raw_drv);
+        if !drv_file.is_file() {
+            return Err(RunError::Internal(format!(
+                "derivation file '{raw_drv}' does not exist on disk"
+            )));
+        }
+        let bytes = fs::read(drv_file)
+            .map_err(|err| RunError::Internal(format!("reading derivation '{raw_drv}': {err}")))?;
+        let parsed = nix_compat::derivation::Derivation::from_aterm_bytes(&bytes)
+            .map_err(|err| RunError::Eval(format!("parsing ATerm derivation '{raw_drv}': {err:?}")))?;
+        for output in parsed.outputs.values() {
+            if let Some(path) = &output.path {
+                all_outputs.push(path.to_absolute_path());
+            }
+        }
+        let logical_drv = if raw_drv.starts_with(effective_store_prefix) {
+            raw_drv.clone()
+        } else {
+            let fname = drv_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("target.drv");
+            format!("{}/{fname}", effective_store_prefix.trim_end_matches('/'))
+        };
+        drv_mappings.push(format!("{logical_drv}={}", drv_file.display()));
+    }
+
+    // Fast path: if all outputs exist locally or can be substituted cleanly from binary caches.
+    if !all_outputs.is_empty() {
+        let (substituters, trusted_keys) = devshell_realise::default_substituters_and_trusted_keys();
+        let user_store = nixpkgs_adhoc::default_user_store_dir();
+        let pull_req = devshell_realise::DeltaPullRequest {
+            requested_paths: &all_outputs,
+            store_prefix: effective_store_prefix,
+            user_store_dir: Some(user_store.as_path()),
+            substituters: &substituters,
+            trusted_public_keys: &trusted_keys,
+            gc_root_dir: None,
+            verbose: ctx.verbose,
+        };
+        let _ = devshell_realise::pull_missing_store_paths_delta(&pull_req);
+
+        let all_materialized = all_outputs.iter().all(|out| {
+            let direct = Path::new(out);
+            if direct.exists() {
+                return true;
+            }
+            direct
+                .file_name()
+                .is_some_and(|name| user_store.join(name).exists())
+        });
+        if all_materialized {
+            for (i, out) in all_outputs.iter().enumerate() {
+                println!("{out}");
+                if !no_link {
+                    let link_path = if i == 0 {
+                        out_link.clone()
+                    } else {
+                        PathBuf::from(format!("{}-{i}", out_link.display()))
+                    };
+                    let _ = fs::remove_file(&link_path);
+                    let physical_target = if Path::new(out).exists() {
+                        PathBuf::from(out)
+                    } else if let Some(name) = Path::new(out).file_name() {
+                        user_store.join(name)
+                    } else {
+                        PathBuf::from(out)
+                    };
+                    let _ = std::os::unix::fs::symlink(&physical_target, &link_path);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback: lower the `.drv` closure via Mantle's foreign-import ATerm pipeline.
+    let root_drv = drv_mappings
+        .first()
+        .and_then(|m| m.split_once('=').map(|(logical, _)| logical.to_string()))
+        .ok_or_else(|| RunError::Internal("no valid .drv targets provided to `nix build`".to_string()))?;
+    let staging_dir = ctx.resolved_state_dir.join("compat-build-drv");
+    fs::create_dir_all(&staging_dir)
+        .map_err(|err| RunError::Internal(format!("creating compat build staging dir '{}': {err}", staging_dir.display())))?;
+    let system = shell_cmd::current_host_system();
+    foreign_import_cmd::cmd_foreign_import(
+        ForeignImportAction::ProduceAterm {
+            source_prefix: effective_store_prefix.to_string(),
+            drv_files: drv_mappings,
+            drv_dir: Some(PathBuf::from(effective_store_prefix)),
+            root_derivation: root_drv,
+            producer_kind: "compat-nix-build".to_string(),
+            package: "compat-target".to_string(),
+            system,
+            producer_identity: "mantle-compat-nix-build".to_string(),
+            producer_revision: "compat".to_string(),
+            cache_urls: vec![devshell_realise::DEFAULT_NIX_SUBSTITUTER.to_string()],
+            cache_trust_scope: "trusted-binary-cache".to_string(),
+            unsupported_metadata_classes: Vec::new(),
+            out_dir: staging_dir,
+        },
+        foreign_import_cmd::ForeignImportContext {
+            output_dir: &ctx.store,
+            state_dir: &ctx.resolved_state_dir,
+            backend: ctx.store_backend,
+            base_state_dirs: &ctx.base_state_dirs,
+            source_admission,
+            source_bundle_bytes_max: foreign_import_cmd::DEFAULT_FOREIGN_JSON_ARTIFACT_BYTES_MAX,
+            verbose: ctx.verbose,
+            json: ctx.json,
+        },
+    )
+}
+
 fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Result<(), RunError> {
-    let action = compat_shims::translate_nix_compat_args(program, args)?;
+    let action = compat_shims::translate_nix_compat_dispatch(program, args)?;
     let effective_store_prefix = if ctx.store_prefix == "/mantle/store" && Path::new("/nix/store").is_dir() {
         "/nix/store"
     } else {
@@ -10697,18 +11291,69 @@ fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Re
     let source_admission = ctx.store_source_admission();
 
     match action {
-        compat_shims::NixCompatAction::Version => {
-            println!("nix (Mantle zero-Nix compat) 2.36.0");
+        compat_shims::NixCompatDispatch::Version => {
+            println!("{}", compat_shims::NIX_COMPAT_VERSION);
             Ok(())
         }
-        compat_shims::NixCompatAction::PassthroughError { subcommand, hint } => {
+        compat_shims::NixCompatDispatch::PassthroughError { subcommand, hint } => {
             if subcommand.is_empty() {
                 Err(RunError::Internal(hint))
             } else {
                 Err(RunError::Internal(format!("nix {subcommand}: {hint}")))
             }
         }
-        compat_shims::NixCompatAction::PrintDevEnv { json, flake_ref } => {
+        compat_shims::NixCompatDispatch::Hash { args: hash_args } => {
+            exit_if_nonzero(compat_shims::cmd_compat_nix_hash(&hash_args)?)
+        }
+        compat_shims::NixCompatDispatch::Flake { args: flake_args } => {
+            let cwd = current_dir_or_error()?;
+            exit_if_nonzero(compat_shims::cmd_compat_nix_flake(&flake_args, &cwd)?)
+        }
+        compat_shims::NixCompatDispatch::Eval { args: eval_args } => dispatch_compat_nix_eval(&eval_args),
+        compat_shims::NixCompatDispatch::StoreDirect { args: store_args } => {
+            exit_if_nonzero(compat_shims::cmd_compat_nix_store_subcmd(&store_args)?)
+        }
+        compat_shims::NixCompatDispatch::StorePassthrough {
+            subcommand,
+            args: store_args,
+        } => dispatch_compat_store_passthrough(
+            ctx,
+            effective_store_prefix,
+            source_admission.as_ref(),
+            &subcommand,
+            &store_args,
+        ),
+        compat_shims::NixCompatDispatch::Copy {
+            from,
+            to,
+            no_check_sigs,
+            paths,
+        } => dispatch_compat_nix_copy(
+            ctx,
+            effective_store_prefix,
+            source_admission.as_ref(),
+            from,
+            to,
+            no_check_sigs,
+            paths,
+        ),
+        compat_shims::NixCompatDispatch::BuildDrv {
+            drv_paths,
+            args: build_args,
+        } => dispatch_compat_build_drv(
+            ctx,
+            effective_store_prefix,
+            source_admission.as_ref(),
+            &drv_paths,
+            &build_args,
+        ),
+        compat_shims::NixCompatDispatch::ClassicNixStore { args: store_args } => {
+            exit_if_nonzero(compat_shims::cmd_compat_nix_store_cli(&store_args)?)
+        }
+        compat_shims::NixCompatDispatch::PrefetchUrl { args: prefetch_args } => {
+            exit_if_nonzero(compat_shims::cmd_compat_nix_prefetch_url(&prefetch_args)?)
+        }
+        compat_shims::NixCompatDispatch::PrintDevEnv { json, flake_ref } => {
             let normalized_name = normalize_nix_compat_flake_ref(flake_ref.as_deref());
             let format = if json { "json" } else { "sh" };
             shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
@@ -10744,7 +11389,7 @@ fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Re
                 source_admission: source_admission.as_ref(),
             })
         }
-        compat_shims::NixCompatAction::AdhocShell {
+        compat_shims::NixCompatDispatch::AdhocShell {
             packages,
             command,
             pure,
@@ -10780,24 +11425,21 @@ fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Re
             is_verbose: ctx.verbose,
             source_admission: source_admission.as_ref(),
         }),
-        compat_shims::NixCompatAction::AdhocRun {
+        compat_shims::NixCompatDispatch::AdhocRun {
             package,
             args: run_args,
         } => run_adhoc_package(
             &shell_cmd::AdhocResolveContext {
                 store_prefix: effective_store_prefix,
                 output_dir: &ctx.store,
-                state_dir: &ctx.resolved_state_dir,
-                backend: ctx.store_backend,
                 is_unsigned_trusted: false,
                 is_verbose: ctx.verbose,
-                source_admission: source_admission.as_ref(),
             },
             &package,
             None,
             &run_args,
         ),
-        compat_shims::NixCompatAction::Develop { args: dev_args } => {
+        compat_shims::NixCompatDispatch::Develop { args: dev_args } => {
             let mut flake_ref: Option<String> = None;
             let mut ignore_environment = false;
             let mut keep_env: Vec<String> = Vec::new();
@@ -10907,20 +11549,31 @@ fn run_adhoc_package(
     args: &[OsString],
 ) -> Result<(), RunError> {
     let specs = vec![package.to_string()];
-    let (resolved, _) = shell_cmd::resolve_adhoc_packages_and_materialize(&specs, explicit_bin, ctx)?;
-    let pkg = resolved
+    let adhoc = shell_cmd::resolve_adhoc_packages_and_materialize(&specs, explicit_bin, ctx)?;
+    let pkg = adhoc
+        .pkgs
         .first()
         .ok_or_else(|| RunError::Internal(format!("package '{package}' resolved to empty package list")))?;
+    if adhoc.report.used_user_store_overlay || pkg.needs_overlay {
+        let user_store = pkg.overlay_store_dir.as_deref().unwrap_or(adhoc.user_store_dir.as_path());
+        let (logical_bin, _physical_bin) = nixpkgs_adhoc::resolve_adhoc_run_binary_with_overlay(pkg, Some(user_store))?;
+        let env = std::collections::BTreeMap::new();
+        let code = nixpkgs_adhoc::exec_in_user_store_overlay(
+            user_store,
+            &adhoc.store_prefix,
+            &logical_bin,
+            args,
+            &env,
+            false,
+        )?;
+        return exit_if_nonzero(code);
+    }
     let exe_path = nixpkgs_adhoc::resolve_adhoc_run_binary(pkg)?;
     let status = std::process::Command::new(&exe_path)
         .args(args)
         .status()
         .map_err(|err| RunError::Internal(format!("exec {}: {err}", exe_path.display())))?;
-    let code = child_exec::child_exit_code(status);
-    if code != 0 {
-        std::process::exit(code);
-    }
-    Ok(())
+    exit_if_nonzero(child_exec::child_exit_code(status))
 }
 
 fn run_run_from_command(ctx: &RunContext, command: &Command) -> Result<(), RunError> {
@@ -11775,11 +12428,8 @@ fn cmd_run(request: RunCommandRequest<'_>) -> Result<(), RunError> {
                 &shell_cmd::AdhocResolveContext {
                     store_prefix: request.store_prefix,
                     output_dir: request.output_dir,
-                    state_dir: request.state_dir,
-                    backend: request.backend,
                     is_unsigned_trusted: request.trust_unsigned,
                     is_verbose: request.verbose,
-                    source_admission: request.source_admission,
                 },
                 raw_name,
                 request.bin,
@@ -15214,6 +15864,226 @@ mod eval_cache_cli_tests {
                 } => assert_eq!(parsed_shell, shell),
                 other => panic!("expected DirenvCommand::Hook, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn store_serve_grpc_subcommand_parses_defaults_and_flags() {
+        let default_grpc = parse_eval_args(&["mantle", "store", "serve-grpc"])
+            .expect("store serve-grpc defaults must parse");
+        match default_grpc.command {
+            Command::Store {
+                action:
+                    StoreAction::ServeGrpc {
+                        bind,
+                        host_store,
+                        substituters,
+                        trusted_public_keys,
+                        trusted,
+                        build_logs_dir,
+                    },
+            } => {
+                assert_eq!(bind, "127.0.0.1:50051".parse::<SocketAddr>().unwrap());
+                assert_eq!(host_store, None);
+                assert!(substituters.is_empty());
+                assert!(trusted_public_keys.is_empty());
+                assert!(!trusted);
+                assert_eq!(build_logs_dir, None);
+            }
+            other => panic!("expected StoreAction::ServeGrpc, got {other:?}"),
+        }
+
+        let full_grpc = parse_eval_args(&[
+            "mantle",
+            "store",
+            "serve-grpc",
+            "--bind",
+            "0.0.0.0:50052",
+            "--host-store",
+            "/nix/store",
+            "--substituter",
+            "https://cache.nixos.org",
+            "--substituter",
+            "http://127.0.0.1:5000",
+            "--trusted-public-key",
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+            "--trusted",
+            "--build-logs-dir",
+            "/var/log/nix/drvs",
+        ])
+        .expect("store serve-grpc with all flags must parse");
+        match full_grpc.command {
+            Command::Store {
+                action:
+                    StoreAction::ServeGrpc {
+                        bind,
+                        host_store,
+                        substituters,
+                        trusted_public_keys,
+                        trusted,
+                        build_logs_dir,
+                    },
+            } => {
+                assert_eq!(bind, "0.0.0.0:50052".parse::<SocketAddr>().unwrap());
+                assert_eq!(host_store, Some(PathBuf::from("/nix/store")));
+                assert_eq!(
+                    substituters,
+                    vec![
+                        "https://cache.nixos.org".to_string(),
+                        "http://127.0.0.1:5000".to_string(),
+                    ]
+                );
+                assert_eq!(
+                    trusted_public_keys,
+                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
+                );
+                assert!(trusted);
+                assert_eq!(build_logs_dir, Some(PathBuf::from("/var/log/nix/drvs")));
+            }
+            other => panic!("expected StoreAction::ServeGrpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compat_nix_store_and_nix_prefetch_url_parse_verbatim() {
+        let nix_store_query = parse_eval_args(&[
+            "mantle",
+            "compat",
+            "nix-store",
+            "--query",
+            "--requisites",
+            "/nix/store/00000000000000000000000000000000-hello",
+        ])
+        .expect("compat nix-store --query must parse");
+        match nix_store_query.command {
+            Command::Compat {
+                command: CompatCommand::NixStore { args },
+            } => assert_eq!(
+                args,
+                vec![
+                    OsString::from("--query"),
+                    OsString::from("--requisites"),
+                    OsString::from("/nix/store/00000000000000000000000000000000-hello"),
+                ]
+            ),
+            other => panic!("expected CompatCommand::NixStore, got {other:?}"),
+        }
+
+        let nix_store_help = parse_eval_args(&["mantle", "compat", "nix-store", "--help"])
+            .expect("compat nix-store --help must pass through");
+        match nix_store_help.command {
+            Command::Compat {
+                command: CompatCommand::NixStore { args },
+            } => assert_eq!(args, vec![OsString::from("--help")]),
+            other => panic!("expected CompatCommand::NixStore, got {other:?}"),
+        }
+
+        let prefetch = parse_eval_args(&[
+            "mantle",
+            "compat",
+            "nix-prefetch-url",
+            "--type",
+            "sha256",
+            "--unpack",
+            "--print-path",
+            "https://example.invalid/archive.tar.gz",
+        ])
+        .expect("compat nix-prefetch-url must parse");
+        match prefetch.command {
+            Command::Compat {
+                command: CompatCommand::NixPrefetchUrl { args },
+            } => assert_eq!(
+                args,
+                vec![
+                    OsString::from("--type"),
+                    OsString::from("sha256"),
+                    OsString::from("--unpack"),
+                    OsString::from("--print-path"),
+                    OsString::from("https://example.invalid/archive.tar.gz"),
+                ]
+            ),
+            other => panic!("expected CompatCommand::NixPrefetchUrl, got {other:?}"),
+        }
+
+        let prefetch_help = parse_eval_args(&["mantle", "compat", "nix-prefetch-url", "--help"])
+            .expect("compat nix-prefetch-url --help must pass through");
+        match prefetch_help.command {
+            Command::Compat {
+                command: CompatCommand::NixPrefetchUrl { args },
+            } => assert_eq!(args, vec![OsString::from("--help")]),
+            other => panic!("expected CompatCommand::NixPrefetchUrl, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nixpkgs_index_sync_parses_catalogs_and_attrs() {
+        let minimal = parse_eval_args(&["mantle", "nixpkgs-index", "sync"])
+            .expect("nixpkgs-index sync defaults must parse");
+        match minimal.command {
+            Command::NixpkgsIndex {
+                command:
+                    NixpkgsIndexCommand::Sync {
+                        system,
+                        catalogs,
+                        output,
+                        offline,
+                        attrs,
+                    },
+            } => {
+                assert_eq!(system, None);
+                assert!(catalogs.is_empty());
+                assert_eq!(output, None);
+                assert!(!offline);
+                assert!(attrs.is_empty());
+            }
+            other => panic!("expected NixpkgsIndexCommand::Sync, got {other:?}"),
+        }
+
+        let full = parse_eval_args(&[
+            "mantle",
+            "nixpkgs-index",
+            "sync",
+            "--system",
+            "x86_64-linux",
+            "--catalog",
+            "/etc/onixos/packages.json",
+            "--catalog",
+            "/tmp/extra-catalog.json",
+            "--output",
+            "/tmp/index.json",
+            "--offline",
+            "ripgrep",
+            "fastfetch",
+            "cowsay",
+        ])
+        .expect("nixpkgs-index sync with all flags must parse");
+        match full.command {
+            Command::NixpkgsIndex {
+                command:
+                    NixpkgsIndexCommand::Sync {
+                        system,
+                        catalogs,
+                        output,
+                        offline,
+                        attrs,
+                    },
+            } => {
+                assert_eq!(system.as_deref(), Some("x86_64-linux"));
+                assert_eq!(
+                    catalogs,
+                    vec![
+                        PathBuf::from("/etc/onixos/packages.json"),
+                        PathBuf::from("/tmp/extra-catalog.json"),
+                    ]
+                );
+                assert_eq!(output, Some(PathBuf::from("/tmp/index.json")));
+                assert!(offline);
+                assert_eq!(
+                    attrs,
+                    vec!["ripgrep".to_string(), "fastfetch".to_string(), "cowsay".to_string()]
+                );
+            }
+            other => panic!("expected NixpkgsIndexCommand::Sync, got {other:?}"),
         }
     }
 }

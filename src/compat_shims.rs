@@ -1,17 +1,23 @@
-//! Zero-Nix drop-in compatibility shims for `devenv`, `nix`, and `nix-shell`.
+//! Zero-Nix drop-in compatibility shims for `devenv`, `nix`, `nix-shell`, `nix-store`,
+//! and `nix-prefetch-url`.
 //!
 //! Provides:
 //! 1. [`cmd_compat_devenv`] — zero-Nix drop-in `devenv` CLI (`direnvrc`, `version`, `info`,
-//!    `print-dev-env`, `shell`, `tasks list|run`, `up`, `processes`).
+//!    `print-dev-env`, `shell`, `tasks list|run`, `up`, `processes`), with evaluated
+//!    `.devenv/gc/task-config-*` JSON support via [`parse_devenv_tasks_json`].
 //! 2. Pure-Rust `devenv.nix` parsers [`parse_devenv_tasks`] and [`parse_devenv_processes`],
 //!    topological DAG solver [`resolve_task_dag`], typed Lattice Nickel DAG emitter
 //!    [`render_tasks_lattice_dag`], and transient `systemd --user` planner
 //!    [`plan_devenv_processes_systemd`].
-//! 3. [`translate_nix_compat_args`] — translates `nix` and `nix-shell` CLI invocations into
-//!    structured [`NixCompatAction`]s for native Mantle dispatch.
-//! 4. [`cmd_compat_install`] — atomically installs guarded `# mantle-compat-shim-v1` POSIX
-//!    shims (`devenv`, `nix`, `nix-shell`) into a bin directory without clobbering real upstream
-//!    binaries.
+//! 3. [`translate_nix_compat_args`] & [`translate_nix_compat_dispatch`] — translate `nix`,
+//!    `nix-shell`, `nix-store`, and `nix-prefetch-url` CLI invocations into structured
+//!    [`NixCompatAction`] / [`NixCompatDispatch`] actions for native Mantle dispatch.
+//! 4. Pure-Rust zero-Nix executors: [`cmd_compat_nix_hash`], [`cmd_compat_nix_flake`],
+//!    [`cmd_compat_nix_store_subcmd`], [`cmd_compat_nix_eval`], [`cmd_compat_nix_store_cli`],
+//!    and [`cmd_compat_nix_prefetch_url`].
+//! 5. [`cmd_compat_install`] — atomically installs guarded `# mantle-compat-shim-v1` POSIX
+//!    shims (`devenv`, `nix`, `nix-shell`, `nix-store`, `nix-prefetch-url`) into a bin directory
+//!    without clobbering real upstream binaries.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -20,6 +26,8 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -28,7 +36,13 @@ use std::process::Child;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use crunch_nar::CaseHackPolicy;
+use crunch_nar::FilesystemNarRequest;
+use crunch_nar::digest_bytes;
+use crunch_nar::observe_path;
+use crunch_nar::parse_hash_algorithm;
 use crunch_shell::ActivationPlan;
 use crunch_shell::EnvIsolationMode;
 use crunch_shell::ExecMode;
@@ -39,6 +53,19 @@ use crunch_shell::apply_activation_env;
 use crunch_shell::compute_activation_with_options;
 use crunch_shell::render_direnv_stdlib;
 use crunch_shell::render_print_env;
+use data_encoding::BASE64;
+use data_encoding::BASE64_NOPAD;
+use data_encoding::HEXLOWER;
+use nix_compat::nar;
+use nix_compat::nixbase32;
+use nix_compat::nixhash::HashAlgo;
+use nix_compat::nixhash::NixHash;
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::Digest as _;
+use sha2::Sha256;
+use sha2::Sha512;
+use url::Url;
 
 use crate::devenv_bridge::DEVENV_LOCK_REL_PATH;
 use crate::devenv_bridge::import_from_devenv_dir;
@@ -49,8 +76,12 @@ use crate::flake_devshell_bridge::FlakeDevShellLock;
 pub const MANTLE_COMPAT_SHIM_MARKER: &str = "# mantle-compat-shim-v1";
 /// Version string printed by `devenv version` / `devenv --version`.
 pub const DEVENV_COMPAT_VERSION: &str = "devenv 1.x (mantle zero-Nix compat)";
+/// Version string printed by `nix --version`.
+pub const NIX_COMPAT_VERSION: &str = "nix (Mantle zero-Nix compat) 2.36.0";
+/// Version string printed by `nix-store --version`.
+pub const NIX_STORE_COMPAT_VERSION: &str = "nix-store (Mantle zero-Nix compat) 2.36.0";
 /// Shim program names installed by [`cmd_compat_install`].
-pub const COMPAT_SHIM_NAMES: &[&str] = &["devenv", "nix", "nix-shell"];
+pub const COMPAT_SHIM_NAMES: &[&str] = &["devenv", "nix", "nix-shell", "nix-store", "nix-prefetch-url"];
 
 const MAX_DEVENV_NIX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SHIM_INSPECT_BYTES: usize = 4096;
@@ -59,16 +90,31 @@ const MAX_TASKS_COUNT: usize = 2048;
 const MAX_PROCESSES_COUNT: usize = 512;
 const DEFAULT_LATTICE_TIMEOUT_SECS: u64 = 600;
 const WORKFLOW_EPOCH_TIMESTAMP: &str = "2026-01-01T00:00:00Z";
+const MAX_COMPAT_NAR_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+const MAX_COMPAT_NAR_DEPTH: usize = 256;
+const MAX_HTTP_CACHE_INFO_BYTES: u64 = 64 * 1024;
+const MAX_PREFETCH_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+const MAX_REFSCAN_FILES: usize = 100_000;
+const MAX_REFSCAN_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per file
+const MAX_REFSCAN_REQUISITES: usize = 16_384;
+const MAX_EVAL_EXPR_BYTES: usize = 1024 * 1024;
+const MAX_EVAL_DEPTH: usize = 64;
+const MAX_REMOTE_HOST_BYTES: usize = 256;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const HTTP_GLOBAL_TIMEOUT_SECS: u64 = 120;
+const NIX_STORE_HASH_LEN: usize = 32;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 const _: () = {
     assert!(!MANTLE_COMPAT_SHIM_MARKER.is_empty());
     assert!(!DEVENV_COMPAT_VERSION.is_empty());
-    assert!(COMPAT_SHIM_NAMES.len() == 3);
+    assert!(COMPAT_SHIM_NAMES.len() == 5);
     assert!(MAX_NIX_NESTING_DEPTH > 0);
     assert!(MAX_TASKS_COUNT > 0);
     assert!(MAX_PROCESSES_COUNT > 0);
+    assert!(MAX_COMPAT_NAR_DEPTH > 0);
+    assert!(NIX_STORE_HASH_LEN == 32);
 };
 
 // ---------------------------------------------------------------------------
@@ -137,6 +183,57 @@ pub enum NixCompatAction {
     PassthroughError { subcommand: String, hint: String },
 }
 
+/// Full zero-Nix CLI parity dispatch action for `nix`, `nix-shell`, `nix-store`, and
+/// `nix-prefetch-url` compatibility invocations (Wave 2 CLI wiring surface).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NixCompatDispatch {
+    /// `nix develop ...` -> delegate to `mantle develop ...`.
+    Develop { args: Vec<OsString> },
+    /// `nix print-dev-env [--json] [ref]` -> emit shell or JSON dev environment.
+    PrintDevEnv { json: bool, flake_ref: Option<String> },
+    /// `nix shell nixpkgs#foo ... [-c ...]` or `nix-shell -p foo bar [--run cmd | --command cmd] [--pure]`.
+    AdhocShell {
+        packages: Vec<String>,
+        command: Vec<OsString>,
+        pure: bool,
+    },
+    /// `nix run nixpkgs#foo [-- args...]`.
+    AdhocRun { package: String, args: Vec<OsString> },
+    /// `nix copy [--from <URL>] [--to <URL>] [--no-check-sigs] <paths...>`.
+    Copy {
+        from: Option<String>,
+        to: Option<String>,
+        no_check_sigs: bool,
+        paths: Vec<String>,
+    },
+    /// `nix build <*.drv ...>` -> delegate to Mantle's foreign-import / foreign-realization engine.
+    BuildDrv {
+        drv_paths: Vec<String>,
+        args: Vec<OsString>,
+    },
+    /// `nix store verify|sign|gc ...` -> delegate to `mantle store <subcommand>`.
+    StorePassthrough {
+        subcommand: String,
+        args: Vec<OsString>,
+    },
+    /// `nix store ping|ls|path-info|prefetch-file ...` -> execute via [`cmd_compat_nix_store_subcmd`].
+    StoreDirect { args: Vec<OsString> },
+    /// `nix hash file|path|convert|to-sri|to-base32|to-base16 ...` -> execute via [`cmd_compat_nix_hash`].
+    Hash { args: Vec<OsString> },
+    /// `nix flake metadata|show ...` -> execute via [`cmd_compat_nix_flake`].
+    Flake { args: Vec<OsString> },
+    /// `nix eval ...` -> execute via [`cmd_compat_nix_eval`].
+    Eval { args: Vec<OsString> },
+    /// Classic `nix-store ...` -> execute via [`cmd_compat_nix_store_cli`].
+    ClassicNixStore { args: Vec<OsString> },
+    /// Classic `nix-prefetch-url ...` -> execute via [`cmd_compat_nix_prefetch_url`].
+    PrefetchUrl { args: Vec<OsString> },
+    /// `nix --version` / `nix-shell --version`.
+    Version,
+    /// Unsupported `nix` subcommand with crisp actionable remediation hint.
+    PassthroughError { subcommand: String, hint: String },
+}
+
 // ---------------------------------------------------------------------------
 // Drop-In `devenv` CLI Entry Point
 // ---------------------------------------------------------------------------
@@ -198,38 +295,35 @@ pub fn render_devenv_info(cwd: &Path) -> Result<String, RunError> {
     let _ = writeln!(out, "  .devenv/profile: {}", presence_label(&profile_path, true));
     let _ = writeln!(out, "  {DEVENV_LOCK_REL_PATH}: {}", presence_label(&mantle_lock_path, false));
 
-    if devenv_nix_path.is_file() {
+    let tasks = load_devenv_tasks(cwd).unwrap_or_default();
+    let processes = if devenv_nix_path.is_file() {
         let source = read_bounded_text(&devenv_nix_path, MAX_DEVENV_NIX_BYTES)?;
-        let tasks = parse_devenv_tasks(&source)?;
-        let processes = parse_devenv_processes(&source)?;
-
-        let _ = writeln!(out, "Tasks ({}):", tasks.len());
-        if tasks.is_empty() {
-            let _ = writeln!(out, "  (none)");
-        } else {
-            for task in tasks.values() {
-                let desc = task.description.as_deref().unwrap_or("");
-                if desc.is_empty() {
-                    let _ = writeln!(out, "  - {}", task.name);
-                } else {
-                    let _ = writeln!(out, "  - {}: {desc}", task.name);
-                }
-            }
-        }
-
-        let _ = writeln!(out, "Processes ({}):", processes.len());
-        if processes.is_empty() {
-            let _ = writeln!(out, "  (none)");
-        } else {
-            for proc_def in processes.values() {
-                let _ = writeln!(out, "  - {}: {}", proc_def.name, summarize_single_line(&proc_def.exec));
-            }
-        }
+        parse_devenv_processes(&source)?
     } else {
-        let _ = writeln!(out, "Tasks (0):");
+        BTreeMap::new()
+    };
+
+    let _ = writeln!(out, "Tasks ({}):", tasks.len());
+    if tasks.is_empty() {
         let _ = writeln!(out, "  (none)");
-        let _ = writeln!(out, "Processes (0):");
+    } else {
+        for task in tasks.values() {
+            let desc = task.description.as_deref().unwrap_or("");
+            if desc.is_empty() {
+                let _ = writeln!(out, "  - {}", task.name);
+            } else {
+                let _ = writeln!(out, "  - {}: {desc}", task.name);
+            }
+        }
+    }
+
+    let _ = writeln!(out, "Processes ({}):", processes.len());
+    if processes.is_empty() {
         let _ = writeln!(out, "  (none)");
+    } else {
+        for proc_def in processes.values() {
+            let _ = writeln!(out, "  - {}: {}", proc_def.name, summarize_single_line(&proc_def.exec));
+        }
     }
 
     Ok(out)
@@ -381,20 +475,12 @@ fn cmd_devenv_tasks(args: &[OsString], cwd: &Path, system: &str) -> Result<i32, 
     let subcmd = first.to_string_lossy();
     let rest = &args[1..];
 
-    let devenv_nix_path = cwd.join("devenv.nix");
-    if !devenv_nix_path.is_file() {
-        return Err(RunError::Internal(format!(
-            "no devenv.nix found in '{}' for `devenv tasks`",
-            cwd.display()
-        )));
-    }
-    let source = read_bounded_text(&devenv_nix_path, MAX_DEVENV_NIX_BYTES)?;
-    let tasks = parse_devenv_tasks(&source)?;
+    let (tasks, source_label) = load_devenv_tasks_with_source(cwd)?;
 
     match subcmd.as_ref() {
         "list" => {
             if tasks.is_empty() {
-                println!("No tasks defined in {}", devenv_nix_path.display());
+                println!("No tasks defined in {source_label}");
                 return Ok(0);
             }
             for task in tasks.values() {
@@ -616,8 +702,179 @@ fn cmd_devenv_processes(args: &[OsString], cwd: &Path, system: &str) -> Result<i
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust `devenv.nix` Parser (Tasks & Processes)
+// Evaluated `devenv` Tasks JSON Parser & Pure-Rust `devenv.nix` Parser
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct EvaluatedDevenvTaskJson {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    exec: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    before: Vec<String>,
+    #[serde(default)]
+    after: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// Parse evaluated `devenv` tasks JSON (e.g. `.devenv/gc/task-config-*`) into a deterministic
+/// [`BTreeMap`] of [`DevenvTask`]s.
+///
+/// Supports both devenv's canonical top-level JSON array (`[ { "name": ..., "command": ... } ]`)
+/// and a keyed JSON object map (`{ "<name>": { "command": ... } }`). Evaluated tasks carry fully
+/// expanded Nix store script paths in `"command"` (mapped to [`DevenvTask::exec`]) so
+/// interpolations such as `${environment.shellHook}` are already resolved.
+pub fn parse_devenv_tasks_json(json_str: &str) -> Result<BTreeMap<String, DevenvTask>, RunError> {
+    if json_str.len() > MAX_DEVENV_NIX_BYTES {
+        return Err(RunError::Internal(format!(
+            "devenv tasks JSON size {} bytes exceeds limit of {MAX_DEVENV_NIX_BYTES} bytes",
+            json_str.len()
+        )));
+    }
+    let root: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|err| RunError::Internal(format!("parsing evaluated devenv tasks JSON: {err}")))?;
+
+    let mut tasks = BTreeMap::new();
+    match root {
+        serde_json::Value::Array(items) => {
+            if items.len() > MAX_TASKS_COUNT {
+                return Err(RunError::Internal(format!(
+                    "devenv tasks JSON count {} exceeds limit of {MAX_TASKS_COUNT}",
+                    items.len()
+                )));
+            }
+            for item in items {
+                let mut raw: EvaluatedDevenvTaskJson = serde_json::from_value(item)
+                    .map_err(|err| RunError::Internal(format!("decoding evaluated devenv task entry: {err}")))?;
+                let name = raw
+                    .name
+                    .take()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| RunError::Internal("evaluated devenv task entry missing non-empty 'name'".into()))?;
+                insert_evaluated_task(&mut tasks, name, raw)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.len() > MAX_TASKS_COUNT {
+                return Err(RunError::Internal(format!(
+                    "devenv tasks JSON count {} exceeds limit of {MAX_TASKS_COUNT}",
+                    map.len()
+                )));
+            }
+            for (key, value) in map {
+                let raw: EvaluatedDevenvTaskJson = serde_json::from_value(value).map_err(|err| {
+                    RunError::Internal(format!("decoding evaluated devenv task entry '{key}': {err}"))
+                })?;
+                let name = raw.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or(key);
+                insert_evaluated_task(&mut tasks, name, raw)?;
+            }
+        }
+        _ => {
+            return Err(RunError::Internal(
+                "evaluated devenv tasks JSON must be a JSON array or object".into(),
+            ));
+        }
+    }
+
+    Ok(tasks)
+}
+
+fn insert_evaluated_task(
+    tasks: &mut BTreeMap<String, DevenvTask>,
+    name: String,
+    raw: EvaluatedDevenvTaskJson,
+) -> Result<(), RunError> {
+    if !tasks.contains_key(&name) && tasks.len() >= MAX_TASKS_COUNT {
+        return Err(RunError::Internal(format!(
+            "devenv tasks JSON count exceeds limit of {MAX_TASKS_COUNT}"
+        )));
+    }
+    let exec = raw
+        .command
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| raw.exec.filter(|s| !s.trim().is_empty()));
+    let description = raw.description.filter(|s| !s.trim().is_empty());
+    let status = raw.status.filter(|s| !s.trim().is_empty());
+    let cwd = raw.cwd.filter(|s| !s.trim().is_empty());
+    tasks.insert(
+        name.clone(),
+        DevenvTask {
+            name,
+            description,
+            exec,
+            status,
+            before: raw.before,
+            after: raw.after,
+            cwd,
+        },
+    );
+    Ok(())
+}
+
+/// Locate the preferred evaluated `.devenv/gc/task-config-*` JSON file under `cwd`, if any.
+pub fn find_evaluated_devenv_tasks_json(cwd: &Path) -> Option<PathBuf> {
+    let gc_dir = cwd.join(".devenv").join("gc");
+    let entries = fs::read_dir(&gc_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if !name_str.starts_with("task-config-") {
+                return None;
+            }
+            let path = entry.path();
+            if path.is_file() { Some(path) } else { None }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort();
+    // Prefer the canonical devenv task-config GC root name when present.
+    if let Some(canonical) = candidates
+        .iter()
+        .find(|p| p.file_name().and_then(OsStr::to_str) == Some("task-config-devenv-config-task-config"))
+    {
+        return Some(canonical.clone());
+    }
+    candidates.pop()
+}
+
+/// Load `devenv` tasks for `cwd`, checking evaluated `.devenv/gc/task-config-*` JSON first
+/// and falling back to static parsing of `devenv.nix`.
+pub fn load_devenv_tasks(cwd: &Path) -> Result<BTreeMap<String, DevenvTask>, RunError> {
+    let (tasks, _) = load_devenv_tasks_with_source(cwd)?;
+    Ok(tasks)
+}
+
+fn load_devenv_tasks_with_source(cwd: &Path) -> Result<(BTreeMap<String, DevenvTask>, String), RunError> {
+    if let Some(json_path) = find_evaluated_devenv_tasks_json(cwd)
+        && let Ok(json_text) = read_bounded_text(&json_path, MAX_DEVENV_NIX_BYTES)
+        && let Ok(tasks) = parse_devenv_tasks_json(&json_text)
+    {
+        return Ok((tasks, json_path.display().to_string()));
+    }
+
+    let devenv_nix_path = cwd.join("devenv.nix");
+    if !devenv_nix_path.is_file() {
+        return Err(RunError::Internal(format!(
+            "no devenv.nix or evaluated .devenv/gc/task-config-* found in '{}' for `devenv tasks`",
+            cwd.display()
+        )));
+    }
+    let source = read_bounded_text(&devenv_nix_path, MAX_DEVENV_NIX_BYTES)?;
+    let tasks = parse_devenv_tasks(&source)?;
+    Ok((tasks, devenv_nix_path.display().to_string()))
+}
 
 /// Parse `tasks."<name>" = { ... };`, `tasks.<name> = { ... };`, `tasks.<name>.<field> = ...;`,
 /// and `tasks = { ... };` declarations from a `devenv.nix` source string.
@@ -2655,8 +2912,15 @@ fn strip_nixpkgs_prefix(installable: &str) -> String {
 
 fn nix_unsupported_subcommand_hint(subcommand: &str) -> String {
     match subcommand {
-        "build" => "use `mantle build` instead of `nix build`".to_string(),
-        "eval" => "use `mantle eval` instead of `nix eval`".to_string(),
+        "build" => {
+            "use `mantle build` instead of `nix build`, or set `MANTLE_REMOTE_EVAL_HOST` for remote Nix evaluation \
+             (note: `.drv` paths such as `nix build /nix/store/...-foo.drv` are supported directly)"
+                .to_string()
+        }
+        "eval" => {
+            "use `mantle eval` instead of `nix eval`, or set `MANTLE_REMOTE_EVAL_HOST` for remote Nix evaluation"
+                .to_string()
+        }
         "store" => "use `mantle store` instead of `nix store`".to_string(),
         "profile" => "use `mantle profile` instead of `nix profile`".to_string(),
         "flake" => "use `mantle develop --from-flake-lock` or `mantle project` instead of `nix flake`".to_string(),
@@ -2665,6 +2929,3967 @@ fn nix_unsupported_subcommand_hint(subcommand: &str) -> String {
             "unsupported `nix {other}` in mantle zero-Nix compat mode; run `mantle --help` for native Mantle commands"
         ),
     }
+}
+
+/// Translate a `nix`, `nix-shell`, `nix-store`, or `nix-prefetch-url` CLI invocation into a
+/// full zero-Nix parity [`NixCompatDispatch`] action.
+pub fn translate_nix_compat_dispatch(program: &str, args: &[OsString]) -> Result<NixCompatDispatch, RunError> {
+    let prog_name = Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(program);
+
+    match prog_name {
+        "nix-shell" => Ok(nix_action_to_dispatch(translate_nix_shell_args(args)?)),
+        "nix-store" => Ok(NixCompatDispatch::ClassicNixStore { args: args.to_vec() }),
+        "nix-prefetch-url" => Ok(NixCompatDispatch::PrefetchUrl { args: args.to_vec() }),
+        "nix" => translate_nix_cli_dispatch(args),
+        other => Err(RunError::Internal(format!(
+            "unsupported compat shim program '{other}'; expected 'nix', 'nix-shell', 'nix-store', or 'nix-prefetch-url'"
+        ))),
+    }
+}
+
+fn nix_action_to_dispatch(action: NixCompatAction) -> NixCompatDispatch {
+    match action {
+        NixCompatAction::Develop { args } => NixCompatDispatch::Develop { args },
+        NixCompatAction::PrintDevEnv { json, flake_ref } => NixCompatDispatch::PrintDevEnv { json, flake_ref },
+        NixCompatAction::AdhocShell {
+            packages,
+            command,
+            pure,
+        } => NixCompatDispatch::AdhocShell {
+            packages,
+            command,
+            pure,
+        },
+        NixCompatAction::AdhocRun { package, args } => NixCompatDispatch::AdhocRun { package, args },
+        NixCompatAction::Version => NixCompatDispatch::Version,
+        NixCompatAction::PassthroughError { subcommand, hint } => {
+            NixCompatDispatch::PassthroughError { subcommand, hint }
+        }
+    }
+}
+
+fn translate_nix_cli_dispatch(args: &[OsString]) -> Result<NixCompatDispatch, RunError> {
+    let mut global_store: Option<OsString> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--version" | "-V" => return Ok(NixCompatDispatch::Version),
+            "--store" => {
+                if let Some(val) = args.get(idx + 1) {
+                    global_store = Some(val.clone());
+                }
+                idx += 2;
+            }
+            "--extra-experimental-features" | "--experimental-features" => {
+                idx += 2;
+            }
+            "--option" => {
+                idx += 3;
+            }
+            "--impure"
+            | "--no-warn-dirty"
+            | "--accept-flake-config"
+            | "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "-L"
+            | "--print-build-logs"
+            | "--offline"
+            | "--refresh" => {
+                idx += 1;
+            }
+            _ if arg.starts_with("--store=") => {
+                if let Some(val) = arg.strip_prefix("--store=") {
+                    global_store = Some(OsString::from(val));
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--extra-experimental-features=")
+                || arg.starts_with("--experimental-features=") =>
+            {
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(subcmd_os) = args.get(idx) else {
+        return Ok(NixCompatDispatch::PassthroughError {
+            subcommand: String::new(),
+            hint: "no `nix` subcommand provided; supported compat subcommands: develop, print-dev-env, shell, run, \
+                   copy, store, hash, flake, eval, build (.drv), --version"
+                .to_string(),
+        });
+    };
+
+    let subcmd = subcmd_os.to_string_lossy().into_owned();
+    let rest = &args[idx + 1..];
+
+    match subcmd.as_str() {
+        "version" => Ok(NixCompatDispatch::Version),
+        "develop" => Ok(NixCompatDispatch::Develop { args: rest.to_vec() }),
+        "print-dev-env" => Ok(nix_action_to_dispatch(translate_nix_print_dev_env(rest)?)),
+        "shell" => Ok(nix_action_to_dispatch(translate_nix_adhoc_shell(rest)?)),
+        "run" => Ok(nix_action_to_dispatch(translate_nix_adhoc_run(rest)?)),
+        "copy" => translate_nix_copy_args(rest),
+        "store" => translate_nix_store_subcmd_dispatch(rest, global_store.as_ref()),
+        "hash" => Ok(NixCompatDispatch::Hash { args: rest.to_vec() }),
+        "flake" => Ok(NixCompatDispatch::Flake { args: rest.to_vec() }),
+        "eval" => Ok(NixCompatDispatch::Eval { args: rest.to_vec() }),
+        "build" => translate_nix_build_args(rest),
+        other => Ok(NixCompatDispatch::PassthroughError {
+            subcommand: other.to_string(),
+            hint: nix_unsupported_subcommand_hint(other),
+        }),
+    }
+}
+
+fn translate_nix_copy_args(args: &[OsString]) -> Result<NixCompatDispatch, RunError> {
+    let mut from: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut no_check_sigs = false;
+    let mut paths: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    let mut positional_only = false;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if positional_only {
+            paths.push(arg.into_owned());
+            idx += 1;
+            continue;
+        }
+        match arg.as_ref() {
+            "--" => {
+                positional_only = true;
+                idx += 1;
+            }
+            "--from" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`nix copy --from` requires a store URL".into()))?;
+                from = Some(val.to_string_lossy().into_owned());
+                idx += 2;
+            }
+            "--to" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`nix copy --to` requires a store URL".into()))?;
+                to = Some(val.to_string_lossy().into_owned());
+                idx += 2;
+            }
+            "--no-check-sigs" => {
+                no_check_sigs = true;
+                idx += 1;
+            }
+            "--extra-experimental-features" | "--experimental-features" | "--eval-store" => {
+                idx += 2;
+            }
+            "--option" => {
+                idx += 3;
+            }
+            "--substitute-on-destination"
+            | "-s"
+            | "--derivation"
+            | "--no-recursive"
+            | "--refresh"
+            | "--offline"
+            | "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "--impure"
+            | "--no-warn-dirty" => {
+                idx += 1;
+            }
+            _ if arg.starts_with("--from=") => {
+                if let Some(val) = arg.strip_prefix("--from=") {
+                    from = Some(val.to_string());
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--to=") => {
+                if let Some(val) = arg.strip_prefix("--to=") {
+                    to = Some(val.to_string());
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                idx += 1;
+            }
+            _ => {
+                paths.push(arg.into_owned());
+                idx += 1;
+            }
+        }
+    }
+
+    Ok(NixCompatDispatch::Copy {
+        from,
+        to,
+        no_check_sigs,
+        paths,
+    })
+}
+
+fn translate_nix_store_subcmd_dispatch(
+    args: &[OsString],
+    global_store: Option<&OsString>,
+) -> Result<NixCompatDispatch, RunError> {
+    let mut forwarded = Vec::with_capacity(args.len() + 2);
+    let mut subcmd: Option<String> = None;
+    let mut sub_args: Vec<OsString> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if subcmd.is_none() {
+            match arg.as_ref() {
+                "--store" => {
+                    if idx + 1 < args.len() {
+                        forwarded.push(args[idx].clone());
+                        forwarded.push(args[idx + 1].clone());
+                        idx += 2;
+                        continue;
+                    }
+                }
+                _ if arg.starts_with("--store=") => {
+                    forwarded.push(args[idx].clone());
+                    idx += 1;
+                    continue;
+                }
+                "--extra-experimental-features" | "--experimental-features" => {
+                    idx += 2;
+                    continue;
+                }
+                "--option" => {
+                    idx += 3;
+                    continue;
+                }
+                "--quiet" | "-q" | "--verbose" | "-v" | "--offline" | "--refresh" => {
+                    idx += 1;
+                    continue;
+                }
+                _ if !arg.starts_with('-') => {
+                    subcmd = Some(arg.into_owned());
+                    idx += 1;
+                    continue;
+                }
+                _ => {
+                    forwarded.push(args[idx].clone());
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+        sub_args.push(args[idx].clone());
+        idx += 1;
+    }
+
+    let Some(subcmd) = subcmd else {
+        return Ok(NixCompatDispatch::PassthroughError {
+            subcommand: "store".to_string(),
+            hint: "usage: nix store <ping|ls|path-info|prefetch-file|verify|sign|gc> [args...]".to_string(),
+        });
+    };
+
+    let mut full_direct = Vec::new();
+    if let Some(store_url) = global_store
+        && !args.iter().any(|a| {
+            let s = a.to_string_lossy();
+            s == "--store" || s.starts_with("--store=")
+        })
+    {
+        full_direct.push(OsString::from("--store"));
+        full_direct.push(store_url.clone());
+    }
+    full_direct.extend(forwarded);
+
+    match subcmd.as_str() {
+        "verify" | "sign" | "gc" => {
+            full_direct.extend(sub_args);
+            Ok(NixCompatDispatch::StorePassthrough {
+                subcommand: subcmd,
+                args: full_direct,
+            })
+        }
+        "ping" | "ls" | "path-info" | "prefetch-file" => {
+            full_direct.push(OsString::from(subcmd));
+            full_direct.extend(sub_args);
+            Ok(NixCompatDispatch::StoreDirect { args: full_direct })
+        }
+        other => Ok(NixCompatDispatch::PassthroughError {
+            subcommand: format!("store {other}"),
+            hint: format!(
+                "unsupported `nix store {other}`; supported: ping, ls, path-info, prefetch-file, verify, sign, gc (or use `mantle store`)"
+            ),
+        }),
+    }
+}
+
+fn translate_nix_build_args(args: &[OsString]) -> Result<NixCompatDispatch, RunError> {
+    let mut drv_paths = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "-o" | "--out-link" | "--profile" | "--extra-experimental-features" | "--experimental-features"
+            | "--store" | "--eval-store" | "-j" | "--max-jobs" | "--cores" => {
+                idx += 2;
+                continue;
+            }
+            "--option" => {
+                idx += 3;
+                continue;
+            }
+            _ if arg.starts_with('-') => {
+                idx += 1;
+                continue;
+            }
+            _ => {
+                let base = arg.split('^').next().unwrap_or(arg.as_ref());
+                if base.ends_with(".drv") {
+                    drv_paths.push(base.to_string());
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    if !drv_paths.is_empty() {
+        Ok(NixCompatDispatch::BuildDrv {
+            drv_paths,
+            args: args.to_vec(),
+        })
+    } else {
+        Ok(NixCompatDispatch::PassthroughError {
+            subcommand: "build".to_string(),
+            hint: nix_unsupported_subcommand_hint("build"),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Nix `nix hash` Executor (`file`, `path`, `convert`, `to-*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NixHashEncoding {
+    Sri,
+    Nix32,
+    Base16,
+    Base64,
+}
+
+impl NixHashEncoding {
+    fn parse(raw: &str) -> Result<Self, RunError> {
+        match raw {
+            "sri" => Ok(Self::Sri),
+            "nix32" | "base32" => Ok(Self::Nix32),
+            "base16" | "hex" => Ok(Self::Base16),
+            "base64" => Ok(Self::Base64),
+            other => Err(RunError::Internal(format!(
+                "unsupported hash encoding '{other}'; expected sri, nix32, base32, base16, or base64"
+            ))),
+        }
+    }
+
+    fn format_hash(self, hash: &NixHash) -> String {
+        match self {
+            Self::Sri => hash.to_sri_string(),
+            Self::Nix32 => nixbase32::encode(hash.digest_as_bytes()),
+            Self::Base16 => HEXLOWER.encode(hash.digest_as_bytes()),
+            Self::Base64 => BASE64.encode(hash.digest_as_bytes()),
+        }
+    }
+}
+
+/// Execute `nix hash <file|path|convert|to-sri|to-base32|to-base16|to-base64> ...` in pure Rust.
+pub fn cmd_compat_nix_hash(args: &[OsString]) -> Result<i32, RunError> {
+    let out = render_nix_hash(args)?;
+    print!("{out}");
+    Ok(0)
+}
+
+/// Pure-Rust implementation of `nix hash` returning rendered output lines.
+pub fn render_nix_hash(args: &[OsString]) -> Result<String, RunError> {
+    let Some(first) = args.first() else {
+        return Err(RunError::Internal(
+            "usage: nix hash <file|path|convert|to-sri|to-base32|to-base16> [options] <args...>".into(),
+        ));
+    };
+    let subcmd = first.to_string_lossy();
+    let rest = &args[1..];
+
+    match subcmd.as_ref() {
+        "file" => render_nix_hash_file_or_path(rest, false),
+        "path" => render_nix_hash_file_or_path(rest, true),
+        "convert" => render_nix_hash_convert(rest, None),
+        "to-sri" => render_nix_hash_convert(rest, Some(NixHashEncoding::Sri)),
+        "to-base32" | "to-nix32" => render_nix_hash_convert(rest, Some(NixHashEncoding::Nix32)),
+        "to-base16" => render_nix_hash_convert(rest, Some(NixHashEncoding::Base16)),
+        "to-base64" => render_nix_hash_convert(rest, Some(NixHashEncoding::Base64)),
+        other => Err(RunError::Internal(format!(
+            "unsupported `nix hash {other}` subcommand; expected file, path, convert, to-sri, to-base32, or to-base16"
+        ))),
+    }
+}
+
+fn render_nix_hash_file_or_path(args: &[OsString], is_nar_path: bool) -> Result<String, RunError> {
+    let mut algo = HashAlgo::Sha256;
+    let mut encoding = NixHashEncoding::Sri;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    let mut idx = 0usize;
+    let mut positional_only = false;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if positional_only {
+            paths.push(PathBuf::from(&args[idx]));
+            idx += 1;
+            continue;
+        }
+        match arg.as_ref() {
+            "--" => {
+                positional_only = true;
+                idx += 1;
+            }
+            "--sri" => {
+                encoding = NixHashEncoding::Sri;
+                idx += 1;
+            }
+            "--base32" | "--nix32" => {
+                encoding = NixHashEncoding::Nix32;
+                idx += 1;
+            }
+            "--base16" => {
+                encoding = NixHashEncoding::Base16;
+                idx += 1;
+            }
+            "--base64" => {
+                encoding = NixHashEncoding::Base64;
+                idx += 1;
+            }
+            "--type" | "--hash-algo" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal(format!("`{arg}` requires a hash algorithm")))?
+                    .to_string_lossy();
+                algo = parse_hash_algorithm(&raw).map_err(|e| RunError::Internal(e.to_string()))?;
+                idx += 2;
+            }
+            "--format" | "--to" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal(format!("`{arg}` requires an encoding")))?
+                    .to_string_lossy();
+                encoding = NixHashEncoding::parse(&raw)?;
+                idx += 2;
+            }
+            "--flat" | "--nar" => {
+                idx += 1;
+            }
+            _ if arg.starts_with("--type=") => {
+                if let Some(raw) = arg.strip_prefix("--type=") {
+                    algo = parse_hash_algorithm(raw).map_err(|e| RunError::Internal(e.to_string()))?;
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--hash-algo=") => {
+                if let Some(raw) = arg.strip_prefix("--hash-algo=") {
+                    algo = parse_hash_algorithm(raw).map_err(|e| RunError::Internal(e.to_string()))?;
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--format=") => {
+                if let Some(raw) = arg.strip_prefix("--format=") {
+                    encoding = NixHashEncoding::parse(raw)?;
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(RunError::Internal(format!(
+                    "unsupported flag '{arg}' for `nix hash {}`",
+                    if is_nar_path { "path" } else { "file" }
+                )));
+            }
+            _ => {
+                paths.push(PathBuf::from(&args[idx]));
+                idx += 1;
+            }
+        }
+    }
+
+    if paths.is_empty() {
+        return Err(RunError::Internal(format!(
+            "usage: nix hash {} [--sri|--base32|--base16] [--type sha256|sha512|blake3] <path...>",
+            if is_nar_path { "path" } else { "file" }
+        )));
+    }
+
+    let mut out = String::new();
+    for path in &paths {
+        let hash = if is_nar_path {
+            observe_path_absolutized(path, algo)?.digest
+        } else {
+            hash_regular_file_streaming(path, algo)?
+        };
+        let _ = writeln!(out, "{}", encoding.format_hash(&hash));
+    }
+    Ok(out)
+}
+
+fn render_nix_hash_convert(
+    args: &[OsString],
+    forced_to: Option<NixHashEncoding>,
+) -> Result<String, RunError> {
+    let mut algo_override: Option<HashAlgo> = None;
+    let mut from_enc: Option<NixHashEncoding> = None;
+    let mut to_enc = forced_to.unwrap_or(NixHashEncoding::Sri);
+    let mut inputs: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    let mut positional_only = false;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if positional_only {
+            inputs.push(arg.into_owned());
+            idx += 1;
+            continue;
+        }
+        match arg.as_ref() {
+            "--" => {
+                positional_only = true;
+                idx += 1;
+            }
+            "--hash-algo" | "--type" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal(format!("`{arg}` requires a hash algorithm")))?
+                    .to_string_lossy();
+                algo_override = Some(parse_hash_algorithm(&raw).map_err(|e| RunError::Internal(e.to_string()))?);
+                idx += 2;
+            }
+            "--from" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`--from` requires an encoding".into()))?
+                    .to_string_lossy();
+                from_enc = Some(NixHashEncoding::parse(&raw)?);
+                idx += 2;
+            }
+            "--to" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`--to` requires an encoding".into()))?
+                    .to_string_lossy();
+                to_enc = NixHashEncoding::parse(&raw)?;
+                idx += 2;
+            }
+            _ if arg.starts_with("--hash-algo=") => {
+                if let Some(raw) = arg.strip_prefix("--hash-algo=") {
+                    algo_override = Some(parse_hash_algorithm(raw).map_err(|e| RunError::Internal(e.to_string()))?);
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--type=") => {
+                if let Some(raw) = arg.strip_prefix("--type=") {
+                    algo_override = Some(parse_hash_algorithm(raw).map_err(|e| RunError::Internal(e.to_string()))?);
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--from=") => {
+                if let Some(raw) = arg.strip_prefix("--from=") {
+                    from_enc = Some(NixHashEncoding::parse(raw)?);
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--to=") => {
+                if let Some(raw) = arg.strip_prefix("--to=") {
+                    to_enc = NixHashEncoding::parse(raw)?;
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(RunError::Internal(format!("unsupported flag '{arg}' for `nix hash convert`")));
+            }
+            _ => {
+                inputs.push(arg.into_owned());
+                idx += 1;
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(RunError::Internal(
+            "usage: nix hash convert [--hash-algo ALGO] [--from FMT] [--to FMT] <hash...>".into(),
+        ));
+    }
+
+    let mut out = String::new();
+    for raw in &inputs {
+        let parsed = parse_flexible_nix_hash(raw.trim(), algo_override, from_enc)?;
+        let _ = writeln!(out, "{}", to_enc.format_hash(&parsed));
+    }
+    Ok(out)
+}
+
+fn parse_flexible_nix_hash(
+    raw: &str,
+    algo_override: Option<HashAlgo>,
+    from_enc: Option<NixHashEncoding>,
+) -> Result<NixHash, RunError> {
+    if raw.is_empty() {
+        return Err(RunError::Internal("hash string must not be empty".into()));
+    }
+
+    // 1. Explicit or auto-detected SRI (`<algo>-<base64>`).
+    if from_enc == Some(NixHashEncoding::Sri) || (from_enc.is_none() && raw.contains('-')) {
+        if let Ok(parsed) = NixHash::from_sri(raw) {
+            if let Some(want) = algo_override
+                && want != parsed.algo()
+            {
+                return Err(RunError::Internal(format!(
+                    "conflicting hash algorithm: requested '{want}', input has '{}'",
+                    parsed.algo()
+                )));
+            }
+            return Ok(parsed);
+        }
+        if from_enc == Some(NixHashEncoding::Sri) {
+            return Err(RunError::Internal(format!("invalid SRI hash '{raw}'")));
+        }
+    }
+
+    // 2. Colon-prefixed `<algo>:<digest>` (including `blake3:`).
+    let (inline_algo, digest_part) = if let Some((prefix, rest)) = raw.split_once(':') {
+        let parsed_algo = parse_hash_algorithm(prefix).map_err(|e| RunError::Internal(e.to_string()))?;
+        if let Some(want) = algo_override
+            && want != parsed_algo
+        {
+            return Err(RunError::Internal(format!(
+                "conflicting hash algorithm: requested '{want}', input has '{parsed_algo}'"
+            )));
+        }
+        (Some(parsed_algo), rest)
+    } else {
+        (None, raw)
+    };
+
+    let algo = inline_algo.or(algo_override);
+    let bytes = decode_hash_digest_bytes(digest_part, algo, from_enc)?;
+    let resolved_algo = match algo {
+        Some(a) => a,
+        None => match bytes.len() {
+            16 => HashAlgo::Md5,
+            20 => HashAlgo::Sha1,
+            32 => HashAlgo::Sha256,
+            64 => HashAlgo::Sha512,
+            other => {
+                return Err(RunError::Internal(format!(
+                    "cannot infer hash algorithm from {other}-byte digest; pass `--hash-algo`"
+                )));
+            }
+        },
+    };
+    NixHash::from_algo_and_digest(resolved_algo, &bytes)
+        .map_err(|err| RunError::Internal(format!("invalid digest for {resolved_algo}: {err}")))
+}
+
+fn decode_hash_digest_bytes(
+    digest: &str,
+    algo: Option<HashAlgo>,
+    from_enc: Option<NixHashEncoding>,
+) -> Result<Vec<u8>, RunError> {
+    if let Some(enc) = from_enc {
+        return match enc {
+            NixHashEncoding::Base16 => HEXLOWER
+                .decode(digest.to_ascii_lowercase().as_bytes())
+                .map_err(|e| RunError::Internal(format!("invalid base16 hash '{digest}': {e}"))),
+            NixHashEncoding::Nix32 => nixbase32::decode(digest.as_bytes())
+                .map_err(|e| RunError::Internal(format!("invalid nixbase32 hash '{digest}': {e}"))),
+            NixHashEncoding::Base64 => decode_permissive_base64(digest)
+                .map_err(|e| RunError::Internal(format!("invalid base64 hash '{digest}': {e}"))),
+            NixHashEncoding::Sri => Err(RunError::Internal(format!("invalid SRI hash '{digest}'"))),
+        };
+    }
+
+    if let Some(a) = algo {
+        let len = digest.len();
+        if len == HEXLOWER.encode_len(a.digest_length()) {
+            return HEXLOWER
+                .decode(digest.to_ascii_lowercase().as_bytes())
+                .map_err(|e| RunError::Internal(format!("invalid base16 hash '{digest}': {e}")));
+        }
+        if len == nixbase32::encode_len(a.digest_length()) {
+            return nixbase32::decode(digest.as_bytes())
+                .map_err(|e| RunError::Internal(format!("invalid nixbase32 hash '{digest}': {e}")));
+        }
+        if len == BASE64.encode_len(a.digest_length()) || len == BASE64_NOPAD.encode_len(a.digest_length()) {
+            return decode_permissive_base64(digest)
+                .map_err(|e| RunError::Internal(format!("invalid base64 hash '{digest}': {e}")));
+        }
+        return Err(RunError::Internal(format!(
+            "digest '{digest}' length {len} does not match any supported encoding for {a}"
+        )));
+    }
+
+    // Auto-detect bare digest encoding by length & alphabet (hex -> nixbase32 -> base64).
+    let lower = digest.to_ascii_lowercase();
+    if matches!(lower.len(), 32 | 40 | 64 | 128)
+        && lower.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(bytes) = HEXLOWER.decode(lower.as_bytes())
+    {
+        return Ok(bytes);
+    }
+    if matches!(digest.len(), 26 | 32 | 52 | 103)
+        && let Ok(bytes) = nixbase32::decode(digest.as_bytes())
+    {
+        return Ok(bytes);
+    }
+    if let Ok(bytes) = decode_permissive_base64(digest)
+        && matches!(bytes.len(), 16 | 20 | 32 | 64)
+    {
+        return Ok(bytes);
+    }
+
+    Err(RunError::Internal(format!(
+        "unable to decode hash '{digest}'; specify `--from` and `--hash-algo`"
+    )))
+}
+
+fn decode_permissive_base64(digest: &str) -> Result<Vec<u8>, data_encoding::DecodeError> {
+    let trimmed = digest.trim_end_matches('=');
+    BASE64_NOPAD.decode(trimmed.as_bytes())
+}
+
+fn observe_path_absolutized(
+    path: &Path,
+    algo: HashAlgo,
+) -> Result<crunch_nar::FilesystemNarObservation, RunError> {
+    let abs = absolutize_without_deref(path)?;
+    observe_path(&abs, FilesystemNarRequest::new(algo, CaseHackPolicy::native(), MAX_COMPAT_NAR_BYTES))
+        .map_err(|err| RunError::Internal(format!("observing NAR for '{}': {err}", path.display())))
+}
+
+fn absolutize_without_deref(path: &Path) -> Result<PathBuf, RunError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
+        Ok(cwd.join(path))
+    }
+}
+
+fn hash_regular_file_streaming(path: &Path, algo: HashAlgo) -> Result<NixHash, RunError> {
+    let mut file = fs::File::open(path)
+        .map_err(|err| RunError::Internal(format!("opening '{}' for hashing: {err}", path.display())))?;
+    let mut buf = [0u8; 64 * 1024];
+    match algo {
+        HashAlgo::Sha256 => {
+            let mut hasher = Sha256::new();
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(NixHash::Sha256(hasher.finalize().into()))
+        }
+        HashAlgo::Sha512 => {
+            let mut hasher = Sha512::new();
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(NixHash::Sha512(Box::new(hasher.finalize().into())))
+        }
+        HashAlgo::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(NixHash::Blake3(*hasher.finalize().as_bytes()))
+        }
+        HashAlgo::Md5 | HashAlgo::Sha1 => {
+            let meta = file
+                .metadata()
+                .map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+            if meta.len() > MAX_PREFETCH_BYTES {
+                return Err(RunError::Internal(format!(
+                    "'{}' exceeds {MAX_PREFETCH_BYTES}-byte limit for {algo} hashing",
+                    path.display()
+                )));
+            }
+            let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+            file.read_to_end(&mut data)
+                .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+            Ok(digest_bytes(&data, algo))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Nix `nix flake` Executor (`metadata`, `show`)
+// ---------------------------------------------------------------------------
+
+/// Execute `nix flake <metadata|show> [--json] [path]` completely offline without `nix`.
+pub fn cmd_compat_nix_flake(args: &[OsString], cwd: &Path) -> Result<i32, RunError> {
+    let Some(first) = args.first() else {
+        return Err(RunError::Internal(
+            "usage: nix flake <metadata|show> [--json] [path]".into(),
+        ));
+    };
+    let subcmd = first.to_string_lossy();
+    let rest = &args[1..];
+
+    let mut json = false;
+    let mut target_arg: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let arg = rest[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            "--no-write-lock-file"
+            | "--no-update-lock-file"
+            | "--offline"
+            | "--refresh"
+            | "--impure"
+            | "--no-warn-dirty"
+            | "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "--all-systems"
+            | "--legacy" => {
+                idx += 1;
+            }
+            "--extra-experimental-features" | "--experimental-features" | "--store" => {
+                idx += 2;
+            }
+            "--option" => {
+                idx += 3;
+            }
+            _ if arg.starts_with('-') => {
+                idx += 1;
+            }
+            _ => {
+                if target_arg.is_none() {
+                    target_arg = Some(arg.into_owned());
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    let target_dir = resolve_flake_target_dir(target_arg.as_deref(), cwd)?;
+    let out = match subcmd.as_ref() {
+        "metadata" => render_nix_flake_metadata(&target_dir, json)?,
+        "show" => render_nix_flake_show(&target_dir, json)?,
+        other => {
+            return Err(RunError::Internal(format!(
+                "unsupported `nix flake {other}` in mantle zero-Nix compat mode; \
+                 supported: metadata, show (or use `mantle develop --from-flake-lock`)"
+            )));
+        }
+    };
+    print!("{out}");
+    Ok(0)
+}
+
+fn resolve_flake_target_dir(raw: Option<&str>, cwd: &Path) -> Result<PathBuf, RunError> {
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(cwd.to_path_buf());
+    };
+    let without_frag = spec.split('#').next().unwrap_or(spec);
+    let cleaned = without_frag
+        .strip_prefix("path:")
+        .or_else(|| without_frag.strip_prefix("git+file://"))
+        .or_else(|| without_frag.strip_prefix("file://"))
+        .unwrap_or(without_frag);
+    let candidate = Path::new(cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    if !resolved.is_dir() {
+        return Err(RunError::Internal(format!(
+            "flake target directory '{}' does not exist (remote flake URLs require local checkout or `MANTLE_REMOTE_EVAL_HOST`)",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+/// Render Nix-compatible `nix flake metadata [--json]` output offline from `<dir>/flake.lock` (v7).
+pub fn render_nix_flake_metadata(dir: &Path, json: bool) -> Result<String, RunError> {
+    let lock_path = dir.join("flake.lock");
+    if !lock_path.is_file() {
+        return Err(RunError::Internal(format!(
+            "no flake.lock found in '{}' for `nix flake metadata`",
+            dir.display()
+        )));
+    }
+
+    let lock_text = read_bounded_text(&lock_path, MAX_DEVENV_NIX_BYTES)?;
+    let lock_val: serde_json::Value = serde_json::from_str(&lock_text)
+        .map_err(|err| RunError::Internal(format!("parsing '{}': {err}", lock_path.display())))?;
+
+    let version = lock_val.get("version").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if version != 7 {
+        return Err(RunError::Internal(format!(
+            "unsupported flake.lock version {version} in '{}' (expected version 7)",
+            lock_path.display()
+        )));
+    }
+    let root_name = lock_val
+        .get("root")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RunError::Internal("flake.lock missing string 'root' field".into()))?;
+    let nodes = lock_val
+        .get("nodes")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| RunError::Internal("flake.lock missing object 'nodes' field".into()))?;
+
+    let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let path_str = canonical_dir.to_string_lossy().into_owned();
+    let url_str = format!("path:{path_str}");
+    let description = extract_flake_nix_description(&canonical_dir);
+    let last_modified = dir_mtime_unix_secs(&lock_path);
+
+    if json {
+        let mut obj = serde_json::Map::new();
+        if let Some(desc) = description {
+            obj.insert("description".to_string(), serde_json::Value::String(desc));
+        }
+        obj.insert("lastModified".to_string(), serde_json::json!(last_modified));
+        obj.insert("locks".to_string(), lock_val);
+        obj.insert(
+            "original".to_string(),
+            serde_json::json!({ "path": path_str, "type": "path" }),
+        );
+        obj.insert("originalUrl".to_string(), serde_json::Value::String(url_str.clone()));
+        obj.insert("path".to_string(), serde_json::Value::String(path_str.clone()));
+        obj.insert(
+            "resolved".to_string(),
+            serde_json::json!({ "path": path_str, "type": "path" }),
+        );
+        obj.insert("resolvedUrl".to_string(), serde_json::Value::String(url_str.clone()));
+        obj.insert("url".to_string(), serde_json::Value::String(url_str));
+
+        let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+            .map_err(|err| RunError::Internal(format!("serializing flake metadata JSON: {err}")))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Resolved URL:  {url_str}");
+    let _ = writeln!(out, "Locked URL:    {url_str}");
+    if let Some(desc) = description {
+        let _ = writeln!(out, "Description:   {desc}");
+    }
+    let _ = writeln!(out, "Path:          {path_str}");
+    let _ = writeln!(out, "Last modified: {last_modified}");
+    let _ = writeln!(out, "Inputs:");
+
+    let mut visited = BTreeSet::new();
+    visited.insert(root_name.to_string());
+    render_flake_lock_input_tree(&mut out, nodes, root_name, "", &mut visited, 0);
+    Ok(out)
+}
+
+fn render_flake_lock_input_tree(
+    out: &mut String,
+    nodes: &serde_json::Map<String, serde_json::Value>,
+    node_key: &str,
+    prefix: &str,
+    visited: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth >= MAX_NIX_NESTING_DEPTH {
+        return;
+    }
+    let Some(inputs_obj) = nodes
+        .get(node_key)
+        .and_then(|n| n.get("inputs"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+
+    let entries: Vec<(&String, &serde_json::Value)> = inputs_obj.iter().collect();
+    let count = entries.len();
+    for (idx, (input_name, target_val)) in entries.into_iter().enumerate() {
+        let is_last = idx + 1 == count;
+        let branch = if is_last { "└───" } else { "├───" };
+        let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+
+        if let Some(follows) = target_val.as_array() {
+            let path: Vec<&str> = follows.iter().filter_map(serde_json::Value::as_str).collect();
+            let _ = writeln!(out, "{prefix}{branch}{input_name} follows input '{}'", path.join("/"));
+            continue;
+        }
+
+        let Some(target_node_name) = target_val.as_str() else {
+            continue;
+        };
+        let Some(target_node) = nodes.get(target_node_name) else {
+            let _ = writeln!(out, "{prefix}{branch}{input_name}: {target_node_name}");
+            continue;
+        };
+
+        let summary = format_flake_locked_node_summary(target_node);
+        let _ = writeln!(out, "{prefix}{branch}{input_name}: {summary}");
+
+        if visited.insert(target_node_name.to_string()) {
+            render_flake_lock_input_tree(out, nodes, target_node_name, &child_prefix, visited, depth + 1);
+            visited.remove(target_node_name);
+        }
+    }
+}
+
+fn format_flake_locked_node_summary(node: &serde_json::Value) -> String {
+    let Some(locked) = node.get("locked").and_then(serde_json::Value::as_object) else {
+        return "(unlocked)".to_string();
+    };
+    let kind = locked.get("type").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+    let base = match kind {
+        "github" | "gitlab" | "sourcehut" => {
+            let owner = locked.get("owner").and_then(serde_json::Value::as_str).unwrap_or("");
+            let repo = locked.get("repo").and_then(serde_json::Value::as_str).unwrap_or("");
+            let rev = locked.get("rev").and_then(serde_json::Value::as_str).unwrap_or("");
+            if rev.is_empty() {
+                format!("{kind}:{owner}/{repo}")
+            } else {
+                format!("{kind}:{owner}/{repo}/{rev}")
+            }
+        }
+        "git" => {
+            let url = locked.get("url").and_then(serde_json::Value::as_str).unwrap_or("");
+            let rev = locked.get("rev").and_then(serde_json::Value::as_str).unwrap_or("");
+            if rev.is_empty() {
+                format!("git+{url}")
+            } else {
+                format!("git+{url}?rev={rev}")
+            }
+        }
+        "path" => {
+            let p = locked.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+            format!("path:{p}")
+        }
+        "tarball" => locked
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tarball")
+            .to_string(),
+        other => other.to_string(),
+    };
+
+    let mut meta = Vec::new();
+    if let Some(nar_hash) = locked.get("narHash").and_then(serde_json::Value::as_str) {
+        meta.push(format!("narHash={nar_hash}"));
+    }
+    if let Some(last_mod) = locked.get("lastModified").and_then(serde_json::Value::as_i64) {
+        meta.push(format!("lastModified={last_mod}"));
+    }
+    if meta.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", meta.join(", "))
+    }
+}
+
+fn extract_flake_nix_description(dir: &Path) -> Option<String> {
+    let flake_nix = dir.join("flake.nix");
+    if !flake_nix.is_file() {
+        return None;
+    }
+    let text = read_bounded_text(&flake_nix, MAX_DEVENV_NIX_BYTES).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("description") {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let mut parser = NixAttrParser::new(after_eq);
+                if let Ok(Some(desc)) = parser.try_parse_string() {
+                    return Some(desc);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn dir_mtime_unix_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Zero-Nix fallback `nix flake show [--json]` inspecting local `flake.lock` and cached Mantle locks.
+pub fn render_nix_flake_show(dir: &Path, json: bool) -> Result<String, RunError> {
+    let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let path_str = canonical_dir.to_string_lossy().into_owned();
+    let system = current_compat_host_system();
+
+    let mut dev_shells = serde_json::Map::new();
+    let mantle_lock = canonical_dir.join(DEVENV_LOCK_REL_PATH);
+    if mantle_lock.is_file()
+        && let Ok(text) = read_bounded_text(&mantle_lock, MAX_DEVENV_NIX_BYTES)
+        && let Ok(lock) = serde_json::from_str::<FlakeDevShellLock>(&text)
+    {
+        let mut sys_map = serde_json::Map::new();
+        sys_map.insert(
+            lock.name.clone(),
+            serde_json::json!({
+                "name": lock.name,
+                "type": "derivation",
+            }),
+        );
+        dev_shells.insert(lock.system, serde_json::Value::Object(sys_map));
+    } else if canonical_dir.join("flake.nix").is_file() {
+        let mut sys_map = serde_json::Map::new();
+        sys_map.insert(
+            "default".to_string(),
+            serde_json::json!({
+                "name": "default",
+                "type": "derivation",
+            }),
+        );
+        dev_shells.insert(system.to_string(), serde_json::Value::Object(sys_map));
+    }
+
+    if json {
+        let doc = serde_json::json!({
+            "devShells": dev_shells,
+            "packages": {},
+        });
+        let rendered = serde_json::to_string_pretty(&doc)
+            .map_err(|err| RunError::Internal(format!("serializing flake show JSON: {err}")))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "path:{path_str}");
+    if dev_shells.is_empty() {
+        let _ = writeln!(out, "└───(no static flake outputs cached; run `mantle develop` or set `MANTLE_REMOTE_EVAL_HOST`)");
+    } else {
+        let _ = writeln!(out, "└───devShells");
+        for (sys, shells) in &dev_shells {
+            let _ = writeln!(out, "    └───{sys}");
+            if let Some(map) = shells.as_object() {
+                for shell_name in map.keys() {
+                    let _ = writeln!(out, "        └───{shell_name}: development environment '{shell_name}'");
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Nix `nix store` Subcommands (`ping`, `ls`, `path-info`, `prefetch-file`)
+// & `nix-prefetch-url`
+// ---------------------------------------------------------------------------
+
+/// Result of prefetching a URL via `nix store prefetch-file` or `nix-prefetch-url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchResult {
+    pub url: String,
+    pub name: String,
+    pub algo: HashAlgo,
+    pub hash: NixHash,
+    pub size_bytes: u64,
+    pub store_path: String,
+}
+
+/// Execute `nix store <ping|ls|path-info|prefetch-file> ...` directly in pure Rust.
+pub fn cmd_compat_nix_store_subcmd(args: &[OsString]) -> Result<i32, RunError> {
+    let mut store_url: Option<String> = None;
+    let mut subcmd: Option<String> = None;
+    let mut rest: Vec<OsString> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if subcmd.is_none() {
+            match arg.as_ref() {
+                "--store" => {
+                    let val = args
+                        .get(idx + 1)
+                        .ok_or_else(|| RunError::Internal("`--store` requires a URL".into()))?;
+                    store_url = Some(val.to_string_lossy().into_owned());
+                    idx += 2;
+                    continue;
+                }
+                _ if arg.starts_with("--store=") => {
+                    if let Some(val) = arg.strip_prefix("--store=") {
+                        store_url = Some(val.to_string());
+                    }
+                    idx += 1;
+                    continue;
+                }
+                _ if !arg.starts_with('-') => {
+                    subcmd = Some(arg.into_owned());
+                    idx += 1;
+                    continue;
+                }
+                _ => {
+                    rest.push(args[idx].clone());
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+        rest.push(args[idx].clone());
+        idx += 1;
+    }
+
+    let Some(subcmd) = subcmd else {
+        return Err(RunError::Internal(
+            "usage: nix store <ping|ls|path-info|prefetch-file> [options]".into(),
+        ));
+    };
+
+    let out = match subcmd.as_str() {
+        "ping" => {
+            let mut json = false;
+            let mut ping_store = store_url;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].to_string_lossy();
+                match a.as_ref() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--store" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| RunError::Internal("`nix store ping --store` requires a URL".into()))?;
+                        ping_store = Some(val.to_string_lossy().into_owned());
+                        i += 2;
+                    }
+                    _ if a.starts_with("--store=") => {
+                        if let Some(val) = a.strip_prefix("--store=") {
+                            ping_store = Some(val.to_string());
+                        }
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            render_nix_store_ping(ping_store.as_deref(), json)?
+        }
+        "ls" => render_nix_store_ls(&rest)?,
+        "path-info" => render_nix_store_path_info(&rest)?,
+        "prefetch-file" => render_nix_store_prefetch_file(&rest)?,
+        other => {
+            return Err(RunError::Internal(format!(
+                "unsupported direct `nix store {other}`; expected ping, ls, path-info, or prefetch-file"
+            )));
+        }
+    };
+
+    print!("{out}");
+    Ok(0)
+}
+
+/// Render `nix store ping [--store <URL>] [--json]` output.
+pub fn render_nix_store_ping(store_url: Option<&str>, json: bool) -> Result<String, RunError> {
+    let effective = store_url.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(url) = effective
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        let parsed = Url::parse(url)
+            .map_err(|err| RunError::Internal(format!("invalid --store URL '{url}': {err}")))?;
+        let base = parsed.as_str().trim_end_matches('/');
+        let cache_info_url = format!("{base}/nix-cache-info");
+        let agent = build_compat_http_agent();
+        let response = agent
+            .get(&cache_info_url)
+            .header("user-agent", "mantle-compat/0.1")
+            .call()
+            .map_err(|err| RunError::Internal(format!("fetching '{cache_info_url}': {err}")))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(RunError::Internal(format!(
+                "store ping '{cache_info_url}' returned HTTP {status}"
+            )));
+        }
+        let mut body = Vec::new();
+        response
+            .into_body()
+            .with_config()
+            .limit(MAX_HTTP_CACHE_INFO_BYTES + 1)
+            .reader()
+            .read_to_end(&mut body)
+            .map_err(|err| RunError::Internal(format!("reading '{cache_info_url}': {err}")))?;
+        if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_HTTP_CACHE_INFO_BYTES {
+            return Err(RunError::Internal(format!(
+                "nix-cache-info response from '{cache_info_url}' exceeded {MAX_HTTP_CACHE_INFO_BYTES} bytes"
+            )));
+        }
+        let text = String::from_utf8(body)
+            .map_err(|err| RunError::Internal(format!("nix-cache-info from '{cache_info_url}' is not UTF-8: {err}")))?;
+
+        let mut store_dir = "/nix/store".to_string();
+        let mut want_mass_query = false;
+        let mut priority: Option<i64> = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "StoreDir" => store_dir = val.to_string(),
+                    "WantMassQuery" => want_mass_query = val == "1" || val.eq_ignore_ascii_case("true"),
+                    "Priority" => priority = val.parse::<i64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+
+        if json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("url".to_string(), serde_json::Value::String(base.to_string()));
+            obj.insert("storeDir".to_string(), serde_json::Value::String(store_dir));
+            obj.insert("trusted".to_string(), serde_json::Value::Bool(true));
+            obj.insert("wantMassQuery".to_string(), serde_json::Value::Bool(want_mass_query));
+            if let Some(p) = priority {
+                obj.insert("priority".to_string(), serde_json::json!(p));
+            }
+            let rendered = serde_json::to_string(&serde_json::Value::Object(obj))
+                .map_err(|err| RunError::Internal(format!("serializing store ping JSON: {err}")))?;
+            return Ok(format!("{rendered}\n"));
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "Store URL: {base}");
+        let _ = writeln!(out, "StoreDir: {store_dir}");
+        let _ = writeln!(out, "WantMassQuery: {}", if want_mass_query { 1 } else { 0 });
+        if let Some(p) = priority {
+            let _ = writeln!(out, "Priority: {p}");
+        }
+        return Ok(out);
+    }
+
+    // Local store health check.
+    let (display_url, local_dir) = match effective {
+        Some(url) if url.starts_with("file://") => {
+            let p = PathBuf::from(url.trim_start_matches("file://"));
+            (url.to_string(), p)
+        }
+        Some(url) if url.starts_with('/') => (format!("local?root={url}"), PathBuf::from(url)),
+        Some(other) => (other.to_string(), default_local_store_dir()),
+        None => ("local".to_string(), default_local_store_dir()),
+    };
+
+    if !local_dir.exists() && local_dir != Path::new("/nix/store") {
+        return Err(RunError::Internal(format!(
+            "local store directory '{}' does not exist",
+            local_dir.display()
+        )));
+    }
+
+    if json {
+        let doc = serde_json::json!({
+            "url": display_url,
+            "trusted": true,
+            "version": NIX_COMPAT_VERSION,
+        });
+        let rendered = serde_json::to_string(&doc)
+            .map_err(|err| RunError::Internal(format!("serializing local store ping JSON: {err}")))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    Ok(format!("Store URL: {display_url}\nVersion: {NIX_COMPAT_VERSION}\nTrusted: 1\n"))
+}
+
+fn default_local_store_dir() -> PathBuf {
+    if Path::new("/nix/store").is_dir() {
+        PathBuf::from("/nix/store")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".local").join("state").join("crunch")
+    } else {
+        PathBuf::from("/nix/store")
+    }
+}
+
+/// Render `nix store ls [--long|-l] [--recursive|-R] [--json] <store-path>` output.
+pub fn render_nix_store_ls(args: &[OsString]) -> Result<String, RunError> {
+    let mut long = false;
+    let mut recursive = false;
+    let mut json = false;
+    let mut target: Option<PathBuf> = None;
+
+    for arg in args {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--long" | "-l" => long = true,
+            "--recursive" | "-R" => recursive = true,
+            "--json" => json = true,
+            "-lR" | "-Rl" => {
+                long = true;
+                recursive = true;
+            }
+            _ if s.starts_with('-') => {
+                return Err(RunError::Internal(format!("unsupported flag '{s}' for `nix store ls`")));
+            }
+            _ => {
+                if target.is_none() {
+                    target = Some(PathBuf::from(arg));
+                }
+            }
+        }
+    }
+
+    let Some(path) = target else {
+        return Err(RunError::Internal(
+            "usage: nix store ls [--long|-l] [--recursive|-R] [--json] <path>".into(),
+        ));
+    };
+
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
+
+    if json {
+        let node = build_local_ls_json(&path, recursive, 0)?;
+        let rendered = serde_json::to_string_pretty(&node)
+            .map_err(|err| RunError::Internal(format!("serializing `nix store ls --json`: {err}")))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    if meta.is_dir() {
+        render_local_ls_dir(&mut out, &path, "", long, recursive, 0)?;
+    } else {
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        render_local_ls_entry(&mut out, &path, &label, &meta, long)?;
+    }
+    Ok(out)
+}
+
+fn build_local_ls_json(path: &Path, recursive: bool, depth: usize) -> Result<serde_json::Value, RunError> {
+    if depth > MAX_COMPAT_NAR_DEPTH {
+        return Err(RunError::Internal("directory recursion depth limit exceeded".into()));
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(path)
+            .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", path.display())))?;
+        Ok(serde_json::json!({
+            "type": "symlink",
+            "target": target.to_string_lossy(),
+        }))
+    } else if ft.is_file() {
+        let executable = is_executable_metadata(&meta);
+        let mut map = serde_json::Map::new();
+        map.insert("type".to_string(), serde_json::Value::String("regular".to_string()));
+        map.insert("size".to_string(), serde_json::json!(meta.len()));
+        if executable {
+            map.insert("executable".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(serde_json::Value::Object(map))
+    } else if ft.is_dir() {
+        let mut entries = serde_json::Map::new();
+        if depth == 0 || recursive {
+            let mut children = read_sorted_dir_entries(path)?;
+            for (name, child_path) in children.drain(..) {
+                let child_val = if recursive {
+                    build_local_ls_json(&child_path, true, depth + 1)?
+                } else {
+                    let cmeta = fs::symlink_metadata(&child_path)
+                        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", child_path.display())))?;
+                    if cmeta.file_type().is_dir() {
+                        serde_json::json!({ "type": "directory" })
+                    } else {
+                        build_local_ls_json(&child_path, false, depth + 1)?
+                    }
+                };
+                entries.insert(name, child_val);
+            }
+        }
+        Ok(serde_json::json!({
+            "type": "directory",
+            "entries": entries,
+        }))
+    } else {
+        Err(RunError::Internal(format!(
+            "unsupported file type at '{}'",
+            path.display()
+        )))
+    }
+}
+
+fn render_local_ls_dir(
+    out: &mut String,
+    dir: &Path,
+    rel_prefix: &str,
+    long: bool,
+    recursive: bool,
+    depth: usize,
+) -> Result<(), RunError> {
+    if depth > MAX_COMPAT_NAR_DEPTH {
+        return Err(RunError::Internal("directory recursion depth limit exceeded".into()));
+    }
+    for (name, child_path) in read_sorted_dir_entries(dir)? {
+        let meta = fs::symlink_metadata(&child_path)
+            .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", child_path.display())))?;
+        let display_name = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        render_local_ls_entry(out, &child_path, &display_name, &meta, long)?;
+        if recursive && meta.file_type().is_dir() {
+            render_local_ls_dir(out, &child_path, &display_name, long, true, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn render_local_ls_entry(
+    out: &mut String,
+    path: &Path,
+    display_name: &str,
+    meta: &fs::Metadata,
+    long: bool,
+) -> Result<(), RunError> {
+    if !long {
+        let _ = writeln!(out, "{display_name}");
+        return Ok(());
+    }
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        let _ = writeln!(out, "dr-xr-xr-x {:>12} {display_name}", 0);
+    } else if ft.is_symlink() {
+        let target = fs::read_link(path)
+            .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", path.display())))?;
+        let _ = writeln!(out, "lrwxrwxrwx {:>12} {display_name} -> {}", 0, target.display());
+    } else {
+        let mode = if is_executable_metadata(meta) {
+            "-r-xr-xr-x"
+        } else {
+            "-r--r--r--"
+        };
+        let _ = writeln!(out, "{mode} {:>12} {display_name}", meta.len());
+    }
+    Ok(())
+}
+
+fn read_sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, RunError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)
+        .map_err(|err| RunError::Internal(format!("reading directory '{}': {err}", dir.display())))?
+    {
+        let entry = entry.map_err(|err| RunError::Internal(format!("iterating '{}': {err}", dir.display())))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn is_executable_metadata(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o111) != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_metadata(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Structured Nix-compatible path-info record emitted by `nix store path-info --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NixStorePathInfoRecord {
+    pub path: String,
+    pub nar_hash: String,
+    pub nar_size: u64,
+    pub references: Vec<String>,
+    pub signatures: Vec<String>,
+    pub valid: bool,
+}
+
+/// Render `nix store path-info [--json] [--sigs] [-r|--recursive] [-S|--closure-size] <paths...>`.
+pub fn render_nix_store_path_info(args: &[OsString]) -> Result<String, RunError> {
+    let mut json = false;
+    let mut sigs = false;
+    let mut recursive = false;
+    let mut show_size = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for arg in args {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--json" => json = true,
+            "--sigs" => sigs = true,
+            "-r" | "--recursive" => recursive = true,
+            "-S" | "--closure-size" | "-s" | "--size" => show_size = true,
+            _ if s.starts_with('-') => {
+                return Err(RunError::Internal(format!(
+                    "unsupported flag '{s}' for `nix store path-info`"
+                )));
+            }
+            _ => paths.push(PathBuf::from(arg)),
+        }
+    }
+
+    if paths.is_empty() {
+        return Err(RunError::Internal(
+            "usage: nix store path-info [--json] [--sigs] [-r|--recursive] <paths...>".into(),
+        ));
+    }
+
+    let expanded_paths: Vec<PathBuf> = if recursive {
+        compute_store_requisites(&paths)?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        paths
+    };
+
+    let mut records: BTreeMap<String, NixStorePathInfoRecord> = BTreeMap::new();
+    for path in &expanded_paths {
+        let key = path.to_string_lossy().into_owned();
+        if !path.exists() && fs::symlink_metadata(path).is_err() {
+            return Err(RunError::Internal(format!("store path '{}' does not exist", path.display())));
+        }
+        let obs = observe_path_absolutized(path, HashAlgo::Sha256)?;
+        let refs = scan_local_store_references(path)?;
+        records.insert(
+            key.clone(),
+            NixStorePathInfoRecord {
+                path: key,
+                nar_hash: obs.digest.to_sri_string(),
+                nar_size: obs.nar_size,
+                references: refs,
+                signatures: Vec::new(),
+                valid: true,
+            },
+        );
+    }
+
+    if json {
+        let rendered = serde_json::to_string_pretty(&records)
+            .map_err(|err| RunError::Internal(format!("serializing `nix store path-info --json`: {err}")))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    for rec in records.values() {
+        if sigs || show_size {
+            let _ = writeln!(out, "{}\t{}\t{}", rec.path, rec.nar_hash, rec.nar_size);
+        } else {
+            let _ = writeln!(out, "{}", rec.path);
+        }
+    }
+    Ok(out)
+}
+
+fn render_nix_store_prefetch_file(args: &[OsString]) -> Result<String, RunError> {
+    let mut json = false;
+    let mut name: Option<String> = None;
+    let mut algo = HashAlgo::Sha256;
+    let mut expected_hash: Option<String> = None;
+    let mut url: Option<String> = None;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            "--name" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`--name` requires a filename".into()))?;
+                name = Some(val.to_string_lossy().into_owned());
+                idx += 2;
+            }
+            "--hash-type" | "--type" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal(format!("`{arg}` requires a hash algorithm")))?
+                    .to_string_lossy();
+                algo = parse_hash_algorithm(&val).map_err(|e| RunError::Internal(e.to_string()))?;
+                idx += 2;
+            }
+            "--expected-hash" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`--expected-hash` requires a hash".into()))?;
+                expected_hash = Some(val.to_string_lossy().into_owned());
+                idx += 2;
+            }
+            "--executable" | "--unpack" => {
+                idx += 1;
+            }
+            _ if arg.starts_with("--name=") => {
+                name = arg.strip_prefix("--name=").map(str::to_string);
+                idx += 1;
+            }
+            _ if arg.starts_with("--hash-type=") => {
+                if let Some(val) = arg.strip_prefix("--hash-type=") {
+                    algo = parse_hash_algorithm(val).map_err(|e| RunError::Internal(e.to_string()))?;
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with("--expected-hash=") => {
+                expected_hash = arg.strip_prefix("--expected-hash=").map(str::to_string);
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(RunError::Internal(format!(
+                    "unsupported flag '{arg}' for `nix store prefetch-file`"
+                )));
+            }
+            _ => {
+                if url.is_none() {
+                    url = Some(arg.into_owned());
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    let Some(url) = url else {
+        return Err(RunError::Internal(
+            "usage: nix store prefetch-file [--json] [--name <NAME>] <url>".into(),
+        ));
+    };
+
+    let result = prefetch_url_artifact(&url, name.as_deref(), algo, expected_hash.as_deref())?;
+    if json {
+        let doc = serde_json::json!({
+            "hash": result.hash.to_sri_string(),
+            "storePath": result.store_path,
+        });
+        let rendered = serde_json::to_string_pretty(&doc)
+            .map_err(|err| RunError::Internal(format!("serializing prefetch-file JSON: {err}")))?;
+        Ok(format!("{rendered}\n"))
+    } else {
+        Ok(format!(
+            "Downloaded '{}' to '{}' (hash '{}').\n",
+            result.url,
+            result.store_path,
+            result.hash.to_sri_string()
+        ))
+    }
+}
+
+/// Execute classic `nix-prefetch-url [--print-path] [--name <NAME>] [--type <algo>] <url> [expected-hash]`.
+pub fn cmd_compat_nix_prefetch_url(args: &[OsString]) -> Result<i32, RunError> {
+    let out = render_nix_prefetch_url(args)?;
+    print!("{out}");
+    Ok(0)
+}
+
+/// Pure-Rust implementation of `nix-prefetch-url` returning exact stdout text.
+pub fn render_nix_prefetch_url(args: &[OsString]) -> Result<String, RunError> {
+    let mut print_path = false;
+    let mut name: Option<String> = None;
+    let mut algo = HashAlgo::Sha256;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--version" | "-V" => {
+                return Ok("nix-prefetch-url (Mantle zero-Nix compat) 2.36.0\n".to_string());
+            }
+            "--print-path" => {
+                print_path = true;
+                idx += 1;
+            }
+            "--name" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`--name` requires a filename".into()))?;
+                name = Some(val.to_string_lossy().into_owned());
+                idx += 2;
+            }
+            "--type" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`--type` requires a hash algorithm".into()))?
+                    .to_string_lossy();
+                algo = parse_hash_algorithm(&val).map_err(|e| RunError::Internal(e.to_string()))?;
+                idx += 2;
+            }
+            "--unpack" | "--executable" => {
+                idx += 1;
+            }
+            _ if arg.starts_with("--name=") => {
+                name = arg.strip_prefix("--name=").map(str::to_string);
+                idx += 1;
+            }
+            _ if arg.starts_with("--type=") => {
+                if let Some(val) = arg.strip_prefix("--type=") {
+                    algo = parse_hash_algorithm(val).map_err(|e| RunError::Internal(e.to_string()))?;
+                }
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(RunError::Internal(format!(
+                    "unsupported flag '{arg}' for `nix-prefetch-url`"
+                )));
+            }
+            _ => {
+                positionals.push(arg.into_owned());
+                idx += 1;
+            }
+        }
+    }
+
+    let Some(url) = positionals.first() else {
+        return Err(RunError::Internal(
+            "usage: nix-prefetch-url [--print-path] [--name <NAME>] [--type sha256|sha512|blake3] <url> [expected-hash]"
+                .into(),
+        ));
+    };
+    let expected_hash = positionals.get(1).map(String::as_str);
+
+    let result = prefetch_url_artifact(url, name.as_deref(), algo, expected_hash)?;
+    let hash_b32 = nixbase32::encode(result.hash.digest_as_bytes());
+    if print_path {
+        Ok(format!("{hash_b32}\n{}\n", result.store_path))
+    } else {
+        Ok(format!("{hash_b32}\n"))
+    }
+}
+
+/// Download a `http://`, `https://`, or `file://` URL, compute its streaming digest, and derive
+/// its deterministic Nix fixed-output flat store path.
+pub fn prefetch_url_artifact(
+    url: &str,
+    name_override: Option<&str>,
+    algo: HashAlgo,
+    expected_hash: Option<&str>,
+) -> Result<PrefetchResult, RunError> {
+    let derived_name = name_override
+        .map(sanitize_store_path_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| derive_prefetch_name_from_url(url));
+
+    let (hash, size_bytes) = if let Some(file_path_str) = url.strip_prefix("file://") {
+        let p = Path::new(file_path_str);
+        let meta = fs::metadata(p)
+            .map_err(|err| RunError::Internal(format!("stat '{}': {err}", p.display())))?;
+        let hash = hash_regular_file_streaming(p, algo)?;
+        (hash, meta.len())
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        let _parsed = Url::parse(url)
+            .map_err(|err| RunError::Internal(format!("invalid URL '{url}': {err}")))?;
+        let agent = build_compat_http_agent();
+        let response = agent
+            .get(url)
+            .header("user-agent", "mantle-compat/0.1")
+            .call()
+            .map_err(|err| RunError::Internal(format!("fetching '{url}': {err}")))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(RunError::Internal(format!("HTTP {status} fetching '{url}'")));
+        }
+        let mut body = response.into_body();
+        let mut reader = body.with_config().limit(MAX_PREFETCH_BYTES + 1).reader();
+        hash_reader_streaming(&mut reader, algo, MAX_PREFETCH_BYTES)?
+    } else {
+        return Err(RunError::Internal(format!(
+            "unsupported URL scheme in '{url}'; expected http://, https://, or file://"
+        )));
+    };
+
+    if let Some(exp_str) = expected_hash {
+        let exp = parse_flexible_nix_hash(exp_str.trim(), Some(algo), None)?;
+        if exp != hash {
+            return Err(RunError::Internal(format!(
+                "hash mismatch for '{url}': expected {}, got {}",
+                exp.to_sri_string(),
+                hash.to_sri_string()
+            )));
+        }
+    }
+
+    let store_path = compute_nix_flat_fixed_output_store_path(&derived_name, &hash);
+    Ok(PrefetchResult {
+        url: url.to_string(),
+        name: derived_name,
+        algo,
+        hash,
+        size_bytes,
+        store_path,
+    })
+}
+
+fn hash_reader_streaming<R: Read>(
+    reader: &mut R,
+    algo: HashAlgo,
+    max_bytes: u64,
+) -> Result<(NixHash, u64), RunError> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    match algo {
+        HashAlgo::Sha256 => {
+            let mut hasher = Sha256::new();
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading response stream: {err}")))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err(RunError::Internal(format!(
+                        "download exceeded {max_bytes}-byte limit"
+                    )));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok((NixHash::Sha256(hasher.finalize().into()), total))
+        }
+        HashAlgo::Sha512 => {
+            let mut hasher = Sha512::new();
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading response stream: {err}")))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err(RunError::Internal(format!(
+                        "download exceeded {max_bytes}-byte limit"
+                    )));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok((NixHash::Sha512(Box::new(hasher.finalize().into())), total))
+        }
+        HashAlgo::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading response stream: {err}")))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err(RunError::Internal(format!(
+                        "download exceeded {max_bytes}-byte limit"
+                    )));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok((NixHash::Blake3(*hasher.finalize().as_bytes()), total))
+        }
+        HashAlgo::Md5 | HashAlgo::Sha1 => {
+            let mut data = Vec::new();
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| RunError::Internal(format!("reading response stream: {err}")))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err(RunError::Internal(format!(
+                        "download exceeded {max_bytes}-byte limit"
+                    )));
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            Ok((digest_bytes(&data, algo), total))
+        }
+    }
+}
+
+fn compute_nix_flat_fixed_output_store_path(name: &str, hash: &NixHash) -> String {
+    let inner_preimage = format!("fixed:out:{}:", hash.to_nix_lowerhex_string());
+    let inner_digest = Sha256::digest(inner_preimage.as_bytes());
+    let inner_hex = HEXLOWER.encode(inner_digest.as_slice());
+    let outer_preimage = format!("output:out:sha256:{inner_hex}:/nix/store:{name}");
+    let outer_digest = Sha256::digest(outer_preimage.as_bytes());
+    let mut compressed = [0u8; 20];
+    for (i, &byte) in outer_digest.iter().enumerate() {
+        compressed[i % 20] ^= byte;
+    }
+    let store_hash = nixbase32::encode(&compressed);
+    format!("/nix/store/{store_hash}-{name}")
+}
+
+fn derive_prefetch_name_from_url(url: &str) -> String {
+    let path_part = url.split(['?', '#']).next().unwrap_or(url);
+    let candidate = path_part.rsplit('/').next().unwrap_or("source");
+    let sanitized = sanitize_store_path_name(candidate);
+    if sanitized.is_empty() {
+        "source".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn sanitize_store_path_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '_' | '?' | '=') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned.trim_start_matches('.').to_string()
+}
+
+fn build_compat_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS)))
+        .timeout_global(Some(Duration::from_secs(HTTP_GLOBAL_TIMEOUT_SECS)))
+        .http_status_as_error(false)
+        .max_redirects(5)
+        .build()
+        .new_agent()
+}
+
+fn current_compat_host_system() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-linux",
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        _ => "x86_64-linux",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Nix `nix eval` Executor (Pure-Rust Evaluator + Optional SSH Fallback)
+// ---------------------------------------------------------------------------
+
+/// Execute `nix eval [--expr <expr>] [--raw|--json] ...` in pure Rust, with optional SSH
+/// forwarding when `MANTLE_REMOTE_EVAL_HOST` is set for complex Nix expressions.
+pub fn cmd_compat_nix_eval(args: &[OsString]) -> Result<i32, RunError> {
+    let mut expr: Option<String> = None;
+    let mut raw = false;
+    let mut json = false;
+    let mut installables: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--expr" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| RunError::Internal("`nix eval --expr` requires an expression".into()))?;
+                expr = Some(val.to_string_lossy().into_owned());
+                idx += 2;
+            }
+            "--raw" => {
+                raw = true;
+                idx += 1;
+            }
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            "--impure"
+            | "--no-warn-dirty"
+            | "--offline"
+            | "--refresh"
+            | "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "--read-only" => {
+                idx += 1;
+            }
+            "--extra-experimental-features" | "--experimental-features" | "--store" | "--apply" => {
+                idx += 2;
+            }
+            "--option" => {
+                idx += 3;
+            }
+            _ if arg.starts_with("--expr=") => {
+                expr = arg.strip_prefix("--expr=").map(str::to_string);
+                idx += 1;
+            }
+            _ if arg.starts_with('-') => {
+                idx += 1;
+            }
+            _ => {
+                installables.push(arg.into_owned());
+                idx += 1;
+            }
+        }
+    }
+
+    if let Some(expr_src) = expr.as_deref()
+        && installables.is_empty()
+    {
+        match render_nix_eval_expr(expr_src, raw, json) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                return Ok(0);
+            }
+            Err(local_err) => {
+                if let Some(exit_code) = try_remote_nix_eval(args)? {
+                    return Ok(exit_code);
+                }
+                return Err(RunError::Internal(format!(
+                    "{local_err}; for full Nix evaluation use `mantle eval` or set `MANTLE_REMOTE_EVAL_HOST`"
+                )));
+            }
+        }
+    }
+
+    if let Some(exit_code) = try_remote_nix_eval(args)? {
+        return Ok(exit_code);
+    }
+
+    Err(RunError::Internal(
+        "complex `nix eval` installables require `mantle eval` or `MANTLE_REMOTE_EVAL_HOST` \
+         (pure-Rust `nix eval --expr <expr> [--raw|--json]` is supported offline)"
+            .into(),
+    ))
+}
+
+fn try_remote_nix_eval(args: &[OsString]) -> Result<Option<i32>, RunError> {
+    let Ok(host) = std::env::var("MANTLE_REMOTE_EVAL_HOST") else {
+        return Ok(None);
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return Ok(None);
+    }
+    validate_remote_eval_host(host)?;
+
+    let mut remote_cmd = String::from("nix eval");
+    for arg in args {
+        remote_cmd.push(' ');
+        remote_cmd.push_str(&shell_quote(&arg.to_string_lossy()));
+    }
+
+    let status = Command::new("ssh")
+        .arg("--")
+        .arg(host)
+        .arg(&remote_cmd)
+        .status()
+        .map_err(|err| RunError::Internal(format!("forwarding `nix eval` to '{host}': {err}")))?;
+    Ok(Some(status.code().unwrap_or(1)))
+}
+
+fn validate_remote_eval_host(host: &str) -> Result<(), RunError> {
+    if host.is_empty() || host.len() > MAX_REMOTE_HOST_BYTES {
+        return Err(RunError::Internal(format!(
+            "invalid MANTLE_REMOTE_EVAL_HOST length (must be 1..={MAX_REMOTE_HOST_BYTES})"
+        )));
+    }
+    if host.starts_with('-')
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'\0' | b';' | b'`' | b'$' | b'|' | b'&'))
+    {
+        return Err(RunError::Internal(format!(
+            "invalid MANTLE_REMOTE_EVAL_HOST '{host}': contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Evaluate a Nix expression string in pure Rust and render as Nix, `--raw`, or `--json`.
+pub fn render_nix_eval_expr(expr: &str, raw: bool, json: bool) -> Result<String, RunError> {
+    if expr.len() > MAX_EVAL_EXPR_BYTES {
+        return Err(RunError::Eval(format!(
+            "nix eval expression length {} exceeds limit of {MAX_EVAL_EXPR_BYTES} bytes",
+            expr.len()
+        )));
+    }
+    let env = BTreeMap::new();
+    let mut parser = NixEvalParser::new(expr);
+    let val = parser.eval_full(&env)?;
+
+    if raw && json {
+        return Err(RunError::Eval("`--raw` and `--json` are mutually exclusive".into()));
+    }
+    if raw {
+        return match val {
+            NixEvalValue::Str(s) => Ok(s),
+            other => Err(RunError::Eval(format!(
+                "cannot coerce {} to a string for `nix eval --raw`",
+                other.type_name()
+            ))),
+        };
+    }
+    if json {
+        let jv = val.to_json_value()?;
+        let s = serde_json::to_string(&jv)
+            .map_err(|err| RunError::Eval(format!("serializing `nix eval --json`: {err}")))?;
+        return Ok(format!("{s}\n"));
+    }
+    Ok(format!("{}\n", val.format_nix()))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum NixEvalValue {
+    Int(i64),
+    Bool(bool),
+    Null,
+    Str(String),
+    List(Vec<NixEvalValue>),
+    Attrs(BTreeMap<String, NixEvalValue>),
+    Builtin {
+        name: &'static str,
+        arity: usize,
+        applied: Vec<NixEvalValue>,
+    },
+}
+
+impl NixEvalValue {
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "int",
+            Self::Bool(_) => "bool",
+            Self::Null => "null",
+            Self::Str(_) => "string",
+            Self::List(_) => "list",
+            Self::Attrs(_) => "set",
+            Self::Builtin { .. } => "lambda",
+        }
+    }
+
+    fn from_json_value(val: serde_json::Value) -> Result<Self, RunError> {
+        match val {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Bool(b) => Ok(Self::Bool(b)),
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .map(Self::Int)
+                .ok_or_else(|| RunError::Eval(format!("non-integer JSON number '{n}' not supported"))),
+            serde_json::Value::String(s) => Ok(Self::Str(s)),
+            serde_json::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::from_json_value(item)?);
+                }
+                Ok(Self::List(out))
+            }
+            serde_json::Value::Object(map) => {
+                let mut attrs = BTreeMap::new();
+                for (k, v) in map {
+                    attrs.insert(k, Self::from_json_value(v)?);
+                }
+                Ok(Self::Attrs(attrs))
+            }
+        }
+    }
+
+    fn to_json_value(&self) -> Result<serde_json::Value, RunError> {
+        match self {
+            Self::Int(n) => Ok(serde_json::json!(n)),
+            Self::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+            Self::Null => Ok(serde_json::Value::Null),
+            Self::Str(s) => Ok(serde_json::Value::String(s.clone())),
+            Self::List(items) => {
+                let mut arr = Vec::with_capacity(items.len());
+                for item in items {
+                    arr.push(item.to_json_value()?);
+                }
+                Ok(serde_json::Value::Array(arr))
+            }
+            Self::Attrs(map) => {
+                let mut obj = serde_json::Map::new();
+                for (k, v) in map {
+                    obj.insert(k.clone(), v.to_json_value()?);
+                }
+                Ok(serde_json::Value::Object(obj))
+            }
+            Self::Builtin { name, .. } => Err(RunError::Eval(format!(
+                "cannot serialize builtin function '{name}' to JSON"
+            ))),
+        }
+    }
+
+    fn coerce_to_string(&self) -> Result<String, RunError> {
+        match self {
+            Self::Str(s) => Ok(s.clone()),
+            Self::Int(n) => Ok(n.to_string()),
+            Self::Bool(true) => Ok("1".to_string()),
+            Self::Bool(false) | Self::Null => Ok(String::new()),
+            Self::List(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(item.coerce_to_string()?);
+                }
+                Ok(parts.join(" "))
+            }
+            Self::Attrs(_) | Self::Builtin { .. } => Err(RunError::Eval(format!(
+                "cannot coerce {} to string",
+                self.type_name()
+            ))),
+        }
+    }
+
+    fn format_nix(&self) -> String {
+        match self {
+            Self::Int(n) => n.to_string(),
+            Self::Bool(true) => "true".to_string(),
+            Self::Bool(false) => "false".to_string(),
+            Self::Null => "null".to_string(),
+            Self::Str(s) => format_nix_quoted_string(s),
+            Self::List(items) => {
+                if items.is_empty() {
+                    "[ ]".to_string()
+                } else {
+                    let inner: Vec<String> = items.iter().map(Self::format_nix).collect();
+                    format!("[ {} ]", inner.join(" "))
+                }
+            }
+            Self::Attrs(map) => {
+                if map.is_empty() {
+                    "{ }".to_string()
+                } else {
+                    let mut parts = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        let key = if is_plain_nix_ident(k) {
+                            k.clone()
+                        } else {
+                            format_nix_quoted_string(k)
+                        };
+                        parts.push(format!("{key} = {};", v.format_nix()));
+                    }
+                    format!("{{ {} }}", parts.join(" "))
+                }
+            }
+            Self::Builtin { name, .. } => format!("<PRIMOP {name}>"),
+        }
+    }
+}
+
+fn format_nix_quoted_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_plain_nix_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_') && bytes.all(is_nix_ident_continue)
+}
+
+fn builtin_attrset() -> NixEvalValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "currentSystem".to_string(),
+        NixEvalValue::Str(current_compat_host_system().to_string()),
+    );
+    map.insert("nixVersion".to_string(), NixEvalValue::Str("2.36.0".to_string()));
+    map.insert("langVersion".to_string(), NixEvalValue::Int(6));
+    map.insert("storeDir".to_string(), NixEvalValue::Str("/nix/store".to_string()));
+
+    for &(name, arity) in &[
+        ("hashString", 2usize),
+        ("fromJSON", 1),
+        ("toJSON", 1),
+        ("toString", 1),
+        ("stringLength", 1),
+        ("length", 1),
+        ("head", 1),
+        ("tail", 1),
+        ("attrNames", 1),
+        ("hasAttr", 2),
+        ("getAttr", 2),
+        ("concatStringsSep", 2),
+        ("typeOf", 1),
+        ("isString", 1),
+        ("isInt", 1),
+        ("isBool", 1),
+        ("isList", 1),
+        ("isAttrs", 1),
+        ("isNull", 1),
+        ("getEnv", 1),
+        ("pathExists", 1),
+        ("readFile", 1),
+    ] {
+        map.insert(
+            name.to_string(),
+            NixEvalValue::Builtin {
+                name,
+                arity,
+                applied: Vec::new(),
+            },
+        );
+    }
+
+    NixEvalValue::Attrs(map)
+}
+
+fn apply_builtin_arg(
+    name: &'static str,
+    arity: usize,
+    mut applied: Vec<NixEvalValue>,
+    arg: NixEvalValue,
+) -> Result<NixEvalValue, RunError> {
+    applied.push(arg);
+    if applied.len() < arity {
+        return Ok(NixEvalValue::Builtin { name, arity, applied });
+    }
+    eval_builtin_call(name, applied)
+}
+
+fn eval_builtin_call(name: &'static str, args: Vec<NixEvalValue>) -> Result<NixEvalValue, RunError> {
+    match name {
+        "hashString" => {
+            let algo_str = expect_eval_str(&args[0], "builtins.hashString algo")?;
+            let input = expect_eval_str(&args[1], "builtins.hashString input")?;
+            let algo = parse_hash_algorithm(algo_str).map_err(|e| RunError::Eval(e.to_string()))?;
+            let digest = digest_bytes(input.as_bytes(), algo);
+            Ok(NixEvalValue::Str(HEXLOWER.encode(digest.digest_as_bytes())))
+        }
+        "fromJSON" => {
+            let raw = expect_eval_str(&args[0], "builtins.fromJSON")?;
+            let parsed: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|err| RunError::Eval(format!("builtins.fromJSON: {err}")))?;
+            NixEvalValue::from_json_value(parsed)
+        }
+        "toJSON" => {
+            let jv = args[0].to_json_value()?;
+            let s = serde_json::to_string(&jv)
+                .map_err(|err| RunError::Eval(format!("builtins.toJSON: {err}")))?;
+            Ok(NixEvalValue::Str(s))
+        }
+        "toString" => Ok(NixEvalValue::Str(args[0].coerce_to_string()?)),
+        "stringLength" => {
+            let s = expect_eval_str(&args[0], "builtins.stringLength")?;
+            let len = i64::try_from(s.len()).map_err(|_| RunError::Eval("string length overflow".into()))?;
+            Ok(NixEvalValue::Int(len))
+        }
+        "length" => match &args[0] {
+            NixEvalValue::List(items) => {
+                let len = i64::try_from(items.len()).map_err(|_| RunError::Eval("list length overflow".into()))?;
+                Ok(NixEvalValue::Int(len))
+            }
+            other => Err(RunError::Eval(format!(
+                "builtins.length expects a list, got {}",
+                other.type_name()
+            ))),
+        },
+        "head" => match &args[0] {
+            NixEvalValue::List(items) => items
+                .first()
+                .cloned()
+                .ok_or_else(|| RunError::Eval("builtins.head called on empty list".into())),
+            other => Err(RunError::Eval(format!(
+                "builtins.head expects a list, got {}",
+                other.type_name()
+            ))),
+        },
+        "tail" => match &args[0] {
+            NixEvalValue::List(items) => {
+                if items.is_empty() {
+                    Err(RunError::Eval("builtins.tail called on empty list".into()))
+                } else {
+                    Ok(NixEvalValue::List(items[1..].to_vec()))
+                }
+            }
+            other => Err(RunError::Eval(format!(
+                "builtins.tail expects a list, got {}",
+                other.type_name()
+            ))),
+        },
+        "attrNames" => match &args[0] {
+            NixEvalValue::Attrs(map) => Ok(NixEvalValue::List(
+                map.keys().cloned().map(NixEvalValue::Str).collect(),
+            )),
+            other => Err(RunError::Eval(format!(
+                "builtins.attrNames expects an attrset, got {}",
+                other.type_name()
+            ))),
+        },
+        "hasAttr" => {
+            let key = expect_eval_str(&args[0], "builtins.hasAttr")?;
+            match &args[1] {
+                NixEvalValue::Attrs(map) => Ok(NixEvalValue::Bool(map.contains_key(key))),
+                other => Err(RunError::Eval(format!(
+                    "builtins.hasAttr expects an attrset, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
+        "getAttr" => {
+            let key = expect_eval_str(&args[0], "builtins.getAttr")?;
+            match &args[1] {
+                NixEvalValue::Attrs(map) => map
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| RunError::Eval(format!("attribute '{key}' missing"))),
+                other => Err(RunError::Eval(format!(
+                    "builtins.getAttr expects an attrset, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
+        "concatStringsSep" => {
+            let sep = expect_eval_str(&args[0], "builtins.concatStringsSep sep")?;
+            match &args[1] {
+                NixEvalValue::List(items) => {
+                    let mut parts = Vec::with_capacity(items.len());
+                    for item in items {
+                        parts.push(item.coerce_to_string()?);
+                    }
+                    Ok(NixEvalValue::Str(parts.join(sep)))
+                }
+                other => Err(RunError::Eval(format!(
+                    "builtins.concatStringsSep expects a list, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
+        "typeOf" => Ok(NixEvalValue::Str(args[0].type_name().to_string())),
+        "isString" => Ok(NixEvalValue::Bool(matches!(args[0], NixEvalValue::Str(_)))),
+        "isInt" => Ok(NixEvalValue::Bool(matches!(args[0], NixEvalValue::Int(_)))),
+        "isBool" => Ok(NixEvalValue::Bool(matches!(args[0], NixEvalValue::Bool(_)))),
+        "isList" => Ok(NixEvalValue::Bool(matches!(args[0], NixEvalValue::List(_)))),
+        "isAttrs" => Ok(NixEvalValue::Bool(matches!(args[0], NixEvalValue::Attrs(_)))),
+        "isNull" => Ok(NixEvalValue::Bool(matches!(args[0], NixEvalValue::Null))),
+        "getEnv" => {
+            let key = expect_eval_str(&args[0], "builtins.getEnv")?;
+            Ok(NixEvalValue::Str(std::env::var(key).unwrap_or_default()))
+        }
+        "pathExists" => {
+            let p = expect_eval_str(&args[0], "builtins.pathExists")?;
+            Ok(NixEvalValue::Bool(Path::new(p).exists()))
+        }
+        "readFile" => {
+            let p = expect_eval_str(&args[0], "builtins.readFile")?;
+            let content = read_bounded_text(Path::new(p), MAX_DEVENV_NIX_BYTES)?;
+            Ok(NixEvalValue::Str(content))
+        }
+        other => Err(RunError::Eval(format!("unsupported builtin '{other}'"))),
+    }
+}
+
+fn expect_eval_str<'a>(val: &'a NixEvalValue, ctx: &str) -> Result<&'a str, RunError> {
+    match val {
+        NixEvalValue::Str(s) => Ok(s.as_str()),
+        other => Err(RunError::Eval(format!(
+            "{ctx} expects a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+struct NixEvalParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NixEvalParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn eval_full(&mut self, env: &BTreeMap<String, NixEvalValue>) -> Result<NixEvalValue, RunError> {
+        let val = self.eval_expr(env, 0)?;
+        self.skip_ws();
+        if self.pos < self.bytes.len() {
+            let rem = &self.src[self.pos..self.bytes.len().min(self.pos + 32)];
+            return Err(RunError::Eval(format!("unexpected trailing tokens in nix eval: '{rem}'")));
+        }
+        Ok(val)
+    }
+
+    fn eval_expr(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err(RunError::Eval("nix eval recursion depth exceeded".into()));
+        }
+        self.skip_ws();
+        if self.consume_kw("let") {
+            return self.eval_let(env, depth + 1);
+        }
+        if self.consume_kw("if") {
+            return self.eval_if(env, depth + 1);
+        }
+        self.eval_or(env, depth + 1)
+    }
+
+    fn eval_let(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut local = env.clone();
+        loop {
+            self.skip_ws();
+            if self.consume_kw("in") {
+                return self.eval_expr(&local, depth + 1);
+            }
+            let ident = self
+                .parse_ident()
+                .ok_or_else(|| RunError::Eval("expected binding name or `in` inside `let`".into()))?;
+            self.skip_ws();
+            if self.peek() != Some(b'=') {
+                return Err(RunError::Eval(format!("expected '=' after `let` binding '{ident}'")));
+            }
+            self.pos += 1;
+            let val = self.eval_expr(&local, depth + 1)?;
+            self.skip_ws();
+            if self.peek() != Some(b';') {
+                return Err(RunError::Eval(format!("expected ';' after `let` binding '{ident}'")));
+            }
+            self.pos += 1;
+            local.insert(ident, val);
+        }
+    }
+
+    fn eval_if(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let cond = self.eval_expr(env, depth + 1)?;
+        let cond_bool = match cond {
+            NixEvalValue::Bool(b) => b,
+            other => {
+                return Err(RunError::Eval(format!(
+                    "`if` condition must be bool, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        self.skip_ws();
+        if !self.consume_kw("then") {
+            return Err(RunError::Eval("expected `then` in `if` expression".into()));
+        }
+        let then_val = self.eval_expr(env, depth + 1)?;
+        self.skip_ws();
+        if !self.consume_kw("else") {
+            return Err(RunError::Eval("expected `else` in `if` expression".into()));
+        }
+        let else_val = self.eval_expr(env, depth + 1)?;
+        Ok(if cond_bool { then_val } else { else_val })
+    }
+
+    fn eval_or(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_and(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.consume_str("||") {
+                let right = self.eval_and(env, depth + 1)?;
+                match (left, right) {
+                    (NixEvalValue::Bool(a), NixEvalValue::Bool(b)) => left = NixEvalValue::Bool(a || b),
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot apply `||` to {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn eval_and(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_eq(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.consume_str("&&") {
+                let right = self.eval_eq(env, depth + 1)?;
+                match (left, right) {
+                    (NixEvalValue::Bool(a), NixEvalValue::Bool(b)) => left = NixEvalValue::Bool(a && b),
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot apply `&&` to {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn eval_eq(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_cmp(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.consume_str("==") {
+                let right = self.eval_cmp(env, depth + 1)?;
+                left = NixEvalValue::Bool(left == right);
+            } else if self.consume_str("!=") {
+                let right = self.eval_cmp(env, depth + 1)?;
+                left = NixEvalValue::Bool(left != right);
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn eval_cmp(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_update(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            let op = if self.consume_str("<=") {
+                "<="
+            } else if self.consume_str(">=") {
+                ">="
+            } else if self.peek() == Some(b'<') {
+                self.pos += 1;
+                "<"
+            } else if self.peek() == Some(b'>') {
+                self.pos += 1;
+                ">"
+            } else {
+                break;
+            };
+            let right = self.eval_update(env, depth + 1)?;
+            left = match (left, right) {
+                (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Bool(match op {
+                    "<=" => a <= b,
+                    ">=" => a >= b,
+                    "<" => a < b,
+                    _ => a > b,
+                }),
+                (NixEvalValue::Str(a), NixEvalValue::Str(b)) => NixEvalValue::Bool(match op {
+                    "<=" => a <= b,
+                    ">=" => a >= b,
+                    "<" => a < b,
+                    _ => a > b,
+                }),
+                (a, b) => {
+                    return Err(RunError::Eval(format!(
+                        "cannot compare {} and {} with `{op}`",
+                        a.type_name(),
+                        b.type_name()
+                    )));
+                }
+            };
+        }
+        Ok(left)
+    }
+
+    fn eval_update(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_add(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.consume_str("//") {
+                let right = self.eval_add(env, depth + 1)?;
+                match (left, right) {
+                    (NixEvalValue::Attrs(mut a), NixEvalValue::Attrs(b)) => {
+                        a.extend(b);
+                        left = NixEvalValue::Attrs(a);
+                    }
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot apply `//` to {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                }
+            } else if self.consume_str("++") {
+                let right = self.eval_add(env, depth + 1)?;
+                match (left, right) {
+                    (NixEvalValue::List(mut a), NixEvalValue::List(b)) => {
+                        a.extend(b);
+                        left = NixEvalValue::List(a);
+                    }
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot apply `++` to {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn eval_add(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_mul(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'+') && self.peek_at(1) != Some(b'+') {
+                self.pos += 1;
+                let right = self.eval_mul(env, depth + 1)?;
+                left = match (left, right) {
+                    (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Int(
+                        a.checked_add(b)
+                            .ok_or_else(|| RunError::Eval("integer overflow in `+`".into()))?,
+                    ),
+                    (NixEvalValue::Str(mut a), NixEvalValue::Str(b)) => {
+                        a.push_str(&b);
+                        NixEvalValue::Str(a)
+                    }
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot add {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                };
+            } else if self.peek() == Some(b'-') && self.peek_at(1) != Some(b'>') {
+                self.pos += 1;
+                let right = self.eval_mul(env, depth + 1)?;
+                left = match (left, right) {
+                    (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Int(
+                        a.checked_sub(b)
+                            .ok_or_else(|| RunError::Eval("integer overflow in `-`".into()))?,
+                    ),
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot subtract {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn eval_mul(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut left = self.eval_unary(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'*') {
+                self.pos += 1;
+                let right = self.eval_unary(env, depth + 1)?;
+                left = match (left, right) {
+                    (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Int(
+                        a.checked_mul(b)
+                            .ok_or_else(|| RunError::Eval("integer overflow in `*`".into()))?,
+                    ),
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot multiply {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                };
+            } else if self.peek() == Some(b'/') && self.peek_at(1) != Some(b'/') && self.peek_at(1) != Some(b'*') {
+                self.pos += 1;
+                let right = self.eval_unary(env, depth + 1)?;
+                left = match (left, right) {
+                    (NixEvalValue::Int(a), NixEvalValue::Int(b)) => {
+                        if b == 0 {
+                            return Err(RunError::Eval("division by zero".into()));
+                        }
+                        NixEvalValue::Int(
+                            a.checked_div(b)
+                                .ok_or_else(|| RunError::Eval("integer overflow in `/`".into()))?,
+                        )
+                    }
+                    (a, b) => {
+                        return Err(RunError::Eval(format!(
+                            "cannot divide {} and {}",
+                            a.type_name(),
+                            b.type_name()
+                        )));
+                    }
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn eval_unary(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        self.skip_ws();
+        if self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
+            self.pos += 1;
+            let val = self.eval_unary(env, depth + 1)?;
+            return match val {
+                NixEvalValue::Bool(b) => Ok(NixEvalValue::Bool(!b)),
+                other => Err(RunError::Eval(format!(
+                    "cannot apply `!` to {}",
+                    other.type_name()
+                ))),
+            };
+        }
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+            let val = self.eval_unary(env, depth + 1)?;
+            return match val {
+                NixEvalValue::Int(n) => Ok(NixEvalValue::Int(
+                    n.checked_neg()
+                        .ok_or_else(|| RunError::Eval("integer overflow in unary `-`".into()))?,
+                )),
+                other => Err(RunError::Eval(format!(
+                    "cannot negate {}",
+                    other.type_name()
+                ))),
+            };
+        }
+        self.eval_app(env, depth + 1)
+    }
+
+    fn eval_app(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut val = self.eval_select(env, depth + 1)?;
+        while matches!(val, NixEvalValue::Builtin { .. }) {
+            self.skip_ws();
+            if !self.looks_like_atom_start() {
+                break;
+            }
+            let arg = self.eval_select(env, depth + 1)?;
+            val = match val {
+                NixEvalValue::Builtin { name, arity, applied } => apply_builtin_arg(name, arity, applied, arg)?,
+                other => other,
+            };
+        }
+        Ok(val)
+    }
+
+    fn eval_select(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        let mut val = self.eval_atom(env, depth + 1)?;
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                let key = self.parse_attr_segment(env, depth + 1)?;
+                match val {
+                    NixEvalValue::Attrs(ref map) => {
+                        if let Some(found) = map.get(&key).cloned() {
+                            val = found;
+                        } else {
+                            self.skip_ws();
+                            if self.consume_kw("or") {
+                                val = self.eval_select(env, depth + 1)?;
+                            } else {
+                                return Err(RunError::Eval(format!("attribute '{key}' missing")));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(RunError::Eval(format!(
+                            "cannot select attribute '{key}' from {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            } else if self.peek() == Some(b'?') {
+                self.pos += 1;
+                let key = self.parse_attr_segment(env, depth + 1)?;
+                val = match val {
+                    NixEvalValue::Attrs(ref map) => NixEvalValue::Bool(map.contains_key(&key)),
+                    _ => NixEvalValue::Bool(false),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(val)
+    }
+
+    fn eval_atom(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err(RunError::Eval("nix eval recursion depth exceeded".into()));
+        }
+        self.skip_ws();
+        let Some(ch) = self.peek() else {
+            return Err(RunError::Eval("unexpected end of nix expression".into()));
+        };
+        match ch {
+            b'(' => {
+                self.pos += 1;
+                let val = self.eval_expr(env, depth + 1)?;
+                self.skip_ws();
+                if self.peek() != Some(b')') {
+                    return Err(RunError::Eval("expected closing ')' in nix expression".into()));
+                }
+                self.pos += 1;
+                Ok(val)
+            }
+            b'[' => self.eval_list(env, depth + 1),
+            b'{' => self.eval_attrset(env, false, depth + 1),
+            b'"' => Ok(NixEvalValue::Str(self.eval_double_quoted_string(env, depth + 1)?)),
+            b'\'' if self.peek_at(1) == Some(b'\'') => {
+                Ok(NixEvalValue::Str(self.eval_indented_string(env, depth + 1)?))
+            }
+            b'0'..=b'9' => self.parse_int(),
+            _ => {
+                if self.consume_kw("rec") {
+                    self.skip_ws();
+                    if self.peek() == Some(b'{') {
+                        return self.eval_attrset(env, true, depth + 1);
+                    }
+                    return Err(RunError::Eval("expected '{' after `rec`".into()));
+                }
+                if self.consume_kw("true") {
+                    return Ok(NixEvalValue::Bool(true));
+                }
+                if self.consume_kw("false") {
+                    return Ok(NixEvalValue::Bool(false));
+                }
+                if self.consume_kw("null") {
+                    return Ok(NixEvalValue::Null);
+                }
+                if let Some(ident) = self.parse_ident() {
+                    if let Some(val) = env.get(&ident) {
+                        return Ok(val.clone());
+                    }
+                    return match ident.as_str() {
+                        "builtins" => Ok(builtin_attrset()),
+                        "toString" => Ok(NixEvalValue::Builtin {
+                            name: "toString",
+                            arity: 1,
+                            applied: Vec::new(),
+                        }),
+                        "isNull" => Ok(NixEvalValue::Builtin {
+                            name: "isNull",
+                            arity: 1,
+                            applied: Vec::new(),
+                        }),
+                        other => Err(RunError::Eval(format!("undefined variable '{other}'"))),
+                    };
+                }
+                let snippet = &self.src[self.pos..self.bytes.len().min(self.pos + 24)];
+                Err(RunError::Eval(format!("unsupported nix expression syntax near '{snippet}'")))
+            }
+        }
+    }
+
+    fn eval_list(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<NixEvalValue, RunError> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err(RunError::Eval("unterminated list `[ ... ]`".into()));
+            }
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(NixEvalValue::List(items));
+            }
+            items.push(self.eval_select(env, depth + 1)?);
+        }
+    }
+
+    fn eval_attrset(
+        &mut self,
+        env: &BTreeMap<String, NixEvalValue>,
+        is_rec: bool,
+        depth: usize,
+    ) -> Result<NixEvalValue, RunError> {
+        self.pos += 1; // '{'
+        let mut attrs = BTreeMap::new();
+        let mut eval_env = env.clone();
+        loop {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err(RunError::Eval("unterminated attrset `{ ... }`".into()));
+            }
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(NixEvalValue::Attrs(attrs));
+            }
+            if self.consume_kw("inherit") {
+                self.skip_ws();
+                let source_map = if self.peek() == Some(b'(') {
+                    self.pos += 1;
+                    let src_val = self.eval_expr(&eval_env, depth + 1)?;
+                    self.skip_ws();
+                    if self.peek() != Some(b')') {
+                        return Err(RunError::Eval("expected ')' after `inherit (...)`".into()));
+                    }
+                    self.pos += 1;
+                    match src_val {
+                        NixEvalValue::Attrs(m) => Some(m),
+                        other => {
+                            return Err(RunError::Eval(format!(
+                                "`inherit (...)` expects attrset, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b';') {
+                        self.pos += 1;
+                        break;
+                    }
+                    let name = self.parse_attr_segment(&eval_env, depth + 1)?;
+                    let val = if let Some(ref src) = source_map {
+                        src.get(&name)
+                            .cloned()
+                            .ok_or_else(|| RunError::Eval(format!("inherited attribute '{name}' missing")))?
+                    } else {
+                        eval_env
+                            .get(&name)
+                            .cloned()
+                            .ok_or_else(|| RunError::Eval(format!("undefined inherited variable '{name}'")))?
+                    };
+                    if is_rec {
+                        eval_env.insert(name.clone(), val.clone());
+                    }
+                    attrs.insert(name, val);
+                }
+                continue;
+            }
+
+            let mut path = Vec::new();
+            loop {
+                path.push(self.parse_attr_segment(&eval_env, depth + 1)?);
+                self.skip_ws();
+                if self.peek() == Some(b'.') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            self.skip_ws();
+            if self.peek() != Some(b'=') {
+                return Err(RunError::Eval("expected '=' in attrset binding".into()));
+            }
+            self.pos += 1;
+            let val = self.eval_expr(&eval_env, depth + 1)?;
+            self.skip_ws();
+            if self.peek() != Some(b';') {
+                return Err(RunError::Eval("expected ';' after attrset binding".into()));
+            }
+            self.pos += 1;
+            insert_nested_attr(&mut attrs, &path, val.clone())?;
+            if is_rec && path.len() == 1 {
+                eval_env.insert(path[0].clone(), val);
+            }
+        }
+    }
+
+    fn eval_double_quoted_string(
+        &mut self,
+        env: &BTreeMap<String, NixEvalValue>,
+        depth: usize,
+    ) -> Result<String, RunError> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' if self.pos + 1 < self.bytes.len() => {
+                    match self.bytes[self.pos + 1] {
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'$' => out.push('$'),
+                        other => out.push(char::from(other)),
+                    }
+                    self.pos += 2;
+                }
+                b'$' if self.peek_at(1) == Some(b'{') => {
+                    self.pos += 2;
+                    let val = self.eval_expr(env, depth + 1)?;
+                    self.skip_ws();
+                    if self.peek() != Some(b'}') {
+                        return Err(RunError::Eval("unterminated `${...}` interpolation in string".into()));
+                    }
+                    self.pos += 1;
+                    out.push_str(&val.coerce_to_string()?);
+                }
+                _ => {
+                    let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err(RunError::Eval("unterminated double-quoted string".into()))
+    }
+
+    fn eval_indented_string(
+        &mut self,
+        env: &BTreeMap<String, NixEvalValue>,
+        depth: usize,
+    ) -> Result<String, RunError> {
+        self.pos += 2; // "''"
+        let mut raw = String::new();
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] == b'\'' && self.peek_at(1) == Some(b'\'') {
+                match self.peek_at(2) {
+                    Some(b'\'') => {
+                        raw.push_str("''");
+                        self.pos += 3;
+                        continue;
+                    }
+                    Some(b'$') => {
+                        raw.push('$');
+                        self.pos += 3;
+                        continue;
+                    }
+                    Some(b'\\') if self.pos + 3 < self.bytes.len() => {
+                        match self.bytes[self.pos + 3] {
+                            b'n' => raw.push('\n'),
+                            b'r' => raw.push('\r'),
+                            b't' => raw.push('\t'),
+                            other => raw.push(char::from(other)),
+                        }
+                        self.pos += 4;
+                        continue;
+                    }
+                    _ => {
+                        self.pos += 2;
+                        return Ok(strip_nix_indented_string(&raw));
+                    }
+                }
+            }
+            if self.bytes[self.pos] == b'$' && self.peek_at(1) == Some(b'{') {
+                self.pos += 2;
+                let val = self.eval_expr(env, depth + 1)?;
+                self.skip_ws();
+                if self.peek() != Some(b'}') {
+                    return Err(RunError::Eval("unterminated `${...}` interpolation in indented string".into()));
+                }
+                self.pos += 1;
+                raw.push_str(&val.coerce_to_string()?);
+                continue;
+            }
+            let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+            raw.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        Err(RunError::Eval("unterminated indented string".into()))
+    }
+
+    fn parse_attr_segment(
+        &mut self,
+        env: &BTreeMap<String, NixEvalValue>,
+        depth: usize,
+    ) -> Result<String, RunError> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            self.eval_double_quoted_string(env, depth + 1)
+        } else if let Some(ident) = self.parse_ident() {
+            Ok(ident)
+        } else {
+            Err(RunError::Eval("expected attribute name".into()))
+        }
+    }
+
+    fn parse_int(&mut self) -> Result<NixEvalValue, RunError> {
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let num = self.src[start..self.pos]
+            .parse::<i64>()
+            .map_err(|err| RunError::Eval(format!("invalid integer literal: {err}")))?;
+        Ok(NixEvalValue::Int(num))
+    }
+
+    fn parse_ident(&mut self) -> Option<String> {
+        let first = *self.bytes.get(self.pos)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() && is_nix_ident_continue(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        Some(self.src[start..self.pos].to_string())
+    }
+
+    fn looks_like_atom_start(&self) -> bool {
+        let Some(b) = self.peek() else {
+            return false;
+        };
+        if matches!(b, b'(' | b'[' | b'{' | b'"' | b'0'..=b'9') {
+            return true;
+        }
+        if b == b'\'' && self.peek_at(1) == Some(b'\'') {
+            return true;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            // Do not treat expression-closing keywords as function arguments.
+            for kw in &["in", "then", "else", "or"] {
+                if self.starts_with_kw(kw) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos.checked_add(offset)?).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                b'#' => {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                b'/' if self.peek_at(1) == Some(b'*') => {
+                    self.pos += 2;
+                    while self.pos + 1 < self.bytes.len() {
+                        if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                            self.pos += 2;
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn starts_with_kw(&self, kw: &str) -> bool {
+        let kb = kw.as_bytes();
+        if self.bytes.len().saturating_sub(self.pos) < kb.len() {
+            return false;
+        }
+        if &self.bytes[self.pos..self.pos + kb.len()] != kb {
+            return false;
+        }
+        !self
+            .bytes
+            .get(self.pos + kb.len())
+            .is_some_and(|&next| is_nix_ident_continue(next))
+    }
+
+    fn consume_kw(&mut self, kw: &str) -> bool {
+        if self.starts_with_kw(kw) {
+            self.pos += kw.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_str(&mut self, s: &str) -> bool {
+        let sb = s.as_bytes();
+        if self.bytes.len().saturating_sub(self.pos) >= sb.len()
+            && &self.bytes[self.pos..self.pos + sb.len()] == sb
+        {
+            self.pos += sb.len();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn insert_nested_attr(
+    attrs: &mut BTreeMap<String, NixEvalValue>,
+    path: &[String],
+    val: NixEvalValue,
+) -> Result<(), RunError> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        attrs.insert(first.clone(), val);
+        return Ok(());
+    }
+    let child = attrs
+        .entry(first.clone())
+        .or_insert_with(|| NixEvalValue::Attrs(BTreeMap::new()));
+    match child {
+        NixEvalValue::Attrs(sub) => insert_nested_attr(sub, rest, val),
+        other => Err(RunError::Eval(format!(
+            "cannot assign nested attribute under non-attrset {}",
+            other.type_name()
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classic `nix-store` Binary Shim & Pure-Rust NAR Dump/Restore + Refscanner
+// ---------------------------------------------------------------------------
+
+/// Stream a filesystem path (regular file, symlink, or directory tree) into exact Nix NAR bytes.
+///
+/// Produces 100% byte-identical output to `crunch_nar::observe_path` and upstream `nix-store --dump`.
+pub fn write_path_to_nar<W: Write>(path: &Path, writer: &mut W) -> Result<(), RunError> {
+    let node = nar::writer::open(writer)
+        .map_err(|err| RunError::Internal(format!("initializing NAR stream for '{}': {err}", path.display())))?;
+    write_nar_node_recursive(path, node, 0)
+}
+
+fn write_nar_node_recursive<W: Write>(
+    path: &Path,
+    node: nar::writer::Node<'_, W>,
+    depth: usize,
+) -> Result<(), RunError> {
+    if depth > MAX_COMPAT_NAR_DEPTH {
+        return Err(RunError::Internal(format!(
+            "NAR dump exceeded max directory depth {MAX_COMPAT_NAR_DEPTH} at '{}'",
+            path.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(path)
+            .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", path.display())))?;
+        let target_bytes = os_str_to_bytes(target.as_os_str());
+        node.symlink(target_bytes)
+            .map_err(|err| RunError::Internal(format!("writing NAR symlink '{}': {err}", path.display())))?;
+        Ok(())
+    } else if ft.is_file() {
+        let executable = is_executable_metadata(&meta);
+        let size = meta.len();
+        let file = fs::File::open(path)
+            .map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
+        let mut reader = BufReader::new(file);
+        node.file(executable, size, &mut reader)
+            .map_err(|err| RunError::Internal(format!("writing NAR file '{}': {err}", path.display())))?;
+        Ok(())
+    } else if ft.is_dir() {
+        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(path)
+            .map_err(|err| RunError::Internal(format!("reading directory '{}': {err}", path.display())))?
+        {
+            let entry = entry.map_err(|err| RunError::Internal(format!("iterating '{}': {err}", path.display())))?;
+            let name_bytes = os_str_to_bytes(&entry.file_name()).to_vec();
+            entries.push((name_bytes, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut dir = node
+            .directory()
+            .map_err(|err| RunError::Internal(format!("starting NAR directory '{}': {err}", path.display())))?;
+        for (name_bytes, child_path) in entries {
+            let child_node = dir
+                .entry(&name_bytes)
+                .map_err(|err| RunError::Internal(format!("writing NAR entry '{}': {err}", child_path.display())))?;
+            write_nar_node_recursive(&child_path, child_node, depth + 1)?;
+        }
+        dir.close()
+            .map_err(|err| RunError::Internal(format!("closing NAR directory '{}': {err}", path.display())))?;
+        Ok(())
+    } else {
+        Err(RunError::Internal(format!(
+            "unsupported filesystem entry type in NAR dump at '{}'",
+            path.display()
+        )))
+    }
+}
+
+/// Extract a Nix NAR byte stream from `reader` into `dest` (creating `dest`).
+pub fn restore_nar_to_path<R: BufRead + Send>(reader: &mut R, dest: &Path) -> Result<(), RunError> {
+    if dest.as_os_str().is_empty() {
+        return Err(RunError::Internal("NAR restore destination must not be empty".into()));
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(RunError::Internal(format!(
+            "refusing to overwrite existing destination '{}' in `nix-store --restore`",
+            dest.display()
+        )));
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            RunError::Internal(format!("creating parent directory '{}': {err}", parent.display()))
+        })?;
+    }
+    let dyn_reader: &mut nar::reader::Reader<'_> = reader;
+    let root = nar::reader::open(dyn_reader)
+        .map_err(|err| RunError::Internal(format!("parsing NAR header: {err}")))?;
+    restore_nar_node_recursive(root, dest, 0)
+}
+
+fn restore_nar_node_recursive(
+    node: nar::reader::Node<'_, '_>,
+    dest: &Path,
+    depth: usize,
+) -> Result<(), RunError> {
+    if depth > MAX_COMPAT_NAR_DEPTH {
+        return Err(RunError::Internal(format!(
+            "NAR restore exceeded max directory depth {MAX_COMPAT_NAR_DEPTH} at '{}'",
+            dest.display()
+        )));
+    }
+    match node {
+        nar::reader::Node::Symlink { target } => {
+            let target_os = bytes_to_os_string(&target)?;
+            create_symlink(&target_os, dest)
+        }
+        nar::reader::Node::File { executable, mut reader } => {
+            let mut file = fs::File::create(dest)
+                .map_err(|err| RunError::Internal(format!("creating file '{}': {err}", dest.display())))?;
+            reader
+                .copy(&mut file)
+                .map_err(|err| RunError::Internal(format!("extracting file '{}': {err}", dest.display())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                fs::set_permissions(dest, fs::Permissions::from_mode(mode))
+                    .map_err(|err| RunError::Internal(format!("setting permissions on '{}': {err}", dest.display())))?;
+            }
+            #[cfg(not(unix))]
+            let _ = executable;
+            Ok(())
+        }
+        nar::reader::Node::Directory(mut dir) => {
+            fs::create_dir(dest)
+                .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", dest.display())))?;
+            while let Some(entry) = dir
+                .next()
+                .map_err(|err| RunError::Internal(format!("reading NAR directory entry: {err}")))?
+            {
+                let name_os = bytes_to_os_string(entry.name)?;
+                let child_dest = dest.join(name_os);
+                restore_nar_node_recursive(entry.node, &child_dest, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn os_str_to_bytes(s: &OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes()
+}
+
+#[cfg(not(unix))]
+fn os_str_to_bytes(s: &OsStr) -> &[u8] {
+    s.as_encoded_bytes()
+}
+
+#[cfg(unix)]
+fn bytes_to_os_string(bytes: &[u8]) -> Result<OsString, RunError> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_os_string(bytes: &[u8]) -> Result<OsString, RunError> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|err| RunError::Internal(format!("non-UTF8 NAR entry name: {err}")))?;
+    Ok(OsString::from(s))
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &OsStr, dest: &Path) -> Result<(), RunError> {
+    std::os::unix::fs::symlink(target, dest)
+        .map_err(|err| RunError::Internal(format!("creating symlink '{}': {err}", dest.display())))
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &OsStr, dest: &Path) -> Result<(), RunError> {
+    Err(RunError::Internal(format!(
+        "symlinks are unsupported on this platform for '{}'",
+        dest.display()
+    )))
+}
+
+/// Scan files and symlinks under `path` for `/nix/store/<32char>-<name>` (and sibling store-dir)
+/// references, returning a deduplicated, lexicographically sorted list.
+pub fn scan_local_store_references(path: &Path) -> Result<Vec<String>, RunError> {
+    let mut prefixes: Vec<String> = vec!["/nix/store/".to_string()];
+    if let Some(parent) = path.parent()
+        && let Some(file_name) = path.file_name().and_then(OsStr::to_str)
+        && looks_like_nix_store_entry_name(file_name)
+    {
+        let parent_prefix = format!("{}/", parent.to_string_lossy().trim_end_matches('/'));
+        if !prefixes.contains(&parent_prefix) {
+            prefixes.push(parent_prefix);
+        }
+    }
+
+    let mut refs = BTreeSet::new();
+    let mut visited_files = 0usize;
+    scan_store_refs_recursive(path, &prefixes, &mut refs, &mut visited_files, 0)?;
+    Ok(refs.into_iter().collect())
+}
+
+/// Compute the BFS transitive closure (`--requisites`) of `roots` by following local on-disk
+/// store references.
+pub fn compute_store_requisites(roots: &[PathBuf]) -> Result<Vec<String>, RunError> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+
+    for root in roots {
+        let key = root.to_string_lossy().into_owned();
+        if visited.insert(key) {
+            queue.push_back(root.clone());
+        }
+    }
+
+    while let Some(current) = queue.pop_front() {
+        if visited.len() > MAX_REFSCAN_REQUISITES {
+            return Err(RunError::Internal(format!(
+                "requisite closure exceeded limit of {MAX_REFSCAN_REQUISITES} paths"
+            )));
+        }
+        if fs::symlink_metadata(&current).is_err() {
+            continue;
+        }
+        let direct_refs = scan_local_store_references(&current)?;
+        for reference in direct_refs {
+            if visited.insert(reference.clone()) {
+                queue.push_back(PathBuf::from(reference));
+            }
+        }
+    }
+
+    Ok(visited.into_iter().collect())
+}
+
+fn scan_store_refs_recursive(
+    path: &Path,
+    prefixes: &[String],
+    refs: &mut BTreeSet<String>,
+    visited_files: &mut usize,
+    depth: usize,
+) -> Result<(), RunError> {
+    if depth > MAX_COMPAT_NAR_DEPTH {
+        return Err(RunError::Internal("reference scan recursion depth exceeded".into()));
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(path)
+            .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", path.display())))?;
+        extract_store_refs_from_bytes(os_str_to_bytes(target.as_os_str()), prefixes, refs);
+        return Ok(());
+    }
+    if ft.is_file() {
+        *visited_files = visited_files.saturating_add(1);
+        if *visited_files > MAX_REFSCAN_FILES {
+            return Err(RunError::Internal(format!(
+                "reference scan exceeded file limit of {MAX_REFSCAN_FILES}"
+            )));
+        }
+        if meta.len() > MAX_REFSCAN_FILE_BYTES {
+            return Ok(());
+        }
+        let mut file = fs::File::open(path)
+            .map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
+        let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.read_to_end(&mut buf)
+            .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+        extract_store_refs_from_bytes(&buf, prefixes, refs);
+        return Ok(());
+    }
+    if ft.is_dir() {
+        for (_, child_path) in read_sorted_dir_entries(path)? {
+            scan_store_refs_recursive(&child_path, prefixes, refs, visited_files, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_store_refs_from_bytes(haystack: &[u8], prefixes: &[String], out: &mut BTreeSet<String>) {
+    for prefix in prefixes {
+        let pbytes = prefix.as_bytes();
+        if haystack.len() < pbytes.len() + NIX_STORE_HASH_LEN + 2 {
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos + pbytes.len() + NIX_STORE_HASH_LEN + 2 <= haystack.len() {
+            let Some(rel) = find_subslice(&haystack[pos..], pbytes) else {
+                break;
+            };
+            let start = pos + rel;
+            let hash_start = start + pbytes.len();
+            let hash_end = hash_start + NIX_STORE_HASH_LEN;
+            if hash_end + 1 < haystack.len()
+                && haystack[hash_start..hash_end].iter().all(|&b| is_nixbase32_byte(b))
+                && haystack[hash_end] == b'-'
+            {
+                let mut name_end = hash_end + 1;
+                while name_end < haystack.len() && is_nix_store_name_byte(haystack[name_end]) {
+                    name_end += 1;
+                }
+                if name_end > hash_end + 1
+                    && let Ok(full_path) = std::str::from_utf8(&haystack[start..name_end])
+                {
+                    out.insert(full_path.to_string());
+                }
+            }
+            pos = start + 1;
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn looks_like_nix_store_entry_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > NIX_STORE_HASH_LEN + 1
+        && bytes[..NIX_STORE_HASH_LEN].iter().all(|&b| is_nixbase32_byte(b))
+        && bytes[NIX_STORE_HASH_LEN] == b'-'
+}
+
+fn is_nixbase32_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
+    )
+}
+
+fn is_nix_store_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+}
+
+/// Execute classic `nix-store` compatibility CLI (`--version`, `-q --references|--requisites|--hash|--size`,
+/// `--dump`, `--restore`, `--verify`).
+pub fn cmd_compat_nix_store_cli(args: &[OsString]) -> Result<i32, RunError> {
+    if args.is_empty() {
+        return Err(RunError::Internal(
+            "usage: nix-store [--version] [-q --references|--requisites|--hash|--size <paths...>] \
+             [--dump <path>] [--restore <dest>] [--verify [paths...]]"
+                .into(),
+        ));
+    }
+
+    // Handle streaming binary operations (`--dump` to stdout, `--restore` from stdin) directly.
+    let first = args[0].to_string_lossy();
+    if first == "--dump" {
+        let Some(path_arg) = args.get(1) else {
+            return Err(RunError::Internal("usage: nix-store --dump <path>".into()));
+        };
+        let stdout = std::io::stdout();
+        let mut handle = std::io::BufWriter::new(stdout.lock());
+        write_path_to_nar(Path::new(path_arg), &mut handle)?;
+        handle
+            .flush()
+            .map_err(|err| RunError::Internal(format!("flushing NAR stdout: {err}")))?;
+        return Ok(0);
+    }
+    if first == "--restore" {
+        let Some(dest_arg) = args.get(1) else {
+            return Err(RunError::Internal("usage: nix-store --restore <dest>".into()));
+        };
+        let mut reader = BufReader::new(std::io::stdin());
+        restore_nar_to_path(&mut reader, Path::new(dest_arg))?;
+        return Ok(0);
+    }
+
+    let (rendered, exit_code) = render_nix_store_cli(args)?;
+    print!("{rendered}");
+    Ok(exit_code)
+}
+
+/// Pure-Rust text output renderer for classic `nix-store` query/verify/version commands.
+pub fn render_nix_store_cli(args: &[OsString]) -> Result<(String, i32), RunError> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum QueryOp {
+        Default,
+        References,
+        Requisites,
+        Hash,
+        Size,
+    }
+
+    let mut is_query = false;
+    let mut is_verify = false;
+    let mut check_contents = false;
+    let mut query_op = QueryOp::Default;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for arg in args {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--version" | "-V" => {
+                return Ok((format!("{NIX_STORE_COMPAT_VERSION}\n"), 0));
+            }
+            "-q" | "--query" => is_query = true,
+            "-qR" => {
+                is_query = true;
+                query_op = QueryOp::Requisites;
+            }
+            "--references" => {
+                is_query = true;
+                query_op = QueryOp::References;
+            }
+            "--requisites" | "-R" => {
+                is_query = true;
+                query_op = QueryOp::Requisites;
+            }
+            "--hash" => {
+                is_query = true;
+                query_op = QueryOp::Hash;
+            }
+            "--size" => {
+                is_query = true;
+                query_op = QueryOp::Size;
+            }
+            "--verify" => is_verify = true,
+            "--check-contents" => check_contents = true,
+            "--repair" => {}
+            _ if s.starts_with('-') => {
+                return Err(RunError::Internal(format!(
+                    "unsupported flag '{s}' for `nix-store`; supported: --version, -q --references|--requisites|--hash|--size, --dump, --restore, --verify"
+                )));
+            }
+            _ => paths.push(PathBuf::from(arg)),
+        }
+    }
+
+    if is_verify {
+        let mut out = String::new();
+        let mut missing_or_bad = 0usize;
+        if paths.is_empty() {
+            let store_dir = default_local_store_dir();
+            if !store_dir.exists() {
+                let _ = writeln!(out, "store directory '{}' does not exist", store_dir.display());
+                return Ok((out, 1));
+            }
+            return Ok((out, 0));
+        }
+        for path in &paths {
+            if fs::symlink_metadata(path).is_err() {
+                let _ = writeln!(out, "path '{}' disappeared", path.display());
+                missing_or_bad += 1;
+            } else if check_contents && observe_path_absolutized(path, HashAlgo::Sha256).is_err() {
+                let _ = writeln!(out, "path '{}' failed content verification", path.display());
+                missing_or_bad += 1;
+            }
+        }
+        return Ok((out, if missing_or_bad == 0 { 0 } else { 1 }));
+    }
+
+    if is_query {
+        if paths.is_empty() {
+            return Err(RunError::Internal("`nix-store --query` requires at least one path".into()));
+        }
+        let mut out = String::new();
+        match query_op {
+            QueryOp::Default => {
+                for p in &paths {
+                    let _ = writeln!(out, "{}", p.display());
+                }
+            }
+            QueryOp::References => {
+                let mut all_refs = BTreeSet::new();
+                for p in &paths {
+                    for r in scan_local_store_references(p)? {
+                        all_refs.insert(r);
+                    }
+                }
+                for r in all_refs {
+                    let _ = writeln!(out, "{r}");
+                }
+            }
+            QueryOp::Requisites => {
+                for r in compute_store_requisites(&paths)? {
+                    let _ = writeln!(out, "{r}");
+                }
+            }
+            QueryOp::Hash => {
+                for p in &paths {
+                    let obs = observe_path_absolutized(p, HashAlgo::Sha256)?;
+                    let _ = writeln!(out, "{}", obs.digest.to_nix_nixbase32());
+                }
+            }
+            QueryOp::Size => {
+                for p in &paths {
+                    let obs = observe_path_absolutized(p, HashAlgo::Sha256)?;
+                    let _ = writeln!(out, "{}", obs.nar_size);
+                }
+            }
+        }
+        return Ok((out, 0));
+    }
+
+    Err(RunError::Internal(
+        "usage: nix-store [--version] [-q --references|--requisites|--hash|--size <paths...>] \
+         [--dump <path>] [--restore <dest>] [--verify [paths...]]"
+            .into(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3400,9 +7625,9 @@ in
         let bin_dir = dir.path().join("bin");
         let mantle_bin = Path::new("/usr/local/bin/mantle");
 
-        // Fresh install writes all 3 shims with marker, exec line, and +x permissions.
+        // Fresh install writes all 5 shims with marker, exec line, and +x permissions.
         let installed = cmd_compat_install(&bin_dir, mantle_bin, false).expect("initial install");
-        assert_eq!(installed.len(), 3);
+        assert_eq!(installed.len(), 5);
         for &name in COMPAT_SHIM_NAMES {
             let shim_path = bin_dir.join(name);
             assert!(shim_path.is_file(), "missing shim {name}");
@@ -3423,7 +7648,7 @@ in
         // Idempotent reinstall succeeds without --force when shims carry the marker.
         let reinstalled = cmd_compat_install(&bin_dir, Path::new("/opt/mantle/bin/mantle"), false)
             .expect("idempotent reinstall");
-        assert_eq!(reinstalled.len(), 3);
+        assert_eq!(reinstalled.len(), 5);
         let updated = fs::read_to_string(bin_dir.join("devenv")).expect("read updated devenv shim");
         assert!(updated.contains("exec \"/opt/mantle/bin/mantle\" compat devenv \"$@\""));
 
@@ -3441,7 +7666,7 @@ in
 
         // Passing force=true explicitly replaces the non-shim binary.
         let forced = cmd_compat_install(&bin_dir, mantle_bin, true).expect("forced install");
-        assert_eq!(forced.len(), 3);
+        assert_eq!(forced.len(), 5);
         let replaced = fs::read_to_string(&real_nix).expect("read replaced nix shim");
         assert!(replaced.contains(MANTLE_COMPAT_SHIM_MARKER));
     }
@@ -3631,6 +7856,607 @@ in
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr),
             );
+        }
+    }
+
+    fn spawn_single_response_http_server(
+        expected_path: &'static str,
+        body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let resp = if first_line.contains(expected_path) {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                if first_line.contains(expected_path) {
+                    let _ = stream.write_all(&body);
+                }
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn nix_hash_file_path_and_convert_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("hello.txt");
+        fs::write(&file, b"abc").expect("write hello.txt");
+
+        // 1. `nix hash file` SHA-256 (known digest of "abc").
+        let hex = render_nix_hash(&os_vec(&["file", "--base16", file.to_str().unwrap()])).expect("hash file hex");
+        assert_eq!(
+            hex.trim(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let sri = render_nix_hash(&os_vec(&["file", "--sri", file.to_str().unwrap()])).expect("hash file sri");
+        assert_eq!(sri.trim(), "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+        let b32 = render_nix_hash(&os_vec(&["file", "--base32", file.to_str().unwrap()])).expect("hash file b32");
+        assert_eq!(b32.trim().len(), 52);
+
+        // Also test sha512 and blake3.
+        let sri_512 = render_nix_hash(&os_vec(&["file", "--type", "sha512", file.to_str().unwrap()]))
+            .expect("hash file sha512");
+        assert!(sri_512.trim().starts_with("sha512-"));
+        let sri_b3 = render_nix_hash(&os_vec(&["file", "--type", "blake3", file.to_str().unwrap()]))
+            .expect("hash file blake3");
+        assert!(sri_b3.trim().starts_with("blake3-"));
+
+        // 2. `nix hash path` matches `crunch_nar::observe_path` byte-for-byte.
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("sub")).expect("mkdir tree");
+        fs::write(tree.join("a.txt"), b"alpha").expect("write a.txt");
+        fs::write(tree.join("sub").join("b.txt"), b"beta").expect("write b.txt");
+        let expected_obs = observe_path(
+            &tree,
+            FilesystemNarRequest::new(HashAlgo::Sha256, CaseHackPolicy::native(), MAX_COMPAT_NAR_BYTES),
+        )
+        .expect("crunch_nar observe_path");
+        let path_sri = render_nix_hash(&os_vec(&["path", tree.to_str().unwrap()])).expect("hash path sri");
+        assert_eq!(path_sri.trim(), expected_obs.digest.to_sri_string());
+        let path_b32 =
+            render_nix_hash(&os_vec(&["path", "--base32", tree.to_str().unwrap()])).expect("hash path b32");
+        assert_eq!(path_b32.trim(), nixbase32::encode(expected_obs.digest.digest_as_bytes()));
+
+        // 3. `nix hash convert` SRI <-> hex <-> nixbase32 <-> base64 roundtrip + legacy subcmds.
+        let to_hex = render_nix_hash(&os_vec(&[
+            "convert",
+            "--from",
+            "sri",
+            "--to",
+            "base16",
+            sri.trim(),
+        ]))
+        .expect("sri->hex");
+        assert_eq!(to_hex.trim(), hex.trim());
+
+        let to_nix32 = render_nix_hash(&os_vec(&[
+            "convert",
+            "--hash-algo",
+            "sha256",
+            "--from",
+            "base16",
+            "--to",
+            "nix32",
+            to_hex.trim(),
+        ]))
+        .expect("hex->nix32");
+        assert_eq!(to_nix32.trim(), b32.trim());
+
+        let back_sri = render_nix_hash(&os_vec(&[
+            "convert",
+            "--hash-algo",
+            "sha256",
+            "--from",
+            "nix32",
+            "--to",
+            "sri",
+            to_nix32.trim(),
+        ]))
+        .expect("nix32->sri");
+        assert_eq!(back_sri.trim(), sri.trim());
+
+        let legacy_sri = render_nix_hash(&os_vec(&["to-sri", "--type", "sha256", b32.trim()])).expect("to-sri");
+        assert_eq!(legacy_sri.trim(), sri.trim());
+        let legacy_b32 = render_nix_hash(&os_vec(&["to-base32", sri.trim()])).expect("to-base32");
+        assert_eq!(legacy_b32.trim(), b32.trim());
+        let legacy_b16 = render_nix_hash(&os_vec(&["to-base16", sri.trim()])).expect("to-base16");
+        assert_eq!(legacy_b16.trim(), hex.trim());
+    }
+
+    #[test]
+    fn nix_flake_metadata_human_and_json_on_v7_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("flake.nix"),
+            "{\n  description = \"Zero-Nix test flake\";\n  outputs = { self }: {};\n}\n",
+        )
+        .expect("write flake.nix");
+        let flake_lock = r#"{
+  "nodes": {
+    "flake-utils": {
+      "locked": {
+        "lastModified": 1730000000,
+        "narHash": "sha256-1111111111111111111111111111111111111111111=",
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1740000000,
+        "narHash": "sha256-2222222222222222222222222222222222222222222=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "flake-utils": "flake-utils",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}"#;
+        fs::write(dir.path().join("flake.lock"), flake_lock).expect("write flake.lock");
+
+        let human = render_nix_flake_metadata(dir.path(), false).expect("human metadata");
+        assert!(human.contains("Zero-Nix test flake"), "missing description:\n{human}");
+        assert!(human.contains("github:NixOS/nixpkgs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert!(human.contains("github:numtide/flake-utils/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(human.contains("narHash=sha256-2222222222222222222222222222222222222222222="));
+        assert!(human.contains("├───") && human.contains("└───"));
+
+        let json_str = render_nix_flake_metadata(dir.path(), true).expect("json metadata");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["locks"]["version"], 7);
+        assert_eq!(parsed["locks"]["root"], "root");
+        assert_eq!(parsed["description"], "Zero-Nix test flake");
+        assert!(parsed["resolvedUrl"].as_str().unwrap().starts_with("path:"));
+        assert!(parsed["path"].as_str().unwrap().starts_with('/'));
+
+        let show_json = render_nix_flake_show(dir.path(), true).expect("flake show --json");
+        let show_val: serde_json::Value = serde_json::from_str(&show_json).expect("valid show json");
+        assert!(show_val["devShells"].is_object());
+    }
+
+    #[test]
+    fn nix_store_ping_local_and_loopback_http() {
+        // Local ping (human & json).
+        let local_txt = render_nix_store_ping(None, false).expect("local ping");
+        assert!(local_txt.contains("Store URL:"));
+        let local_json = render_nix_store_ping(None, true).expect("local ping json");
+        let local_val: serde_json::Value = serde_json::from_str(&local_json).expect("json");
+        assert_eq!(local_val["trusted"], true);
+
+        // Loopback HTTP cache server returning nix-cache-info.
+        let cache_info = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n".to_vec();
+        let (url, handle) = spawn_single_response_http_server("/nix-cache-info", cache_info.clone());
+        let http_txt = render_nix_store_ping(Some(&url), false).expect("http ping text");
+        assert!(http_txt.contains(&format!("Store URL: {url}")));
+        assert!(http_txt.contains("StoreDir: /nix/store"));
+        assert!(http_txt.contains("Priority: 30"));
+        handle.join().expect("server thread");
+
+        let (url2, handle2) = spawn_single_response_http_server("/nix-cache-info", cache_info);
+        let http_json = render_nix_store_ping(Some(&url2), true).expect("http ping json");
+        let v: serde_json::Value = serde_json::from_str(&http_json).expect("valid ping json");
+        assert_eq!(v["url"], url2);
+        assert_eq!(v["storeDir"], "/nix/store");
+        assert_eq!(v["trusted"], true);
+        assert_eq!(v["wantMassQuery"], true);
+        assert_eq!(v["priority"], 30);
+        handle2.join().expect("server thread 2");
+    }
+
+    #[test]
+    fn nix_store_ls_and_path_info_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_store = dir.path().join("store");
+        let dep_entry = fake_store.join("00000000000000000000000000000001-dep");
+        let app_entry = fake_store.join("00000000000000000000000000000002-app");
+        fs::create_dir_all(dep_entry.join("lib")).expect("mkdir dep");
+        fs::write(dep_entry.join("lib").join("libdep.so"), b"dep-binary").expect("write dep");
+
+        fs::create_dir_all(app_entry.join("bin")).expect("mkdir app");
+        let run_script = app_entry.join("bin").join("run");
+        fs::write(&run_script, format!("#!/bin/sh\necho {}\n", dep_entry.display())).expect("write app");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&run_script, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+
+        // `nix store ls`
+        let ls_rec = render_nix_store_ls(&os_vec(&["-lR", app_entry.to_str().unwrap()])).expect("ls -lR");
+        assert!(ls_rec.contains("bin"));
+        assert!(ls_rec.contains("-r-xr-xr-x"));
+        assert!(ls_rec.contains("bin/run"));
+
+        let ls_json = render_nix_store_ls(&os_vec(&["--json", "-R", app_entry.to_str().unwrap()])).expect("ls --json");
+        let ls_val: serde_json::Value = serde_json::from_str(&ls_json).expect("valid ls json");
+        assert_eq!(ls_val["type"], "directory");
+        assert_eq!(ls_val["entries"]["bin"]["entries"]["run"]["executable"], true);
+
+        // `nix store path-info --json -r`
+        let pi_json = render_nix_store_path_info(&os_vec(&["--json", "-r", app_entry.to_str().unwrap()]))
+            .expect("path-info --json -r");
+        let pi_val: serde_json::Value = serde_json::from_str(&pi_json).expect("valid path-info json");
+        let app_key = app_entry.to_string_lossy().into_owned();
+        let dep_key = dep_entry.to_string_lossy().into_owned();
+        assert_eq!(pi_val[&app_key]["valid"], true);
+        assert!(pi_val[&app_key]["narHash"].as_str().unwrap().starts_with("sha256-"));
+        assert!(pi_val[&app_key]["narSize"].as_u64().unwrap() > 0);
+        let refs = pi_val[&app_key]["references"].as_array().expect("refs array");
+        assert!(refs.iter().any(|r| r.as_str() == Some(dep_key.as_str())));
+        assert_eq!(pi_val[&dep_key]["valid"], true);
+    }
+
+    #[test]
+    fn nix_store_prefetch_file_and_nix_prefetch_url() {
+        let payload = b"hello-prefetch-payload".to_vec();
+        let expected_digest = digest_bytes(&payload, HashAlgo::Sha256);
+        let expected_sri = expected_digest.to_sri_string();
+        let expected_b32 = nixbase32::encode(expected_digest.digest_as_bytes());
+
+        // Loopback HTTP for `nix store prefetch-file --json`.
+        let (base_url, handle) = spawn_single_response_http_server("/artifact.tar.gz", payload.clone());
+        let artifact_url = format!("{base_url}/artifact.tar.gz");
+        let pf_json = render_nix_store_prefetch_file(&os_vec(&["--json", &artifact_url])).expect("prefetch-file");
+        let pf_val: serde_json::Value = serde_json::from_str(&pf_json).expect("prefetch json");
+        assert_eq!(pf_val["hash"], expected_sri);
+        let sp = pf_val["storePath"].as_str().expect("storePath");
+        assert!(sp.starts_with("/nix/store/") && sp.ends_with("-artifact.tar.gz"));
+        handle.join().expect("server thread");
+
+        // `file://` URL for `nix-prefetch-url --print-path`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_file = dir.path().join("sample.bin");
+        fs::write(&local_file, &payload).expect("write sample.bin");
+        let file_url = format!("file://{}", local_file.display());
+        let npu = render_nix_prefetch_url(&os_vec(&["--print-path", &file_url, &expected_b32]))
+            .expect("nix-prefetch-url");
+        let lines: Vec<&str> = npu.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], expected_b32);
+        assert!(lines[1].starts_with("/nix/store/") && lines[1].ends_with("-sample.bin"));
+
+        // Mismatched expected hash fails closed.
+        let mismatch = render_nix_prefetch_url(&os_vec(&[
+            &file_url,
+            "sha256-0000000000000000000000000000000000000000000=",
+        ]));
+        assert!(mismatch.is_err());
+    }
+
+    #[test]
+    fn translate_nix_compat_dispatch_copy_build_drv_store_hash_flake_eval() {
+        // 1. `nix copy --from ... --to ... --no-check-sigs <paths...>`
+        let copy = translate_nix_compat_dispatch(
+            "nix",
+            &os_vec(&[
+                "copy",
+                "--from",
+                "https://cache.nixos.org",
+                "--to",
+                "http://127.0.0.1:7780",
+                "--no-check-sigs",
+                "/nix/store/00000000000000000000000000000001-hello",
+            ]),
+        )
+        .expect("nix copy");
+        assert_eq!(
+            copy,
+            NixCompatDispatch::Copy {
+                from: Some("https://cache.nixos.org".to_string()),
+                to: Some("http://127.0.0.1:7780".to_string()),
+                no_check_sigs: true,
+                paths: vec!["/nix/store/00000000000000000000000000000001-hello".to_string()],
+            }
+        );
+
+        // 2. `nix build *.drv` -> BuildDrv; non-drv -> PassthroughError mentioning mantle build & MANTLE_REMOTE_EVAL_HOST.
+        let drv = translate_nix_compat_dispatch(
+            "nix",
+            &os_vec(&["build", "/nix/store/00000000000000000000000000000001-foo.drv^*"]),
+        )
+        .expect("nix build drv");
+        assert_eq!(
+            drv,
+            NixCompatDispatch::BuildDrv {
+                drv_paths: vec!["/nix/store/00000000000000000000000000000001-foo.drv".to_string()],
+                args: os_vec(&["/nix/store/00000000000000000000000000000001-foo.drv^*"]),
+            }
+        );
+        let non_drv = translate_nix_compat_dispatch("nix", &os_vec(&["build", ".#app"])).expect("nix build flake");
+        match non_drv {
+            NixCompatDispatch::PassthroughError { subcommand, hint } => {
+                assert_eq!(subcommand, "build");
+                assert!(hint.contains("mantle build"));
+                assert!(hint.contains("MANTLE_REMOTE_EVAL_HOST"));
+            }
+            other => panic!("expected PassthroughError, got {other:?}"),
+        }
+
+        // 3. `nix store` direct vs passthrough.
+        let verify = translate_nix_compat_dispatch("nix", &os_vec(&["store", "verify", "--all"])).expect("store verify");
+        assert_eq!(
+            verify,
+            NixCompatDispatch::StorePassthrough {
+                subcommand: "verify".to_string(),
+                args: os_vec(&["--all"]),
+            }
+        );
+        let ping = translate_nix_compat_dispatch(
+            "nix",
+            &os_vec(&["--store", "https://cache.nixos.org", "store", "ping", "--json"]),
+        )
+        .expect("store ping");
+        assert_eq!(
+            ping,
+            NixCompatDispatch::StoreDirect {
+                args: os_vec(&["--store", "https://cache.nixos.org", "ping", "--json"]),
+            }
+        );
+
+        // 4. `nix hash`, `nix flake`, `nix eval`, `nix-store`, `nix-prefetch-url`.
+        assert!(matches!(
+            translate_nix_compat_dispatch("nix", &os_vec(&["hash", "file", "a"])).unwrap(),
+            NixCompatDispatch::Hash { .. }
+        ));
+        assert!(matches!(
+            translate_nix_compat_dispatch("nix", &os_vec(&["flake", "metadata", "--json"])).unwrap(),
+            NixCompatDispatch::Flake { .. }
+        ));
+        assert!(matches!(
+            translate_nix_compat_dispatch("nix", &os_vec(&["eval", "--expr", "1 + 1"])).unwrap(),
+            NixCompatDispatch::Eval { .. }
+        ));
+        assert!(matches!(
+            translate_nix_compat_dispatch("nix-store", &os_vec(&["--version"])).unwrap(),
+            NixCompatDispatch::ClassicNixStore { .. }
+        ));
+        assert!(matches!(
+            translate_nix_compat_dispatch("nix-prefetch-url", &os_vec(&["https://example.com/a"])).unwrap(),
+            NixCompatDispatch::PrefetchUrl { .. }
+        ));
+    }
+
+    #[test]
+    fn nix_eval_pure_rust_expressions_and_builtins() {
+        assert_eq!(render_nix_eval_expr("1 + 1", false, false).expect("1+1"), "2\n");
+        assert_eq!(
+            render_nix_eval_expr("let x = 20; in if x > 10 then x * 2 + 2 else 0", false, false).expect("let/if"),
+            "42\n"
+        );
+        assert_eq!(render_nix_eval_expr("\"hello\"", false, false).expect("str"), "\"hello\"\n");
+        assert_eq!(render_nix_eval_expr("\"hello\"", true, false).expect("raw str"), "hello");
+        assert_eq!(
+            render_nix_eval_expr("builtins.currentSystem", true, false).expect("currentSystem"),
+            current_compat_host_system()
+        );
+        assert_eq!(
+            render_nix_eval_expr("builtins.hashString \"sha256\" \"abc\"", true, false).expect("hashString"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let json_out = render_nix_eval_expr(
+            "builtins.fromJSON \"{\\\"k\\\":42,\\\"arr\\\":[1,2]}\"",
+            false,
+            true,
+        )
+        .expect("fromJSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["k"], 42);
+        assert_eq!(parsed["arr"], serde_json::json!([1, 2]));
+        assert_eq!(
+            render_nix_eval_expr("({ a = 1; } // { b = 2; }).b + builtins.length [ 10 20 30 ]", false, false)
+                .expect("merge+length"),
+            "5\n"
+        );
+    }
+
+    #[test]
+    fn classic_nix_store_nar_roundtrip_and_queries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_root = dir.path().join("store");
+        let leaf = store_root.join("0000000000000000000000000000000a-leaf");
+        let mid = store_root.join("0000000000000000000000000000000b-mid");
+        let top = store_root.join("0000000000000000000000000000000c-top");
+
+        fs::create_dir_all(&leaf).expect("mkdir leaf");
+        fs::write(leaf.join("data.txt"), b"leaf-data").expect("write leaf");
+
+        fs::create_dir_all(mid.join("bin")).expect("mkdir mid");
+        let mid_exe = mid.join("bin").join("tool");
+        fs::write(&mid_exe, format!("#!/bin/sh\necho {}\n", leaf.display())).expect("write mid");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mid_exe, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+            std::os::unix::fs::symlink("data.txt", leaf.join("link.txt")).expect("symlink");
+        }
+
+        fs::create_dir_all(&top).expect("mkdir top");
+        fs::write(top.join("ref.txt"), format!("depends on {}", mid.display())).expect("write top");
+
+        // 1. `--version`
+        let (ver, rc) = render_nix_store_cli(&os_vec(&["--version"])).expect("nix-store --version");
+        assert_eq!(rc, 0);
+        assert!(ver.contains("nix-store"));
+
+        // 2. `--dump` + `--restore` roundtrip and exact parity with `crunch_nar::observe_path`.
+        let mut nar_buf = Vec::new();
+        write_path_to_nar(&leaf, &mut nar_buf).expect("write_path_to_nar");
+        let obs = observe_path(
+            &leaf,
+            FilesystemNarRequest::new(HashAlgo::Sha256, CaseHackPolicy::native(), MAX_COMPAT_NAR_BYTES),
+        )
+        .expect("observe leaf");
+        assert_eq!(nar_buf.len() as u64, obs.nar_size);
+        assert_eq!(digest_bytes(&nar_buf, HashAlgo::Sha256), obs.digest);
+
+        let restored = dir.path().join("restored-leaf");
+        let mut cursor = std::io::Cursor::new(&nar_buf);
+        restore_nar_to_path(&mut cursor, &restored).expect("restore_nar_to_path");
+        assert_eq!(fs::read(restored.join("data.txt")).expect("read restored"), b"leaf-data");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::read_link(restored.join("link.txt")).expect("read restored symlink"),
+                PathBuf::from("data.txt")
+            );
+        }
+        let restored_obs = observe_path(
+            &restored,
+            FilesystemNarRequest::new(HashAlgo::Sha256, CaseHackPolicy::native(), MAX_COMPAT_NAR_BYTES),
+        )
+        .expect("observe restored");
+        assert_eq!(restored_obs.digest, obs.digest);
+
+        // 3. `-q --hash` and `-q --size`.
+        let (hash_out, rc) = render_nix_store_cli(&os_vec(&["-q", "--hash", leaf.to_str().unwrap()])).expect("-q --hash");
+        assert_eq!(rc, 0);
+        assert_eq!(hash_out.trim(), obs.digest.to_nix_nixbase32());
+
+        let (size_out, rc) = render_nix_store_cli(&os_vec(&["-q", "--size", leaf.to_str().unwrap()])).expect("-q --size");
+        assert_eq!(rc, 0);
+        assert_eq!(size_out.trim(), obs.nar_size.to_string());
+
+        // 4. `-q --references` and `-q --requisites`.
+        let (refs_out, rc) =
+            render_nix_store_cli(&os_vec(&["-q", "--references", top.to_str().unwrap()])).expect("-q --references");
+        assert_eq!(rc, 0);
+        assert_eq!(refs_out.trim(), mid.to_string_lossy());
+
+        let (reqs_out, rc) =
+            render_nix_store_cli(&os_vec(&["-q", "--requisites", top.to_str().unwrap()])).expect("-q --requisites");
+        assert_eq!(rc, 0);
+        let reqs: Vec<&str> = reqs_out.lines().collect();
+        assert_eq!(
+            reqs,
+            vec![
+                leaf.to_string_lossy().as_ref(),
+                mid.to_string_lossy().as_ref(),
+                top.to_string_lossy().as_ref(),
+            ]
+        );
+
+        // 5. `--verify`.
+        let (_, ok_rc) = render_nix_store_cli(&os_vec(&["--verify", leaf.to_str().unwrap()])).expect("--verify ok");
+        assert_eq!(ok_rc, 0);
+        let missing = store_root.join("0000000000000000000000000000000z-missing");
+        let (miss_out, miss_rc) =
+            render_nix_store_cli(&os_vec(&["--verify", missing.to_str().unwrap()])).expect("--verify missing");
+        assert_eq!(miss_rc, 1);
+        assert!(miss_out.contains("disappeared"));
+    }
+
+    #[test]
+    fn parse_devenv_tasks_json_compiler_lab_schema_and_gc_precedence() {
+        let tasks_json = r#"[
+  {
+    "after": [],
+    "before": ["devenv:enterShell"],
+    "command": "/nix/store/4icj3q4h7vbiqrh31nq0k4aw3s20qvk9-devenv-files-cleanup",
+    "cwd": null,
+    "description": "Cleanup orphaned files",
+    "env": {},
+    "name": "devenv:files:cleanup",
+    "status": null,
+    "type": "oneshot"
+  },
+  {
+    "after": ["lab:protocols"],
+    "before": [],
+    "command": "/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check",
+    "cwd": null,
+    "description": "Check format, unit tests, and protocols",
+    "env": {},
+    "name": "lab:check",
+    "status": null,
+    "type": "oneshot"
+  },
+  {
+    "after": [],
+    "before": [],
+    "command": "/nix/store/pvxdbm8glq89q633a6371d0iivq47jng-lab-protocols",
+    "cwd": null,
+    "description": "Check native protocols and captured compiler events",
+    "env": {},
+    "name": "lab:protocols",
+    "status": null,
+    "type": "oneshot"
+  }
+]"#;
+        let parsed = parse_devenv_tasks_json(tasks_json).expect("parse tasks.json");
+        assert_eq!(parsed.len(), 3);
+        let check = parsed.get("lab:check").expect("lab:check");
+        assert_eq!(
+            check.exec.as_deref(),
+            Some("/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check")
+        );
+        assert_eq!(check.after, vec!["lab:protocols".to_string()]);
+        assert_eq!(
+            check.description.as_deref(),
+            Some("Check format, unit tests, and protocols")
+        );
+        assert_eq!(
+            resolve_task_dag(&parsed, &["lab:check".to_string()]).expect("dag"),
+            vec!["lab:protocols", "lab:check"]
+        );
+
+        // Verify `load_devenv_tasks` prefers `.devenv/gc/task-config-*` over static `devenv.nix`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("devenv.nix"), COMPILER_LAB_DEVENV_NIX).expect("write devenv.nix");
+        let gc_dir = dir.path().join(".devenv").join("gc");
+        fs::create_dir_all(&gc_dir).expect("mkdir .devenv/gc");
+        fs::write(gc_dir.join("task-config-devenv-config-task-config"), tasks_json).expect("write gc json");
+
+        let loaded = load_devenv_tasks(dir.path()).expect("load_devenv_tasks");
+        assert_eq!(
+            loaded["lab:check"].exec.as_deref(),
+            Some("/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check")
+        );
+        assert!(!loaded["lab:check"].exec.as_deref().unwrap().contains("${environment.shellHook}"));
+
+        // If the real compiler-lab task-config JSON exists on this host, verify parsing it too.
+        let real_json = Path::new("/home/brittonr/git/OnixResearch/compiler-lab/.devenv/gc/task-config-devenv-config-task-config");
+        if real_json.is_file() {
+            let content = fs::read_to_string(real_json).expect("read real task-config");
+            let real_tasks = parse_devenv_tasks_json(&content).expect("parse real task-config");
+            assert!(real_tasks.contains_key("lab:check"));
+            assert!(real_tasks.contains_key("lab:protocols"));
+            assert!(real_tasks.contains_key("lab:smoke"));
+            assert!(real_tasks["lab:check"].exec.as_deref().unwrap().starts_with("/nix/store/"));
         }
     }
 }

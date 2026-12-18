@@ -101,20 +101,25 @@ pub(crate) struct DirenvResolveRequest<'a> {
 pub(crate) struct AdhocResolveContext<'a> {
     pub(crate) store_prefix: &'a str,
     pub(crate) output_dir: &'a Path,
-    pub(crate) state_dir: &'a Path,
-    pub(crate) backend: crunch_store::StoreBackend,
     pub(crate) is_unsigned_trusted: bool,
     pub(crate) is_verbose: bool,
-    pub(crate) source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
 }
 
-/// Resolve ad-hoc nixpkgs package specifications (Tier 1 index -> Tier 2 live store scan ->
-/// Tier 3 best-effort substituter materialisation) for `mantle shell -p` and `mantle run`.
+pub(crate) struct AdhocMaterializedResult {
+    pub(crate) pkgs: Vec<crate::nixpkgs_adhoc::ResolvedAdhocPkg>,
+    pub(crate) store_prefix: String,
+    pub(crate) user_store_dir: PathBuf,
+    pub(crate) report: crate::nixpkgs_adhoc::AdhocMaterializeReport,
+}
+
+/// Resolve ad-hoc nixpkgs package specifications (Tier 1 index -> Tier 2 `/nix/store` +
+/// `user-store` live scan -> Tier 3 live Hydra + unprivileged delta materialisation) for
+/// `mantle shell -p` and `mantle run`.
 pub(crate) fn resolve_adhoc_packages_and_materialize(
     raw_specs: &[String],
     explicit_bin: Option<&str>,
     ctx: &AdhocResolveContext<'_>,
-) -> Result<(Vec<crate::nixpkgs_adhoc::ResolvedAdhocPkg>, String), RunError> {
+) -> Result<AdhocMaterializedResult, RunError> {
     let mut parsed_specs = Vec::with_capacity(raw_specs.len());
     for raw in raw_specs {
         let mut spec = crate::nixpkgs_adhoc::parse_package_spec(raw)?;
@@ -127,13 +132,22 @@ pub(crate) fn resolve_adhoc_packages_and_materialize(
     }
 
     let system = current_host_system();
-    let mut effective_opts = crate::nixpkgs_adhoc::default_adhoc_resolve_options(ctx.store_prefix, &system);
+    let primary_prefix = if ctx.store_prefix.trim_end_matches('/') == "/mantle/store"
+        && !Path::new("/mantle/store").is_dir()
+        && Path::new("/nix/store").is_dir()
+    {
+        "/nix/store"
+    } else {
+        ctx.store_prefix
+    };
+
+    let mut effective_opts = crate::nixpkgs_adhoc::default_adhoc_resolve_options(primary_prefix, &system);
     let output_dir_str = ctx.output_dir.to_string_lossy().into_owned();
     let can_fallback_output_dir = ctx.output_dir.is_absolute()
         && ctx.output_dir.is_dir()
-        && output_dir_str.trim_end_matches('/') != ctx.store_prefix.trim_end_matches('/');
+        && output_dir_str.trim_end_matches('/') != primary_prefix.trim_end_matches('/');
 
-    let mut resolved = if !Path::new(ctx.store_prefix).is_dir() && can_fallback_output_dir {
+    let mut resolved = if !Path::new(primary_prefix).is_dir() && can_fallback_output_dir {
         effective_opts = crate::nixpkgs_adhoc::default_adhoc_resolve_options(&output_dir_str, &system);
         crate::nixpkgs_adhoc::resolve_adhoc_packages(&parsed_specs, &effective_opts)?
     } else {
@@ -153,75 +167,48 @@ pub(crate) fn resolve_adhoc_packages_and_materialize(
         }
     };
 
+    if ctx.is_unsigned_trusted {
+        effective_opts.trusted_public_keys.clear();
+    }
+
     let missing = crate::nixpkgs_adhoc::collect_missing_store_paths(&resolved);
-    if !missing.is_empty() && !effective_opts.offline {
-        let store_config = crunch_store::StoreConfig {
-            backend: ctx.backend,
-            state_dir: ctx.state_dir.to_path_buf(),
-            output_dir: PathBuf::from(&effective_opts.store_prefix),
-            remote_cache_urls: Vec::new(),
-            fallback_mode: crunch_store::StoreFallbackMode::Practical,
-            store_dir: effective_opts.store_prefix.clone(),
-            base_state_dirs: Vec::new(),
-            source_admission: ctx.source_admission.cloned(),
+    let report = if !missing.is_empty() && effective_opts.offline {
+        let any_overlay = resolved.iter().any(|p| p.needs_overlay);
+        let target_dir = if any_overlay {
+            effective_opts.user_store_dir.clone()
+        } else {
+            PathBuf::from(&effective_opts.store_prefix)
         };
-        let mut pkgs_for_fetch = resolved.clone();
-        let opts_for_fetch = effective_opts.clone();
-        let trust_unsigned = ctx.is_unsigned_trusted;
-        let fetch_result = run_async_blocking(async move {
-            let store = crunch_store::StoreHandle::open(store_config)
-                .await
-                .map_err(|err| RunError::Build(format!("opening store for ad-hoc materialisation: {err}")))?;
-            let pulled = crate::nixpkgs_adhoc::materialize_missing_adhoc_paths(
-                &store,
-                &mut pkgs_for_fetch,
-                &opts_for_fetch,
-                trust_unsigned,
-            )
-            .await?;
-            Ok((pkgs_for_fetch, pulled))
-        });
-        match fetch_result {
-            Ok((updated, pulled)) => {
-                resolved = updated;
-                if ctx.is_verbose || !pulled.is_empty() {
-                    eprintln!("mantle: materialised {} ad-hoc store path(s)", pulled.len());
-                }
-            }
-            Err(err) => {
-                if ctx.is_verbose {
-                    eprintln!("mantle: ad-hoc materialisation warning: {err}");
-                }
-            }
+        crate::nixpkgs_adhoc::AdhocMaterializeReport {
+            newly_materialized: Vec::new(),
+            skipped_already_present: resolved.iter().filter(|p| p.materialized).count(),
+            unresolved: missing,
+            used_user_store_overlay: any_overlay,
+            target_dir,
         }
-    }
-
-    Ok((resolved, effective_opts.store_prefix))
-}
-
-fn run_async_blocking<T, F>(future: F) -> Result<T, RunError>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = Result<T, RunError>> + Send + 'static,
-{
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| RunError::Internal(format!("creating tokio runtime: {err}")))?;
-            rt.block_on(future)
-        });
-        handle
-            .join()
-            .map_err(|_| RunError::Internal("async runtime helper thread panicked".to_string()))?
     } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| RunError::Internal(format!("creating tokio runtime: {err}")))?;
-        rt.block_on(future)
-    }
+        let mat_report = crate::nixpkgs_adhoc::materialize_adhoc_packages_sync(&mut resolved, &effective_opts)?;
+        if ctx.is_verbose || !mat_report.newly_materialized.is_empty() {
+            eprintln!(
+                "mantle: materialised {} ad-hoc store path(s) into {}{}",
+                mat_report.newly_materialized.len(),
+                mat_report.target_dir.display(),
+                if mat_report.used_user_store_overlay {
+                    " (user-store overlay)"
+                } else {
+                    ""
+                },
+            );
+        }
+        mat_report
+    };
+
+    Ok(AdhocMaterializedResult {
+        pkgs: resolved,
+        store_prefix: effective_opts.store_prefix,
+        user_store_dir: effective_opts.user_store_dir,
+        report,
+    })
 }
 
 /// Resolve the [`ShellSidecar`] for `mantle direnv export` on a cache miss using the exact
@@ -263,7 +250,7 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
         source_admission: request.source_admission,
     };
 
-    if let Some(lock) = resolve_optional_bridged_devshell_in_dir(request.project_dir, &shell_req)? {
+    if let Some((lock, _overlay)) = resolve_optional_bridged_devshell_in_dir(request.project_dir, &shell_req)? {
         return Ok(lock.sidecar);
     }
 
@@ -318,32 +305,40 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
         None => None,
     };
 
-    let (sidecar, output_str, physical_target, mut tracked_store_paths) = if !request.packages.is_empty() {
-        let (resolved_pkgs, effective_prefix) = resolve_adhoc_packages_and_materialize(
+    let (sidecar, output_str, physical_target, mut tracked_store_paths, overlay_exec) = if !request.packages.is_empty() {
+        let adhoc = resolve_adhoc_packages_and_materialize(
             request.packages,
             None,
             &AdhocResolveContext {
                 store_prefix: request.store_prefix,
                 output_dir: request.output_dir,
-                state_dir: request.state_dir,
-                backend: request.backend,
                 is_unsigned_trusted: request.is_unsigned_trusted,
                 is_verbose: request.is_verbose,
-                source_admission: request.source_admission,
             },
         )?;
-        let sidecar = crate::nixpkgs_adhoc::build_adhoc_shell_sidecar(&resolved_pkgs);
-        let store_paths: Vec<String> = resolved_pkgs
+        let sidecar = crate::nixpkgs_adhoc::build_adhoc_shell_sidecar(&adhoc.pkgs);
+        let store_paths: Vec<String> = adhoc
+            .pkgs
             .iter()
             .map(|pkg| pkg.store_path.to_string_lossy().into_owned())
             .collect();
         let primary = store_paths
             .first()
             .cloned()
-            .unwrap_or_else(|| format!("{}/adhoc-shell", effective_prefix.trim_end_matches('/')));
+            .unwrap_or_else(|| format!("{}/adhoc-shell", adhoc.store_prefix.trim_end_matches('/')));
         let target = PathBuf::from(&primary);
-        (sidecar, primary, target, store_paths)
-    } else if let Some(lock) = resolve_optional_bridged_devshell(&request)? {
+        let overlay = if adhoc.report.used_user_store_overlay || adhoc.pkgs.iter().any(|p| p.needs_overlay) {
+            let user_store = adhoc
+                .pkgs
+                .iter()
+                .find_map(|p| p.overlay_store_dir.clone())
+                .unwrap_or(adhoc.user_store_dir);
+            Some((user_store, adhoc.store_prefix))
+        } else {
+            None
+        };
+        (sidecar, primary, target, store_paths, overlay)
+    } else if let Some((lock, bridged_overlay)) = resolve_optional_bridged_devshell(&request)? {
         if let Some(lock_dir) = request.write_flake_lock {
             let written = crate::flake_devshell_bridge::write_devshell_lock(lock_dir, &lock)?;
             eprintln!("wrote flake devShell lock: {}", written.display());
@@ -358,7 +353,7 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
             .cloned()
             .unwrap_or_else(|| format!("{}/flake-devshell-{}", request.store_prefix, lock.name));
         let target = PathBuf::from(&primary);
-        (lock.sidecar, primary, target, lock.store_paths)
+        (lock.sidecar, primary, target, lock.store_paths, bridged_overlay)
     } else {
         let out_path = build_shell_target(BuildShellTargetRequest {
             name: request.name,
@@ -380,7 +375,7 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
         if let Some(base) = out_path.file_name().and_then(|n| n.to_str()) {
             store_paths.push(format!("{}/{}", request.store_prefix.trim_end_matches('/'), base));
         }
-        (sidecar, output_str, out_path, store_paths)
+        (sidecar, output_str, out_path, store_paths, None)
     };
 
     for wp in request.with_paths {
@@ -430,6 +425,20 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
             .map_err(|e| RunError::Internal(format!("rendering --print-env: {e}")))?;
         print!("{rendered}");
         return Ok(());
+    }
+
+    if let Some((ref user_store_dir, ref overlay_prefix)) = overlay_exec {
+        if let Some(hook) = select_executable_hook(request.hook_execution, plan.hook.as_deref()) {
+            exec_hook_in_overlay(
+                hook,
+                &plan,
+                &host_env.shell,
+                request.strict_hooks,
+                user_store_dir,
+                overlay_prefix,
+            )?;
+        }
+        return exec_plan_in_overlay(&plan, user_store_dir, overlay_prefix);
     }
 
     if let Some(hook) = select_executable_hook(request.hook_execution, plan.hook.as_deref()) {
@@ -489,9 +498,9 @@ fn install_direnv_stdlib(target_path: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
-fn resolve_optional_bridged_devshell(
-    request: &ShellCommandRequest<'_>,
-) -> Result<Option<crate::flake_devshell_bridge::FlakeDevShellLock>, RunError> {
+type OptionalBridgedDevShell = Option<(crate::flake_devshell_bridge::FlakeDevShellLock, Option<(PathBuf, String)>)>;
+
+fn resolve_optional_bridged_devshell(request: &ShellCommandRequest<'_>) -> Result<OptionalBridgedDevShell, RunError> {
     let cwd = crate::current_dir_or_error()?;
     resolve_optional_bridged_devshell_in_dir(&cwd, request)
 }
@@ -499,7 +508,7 @@ fn resolve_optional_bridged_devshell(
 fn resolve_optional_bridged_devshell_in_dir(
     cwd: &Path,
     request: &ShellCommandRequest<'_>,
-) -> Result<Option<crate::flake_devshell_bridge::FlakeDevShellLock>, RunError> {
+) -> Result<OptionalBridgedDevShell, RunError> {
     let system = current_host_system();
     let resolved: Option<(crate::flake_devshell_bridge::FlakeDevShellLock, bool)> = if request.from_flake_lock.is_some()
         || request.from_nix_dev_env.is_some()
@@ -527,7 +536,7 @@ fn resolve_optional_bridged_devshell_in_dir(
     } else {
         // Keep explicit `crunch.ncl` / `mantle-project.ncl` first so existing native Mantle repos
         // behave 100% unchanged; when absent in cwd, seamlessly fall back to cached locks, devenv,
-        // worktree inheritance, DevShell CAS, or zero-touch remote eval.
+        // worktree inheritance, DevShell CAS, local `iets` cold flake eval, or zero-touch remote eval.
         let has_native_project_in_cwd = cwd.join("crunch.ncl").is_file() || cwd.join("mantle-project.ncl").is_file();
         let is_explicit_ncl_file = request.name.is_some_and(|raw| raw.ends_with(".ncl") && Path::new(raw).is_file());
         if !has_native_project_in_cwd && !is_explicit_ncl_file {
@@ -547,12 +556,12 @@ fn resolve_optional_bridged_devshell_in_dir(
         return Ok(None);
     };
 
-    best_effort_realise_and_pin_devshell(cwd, &lock, request.store_prefix, request.is_verbose);
+    let overlay_info = best_effort_realise_and_pin_devshell(cwd, &lock, request.store_prefix, request.is_verbose);
     if should_populate_cas {
         best_effort_store_devshell_cas(cwd, &lock, &system, request.is_verbose);
     }
 
-    Ok(Some(lock))
+    Ok(Some((lock, overlay_info)))
 }
 
 fn try_accelerate_bridged_devshell(
@@ -601,7 +610,36 @@ fn try_accelerate_bridged_devshell(
         return Ok(Some((cached, false)));
     }
 
-    // 3. #2 Zero-touch remote eval fallback (only when MANTLE_REMOTE_EVAL_HOST is set & online).
+    // 3. Local zero-Nix `iets` cold flake evaluation fallback (before remote SSH).
+    if cwd.join("flake.nix").is_file()
+        && crate::iets_bridge::resolve_iets_bin().is_some()
+        && std::env::var_os("MANTLE_NO_IETS").is_none()
+    {
+        let grpc_url = std::env::var("MANTLE_IETS_GRPC_URL")
+            .ok()
+            .or_else(|| std::env::var("MANTLE_GRPC_STORE_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match crate::iets_bridge::eval_devshell_via_iets(cwd, name, system, grpc_url.as_deref()) {
+            Ok(iets_lock) => {
+                if is_verbose {
+                    eprintln!(
+                        "mantle: devShell '{}' evaluated locally via iets ({} store path(s))",
+                        iets_lock.name,
+                        iets_lock.store_paths.len(),
+                    );
+                }
+                return Ok(Some((iets_lock, true)));
+            }
+            Err(err) => {
+                if is_verbose {
+                    eprintln!("mantle: iets cold flake eval fallback skipped: {err}");
+                }
+            }
+        }
+    }
+
+    // 4. #2 Zero-touch remote eval fallback (only when MANTLE_REMOTE_EVAL_HOST is set & online).
     let has_remote_eval_surface = cwd.join("flake.nix").is_file()
         || cwd.join("flake.lock").is_file()
         || cwd.join("devenv.nix").is_file()
@@ -641,7 +679,7 @@ fn best_effort_realise_and_pin_devshell(
     lock: &crate::flake_devshell_bridge::FlakeDevShellLock,
     store_prefix: &str,
     is_verbose: bool,
-) {
+) -> Option<(PathBuf, String)> {
     let effective_prefix = effective_lock_store_prefix(lock, store_prefix);
     let mut realise_opts = crate::devshell_realise::default_realise_options(effective_prefix);
     realise_opts.verbose = is_verbose;
@@ -649,18 +687,28 @@ fn best_effort_realise_and_pin_devshell(
         Ok(report) => {
             if !report.newly_realised.is_empty() || (is_verbose && report.total_store_paths > 0) {
                 eprintln!(
-                    "mantle: devShell '{}' store paths: {} present, {} newly realised, {} unresolved",
+                    "mantle: devShell '{}' store paths: {} present, {} newly realised, {} unresolved{}",
                     lock.name,
                     report.already_present,
                     report.newly_realised.len(),
                     report.missing_unresolved.len(),
+                    if report.used_user_store { " (user-store overlay)" } else { "" },
                 );
+            }
+            if report.used_user_store {
+                let user_store = report
+                    .user_store_dir
+                    .unwrap_or_else(crate::nixpkgs_adhoc::default_user_store_dir);
+                Some((user_store, effective_prefix.to_string()))
+            } else {
+                None
             }
         }
         Err(err) => {
             if is_verbose {
                 eprintln!("mantle: devShell auto-materialisation / GC pin warning: {err}");
             }
+            None
         }
     }
 }
@@ -1245,6 +1293,67 @@ fn exec_plan(plan: &ActivationPlan) -> Result<(), RunError> {
     let status = status.map_err(|e| RunError::Internal(format!("exec: {e}")))?;
 
     std::process::exit(status.code().unwrap_or(1));
+}
+
+fn build_activation_env_map(plan: &ActivationPlan) -> Result<BTreeMap<String, String>, RunError> {
+    let env_path = std::env::join_paths(&plan.path)
+        .map_err(|error| RunError::Internal(format!("joining shell activation PATH: {error}")))?;
+    let mut env_map = plan.env.clone();
+    env_map.insert("PATH".to_string(), env_path.to_string_lossy().into_owned());
+    Ok(env_map)
+}
+
+fn exec_hook_in_overlay(
+    hook: &str,
+    plan: &ActivationPlan,
+    host_shell: &Path,
+    strict_mode: StrictHookMode,
+    user_store_dir: &Path,
+    overlay_prefix: &str,
+) -> Result<(), RunError> {
+    debug_assert!(!hook.is_empty());
+    debug_assert!(!host_shell.as_os_str().is_empty());
+    let shell = resolve_hook_shell(&plan.exec_target, host_shell);
+    let env_map = build_activation_env_map(plan)?;
+    let args = vec![OsString::from("-c"), OsString::from(hook)];
+    let code = crate::nixpkgs_adhoc::exec_in_user_store_overlay(
+        user_store_dir,
+        overlay_prefix,
+        &shell,
+        &args,
+        &env_map,
+        plan.clear_host_env,
+    )?;
+    if code == 0 {
+        return Ok(());
+    }
+    if strict_mode.is_strict {
+        std::process::exit(code);
+    }
+    eprintln!("warning: shell hook exited with code {code}");
+    Ok(())
+}
+
+fn exec_plan_in_overlay(
+    plan: &ActivationPlan,
+    user_store_dir: &Path,
+    overlay_prefix: &str,
+) -> Result<(), RunError> {
+    let env_map = build_activation_env_map(plan)?;
+    let prepared =
+        prepare_exec_command(&plan.exec_target, &plan.path, plan.env.get("CRUNCH_SHELL").map(String::as_str))?;
+    if let Some(banner) = prepared.banner {
+        eprintln!("{banner}");
+    }
+    let code = crate::nixpkgs_adhoc::exec_in_user_store_overlay(
+        user_store_dir,
+        overlay_prefix,
+        Path::new(&prepared.program),
+        &prepared.args,
+        &env_map,
+        plan.clear_host_env,
+    )?;
+    std::process::exit(code);
 }
 
 #[cfg(test)]

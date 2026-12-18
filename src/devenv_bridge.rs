@@ -25,6 +25,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use crunch_shell::ShellSidecar;
 
@@ -33,9 +34,14 @@ use crate::flake_devshell_bridge::FLAKE_DEVSHELL_LOCK_SCHEMA;
 use crate::flake_devshell_bridge::FlakeDevShellBridgeError;
 use crate::flake_devshell_bridge::FlakeDevShellLock;
 use crate::flake_devshell_bridge::devshell_lock_path;
+use crate::flake_devshell_bridge::import_from_nix_direnv_rc;
+use crate::flake_devshell_bridge::import_from_nix_direnv_rc_with_path;
 use crate::flake_devshell_bridge::import_from_nix_print_dev_env_json;
 use crate::flake_devshell_bridge::is_devshell_lock_fresh;
+pub use crate::flake_devshell_bridge::is_nix_sandbox_internal_var;
+use crate::flake_devshell_bridge::is_nix_sandbox_path_entry;
 use crate::flake_devshell_bridge::load_devshell_lock;
+use crate::flake_devshell_bridge::parse_nix_shell_env_script;
 use crate::flake_devshell_bridge::validate_devshell_name;
 
 /// Canonical devShell lock name for imported `devenv` environments.
@@ -50,7 +56,6 @@ const SUPPORTED_SIDECAR_VERSION: u32 = 1;
 const NIX_STORE_PREFIX: &str = "/nix/store/";
 const NIX_STORE_HASH_LEN: usize = 32;
 const NIX_DERIVATION_SUFFIX: &str = ".drv";
-const NIX_PATH_NOT_SET_SENTINEL: &str = "/path-not-set";
 const BLAKE3_HEX_LEN: usize = 64;
 
 const MAX_DEVENV_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -59,6 +64,8 @@ const MAX_ENV_VARS: usize = 4096;
 const MAX_PATH_ENTRIES: usize = 4096;
 const MAX_STORE_PATHS: usize = 16_384;
 const MAX_PROFILE_BIN_SCAN_ENTRIES: usize = 4096;
+const MAX_DEVENV_DIR_SCAN_ENTRIES: usize = 65_536;
+const MAX_GC_DIR_SCAN_ENTRIES: usize = 4096;
 const MAX_SYSTEM_BYTES: usize = 64;
 
 const TRANSIENT_ENV_VARS: &[&str] = &[
@@ -107,6 +114,10 @@ pub enum DevenvSource {
     FreshLock(PathBuf),
     /// Existing materialized `.devenv/profile` directory.
     MaterializedProfile(PathBuf),
+    /// Evaluated `.devenv/gc/shell` derivation output (without `.devenv/profile`).
+    EvaluatedGcShell(PathBuf),
+    /// Newest evaluated `.devenv/shell-*.sh` script (without `.devenv/profile`).
+    EvaluatedShellScript(PathBuf),
     /// Saved `.devenv/print-dev-env.sh` capture file.
     CapturedPrintDevEnv(PathBuf),
     /// Self-contained static `env.*` / `enterShell` declarations in `devenv.nix`.
@@ -313,11 +324,30 @@ fn import_from_devenv_dir_with_source(
         saw_stale_lock = true;
     }
 
-    // Priority 2: Materialized `.devenv/profile` directory.
+    // Priority 2: Materialized `.devenv/profile` directory (enriched by `.devenv/gc/shell`,
+    // newest `.devenv/shell-*.sh`, `<profile>/devenv-shell-env`, `.devenv/shell-env.json`, or
+    // `.devenv/print-dev-env.sh`).
     let profile_path = project_dir.join(".devenv").join("profile");
     if profile_path.is_dir() {
         let lock = import_from_materialized_profile(project_dir, &profile_path, system)?;
         return Ok((DevenvSource::MaterializedProfile(profile_path), lock));
+    }
+
+    // Priority 2b: Evaluated `.devenv/gc/shell` even without `.devenv/profile`.
+    let gc_shell = project_dir.join(".devenv").join("gc").join("shell");
+    if is_non_empty_readable_file(&gc_shell) {
+        let bytes = read_bounded_file(&gc_shell, ".devenv/gc/shell", MAX_PRINT_DEV_ENV_BYTES)?;
+        let mut lock = import_from_devenv_print_dev_env(&bytes, project_dir, system)?;
+        ensure_devenv_env_vars(&mut lock, project_dir, None, true)?;
+        return Ok((DevenvSource::EvaluatedGcShell(gc_shell), lock));
+    }
+
+    // Priority 2c: Newest evaluated `.devenv/shell-*.sh` even without `.devenv/profile`.
+    if let Some(shell_script) = find_newest_devenv_shell_script(project_dir) {
+        let bytes = read_bounded_file(&shell_script, ".devenv/shell-*.sh", MAX_PRINT_DEV_ENV_BYTES)?;
+        let mut lock = import_from_devenv_print_dev_env(&bytes, project_dir, system)?;
+        ensure_devenv_env_vars(&mut lock, project_dir, None, true)?;
+        return Ok((DevenvSource::EvaluatedShellScript(shell_script), lock));
     }
 
     // Priority 3a: Captured `.devenv/print-dev-env.sh` file (produced via the actionable hint).
@@ -408,10 +438,77 @@ pub fn import_from_devenv_print_dev_env(
     };
 
     lock.flake_lock_blake3 = compute_devenv_fingerprint(project_dir)?;
-    ensure_devenv_env_vars(&mut lock, project_dir, None)?;
+    ensure_devenv_env_vars(&mut lock, project_dir, None, false)?;
     debug_assert_eq!(lock.schema, FLAKE_DEVSHELL_LOCK_SCHEMA);
     debug_assert_eq!(lock.sidecar.version, SUPPORTED_SIDECAR_VERSION);
     Ok(lock)
+}
+
+/// Locate the evaluated devenv tasks JSON file for `project_dir` (100% zero-Nix).
+///
+/// Checks in priority order:
+/// 1. `<project_dir>/.devenv/gc/task-config-*` (symlink or regular file pointing to
+///    `/nix/store/...-tasks.json`), choosing the newest readable file if multiple exist.
+/// 2. `DEVENV_TASK_FILE` declared in `<project_dir>/.devenv/gc/shell` or the newest
+///    `<project_dir>/.devenv/shell-*.sh`, returning its path when readable on disk.
+pub fn find_evaluated_devenv_tasks_json(project_dir: &Path) -> Option<PathBuf> {
+    let gc_dir = project_dir.join(".devenv").join("gc");
+    if let Ok(entries) = fs::read_dir(&gc_dir) {
+        let mut best: Option<(SystemTime, String, PathBuf)> = None;
+        for entry_res in entries.take(MAX_GC_DIR_SCAN_ENTRIES) {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("task-config-") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let replace = match &best {
+                None => true,
+                Some((best_mtime, best_name, _)) => (mtime, name_str) > (*best_mtime, best_name.as_str()),
+            };
+            if replace {
+                best = Some((mtime, name_str.to_string(), path));
+            }
+        }
+        if let Some((_, _, path)) = best {
+            return Some(path);
+        }
+    }
+
+    // Fallback: extract `DEVENV_TASK_FILE` from `.devenv/gc/shell` or newest `.devenv/shell-*.sh`.
+    let gc_shell = gc_dir.join("shell");
+    let candidate_shell = if is_non_empty_readable_file(&gc_shell) {
+        Some(gc_shell)
+    } else {
+        find_newest_devenv_shell_script(project_dir)
+    };
+    let shell_path = candidate_shell?;
+    let bytes = read_bounded_file(&shell_path, "devenv shell for DEVENV_TASK_FILE", MAX_PRINT_DEV_ENV_BYTES).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let parsed = parse_nix_shell_env_script(text, DEVENV_DEVSHELL_NAME, "x86_64-linux", true).ok()?;
+    let task_file = parsed.sidecar.env.get("DEVENV_TASK_FILE")?;
+    let trimmed = task_file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let task_path = PathBuf::from(trimmed);
+    if is_non_empty_readable_file(&task_path) {
+        Some(task_path)
+    } else {
+        None
+    }
 }
 
 /// Zero-config devShell discovery in `project_dir`.
@@ -419,9 +516,10 @@ pub fn import_from_devenv_print_dev_env(
 /// Discovery priority:
 /// 1. `.mantle/devshell-lock/<name>.json` (if fresh against `flake.lock` / `devenv.{yaml,lock,nix}`),
 /// 2. `crunch.ncl` (or `mantle-project.ncl`), returning [`AutoDiscovery::CrunchNcl`],
-/// 3. `.mantle/devshell-lock/devenv.json` (if fresh) or `.devenv/profile` (or captured
-///    `.devenv/print-dev-env.sh` / static `devenv.nix`),
-/// 4. Crisp actionable error [`DevenvBridgeError::NoDevShellFound`].
+/// 3. Cached `nix-direnv` `.direnv/flake-profile-*.rc`, returning [`AutoDiscovery::FlakeLock`],
+/// 4. `.mantle/devshell-lock/devenv.json` (if fresh) or `.devenv/profile` / `.devenv/gc/shell` /
+///    `.devenv/shell-*.sh` / `.devenv/print-dev-env.sh` / static `devenv.nix`,
+/// 5. Crisp actionable error [`DevenvBridgeError::NoDevShellFound`].
 pub fn auto_discover_devshell(
     project_dir: &Path,
     name: Option<&str>,
@@ -449,14 +547,20 @@ pub fn auto_discover_devshell(
         return Ok(AutoDiscovery::CrunchNcl(legacy_project));
     }
 
-    // Step 3: Zero-Nix `devenv` replay (`.mantle/devshell-lock/devenv.json`, `.devenv/profile`, etc.).
+    // Step 3: Cached `nix-direnv` `.direnv/flake-profile-*.rc`.
+    if let Some((path, lock)) = import_from_nix_direnv_rc_with_path(project_dir, system)? {
+        return Ok(AutoDiscovery::FlakeLock { path, lock });
+    }
+
+    // Step 4: Zero-Nix `devenv` replay (`.mantle/devshell-lock/devenv.json`, `.devenv/profile`,
+    // `.devenv/gc/shell`, `.devenv/shell-*.sh`, etc.).
     if has_devenv_discovery_surface(project_dir)
         && let Ok((source, lock)) = import_from_devenv_dir_with_source(project_dir, system)
     {
         return Ok(AutoDiscovery::Devenv { source, lock });
     }
 
-    // Step 4: Crisp actionable error.
+    // Step 5: Crisp actionable error.
     Err(DevenvBridgeError::NoDevShellFound {
         project_dir: project_dir.to_path_buf(),
         name: resolved_name.to_string(),
@@ -466,8 +570,9 @@ pub fn auto_discover_devshell(
 /// Seamless fallback used by `mantle shell` / `mantle develop` when no `crunch.ncl` /
 /// `mantle-project.ncl` exists in `project_dir` and no explicit `--from-*` flag was passed.
 ///
-/// Checks `.mantle/devshell-lock/<name>.json` -> `.mantle/devshell-lock/devenv.json` ->
-/// `.devenv/profile` (or `.devenv/print-dev-env.sh`). Returns `Ok(None)` when none are available
+/// Checks `.mantle/devshell-lock/<name>.json` -> `.direnv/flake-profile-*.rc` ->
+/// `.mantle/devshell-lock/devenv.json` -> `.devenv/profile` / `.devenv/gc/shell` /
+/// `.devenv/shell-*.sh` / `.devenv/print-dev-env.sh`. Returns `Ok(None)` when none are available
 /// so the caller can fall through to standard project resolution.
 pub fn try_fallback_devshell_without_crunch_ncl(
     project_dir: &Path,
@@ -481,6 +586,10 @@ pub fn try_fallback_devshell_without_crunch_ncl(
     }
 
     if let Some((_, lock)) = try_load_fresh_named_lock(project_dir, resolved_name)? {
+        return Ok(Some(lock));
+    }
+
+    if let Some(lock) = import_from_nix_direnv_rc(project_dir, system)? {
         return Ok(Some(lock));
     }
 
@@ -501,9 +610,51 @@ fn normalize_shell_selector(name: Option<&str>) -> &str {
         .unwrap_or("default")
 }
 
+fn is_non_empty_readable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+fn find_newest_devenv_shell_script(project_dir: &Path) -> Option<PathBuf> {
+    let devenv_dir = project_dir.join(".devenv");
+    let entries = fs::read_dir(&devenv_dir).ok()?;
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+
+    for entry_res in entries.take(MAX_DEVENV_DIR_SCAN_ENTRIES) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("shell-") || !name_str.ends_with(".sh") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let replace = match &best {
+            None => true,
+            Some((best_mtime, best_name, _)) => (mtime, name_str) > (*best_mtime, best_name.as_str()),
+        };
+        if replace {
+            best = Some((mtime, name_str.to_string(), path));
+        }
+    }
+
+    best.map(|(_, _, path)| path)
+}
+
 fn has_devenv_discovery_surface(project_dir: &Path) -> bool {
     project_dir.join(DEVENV_LOCK_REL_PATH).is_file()
         || project_dir.join(".devenv").join("profile").is_dir()
+        || is_non_empty_readable_file(&project_dir.join(".devenv").join("gc").join("shell"))
+        || find_newest_devenv_shell_script(project_dir).is_some()
         || project_dir.join(".devenv").join("print-dev-env.sh").is_file()
         || project_dir.join("devenv.nix").is_file()
 }
@@ -572,23 +723,41 @@ fn import_from_materialized_profile(
 
     scan_nix_store_paths(&resolved_profile_str, &mut store_paths)?;
 
-    // Parse optional env metadata from `<profile>/devenv-shell-env`, `<dir>/.devenv/shell-env.json`,
-    // or `<dir>/.devenv/print-dev-env.sh`.
+    // Parse evaluated env/hook metadata in priority order:
+    // 1. `<dir>/.devenv/gc/shell` (readable file/symlink from evaluated devenv shell drv)
+    // 2. Newest non-empty `<dir>/.devenv/shell-*.sh`
+    // 3. Existing `<profile>/devenv-shell-env`, `<dir>/.devenv/shell-env.json`,
+    //    `<dir>/.devenv/print-dev-env.sh`
+    let gc_shell = project_dir.join(".devenv").join("gc").join("shell");
     let profile_shell_env = resolved_profile.join("devenv-shell-env");
     let dot_shell_env_json = project_dir.join(".devenv").join("shell-env.json");
     let dot_print_dev_env = project_dir.join(".devenv").join("print-dev-env.sh");
+
+    let mut loaded_evaluated_shell = false;
+    if is_non_empty_readable_file(&gc_shell) {
+        let bytes = read_bounded_file(&gc_shell, ".devenv/gc/shell", MAX_PRINT_DEV_ENV_BYTES)?;
+        let parsed = import_from_devenv_print_dev_env(&bytes, project_dir, system)?;
+        merge_parsed_lock_into_profile(&parsed, &mut env, &mut path_entries, &mut path_seen, &mut hook, &mut store_paths)?;
+        loaded_evaluated_shell = true;
+    } else if let Some(shell_script) = find_newest_devenv_shell_script(project_dir) {
+        let bytes = read_bounded_file(&shell_script, ".devenv/shell-*.sh", MAX_PRINT_DEV_ENV_BYTES)?;
+        let parsed = import_from_devenv_print_dev_env(&bytes, project_dir, system)?;
+        merge_parsed_lock_into_profile(&parsed, &mut env, &mut path_entries, &mut path_seen, &mut hook, &mut store_paths)?;
+        loaded_evaluated_shell = true;
+    }
 
     if profile_shell_env.is_file() {
         let bytes = read_bounded_file(&profile_shell_env, "devenv-shell-env", MAX_PRINT_DEV_ENV_BYTES)?;
         let parsed = import_from_devenv_print_dev_env(&bytes, project_dir, system)?;
         merge_parsed_lock_into_profile(&parsed, &mut env, &mut path_entries, &mut path_seen, &mut hook, &mut store_paths)?;
+        loaded_evaluated_shell = true;
     }
 
     if dot_shell_env_json.is_file() {
         let bytes = read_bounded_file(&dot_shell_env_json, ".devenv/shell-env.json", MAX_PRINT_DEV_ENV_BYTES)?;
         let parsed = parse_shell_env_json(&bytes, system)?;
         merge_parsed_lock_into_profile(&parsed, &mut env, &mut path_entries, &mut path_seen, &mut hook, &mut store_paths)?;
-    } else if !profile_shell_env.is_file() && dot_print_dev_env.is_file() {
+    } else if !loaded_evaluated_shell && dot_print_dev_env.is_file() {
         let bytes = read_bounded_file(&dot_print_dev_env, ".devenv/print-dev-env.sh", MAX_PRINT_DEV_ENV_BYTES)?;
         let parsed = import_from_devenv_print_dev_env(&bytes, project_dir, system)?;
         merge_parsed_lock_into_profile(&parsed, &mut env, &mut path_entries, &mut path_seen, &mut hook, &mut store_paths)?;
@@ -608,7 +777,7 @@ fn import_from_materialized_profile(
             hook,
         },
     };
-    ensure_devenv_env_vars(&mut lock, project_dir, Some(&resolved_profile_str))?;
+    ensure_devenv_env_vars(&mut lock, project_dir, Some(&resolved_profile_str), true)?;
     Ok(lock)
 }
 
@@ -767,597 +936,10 @@ fn parse_shell_env_json_object(
 }
 
 fn import_devenv_shell_script(script: &str, system: &str) -> Result<FlakeDevShellLock, DevenvBridgeError> {
-    let mut env = BTreeMap::new();
-    let mut path_entries = Vec::new();
-    let mut path_seen = BTreeSet::new();
-    let mut hook: Option<String> = None;
-    let mut enter_shell_hook: Option<String> = None;
-    let mut store_paths = BTreeSet::new();
-    let mut parsed_assignments = 0usize;
-
-    let bytes = script.as_bytes();
-    let mut idx = 0usize;
-
-    while idx < bytes.len() {
-        idx = skip_ws_and_comments(script, idx);
-        if idx >= bytes.len() {
-            break;
-        }
-        if bytes[idx] == b';' {
-            idx += 1;
-            continue;
-        }
-
-        // Check for bash function definition (`name () { ... }` or `function name { ... }`).
-        if let Some((fn_name, body, next_idx)) = try_parse_shell_function(script, idx) {
-            scan_nix_store_paths(&body, &mut store_paths)?;
-            if fn_name == "enterShell" && !body.trim().is_empty() {
-                enter_shell_hook = Some(body.trim().to_string());
-            }
-            idx = next_idx;
-            continue;
-        }
-
-        let (stmt_kind, after_prefix) = consume_shell_statement_prefix(script, idx);
-        match stmt_kind {
-            ShellStmtKind::SkipLine => {
-                let next_idx = skip_to_statement_end(script, after_prefix);
-                scan_nix_store_paths(&script[idx..next_idx], &mut store_paths)?;
-                idx = next_idx;
-            }
-            ShellStmtKind::Unset => {
-                let next_idx = skip_to_statement_end(script, after_prefix);
-                for var_name in script[after_prefix..next_idx].split_whitespace() {
-                    let clean = var_name.trim_end_matches(';');
-                    if clean == "shellHook" {
-                        hook = None;
-                    } else if !clean.starts_with('-') {
-                        env.remove(clean);
-                    }
-                }
-                idx = next_idx;
-            }
-            ShellStmtKind::Assignment | ShellStmtKind::Bare => {
-                if let Some((key, value, next_idx)) = try_parse_shell_assignment(script, after_prefix)? {
-                    parsed_assignments += 1;
-                    if key == "enterShell" {
-                        scan_nix_store_paths(&value, &mut store_paths)?;
-                        if !value.trim().is_empty() {
-                            enter_shell_hook = Some(value);
-                        }
-                    } else {
-                        ingest_env_pair(
-                            &key,
-                            &value,
-                            &mut env,
-                            &mut path_entries,
-                            &mut path_seen,
-                            &mut hook,
-                            &mut store_paths,
-                        )?;
-                    }
-                    idx = next_idx;
-                } else {
-                    let next_idx = skip_to_statement_end(script, after_prefix);
-                    scan_nix_store_paths(&script[idx..next_idx], &mut store_paths)?;
-                    idx = next_idx;
-                }
-            }
-        }
-    }
-
-    if hook.is_none() {
-        hook = enter_shell_hook;
-    }
-
-    if parsed_assignments == 0 && hook.is_none() {
-        return Err(DevenvBridgeError::InvalidPrintDevEnv(
-            "no recognizable shell environment assignments found".to_string(),
-        ));
-    }
-
-    Ok(FlakeDevShellLock {
-        schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
-        name: DEVENV_DEVSHELL_NAME.to_string(),
-        system: system.to_string(),
-        flake_lock_blake3: None,
-        drv_path: None,
-        store_paths: store_paths.into_iter().collect(),
-        sidecar: ShellSidecar {
-            version: SUPPORTED_SIDECAR_VERSION,
-            env,
-            path_entries,
-            hook,
-        },
+    parse_nix_shell_env_script(script, DEVENV_DEVSHELL_NAME, system, true).map_err(|err| match err {
+        FlakeDevShellBridgeError::InvalidDirenvRc(msg) => DevenvBridgeError::InvalidPrintDevEnv(msg),
+        other => DevenvBridgeError::FlakeBridge(other),
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellStmtKind {
-    Assignment,
-    Bare,
-    Unset,
-    SkipLine,
-}
-
-fn consume_shell_statement_prefix(script: &str, start: usize) -> (ShellStmtKind, usize) {
-    let Some((word, mut pos)) = read_shell_word(script, start) else {
-        return (ShellStmtKind::Bare, start);
-    };
-    match word {
-        "export" => {
-            pos = skip_horizontal_ws(script, pos);
-            while let Some((flag, after_flag)) = read_shell_flag(script, pos) {
-                if flag.contains('f') || flag.contains('n') {
-                    return (ShellStmtKind::SkipLine, after_flag);
-                }
-                pos = skip_horizontal_ws(script, after_flag);
-            }
-            (ShellStmtKind::Assignment, pos)
-        }
-        "declare" | "typeset" => {
-            pos = skip_horizontal_ws(script, pos);
-            while let Some((flag, after_flag)) = read_shell_flag(script, pos) {
-                if flag.contains('f') || flag.contains('F') || flag.contains('a') || flag.contains('A') {
-                    return (ShellStmtKind::SkipLine, after_flag);
-                }
-                pos = skip_horizontal_ws(script, after_flag);
-            }
-            (ShellStmtKind::Assignment, pos)
-        }
-        "unset" => {
-            pos = skip_horizontal_ws(script, pos);
-            (ShellStmtKind::Unset, pos)
-        }
-        "local" | "readonly" | "eval" | "source" | "." | "if" | "then" | "else" | "elif" | "fi" | "for" | "while"
-        | "do" | "done" | "case" | "esac" | "return" | "set" | "shopt" => (ShellStmtKind::SkipLine, pos),
-        _ => (ShellStmtKind::Bare, start),
-    }
-}
-
-fn read_shell_word(script: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = script.as_bytes();
-    let mut end = start;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.')) {
-        end += 1;
-    }
-    if end == start {
-        return None;
-    }
-    // Only treat as a keyword word if followed by whitespace or EOF (not '=').
-    if end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b';') {
-        return None;
-    }
-    Some((&script[start..end], end))
-}
-
-fn read_shell_flag(script: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = script.as_bytes();
-    if start >= bytes.len() || bytes[start] != b'-' {
-        return None;
-    }
-    let mut end = start + 1;
-    while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b';') {
-        end += 1;
-    }
-    Some((&script[start..end], end))
-}
-
-fn try_parse_shell_function(script: &str, start: usize) -> Option<(String, String, usize)> {
-    let bytes = script.as_bytes();
-    let mut pos = start;
-
-    // Optional `function ` prefix.
-    let mut saw_function_kw = false;
-    if let Some((word, after)) = read_shell_word(script, pos)
-        && word == "function"
-    {
-        saw_function_kw = true;
-        pos = skip_horizontal_ws(script, after);
-    }
-
-    // Function name (POSIX identifier or hyphenated bash function name).
-    let name_start = pos;
-    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'-')) {
-        pos += 1;
-    }
-    if pos == name_start {
-        return None;
-    }
-    let fn_name = &script[name_start..pos];
-    if !is_valid_env_identifier(fn_name) && !saw_function_kw {
-        return None;
-    }
-
-    pos = skip_horizontal_ws(script, pos);
-    let mut saw_parens = false;
-    if pos + 1 < bytes.len() && bytes[pos] == b'(' && bytes[pos + 1] == b')' {
-        saw_parens = true;
-        pos += 2;
-    }
-    if !saw_parens && !saw_function_kw {
-        return None;
-    }
-
-    pos = skip_ws_and_comments(script, pos);
-    if pos >= bytes.len() || bytes[pos] != b'{' {
-        return None;
-    }
-
-    let body_start = pos + 1;
-    let mut depth = 1usize;
-    pos = body_start;
-    while pos < bytes.len() && depth > 0 {
-        match bytes[pos] {
-            b'\'' => {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'\'' {
-                    pos += 1;
-                }
-                if pos < bytes.len() {
-                    pos += 1;
-                }
-            }
-            b'"' => {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'"' {
-                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                        pos += 2;
-                    } else {
-                        pos += 1;
-                    }
-                }
-                if pos < bytes.len() {
-                    pos += 1;
-                }
-            }
-            b'\\' if pos + 1 < bytes.len() => {
-                pos += 2;
-            }
-            b'#' => {
-                while pos < bytes.len() && bytes[pos] != b'\n' {
-                    pos += 1;
-                }
-            }
-            b'{' => {
-                depth += 1;
-                pos += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    let body = script[body_start..pos].to_string();
-                    return Some((fn_name.to_string(), body, pos + 1));
-                }
-                pos += 1;
-            }
-            _ => pos += 1,
-        }
-    }
-
-    None
-}
-
-fn try_parse_shell_assignment(script: &str, start: usize) -> Result<Option<(String, String, usize)>, DevenvBridgeError> {
-    let bytes = script.as_bytes();
-    let mut pos = start;
-    if pos >= bytes.len() {
-        return Ok(None);
-    }
-
-    let key_start = pos;
-    if !(bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
-        return Ok(None);
-    }
-    pos += 1;
-    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-        pos += 1;
-    }
-    if pos >= bytes.len() || bytes[pos] != b'=' {
-        return Ok(None);
-    }
-    if pos + 1 < bytes.len() && bytes[pos + 1] == b'=' {
-        return Ok(None);
-    }
-
-    let key = script[key_start..pos].to_string();
-    pos += 1; // skip '='
-
-    let (value, next_pos) = parse_shell_value(script, pos)?;
-    Ok(Some((key, value, next_pos)))
-}
-
-fn parse_shell_value(script: &str, start: usize) -> Result<(String, usize), DevenvBridgeError> {
-    let bytes = script.as_bytes();
-    let mut pos = start;
-    let mut out = String::new();
-
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b' ' | b'\t' | b'\n' | b'\r' | b';' => break,
-            b'#' if pos == start => break,
-            b'\'' => {
-                pos += 1;
-                let seg_start = pos;
-                while pos < bytes.len() && bytes[pos] != b'\'' {
-                    pos += 1;
-                }
-                if pos >= bytes.len() {
-                    return Err(DevenvBridgeError::InvalidPrintDevEnv(
-                        "unterminated single-quoted string in shell assignment".to_string(),
-                    ));
-                }
-                out.push_str(&script[seg_start..pos]);
-                pos += 1;
-            }
-            b'$' if pos + 1 < bytes.len() && bytes[pos + 1] == b'\'' => {
-                pos += 2;
-                let (decoded, after_quote) = parse_ansi_c_quoted(script, pos)?;
-                out.push_str(&decoded);
-                pos = after_quote;
-            }
-            b'"' => {
-                pos += 1;
-                let (decoded, after_quote) = parse_double_quoted(script, pos)?;
-                out.push_str(&decoded);
-                pos = after_quote;
-            }
-            b'\\' => {
-                pos += 1;
-                if pos < bytes.len() {
-                    if bytes[pos] == b'\n' {
-                        pos += 1;
-                    } else if let Some(ch) = script[pos..].chars().next() {
-                        out.push(ch);
-                        pos += ch.len_utf8();
-                    }
-                }
-            }
-            _ => {
-                if let Some(ch) = script[pos..].chars().next() {
-                    out.push(ch);
-                    pos += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    if pos < bytes.len() && bytes[pos] == b';' {
-        pos += 1;
-    }
-
-    Ok((out, pos))
-}
-
-fn parse_double_quoted(script: &str, start: usize) -> Result<(String, usize), DevenvBridgeError> {
-    let bytes = script.as_bytes();
-    let mut pos = start;
-    let mut out = String::new();
-
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'"' => return Ok((out, pos + 1)),
-            b'\\' if pos + 1 < bytes.len() => {
-                let next = bytes[pos + 1];
-                match next {
-                    b'"' | b'\\' | b'$' | b'`' => {
-                        out.push(char::from(next));
-                        pos += 2;
-                    }
-                    b'\n' => {
-                        pos += 2;
-                    }
-                    _ => {
-                        out.push('\\');
-                        pos += 1;
-                    }
-                }
-            }
-            _ => {
-                let Some(ch) = script[pos..].chars().next() else {
-                    break;
-                };
-                out.push(ch);
-                pos += ch.len_utf8();
-            }
-        }
-    }
-
-    Err(DevenvBridgeError::InvalidPrintDevEnv(
-        "unterminated double-quoted string in shell assignment".to_string(),
-    ))
-}
-
-fn parse_ansi_c_quoted(script: &str, start: usize) -> Result<(String, usize), DevenvBridgeError> {
-    let bytes = script.as_bytes();
-    let mut pos = start;
-    let mut out = String::new();
-
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\'' => return Ok((out, pos + 1)),
-            b'\\' if pos + 1 < bytes.len() => {
-                pos += 1;
-                match bytes[pos] {
-                    b'n' => {
-                        out.push('\n');
-                        pos += 1;
-                    }
-                    b'r' => {
-                        out.push('\r');
-                        pos += 1;
-                    }
-                    b't' => {
-                        out.push('\t');
-                        pos += 1;
-                    }
-                    b'a' => {
-                        out.push('\x07');
-                        pos += 1;
-                    }
-                    b'b' => {
-                        out.push('\x08');
-                        pos += 1;
-                    }
-                    b'e' | b'E' => {
-                        out.push('\x1b');
-                        pos += 1;
-                    }
-                    b'f' => {
-                        out.push('\x0c');
-                        pos += 1;
-                    }
-                    b'v' => {
-                        out.push('\x0b');
-                        pos += 1;
-                    }
-                    b'\\' => {
-                        out.push('\\');
-                        pos += 1;
-                    }
-                    b'\'' => {
-                        out.push('\'');
-                        pos += 1;
-                    }
-                    b'"' => {
-                        out.push('"');
-                        pos += 1;
-                    }
-                    b'x' => {
-                        pos += 1;
-                        let (val, used) = read_hex_digits(script, pos, 2);
-                        if used > 0 {
-                            if let Some(ch) = char::from_u32(val) {
-                                out.push(ch);
-                            }
-                            pos += used;
-                        } else {
-                            out.push_str("\\x");
-                        }
-                    }
-                    b'u' => {
-                        pos += 1;
-                        let (val, used) = read_hex_digits(script, pos, 4);
-                        if used > 0 {
-                            if let Some(ch) = char::from_u32(val) {
-                                out.push(ch);
-                            }
-                            pos += used;
-                        } else {
-                            out.push_str("\\u");
-                        }
-                    }
-                    b'U' => {
-                        pos += 1;
-                        let (val, used) = read_hex_digits(script, pos, 8);
-                        if used > 0 {
-                            if let Some(ch) = char::from_u32(val) {
-                                out.push(ch);
-                            }
-                            pos += used;
-                        } else {
-                            out.push_str("\\U");
-                        }
-                    }
-                    other => {
-                        out.push('\\');
-                        out.push(char::from(other));
-                        pos += 1;
-                    }
-                }
-            }
-            _ => {
-                let Some(ch) = script[pos..].chars().next() else {
-                    break;
-                };
-                out.push(ch);
-                pos += ch.len_utf8();
-            }
-        }
-    }
-
-    Err(DevenvBridgeError::InvalidPrintDevEnv(
-        "unterminated $'...' string in shell assignment".to_string(),
-    ))
-}
-
-fn read_hex_digits(script: &str, start: usize, max_digits: usize) -> (u32, usize) {
-    let bytes = script.as_bytes();
-    let mut val = 0u32;
-    let mut used = 0usize;
-    while used < max_digits && start + used < bytes.len() {
-        let b = bytes[start + used];
-        let digit = match b {
-            b'0'..=b'9' => u32::from(b - b'0'),
-            b'a'..=b'f' => u32::from(b - b'a') + 10,
-            b'A'..=b'F' => u32::from(b - b'A') + 10,
-            _ => break,
-        };
-        val = (val << 4) | digit;
-        used += 1;
-    }
-    (val, used)
-}
-
-fn skip_horizontal_ws(script: &str, mut pos: usize) -> usize {
-    let bytes = script.as_bytes();
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-        pos += 1;
-    }
-    pos
-}
-
-fn skip_ws_and_comments(script: &str, mut pos: usize) -> usize {
-    let bytes = script.as_bytes();
-    while pos < bytes.len() {
-        if bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        } else if bytes[pos] == b'#' {
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    pos
-}
-
-fn skip_to_statement_end(script: &str, mut pos: usize) -> usize {
-    let bytes = script.as_bytes();
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\n' => return pos + 1,
-            b';' => return pos + 1,
-            b'\'' => {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'\'' {
-                    pos += 1;
-                }
-                if pos < bytes.len() {
-                    pos += 1;
-                }
-            }
-            b'"' => {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'"' {
-                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                        pos += 2;
-                    } else {
-                        pos += 1;
-                    }
-                }
-                if pos < bytes.len() {
-                    pos += 1;
-                }
-            }
-            b'\\' if pos + 1 < bytes.len() => pos += 2,
-            _ => pos += 1,
-        }
-    }
-    pos
 }
 
 fn try_import_static_devenv_nix(
@@ -1404,7 +986,7 @@ fn try_import_static_devenv_nix(
             hook,
         },
     };
-    ensure_devenv_env_vars(&mut lock, project_dir, None)?;
+    ensure_devenv_env_vars(&mut lock, project_dir, None, true)?;
     Ok(Some(lock))
 }
 
@@ -1823,6 +1405,7 @@ fn ensure_devenv_env_vars(
     lock: &mut FlakeDevShellLock,
     project_dir: &Path,
     resolved_profile_override: Option<&str>,
+    force_anchor: bool,
 ) -> Result<(), DevenvBridgeError> {
     let canonical_root = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
     let root_str = canonical_root.to_string_lossy().into_owned();
@@ -1839,11 +1422,33 @@ fn ensure_devenv_env_vars(
             }
         }
     };
+    let crunch_shell_label = canonical_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEVENV_DEVSHELL_NAME)
+        .to_string();
 
-    ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_ROOT", root_str)?;
-    ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_DOTFILE", dotfile_str)?;
-    ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_STATE", state_str)?;
-    ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_PROFILE", default_profile_str)?;
+    if force_anchor {
+        insert_env_bounded(&mut lock.sidecar.env, "DEVENV_ROOT".to_string(), root_str)?;
+        insert_env_bounded(&mut lock.sidecar.env, "DEVENV_DOTFILE".to_string(), dotfile_str)?;
+        insert_env_bounded(&mut lock.sidecar.env, "DEVENV_STATE".to_string(), state_str)?;
+        if resolved_profile_override.is_some()
+            || lock
+                .sidecar
+                .env
+                .get("DEVENV_PROFILE")
+                .is_none_or(|val| val.is_empty() || val == "/build" || val.starts_with("/build/"))
+        {
+            insert_env_bounded(&mut lock.sidecar.env, "DEVENV_PROFILE".to_string(), default_profile_str)?;
+        }
+    } else {
+        ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_ROOT", root_str)?;
+        ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_DOTFILE", dotfile_str)?;
+        ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_STATE", state_str)?;
+        ensure_non_empty_env(&mut lock.sidecar.env, "DEVENV_PROFILE", default_profile_str)?;
+    }
+    ensure_non_empty_env(&mut lock.sidecar.env, "CRUNCH_SHELL", crunch_shell_label)?;
 
     // Scan `DEVENV_PROFILE` for `/nix/store/...` roots and merge deterministically.
     let mut store_set: BTreeSet<String> = lock.store_paths.iter().cloned().collect();
@@ -1859,7 +1464,9 @@ fn ensure_non_empty_env(
     key: &str,
     default_value: String,
 ) -> Result<(), DevenvBridgeError> {
-    let needs_default = env.get(key).is_none_or(|val| val.is_empty());
+    let needs_default = env
+        .get(key)
+        .is_none_or(|val| val.is_empty() || val == "/build" || val.starts_with("/build/"));
     if needs_default {
         insert_env_bounded(env, key.to_string(), default_value)?;
     }
@@ -1894,7 +1501,7 @@ fn ingest_env_pair(
         }
         return Ok(());
     }
-    if !is_transient_env_var(key) {
+    if !is_nix_sandbox_internal_var(key, value) {
         insert_env_bounded(env, key.to_string(), value.to_string())?;
     }
     Ok(())
@@ -1954,7 +1561,7 @@ fn parse_path_entries(
 ) -> Result<(), DevenvBridgeError> {
     for segment in split_path_segments_respecting_braces(path_value) {
         let trimmed = segment.trim();
-        if trimmed.is_empty() || trimmed == NIX_PATH_NOT_SET_SENTINEL || is_shell_path_placeholder(trimmed) {
+        if is_nix_sandbox_path_entry(trimmed) || is_shell_path_placeholder(trimmed) {
             continue;
         }
         push_unique_path_entry(entries, seen, trimmed)?;
@@ -1968,7 +1575,7 @@ fn push_unique_path_entry(
     raw_entry: &str,
 ) -> Result<(), DevenvBridgeError> {
     let trimmed = raw_entry.trim();
-    if trimmed.is_empty() || trimmed == NIX_PATH_NOT_SET_SENTINEL {
+    if is_nix_sandbox_path_entry(trimmed) {
         return Ok(());
     }
     if seen.insert(trimmed.to_string()) {
@@ -2445,5 +2052,278 @@ declare -x shellHook='echo "devenv shell ready"'
         fs::write(dir.path().join("flake.lock"), b"{\"version\":8}\n").unwrap();
         let discovered = auto_discover_devshell(dir.path(), None, "x86_64-linux").unwrap();
         assert_eq!(discovered, AutoDiscovery::CrunchNcl(dir.path().join("crunch.ncl")));
+    }
+
+    #[test]
+    fn import_from_materialized_profile_loads_gc_shell_and_filters_sandbox_vars() {
+        let dir = tempdir().expect("create tempdir");
+        let profile_bin = dir.path().join(".devenv/profile/bin");
+        let gc_dir = dir.path().join(".devenv/gc");
+        fs::create_dir_all(&profile_bin).unwrap();
+        fs::create_dir_all(&gc_dir).unwrap();
+
+        let gc_shell = format!(
+            r#"------------------------------------------------------------
+ WARNING: the existence of this path is not guaranteed.
+ It is an internal implementation detail for pkgs.mkShell.
+------------------------------------------------------------
+
+declare -x CC="clang"
+declare -x CAML_LD_LIBRARY_PATH="{RUSTC_STORE}/lib/ocaml/stublibs"
+declare -x CLASSPATH
+declare -x DEVENV_ROOT="/stale/old/root"
+declare -x DEVENV_TASK_FILE="/nix/store/3123456789abcdfghijklmnpqrsvwxyz-tasks.json"
+declare -x HOME="/homeless-shelter"
+declare -x NIX_BUILD_TOP="/build"
+declare -x NIX_BUILD_CORES="8"
+declare -x NIX_STORE="/nix/store"
+declare -x NIX_LOG_FD="2"
+declare -x SSL_CERT_FILE="/no-cert-file.crt"
+declare -x PATH="/build/bin::{RUSTC_STORE}/bin:{CARGO_STORE}/bin:/build"
+declare -x builder="/nix/store/4123456789abcdfghijklmnpqrsvwxyz-bash-5.3/bin/bash"
+declare -x out="/nix/store/5123456789abcdfghijklmnpqrsvwxyz-devenv-shell"
+declare -x stdenv="/nix/store/6123456789abcdfghijklmnpqrsvwxyz-stdenv-linux"
+declare -x shellHook=$'echo "hello \"quoted\""\necho "\342\234\250 ready"\n'
+"#
+        );
+        fs::write(gc_dir.join("shell"), gc_shell).unwrap();
+
+        let lock = import_from_devenv_dir(dir.path(), "x86_64-linux").unwrap();
+        let canonical_root = fs::canonicalize(dir.path()).unwrap();
+        let canonical_profile = fs::canonicalize(dir.path().join(".devenv/profile")).unwrap();
+
+        // `.devenv/profile/bin` must stay first; `/build` dropped; valid store bins preserved.
+        assert_eq!(lock.sidecar.path_entries[0], canonical_profile.join("bin"));
+        assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{RUSTC_STORE}/bin"))));
+        assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{CARGO_STORE}/bin"))));
+        assert!(lock.sidecar.path_entries.iter().all(|p| !p.to_string_lossy().starts_with("/build")));
+
+        // Real evaluated env vars imported.
+        assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("clang"));
+        assert_eq!(
+            lock.sidecar.env.get("CAML_LD_LIBRARY_PATH").map(String::as_str),
+            Some(format!("{RUSTC_STORE}/lib/ocaml/stublibs").as_str())
+        );
+        assert_eq!(
+            lock.sidecar.env.get("DEVENV_TASK_FILE").map(String::as_str),
+            Some("/nix/store/3123456789abcdfghijklmnpqrsvwxyz-tasks.json")
+        );
+
+        // Sandbox internal vars stripped.
+        for stripped in [
+            "HOME",
+            "NIX_BUILD_TOP",
+            "NIX_BUILD_CORES",
+            "NIX_STORE",
+            "NIX_LOG_FD",
+            "SSL_CERT_FILE",
+            "builder",
+            "out",
+            "stdenv",
+        ] {
+            assert!(!lock.sidecar.env.contains_key(stripped), "{stripped} must be filtered");
+        }
+
+        // Anchored to `project_dir`.
+        assert_eq!(
+            lock.sidecar.env.get("DEVENV_ROOT").map(String::as_str),
+            Some(canonical_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            lock.sidecar.env.get("DEVENV_DOTFILE").map(String::as_str),
+            Some(canonical_root.join(".devenv").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            lock.sidecar.env.get("DEVENV_STATE").map(String::as_str),
+            Some(canonical_root.join(".devenv/state").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            lock.sidecar.env.get("DEVENV_PROFILE").map(String::as_str),
+            Some(canonical_profile.to_string_lossy().as_ref())
+        );
+        assert!(lock.sidecar.env.get("CRUNCH_SHELL").is_some_and(|v| !v.is_empty()));
+
+        // ANSI-C shellHook decoded including octal UTF-8 ✨.
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("echo \"hello \"quoted\"\"\necho \"✨ ready\"\n"));
+    }
+
+    #[test]
+    fn import_from_materialized_profile_falls_back_to_newest_non_empty_shell_sh() {
+        let dir = tempdir().expect("create tempdir");
+        let devenv_dir = dir.path().join(".devenv");
+        fs::create_dir_all(devenv_dir.join("profile/bin")).unwrap();
+
+        fs::write(
+            devenv_dir.join("shell-0001.sh"),
+            "RUSTC_WRAPPER='/old/sccache'\nexport RUSTC_WRAPPER\n",
+        )
+        .unwrap();
+        fs::write(
+            devenv_dir.join("shell-0002.sh"),
+            format!(
+                "RUSTC_WRAPPER='{RUSTC_STORE}/bin/sccache'\nexport RUSTC_WRAPPER\n\
+                 LD_LIBRARY_PATH='{CARGO_STORE}/lib'\nexport LD_LIBRARY_PATH\n\
+                 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-fuse-ld=mold'\n\
+                 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS\n\
+                 HOME='/homeless-shelter'\nexport HOME\n\
+                 enterShell ()\n{{\n  echo 'rwkv enterShell'\n}}\n"
+            ),
+        )
+        .unwrap();
+        // Empty file with lexicographically higher name must be ignored.
+        fs::write(devenv_dir.join("shell-9999.sh"), b"").unwrap();
+
+        let lock = import_from_devenv_dir(dir.path(), "x86_64-linux").unwrap();
+        assert_eq!(
+            lock.sidecar.env.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(format!("{RUSTC_STORE}/bin/sccache").as_str())
+        );
+        assert_eq!(
+            lock.sidecar.env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some(format!("{CARGO_STORE}/lib").as_str())
+        );
+        assert_eq!(
+            lock.sidecar
+                .env
+                .get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+                .map(String::as_str),
+            Some("-C link-arg=-fuse-ld=mold")
+        );
+        assert!(!lock.sidecar.env.contains_key("HOME"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("echo 'rwkv enterShell'"));
+    }
+
+    #[test]
+    fn find_evaluated_devenv_tasks_json_locates_gc_task_config_and_falls_back_to_shell_var() {
+        let dir = tempdir().expect("create tempdir");
+        assert_eq!(find_evaluated_devenv_tasks_json(dir.path()), None);
+
+        let gc_dir = dir.path().join(".devenv/gc");
+        fs::create_dir_all(&gc_dir).unwrap();
+
+        // Fallback via DEVENV_TASK_FILE in `.devenv/gc/shell`.
+        let external_tasks = dir.path().join("evaluated-tasks.json");
+        fs::write(&external_tasks, b"[{\"name\":\"lab:check\"}]\n").unwrap();
+        fs::write(
+            gc_dir.join("shell"),
+            format!("declare -x DEVENV_TASK_FILE=\"{}\"\n", external_tasks.display()),
+        )
+        .unwrap();
+        assert_eq!(find_evaluated_devenv_tasks_json(dir.path()), Some(external_tasks));
+
+        // `.devenv/gc/task-config-*` takes priority over `DEVENV_TASK_FILE`.
+        let gc_task_config = gc_dir.join("task-config-devenv-config-task-config");
+        fs::write(&gc_task_config, b"[{\"name\":\"devenv:enterShell\"}]\n").unwrap();
+        assert_eq!(find_evaluated_devenv_tasks_json(dir.path()), Some(gc_task_config));
+    }
+
+    #[test]
+    fn auto_discover_and_fallback_prioritize_nix_direnv_rc_before_devenv() {
+        let dir = tempdir().expect("create tempdir");
+
+        // `.devenv/gc/shell` alone is discoverable even without `.devenv/profile`.
+        fs::create_dir_all(dir.path().join(".devenv/gc")).unwrap();
+        fs::write(dir.path().join(".devenv/gc/shell"), "declare -x ORIGIN=\"devenv\"\n").unwrap();
+
+        let from_devenv = try_fallback_devshell_without_crunch_ncl(dir.path(), None, "x86_64-linux")
+            .unwrap()
+            .expect("devenv gc shell fallback");
+        assert_eq!(from_devenv.sidecar.env.get("ORIGIN").map(String::as_str), Some("devenv"));
+
+        // Adding `.direnv/flake-profile-*.rc` takes priority over `.devenv/*`.
+        fs::create_dir_all(dir.path().join(".direnv")).unwrap();
+        fs::write(
+            dir.path().join(".direnv/flake-profile-abc123.rc"),
+            "ORIGIN='nix-direnv'\nexport ORIGIN\n",
+        )
+        .unwrap();
+
+        let from_direnv = try_fallback_devshell_without_crunch_ncl(dir.path(), None, "x86_64-linux")
+            .unwrap()
+            .expect("nix-direnv fallback");
+        assert_eq!(from_direnv.sidecar.env.get("ORIGIN").map(String::as_str), Some("nix-direnv"));
+
+        let discovered = auto_discover_devshell(dir.path(), None, "x86_64-linux").unwrap();
+        match discovered {
+            AutoDiscovery::FlakeLock { path, lock } => {
+                assert_eq!(path, dir.path().join(".direnv/flake-profile-abc123.rc"));
+                assert_eq!(lock.sidecar.env.get("ORIGIN").map(String::as_str), Some("nix-direnv"));
+            }
+            other => panic!("expected AutoDiscovery::FlakeLock from .direnv rc, got {other:?}"),
+        }
+
+        // `crunch.ncl` takes precedence over `.direnv/flake-profile-*.rc` in `auto_discover_devshell`.
+        fs::write(dir.path().join("crunch.ncl"), b"{ devShells = {} }\n").unwrap();
+        let discovered = auto_discover_devshell(dir.path(), None, "x86_64-linux").unwrap();
+        assert_eq!(discovered, AutoDiscovery::CrunchNcl(dir.path().join("crunch.ncl")));
+    }
+
+    #[test]
+    fn live_verify_real_repos_compiler_lab_rwkv_clm_and_mneme_if_present() {
+        // 1. compiler-lab (`.devenv/gc/shell` + `.devenv/gc/task-config-*`).
+        let compiler_lab = Path::new("/home/brittonr/git/OnixResearch/compiler-lab");
+        if compiler_lab.join(".devenv/gc/shell").is_file() {
+            let lock = import_from_devenv_dir(compiler_lab, "x86_64-linux").expect("import compiler-lab");
+            assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("clang"));
+            assert!(
+                lock.sidecar.env.get("CAML_LD_LIBRARY_PATH").is_some_and(|v| !v.is_empty()),
+                "compiler-lab must import CAML_LD_LIBRARY_PATH"
+            );
+            assert!(
+                lock.sidecar.env.get("DEVENV_TASK_FILE").is_some_and(|v| v.ends_with("-tasks.json")),
+                "compiler-lab must import DEVENV_TASK_FILE"
+            );
+            assert!(!lock.sidecar.env.contains_key("HOME"), "HOME=/homeless-shelter must be stripped");
+            assert!(!lock.sidecar.env.contains_key("NIX_BUILD_TOP"));
+            assert!(!lock.sidecar.env.contains_key("builder"));
+            assert!(!lock.sidecar.env.contains_key("SSL_CERT_FILE"));
+            assert!(lock.sidecar.path_entries.iter().all(|p| !p.to_string_lossy().starts_with("/build")));
+            assert!(lock.sidecar.hook.as_deref().is_some_and(|h| h.contains("CARGO_HOME")));
+
+            let tasks_json = find_evaluated_devenv_tasks_json(compiler_lab).expect("compiler-lab tasks.json");
+            let tasks_bytes = fs::read(&tasks_json).expect("read tasks.json");
+            let tasks_val: serde_json::Value = serde_json::from_slice(&tasks_bytes).expect("valid tasks JSON");
+            assert!(tasks_val.as_array().is_some_and(|arr| !arr.is_empty()));
+        }
+
+        // 2. rwkv-clm (`.devenv/gc/shell` AND `.devenv/shell-*.sh`).
+        let rwkv_clm = Path::new("/home/brittonr/git/rwkv-clm");
+        if rwkv_clm.join(".devenv/profile").is_dir() {
+            let lock = import_from_devenv_dir(rwkv_clm, "x86_64-linux").expect("import rwkv-clm");
+            assert!(
+                lock.sidecar.env.get("RUSTC_WRAPPER").is_some_and(|v| v.contains("sccache")),
+                "rwkv-clm must import RUSTC_WRAPPER"
+            );
+            assert!(
+                lock.sidecar.env.get("LD_LIBRARY_PATH").is_some_and(|v| v.contains("/nix/store/")),
+                "rwkv-clm must import LD_LIBRARY_PATH"
+            );
+            assert!(
+                lock.sidecar.env.contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
+                "rwkv-clm must import CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+            );
+            assert!(!lock.sidecar.env.contains_key("HOME"), "HOME=/homeless-shelter must be stripped");
+
+            if let Some(shell_sh) = find_newest_devenv_shell_script(rwkv_clm) {
+                let bytes = fs::read(&shell_sh).expect("read newest rwkv-clm shell-*.sh");
+                let sh_lock = import_from_devenv_print_dev_env(&bytes, rwkv_clm, "x86_64-linux")
+                    .expect("parse rwkv-clm shell-*.sh");
+                assert!(sh_lock.sidecar.env.get("RUSTC_WRAPPER").is_some_and(|v| v.contains("sccache")));
+                assert!(sh_lock.sidecar.env.get("LD_LIBRARY_PATH").is_some_and(|v| v.contains("/nix/store/")));
+                assert!(!sh_lock.sidecar.env.contains_key("HOME"));
+            }
+        }
+
+        // 3. mneme (`.direnv/flake-profile-*.rc` auto-discovery).
+        let mneme = Path::new("/home/brittonr/git/OnixResearch/mneme");
+        if crate::flake_devshell_bridge::find_newest_nix_direnv_rc(mneme).is_some() {
+            let fallback = try_fallback_devshell_without_crunch_ncl(mneme, None, "x86_64-linux")
+                .expect("mneme fallback")
+                .expect("mneme lock");
+            assert!(fallback.sidecar.env.get("CC").is_some_and(|v| !v.is_empty()));
+            assert!(!fallback.sidecar.env.contains_key("HOME"));
+            assert!(fallback.sidecar.hook.as_deref().is_some_and(|h| !h.trim().is_empty()));
+            assert!(fallback.sidecar.path_entries.iter().any(|p| p.to_string_lossy().starts_with("/nix/store/")));
+        }
     }
 }

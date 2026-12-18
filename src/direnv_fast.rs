@@ -52,6 +52,7 @@ const WATCHED_INPUT_FILES: &[&str] = &[
     "devenv.nix",
     ".devenv/shell-env.json",
     ".devenv/print-dev-env.sh",
+    ".devenv/gc/shell",
 ];
 
 const INHERITED_LOCK_FILES: &[&str] = &["flake.lock", "crunch.lock", "devenv.lock"];
@@ -216,6 +217,21 @@ pub fn compute_direnv_input_fingerprint(
     }
 
     hash_devenv_profile(&mut hasher, &project_dir.join(DEVENV_PROFILE_REL_PATH))?;
+
+    let _ = hash_sorted_matching_dir(
+        &mut hasher,
+        b"direnv_flake_profile_rc",
+        &project_dir.join(".direnv"),
+        "flake-profile-",
+        ".rc",
+    )?;
+    let _ = hash_sorted_matching_dir(
+        &mut hasher,
+        b"devenv_gc_task_config",
+        &project_dir.join(".devenv").join("gc"),
+        "task-config-",
+        "",
+    )?;
 
     let local_lock_count = hash_sorted_lock_dir(
         &mut hasher,
@@ -871,7 +887,17 @@ fn mtime_nanos_bytes(meta: &fs::Metadata) -> [u8; 16] {
 }
 
 fn hash_sorted_lock_dir(hasher: &mut blake3::Hasher, tag: &[u8], lock_dir: &Path) -> Result<usize, RunError> {
-    let read_dir = match fs::read_dir(lock_dir) {
+    hash_sorted_matching_dir(hasher, tag, lock_dir, "", ".json")
+}
+
+fn hash_sorted_matching_dir(
+    hasher: &mut blake3::Hasher,
+    tag: &[u8],
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> Result<usize, RunError> {
+    let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             update_framed(hasher, tag, b"absent");
@@ -883,33 +909,35 @@ fn hash_sorted_lock_dir(hasher: &mut blake3::Hasher, tag: &[u8], lock_dir: &Path
         }
         Err(err) => {
             return Err(RunError::Internal(format!(
-                "reading devshell lock directory '{}': {err}",
-                lock_dir.display()
+                "reading watched direnv directory '{}': {err}",
+                dir.display()
             )));
         }
     };
 
-    let mut json_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut matched_entries: Vec<(String, PathBuf)> = Vec::new();
     for item in read_dir.take(MAX_LOCK_DIR_ENTRIES) {
         let entry = item.map_err(|err| {
-            RunError::Internal(format!("reading entry in '{}': {err}", lock_dir.display()))
+            RunError::Internal(format!("reading entry in '{}': {err}", dir.display()))
         })?;
         let fname = entry.file_name();
         let Some(name_str) = fname.to_str() else {
             continue;
         };
-        if !name_str.ends_with(".json") {
+        if (!prefix.is_empty() && !name_str.starts_with(prefix))
+            || (!suffix.is_empty() && !name_str.ends_with(suffix))
+        {
             continue;
         }
-        json_entries.push((name_str.to_string(), entry.path()));
+        matched_entries.push((name_str.to_string(), entry.path()));
     }
-    json_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    matched_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let count = json_entries.len();
+    let count = matched_entries.len();
     let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
     update_framed(hasher, tag, &count_u64.to_le_bytes());
 
-    for (name, path) in json_entries {
+    for (name, path) in matched_entries {
         hash_watched_file(hasher, b"lock_entry", &name, &path)?;
     }
 
@@ -1350,5 +1378,38 @@ mod tests {
 
         // JSON format has no interactive shell hook.
         assert!(render_native_shell_hook(DirenvShellFormat::Json).is_err());
+    }
+
+    #[test]
+    fn fingerprint_invalidates_on_flake_profile_rc_and_devenv_gc_artifacts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+
+        let base = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
+
+        fs::create_dir_all(dir.join(".direnv")).unwrap();
+        let rc_path = dir.join(".direnv/flake-profile-abc123.rc");
+        fs::write(&rc_path, "export FOO=1\n").unwrap();
+        let after_rc = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
+        assert_ne!(base, after_rc);
+
+        fs::write(&rc_path, "export FOO=2\n").unwrap();
+        let after_rc_edit = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
+        assert_ne!(after_rc, after_rc_edit);
+
+        fs::create_dir_all(dir.join(".devenv/gc")).unwrap();
+        let gc_shell = dir.join(".devenv/gc/shell");
+        fs::write(&gc_shell, "export DEVENV_SHELL=v1\n").unwrap();
+        let after_gc_shell = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
+        assert_ne!(after_rc_edit, after_gc_shell);
+
+        let task_cfg = dir.join(".devenv/gc/task-config-abc123.json");
+        fs::write(&task_cfg, r#"{"tasks":{}}"#).unwrap();
+        let after_task_cfg = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
+        assert_ne!(after_gc_shell, after_task_cfg);
+
+        fs::write(&task_cfg, r#"{"tasks":{"test":{"exec":"cargo test"}}}"#).unwrap();
+        let after_task_cfg_edit = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
+        assert_ne!(after_task_cfg, after_task_cfg_edit);
     }
 }

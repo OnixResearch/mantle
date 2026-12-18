@@ -36,6 +36,7 @@ mod mutation_lock;
 pub mod nar_listing;
 mod nario;
 pub mod nix_cache_server;
+pub mod nix_grpc_server;
 mod overlay;
 mod path_identity;
 mod policy;

@@ -15,6 +15,7 @@
 //!    local + HTTP/P2P `GET`/`PUT` caching, and safe `ssh` remote evaluation fallback.
 
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -28,7 +29,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crunch_store::CacheAuthConfig;
-use crunch_store::HttpClosureLimits;
 use crunch_store::MultiCacheClient;
 use crunch_store::MultiCachePullOptions;
 use crunch_store::StoreBackend;
@@ -42,6 +42,7 @@ use nix_compat::narinfo::VerifyingKey;
 use nix_compat::store_path::StorePath;
 use serde::Deserialize;
 use serde::Serialize;
+use snix_store::pathinfoservice::PathInfoService;
 use url::Url;
 
 use crate::devenv_bridge::DEVENV_DEVSHELL_NAME;
@@ -382,6 +383,9 @@ pub struct RealiseOptions {
     pub trusted_public_keys: Vec<String>,
     /// Directory where per-project GC root manifests and symlinks are pinned.
     pub gc_root_dir: Option<PathBuf>,
+    /// Optional unprivileged user-store directory (e.g. `~/.local/share/mantle/user-store`)
+    /// used for delta materialisation when `store_prefix` is not writable by the current user.
+    pub user_store_dir: Option<PathBuf>,
     /// When true, skip all network substitution and report missing paths as unresolved.
     pub offline: bool,
     /// Emit diagnostic progress messages to stderr when true.
@@ -395,12 +399,19 @@ pub struct RealiseReport {
     pub total_store_paths: usize,
     /// Count of referenced store paths already present on disk before realisation.
     pub already_present: usize,
-    /// Store paths newly materialized on disk during this call.
+    /// Store paths newly materialized on disk during this call (including missing transitive closure).
     pub newly_realised: Vec<String>,
     /// Store paths still missing on disk after realisation attempts.
     pub missing_unresolved: Vec<String>,
     /// Directory containing the pinned GC root manifest and symlinks, if configured.
     pub gc_root: Option<PathBuf>,
+    /// True when one or more store paths live in or were materialized into `user_store_dir`
+    /// and execution requires an unprivileged overlayfs mount over `store_prefix`.
+    #[serde(default)]
+    pub used_user_store: bool,
+    /// The unprivileged user-store directory when `used_user_store` is true.
+    #[serde(default)]
+    pub user_store_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -413,16 +424,10 @@ struct DevShellGcRootManifest {
     store_paths: Vec<String>,
 }
 
-/// Construct default [`RealiseOptions`] from environment variables and `/etc/nix/nix.conf`.
-///
-/// Resolution order:
-/// - `MANTLE_SUBSTITUTERS` (space/comma-separated),
-/// - `/etc/nix/nix.conf` (`substituters`, `extra-substituters`, `trusted-public-keys`,
-///   `extra-trusted-public-keys`),
-/// - Fallback default [`DEFAULT_NIX_SUBSTITUTER`] and [`DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY`],
-/// - `MANTLE_OFFLINE=1`,
-/// - `gc_root_dir`: `${XDG_STATE_HOME:-$HOME/.local/state}/mantle/gcroots/devshells`.
-pub fn default_realise_options(store_prefix: &str) -> RealiseOptions {
+/// Resolve default substituter URLs and trusted Ed25519 public keys from
+/// `MANTLE_SUBSTITUTERS`, `MANTLE_TRUSTED_PUBLIC_KEYS`, `/etc/nix/nix.conf`, and
+/// the built-in `cache.nixos.org` defaults.
+pub(crate) fn default_substituters_and_trusted_keys() -> (Vec<String>, Vec<String>) {
     let nix_conf_text = read_bounded_utf8_file(Path::new(NIX_CONF_DEFAULT_PATH), MAX_NIX_CONF_BYTES).ok();
     let (nix_conf_subs, nix_conf_keys) =
         nix_conf_text.as_deref().map(parse_nix_conf_substituters_and_keys).unwrap_or_default();
@@ -450,13 +455,30 @@ pub fn default_realise_options(store_prefix: &str) -> RealiseOptions {
         push_unique_string(&mut trusted_public_keys, DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
     }
 
+    (substituters, trusted_public_keys)
+}
+
+/// Construct default [`RealiseOptions`] from environment variables and `/etc/nix/nix.conf`.
+///
+/// Resolution order:
+/// - `MANTLE_SUBSTITUTERS` (space/comma-separated),
+/// - `/etc/nix/nix.conf` (`substituters`, `extra-substituters`, `trusted-public-keys`,
+///   `extra-trusted-public-keys`),
+/// - Fallback default [`DEFAULT_NIX_SUBSTITUTER`] and [`DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY`],
+/// - `MANTLE_OFFLINE=1`,
+/// - `gc_root_dir`: `${XDG_STATE_HOME:-$HOME/.local/state}/mantle/gcroots/devshells`,
+/// - `user_store_dir`: [`crate::nixpkgs_adhoc::default_user_store_dir`].
+pub fn default_realise_options(store_prefix: &str) -> RealiseOptions {
+    let (substituters, trusted_public_keys) = default_substituters_and_trusted_keys();
     let gc_root_dir = resolve_default_gc_root_dir();
+    let user_store_dir = Some(crate::nixpkgs_adhoc::default_user_store_dir());
 
     RealiseOptions {
         store_prefix: store_prefix.to_string(),
         substituters,
         trusted_public_keys,
         gc_root_dir,
+        user_store_dir,
         offline: is_env_truthy("MANTLE_OFFLINE"),
         verbose: false,
     }
@@ -603,8 +625,10 @@ fn scan_store_paths_with_prefix(text: &str, search_prefix: &str, out: &mut BTree
     }
 }
 
-/// Ensure all store paths referenced by `lock` are materialized on disk under `opts.store_prefix`,
-/// pulling missing closures via `crunch_store::MultiCacheClient`, and pin an automatic GC root
+/// Ensure all store paths referenced by `lock` are materialized on disk under `opts.store_prefix`
+/// (or under `opts.user_store_dir` when `opts.store_prefix` is not writable by the current user),
+/// pulling missing transitive closures via `crunch_store::MultiCacheClient` while skipping paths
+/// already present in either `store_prefix` or `user_store_dir`, and pin an automatic GC root
 /// manifest + symlinks under `opts.gc_root_dir/<blake3(canonical_project_dir)>`.
 pub fn ensure_devshell_store_paths_materialized(
     project_dir: &Path,
@@ -618,12 +642,17 @@ pub fn ensure_devshell_store_paths_materialized(
 
     let collected = collect_lock_store_paths(lock, store_prefix);
     let total_store_paths = collected.len();
+    let configured_user_store = opts.user_store_dir.as_deref();
 
     let mut present_paths = BTreeSet::new();
     let mut missing_paths = Vec::new();
+    let mut used_user_store = false;
     for path in &collected {
         if Path::new(path).exists() {
             present_paths.insert(path.clone());
+        } else if path_exists_in_user_store(path, configured_user_store) {
+            present_paths.insert(path.clone());
+            used_user_store = true;
         } else {
             missing_paths.push(path.clone());
         }
@@ -637,15 +666,36 @@ pub fn ensure_devshell_store_paths_materialized(
         if opts.offline || opts.substituters.is_empty() {
             missing_unresolved = missing_paths;
         } else {
-            let pull_outcome = pull_missing_store_paths(&missing_paths, store_prefix, opts)?;
+            let pull_req = DeltaPullRequest {
+                requested_paths: &missing_paths,
+                store_prefix,
+                user_store_dir: configured_user_store,
+                substituters: &opts.substituters,
+                trusted_public_keys: &opts.trusted_public_keys,
+                gc_root_dir: opts.gc_root_dir.as_deref(),
+                verbose: opts.verbose,
+            };
+            let pull_outcome = pull_missing_store_paths_delta(&pull_req)?;
+            if pull_outcome.used_user_store && !pull_outcome.pulled_paths.is_empty() {
+                used_user_store = true;
+            }
             for pulled_path in pull_outcome.pulled_paths {
-                if Path::new(&pulled_path).exists() {
+                if Path::new(&pulled_path).exists()
+                    || path_exists_in_user_store(&pulled_path, Some(&pull_outcome.target_dir))
+                {
+                    if !Path::new(&pulled_path).exists() && pull_outcome.used_user_store {
+                        used_user_store = true;
+                    }
                     newly_realised_set.insert(pulled_path.clone());
                     present_paths.insert(pulled_path);
                 }
             }
             for requested in missing_paths {
                 if Path::new(&requested).exists() {
+                    newly_realised_set.insert(requested.clone());
+                    present_paths.insert(requested);
+                } else if path_exists_in_user_store(&requested, configured_user_store) {
+                    used_user_store = true;
                     newly_realised_set.insert(requested.clone());
                     present_paths.insert(requested);
                 } else {
@@ -655,10 +705,23 @@ pub fn ensure_devshell_store_paths_materialized(
         }
     }
 
+    let active_user_store = if used_user_store {
+        opts.user_store_dir.clone()
+    } else {
+        None
+    };
+
     let gc_root = match opts.gc_root_dir.as_deref() {
         Some(gc_base_dir) => {
             let pinned_paths: Vec<String> = present_paths.into_iter().collect();
-            Some(pin_devshell_gc_root(gc_base_dir, project_dir, lock, store_prefix, &pinned_paths)?)
+            Some(pin_devshell_gc_root(
+                gc_base_dir,
+                project_dir,
+                lock,
+                store_prefix,
+                active_user_store.as_deref(),
+                &pinned_paths,
+            )?)
         }
         None => None,
     };
@@ -669,12 +732,54 @@ pub fn ensure_devshell_store_paths_materialized(
         newly_realised: newly_realised_set.into_iter().collect(),
         missing_unresolved,
         gc_root,
+        used_user_store,
+        user_store_dir: active_user_store,
     })
 }
 
-struct PullMissingOutcome {
-    pulled_paths: Vec<String>,
+fn path_exists_in_user_store(logical_store_path: &str, user_store_dir: Option<&Path>) -> bool {
+    let Some(usd) = user_store_dir else {
+        return false;
+    };
+    let Some(basename) = Path::new(logical_store_path).file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if basename.is_empty() || basename.contains('/') {
+        return false;
+    }
+    usd.join(basename).exists()
 }
+
+/// Request parameters for delta transitive-closure materialisation shared between
+/// [`ensure_devshell_store_paths_materialized`] and `nixpkgs_adhoc::materialize_adhoc_packages_sync`.
+pub(crate) struct DeltaPullRequest<'a> {
+    pub requested_paths: &'a [String],
+    pub store_prefix: &'a str,
+    pub user_store_dir: Option<&'a Path>,
+    pub substituters: &'a [String],
+    pub trusted_public_keys: &'a [String],
+    pub gc_root_dir: Option<&'a Path>,
+    pub verbose: bool,
+}
+
+/// Outcome of a delta transitive-closure pull into either `store_prefix` (writable)
+/// or an unprivileged `user_store_dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeltaPullOutcome {
+    /// Logical store paths (`<store_prefix>/<hash>-<name>`) newly materialized into `target_dir`.
+    pub pulled_paths: Vec<String>,
+    /// Number of closure members skipped because they already existed in `store_prefix`
+    /// or `user_store_dir`.
+    pub skipped_already_present: usize,
+    /// True when `store_prefix` was not writable and paths were materialized into `user_store_dir`.
+    pub used_user_store: bool,
+    /// Physical directory where pulled paths were exported.
+    pub target_dir: PathBuf,
+    /// Optional preflight diagnostic if multi-cache preflight failed.
+    pub preflight_error: Option<String>,
+}
+
+const MAX_DELTA_PULL_BATCH_SIZE: usize = 64;
 
 #[derive(Debug)]
 struct AdmittedSubstituterLease;
@@ -739,13 +844,24 @@ impl StoreSourceAdmission for ConfiguredSubstituterAdmission {
     }
 }
 
-fn pull_missing_store_paths(
-    missing_paths: &[String],
-    store_prefix: &str,
-    opts: &RealiseOptions,
-) -> Result<PullMissingOutcome, RunError> {
-    let mut verifying_keys = Vec::with_capacity(opts.trusted_public_keys.len());
-    for raw_key in &opts.trusted_public_keys {
+/// Pull each missing store path and its **missing transitive closure** from configured
+/// `crunch_store` substituters with Ed25519 signature verification, skipping any closure
+/// path that already exists on disk in `store_prefix` OR `user_store_dir`.
+///
+/// When `store_prefix` is writable by the current user, paths are exported directly into
+/// `store_prefix`. When `store_prefix` is read-only (e.g. `/nix/store` `0:30000 1775`),
+/// only the minimal delta closure is exported into `user_store_dir` (`used_user_store = true`).
+pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Result<DeltaPullOutcome, RunError> {
+    let store_prefix = req.store_prefix.trim_end_matches('/');
+    if store_prefix.is_empty() || !store_prefix.starts_with('/') {
+        return Err(RunError::Internal(format!(
+            "store_prefix must be an absolute path, got '{}'",
+            req.store_prefix
+        )));
+    }
+
+    let mut verifying_keys = Vec::with_capacity(req.trusted_public_keys.len());
+    for raw_key in req.trusted_public_keys {
         let trimmed = raw_key.trim();
         if trimmed.is_empty() {
             continue;
@@ -755,32 +871,66 @@ fn pull_missing_store_paths(
         verifying_keys.push(parsed);
     }
 
-    let mut parsed_store_paths = Vec::with_capacity(missing_paths.len());
-    for raw_path in missing_paths {
+    let mut parsed_store_paths = Vec::with_capacity(req.requested_paths.len());
+    for raw_path in req.requested_paths {
         if let Ok(sp) = StorePath::<String>::from_absolute_path_with_prefix(raw_path.as_bytes(), store_prefix) {
-            parsed_store_paths.push((raw_path.clone(), sp));
+            parsed_store_paths.push(sp);
+        } else if raw_path.starts_with("/nix/store/")
+            && let Ok(sp) = StorePath::<String>::from_absolute_path(raw_path.as_bytes())
+        {
+            parsed_store_paths.push(sp);
         }
     }
+
+    let store_writable = crate::nixpkgs_adhoc::is_store_dir_writable(Path::new(store_prefix));
+    let (target_dir, used_user_store) = if store_writable {
+        let dir = PathBuf::from(store_prefix);
+        if !dir.exists() {
+            fs::create_dir_all(&dir).map_err(|err| {
+                RunError::Internal(format!("creating store output directory '{}': {err}", dir.display()))
+            })?;
+        }
+        (dir, false)
+    } else if let Some(usd) = req.user_store_dir {
+        fs::create_dir_all(usd).map_err(|err| {
+            RunError::Internal(format!("creating unprivileged user-store directory '{}': {err}", usd.display()))
+        })?;
+        (usd.to_path_buf(), true)
+    } else {
+        return Err(RunError::Internal(format!(
+            "store prefix '{store_prefix}' is not writable and no user_store_dir is configured"
+        )));
+    };
+
     if parsed_store_paths.is_empty() {
-        return Ok(PullMissingOutcome {
+        return Ok(DeltaPullOutcome {
             pulled_paths: Vec::new(),
+            skipped_already_present: 0,
+            used_user_store,
+            target_dir,
+            preflight_error: None,
         });
     }
 
-    let output_dir = PathBuf::from(store_prefix);
-    if !output_dir.exists() {
-        fs::create_dir_all(&output_dir).map_err(|err| {
-            RunError::Internal(format!("creating store output directory '{}': {err}", output_dir.display()))
-        })?;
-    }
-
-    let prefix_hash = blake3::hash(store_prefix.as_bytes()).to_hex().to_string();
+    let state_key = blake3::hash(format!("{store_prefix}\0{}", target_dir.display()).as_bytes())
+        .to_hex()
+        .to_string();
     let temp_state_guard;
-    let state_dir = if let Some(ref gc_dir) = opts.gc_root_dir {
+    let state_dir = if let Some(gc_dir) = req.gc_root_dir {
         temp_state_guard = None;
-        let dir = gc_dir.join(".store-state").join(&prefix_hash[..16]);
+        let dir = gc_dir.join(".store-state").join(&state_key[..16]);
         fs::create_dir_all(&dir)
             .map_err(|err| RunError::Internal(format!("creating realise store state '{}': {err}", dir.display())))?;
+        dir
+    } else if used_user_store {
+        temp_state_guard = None;
+        let parent = target_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let dir = parent.join(".mantle-user-store-state").join(&state_key[..16]);
+        fs::create_dir_all(&dir)
+            .map_err(|err| RunError::Internal(format!("creating user-store state '{}': {err}", dir.display())))?;
         dir
     } else {
         let tmp = tempfile::Builder::new()
@@ -794,10 +944,10 @@ fn pull_missing_store_paths(
 
     let auth = CacheAuthConfig::from_env()
         .map_err(|err| RunError::Internal(format!("loading cache auth from environment: {err}")))?;
-    let admission = Arc::new(ConfiguredSubstituterAdmission::new(&opts.substituters, store_prefix));
+    let admission = Arc::new(ConfiguredSubstituterAdmission::new(req.substituters, store_prefix));
     let trust_unsigned = verifying_keys.is_empty();
     let multi_opts = MultiCachePullOptions {
-        cache_urls: opts.substituters.clone(),
+        cache_urls: req.substituters.to_vec(),
         trusted_public_keys: verifying_keys,
         auth,
         trust_unsigned,
@@ -806,59 +956,139 @@ fn pull_missing_store_paths(
     let store_config = StoreConfig {
         backend: StoreBackend::Snix,
         state_dir,
-        output_dir,
+        output_dir: target_dir.clone(),
         remote_cache_urls: Vec::new(),
         fallback_mode: StoreFallbackMode::Practical,
         store_dir: store_prefix.to_string(),
         base_state_dirs: Vec::new(),
         source_admission: Some(admission),
     };
-    let store_prefix_owned = store_prefix.trim_end_matches('/').to_string();
-    let verbose = opts.verbose;
+    let store_prefix_owned = store_prefix.to_string();
+    let user_store_owned = req.user_store_dir.map(Path::to_path_buf);
+    let target_dir_for_report = target_dir.clone();
+    let verbose = req.verbose;
 
-    let pulled_paths = run_future_blocking(async move {
+    let (pulled_paths, skipped_already_present, preflight_error) = run_future_blocking(async move {
         let handle = StoreHandle::open(store_config)
             .await
-            .map_err(|err| RunError::Internal(format!("opening store handle for devShell realisation: {err}")))?;
+            .map_err(|err| RunError::Internal(format!("opening store handle for delta realisation: {err}")))?;
 
         let mut client = match MultiCacheClient::preflight(&handle, multi_opts).await {
             Ok(client) => client,
             Err(err) => {
+                let msg = err.to_string();
                 if verbose {
-                    eprintln!("mantle: devshell multi-cache preflight warning: {err}");
+                    eprintln!("mantle: multi-cache preflight warning: {msg}");
                 }
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0usize, Some(msg)));
             }
         };
 
-        let mut realised = BTreeSet::new();
-        for (raw_path, store_path) in &parsed_store_paths {
-            if Path::new(raw_path).exists() {
-                realised.insert(raw_path.clone());
+        let is_in_base = |sp: &StorePath<String>| -> bool {
+            Path::new(&store_prefix_owned).join(sp.to_string()).exists()
+        };
+        let is_in_user_store = |sp: &StorePath<String>| -> bool {
+            user_store_owned
+                .as_ref()
+                .is_some_and(|dir| dir.join(sp.to_string()).exists())
+        };
+
+        let mut visited: BTreeSet<[u8; 20]> = BTreeSet::new();
+        let mut pull_queue: VecDeque<StorePath<String>> = VecDeque::new();
+        let mut inspect_existing_queue: VecDeque<StorePath<String>> = VecDeque::new();
+        let mut skipped_already_present: usize = 0;
+        let mut realised: BTreeSet<String> = BTreeSet::new();
+
+        for sp in parsed_store_paths {
+            if visited.len() >= MAX_STORE_PATHS || !visited.insert(*sp.digest()) {
                 continue;
             }
-            match client.import_closure(&handle, store_path, HttpClosureLimits::default()).await {
+            if is_in_base(&sp) {
+                skipped_already_present = skipped_already_present.saturating_add(1);
+            } else if is_in_user_store(&sp) {
+                skipped_already_present = skipped_already_present.saturating_add(1);
+                inspect_existing_queue.push_back(sp);
+            } else {
+                pull_queue.push_back(sp);
+            }
+        }
+
+        // Bounded BFS across missing transitive references while skipping any
+        // closure member already present on disk in `store_prefix` or `user_store_dir`.
+        for _wave in 0..MAX_STORE_PATHS {
+            while let Some(existing_sp) = inspect_existing_queue.pop_front() {
+                if let Ok(Some(pi)) = handle.pathinfo_service().get(*existing_sp.digest()).await {
+                    for ref_sp in pi.references {
+                        if visited.len() >= MAX_STORE_PATHS || !visited.insert(*ref_sp.digest()) {
+                            continue;
+                        }
+                        if is_in_base(&ref_sp) {
+                            skipped_already_present = skipped_already_present.saturating_add(1);
+                        } else if is_in_user_store(&ref_sp) {
+                            skipped_already_present = skipped_already_present.saturating_add(1);
+                            inspect_existing_queue.push_back(ref_sp);
+                        } else {
+                            pull_queue.push_back(ref_sp);
+                        }
+                    }
+                }
+            }
+
+            if pull_queue.is_empty() {
+                break;
+            }
+
+            let mut batch = Vec::with_capacity(pull_queue.len().min(MAX_DELTA_PULL_BATCH_SIZE));
+            while batch.len() < MAX_DELTA_PULL_BATCH_SIZE {
+                let Some(next) = pull_queue.pop_front() else {
+                    break;
+                };
+                batch.push(next);
+            }
+
+            match client.import_paths(&handle, &batch).await {
                 Ok(report) => {
-                    for pulled in report.pull.paths {
+                    for pulled in report.paths {
                         let abs = format!("{store_prefix_owned}/{}", pulled.store_path);
                         realised.insert(abs);
                     }
-                    if Path::new(raw_path).exists() {
-                        realised.insert(raw_path.clone());
+                    for sp in &batch {
+                        if let Ok(Some(pi)) = handle.pathinfo_service().get(*sp.digest()).await {
+                            for ref_sp in pi.references {
+                                if visited.len() >= MAX_STORE_PATHS || !visited.insert(*ref_sp.digest()) {
+                                    continue;
+                                }
+                                if is_in_base(&ref_sp) {
+                                    skipped_already_present = skipped_already_present.saturating_add(1);
+                                } else if is_in_user_store(&ref_sp) {
+                                    skipped_already_present = skipped_already_present.saturating_add(1);
+                                    inspect_existing_queue.push_back(ref_sp);
+                                } else {
+                                    pull_queue.push_back(ref_sp);
+                                }
+                            }
+                        }
                     }
                 }
                 Err(err) => {
                     if verbose {
-                        eprintln!("mantle: could not realise '{raw_path}' from substituters: {err}");
+                        eprintln!("mantle: could not realise delta batch from substituters: {err}");
                     }
                 }
             }
         }
-        Ok(realised.into_iter().collect())
+
+        Ok((realised.into_iter().collect::<Vec<String>>(), skipped_already_present, None))
     })?;
 
     drop(temp_state_guard);
-    Ok(PullMissingOutcome { pulled_paths })
+    Ok(DeltaPullOutcome {
+        pulled_paths,
+        skipped_already_present,
+        used_user_store,
+        target_dir: target_dir_for_report,
+        preflight_error,
+    })
 }
 
 fn run_future_blocking<T, F>(future: F) -> Result<T, RunError>
@@ -891,6 +1121,7 @@ fn pin_devshell_gc_root(
     project_dir: &Path,
     lock: &FlakeDevShellLock,
     store_prefix: &str,
+    user_store_dir: Option<&Path>,
     store_paths: &[String],
 ) -> Result<PathBuf, RunError> {
     let canonical_project = canonicalize_or_normalize(project_dir);
@@ -913,7 +1144,17 @@ fn pin_devshell_gc_root(
         }
         desired_links.insert(basename.to_string());
         let link_path = root_dir.join(basename);
-        replace_symlink(Path::new(store_path), &link_path)?;
+        let logical_target = Path::new(store_path);
+        let physical_target = if logical_target.exists() {
+            logical_target.to_path_buf()
+        } else if let Some(usd) = user_store_dir
+            && usd.join(basename).exists()
+        {
+            usd.join(basename)
+        } else {
+            logical_target.to_path_buf()
+        };
+        replace_symlink(&physical_target, &link_path)?;
     }
 
     // Remove stale symlinks from older generations of this project's devShell so unreferenced
@@ -1970,6 +2211,7 @@ mod tests {
             substituters: vec![cache_url],
             trusted_public_keys: vec![verifying_key.to_string()],
             gc_root_dir: Some(gc_root_dir.clone()),
+            user_store_dir: None,
             offline: false,
             verbose: false,
         };
@@ -1979,6 +2221,8 @@ mod tests {
         assert_eq!(report.already_present, 1);
         assert_eq!(report.newly_realised, vec![missing_abs.clone()]);
         assert!(report.missing_unresolved.is_empty());
+        assert!(!report.used_user_store);
+        assert_eq!(report.user_store_dir, None);
 
         // Verify the missing path is genuinely materialized on disk with exact content.
         assert_eq!(fs::read(&missing_abs).unwrap(), file_contents);
@@ -2046,6 +2290,7 @@ mod tests {
             substituters: vec!["http://127.0.0.1:1".to_string()],
             trusted_public_keys: Vec::new(),
             gc_root_dir: Some(gc_root_dir),
+            user_store_dir: None,
             offline: true,
             verbose: false,
         };
@@ -2056,6 +2301,233 @@ mod tests {
         assert!(report.newly_realised.is_empty());
         assert_eq!(report.missing_unresolved, vec![missing_abs]);
         assert!(report.gc_root.is_some());
+        assert!(!report.used_user_store);
+        assert_eq!(report.user_store_dir, None);
+    }
+
+    #[cfg(unix)]
+    struct RestoreDirModeGuard {
+        dir: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(unix)]
+    async fn publish_signed_file_to_server_store(
+        server_store: &StoreHandle,
+        signing_key: &SigningKey<ed25519_dalek::SigningKey>,
+        store_prefix: &str,
+        name: &str,
+        digest_seed: u8,
+        contents: &[u8],
+        references: Vec<StorePath<String>>,
+    ) -> StorePath<String> {
+        let mut writer = server_store.blob_service().open_write().await;
+        writer.write_all(contents).await.unwrap();
+        let blob_digest = writer.close().await.unwrap();
+        let node = Node::File {
+            digest: blob_digest,
+            size: contents.len() as u64,
+            executable: true,
+        };
+        let (mut nar_reader, nar_writer) = tokio::io::duplex(64 * 1024);
+        let node_clone = node.clone();
+        let bs = server_store.blob_service();
+        let ds = server_store.directory_service();
+        let write_task = tokio::spawn(async move { snix_store::nar::write_nar(nar_writer, &node_clone, bs, ds).await });
+        let mut nar_buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut nar_reader, &mut nar_buf).await.unwrap();
+        write_task.await.unwrap().unwrap();
+
+        let nar_sha256: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&nar_buf).into()
+        };
+        let store_path = StorePath::<String>::from_name_and_digest_fixed(name, [digest_seed; 20]).unwrap();
+        let mut sorted_refs = references;
+        sorted_refs.sort_by_key(ToString::to_string);
+        let ref_views: Vec<nix_compat::store_path::StorePathRef<'_>> =
+            sorted_refs.iter().map(StorePath::as_ref).collect();
+        let fp = fingerprint_with_store_dir(
+            &store_path.as_ref(),
+            &nar_sha256,
+            nar_buf.len() as u64,
+            ref_views.iter(),
+            store_prefix,
+        );
+        let sig = signing_key.sign(fp.as_bytes()).to_owned();
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: sorted_refs,
+            nar_sha256,
+            nar_size: nar_buf.len() as u64,
+            signatures: vec![sig],
+            deriver: None,
+            ca: None,
+        };
+        server_store.pathinfo_service().put(path_info).await.unwrap();
+        store_path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ensure_materialized_delta_pulls_missing_closure_into_user_store_skipping_readonly_base() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Skip if running as root (uid 0 ignores 0o555 read-only directory mode).
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let tmp = tempdir().unwrap();
+        let base_store = tmp.path().join("readonly-base-store");
+        let user_store = tmp.path().join("user-store");
+        fs::create_dir_all(&base_store).unwrap();
+        let store_prefix = base_store.to_string_lossy().into_owned();
+
+        let secret = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
+        let public = ed25519_dalek::VerifyingKey::from(&secret);
+        let signing_key = SigningKey::new("test-delta-cache-1".to_string(), secret);
+        let verifying_key = VerifyingKey::new("test-delta-cache-1".to_string(), public);
+
+        let server_state = tmp.path().join("server-state");
+        let server_output = tmp.path().join("server-output");
+        fs::create_dir_all(&server_state).unwrap();
+        fs::create_dir_all(&server_output).unwrap();
+        let server_store = Arc::new(
+            StoreHandle::open(StoreConfig::new(StoreBackend::Snix, server_state, server_output, store_prefix.clone()))
+                .await
+                .unwrap(),
+        );
+
+        // Closure: root -> mid -> leaf_in_base (where leaf_in_base ALREADY exists in read-only base_store!)
+        let leaf_sp = publish_signed_file_to_server_store(
+            &server_store,
+            &signing_key,
+            &store_prefix,
+            "base-glibc-2.40",
+            11,
+            b"base-lib",
+            Vec::new(),
+        )
+        .await;
+        let mid_sp = publish_signed_file_to_server_store(
+            &server_store,
+            &signing_key,
+            &store_prefix,
+            "missing-libyyjson-0.10",
+            12,
+            b"mid-lib",
+            vec![leaf_sp.clone()],
+        )
+        .await;
+        let root_sp = publish_signed_file_to_server_store(
+            &server_store,
+            &signing_key,
+            &store_prefix,
+            "fastfetch-2.72.0",
+            13,
+            b"#!/bin/sh\necho fastfetch\n",
+            vec![mid_sp.clone(), leaf_sp.clone()],
+        )
+        .await;
+
+        // Pre-populate leaf_in_base in base_store and lock base_store read-only (0o555).
+        let leaf_in_base = base_store.join(leaf_sp.to_string());
+        fs::write(&leaf_in_base, b"base-lib").unwrap();
+        fs::set_permissions(&base_store, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore_guard = RestoreDirModeGuard {
+            dir: base_store.clone(),
+            mode: 0o755,
+        };
+
+        let server_cfg = NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: store_prefix.clone(),
+            priority: 20,
+            compression: ServeCompression::None,
+            signing_key: Some(signing_key),
+            allow_upload: false,
+            upload_bearer_token: None,
+            log_dir: None,
+            realisations_dir: None,
+        };
+        let server_handle = spawn_nix_cache_server(Arc::clone(&server_store), server_cfg).await.unwrap();
+        let cache_url = server_handle.base_url();
+
+        let root_abs = root_sp.to_absolute_path_with_prefix(&store_prefix);
+        let mid_abs = mid_sp.to_absolute_path_with_prefix(&store_prefix);
+        let project_dir = tmp.path().join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let gc_root_dir = tmp.path().join("gcroots");
+
+        let lock = FlakeDevShellLock {
+            schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+            name: "default".to_string(),
+            system: "x86_64-linux".to_string(),
+            flake_lock_blake3: None,
+            drv_path: None,
+            store_paths: vec![root_abs.clone()],
+            sidecar: ShellSidecar {
+                version: SUPPORTED_SIDECAR_VERSION,
+                env: BTreeMap::new(),
+                path_entries: Vec::new(),
+                hook: None,
+            },
+        };
+
+        let opts = RealiseOptions {
+            store_prefix: store_prefix.clone(),
+            substituters: vec![cache_url],
+            trusted_public_keys: vec![verifying_key.to_string()],
+            gc_root_dir: Some(gc_root_dir.clone()),
+            user_store_dir: Some(user_store.clone()),
+            offline: false,
+            verbose: false,
+        };
+
+        let report = ensure_devshell_store_paths_materialized(&project_dir, &lock, &opts).unwrap();
+        assert_eq!(report.total_store_paths, 1);
+        assert_eq!(report.already_present, 0);
+        assert!(report.used_user_store);
+        assert_eq!(report.user_store_dir.as_deref(), Some(user_store.as_path()));
+        assert!(report.missing_unresolved.is_empty());
+        assert!(report.newly_realised.contains(&root_abs));
+        assert!(report.newly_realised.contains(&mid_abs));
+        assert_eq!(report.newly_realised.len(), 2);
+
+        // Delta assertion: root & mid are in user_store; leaf_in_base was SKIPPED and is NOT in user_store!
+        assert!(user_store.join(root_sp.to_string()).exists());
+        assert!(user_store.join(mid_sp.to_string()).exists());
+        assert!(!user_store.join(leaf_sp.to_string()).exists());
+        assert_eq!(fs::read(user_store.join(root_sp.to_string())).unwrap(), b"#!/bin/sh\necho fastfetch\n");
+        assert_eq!(fs::read(user_store.join(mid_sp.to_string())).unwrap(), b"mid-lib");
+
+        // Verify GC root symlink points to the physical user_store entry.
+        let gc_root = report.gc_root.expect("gc root expected");
+        assert_eq!(
+            fs::read_link(gc_root.join(root_sp.to_string())).unwrap(),
+            user_store.join(root_sp.to_string())
+        );
+
+        server_handle.shutdown().await.unwrap();
+
+        // Second offline call detects root in user_store_dir and reports used_user_store = true!
+        let offline_opts = RealiseOptions { offline: true, ..opts };
+        let report2 = ensure_devshell_store_paths_materialized(&project_dir, &lock, &offline_opts).unwrap();
+        assert_eq!(report2.already_present, 1);
+        assert!(report2.newly_realised.is_empty());
+        assert!(report2.missing_unresolved.is_empty());
+        assert!(report2.used_user_store);
+        assert_eq!(report2.user_store_dir.as_deref(), Some(user_store.as_path()));
     }
 
     // ---- #2: Content-Addressed DevShell Cache (Local + HTTP PUT/GET) & Remote Eval tests ----

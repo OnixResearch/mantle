@@ -19,6 +19,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::SystemTime;
 
 use crunch_shell::ShellSidecar;
 use serde::Deserialize;
@@ -47,6 +48,7 @@ const MAX_DEVSHELL_NAME_BYTES: usize = 128;
 const MAX_SYSTEM_BYTES: usize = 64;
 const MAX_FLAKE_REF_BYTES: usize = 1024;
 const MAX_STDERR_SNIPPET_BYTES: usize = 2048;
+const MAX_DIRENV_DIR_SCAN_ENTRIES: usize = 16_384;
 
 const TRANSIENT_BUILDER_ENV_VARS: &[&str] = &[
     "TEMP",
@@ -59,6 +61,81 @@ const TRANSIENT_BUILDER_ENV_VARS: &[&str] = &[
     "PWD",
     "OLDPWD",
     "_",
+];
+
+/// Nix builder / sandbox / shell-runtime internal variables stripped when importing evaluated
+/// `.devenv/gc/shell`, `.devenv/shell-*.sh`, or `nix-direnv` `.direnv/flake-profile-*.rc` files.
+const NIX_SANDBOX_INTERNAL_VARS: &[&str] = &[
+    "NIX_BUILD_TOP",
+    "NIX_BUILD_CORES",
+    "NIX_STORE",
+    "NIX_LOG_FD",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "TEMPDIR",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "BASHOPTS",
+    "BASH_VERSINFO",
+    "BASH_LINENO",
+    "BASH_SOURCE",
+    "DIRSTACK",
+    "SHELLOPTS",
+    "EUID",
+    "UID",
+    "PPID",
+    "GROUPS",
+    "FUNCNAME",
+    "PIPESTATUS",
+    "LINENO",
+    "OPTERR",
+    "HOSTNAME",
+    "HOSTTYPE",
+    "MACHTYPE",
+    "OSTYPE",
+    "IFS",
+    "OPTIND",
+    "OPTARG",
+    "PS1",
+    "PS2",
+    "PS4",
+    "builder",
+    "buildPhase",
+    "out",
+    "outputs",
+    "name",
+    "stdenv",
+    "system",
+    "phases",
+    "dontAddDisableDepTrack",
+    "preferLocalBuild",
+    "allowSubstitutes",
+    "doCheck",
+    "doInstallCheck",
+    "strictDeps",
+    "structuredAttrs",
+    "__structuredAttrs",
+    "depsBuildBuild",
+    "depsBuildBuildPropagated",
+    "depsBuildTarget",
+    "depsBuildTargetPropagated",
+    "depsHostHost",
+    "depsHostHostPropagated",
+    "depsTargetTarget",
+    "depsTargetTargetPropagated",
+    "buildInputs",
+    "nativeBuildInputs",
+    "propagatedBuildInputs",
+    "propagatedNativeBuildInputs",
+    "configureFlags",
+    "cmakeFlags",
+    "mesonFlags",
+    "patches",
+    "src",
+    "srcs",
 ];
 
 const INPUT_ENV_KEYS_FOR_BIN_PATH: &[&str] = &["nativeBuildInputs", "buildInputs", "propagatedBuildInputs"];
@@ -123,6 +200,8 @@ pub enum FlakeDevShellBridgeError {
     InvalidForeignDrvJson(String),
     /// Malformed or schema-invalid persisted `.mantle/devshell-lock/*.json` payload.
     InvalidLockFile(String),
+    /// Malformed or unrecognizable `nix-direnv` `.direnv/flake-profile-*.rc` cache file.
+    InvalidDirenvRc(String),
     /// Extracted environment/path/store-path collection exceeded safety bounds.
     LimitExceeded { kind: &'static str, limit: usize },
     /// `nix` executable was not found on this zero-Nix host.
@@ -161,6 +240,7 @@ impl fmt::Display for FlakeDevShellBridgeError {
             Self::InvalidDevEnvJson(msg) => write!(f, "invalid nix print-dev-env JSON: {msg}"),
             Self::InvalidForeignDrvJson(msg) => write!(f, "invalid foreign derivation JSON: {msg}"),
             Self::InvalidLockFile(msg) => write!(f, "invalid devShell lock file: {msg}"),
+            Self::InvalidDirenvRc(msg) => write!(f, "invalid nix-direnv flake-profile .rc: {msg}"),
             Self::LimitExceeded { kind, limit } => write!(f, "{kind} count exceeds limit of {limit}"),
             Self::NixNotInstalled {
                 binary,
@@ -326,6 +406,23 @@ fn is_transient_builder_var(key: &str) -> bool {
     TRANSIENT_BUILDER_ENV_VARS.contains(&key)
 }
 
+/// Returns `true` when `(key, value)` is a Nix builder / sandbox / shell-runtime internal variable
+/// that must be stripped when importing evaluated `.devenv/gc/shell`, `.devenv/shell-*.sh`, or
+/// `nix-direnv` `.direnv/flake-profile-*.rc` files.
+pub fn is_nix_sandbox_internal_var(key: &str, value: &str) -> bool {
+    if key == "HOME" {
+        return value == "/homeless-shelter" || value.starts_with("/build");
+    }
+    if matches!(key, "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE") && value == "/no-cert-file.crt" {
+        return true;
+    }
+    NIX_SANDBOX_INTERNAL_VARS.contains(&key)
+}
+
+pub(crate) fn is_nix_sandbox_path_entry(segment: &str) -> bool {
+    segment.is_empty() || segment == NIX_PATH_NOT_SET_SENTINEL || segment == "/build" || segment.starts_with("/build/")
+}
+
 fn should_skip_store_scan_for_key(key: &str) -> bool {
     key == "out" || is_transient_builder_var(key)
 }
@@ -389,7 +486,7 @@ fn push_unique_path_entry(
     raw_entry: &str,
 ) -> Result<(), FlakeDevShellBridgeError> {
     let trimmed = raw_entry.trim();
-    if trimmed.is_empty() || trimmed == NIX_PATH_NOT_SET_SENTINEL {
+    if is_nix_sandbox_path_entry(trimmed) {
         return Ok(());
     }
     if seen.insert(trimmed.to_string()) {
@@ -409,10 +506,49 @@ fn parse_path_entries(
     entries: &mut Vec<PathBuf>,
     seen: &mut BTreeSet<String>,
 ) -> Result<(), FlakeDevShellBridgeError> {
-    for segment in path_value.split(':') {
-        push_unique_path_entry(entries, seen, segment)?;
+    for segment in split_path_segments_respecting_braces(path_value) {
+        let trimmed = segment.trim();
+        if is_nix_sandbox_path_entry(trimmed) || is_shell_path_placeholder(trimmed) {
+            continue;
+        }
+        push_unique_path_entry(entries, seen, trimmed)?;
     }
     Ok(())
+}
+
+fn is_shell_path_placeholder(segment: &str) -> bool {
+    segment.contains("$PATH")
+        || segment.contains("${PATH")
+        || segment.contains("$nix_saved_PATH")
+        || segment.contains("${nix_saved_PATH")
+}
+
+fn split_path_segments_respecting_braces(path_value: &str) -> Vec<&str> {
+    let bytes = path_value.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if bytes[idx] == b'$' && bytes.get(idx + 1) == Some(&b'{') {
+            brace_depth += 1;
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
+            idx += 1;
+            continue;
+        }
+        if bytes[idx] == b':' && brace_depth == 0 {
+            segments.push(&path_value[start..idx]);
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    segments.push(&path_value[start..]);
+    segments
 }
 
 fn insert_env_bounded(
@@ -840,6 +976,940 @@ fn scan_foreign_drv_structural_fields(
         }
     }
     Ok(())
+}
+
+/// Locate the newest non-empty `nix-direnv` cache file `<project_dir>/.direnv/flake-profile-*.rc`
+/// sorted by modification time descending (with deterministic filename tie-breaking).
+pub fn find_newest_nix_direnv_rc(project_dir: &Path) -> Option<PathBuf> {
+    let direnv_dir = project_dir.join(".direnv");
+    let entries = fs::read_dir(&direnv_dir).ok()?;
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+
+    for entry_res in entries.take(MAX_DIRENV_DIR_SCAN_ENTRIES) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("flake-profile-") || !name_str.ends_with(".rc") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let replace = match &best {
+            None => true,
+            Some((best_mtime, best_name, _)) => (mtime, name_str) > (*best_mtime, best_name.as_str()),
+        };
+        if replace {
+            best = Some((mtime, name_str.to_string(), path));
+        }
+    }
+
+    best.map(|(_, _, path)| path)
+}
+
+/// Auto-import a cached `nix-direnv` `.direnv/flake-profile-*.rc` environment from `project_dir`
+/// with zero Nix evaluation.
+///
+/// Returns `Ok(None)` when no non-empty `.direnv/flake-profile-*.rc` cache file exists.
+pub fn import_from_nix_direnv_rc(
+    project_dir: &Path,
+    system: &str,
+) -> Result<Option<FlakeDevShellLock>, FlakeDevShellBridgeError> {
+    Ok(import_from_nix_direnv_rc_with_path(project_dir, system)?.map(|(_, lock)| lock))
+}
+
+pub(crate) fn import_from_nix_direnv_rc_with_path(
+    project_dir: &Path,
+    system: &str,
+) -> Result<Option<(PathBuf, FlakeDevShellLock)>, FlakeDevShellBridgeError> {
+    validate_system(system)?;
+    let Some(rc_path) = find_newest_nix_direnv_rc(project_dir) else {
+        return Ok(None);
+    };
+    let bytes = read_bounded_file(&rc_path, "nix-direnv flake-profile .rc", MAX_INPUT_JSON_BYTES)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|err| FlakeDevShellBridgeError::InvalidDirenvRc(format!("input is not valid UTF-8: {err}")))?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let mut lock = parse_nix_shell_env_script(text, "default", system, false)?;
+    let flake_lock_path = project_dir.join("flake.lock");
+    if flake_lock_path.is_file() {
+        let flake_lock_bytes = read_bounded_file(&flake_lock_path, "flake.lock", MAX_FLAKE_LOCK_BYTES)?;
+        lock.flake_lock_blake3 = Some(hash_flake_lock_bytes(&flake_lock_bytes));
+    }
+
+    Ok(Some((rc_path, lock)))
+}
+
+/// Parse evaluated Nix / devenv / `nix-direnv` shell-script environment dumps into a
+/// [`FlakeDevShellLock`], stripping Nix builder-internal / sandbox variables and `/build` PATH
+/// segments while preserving all valid user/toolchain env vars, `PATH` entries, `shellHook` /
+/// `enterShell`, and referenced `/nix/store/...` paths.
+pub(crate) fn parse_nix_shell_env_script(
+    script: &str,
+    name: &str,
+    system: &str,
+    allow_bare_without_export: bool,
+) -> Result<FlakeDevShellLock, FlakeDevShellBridgeError> {
+    validate_devshell_name(name)?;
+    validate_system(system)?;
+
+    let mut env = BTreeMap::new();
+    let mut pending_bare: BTreeMap<String, String> = BTreeMap::new();
+    let mut exported_names: BTreeSet<String> = BTreeSet::new();
+    let mut saw_standalone_export = false;
+    let mut path_entries = Vec::new();
+    let mut path_seen = BTreeSet::new();
+    let mut hook: Option<String> = None;
+    let mut enter_shell_hook: Option<String> = None;
+    let mut store_paths = BTreeSet::new();
+    let mut parsed_assignments = 0usize;
+
+    let bytes = script.as_bytes();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        idx = skip_ws_and_comments(script, idx);
+        if idx >= bytes.len() {
+            break;
+        }
+        if bytes[idx] == b';' {
+            idx += 1;
+            continue;
+        }
+
+        // Check for bash function definition (`name () { ... }`, `name ()\n{\n...\n}`, or `function name { ... }`).
+        if let Some((fn_name, body, next_idx)) = try_parse_shell_function(script, idx) {
+            scan_nix_store_paths(&body, &mut store_paths)?;
+            if fn_name == "enterShell" && !body.trim().is_empty() {
+                enter_shell_hook = Some(body.trim().to_string());
+            } else if fn_name == "shellHook" && hook.is_none() && !body.trim().is_empty() {
+                hook = Some(body.trim().to_string());
+            }
+            idx = next_idx;
+            continue;
+        }
+
+        let (stmt_kind, after_prefix) = consume_shell_statement_prefix(script, idx);
+        match stmt_kind {
+            ShellStmtKind::SkipLine => {
+                let next_idx = skip_to_statement_end(script, after_prefix);
+                scan_nix_store_paths(&script[idx..next_idx], &mut store_paths)?;
+                idx = next_idx;
+            }
+            ShellStmtKind::Unset => {
+                let next_idx = skip_to_statement_end(script, after_prefix);
+                for var_name in script[after_prefix..next_idx].split_whitespace() {
+                    let clean = var_name.trim_end_matches(';');
+                    if clean == "shellHook" {
+                        hook = None;
+                    } else if !clean.starts_with('-') {
+                        env.remove(clean);
+                        pending_bare.remove(clean);
+                    }
+                }
+                idx = next_idx;
+            }
+            ShellStmtKind::ExportDecl { is_export_keyword } => {
+                let mut pos = after_prefix;
+                let mut consumed_any = false;
+                while pos < bytes.len() {
+                    pos = skip_horizontal_ws(script, pos);
+                    if pos >= bytes.len() || matches!(bytes[pos], b'\n' | b'\r' | b';' | b'#') {
+                        if pos < bytes.len() && bytes[pos] == b';' {
+                            pos += 1;
+                        }
+                        break;
+                    }
+                    if let Some((key, value, next_pos)) = try_parse_shell_assignment(script, pos)? {
+                        consumed_any = true;
+                        parsed_assignments += 1;
+                        pending_bare.remove(&key);
+                        exported_names.insert(key.clone());
+                        if key == "enterShell" {
+                            scan_nix_store_paths(&value, &mut store_paths)?;
+                            if !value.trim().is_empty() {
+                                enter_shell_hook = Some(value);
+                            }
+                        } else {
+                            ingest_shell_env_pair(
+                                &key,
+                                &value,
+                                &mut env,
+                                &mut path_entries,
+                                &mut path_seen,
+                                &mut hook,
+                                &mut store_paths,
+                            )?;
+                        }
+                        pos = next_pos;
+                    } else if let Some((ident, next_pos)) = read_shell_export_ident(script, pos) {
+                        consumed_any = true;
+                        if is_export_keyword {
+                            saw_standalone_export = true;
+                        }
+                        exported_names.insert(ident.to_string());
+                        if let Some(pending_val) = pending_bare.remove(ident) {
+                            parsed_assignments += 1;
+                            if ident == "enterShell" {
+                                if !pending_val.trim().is_empty() {
+                                    enter_shell_hook = Some(pending_val);
+                                }
+                            } else {
+                                ingest_shell_env_pair(
+                                    ident,
+                                    &pending_val,
+                                    &mut env,
+                                    &mut path_entries,
+                                    &mut path_seen,
+                                    &mut hook,
+                                    &mut store_paths,
+                                )?;
+                            }
+                        }
+                        pos = next_pos;
+                    } else {
+                        pos = skip_to_statement_end(script, pos);
+                        break;
+                    }
+                }
+                if !consumed_any {
+                    let next_idx = skip_to_statement_end(script, after_prefix);
+                    scan_nix_store_paths(&script[idx..next_idx], &mut store_paths)?;
+                    idx = next_idx;
+                } else {
+                    idx = pos;
+                }
+            }
+            ShellStmtKind::Bare => {
+                if let Some((key, value, next_idx)) = try_parse_shell_assignment(script, after_prefix)? {
+                    if !key.starts_with("nix_saved_") {
+                        if !should_skip_store_scan_for_key(&key) {
+                            scan_nix_store_paths(&value, &mut store_paths)?;
+                        }
+                        if !is_shell_self_restore_placeholder(&key, &value) {
+                            parsed_assignments += 1;
+                            if key == "PATH" {
+                                parse_path_entries(&value, &mut path_entries, &mut path_seen)?;
+                            } else if key == "shellHook" {
+                                if !value.trim().is_empty() {
+                                    hook = Some(value);
+                                }
+                            } else if key == "enterShell" {
+                                if !value.trim().is_empty() {
+                                    enter_shell_hook = Some(value);
+                                }
+                            } else if exported_names.contains(&key) {
+                                ingest_shell_env_pair(
+                                    &key,
+                                    &value,
+                                    &mut env,
+                                    &mut path_entries,
+                                    &mut path_seen,
+                                    &mut hook,
+                                    &mut store_paths,
+                                )?;
+                            } else {
+                                pending_bare.insert(key, value);
+                            }
+                        }
+                    }
+                    idx = next_idx;
+                } else {
+                    let next_idx = skip_to_statement_end(script, after_prefix);
+                    scan_nix_store_paths(&script[idx..next_idx], &mut store_paths)?;
+                    idx = next_idx;
+                }
+            }
+        }
+    }
+
+    if allow_bare_without_export && !saw_standalone_export {
+        for (key, value) in pending_bare {
+            if !env.contains_key(&key) {
+                ingest_shell_env_pair(
+                    &key,
+                    &value,
+                    &mut env,
+                    &mut path_entries,
+                    &mut path_seen,
+                    &mut hook,
+                    &mut store_paths,
+                )?;
+            }
+        }
+    }
+
+    if hook.is_none() {
+        hook = enter_shell_hook;
+    }
+
+    if parsed_assignments == 0 && hook.is_none() && path_entries.is_empty() {
+        return Err(FlakeDevShellBridgeError::InvalidDirenvRc(
+            "no recognizable shell environment assignments found".to_string(),
+        ));
+    }
+
+    Ok(FlakeDevShellLock {
+        schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+        name: name.to_string(),
+        system: system.to_string(),
+        flake_lock_blake3: None,
+        drv_path: None,
+        store_paths: store_paths.into_iter().collect(),
+        sidecar: ShellSidecar {
+            version: SUPPORTED_SIDECAR_VERSION,
+            env,
+            path_entries,
+            hook,
+        },
+    })
+}
+
+fn ingest_shell_env_pair(
+    key: &str,
+    value: &str,
+    env: &mut BTreeMap<String, String>,
+    path_entries: &mut Vec<PathBuf>,
+    path_seen: &mut BTreeSet<String>,
+    hook: &mut Option<String>,
+    store_paths: &mut BTreeSet<String>,
+) -> Result<(), FlakeDevShellBridgeError> {
+    if key.is_empty() || !is_valid_env_identifier(key) || key.starts_with("nix_saved_") {
+        return Ok(());
+    }
+    if !should_skip_store_scan_for_key(key) {
+        scan_nix_store_paths(value, store_paths)?;
+    }
+    if is_shell_self_restore_placeholder(key, value) {
+        return Ok(());
+    }
+    if key == "PATH" {
+        parse_path_entries(value, path_entries, path_seen)?;
+        return Ok(());
+    }
+    if key == "shellHook" {
+        if !value.trim().is_empty() {
+            *hook = Some(value.to_string());
+        }
+        return Ok(());
+    }
+    if !is_nix_sandbox_internal_var(key, value) {
+        insert_env_bounded(env, key.to_string(), value.to_string())?;
+    }
+    Ok(())
+}
+
+fn is_shell_self_restore_placeholder(key: &str, value: &str) -> bool {
+    if value.contains("${nix_saved_") || value.contains("$nix_saved_") {
+        return true;
+    }
+    let trimmed = value.trim();
+    trimmed == format!("${{{key}:-}}") || trimmed == format!("${{{key}-}}")
+}
+
+fn is_valid_env_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellStmtKind {
+    ExportDecl { is_export_keyword: bool },
+    Bare,
+    Unset,
+    SkipLine,
+}
+
+fn consume_shell_statement_prefix(script: &str, start: usize) -> (ShellStmtKind, usize) {
+    let Some((word, mut pos)) = read_shell_word(script, start) else {
+        return (ShellStmtKind::Bare, start);
+    };
+    match word {
+        "export" => {
+            pos = skip_horizontal_ws(script, pos);
+            while let Some((flag, after_flag)) = read_shell_flag(script, pos) {
+                if flag == "--" {
+                    pos = skip_horizontal_ws(script, after_flag);
+                    break;
+                }
+                if flag.contains('f') || flag.contains('n') {
+                    return (ShellStmtKind::SkipLine, after_flag);
+                }
+                pos = skip_horizontal_ws(script, after_flag);
+            }
+            (ShellStmtKind::ExportDecl { is_export_keyword: true }, pos)
+        }
+        "declare" | "typeset" => {
+            pos = skip_horizontal_ws(script, pos);
+            let mut is_exported = false;
+            while let Some((flag, after_flag)) = read_shell_flag(script, pos) {
+                if flag == "--" {
+                    pos = skip_horizontal_ws(script, after_flag);
+                    break;
+                }
+                if flag.contains('f') || flag.contains('F') || flag.contains('a') || flag.contains('A') {
+                    return (ShellStmtKind::SkipLine, after_flag);
+                }
+                if flag.contains('x') {
+                    is_exported = true;
+                }
+                pos = skip_horizontal_ws(script, after_flag);
+            }
+            if is_exported {
+                (ShellStmtKind::ExportDecl { is_export_keyword: false }, pos)
+            } else {
+                (ShellStmtKind::Bare, pos)
+            }
+        }
+        "unset" => {
+            pos = skip_horizontal_ws(script, pos);
+            (ShellStmtKind::Unset, pos)
+        }
+        "local" | "readonly" | "eval" | "source" | "." | "if" | "then" | "else" | "elif" | "fi" | "for" | "while"
+        | "do" | "done" | "case" | "esac" | "return" | "set" | "shopt" => (ShellStmtKind::SkipLine, pos),
+        _ => (ShellStmtKind::Bare, start),
+    }
+}
+
+fn read_shell_word(script: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = script.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.')) {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    if end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b';') {
+        return None;
+    }
+    Some((&script[start..end], end))
+}
+
+fn read_shell_export_ident(script: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = script.as_bytes();
+    if start >= bytes.len() || !(bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    if end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'#') {
+        return None;
+    }
+    Some((&script[start..end], end))
+}
+
+fn read_shell_flag(script: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = script.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'-' {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b';') {
+        end += 1;
+    }
+    Some((&script[start..end], end))
+}
+
+fn try_parse_shell_function(script: &str, start: usize) -> Option<(String, String, usize)> {
+    let bytes = script.as_bytes();
+    let mut pos = start;
+
+    let mut saw_function_kw = false;
+    if let Some((word, after)) = read_shell_word(script, pos)
+        && word == "function"
+    {
+        saw_function_kw = true;
+        pos = skip_horizontal_ws(script, after);
+    }
+
+    let name_start = pos;
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'-')) {
+        pos += 1;
+    }
+    if pos == name_start {
+        return None;
+    }
+    let fn_name = &script[name_start..pos];
+    if !is_valid_env_identifier(fn_name) && !saw_function_kw {
+        // Allow hyphenated bash function names when followed by `()`.
+        if !(bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_') {
+            return None;
+        }
+    }
+
+    pos = skip_horizontal_ws(script, pos);
+    let mut saw_parens = false;
+    if pos + 1 < bytes.len() && bytes[pos] == b'(' && bytes[pos + 1] == b')' {
+        saw_parens = true;
+        pos += 2;
+    }
+    if !saw_parens && !saw_function_kw {
+        return None;
+    }
+
+    pos = skip_ws_and_comments(script, pos);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return None;
+    }
+
+    let body_start = pos + 1;
+    let mut depth = 1usize;
+    let mut prev_comment_boundary = true;
+    pos = body_start;
+    while pos < bytes.len() && depth > 0 {
+        match bytes[pos] {
+            b'$' if pos + 1 < bytes.len() && bytes[pos + 1] == b'\'' => {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\'' {
+                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if pos < bytes.len() {
+                    pos += 1;
+                }
+                prev_comment_boundary = false;
+            }
+            b'\'' => {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'\'' {
+                    pos += 1;
+                }
+                if pos < bytes.len() {
+                    pos += 1;
+                }
+                prev_comment_boundary = false;
+            }
+            b'"' => {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'"' {
+                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if pos < bytes.len() {
+                    pos += 1;
+                }
+                prev_comment_boundary = false;
+            }
+            b'\\' if pos + 1 < bytes.len() => {
+                pos += 2;
+                prev_comment_boundary = false;
+            }
+            b'#' if prev_comment_boundary => {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                prev_comment_boundary = true;
+            }
+            b'{' => {
+                depth += 1;
+                pos += 1;
+                prev_comment_boundary = true;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let body = script[body_start..pos].to_string();
+                    return Some((fn_name.to_string(), body, pos + 1));
+                }
+                pos += 1;
+                prev_comment_boundary = false;
+            }
+            b => {
+                prev_comment_boundary = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'(' | b'|' | b'&');
+                pos += 1;
+            }
+        }
+    }
+
+    None
+}
+
+fn try_parse_shell_assignment(
+    script: &str,
+    start: usize,
+) -> Result<Option<(String, String, usize)>, FlakeDevShellBridgeError> {
+    let bytes = script.as_bytes();
+    let mut pos = start;
+    if pos >= bytes.len() {
+        return Ok(None);
+    }
+
+    let key_start = pos;
+    if !(bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+        return Ok(None);
+    }
+    pos += 1;
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'=' {
+        return Ok(None);
+    }
+    if pos + 1 < bytes.len() && bytes[pos + 1] == b'=' {
+        return Ok(None);
+    }
+
+    let key = script[key_start..pos].to_string();
+    pos += 1; // skip '='
+
+    let (value, next_pos) = parse_shell_value(script, pos)?;
+    Ok(Some((key, value, next_pos)))
+}
+
+fn parse_shell_value(script: &str, start: usize) -> Result<(String, usize), FlakeDevShellBridgeError> {
+    let bytes = script.as_bytes();
+    let mut pos = start;
+    let mut out = String::new();
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\n' | b'\r' | b';' => break,
+            b'#' if pos == start => break,
+            b'\'' => {
+                pos += 1;
+                let seg_start = pos;
+                while pos < bytes.len() && bytes[pos] != b'\'' {
+                    pos += 1;
+                }
+                if pos >= bytes.len() {
+                    return Err(FlakeDevShellBridgeError::InvalidDirenvRc(
+                        "unterminated single-quoted string in shell assignment".to_string(),
+                    ));
+                }
+                out.push_str(&script[seg_start..pos]);
+                pos += 1;
+            }
+            b'$' if pos + 1 < bytes.len() && bytes[pos + 1] == b'\'' => {
+                pos += 2;
+                let (decoded, after_quote) = parse_ansi_c_quoted(script, pos)?;
+                out.push_str(&decoded);
+                pos = after_quote;
+            }
+            b'"' => {
+                pos += 1;
+                let (decoded, after_quote) = parse_double_quoted(script, pos)?;
+                out.push_str(&decoded);
+                pos = after_quote;
+            }
+            b'\\' => {
+                pos += 1;
+                if pos < bytes.len() {
+                    if bytes[pos] == b'\n' {
+                        pos += 1;
+                    } else if let Some(ch) = script[pos..].chars().next() {
+                        out.push(ch);
+                        pos += ch.len_utf8();
+                    }
+                }
+            }
+            _ => {
+                if let Some(ch) = script[pos..].chars().next() {
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    if pos < bytes.len() && bytes[pos] == b';' {
+        pos += 1;
+    }
+
+    Ok((out, pos))
+}
+
+fn parse_double_quoted(script: &str, start: usize) -> Result<(String, usize), FlakeDevShellBridgeError> {
+    let bytes = script.as_bytes();
+    let mut pos = start;
+    let mut out = String::new();
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'"' => return Ok((out, pos + 1)),
+            b'\\' if pos + 1 < bytes.len() => {
+                let next = bytes[pos + 1];
+                match next {
+                    b'"' | b'\\' | b'$' | b'`' => {
+                        out.push(char::from(next));
+                        pos += 2;
+                    }
+                    b'\n' => {
+                        pos += 2;
+                    }
+                    _ => {
+                        out.push('\\');
+                        pos += 1;
+                    }
+                }
+            }
+            _ => {
+                let Some(ch) = script[pos..].chars().next() else {
+                    break;
+                };
+                out.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+    }
+
+    Err(FlakeDevShellBridgeError::InvalidDirenvRc(
+        "unterminated double-quoted string in shell assignment".to_string(),
+    ))
+}
+
+fn parse_ansi_c_quoted(script: &str, start: usize) -> Result<(String, usize), FlakeDevShellBridgeError> {
+    let bytes = script.as_bytes();
+    let mut pos = start;
+    let mut out: Vec<u8> = Vec::new();
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\'' => {
+                let decoded = String::from_utf8(out)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(&err.into_bytes()).into_owned());
+                return Ok((decoded, pos + 1));
+            }
+            b'\\' if pos + 1 < bytes.len() => {
+                pos += 1;
+                match bytes[pos] {
+                    b'n' => {
+                        out.push(b'\n');
+                        pos += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        pos += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        pos += 1;
+                    }
+                    b'a' => {
+                        out.push(0x07);
+                        pos += 1;
+                    }
+                    b'b' => {
+                        out.push(0x08);
+                        pos += 1;
+                    }
+                    b'e' | b'E' => {
+                        out.push(0x1b);
+                        pos += 1;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        pos += 1;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        pos += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        pos += 1;
+                    }
+                    b'\'' => {
+                        out.push(b'\'');
+                        pos += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        pos += 1;
+                    }
+                    b'?' => {
+                        out.push(b'?');
+                        pos += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let (val, used) = read_octal_digits(script, pos, 3);
+                        out.push((val & 0xFF) as u8);
+                        pos += used;
+                    }
+                    b'x' => {
+                        pos += 1;
+                        let (val, used) = read_hex_digits(script, pos, 2);
+                        if used > 0 {
+                            out.push((val & 0xFF) as u8);
+                            pos += used;
+                        } else {
+                            out.extend_from_slice(b"\\x");
+                        }
+                    }
+                    b'u' => {
+                        pos += 1;
+                        let (val, used) = read_hex_digits(script, pos, 4);
+                        if used > 0 {
+                            if let Some(ch) = char::from_u32(val) {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                            pos += used;
+                        } else {
+                            out.extend_from_slice(b"\\u");
+                        }
+                    }
+                    b'U' => {
+                        pos += 1;
+                        let (val, used) = read_hex_digits(script, pos, 8);
+                        if used > 0 {
+                            if let Some(ch) = char::from_u32(val) {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                            pos += used;
+                        } else {
+                            out.extend_from_slice(b"\\U");
+                        }
+                    }
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                        pos += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                pos += 1;
+            }
+        }
+    }
+
+    Err(FlakeDevShellBridgeError::InvalidDirenvRc(
+        "unterminated $'...' string in shell assignment".to_string(),
+    ))
+}
+
+fn read_octal_digits(script: &str, start: usize, max_digits: usize) -> (u32, usize) {
+    let bytes = script.as_bytes();
+    let mut val = 0u32;
+    let mut used = 0usize;
+    while used < max_digits && start + used < bytes.len() {
+        let b = bytes[start + used];
+        if (b'0'..=b'7').contains(&b) {
+            val = (val << 3) | u32::from(b - b'0');
+            used += 1;
+        } else {
+            break;
+        }
+    }
+    (val, used)
+}
+
+fn read_hex_digits(script: &str, start: usize, max_digits: usize) -> (u32, usize) {
+    let bytes = script.as_bytes();
+    let mut val = 0u32;
+    let mut used = 0usize;
+    while used < max_digits && start + used < bytes.len() {
+        let b = bytes[start + used];
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a') + 10,
+            b'A'..=b'F' => u32::from(b - b'A') + 10,
+            _ => break,
+        };
+        val = (val << 4) | digit;
+        used += 1;
+    }
+    (val, used)
+}
+
+fn skip_horizontal_ws(script: &str, mut pos: usize) -> usize {
+    let bytes = script.as_bytes();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_ws_and_comments(script: &str, mut pos: usize) -> usize {
+    let bytes = script.as_bytes();
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        } else if bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn skip_to_statement_end(script: &str, mut pos: usize) -> usize {
+    let bytes = script.as_bytes();
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\n' => return pos + 1,
+            b';' => return pos + 1,
+            b'$' if pos + 1 < bytes.len() && bytes[pos + 1] == b'\'' => {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\'' {
+                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if pos < bytes.len() {
+                    pos += 1;
+                }
+            }
+            b'\'' => {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'\'' {
+                    pos += 1;
+                }
+                if pos < bytes.len() {
+                    pos += 1;
+                }
+            }
+            b'"' => {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'"' {
+                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if pos < bytes.len() {
+                    pos += 1;
+                }
+            }
+            b'\\' if pos + 1 < bytes.len() => pos += 2,
+            _ => pos += 1,
+        }
+    }
+    pos
 }
 
 /// Capture a flake `devShell` live by invoking `nix print-dev-env --json <flake_ref>#devShells.<system>.<name>`.
@@ -1705,5 +2775,279 @@ mod tests {
         let err = capture_live_flake_devshell_with_binary(&fail_nix, ".", "default", "x86_64-linux", None).unwrap_err();
         assert!(matches!(err, FlakeDevShellBridgeError::NixCommandFailed { exit_code: Some(1), .. }));
         assert!(err.to_string().contains("flake evaluation failed"));
+    }
+
+    #[test]
+    fn sandbox_internal_var_filter_strips_nix_builder_vars_and_homeless_shelter() {
+        let always_filtered = [
+            "NIX_BUILD_TOP",
+            "NIX_BUILD_CORES",
+            "NIX_STORE",
+            "NIX_LOG_FD",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "TEMPDIR",
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+            "BASHOPTS",
+            "SHELLOPTS",
+            "EUID",
+            "UID",
+            "PPID",
+            "GROUPS",
+            "HOSTNAME",
+            "HOSTTYPE",
+            "MACHTYPE",
+            "OSTYPE",
+            "IFS",
+            "OPTIND",
+            "OPTARG",
+            "PS1",
+            "PS2",
+            "PS4",
+            "builder",
+            "out",
+            "outputs",
+            "name",
+            "stdenv",
+            "system",
+            "phases",
+            "dontAddDisableDepTrack",
+            "preferLocalBuild",
+            "allowSubstitutes",
+            "doCheck",
+            "doInstallCheck",
+            "strictDeps",
+            "structuredAttrs",
+            "__structuredAttrs",
+            "depsBuildBuild",
+            "depsBuildBuildPropagated",
+            "depsBuildTarget",
+            "depsBuildTargetPropagated",
+            "depsHostHost",
+            "depsHostHostPropagated",
+            "depsTargetTarget",
+            "depsTargetTargetPropagated",
+            "buildInputs",
+            "nativeBuildInputs",
+            "propagatedBuildInputs",
+            "propagatedNativeBuildInputs",
+            "configureFlags",
+            "cmakeFlags",
+            "mesonFlags",
+            "patches",
+            "src",
+            "srcs",
+        ];
+        for key in always_filtered {
+            assert!(is_nix_sandbox_internal_var(key, "anything"), "expected {key} to be filtered");
+        }
+
+        assert!(is_nix_sandbox_internal_var("HOME", "/homeless-shelter"));
+        assert!(is_nix_sandbox_internal_var("HOME", "/build"));
+        assert!(is_nix_sandbox_internal_var("HOME", "/build/source"));
+        assert!(!is_nix_sandbox_internal_var("HOME", "/home/brittonr"));
+
+        assert!(is_nix_sandbox_internal_var("SSL_CERT_FILE", "/no-cert-file.crt"));
+        assert!(is_nix_sandbox_internal_var("NIX_SSL_CERT_FILE", "/no-cert-file.crt"));
+        assert!(!is_nix_sandbox_internal_var("SSL_CERT_FILE", &format!("{CACERT_STORE}/etc/ssl/certs/ca-bundle.crt")));
+
+        for kept in [
+            "CC",
+            "CXX",
+            "CAML_LD_LIBRARY_PATH",
+            "DEVENV_TASK_FILE",
+            "RUSTC_WRAPPER",
+            "LD_LIBRARY_PATH",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "PKG_CONFIG_PATH",
+        ] {
+            assert!(!is_nix_sandbox_internal_var(kept, "value"), "expected {kept} to be preserved");
+        }
+    }
+
+    #[test]
+    fn import_from_nix_direnv_rc_parses_two_line_exports_ansi_c_multiline_and_filters_sandbox() {
+        let tmp = tempdir().expect("tempdir");
+
+        // Returns Ok(None) when `.direnv` does not exist.
+        assert_eq!(import_from_nix_direnv_rc(tmp.path(), "x86_64-linux").unwrap(), None);
+
+        let direnv_dir = tmp.path().join(".direnv");
+        fs::create_dir_all(&direnv_dir).unwrap();
+        let flake_lock = br#"{"nodes":{},"root":"root","version":7}"#;
+        fs::write(tmp.path().join("flake.lock"), flake_lock).unwrap();
+
+        // Empty `.rc` must be ignored.
+        fs::write(direnv_dir.join("flake-profile-zzzzzzzz.rc"), b"").unwrap();
+        assert_eq!(import_from_nix_direnv_rc(tmp.path(), "x86_64-linux").unwrap(), None);
+
+        // Older `.rc` (earlier filename tie-break / mtime).
+        fs::write(direnv_dir.join("flake-profile-11111111.rc"), "CC='old-cc'\nexport CC\n").unwrap();
+
+        // Newer realistic `nix print-dev-env` `.rc` file.
+        let rc_content = format!(
+            r#"unset shellHook
+PATH=${{PATH:-}}
+nix_saved_PATH="$PATH"
+XDG_DATA_DIRS=${{XDG_DATA_DIRS:-}}
+nix_saved_XDG_DATA_DIRS="$XDG_DATA_DIRS"
+CC='gcc'
+export CC
+CXX='g++'
+export CXX
+HOME='/homeless-shelter'
+export HOME
+LINENO='78'
+outputDoc='out'
+PATH='/build/bin::{RUSTC_STORE}/bin:{CARGO_STORE}/bin:/build'
+export PATH
+XDG_DATA_DIRS='{RUSTC_STORE}/share:{PKGCFG_STORE}/share'
+export XDG_DATA_DIRS
+declare -x ANSI_MSG=$'hello \342\234\250\nnext line'
+declare -x SSL_CERT_FILE="/no-cert-file.crt"
+builder='{BASH_STORE}/bin/bash'
+export builder
+nativeBuildInputs='{OPENSSL_STORE} {ZLIB_STORE}'
+export nativeBuildInputs
+out='{DUMMY_OUT_STORE}'
+export out
+stdenv='{COREUTILS_STORE}'
+export stdenv
+buildPhase='{{ echo "ignored"; }} >> "$out"
+'
+export buildPhase
+declare -a pkgsHostTarget=('{CACERT_STORE}' )
+shellHook='export LD_LIBRARY_PATH="{ZLIB_STORE}/lib"
+echo "hook active"
+'
+export shellHook
+_helper_with_hash_len ()
+{{
+    local count="${{#pkgsHostTarget[@]}}"
+    local leaked_inside='nope'
+    export MUST_NOT_LEAK='bad'
+    echo "$count"
+}}
+PATH="$PATH${{nix_saved_PATH:+:$nix_saved_PATH}}"
+XDG_DATA_DIRS="$XDG_DATA_DIRS${{nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}}"
+export NIX_BUILD_TOP="$(mktemp -d -t nix-shell.XXXXXX)"
+export TMP="$NIX_BUILD_TOP"
+export TMPDIR="$NIX_BUILD_TOP"
+eval "${{shellHook:-}}"
+"#
+        );
+        fs::write(direnv_dir.join("flake-profile-99999999.rc"), &rc_content).unwrap();
+
+        let lock = import_from_nix_direnv_rc(tmp.path(), "x86_64-linux")
+            .expect("import nix-direnv rc")
+            .expect("found rc");
+
+        assert_eq!(lock.schema, FLAKE_DEVSHELL_LOCK_SCHEMA);
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.system, "x86_64-linux");
+        assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flake_lock)));
+        assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("gcc"));
+        assert_eq!(lock.sidecar.env.get("CXX").map(String::as_str), Some("g++"));
+        assert_eq!(
+            lock.sidecar.env.get("XDG_DATA_DIRS").map(String::as_str),
+            Some(format!("{RUSTC_STORE}/share:{PKGCFG_STORE}/share").as_str())
+        );
+        assert_eq!(lock.sidecar.env.get("ANSI_MSG").map(String::as_str), Some("hello ✨\nnext line"));
+
+        // Sandbox internal & non-exported vars must be stripped.
+        for stripped in [
+            "HOME",
+            "LINENO",
+            "outputDoc",
+            "SSL_CERT_FILE",
+            "builder",
+            "nativeBuildInputs",
+            "out",
+            "stdenv",
+            "buildPhase",
+            "NIX_BUILD_TOP",
+            "TMP",
+            "TMPDIR",
+            "MUST_NOT_LEAK",
+            "nix_saved_PATH",
+            "nix_saved_XDG_DATA_DIRS",
+        ] {
+            assert!(!lock.sidecar.env.contains_key(stripped), "{stripped} must be filtered");
+        }
+
+        // `/build` and empty segments stripped from PATH, store bin entries preserved.
+        assert_eq!(
+            lock.sidecar.path_entries,
+            vec![
+                PathBuf::from(format!("{RUSTC_STORE}/bin")),
+                PathBuf::from(format!("{CARGO_STORE}/bin")),
+            ]
+        );
+
+        assert_eq!(
+            lock.sidecar.hook.as_deref(),
+            Some(format!("export LD_LIBRARY_PATH=\"{ZLIB_STORE}/lib\"\necho \"hook active\"\n").as_str())
+        );
+
+        // All store paths (including from nativeBuildInputs, pkgsHostTarget, builder) collected; dummy `out` excluded.
+        for expected_store in [
+            RUSTC_STORE,
+            CARGO_STORE,
+            PKGCFG_STORE,
+            OPENSSL_STORE,
+            ZLIB_STORE,
+            BASH_STORE,
+            COREUTILS_STORE,
+            CACERT_STORE,
+        ] {
+            assert!(
+                lock.store_paths.contains(&expected_store.to_string()),
+                "missing store path {expected_store}"
+            );
+        }
+        assert!(!lock.store_paths.contains(&DUMMY_OUT_STORE.to_string()));
+    }
+
+    #[test]
+    fn live_verify_mneme_nix_direnv_rc_if_present() {
+        let mneme_dir = Path::new("/home/brittonr/git/OnixResearch/mneme");
+        if find_newest_nix_direnv_rc(mneme_dir).is_none() {
+            return;
+        }
+        let lock = import_from_nix_direnv_rc(mneme_dir, "x86_64-linux")
+            .expect("mneme .direnv/flake-profile-*.rc must parse cleanly")
+            .expect("mneme rc lock");
+
+        assert!(lock.sidecar.env.get("CC").is_some_and(|v| !v.is_empty()), "expected CC in mneme env");
+        assert!(!lock.sidecar.env.contains_key("HOME"), "HOME=/homeless-shelter must not leak");
+        assert!(!lock.sidecar.env.contains_key("NIX_BUILD_TOP"));
+        assert!(!lock.sidecar.env.contains_key("builder"));
+        assert!(!lock.sidecar.env.contains_key("buildPhase"));
+        assert!(!lock.sidecar.env.contains_key("nativeBuildInputs"));
+        assert!(
+            lock.sidecar
+                .env
+                .get("XDG_DATA_DIRS")
+                .is_some_and(|v| v.starts_with("/nix/store/") && !v.contains("nix_saved_")),
+            "XDG_DATA_DIRS must retain real store paths"
+        );
+        assert!(!lock.sidecar.path_entries.is_empty(), "expected non-empty PATH entries");
+        assert!(
+            lock.sidecar
+                .path_entries
+                .iter()
+                .all(|p| !p.to_string_lossy().starts_with("/build")),
+            "PATH must not contain /build entries"
+        );
+        assert!(
+            lock.sidecar.path_entries.iter().any(|p| p.to_string_lossy().starts_with("/nix/store/")),
+            "PATH must contain /nix/store/.../bin entries"
+        );
+        assert!(lock.sidecar.hook.as_deref().is_some_and(|h| !h.trim().is_empty()), "expected shellHook");
+        assert!(!lock.store_paths.is_empty(), "expected collected /nix/store paths");
     }
 }

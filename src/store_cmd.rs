@@ -61,7 +61,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
             closure: *closure,
             http: from.iter().any(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("s3://")),
         },
-        Action::ServeNixCache { .. } => StoreLeaf::List,
+        Action::ServeNixCache { .. } | Action::ServeGrpc { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
             crate::StoreCompositionAction::Realize { .. } => StoreLeaf::CompositionRealize,
@@ -426,6 +426,24 @@ async fn cmd_store_mutation_or_transfer(
             })
             .await
         }
+        crate::StoreAction::ServeGrpc {
+            bind,
+            host_store,
+            substituters,
+            trusted_public_keys,
+            trusted,
+            build_logs_dir,
+        } => {
+            cmd_store_serve_grpc_action(context, StoreServeGrpcAction {
+                bind,
+                host_store,
+                substituters,
+                trusted_public_keys,
+                trusted,
+                build_logs_dir,
+            })
+            .await
+        }
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
         crate::StoreAction::Delta { action } => {
@@ -643,6 +661,15 @@ struct StoreServeNixCacheAction {
     upload_bearer_token: Option<String>,
     log_dir: Option<PathBuf>,
     realisations_dir: Option<PathBuf>,
+}
+
+struct StoreServeGrpcAction {
+    bind: std::net::SocketAddr,
+    host_store: Option<PathBuf>,
+    substituters: Vec<String>,
+    trusted_public_keys: Vec<String>,
+    trusted: bool,
+    build_logs_dir: Option<PathBuf>,
 }
 
 async fn cmd_store_verify_action(context: StoreCommandContext<'_>, action: StoreVerifyAction) -> Result<(), RunError> {
@@ -1004,6 +1031,40 @@ async fn cmd_store_serve_nix_cache_action(
         .shutdown()
         .await
         .map_err(|e| RunError::Build(format!("shutting down Nix HTTP binary cache server: {e}")))?;
+    Ok(())
+}
+
+async fn cmd_store_serve_grpc_action(
+    context: StoreCommandContext<'_>,
+    action: StoreServeGrpcAction,
+) -> Result<(), RunError> {
+    let store = open_store(context).await?;
+    let mut trusted_public_keys = action.trusted_public_keys;
+    if trusted_public_keys.is_empty() && action.substituters.iter().any(|u| u.contains("cache.nixos.org")) {
+        trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
+    }
+    let config = crunch_store::nix_grpc_server::NixGrpcServerConfig {
+        store_dir: store.store_dir().to_string(),
+        trusted: action.trusted,
+        substituters: action.substituters,
+        trusted_public_keys,
+        host_store_root: action.host_store,
+        build_logs_dir: action.build_logs_dir,
+    };
+    let handle = crunch_store::nix_grpc_server::start_nix_grpc_server(store, config, action.bind)
+        .await
+        .map_err(|e| RunError::Build(format!("starting Nix remote gRPC server: {e}")))?;
+    eprintln!(
+        "serving Nix remote gRPC store on {} (StoreDir={}, trusted={})",
+        handle.grpc_url(),
+        context.store_dir,
+        action.trusted,
+    );
+    let _ = tokio::signal::ctrl_c().await;
+    handle
+        .shutdown()
+        .await
+        .map_err(|e| RunError::Build(format!("shutting down Nix remote gRPC server: {e}")))?;
     Ok(())
 }
 

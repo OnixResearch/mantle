@@ -114,7 +114,13 @@ _mantle_hash_inputs() {
       devenv.nix \
       .devenv/shell-env.json \
       .devenv/print-dev-env.sh \
+      .devenv/gc/shell \
+      .devenv/gc/task-config-* \
+      .direnv/flake-profile-*.rc \
       .mantle/devshell-lock/*.json; do
+      if [ -L "$watched" ]; then
+        printf 'link=%s->%s\n' "$watched" "$(readlink "$watched")"
+      fi
       if [ -f "$watched" ]; then
         printf 'file=%s\n' "$watched"
         cat "$watched"
@@ -194,10 +200,13 @@ use_mantle() {
     if [ -e .devenv/profile ]; then
       watch_file .devenv/profile
     fi
-    local lock_file
-    for lock_file in .mantle/devshell-lock/*.json; do
-      if [ -f "$lock_file" ]; then
-        watch_file "$lock_file"
+    if [ -e .devenv/gc/shell ]; then
+      watch_file .devenv/gc/shell
+    fi
+    local extra_watched
+    for extra_watched in .mantle/devshell-lock/*.json .direnv/flake-profile-*.rc .devenv/gc/task-config-*; do
+      if [ -e "$extra_watched" ]; then
+        watch_file "$extra_watched"
       fi
     done
   fi
@@ -312,6 +321,15 @@ use_flake() {
       watch_file flake.nix
     fi
     watch_file ".mantle/devshell-lock/${shell_name}.json"
+    if [ -e .devenv/gc/shell ]; then
+      watch_file .devenv/gc/shell
+    fi
+    local flake_extra
+    for flake_extra in .direnv/flake-profile-*.rc .devenv/gc/task-config-*; do
+      if [ -e "$flake_extra" ]; then
+        watch_file "$flake_extra"
+      fi
+    done
   fi
 
   if [ -f ".mantle/devshell-lock/${shell_name}.json" ]; then
@@ -326,11 +344,11 @@ use_flake() {
     fi
     return $?
   fi
-  if [ -f ".mantle/devshell-lock/devenv.json" ] || [ -d .devenv/profile ] || [ -f .devenv/print-dev-env.sh ]; then
+  if [ -f ".mantle/devshell-lock/devenv.json" ] || [ -d .devenv/profile ] || [ -f .devenv/print-dev-env.sh ] || [ -e .devenv/gc/shell ]; then
     use_mantle --from-devenv .
     return $?
   fi
-  if [ -f .git ] || [ -f flake.lock ]; then
+  if [ -f .git ] || [ -f flake.lock ] || [ -f flake.nix ]; then
     if [ "$shell_name" = "default" ]; then
       if use_mantle; then
         return 0
@@ -369,13 +387,22 @@ use_devenv() {
     if [ -e .devenv/profile ]; then
       watch_file .devenv/profile
     fi
+    if [ -e .devenv/gc/shell ]; then
+      watch_file .devenv/gc/shell
+    fi
+    local devenv_task_cfg
+    for devenv_task_cfg in .devenv/gc/task-config-*; do
+      if [ -e "$devenv_task_cfg" ]; then
+        watch_file "$devenv_task_cfg"
+      fi
+    done
   fi
 
   if [ -f .mantle/devshell-lock/devenv.json ]; then
     use_mantle --from-devenv .
     return $?
   fi
-  if [ -d .devenv/profile ] || [ -f .devenv/print-dev-env.sh ]; then
+  if [ -d .devenv/profile ] || [ -f .devenv/print-dev-env.sh ] || [ -e .devenv/gc/shell ]; then
     use_mantle --from-devenv .
     return $?
   fi

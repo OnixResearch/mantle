@@ -508,6 +508,7 @@ mod global_reproducibility_release;
     tigerstyle::numeric_units
 )]
 mod host_environment;
+pub mod iets_bridge;
 mod linux_rename;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
