@@ -1292,8 +1292,8 @@ pub(crate) enum Command {
         #[arg(long)]
         trust_unsigned: bool,
 
-        /// Execute a command inside the shell environment and exit
-        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., value_name = "CMD")]
+        /// Execute a command inside the shell environment and exit (captures trailing args verbatim, like `nix develop -c`)
+        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true, value_name = "CMD")]
         command: Vec<OsString>,
 
         /// Pass a script string to $SHELL -c inside the shell environment
@@ -1325,7 +1325,7 @@ pub(crate) enum Command {
         print_env: Option<String>,
 
         /// Print the `use_mantle()` direnv stdlib hook for `~/.config/direnv/direnvrc` and exit
-        #[arg(long = "direnv-hook")]
+        #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
         direnv_hook: bool,
 
         /// Pin the active devShell closure as a retained GC root symlink (like `nix develop --profile`)
@@ -1378,9 +1378,25 @@ pub(crate) enum Command {
         #[arg(long)]
         trust_unsigned: bool,
 
-        /// Execute a command inside the shell environment and exit
-        #[arg(long, short = 'c', num_args = 1.., value_name = "CMD")]
+        /// Execute a command inside the shell environment and exit (captures trailing args verbatim, like `nix develop -c`)
+        #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true, value_name = "CMD")]
         command: Vec<OsString>,
+
+        /// Pass a script string to $SHELL -c inside the shell environment
+        #[arg(long = "run", conflicts_with = "command")]
+        run_script: Option<String>,
+
+        /// Layer additional store paths into the shell environment
+        #[arg(long = "with")]
+        with_paths: Vec<PathBuf>,
+
+        /// Suppress hook execution
+        #[arg(long)]
+        no_hook: bool,
+
+        /// Make hook failure fatal (exit immediately)
+        #[arg(long)]
+        strict_hooks: bool,
 
         /// Clear the ambient host environment (pure shell mode, like `nix develop -i`)
         #[arg(short = 'i', long = "ignore-environment")]
@@ -1394,13 +1410,33 @@ pub(crate) enum Command {
         #[arg(long = "print-env", value_name = "FORMAT")]
         print_env: Option<String>,
 
+        /// Print the `use_mantle()` direnv stdlib hook for `~/.config/direnv/direnvrc` and exit
+        #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
+        direnv_hook: bool,
+
         /// Pin the active devShell closure as a retained GC root symlink
         #[arg(long = "profile", value_name = "PATH")]
         profile: Option<PathBuf>,
 
         /// Load a cached zero-Nix flake devShell lock file (`.mantle/devshell-lock/<name>.json`)
-        #[arg(long = "from-flake-lock", value_name = "PATH")]
+        #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv"])]
         from_flake_lock: Option<PathBuf>,
+
+        /// Import a `nix print-dev-env --json` file into a zero-Nix Mantle devShell
+        #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv"])]
+        from_nix_dev_env: Option<PathBuf>,
+
+        /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle devShell
+        #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env"])]
+        from_foreign_drv: Option<PathBuf>,
+
+        /// Write imported flake devShell lock file atomically into `<DIR>/<name>.json`
+        #[arg(long = "write-flake-lock", value_name = "DIR")]
+        write_flake_lock: Option<PathBuf>,
+
+        /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake devShell and exit
+        #[arg(long = "emit-crunch-ncl")]
+        emit_crunch_ncl: bool,
     },
 
     /// Build and run an executable from a project package or .ncl file
@@ -10219,11 +10255,20 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
             signing_key,
             trust_unsigned,
             command: cmd_argv,
+            run_script,
+            with_paths,
+            no_hook,
+            strict_hooks,
             ignore_environment,
             keep_env,
             print_env,
+            direnv_hook,
             profile,
             from_flake_lock,
+            from_nix_dev_env,
+            from_foreign_drv,
+            write_flake_lock,
+            emit_crunch_ncl,
         } => shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
             name: name.as_deref(),
             import_paths,
@@ -10231,20 +10276,20 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
             signing_key: signing_key.as_deref(),
             is_unsigned_trusted: *trust_unsigned,
             command_argv: cmd_argv,
-            run_script: None,
-            with_paths: &[],
-            hook_execution: shell_cmd::HookExecutionMode::from(false),
-            strict_hooks: shell_cmd::StrictHookMode::from(false),
+            run_script: run_script.as_deref(),
+            with_paths,
+            hook_execution: shell_cmd::HookExecutionMode::from(*no_hook),
+            strict_hooks: shell_cmd::StrictHookMode::from(*strict_hooks),
             ignore_environment: *ignore_environment,
             keep_env,
             print_env: print_env.as_deref(),
-            direnv_hook: false,
+            direnv_hook: *direnv_hook,
             profile: profile.as_deref(),
             from_flake_lock: from_flake_lock.as_deref(),
-            from_nix_dev_env: None,
-            from_foreign_drv: None,
-            write_flake_lock: None,
-            emit_crunch_ncl: false,
+            from_nix_dev_env: from_nix_dev_env.as_deref(),
+            from_foreign_drv: from_foreign_drv.as_deref(),
+            write_flake_lock: write_flake_lock.as_deref(),
+            emit_crunch_ncl: *emit_crunch_ncl,
             output_dir: &ctx.store,
             state_dir: &ctx.resolved_state_dir,
             store_prefix: &ctx.store_prefix,
