@@ -276,7 +276,7 @@ pub fn cmd_build_with_source_fetch_overrides(
         return evaluation_stream_process_result(&completion);
     }
     if causal_trace {
-        let (result, observation) = run_build_with_causal_trace(&config)?;
+        let (result, observation, prebuild_report) = run_build_with_causal_trace(&config)?;
         match observation {
             CausalTraceObservation::Recorded(trace) => {
                 crate::build_application::persist_causal_trace(state_dir, &trace)?;
@@ -285,10 +285,17 @@ pub fn cmd_build_with_source_fetch_overrides(
                 eprintln!("causal trace unavailable: worker not started (store preflight failed)");
             }
         }
-        return report_build_result(&config, &result, fix, output_mode, logs_dir);
+        return report_build_result_with_substitution(
+            &config,
+            &result,
+            fix,
+            output_mode,
+            logs_dir,
+            prebuild_report.as_ref(),
+        );
     }
-    let result = run_build(&config)?;
-    report_build_result(&config, &result, fix, output_mode, logs_dir)
+    let (result, prebuild_report) = run_build_with_prebuild_substitution(&config)?;
+    report_build_result_with_substitution(&config, &result, fix, output_mode, logs_dir, prebuild_report.as_ref())
 }
 
 /// The common local file build configuration. Watch and one-shot use the
@@ -591,18 +598,105 @@ pub fn cmd_build_watch(input: LocalBuildCommandConfig<'_>, incremental: bool) ->
 }
 
 pub fn run_build(config: &BuildConfig) -> Result<PipelineResult, RunError> {
+    run_build_with_prebuild_substitution(config).map(|(result, _)| result)
+}
+
+fn apply_prebuild_substitution_reports(
+    result: &mut PipelineResult,
+    report: &crate::cache_substitution::PreBuildSubstitutionReport,
+) {
+    apply_prebuild_substitution_reports_to_outcomes(&mut result.outcomes, report);
+}
+
+fn apply_prebuild_substitution_reports_to_outcomes(
+    outcomes: &mut [crunch_build::BuildOutcome],
+    report: &crate::cache_substitution::PreBuildSubstitutionReport,
+) {
+    if report.substituted_outputs.is_empty() {
+        return;
+    }
+    for outcome in outcomes {
+        for (output_name, path_info) in &outcome.outputs {
+            if outcome.substitutions.contains_key(output_name) {
+                continue;
+            }
+            if let Some(sub_report) = report.substituted_outputs.get(&path_info.store_path) {
+                outcome.substitutions.insert(output_name.clone(), sub_report.clone());
+            }
+        }
+    }
+}
+
+async fn run_prebuild_substitution_stage(
+    config: &BuildConfig,
+) -> Result<Option<crate::cache_substitution::PreBuildSubstitutionReport>, RunError> {
+    if config.substituter_urls.is_empty() {
+        return Ok(None);
+    }
+    match crate::cache_substitution::run_pre_build_substitution_for_config(config).await {
+        Ok(report) => {
+            if !report.is_substitution_enabled {
+                return Ok(None);
+            }
+            tracing::info!(
+                caches = report.per_cache.len(),
+                skipped_builds = report.skipped_builds,
+                substituted_paths = report.substituted_paths.len(),
+                already_local = report.already_local_count,
+                hits = report.total_hits(),
+                misses = report.total_misses(),
+                untrusted_rejections = report.total_untrusted_rejections(),
+                "pre-build multi-substituter stage completed"
+            );
+            Ok(Some(report))
+        }
+        Err(crate::cache_substitution::PreBuildSubstitutionError::SourceAdmissionDenied(detail)) => {
+            Err(RunError::Internal(detail))
+        }
+        Err(error @ crate::cache_substitution::PreBuildSubstitutionError::UntrustedSignature { .. }) => {
+            Err(RunError::Build(error.to_string()))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "pre-build multi-substituter stage degraded; falling back to build pipeline");
+            Ok(None)
+        }
+    }
+}
+
+fn run_build_with_prebuild_substitution(
+    config: &BuildConfig,
+) -> Result<(PipelineResult, Option<crate::cache_substitution::PreBuildSubstitutionReport>), RunError> {
     let plan = crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Build)?;
-    let result = (|| {
+    let completed = (|| {
         let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
-        if let Some(socket_path) = configured_live_socket()? {
-            return rt.block_on(run_build_with_live_observation(config, &socket_path, false)).map(|(result, _)| result);
+        let prebuild_report = rt.block_on(run_prebuild_substitution_stage(config))?;
+        let mut result = if let Some(socket_path) = configured_live_socket()? {
+            rt.block_on(run_build_with_live_observation(config, &socket_path, false))
+                .map(|(result, _)| result)?
+        } else if config.pool_executor_factory.is_some() {
+            rt.block_on(run_pool_build_cancellable(config))?
+        } else {
+            rt.block_on(crunch_pipeline::build(config)).map_err(RunError::from)?
+        };
+        if let Some(report) = prebuild_report.as_ref() {
+            apply_prebuild_substitution_reports(&mut result, report);
         }
-        if config.pool_executor_factory.is_some() {
-            return rt.block_on(run_pool_build_cancellable(config));
-        }
-        rt.block_on(crunch_pipeline::build(config)).map_err(Into::into)
+        Ok((result, prebuild_report))
     })();
-    crate::build_observation::pipeline(&plan, config, result)
+    match completed {
+        Ok((result, prebuild_report)) => {
+            crate::build_observation::pipeline(&plan, config, Ok(result)).map(|result| (result, prebuild_report))
+        }
+        Err(error) => {
+            crate::build_observation::classify(
+                &plan,
+                "realization-build",
+                mantle_application_contract::EffectKind::StoreAccess,
+                false,
+            )?;
+            Err(error)
+        }
+    }
 }
 
 /// Drive a pool build with operator cancellation.
@@ -759,22 +853,32 @@ async fn run_test_build_owned(config: &BuildConfig) -> Result<TestBuildCompletio
     Ok(TestBuildCompletion::Completed(result))
 }
 
-fn run_build_with_causal_trace(config: &BuildConfig) -> Result<(PipelineResult, CausalTraceObservation), RunError> {
+fn run_build_with_causal_trace(
+    config: &BuildConfig,
+) -> Result<(PipelineResult, CausalTraceObservation, Option<crate::cache_substitution::PreBuildSubstitutionReport>), RunError>
+{
     let plan = crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Build)?;
     let completed = (|| {
         let rt =
             tokio::runtime::Runtime::new().map_err(|error| RunError::Internal(format!("tokio runtime: {error}")))?;
-        if let Some(socket_path) = configured_live_socket()? {
+        let prebuild_report = rt.block_on(run_prebuild_substitution_stage(config))?;
+        let (mut result, observation) = if let Some(socket_path) = configured_live_socket()? {
             let (result, observation) = rt.block_on(run_build_with_live_observation(config, &socket_path, true))?;
             let observation =
                 observation.ok_or_else(|| RunError::Internal("causal trace was not captured".to_string()))?;
-            return Ok((result, observation));
+            (result, observation)
+        } else {
+            rt.block_on(crunch_pipeline::build_with_causal_trace(config)).map_err(RunError::from)?
+        };
+        if let Some(report) = prebuild_report.as_ref() {
+            apply_prebuild_substitution_reports(&mut result, report);
         }
-        rt.block_on(crunch_pipeline::build_with_causal_trace(config)).map_err(Into::into)
+        Ok((result, observation, prebuild_report))
     })();
     match completed {
-        Ok((result, observation)) => {
-            crate::build_observation::pipeline(&plan, config, Ok(result)).map(|result| (result, observation))
+        Ok((result, observation, prebuild_report)) => {
+            crate::build_observation::pipeline(&plan, config, Ok(result))
+                .map(|result| (result, observation, prebuild_report))
         }
         Err(error) => {
             crate::build_observation::classify(
@@ -1253,6 +1357,17 @@ pub fn report_build_result(
     output_mode: BuildOutputMode,
     logs_dir: &Path,
 ) -> Result<(), RunError> {
+    report_build_result_with_substitution(config, result, fix, output_mode, logs_dir, None)
+}
+
+fn report_build_result_with_substitution(
+    config: &BuildConfig,
+    result: &PipelineResult,
+    fix: bool,
+    output_mode: BuildOutputMode,
+    logs_dir: &Path,
+    prebuild_substitution: Option<&crate::cache_substitution::PreBuildSubstitutionReport>,
+) -> Result<(), RunError> {
     debug_assert!(!(output_mode.is_json() && output_mode.is_human()));
     debug_assert!(output_mode.is_human() || output_mode.is_json() || output_mode.is_evaluation_stream());
     debug_assert!(!config.store_dir.is_empty());
@@ -1283,6 +1398,9 @@ pub fn report_build_result(
     if output_mode.is_human() {
         print_hermeticity_summary(result);
         print_action_result_summary(result);
+        if let Some(substitution_report) = prebuild_substitution {
+            print_substitution_summary(substitution_report);
+        }
         if config.verbose {
             print_priority_summary(result);
         }
@@ -1485,6 +1603,12 @@ fn print_priority_summary(result: &PipelineResult) {
 
 fn print_action_result_summary(result: &PipelineResult) {
     for line in format_action_result_summary(&result.action_result_reports) {
+        eprintln!("{line}");
+    }
+}
+
+fn print_substitution_summary(report: &crate::cache_substitution::PreBuildSubstitutionReport) {
+    for line in report.format_human_summary() {
         eprintln!("{line}");
     }
 }
@@ -2132,5 +2256,49 @@ mod tests {
 
         let suffix = format_output_suffix(&outcome, "out", false);
         assert_eq!(suffix, " (cached, substitution=delta, transferred_bytes=12, reused_bytes=34)");
+    }
+
+    #[test]
+    fn apply_prebuild_substitution_reports_attaches_missing_output_reports_only() {
+        let out_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo-out", [9u8; 20]).unwrap();
+        let drv_path = nix_compat::store_path::StorePath::from_name_and_digest_fixed("demo.drv", [8u8; 20]).unwrap();
+        let path_info = crunch_store::PathInfo {
+            store_path: out_path.clone(),
+            node: snix_castore::Node::File {
+                digest: snix_castore::B3Digest::from(blake3::hash(b"demo-out")),
+                size: 16,
+                executable: false,
+            },
+            references: Vec::new(),
+            nar_size: 128,
+            nar_sha256: [2u8; 32],
+            signatures: Vec::new(),
+            deriver: None,
+            ca: None,
+        };
+        let mut outcomes = vec![crunch_build::BuildOutcome {
+            drv_path,
+            outputs: std::collections::BTreeMap::from([("out".to_string(), path_info)]),
+            substitutions: std::collections::BTreeMap::new(),
+            cached: true,
+            log: None,
+            sandbox_timing: None,
+        }];
+        let mut prebuild = crate::cache_substitution::PreBuildSubstitutionReport::disabled();
+        prebuild.is_substitution_enabled = true;
+        prebuild.substituted_outputs.insert(
+            out_path,
+            crunch_store::OutputSubstitutionReport {
+                mode: crunch_store::OutputSubstitutionMode::Full,
+                transferred_bytes: 128,
+                reused_bytes: 0,
+                metadata_reused: false,
+                fallback_reason: None,
+            },
+        );
+        apply_prebuild_substitution_reports_to_outcomes(&mut outcomes, &prebuild);
+        let attached = outcomes[0].substitutions.get("out").expect("attached report");
+        assert_eq!(attached.mode, crunch_store::OutputSubstitutionMode::Full);
+        assert_eq!(attached.transferred_bytes, 128);
     }
 }

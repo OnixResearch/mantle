@@ -144,6 +144,87 @@ fn source_closure_disposition(is_current_session_output: bool) -> SourceClosureD
     }
 }
 
+fn has_traversal_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, std::path::Component::ParentDir | std::path::Component::CurDir)
+    })
+}
+
+fn normalized_store_root_str(store_root: &Path) -> Result<&str, Error> {
+    let raw = store_root
+        .to_str()
+        .ok_or_else(|| Error::Store("host store root must be valid UTF-8".to_string()))?;
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() || !store_root.is_absolute() || has_traversal_component(store_root) {
+        return Err(Error::Store(format!(
+            "host store root must be a normalized non-root absolute path: {}",
+            store_root.display()
+        )));
+    }
+    debug_assert!(trimmed.starts_with('/'));
+    debug_assert!(!trimmed.ends_with('/'));
+    Ok(trimmed)
+}
+
+/// Validate that `candidate` is a single valid Nix store entry directly contained
+/// under `store_root`, rejecting traversal (`..`/`.`), paths outside `store_root`,
+/// invalid store-path basenames, and symlinks that escape `store_root`.
+pub(crate) fn validate_contained_host_store_path(store_root: &Path, candidate: &Path) -> Result<PathBuf, Error> {
+    let trimmed_root = normalized_store_root_str(store_root)?;
+    if !candidate.is_absolute() || has_traversal_component(candidate) {
+        return Err(Error::Store(format!(
+            "host store path traversal rejected: {}",
+            candidate.display()
+        )));
+    }
+    let clean_root = Path::new(trimmed_root);
+    if candidate.parent() != Some(clean_root) {
+        return Err(Error::Store(format!(
+            "host store path {} is outside store prefix {trimmed_root}",
+            candidate.display()
+        )));
+    }
+    StorePath::<String>::from_absolute_path_with_prefix(candidate.as_os_str().as_encoded_bytes(), trimmed_root)
+        .map_err(|error| {
+            Error::Store(format!(
+                "host store path {} is not a valid store entry under {trimmed_root}: {error}",
+                candidate.display()
+            ))
+        })?;
+
+    if std::fs::symlink_metadata(candidate).is_ok() {
+        let canonical_root = std::fs::canonicalize(clean_root).map_err(|error| {
+            Error::Store(format!("canonicalizing host store root {trimmed_root}: {error}"))
+        })?;
+        let canonical_candidate = std::fs::canonicalize(candidate).map_err(|error| {
+            Error::Store(format!(
+                "canonicalizing host store entry {} failed (dangling or inaccessible): {error}",
+                candidate.display()
+            ))
+        })?;
+        if !canonical_candidate.starts_with(&canonical_root) || canonical_candidate == canonical_root {
+            return Err(Error::Store(format!(
+                "host store symlink {} escapes store prefix {trimmed_root}",
+                candidate.display()
+            )));
+        }
+    }
+
+    debug_assert_eq!(candidate.parent(), Some(clean_root));
+    Ok(candidate.to_path_buf())
+}
+
+fn probe_store_root_entry(store_root: &Path, path: &StorePath<String>) -> Result<Option<PathBuf>, Error> {
+    assert!(!path.name().is_empty(), "store path name must not be empty");
+    let trimmed_root = normalized_store_root_str(store_root)?;
+    let candidate = PathBuf::from(path.to_absolute_path_with_prefix(trimmed_root));
+    let validated = validate_contained_host_store_path(store_root, &candidate)?;
+    if validated.exists() {
+        return Ok(Some(validated));
+    }
+    Ok(None)
+}
+
 fn derivation_uses_mutable_workspace(derivation: &Derivation) -> Result<bool, Error> {
     let Some(raw) = derivation.environment.get(crate::build_request::WORKSPACE_POLICY_ENV) else {
         return Ok(false);
@@ -731,6 +812,9 @@ pub struct Builder<BServ> {
     /// When true, a declared source input is never taken from the logical host
     /// store directory; only the admitted physical output authority is used.
     forbid_host_store_fallback: bool,
+    /// Optional read-only `--base-store` physical overlay store directories
+    /// searched after the active physical `--store` and before host `store_prefix`.
+    base_store_dirs: Vec<PathBuf>,
     /// Derivations whose admitted outputs are already complete. Their goals
     /// are never expanded into build-only inputs.
     satisfied_derivations: BTreeSet<String>,
@@ -863,6 +947,7 @@ where BServ: BuildService + 'static
             observed_source_paths: BTreeSet::new(),
             root_retention_source: None,
             forbid_host_store_fallback: false,
+            base_store_dirs: Vec::new(),
             satisfied_derivations: BTreeSet::new(),
             pool_dispatch: None,
             rust_wait_units: None,
@@ -937,6 +1022,15 @@ where BServ: BuildService + 'static
 
     pub fn set_forbid_host_store_fallback(&mut self, forbid_host_store_fallback: bool) {
         self.forbid_host_store_fallback = forbid_host_store_fallback;
+    }
+
+    pub fn set_base_store_dirs(&mut self, base_store_dirs: Vec<PathBuf>) {
+        self.base_store_dirs = base_store_dirs;
+    }
+
+    #[must_use]
+    pub fn base_store_dirs(&self) -> &[PathBuf] {
+        &self.base_store_dirs
     }
 
     pub fn set_satisfied_derivations(&mut self, satisfied_derivations: BTreeSet<String>) {
@@ -1888,7 +1982,7 @@ where BServ: BuildService + 'static
         assert!(!source_path.name().is_empty(), "source path name must not be empty");
         assert!(source_path.to_string().contains('-'), "source path text must include a digest/name separator");
 
-        let host_path = self.preferred_source_host_path(source_path);
+        let host_path = self.resolve_host_path(source_path, true)?;
         if !self.forbid_host_store_fallback && host_path.exists() {
             return Ok(());
         }
@@ -1933,7 +2027,15 @@ where BServ: BuildService + 'static
 
     fn preferred_source_host_path(&self, source_path: &StorePath<String>) -> PathBuf {
         let physical_path = PathBuf::from(source_path.to_absolute_path_with_prefix(self.store.output_dir_str()));
-        if physical_path.exists() || self.forbid_host_store_fallback {
+        if physical_path.exists() {
+            return physical_path;
+        }
+        for base_dir in &self.base_store_dirs {
+            if let Ok(Some(base_path)) = probe_store_root_entry(base_dir, source_path) {
+                return base_path;
+            }
+        }
+        if self.forbid_host_store_fallback {
             return physical_path;
         }
         PathBuf::from(source_path.to_absolute_path_with_prefix(self.store.store_dir()))
@@ -1990,7 +2092,7 @@ where BServ: BuildService + 'static
         }
 
         for source_path in &all_source_paths {
-            let host_path = self.preferred_source_host_path(source_path);
+            let host_path = self.resolve_host_path(source_path, true)?;
             if self.cached_or_ingested_node_for_path(source_path, &host_path).await?.is_none() {
                 debug!(path = %source_path, "source path not found on disk, skipping");
                 continue;
@@ -2019,7 +2121,7 @@ where BServ: BuildService + 'static
         let mut pairs: Vec<(StorePath<String>, Node)> = Vec::with_capacity(input_paths.len());
         for input_path in &input_paths {
             let is_source = source_paths.contains(input_path);
-            let host_path = self.resolve_host_path(input_path, is_source);
+            let host_path = self.resolve_host_path(input_path, is_source)?;
             let Some(node) = self.cached_or_ingested_node_for_path(input_path, &host_path).await? else {
                 return Err(Error::SourceNotFound {
                     path: input_path.clone(),
@@ -2967,15 +3069,43 @@ where BServ: BuildService + 'static
         })
     }
 
-    /// Resolve a store path to its host filesystem location.
-    /// Source inputs prefer the physical output authority, then the configured logical store.
-    /// Built outputs use the physical output authority.
-    fn resolve_host_path(&self, path: &StorePath<String>, is_source: bool) -> PathBuf {
-        if is_source {
-            self.preferred_source_host_path(path)
-        } else {
-            PathBuf::from(path.to_absolute_path_with_prefix(self.store.output_dir_str()))
+    /// Resolve a store path to its validated host filesystem location.
+    ///
+    /// Searches in deterministic order:
+    /// 1. Active physical `--store` (`self.store.output_dir_str()`).
+    /// 2. Configured `--base-store` overlay store directories (`self.base_store_dirs`).
+    /// 3. Host logical `store_prefix` (`self.store.store_dir()`, e.g. `/nix/store` in
+    ///    `--nix-compat` mode), unless `self.forbid_host_store_fallback` is set.
+    ///
+    /// Every probed candidate is validated for strict containment under its store root
+    /// (rejecting traversal, paths outside the prefix, and escaping symlinks) before
+    /// being ingested into castore and mounted read-only into the sandbox.
+    fn resolve_host_path(&self, path: &StorePath<String>, is_source: bool) -> Result<PathBuf, Error> {
+        assert!(!path.name().is_empty(), "store path name must not be empty");
+        assert!(path.to_string().contains('-'), "store path text must include a digest/name separator");
+
+        let physical_root = Path::new(self.store.output_dir_str());
+        if let Some(found) = probe_store_root_entry(physical_root, path)? {
+            return Ok(found);
         }
+
+        for base_dir in &self.base_store_dirs {
+            if let Some(found) = probe_store_root_entry(base_dir, path)? {
+                return Ok(found);
+            }
+        }
+
+        if !self.forbid_host_store_fallback {
+            let logical_root = Path::new(self.store.store_dir());
+            if let Some(found) = probe_store_root_entry(logical_root, path)? {
+                return Ok(found);
+            }
+            if is_source {
+                return Ok(PathBuf::from(path.to_absolute_path_with_prefix(self.store.store_dir())));
+            }
+        }
+
+        Ok(PathBuf::from(path.to_absolute_path_with_prefix(self.store.output_dir_str())))
     }
 
     /// Make sure we have castore nodes for inputs that exist on disk
@@ -5487,14 +5617,14 @@ mod tests {
         std::fs::write(&logical_source, b"logical source").unwrap();
 
         assert_eq!(builder.preferred_source_host_path(&source_path), logical_source);
-        assert_eq!(builder.resolve_host_path(&source_path, true), logical_source);
+        assert_eq!(builder.resolve_host_path(&source_path, true).unwrap(), logical_source);
         assert!(builder.ensure_declared_source_exists(&source_path).await.is_ok());
 
         let physical_source =
             PathBuf::from(source_path.to_absolute_path_with_prefix(physical_store.path().to_str().unwrap()));
         std::fs::write(&physical_source, b"physical source").unwrap();
         assert_eq!(builder.preferred_source_host_path(&source_path), physical_source);
-        assert_eq!(builder.resolve_host_path(&source_path, true), physical_source);
+        assert_eq!(builder.resolve_host_path(&source_path, true).unwrap(), physical_source);
 
         let missing_path = make_source_path("missing-custom-prefix-source", MISSING_SOURCE_DIGEST_BYTE);
         let error = builder.ensure_declared_source_exists(&missing_path).await.unwrap_err().to_string();
@@ -8639,5 +8769,276 @@ mod tests {
                 .unwrap();
             assert!(second.is_some());
         }
+    }
+
+    // ── Rising-Tide resolve_host_path & transitive runtime reference tests ──
+
+    #[tokio::test]
+    async fn cached_dep_transitive_runtime_ref_resolves_from_host_store_prefix() {
+        const RUNTIME_LIB_DIGEST_BYTE: u8 = 91;
+
+        let host_store = tempfile::tempdir().unwrap();
+        let active_store = tempfile::tempdir().unwrap();
+        let host_store_dir = host_store.path().to_str().unwrap();
+
+        let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
+        let (mock, _calls) = MockBuildService::new(bs.clone());
+        let pis = test_pis();
+
+        let mut kp = DerivationRegistry::default();
+        let (dep_drv_path, dep_drv) = build_and_register("cached-dep-a", &[], &mut kp);
+        let (_root_drv_path, root_drv) =
+            build_and_register("consumer-drv-b", &[(dep_drv_path.clone(), "out")], &mut kp);
+        let dep_output_path = dep_drv.outputs["out"].path.as_ref().unwrap().clone();
+
+        // Transitive runtime library exists ONLY in host store_prefix (NOT active --store,
+        // NOT in root_drv.input_sources, NOT in PathInfo/castore).
+        let runtime_lib = make_source_path("runtime-glibc", RUNTIME_LIB_DIGEST_BYTE);
+        let host_runtime_lib = PathBuf::from(runtime_lib.to_absolute_path_with_prefix(host_store_dir));
+        std::fs::write(&host_runtime_lib, b"host runtime shared lib").unwrap();
+
+        let dep_node = put_blob(&bs, b"cached derivation A binary").await;
+        let dep_path_info = PathInfo {
+            store_path: dep_output_path.clone(),
+            node: dep_node.clone(),
+            references: vec![runtime_lib.clone()],
+            nar_size: 0,
+            nar_sha256: [0u8; 32],
+            signatures: vec![],
+            deriver: Some(dep_drv_path.clone()),
+            ca: None,
+        };
+        pis.put(dep_path_info).await.unwrap();
+
+        let mut builder = Builder::new(
+            bs,
+            ds,
+            mock,
+            pis,
+            active_store.path().to_path_buf(),
+            host_store_dir,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        );
+
+        assert!(!root_drv.input_sources.contains(&runtime_lib));
+        assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), host_runtime_lib);
+
+        let sandbox_inputs = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap();
+        assert_eq!(sandbox_inputs.get(&dep_output_path), Some(&dep_node));
+        assert!(
+            sandbox_inputs.contains_key(&runtime_lib),
+            "transitive runtime reference from host store_prefix must be materialized into sandbox_inputs"
+        );
+        assert!(
+            builder.store.output_node(&runtime_lib).is_some(),
+            "ingested host store_prefix runtime ref must be cached as a castore node"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_dep_transitive_runtime_ref_resolves_from_base_store_in_priority_order() {
+        const RUNTIME_LIB_DIGEST_BYTE: u8 = 92;
+
+        let host_store = tempfile::tempdir().unwrap();
+        let base_store = tempfile::tempdir().unwrap();
+        let active_store = tempfile::tempdir().unwrap();
+        let host_store_dir = host_store.path().to_str().unwrap();
+        let base_store_dir = base_store.path().to_str().unwrap();
+        let active_store_dir = active_store.path().to_str().unwrap();
+
+        let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
+        let (mock, _calls) = MockBuildService::new(bs.clone());
+        let pis = test_pis();
+
+        let mut kp = DerivationRegistry::default();
+        let (dep_drv_path, dep_drv) = build_and_register("cached-dep-base", &[], &mut kp);
+        let (_root_drv_path, root_drv) =
+            build_and_register("consumer-drv-base", &[(dep_drv_path.clone(), "out")], &mut kp);
+        let dep_output_path = dep_drv.outputs["out"].path.as_ref().unwrap().clone();
+
+        let runtime_lib = make_source_path("runtime-lib-layered", RUNTIME_LIB_DIGEST_BYTE);
+        let host_entry = PathBuf::from(runtime_lib.to_absolute_path_with_prefix(host_store_dir));
+        let base_entry = PathBuf::from(runtime_lib.to_absolute_path_with_prefix(base_store_dir));
+        let active_entry = PathBuf::from(runtime_lib.to_absolute_path_with_prefix(active_store_dir));
+
+        std::fs::write(&host_entry, b"from-host-store").unwrap();
+
+        let dep_node = put_blob(&bs, b"cached dep").await;
+        pis.put(PathInfo {
+            store_path: dep_output_path.clone(),
+            node: dep_node,
+            references: vec![runtime_lib.clone()],
+            nar_size: 0,
+            nar_sha256: [0u8; 32],
+            signatures: vec![],
+            deriver: Some(dep_drv_path),
+            ca: None,
+        })
+        .await
+        .unwrap();
+
+        let mut builder = Builder::new(
+            bs,
+            ds,
+            mock,
+            pis,
+            active_store.path().to_path_buf(),
+            host_store_dir,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        );
+        builder.set_base_store_dirs(vec![base_store.path().to_path_buf()]);
+
+        // 1. Only present in host store_prefix -> resolves from host store_prefix.
+        assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), host_entry);
+
+        // 2. Also present in --base-store -> --base-store wins over host store_prefix,
+        //    even when host store fallback is forbidden.
+        std::fs::write(&base_entry, b"from-base-store").unwrap();
+        assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), base_entry);
+        builder.set_forbid_host_store_fallback(true);
+        assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), base_entry);
+        let inputs = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap();
+        assert!(inputs.contains_key(&runtime_lib), "--base-store runtime ref must resolve into sandbox_inputs");
+
+        // 3. Also present in active --store -> active --store wins over --base-store.
+        std::fs::write(&active_entry, b"from-active-store").unwrap();
+        assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), active_entry);
+    }
+
+    #[tokio::test]
+    async fn cached_dep_transitive_runtime_ref_respects_forbid_host_store_fallback() {
+        const RUNTIME_LIB_DIGEST_BYTE: u8 = 93;
+
+        let host_store = tempfile::tempdir().unwrap();
+        let active_store = tempfile::tempdir().unwrap();
+        let host_store_dir = host_store.path().to_str().unwrap();
+
+        let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
+        let (mock, _calls) = MockBuildService::new(bs.clone());
+        let pis = test_pis();
+
+        let mut kp = DerivationRegistry::default();
+        let (dep_drv_path, dep_drv) = build_and_register("cached-dep-strict", &[], &mut kp);
+        let (_root_drv_path, root_drv) =
+            build_and_register("consumer-drv-strict", &[(dep_drv_path.clone(), "out")], &mut kp);
+        let dep_output_path = dep_drv.outputs["out"].path.as_ref().unwrap().clone();
+
+        let runtime_lib = make_source_path("host-only-runtime-lib", RUNTIME_LIB_DIGEST_BYTE);
+        let host_entry = PathBuf::from(runtime_lib.to_absolute_path_with_prefix(host_store_dir));
+        std::fs::write(&host_entry, b"host only").unwrap();
+
+        let dep_node = put_blob(&bs, b"cached dep").await;
+        pis.put(PathInfo {
+            store_path: dep_output_path,
+            node: dep_node,
+            references: vec![runtime_lib.clone()],
+            nar_size: 0,
+            nar_sha256: [0u8; 32],
+            signatures: vec![],
+            deriver: Some(dep_drv_path),
+            ca: None,
+        })
+        .await
+        .unwrap();
+
+        let mut builder = Builder::new(
+            bs,
+            ds,
+            mock,
+            pis,
+            active_store.path().to_path_buf(),
+            host_store_dir,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        );
+        builder.set_forbid_host_store_fallback(true);
+
+        let err = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap_err();
+        assert!(
+            matches!(err, Error::SourceNotFound { ref path, .. } if path == &runtime_lib),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_host_path_rejects_traversal_outside_prefix_and_escaping_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        const VALID_DIGEST_BYTE: u8 = 94;
+        const SYMLINK_TARGET_DIGEST_BYTE: u8 = 95;
+        const ESCAPE_DIGEST_BYTE: u8 = 96;
+        const DANGLING_DIGEST_BYTE: u8 = 97;
+
+        let work = tempfile::tempdir().unwrap();
+        let host_store = work.path().join("host-store");
+        let active_store = work.path().join("active-store");
+        std::fs::create_dir_all(&host_store).unwrap();
+        std::fs::create_dir_all(&active_store).unwrap();
+
+        let outside_secret = work.path().join("outside-secret.txt");
+        std::fs::write(&outside_secret, b"TOP SECRET").unwrap();
+
+        let host_store_dir = host_store.to_str().unwrap();
+        let valid_path = make_source_path("valid-entry", VALID_DIGEST_BYTE);
+        let valid_candidate = PathBuf::from(valid_path.to_absolute_path_with_prefix(host_store_dir));
+
+        // 1. Direct path-validation rejections: traversal, outside prefix, nested path, bad name, bad root.
+        assert!(validate_contained_host_store_path(&host_store, &host_store.join("../outside-secret.txt")).is_err());
+        assert!(validate_contained_host_store_path(&host_store, Path::new("/etc/passwd")).is_err());
+        assert!(validate_contained_host_store_path(&host_store, &valid_candidate.join("nested")).is_err());
+        assert!(validate_contained_host_store_path(&host_store, &host_store.join("not-a-store-path")).is_err());
+        assert!(validate_contained_host_store_path(Path::new("relative/store"), &valid_candidate).is_err());
+        assert!(validate_contained_host_store_path(Path::new("/"), &valid_candidate).is_err());
+        assert!(validate_contained_host_store_path(&host_store, &valid_candidate).is_ok());
+
+        // 2. Symlink escaping store_prefix must fail closed in resolve_host_path.
+        let escape_path = make_source_path("escaping-link", ESCAPE_DIGEST_BYTE);
+        let escape_host = PathBuf::from(escape_path.to_absolute_path_with_prefix(host_store_dir));
+        symlink(&outside_secret, &escape_host).unwrap();
+
+        let dangling_path = make_source_path("dangling-link", DANGLING_DIGEST_BYTE);
+        let dangling_host = PathBuf::from(dangling_path.to_absolute_path_with_prefix(host_store_dir));
+        symlink(work.path().join("does-not-exist"), &dangling_host).unwrap();
+
+        // 3. Symlink staying strictly inside the same store_prefix is allowed.
+        let internal_target = make_source_path("internal-target", SYMLINK_TARGET_DIGEST_BYTE);
+        let internal_target_host = PathBuf::from(internal_target.to_absolute_path_with_prefix(host_store_dir));
+        std::fs::write(&internal_target_host, b"in-store target").unwrap();
+        symlink(&internal_target_host, &valid_candidate).unwrap();
+
+        let bs = MemoryBlobService::default();
+        let (mock, _calls) = MockBuildService::new(bs.clone());
+        let builder = Builder::new(
+            bs,
+            tmp_ds(),
+            mock,
+            test_pis(),
+            active_store,
+            host_store_dir,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        );
+
+        let escape_err = builder.resolve_host_path(&escape_path, false).unwrap_err().to_string();
+        assert!(escape_err.contains("escapes store prefix"), "expected escape rejection, got: {escape_err}");
+
+        let dangling_err = builder.resolve_host_path(&dangling_path, false).unwrap_err().to_string();
+        assert!(dangling_err.contains("canonicalizing"), "expected dangling rejection, got: {dangling_err}");
+
+        assert_eq!(builder.resolve_host_path(&valid_path, false).unwrap(), valid_candidate);
     }
 }
