@@ -144,7 +144,8 @@ use crate::operator_diagnostics::RuntimeFingerprintModeFields;
     name = "mantle",
     bin_name = "mantle",
     version,
-    about = "Mantle build system on the Nix store protocol"
+    about = "Mantle — hermetic, zero-Nix builds, devshells, and instant packages",
+    after_help = "Quick start:\n  mantle setup --apply        Configure shell hooks, shims, and nix-index\n  mantle status               One-screen store, daemon, and project dashboard\n  mantle try rg -- --version  Run any nixpkgs binary instantly (auto-resolves attrs)\n  mantle search ripgrep       Search local store & indexed nixpkgs binaries\n  mantle add jq ripgrep       Add packages to mantle.ncl / crunch.ncl\n  mantle mount omnibin --mountpoint /tmp/omnibin\n\nRun 'mantle plumbing' to list all advanced, bootstrap, and compat commands."
 )]
 pub(crate) struct Args {
     /// Enable verbose logging
@@ -155,44 +156,41 @@ pub(crate) struct Args {
     #[arg(long, global = true)]
     pub(crate) log_level: Option<String>,
 
-    /// Emit errors as JSON objects for tooling integration
+    /// Emit machine-readable JSON output
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
     /// Where to export final build outputs on disk. Intermediate
     /// deps stay in castore. Source inputs always come from /nix/store.
     /// If not writable, builds still succeed (outputs in castore).
-    #[arg(long, global = true, default_value = "/nix/store")]
+    #[arg(long, global = true, default_value = "/nix/store", help_heading = "Advanced Options")]
     pub(crate) store: PathBuf,
 
     /// Logical store path prefix for derivation hashes. All output
     /// paths and ATerm hashes are computed against this prefix.
-    /// Default: /mantle/store. Use --nix-compat for /nix/store.
-    #[arg(long, global = true, default_value = "/mantle/store")]
+    /// Default: /mantle/store. Auto-enabled for nixpkgs#/flake targets.
+    #[arg(long, global = true, default_value = "/mantle/store", help_heading = "Advanced Options")]
     pub(crate) store_prefix: String,
 
-    /// Shorthand for --store-prefix=/nix/store. For interop testing
-    /// with Nix-computed derivations.
-    #[arg(long, global = true)]
+    /// Shorthand for --store-prefix=/nix/store (auto-enabled for nixpkgs#/flake targets).
+    #[arg(long, global = true, help_heading = "Advanced Options")]
     pub(crate) nix_compat: bool,
 
     /// State directory for pathinfo.redb, blobs, and logs.
-    /// Default: legacy $CRUNCH_STATE_DIR or $XDG_STATE_HOME/crunch or
-    /// ~/.local/state/crunch. Use --state-dir for an explicit Mantle path.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced Options")]
     pub(crate) state_dir: Option<PathBuf>,
 
     /// Operator-owned endpoint binding configuration for production remote operations.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Advanced Options")]
     pub(crate) remote_binding_config: Option<PathBuf>,
 
     /// Durable store backend (snix or casita).
-    #[arg(long, global = true, default_value = "snix")]
+    #[arg(long, global = true, default_value = "snix", help_heading = "Advanced Options")]
     pub(crate) store_backend: crunch_store::StoreBackend,
 
     /// Ordered list of read-only base store state directories for overlay
     /// composition. Declared in priority order (base A before base B).
-    #[arg(long = "base-store", global = true)]
+    #[arg(long = "base-store", global = true, help_heading = "Advanced Options")]
     pub(crate) base_stores: Vec<PathBuf>,
 
     #[command(subcommand)]
@@ -837,6 +835,7 @@ pub(crate) enum Command {
     },
 
     /// Build a portable WebAssembly component through the pinned production cohort.
+    #[command(hide = true)]
     WasmComponent {
         #[command(subcommand)]
         action: WasmComponentAction,
@@ -861,6 +860,7 @@ pub(crate) enum Command {
     },
 
     /// Import external project metadata into Mantle-owned build files
+    #[command(hide = true)]
     Import {
         #[command(subcommand)]
         action: ImportAction,
@@ -879,12 +879,14 @@ pub(crate) enum Command {
     },
 
     /// Export, verify, or replay an immutable Cargo-planned build bundle.
+    #[command(hide = true)]
     CargoBuildBundle {
         #[command(subcommand)]
         action: cargo_build_bundle_cmd::CargoBuildBundleAction,
     },
 
     /// Plan or explicitly apply project-declared generated files
+    #[command(hide = true)]
     Filegen {
         #[command(subcommand)]
         action: FilegenCommandAction,
@@ -927,6 +929,7 @@ pub(crate) enum Command {
     },
 
     /// List graph dependents of an identity or alias
+    #[command(hide = true)]
     Dependents {
         /// Identity or alias whose dependents should be listed
         target: String,
@@ -942,18 +945,21 @@ pub(crate) enum Command {
     },
 
     /// Plan, check, or apply structured refactor/migration sessions
+    #[command(hide = true)]
     Refactor {
         #[command(subcommand)]
         action: RefactorAction,
     },
 
     /// Execute Markdown Mantle transcripts with isolated store/state defaults
+    #[command(hide = true)]
     Transcript {
         #[command(subcommand)]
         action: TranscriptAction,
     },
 
     /// Generate a host-tool-free stage0 inventory from explicit seed paths.
+    #[command(hide = true)]
     Stage0Inventory {
         /// Output inventory path.
         #[arg(short, long, default_value = "target/host-tool-free-stage0/stage0-inventory.ncl")]
@@ -961,27 +967,32 @@ pub(crate) enum Command {
     },
 
     /// Validate or render the bounded Nix-free fixed-point demo bundle profile.
+    #[command(hide = true)]
     NixFreeDemo {
         #[command(subcommand)]
         action: NixFreeDemoAction,
     },
 
     /// Validate and plan from lowered foreign derivation import artifacts.
+    #[command(hide = true)]
     ForeignImport {
         #[command(subcommand)]
         action: ForeignImportAction,
     },
 
     /// Generate, verify, plan, and build locked Mantlepkgs catalogs.
+    #[command(hide = true)]
     Mantlepkgs {
         #[command(subcommand)]
         action: MantlepkgsAction,
     },
 
     /// Generate and lock pre-admitted binary package catalogs (zero-nixpkgs hot path).
+    #[command(hide = true)]
     Catalog(catalog_cmd::CatalogArgs),
 
     /// Evaluate a .ncl file and print the derivation JSON (no build)
+    #[command(hide = true)]
     Eval {
         /// Path to the .ncl file
         file: PathBuf,
@@ -1012,6 +1023,7 @@ pub(crate) enum Command {
     },
 
     /// Persistent loopback incremental Nickel 1.18 evaluation daemon (`serve` / `query` / `ping`).
+    #[command(hide = true)]
     EvalDaemon(eval_daemon_cmd::EvalDaemonArgs),
 
     /// Internal owned evaluator worker
@@ -1023,6 +1035,7 @@ pub(crate) enum Command {
     EvaluatorWorkerFixture { behavior: String },
 
     /// Export declared Nickel data to a deterministic external JSON payload and receipt
+    #[command(hide = true)]
     Export {
         /// Root Nickel source file to evaluate
         file: PathBuf,
@@ -1053,12 +1066,14 @@ pub(crate) enum Command {
     },
 
     /// Check or apply reviewable bootstrap source pin updates.
+    #[command(hide = true)]
     BootstrapPin {
         #[command(subcommand)]
         action: BootstrapPinAction,
     },
 
     /// Generate bootstrap seeds or validate bootstrap runtime evidence
+    #[command(hide = true)]
     Bootstrap {
         #[command(subcommand)]
         action: Option<BootstrapAction>,
@@ -1117,12 +1132,14 @@ pub(crate) enum Command {
     },
 
     /// Plan, export, import, list, and verify source/input bundles
+    #[command(hide = true)]
     Source {
         #[command(subcommand)]
         action: SourceAction,
     },
 
     /// Export, list, verify, and import portable receipt bundles
+    #[command(hide = true)]
     Receipt {
         #[command(subcommand)]
         action: ReceiptAction,
@@ -1146,18 +1163,21 @@ pub(crate) enum Command {
     },
 
     /// Frontend-neutral admitted artifact commands
+    #[command(hide = true)]
     Artifact {
         #[command(subcommand)]
         action: ArtifactAction,
     },
 
     /// Attestation inspection and verification commands
+    #[command(hide = true)]
     Attest {
         #[command(subcommand)]
         action: AttestAction,
     },
 
     /// Create or verify a release evidence bundle
+    #[command(hide = true)]
     Release {
         #[command(subcommand)]
         action: ReleaseAction,
@@ -1167,6 +1187,7 @@ pub(crate) enum Command {
     Init,
 
     /// Validate project manifest, lockfile, and generated inputs
+    #[command(hide = true)]
     Check {
         /// Label check as allowing freshness probes when probe adapters are available
         #[arg(long)]
@@ -1178,9 +1199,11 @@ pub(crate) enum Command {
     },
 
     /// Show resolved input state from the lockfile
+    #[command(hide = true)]
     Show,
 
     /// Refresh selected or all project inputs
+    #[command(hide = true)]
     Refresh {
         /// Do not execute network-backed freshness probes
         #[arg(long)]
@@ -1191,6 +1214,7 @@ pub(crate) enum Command {
     },
 
     /// List inputs that would change on refresh (read-only)
+    #[command(hide = true)]
     ListStale {
         /// Do not execute network-backed freshness probes
         #[arg(long)]
@@ -1198,9 +1222,11 @@ pub(crate) enum Command {
     },
 
     /// Migrate project files to the current schema version
+    #[command(hide = true)]
     Upgrade,
 
     /// Build Mantle from its own source (self-hosting)
+    #[command(hide = true)]
     SelfBuild {
         /// Maximum concurrent builds (default: CPU count, max 16)
         #[arg(short, long)]
@@ -1363,12 +1389,14 @@ pub(crate) enum Command {
     },
 
     /// Operate the daemon-backed Rust compiler cache.
+    #[command(hide = true)]
     RustCache {
         #[command(subcommand)]
         action: RustCacheAction,
     },
 
     /// Capture Cargo oracle metadata and unit graph as a normalized Rust package plan receipt
+    #[command(hide = true)]
     RustPlan {
         /// Rust workspace root (default: current directory)
         #[arg(long)]
@@ -1605,6 +1633,7 @@ pub(crate) enum Command {
     },
 
     /// Compatibility alias for `mantle shell` (mirroring `nix develop`)
+    #[command(hide = true)]
     Develop {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
@@ -1741,33 +1770,35 @@ pub(crate) enum Command {
     },
 
     /// Zero-Nix drop-in compatibility shims (`devenv`, `nix`, `nix-shell`, `install`)
+    #[command(hide = true)]
     Compat {
         #[command(subcommand)]
         command: CompatCommand,
     },
 
     /// Sub-5ms native direnv export cache and direct zero-direnv shell hooks (`nu`, `zsh`, `fish`, `bash`, `sh`)
+    #[command(hide = true)]
     Direnv {
         #[command(subcommand)]
         command: DirenvCommand,
     },
 
     /// Manage the local persistent nixpkgs package index (OnixOS catalogs + live Hydra resolution)
-    #[command(name = "nixpkgs-index")]
+    #[command(name = "nixpkgs-index", hide = true)]
     NixpkgsIndex {
         #[command(subcommand)]
         command: NixpkgsIndexCommand,
     },
 
     /// Offline binary-to-nixpkgs attribute index (`locate`, `build`, `sync`, `hook`)
-    #[command(name = "nix-index")]
+    #[command(name = "nix-index", hide = true)]
     NixIndex {
         #[command(subcommand)]
         command: NixIndexCommand,
     },
 
     /// Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix `crunch.ncl`
-    #[command(name = "migrate-flake")]
+    #[command(name = "migrate-flake", hide = true)]
     MigrateFlake {
         /// Output Nickel file path (default: `crunch.ncl` in the current directory)
         #[arg(short, long)]
@@ -1780,6 +1811,242 @@ pub(crate) enum Command {
         /// Overwrite an existing output file
         #[arg(long)]
         force: bool,
+    },
+
+    /// Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves e.g. `rg` -> `ripgrep`)
+    #[command(alias = "x")]
+    Try {
+        /// Package attributes or binary names (e.g. `rg`, `jq`, `nixpkgs#ripgrep`)
+        #[arg(required = true)]
+        packages: Vec<String>,
+
+        /// Optional command to execute inside the ephemeral environment (after `--`)
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+
+    /// Search local store paths and indexed nixpkgs binaries/attributes in <10ms
+    Search {
+        /// Substring or exact binary/attribute name to search for
+        query: String,
+
+        /// Maximum number of search hits to display
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+
+    /// Add packages to `mantle.ncl` / `crunch.ncl` devShell cleanly (like `cargo add`)
+    Add {
+        /// Package names to add
+        #[arg(required = true)]
+        packages: Vec<String>,
+
+        /// Explicit manifest file path (defaults to `mantle.ncl` or `crunch.ncl`)
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+
+        /// Create a minimal `mantle.ncl` if no manifest exists in the current directory
+        #[arg(long)]
+        init: bool,
+    },
+
+    /// Remove packages from `mantle.ncl` / `crunch.ncl` devShell
+    Rm {
+        /// Package names to remove
+        #[arg(required = true)]
+        packages: Vec<String>,
+
+        /// Explicit manifest file path (defaults to `mantle.ncl` or `crunch.ncl`)
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+    },
+
+    /// One-command environment setup and verification (shims, shell hooks, nix-index, systemd user units)
+    Setup {
+        /// Apply changes (default is read-only `--check`)
+        #[arg(long)]
+        apply: bool,
+
+        /// Target shell for hook installation (`fish`, `zsh`, `bash`, `nu`; defaults to `$SHELL`)
+        #[arg(long)]
+        shell: Option<String>,
+
+        /// Install `mantle-omnibin.service` user unit for zero-install FUSE 3 `$PATH`
+        #[arg(long)]
+        omnibin: bool,
+
+        /// Install `mantle-eval-daemon.service` user unit
+        #[arg(long = "eval-daemon")]
+        eval_daemon: bool,
+
+        /// Install `mantle-nix-daemon.service` user unit
+        #[arg(long = "nix-daemon")]
+        nix_daemon: bool,
+
+        /// Check/report `mantle-rustc-wrapper` rust-cache integration
+        #[arg(long = "rust-cache")]
+        rust_cache: bool,
+
+        /// Force rebuilding the local `nix-index` database when `--apply` is passed
+        #[arg(long = "rebuild-index")]
+        rebuild_index: bool,
+    },
+
+    /// One-screen live dashboard of store usage, mounts, daemons, zero-Nix mode, and project context
+    Status,
+
+    /// Render a colorized closure size tree (self, closure, unique, shared bytes) for a store path
+    Tree {
+        /// Store path to inspect (e.g. `/nix/store/...`)
+        path: PathBuf,
+
+        /// Maximum tree depth to expand
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+    },
+
+    /// Show an `nvd`-style closure diff (added, removed, changed, net delta bytes) between two store paths
+    Diff {
+        /// Baseline store path
+        before: PathBuf,
+
+        /// Target store path
+        after: PathBuf,
+    },
+
+    /// Mount live FUSE 3 filesystems (`store` lazy `/nix/store`, `omnibin` zero-install `$PATH`)
+    Mount {
+        #[command(subcommand)]
+        action: MountAction,
+    },
+
+    /// Start Mantle daemons (`cache`, `grpc`, `nix-daemon`, `eval`)
+    Serve {
+        #[command(subcommand)]
+        action: ServeAction,
+    },
+
+    /// ELF64 Shrinkwrap, `storeld` symbol indexing, and O(1) provenance stamping
+    Elf {
+        #[command(subcommand)]
+        action: ElfAction,
+    },
+
+    /// Generate dynamic shell completion scripts (`fish`, `zsh`, `bash`, `nu`)
+    Completions {
+        /// Target shell (`fish`, `zsh`, `bash`, `nu`)
+        shell: String,
+    },
+
+    /// Internal dynamic shell completion backend
+    #[command(name = "_complete", hide = true)]
+    InternalComplete {
+        /// Completion category (`packages`, `binaries`, `devshells`, `subcommands`)
+        kind: String,
+
+        /// Current prefix being completed
+        #[arg(default_value = "")]
+        prefix: String,
+
+        /// Maximum suggestions to return
+        #[arg(long, default_value_t = 64)]
+        limit: usize,
+    },
+
+    /// List all advanced, compatibility, bootstrap, and internal plumbing commands
+    Plumbing,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum MountAction {
+    /// Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration, on-demand NAR fetch)
+    Store {
+        #[arg(long)]
+        mountpoint: PathBuf,
+        #[arg(long = "substituter")]
+        substituters: Vec<String>,
+        #[arg(long = "trusted-public-key")]
+        trusted_public_keys: Vec<String>,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        #[arg(long)]
+        prefetch_background: bool,
+        #[arg(required = true)]
+        store_paths: Vec<String>,
+    },
+    /// Mount a read-only `omnibin` FUSE 3 `$PATH` directory exposing all indexed nixpkgs binaries
+    Omnibin {
+        #[arg(long)]
+        mountpoint: PathBuf,
+        #[arg(long)]
+        index: Option<PathBuf>,
+        #[arg(long = "mantle-bin")]
+        mantle_bin: Option<PathBuf>,
+        #[arg(long = "store-prefix", default_value = "/nix/store")]
+        store_prefix: String,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ServeAction {
+    /// Serve a Harmonia-compatible Nix HTTP binary cache
+    Cache {
+        #[arg(long, default_value = "127.0.0.1:5000")]
+        bind: std::net::SocketAddr,
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        priority: u32,
+    },
+    /// Serve the `nix.remote.NixRemote` gRPC store & quorum mesh endpoint
+    Grpc {
+        #[arg(long, default_value = "127.0.0.1:50051")]
+        bind: std::net::SocketAddr,
+        #[arg(long = "quorum-threshold", default_value_t = 1)]
+        quorum_threshold: usize,
+        #[arg(long = "quorum-peer")]
+        quorum_peers: Vec<String>,
+        #[arg(long = "offload-mode", value_enum, default_value = "local-only")]
+        offload_mode: MeshOffloadModeArg,
+    },
+    /// Serve the native Nix worker-protocol (`nix-daemon`) Unix socket
+    NixDaemon {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long = "quorum-threshold", default_value_t = 1)]
+        quorum_threshold: usize,
+        #[arg(long = "quorum-peer")]
+        quorum_peers: Vec<String>,
+        #[arg(long = "offload-mode", value_enum, default_value = "local-only")]
+        offload_mode: MeshOffloadModeArg,
+    },
+    /// Start the persistent incremental Nickel evaluation daemon
+    Eval(eval_daemon_cmd::EvalDaemonArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ElfAction {
+    /// Inspect ELF64 `DT_NEEDED` Shrinkwrap plan and optional `storeld` symbol offset table
+    Shrinkwrap {
+        elf_path: PathBuf,
+        #[arg(long = "store-prefix", default_value = "/nix/store")]
+        store_prefix: String,
+        #[arg(long)]
+        storeld: bool,
+    },
+    /// Stamp `.note.mantle.provenance` into an ELF64 binary in O(1) constant memory
+    Stamp {
+        elf_path: PathBuf,
+        #[arg(long, conflicts_with = "payload_file")]
+        payload: Option<String>,
+        #[arg(long = "payload-file", conflicts_with = "payload")]
+        payload_file: Option<PathBuf>,
+    },
+    /// Read `.note.mantle.provenance` from an ELF64 binary in O(1) constant memory
+    Read {
+        elf_path: PathBuf,
     },
 }
 
@@ -4298,8 +4565,12 @@ pub fn main() -> ExitCode {
     if let Some(code) = try_fast_direnv_export_main() {
         return code;
     }
-    let args = Args::parse();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut args = Args::parse();
     debug_assert!(std::env::args_os().len() >= 1);
+    if !args.nix_compat && crate::ux_packages::should_auto_enable_nix_compat(&raw_args) {
+        args.nix_compat = true;
+    }
     if has_conflicting_machine_output_modes(&args) {
         eprintln!("error: '--evaluation-stream' cannot be used with '--json'");
         return ExitCode::from(2);
@@ -4315,7 +4586,11 @@ pub fn main() -> ExitCode {
             let rendered = if is_json_error_output {
                 error.format_json()
             } else {
-                error.format_human()
+                use std::io::IsTerminal as _;
+                let system = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+                let index_path = crate::nix_index_db::default_nix_index_path(&system);
+                let diag = crate::ux_diagnostics::diagnose_run_error(&error, index_path.as_deref());
+                crate::ux_diagnostics::render_diagnostic(&diag, std::io::stderr().is_terminal())
             };
             if !rendered.is_empty() {
                 eprintln!("{rendered}");
@@ -4756,6 +5031,20 @@ fn enforce_portable_command_admission(
         | Command::NixpkgsIndex { .. }
         | Command::NixIndex { .. }
         | Command::MigrateFlake { .. }
+        | Command::Try { .. }
+        | Command::Search { .. }
+        | Command::Add { .. }
+        | Command::Rm { .. }
+        | Command::Setup { .. }
+        | Command::Status
+        | Command::Tree { .. }
+        | Command::Diff { .. }
+        | Command::Mount { .. }
+        | Command::Serve { .. }
+        | Command::Elf { .. }
+        | Command::Completions { .. }
+        | Command::InternalComplete { .. }
+        | Command::Plumbing
     ) {
         return Ok(());
     }
@@ -4855,6 +5144,20 @@ fn command_root(command: &Command) -> &'static str {
         Command::NixpkgsIndex { .. } => "nixpkgs-index",
         Command::NixIndex { .. } => "nix-index",
         Command::MigrateFlake { .. } => "migrate-flake",
+        Command::Try { .. } => "try",
+        Command::Search { .. } => "search",
+        Command::Add { .. } => "add",
+        Command::Rm { .. } => "rm",
+        Command::Setup { .. } => "setup",
+        Command::Status => "status",
+        Command::Tree { .. } => "tree",
+        Command::Diff { .. } => "diff",
+        Command::Mount { .. } => "mount",
+        Command::Serve { .. } => "serve",
+        Command::Elf { .. } => "elf",
+        Command::Completions { .. } => "completions",
+        Command::InternalComplete { .. } => "_complete",
+        Command::Plumbing => "plumbing",
     }
 }
 
@@ -4922,7 +5225,21 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Direnv { .. }
         | Command::NixpkgsIndex { .. }
         | Command::NixIndex { .. }
-        | Command::MigrateFlake { .. } => CommandFamily::Realization,
+        | Command::MigrateFlake { .. }
+        | Command::Try { .. }
+        | Command::Search { .. }
+        | Command::Add { .. }
+        | Command::Rm { .. }
+        | Command::Setup { .. }
+        | Command::Status
+        | Command::Tree { .. }
+        | Command::Diff { .. }
+        | Command::Mount { .. }
+        | Command::Serve { .. }
+        | Command::Elf { .. }
+        | Command::Completions { .. }
+        | Command::InternalComplete { .. }
+        | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
     };
@@ -5040,6 +5357,20 @@ fn command_label(command: &Command) -> &'static str {
         Command::NixpkgsIndex { .. } => "nixpkgs-index",
         Command::NixIndex { .. } => "nix-index",
         Command::MigrateFlake { .. } => "migrate-flake",
+        Command::Try { .. } => "try",
+        Command::Search { .. } => "search",
+        Command::Add { .. } => "add",
+        Command::Rm { .. } => "rm",
+        Command::Setup { .. } => "setup",
+        Command::Status => "status",
+        Command::Tree { .. } => "tree",
+        Command::Diff { .. } => "diff",
+        Command::Mount { .. } => "mount",
+        Command::Serve { .. } => "serve",
+        Command::Elf { .. } => "elf",
+        Command::Completions { .. } => "completions",
+        Command::InternalComplete { .. } => "_complete",
+        Command::Plumbing => "plumbing",
     }
 }
 
@@ -5863,8 +6194,447 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::MigrateFlake { output, name, force } => {
             run_migrate_flake_command(ctx, output.as_deref(), name.as_deref(), *force)
         }
+        Command::Try { packages, command } => run_ux_try_command(ctx, packages, command),
+        Command::Search { query, limit } => run_ux_search_command(ctx, query, *limit),
+        Command::Add { packages, file, init } => run_ux_manifest_pkg_command(
+            ctx,
+            crate::ux_packages::ManifestPkgOp::Add,
+            packages,
+            file.as_deref(),
+            *init,
+        ),
+        Command::Rm { packages, file } => run_ux_manifest_pkg_command(
+            ctx,
+            crate::ux_packages::ManifestPkgOp::Remove,
+            packages,
+            file.as_deref(),
+            false,
+        ),
+        Command::Setup {
+            apply,
+            shell,
+            omnibin,
+            eval_daemon,
+            nix_daemon,
+            rust_cache,
+            rebuild_index,
+        } => run_ux_setup_command(
+            ctx,
+            *apply,
+            shell.as_deref(),
+            *omnibin,
+            *eval_daemon,
+            *nix_daemon,
+            *rust_cache,
+            *rebuild_index,
+        ),
+        Command::Status => run_ux_status_command(ctx),
+        Command::Tree { path, depth } => run_ux_tree_command(ctx, path, *depth),
+        Command::Diff { before, after } => run_ux_diff_command(ctx, before, after),
+        Command::Mount { action } => run_ux_mount_command(ctx, action),
+        Command::Serve { action } => run_ux_serve_command(ctx, action),
+        Command::Elf { action } => run_ux_elf_command(ctx, action),
+        Command::Completions { shell } => run_ux_completions_command(shell),
+        Command::InternalComplete { kind, prefix, limit } => run_ux_internal_complete_command(kind, prefix, *limit),
+        Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
+}
+
+fn current_nix_system_string() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+fn run_ux_try_command(ctx: &RunContext, packages: &[String], command: &[String]) -> Result<(), RunError> {
+    let system = current_nix_system_string();
+    let index_path = crate::nix_index_db::default_nix_index_path(&system);
+    let store_dirs = vec![PathBuf::from("/nix/store"), crate::nixpkgs_adhoc::default_user_store_dir()];
+    let resolved_attrs: Vec<String> = packages
+        .iter()
+        .map(|spec| {
+            let res = crate::ux_packages::resolve_try_spec(spec, index_path.as_deref(), &store_dirs);
+            res.attr
+        })
+        .collect();
+    let empty_paths: Vec<PathBuf> = Vec::new();
+    let empty_strings: Vec<String> = Vec::new();
+    let cmd_os: Vec<OsString> = command.iter().map(OsString::from).collect();
+    shell_cmd::cmd_shell(shell_cmd::ShellCommandRequest {
+        name: None,
+        packages: &resolved_attrs,
+        import_paths: &empty_paths,
+        jobs: None,
+        signing_key: None,
+        is_unsigned_trusted: false,
+        command_argv: &cmd_os,
+        run_script: None,
+        with_paths: &empty_paths,
+        hook_execution: shell_cmd::HookExecutionMode::from(false),
+        strict_hooks: shell_cmd::StrictHookMode::from(false),
+        ignore_environment: false,
+        keep_env: &empty_strings,
+        print_env: None,
+        direnv_hook: false,
+        direnv_install: None,
+        profile: None,
+        from_flake_lock: None,
+        from_nix_dev_env: None,
+        from_foreign_drv: None,
+        from_devenv: None,
+        auto_discover: false,
+        write_flake_lock: None,
+        emit_crunch_ncl: false,
+        output_dir: &ctx.store,
+        state_dir: &ctx.resolved_state_dir,
+        store_prefix: "/nix/store",
+        backend: ctx.store_backend,
+        is_verbose: ctx.verbose,
+        source_admission: ctx.store_source_admission().as_ref(),
+    })
+}
+
+fn run_ux_search_command(ctx: &RunContext, query: &str, limit: usize) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+    let system = current_nix_system_string();
+    let index_path = crate::nix_index_db::default_nix_index_path(&system);
+    let store_dirs = vec![PathBuf::from("/nix/store"), crate::nixpkgs_adhoc::default_user_store_dir()];
+    let hits = crate::ux_packages::search_packages(query, index_path.as_deref(), &store_dirs, limit)?;
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&hits)
+            .map_err(|err| RunError::Internal(format!("serializing search hits: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "{}",
+            crate::ux_packages::render_search_results(&hits, query, std::io::stdout().is_terminal())
+        );
+    }
+    Ok(())
+}
+
+fn run_ux_manifest_pkg_command(
+    ctx: &RunContext,
+    op: crate::ux_packages::ManifestPkgOp,
+    packages: &[String],
+    file: Option<&Path>,
+    create_if_missing: bool,
+) -> Result<(), RunError> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
+    let manifest_path = match file {
+        Some(path) => path.to_path_buf(),
+        None => crate::ux_packages::discover_project_manifest(&cwd).unwrap_or_else(|| cwd.join("mantle.ncl")),
+    };
+    let report = crate::ux_packages::edit_manifest_packages(&manifest_path, op, packages, create_if_missing)?;
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| RunError::Internal(format!("serializing manifest edit report: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "updated {} (added={}, removed={}, unchanged={}, total={})",
+            report.manifest_path.display(),
+            report.added.len(),
+            report.removed.len(),
+            report.unchanged.len(),
+            report.packages.len(),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ux_setup_command(
+    ctx: &RunContext,
+    apply: bool,
+    shell: Option<&str>,
+    enable_omnibin: bool,
+    enable_eval_daemon: bool,
+    enable_nix_daemon: bool,
+    enable_rust_cache: bool,
+    rebuild_index: bool,
+) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+    let opts = crate::ux_setup_status::SetupOptions {
+        apply,
+        shell: shell.map(ToString::to_string),
+        enable_omnibin,
+        enable_eval_daemon,
+        enable_nix_daemon,
+        enable_rust_cache,
+        rebuild_index,
+        home_override: None,
+        mantle_bin: std::env::current_exe().ok(),
+    };
+    let report = crate::ux_setup_status::run_setup(&opts)?;
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| RunError::Internal(format!("serializing setup report: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "{}",
+            crate::ux_setup_status::render_setup_report(&report, std::io::stdout().is_terminal())
+        );
+    }
+    Ok(())
+}
+
+fn run_ux_status_command(ctx: &RunContext) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let report = crate::ux_setup_status::collect_status_report(&cwd, &ctx.resolved_state_dir, &ctx.store_prefix);
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| RunError::Internal(format!("serializing status report: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "{}",
+            crate::ux_setup_status::render_status_dashboard(&report, std::io::stdout().is_terminal())
+        );
+    }
+    Ok(())
+}
+
+fn run_ux_tree_command(ctx: &RunContext, path: &Path, depth: usize) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+    let report = crate::ux_packages::build_closure_tree(path, depth)?;
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| RunError::Internal(format!("serializing closure tree: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "{}",
+            crate::ux_packages::render_closure_tree(&report, std::io::stdout().is_terminal())
+        );
+    }
+    Ok(())
+}
+
+fn run_ux_diff_command(ctx: &RunContext, before: &Path, after: &Path) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+    let report = crate::ux_packages::diff_closure_paths(before, after)?;
+    if ctx.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| RunError::Internal(format!("serializing closure diff: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "{}",
+            crate::ux_packages::render_closure_diff(&report, std::io::stdout().is_terminal())
+        );
+    }
+    Ok(())
+}
+
+fn run_ux_mount_command(ctx: &RunContext, action: &MountAction) -> Result<(), RunError> {
+    let store_action = match action {
+        MountAction::Store {
+            mountpoint,
+            substituters,
+            trusted_public_keys,
+            threads,
+            prefetch_background,
+            store_paths,
+        } => StoreAction::LazyMount {
+            mountpoint: mountpoint.clone(),
+            substituters: substituters.clone(),
+            trusted_public_keys: trusted_public_keys.clone(),
+            threads: *threads,
+            prefetch_background: *prefetch_background,
+            store_paths: store_paths.clone(),
+        },
+        MountAction::Omnibin {
+            mountpoint,
+            index,
+            mantle_bin,
+            store_prefix,
+            threads,
+        } => StoreAction::OmnibinMount {
+            mountpoint: mountpoint.clone(),
+            index: index.clone(),
+            mantle_bin: mantle_bin.clone(),
+            store_prefix: store_prefix.clone(),
+            threads: *threads,
+        },
+    };
+    store_cmd::cmd_store(
+        store_action,
+        &ctx.store,
+        &ctx.resolved_state_dir,
+        ctx.store_backend,
+        &ctx.store_prefix,
+        &ctx.base_state_dirs,
+        ctx.store_source_admission().as_ref(),
+        ctx.json,
+    )
+}
+
+fn run_ux_serve_command(ctx: &RunContext, action: &ServeAction) -> Result<(), RunError> {
+    match action {
+        ServeAction::Eval(eval_args) => eval_daemon_cmd::run(eval_args, ctx.json),
+        ServeAction::Cache {
+            bind,
+            signing_key,
+            priority,
+        } => store_cmd::cmd_store(
+            StoreAction::ServeNixCache {
+                bind: *bind,
+                priority: *priority,
+                compression: "zstd".to_string(),
+                signing_key: signing_key.clone(),
+                allow_upload: false,
+                upload_bearer_token: None,
+                log_dir: None,
+                realisations_dir: None,
+            },
+            &ctx.store,
+            &ctx.resolved_state_dir,
+            ctx.store_backend,
+            &ctx.store_prefix,
+            &ctx.base_state_dirs,
+            ctx.store_source_admission().as_ref(),
+            ctx.json,
+        ),
+        ServeAction::Grpc {
+            bind,
+            quorum_threshold,
+            quorum_peers,
+            offload_mode,
+        } => store_cmd::cmd_store(
+            StoreAction::ServeGrpc {
+                bind: *bind,
+                host_store: Some(PathBuf::from("/nix/store")),
+                substituters: Vec::new(),
+                trusted_public_keys: Vec::new(),
+                trusted: true,
+                build_logs_dir: None,
+                emit_systemd_user: false,
+                quorum_threshold: *quorum_threshold,
+                quorum_peers: quorum_peers.clone(),
+                offload_mode: *offload_mode,
+                peer_timeout_secs: 120,
+            },
+            &ctx.store,
+            &ctx.resolved_state_dir,
+            ctx.store_backend,
+            &ctx.store_prefix,
+            &ctx.base_state_dirs,
+            ctx.store_source_admission().as_ref(),
+            ctx.json,
+        ),
+        ServeAction::NixDaemon {
+            socket,
+            quorum_threshold,
+            quorum_peers,
+            offload_mode,
+        } => store_cmd::cmd_store(
+            StoreAction::ServeNixDaemon {
+                socket: socket.clone(),
+                host_store: Some(PathBuf::from("/nix/store")),
+                substituters: Vec::new(),
+                trusted_public_keys: Vec::new(),
+                trusted: true,
+                build_logs_dir: None,
+                quorum_threshold: *quorum_threshold,
+                quorum_peers: quorum_peers.clone(),
+                offload_mode: *offload_mode,
+                peer_timeout_secs: 120,
+            },
+            &ctx.store,
+            &ctx.resolved_state_dir,
+            ctx.store_backend,
+            &ctx.store_prefix,
+            &ctx.base_state_dirs,
+            ctx.store_source_admission().as_ref(),
+            ctx.json,
+        ),
+    }
+}
+
+fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunError> {
+    let store_action = match action {
+        ElfAction::Shrinkwrap {
+            elf_path,
+            store_prefix,
+            storeld,
+        } => StoreAction::ElfShrinkwrap {
+            elf_path: elf_path.clone(),
+            store_prefix: store_prefix.clone(),
+            storeld: *storeld,
+        },
+        ElfAction::Stamp {
+            elf_path,
+            payload,
+            payload_file,
+        } => StoreAction::ElfStampProvenance {
+            elf_path: elf_path.clone(),
+            payload: payload.clone(),
+            payload_file: payload_file.clone(),
+        },
+        ElfAction::Read { elf_path } => StoreAction::ElfReadProvenance {
+            elf_path: elf_path.clone(),
+        },
+    };
+    store_cmd::cmd_store(
+        store_action,
+        &ctx.store,
+        &ctx.resolved_state_dir,
+        ctx.store_backend,
+        &ctx.store_prefix,
+        &ctx.base_state_dirs,
+        ctx.store_source_admission().as_ref(),
+        ctx.json,
+    )
+}
+
+fn run_ux_completions_command(shell: &str) -> Result<(), RunError> {
+    let parsed = crate::ux_diagnostics::parse_completion_shell(shell)?;
+    print!("{}", crate::ux_diagnostics::render_shell_completions(parsed));
+    Ok(())
+}
+
+fn run_ux_internal_complete_command(kind: &str, prefix: &str, limit: usize) -> Result<(), RunError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let system = current_nix_system_string();
+    let index_path = crate::nix_index_db::default_nix_index_path(&system);
+    let items = crate::ux_diagnostics::complete_dynamic(kind, prefix, &cwd, index_path.as_deref(), limit);
+    for item in items {
+        println!("{item}");
+    }
+    Ok(())
+}
+
+fn run_ux_plumbing_command() -> Result<(), RunError> {
+    println!(
+        "Mantle Plumbing & Advanced Commands (all remain directly callable as `mantle <cmd>`):\n\
+         \n\
+         Compatibility & Migration:\n\
+         \x20 compat              Drop-in zero-Nix shims (`devenv`, `nix`, `nix-shell`, `nix-store`, `install`)\n\
+         \x20 develop             Compatibility alias for `mantle shell`\n\
+         \x20 direnv              Sub-5ms direnv export cache & zero-direnv shell hooks\n\
+         \x20 migrate-flake       Convert `flake.nix` / `devenv.nix` devShell into `crunch.ncl`\n\
+         \x20 nix-index           Offline binary-to-nixpkgs index (`locate`, `build`, `sync`, `hook`)\n\
+         \x20 nixpkgs-index       Persistent nixpkgs package catalog sync\n\
+         \n\
+         Rust & Evaluation:\n\
+         \x20 eval                Evaluate a `.ncl` file and print derivation JSON\n\
+         \x20 eval-daemon         Persistent incremental Nickel 1.18 eval daemon\n\
+         \x20 export              Export Nickel data with deterministic receipt\n\
+         \x20 rust-cache          Daemon-backed & fleet P2P Rust compiler cache\n\
+         \x20 rust-plan           Capture Cargo unit graph as a normalized Rust plan\n\
+         \x20 cargo-build-bundle  Export, verify, or replay an immutable Cargo build bundle\n\
+         \n\
+         Project Inputs, Provenance & Supply Chain:\n\
+         \x20 check / show / refresh / list-stale / upgrade / filegen / import / refactor / dependents\n\
+         \x20 artifact / attest / receipt / release / source / catalog / mantlepkgs / wasm-component\n\
+         \n\
+         Bootstrap & Self-Hosting:\n\
+         \x20 bootstrap / bootstrap-pin / self-build / stage0-inventory / nix-free-demo / foreign-import / transcript"
+    );
+    Ok(())
 }
 
 fn dispatch_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> {
@@ -17211,6 +17981,35 @@ mod eval_cache_cli_tests {
             }
             other => panic!("expected StoreAction::ElfReadProvenance, got {other:?}"),
         }
+
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| Args::command().debug_assert())
+            .expect("spawn debug_assert thread")
+            .join()
+            .expect("Args::command().debug_assert() must pass");
+    }
+
+    #[test]
+    fn ux_100x_commands_parse_and_debug_assert() {
+        assert!(parse_eval_args(&["mantle", "try", "rg", "--", "--version"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "x", "jq"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "search", "ripgrep", "--limit", "10"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "add", "jq", "ripgrep", "--init"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "rm", "jq"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "setup", "--apply", "--omnibin"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "status"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "tree", "/nix/store/demo", "--depth", "3"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "diff", "/nix/store/a", "/nix/store/b"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "mount", "omnibin", "--mountpoint", "/tmp/o"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "serve", "grpc", "--quorum-threshold", "2"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "elf", "shrinkwrap", "/bin/sh", "--storeld"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "completions", "fish"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "_complete", "subcommands", "se"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "plumbing"]).is_ok());
+        // Hidden plumbing commands remain 100% callable for backwards compatibility.
+        assert!(parse_eval_args(&["mantle", "migrate-flake"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "nix-index", "locate", "jq"]).is_ok());
 
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)

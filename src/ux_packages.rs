@@ -1,0 +1,2314 @@
+//! Mantle UX package ergonomics, manifest editing, and visual closure inspection.
+//!
+//! Covers:
+//! - Zero-flag smart defaults ([`should_auto_enable_nix_compat`], [`discover_project_manifest`])
+//! - Binary -> nixpkgs attribute auto-resolution for `mantle try` / `x` ([`resolve_try_spec`])
+//! - Sub-10ms unified local + indexed package search ([`search_packages`], [`render_search_results`])
+//! - Idempotent `mantle add` / `mantle rm` Nickel manifest editor ([`edit_manifest_packages`])
+//! - Visual closure size tree & `nvd`-style closure diff ([`build_closure_tree`],
+//!   [`render_closure_tree`], [`diff_closure_paths`], [`render_closure_diff`])
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::errors::RunError;
+use crate::nix_index_db::NIX_INDEX_SCHEMA;
+use crate::nix_index_db::default_nix_index_path;
+use crate::nix_index_db::lookup_binary_in_nix_index;
+
+const NIX_BASE32_HASH_LEN: usize = 32;
+const MAX_STORE_SCAN_ENTRIES: usize = 1_000_000;
+const MAX_INDEX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CLOSURE_NODES: usize = 4_096;
+const MAX_WALK_ENTRIES_PER_NODE: usize = 50_000;
+const MAX_SCAN_BYTES_PER_FILE: usize = 32 * 1024 * 1024;
+const MAX_SCAN_BYTES_PER_NODE: usize = 128 * 1024 * 1024;
+const SCAN_CHUNK_BYTES: usize = 256 * 1024;
+const SCAN_OVERLAP_BYTES: usize = 512;
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_BOLD: &str = "\x1b[1m";
+const ANSI_DIM: &str = "\x1b[2m";
+const ANSI_RED: &str = "\x1b[31m";
+const ANSI_GREEN: &str = "\x1b[32m";
+const ANSI_YELLOW: &str = "\x1b[33m";
+const ANSI_CYAN: &str = "\x1b[36m";
+const ANSI_MAGENTA: &str = "\x1b[35m";
+
+/// Built-in high-frequency aliases consulted by search when no on-disk index is present.
+const BUILTIN_SEARCH_ALIASES: &[(&str, &str)] = &[
+    ("ag", "silver-searcher"),
+    ("btm", "bottom"),
+    ("convert", "imagemagick"),
+    ("dig", "dnsutils"),
+    ("ffprobe", "ffmpeg"),
+    ("gpg", "gnupg"),
+    ("http", "httpie"),
+    ("hx", "helix"),
+    ("node", "nodejs"),
+    ("nvim", "neovim"),
+    ("rg", "ripgrep"),
+    ("rga", "ripgrep-all"),
+    ("ssh", "openssh"),
+];
+
+// ---------------------------------------------------------------------------
+// 1. Zero-flag smart defaults
+// ---------------------------------------------------------------------------
+
+/// Return `true` when raw CLI arguments should automatically enable Nix compatibility mode
+/// without requiring explicit `--nix-compat` or `--store-prefix` flags.
+///
+/// Returns `false` if the arguments already specify `--store-prefix` or `--nix-compat`.
+/// Otherwise returns `true` when arguments target `nixpkgs#*`, `flake.nix`, `*.drv`,
+/// `/nix/store/*`, or invoke the `try`, `x`, or `search` subcommands.
+pub fn should_auto_enable_nix_compat(raw_args: &[String]) -> bool {
+    if raw_args.is_empty() {
+        return false;
+    }
+
+    let args = strip_leading_executable(raw_args);
+    if args.is_empty() {
+        return false;
+    }
+
+    if args.iter().any(|arg| {
+        arg == "--store-prefix"
+            || arg.starts_with("--store-prefix=")
+            || arg == "--nix-compat"
+            || arg.starts_with("--nix-compat=")
+    }) {
+        return false;
+    }
+
+    for arg in args {
+        if is_nix_compat_target_arg(arg) {
+            return true;
+        }
+    }
+
+    if let Some(subcommand) = first_positional_subcommand(args)
+        && matches!(subcommand, "try" | "x" | "search")
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Discover the project manifest in `cwd`, preferring `mantle.ncl` over `crunch.ncl`.
+pub fn discover_project_manifest(cwd: &Path) -> Option<PathBuf> {
+    let mantle = cwd.join("mantle.ncl");
+    if mantle.is_file() {
+        return Some(mantle);
+    }
+    let crunch = cwd.join("crunch.ncl");
+    if crunch.is_file() {
+        return Some(crunch);
+    }
+    None
+}
+
+fn strip_leading_executable(raw_args: &[String]) -> &[String] {
+    let Some(first) = raw_args.first() else {
+        return raw_args;
+    };
+    let is_mantle_bin = Path::new(first)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            name == "mantle"
+                || name == "crunch"
+                || name.starts_with("mantle-")
+                || name.starts_with("crunch-")
+        });
+    if is_mantle_bin {
+        &raw_args[1..]
+    } else {
+        raw_args
+    }
+}
+
+fn is_nix_compat_target_arg(arg: &str) -> bool {
+    if arg.starts_with("nixpkgs#") || arg.starts_with("/nix/store/") || arg.ends_with(".drv") {
+        return true;
+    }
+    let before_fragment = arg.split('#').next().unwrap_or(arg);
+    Path::new(before_fragment).file_name() == Some(OsStr::new("flake.nix"))
+}
+
+fn first_positional_subcommand(args: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            return None;
+        }
+        if arg.starts_with('-') {
+            if matches!(
+                arg.as_str(),
+                "--color" | "--profile" | "--store" | "--config" | "-C" | "--cwd"
+            ) {
+                skip_next = true;
+            }
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary -> nixpkgs attr resolution (`mantle try` / `x`)
+// ---------------------------------------------------------------------------
+
+/// Resolution result for `mantle try <spec>` / `mantle x <spec>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedTryPackage {
+    /// Original user input (e.g. `"nixpkgs#rg"` or `"rg"`).
+    pub input: String,
+    /// Resolved nixpkgs attribute name (e.g. `"ripgrep"`).
+    pub attr: String,
+    /// Executable binary name when resolved from a binary lookup or verified in `bin/`.
+    pub binary: Option<String>,
+    /// Local materialized store path when found in one of `store_dirs`.
+    pub local_store_path: Option<PathBuf>,
+    /// How the spec was resolved (e.g. `"nix-index"`, `"nix-index-exact"`, `"local-store"`, `"direct"`).
+    pub resolution: String,
+}
+
+/// Resolve a `mantle try` / `mantle x` specification (such as `"rg"`, `"jq"`, or `"nixpkgs#rg"`)
+/// into its nixpkgs attribute, binary name, and optional local materialized store path.
+pub fn resolve_try_spec(
+    spec: &str,
+    index_path: Option<&Path>,
+    store_dirs: &[PathBuf],
+) -> ResolvedTryPackage {
+    let trimmed = spec.trim();
+    let bare = trimmed.strip_prefix("nixpkgs#").unwrap_or(trimmed);
+    if bare.is_empty() {
+        return ResolvedTryPackage {
+            input: spec.to_string(),
+            attr: String::new(),
+            binary: None,
+            local_store_path: None,
+            resolution: "direct".to_string(),
+        };
+    }
+
+    let system = current_nix_system();
+    let index_matches = lookup_binary_in_nix_index(bare, system, index_path).unwrap_or_default();
+
+    if let Some(best) = select_best_index_match(bare, &index_matches) {
+        let local_store_path = best
+            .store_path
+            .as_deref()
+            .and_then(|sp| resolve_existing_store_path(sp, store_dirs))
+            .or_else(|| find_local_store_path_for_attr(&best.attr, Some(bare), store_dirs));
+        let resolution = if best.attr == bare {
+            "nix-index-exact".to_string()
+        } else {
+            "nix-index-alias".to_string()
+        };
+        return ResolvedTryPackage {
+            input: spec.to_string(),
+            attr: best.attr.clone(),
+            binary: Some(best.binary.clone()),
+            local_store_path,
+            resolution,
+        };
+    }
+
+    if let Some((attr, path, found_bin)) = find_local_store_path_for_spec(bare, store_dirs) {
+        return ResolvedTryPackage {
+            input: spec.to_string(),
+            attr,
+            binary: found_bin,
+            local_store_path: Some(path),
+            resolution: "local-store".to_string(),
+        };
+    }
+
+    ResolvedTryPackage {
+        input: spec.to_string(),
+        attr: bare.to_string(),
+        binary: None,
+        local_store_path: None,
+        resolution: "direct".to_string(),
+    }
+}
+
+fn select_best_index_match<'a>(
+    bare: &str,
+    matches: &'a [crate::nix_index_db::NixIndexMatch],
+) -> Option<&'a crate::nix_index_db::NixIndexMatch> {
+    matches.iter().min_by(|a, b| {
+        let a_exact = a.attr != bare;
+        let b_exact = b.attr != bare;
+        a_exact
+            .cmp(&b_exact)
+            .then_with(|| a.attr.contains('.').cmp(&b.attr.contains('.')))
+            .then_with(|| a.attr.len().cmp(&b.attr.len()))
+            .then_with(|| a.attr.cmp(&b.attr))
+    })
+}
+
+fn resolve_existing_store_path(store_path: &str, store_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let direct = PathBuf::from(store_path);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let basename = Path::new(store_path).file_name()?;
+    for dir in store_dirs {
+        let candidate = dir.join(basename);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_local_store_path_for_attr(
+    attr: &str,
+    preferred_bin: Option<&str>,
+    store_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let attr_tail = attr.rsplit('.').next().unwrap_or(attr);
+    let mut fallback: Option<PathBuf> = None;
+
+    for dir in store_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_STORE_SCAN_ENTRIES).flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some((_, pkg_full)) = split_store_basename(name_str) else {
+                continue;
+            };
+            let (pkg_name, _) = split_package_name_version(pkg_full);
+            if pkg_name != attr && pkg_name != attr_tail {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(bin) = preferred_bin
+                && path.join("bin").join(bin).exists()
+            {
+                return Some(path);
+            }
+            if path.join("bin").is_dir() {
+                if fallback.as_ref().is_none_or(|p| !p.join("bin").is_dir()) {
+                    fallback = Some(path);
+                }
+            } else if fallback.is_none() {
+                fallback = Some(path);
+            }
+        }
+    }
+
+    fallback
+}
+
+fn find_local_store_path_for_spec(
+    bare: &str,
+    store_dirs: &[PathBuf],
+) -> Option<(String, PathBuf, Option<String>)> {
+    if let Some(path) = find_local_store_path_for_attr(bare, Some(bare), store_dirs) {
+        let bin = if path.join("bin").join(bare).exists() {
+            Some(bare.to_string())
+        } else {
+            None
+        };
+        return Some((bare.to_string(), path, bin));
+    }
+
+    for dir in store_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_STORE_SCAN_ENTRIES).flatten() {
+            let path = entry.path();
+            if !path.join("bin").join(bare).exists() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let attr = split_store_basename(name_str)
+                .map(|(_, pkg_full)| split_package_name_version(pkg_full).0.to_string())
+                .unwrap_or_else(|| bare.to_string());
+            return Some((attr, path, Some(bare.to_string())));
+        }
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unified sub-10ms `mantle search`
+// ---------------------------------------------------------------------------
+
+/// Materialization status of a search result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageSearchStatus {
+    Local,
+    Indexed,
+}
+
+/// One ranked package hit returned by [`search_packages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSearchHit {
+    pub attr: String,
+    pub binary: Option<String>,
+    pub store_path: Option<PathBuf>,
+    pub status: PackageSearchStatus,
+    pub score: u32,
+}
+
+/// Search local store directories and the `nix-index` database for packages matching `query`.
+///
+/// Ranks exact matches above prefix matches above substring matches, deduplicates by attribute
+/// name (upgrading indexed hits to [`PackageSearchStatus::Local`] when materialized locally),
+/// and truncates to `limit`.
+pub fn search_packages(
+    query: &str,
+    index_path: Option<&Path>,
+    store_dirs: &[PathBuf],
+    limit: usize,
+) -> Result<Vec<PackageSearchHit>, RunError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let query_lower = trimmed.to_ascii_lowercase();
+
+    let mut by_attr: BTreeMap<String, PackageSearchHit> = BTreeMap::new();
+
+    // 1. Scan local store directories by store-path basename.
+    for dir in store_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_STORE_SCAN_ENTRIES).flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some((_, pkg_full)) = split_store_basename(name_str) else {
+                continue;
+            };
+            let (pkg_name, _) = split_package_name_version(pkg_full);
+            if pkg_name.is_empty() {
+                continue;
+            }
+            if let Some(base_score) = score_field(pkg_name, &query_lower, true) {
+                let path = entry.path();
+                let binary = if path.join("bin").join(pkg_name).exists() {
+                    Some(pkg_name.to_string())
+                } else {
+                    None
+                };
+                let score = compute_hit_score(base_score, pkg_name, PackageSearchStatus::Local);
+                upsert_search_hit(
+                    &mut by_attr,
+                    PackageSearchHit {
+                        attr: pkg_name.to_string(),
+                        binary,
+                        store_path: Some(path),
+                        status: PackageSearchStatus::Local,
+                        score,
+                    },
+                );
+            }
+        }
+    }
+
+    // 2. Scan nix-index DB (fast line scan for canonical format, fallback for JSON/TSV).
+    let resolved_index = match index_path {
+        Some(path) => Some(path.to_path_buf()),
+        None => default_nix_index_path(current_nix_system()),
+    };
+    let mut had_index = false;
+    if let Some(ref path) = resolved_index
+        && path.is_file()
+    {
+        had_index = true;
+        scan_index_for_search(path, &query_lower, store_dirs, &mut by_attr)?;
+    }
+
+    // 3. Include matching built-in aliases when no index file is available.
+    if !had_index {
+        for &(binary, attr) in BUILTIN_SEARCH_ALIASES {
+            if let Some(base_score) = best_match_score(attr, Some(binary), &query_lower) {
+                let score = compute_hit_score(base_score, attr, PackageSearchStatus::Indexed);
+                upsert_search_hit(
+                    &mut by_attr,
+                    PackageSearchHit {
+                        attr: attr.to_string(),
+                        binary: Some(binary.to_string()),
+                        store_path: None,
+                        status: PackageSearchStatus::Indexed,
+                        score,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut hits: Vec<PackageSearchHit> = by_attr.into_values().collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.status.cmp(&b.status))
+            .then_with(|| a.attr.len().cmp(&b.attr.len()))
+            .then_with(|| a.attr.cmp(&b.attr))
+    });
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+/// Render [`search_packages`] results as aligned columns with a status badge and `mantle try` hint.
+pub fn render_search_results(hits: &[PackageSearchHit], query: &str, color: bool) -> String {
+    if hits.is_empty() {
+        return format!("No packages matched '{query}'.\n");
+    }
+
+    let attr_width = hits.iter().map(|h| h.attr.len()).max().unwrap_or(4).max(4);
+    let bin_width = hits
+        .iter()
+        .map(|h| h.binary.as_deref().map_or(1, |b| b.len() + 4))
+        .max()
+        .unwrap_or(1);
+
+    let mut out = String::new();
+    for hit in hits {
+        let badge = match (hit.status, color) {
+            (PackageSearchStatus::Local, true) => format!("{ANSI_GREEN}[local]{ANSI_RESET}"),
+            (PackageSearchStatus::Local, false) => "[local]".to_string(),
+            (PackageSearchStatus::Indexed, true) => format!("{ANSI_CYAN}[index]{ANSI_RESET}"),
+            (PackageSearchStatus::Indexed, false) => "[index]".to_string(),
+        };
+        let attr_display = if color {
+            format!("{ANSI_BOLD}{:<width$}{ANSI_RESET}", hit.attr, width = attr_width)
+        } else {
+            format!("{:<width$}", hit.attr, width = attr_width)
+        };
+        let bin_label = match hit.binary.as_deref() {
+            Some(bin) => format!("bin:{bin}"),
+            None => "-".to_string(),
+        };
+        let hint = format!("mantle try {}", hit.attr);
+        let hint_display = if color {
+            format!("{ANSI_DIM}{hint}{ANSI_RESET}")
+        } else {
+            hint
+        };
+        let _ = writeln!(
+            out,
+            "{badge}  {attr_display}  {bin_label:<bin_width$}  {hint_display}"
+        );
+    }
+    out
+}
+
+fn scan_index_for_search(
+    path: &Path,
+    query_lower: &str,
+    store_dirs: &[PathBuf],
+    by_attr: &mut BTreeMap<String, PackageSearchHit>,
+) -> Result<(), RunError> {
+    let meta = fs::metadata(path)
+        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
+    if meta.len() > MAX_INDEX_FILE_BYTES {
+        return Err(RunError::Internal(format!(
+            "nix-index '{}' exceeds {} bytes",
+            path.display(),
+            MAX_INDEX_FILE_BYTES
+        )));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+
+    let mut lines = raw.lines();
+    let Some(first_line) = lines.next() else {
+        return Ok(());
+    };
+    let schema_prefix = format!("{{\"schema\":\"{NIX_INDEX_SCHEMA}\"");
+    if first_line.starts_with(&schema_prefix) {
+        for line in lines {
+            if !line.starts_with("[\"") {
+                continue;
+            }
+            if !contains_ascii_case_insensitive(line.as_bytes(), query_lower.as_bytes()) {
+                continue;
+            }
+            let trimmed = line.strip_suffix(',').unwrap_or(line);
+            let Ok((binary, attr, store_path)) =
+                serde_json::from_str::<(String, String, Option<String>)>(trimmed)
+            else {
+                continue;
+            };
+            record_indexed_hit(binary, attr, store_path, query_lower, store_dirs, by_attr);
+        }
+        return Ok(());
+    }
+
+    // Fallback: non-canonical JSON map or line-delimited `<bin>\t<attr>[\t<store_path>]`.
+    if raw.trim_start().starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(entries) = value.get("entries").and_then(|e| e.as_array())
+        {
+            for item in entries {
+                if let Some(arr) = item.as_array()
+                    && let (Some(binary), Some(attr)) = (
+                        arr.first().and_then(|v| v.as_str()),
+                        arr.get(1).and_then(|v| v.as_str()),
+                    )
+                {
+                    let sp = arr.get(2).and_then(|v| v.as_str()).map(str::to_string);
+                    record_indexed_hit(
+                        binary.to_string(),
+                        attr.to_string(),
+                        sp,
+                        query_lower,
+                        store_dirs,
+                        by_attr,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !contains_ascii_case_insensitive(trimmed.as_bytes(), query_lower.as_bytes()) {
+            continue;
+        }
+        let mut fields = trimmed.split(['\t', ' ']).filter(|f| !f.is_empty());
+        let (Some(binary), Some(attr)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let sp = fields.next().map(str::to_string);
+        record_indexed_hit(
+            binary.to_string(),
+            attr.to_string(),
+            sp,
+            query_lower,
+            store_dirs,
+            by_attr,
+        );
+    }
+
+    Ok(())
+}
+
+fn record_indexed_hit(
+    binary: String,
+    attr: String,
+    store_path: Option<String>,
+    query_lower: &str,
+    store_dirs: &[PathBuf],
+    by_attr: &mut BTreeMap<String, PackageSearchHit>,
+) {
+    let Some(base_score) = best_match_score(&attr, Some(&binary), query_lower) else {
+        return;
+    };
+    let local_path = store_path
+        .as_deref()
+        .and_then(|sp| resolve_existing_store_path(sp, store_dirs));
+    let status = if local_path.is_some() {
+        PackageSearchStatus::Local
+    } else {
+        PackageSearchStatus::Indexed
+    };
+    let score = compute_hit_score(base_score, &attr, status);
+    let resolved_path = local_path.or_else(|| store_path.map(PathBuf::from));
+    upsert_search_hit(
+        by_attr,
+        PackageSearchHit {
+            attr,
+            binary: Some(binary),
+            store_path: resolved_path,
+            status,
+            score,
+        },
+    );
+}
+
+fn best_match_score(attr: &str, binary: Option<&str>, query_lower: &str) -> Option<u32> {
+    let attr_score = score_field(attr, query_lower, true);
+    let bin_score = binary.and_then(|b| score_field(b, query_lower, false));
+    match (attr_score, bin_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn score_field(candidate: &str, query_lower: &str, is_attr: bool) -> Option<u32> {
+    let lower = candidate.to_ascii_lowercase();
+    if lower == query_lower {
+        Some(if is_attr { 1000 } else { 950 })
+    } else if lower.starts_with(query_lower) {
+        Some(if is_attr { 700 } else { 650 })
+    } else if lower.contains(query_lower) {
+        Some(if is_attr { 400 } else { 350 })
+    } else {
+        None
+    }
+}
+
+fn compute_hit_score(base: u32, attr: &str, status: PackageSearchStatus) -> u32 {
+    let local_bonus = match status {
+        PackageSearchStatus::Local => 50,
+        PackageSearchStatus::Indexed => 0,
+    };
+    let toplevel_bonus = if attr.contains('.') { 0 } else { 25 };
+    base + local_bonus + toplevel_bonus
+}
+
+fn upsert_search_hit(by_attr: &mut BTreeMap<String, PackageSearchHit>, incoming: PackageSearchHit) {
+    match by_attr.get_mut(&incoming.attr) {
+        Some(existing) => {
+            let status_upgraded = existing.status != PackageSearchStatus::Local
+                && incoming.status == PackageSearchStatus::Local;
+            if status_upgraded {
+                existing.status = PackageSearchStatus::Local;
+                if incoming.store_path.is_some() {
+                    existing.store_path = incoming.store_path.clone();
+                }
+            }
+            if existing.store_path.is_none() && incoming.store_path.is_some() {
+                existing.store_path = incoming.store_path.clone();
+            }
+            if existing.binary.is_none() && incoming.binary.is_some() {
+                existing.binary = incoming.binary.clone();
+            }
+            if incoming.score > existing.score {
+                existing.score = incoming.score;
+                if incoming.binary.is_some() {
+                    existing.binary = incoming.binary;
+                }
+            } else if status_upgraded {
+                existing.score = existing.score.saturating_add(50);
+            }
+        }
+        None => {
+            by_attr.insert(incoming.attr.clone(), incoming);
+        }
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+// ---------------------------------------------------------------------------
+// 4. `mantle add` / `mantle rm` manifest editor
+// ---------------------------------------------------------------------------
+
+/// Operation performed by [`edit_manifest_packages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManifestPkgOp {
+    Add,
+    Remove,
+}
+
+/// Report produced by [`edit_manifest_packages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEditReport {
+    pub manifest_path: PathBuf,
+    pub created: bool,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub packages: Vec<String>,
+}
+
+/// Add or remove packages in a Nickel manifest (`mantle.ncl` / `crunch.ncl`) cleanly and
+/// idempotently while preserving surrounding Nickel code and comments.
+pub fn edit_manifest_packages(
+    manifest_path: &Path,
+    op: ManifestPkgOp,
+    packages: &[String],
+    create_if_missing: bool,
+) -> Result<ManifestEditReport, RunError> {
+    let requested = normalize_requested_packages(packages)?;
+
+    if !manifest_path.exists() {
+        if op == ManifestPkgOp::Add && create_if_missing {
+            let mut final_set: BTreeSet<String> = BTreeSet::new();
+            for pkg in &requested {
+                final_set.insert(pkg.clone());
+            }
+            let final_packages: Vec<String> = final_set.into_iter().collect();
+            let content = render_new_manifest(&final_packages);
+            write_file_atomic(manifest_path, content.as_bytes())?;
+            return Ok(ManifestEditReport {
+                manifest_path: manifest_path.to_path_buf(),
+                created: true,
+                added: final_packages.clone(),
+                removed: Vec::new(),
+                unchanged: Vec::new(),
+                packages: final_packages,
+            });
+        }
+        return Err(RunError::Eval(format!(
+            "manifest '{}' does not exist",
+            manifest_path.display()
+        )));
+    }
+
+    let meta = fs::metadata(manifest_path).map_err(|err| {
+        RunError::Internal(format!("inspecting '{}': {err}", manifest_path.display()))
+    })?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(RunError::Eval(format!(
+            "manifest '{}' exceeds {} bytes",
+            manifest_path.display(),
+            MAX_MANIFEST_BYTES
+        )));
+    }
+    let original = fs::read_to_string(manifest_path).map_err(|err| {
+        RunError::Internal(format!("reading '{}': {err}", manifest_path.display()))
+    })?;
+
+    let Some(span) = find_packages_array_span(&original) else {
+        if op == ManifestPkgOp::Remove {
+            return Ok(ManifestEditReport {
+                manifest_path: manifest_path.to_path_buf(),
+                created: false,
+                added: Vec::new(),
+                removed: Vec::new(),
+                unchanged: requested,
+                packages: Vec::new(),
+            });
+        }
+        let mut final_set: BTreeSet<String> = BTreeSet::new();
+        for pkg in &requested {
+            final_set.insert(pkg.clone());
+        }
+        let final_packages: Vec<String> = final_set.into_iter().collect();
+        let updated = insert_devshell_packages_into_record(&original, &final_packages)?;
+        write_file_atomic(manifest_path, updated.as_bytes())?;
+        return Ok(ManifestEditReport {
+            manifest_path: manifest_path.to_path_buf(),
+            created: false,
+            added: final_packages.clone(),
+            removed: Vec::new(),
+            unchanged: Vec::new(),
+            packages: final_packages,
+        });
+    };
+
+    let array_slice = &original[span.open_bracket..=span.close_bracket];
+    let existing = parse_quoted_strings(array_slice);
+    let existing_set: BTreeSet<String> = existing.iter().cloned().collect();
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut next_set = existing_set.clone();
+
+    match op {
+        ManifestPkgOp::Add => {
+            for pkg in &requested {
+                if next_set.insert(pkg.clone()) {
+                    added.push(pkg.clone());
+                } else {
+                    unchanged.push(pkg.clone());
+                }
+            }
+        }
+        ManifestPkgOp::Remove => {
+            for pkg in &requested {
+                if next_set.remove(pkg) {
+                    removed.push(pkg.clone());
+                } else {
+                    unchanged.push(pkg.clone());
+                }
+            }
+        }
+    }
+
+    let final_packages: Vec<String> = next_set.into_iter().collect();
+    if !added.is_empty() || !removed.is_empty() {
+        let is_multiline = array_slice.contains('\n');
+        let line_indent = line_indent_at(&original, span.open_bracket);
+        let replacement = format_nickel_string_array(&final_packages, &line_indent, is_multiline);
+        let mut updated = String::with_capacity(original.len() + replacement.len());
+        updated.push_str(&original[..span.open_bracket]);
+        updated.push_str(&replacement);
+        updated.push_str(&original[span.close_bracket + 1..]);
+        write_file_atomic(manifest_path, updated.as_bytes())?;
+    }
+
+    Ok(ManifestEditReport {
+        manifest_path: manifest_path.to_path_buf(),
+        created: false,
+        added,
+        removed,
+        unchanged,
+        packages: final_packages,
+    })
+}
+
+fn normalize_requested_packages(packages: &[String]) -> Result<Vec<String>, RunError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in packages {
+        let trimmed = raw.trim();
+        let pkg = trimmed.strip_prefix("nixpkgs#").unwrap_or(trimmed);
+        if pkg.is_empty() {
+            continue;
+        }
+        if pkg.contains(['"', '\n', '\r', '\0']) {
+            return Err(RunError::Eval(format!(
+                "invalid package name '{pkg}' for manifest"
+            )));
+        }
+        if seen.insert(pkg.to_string()) {
+            out.push(pkg.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn render_new_manifest(packages: &[String]) -> String {
+    let array = format_nickel_string_array(packages, "    ", true);
+    format!("{{\n  devShells.default = {{\n    packages = {array},\n  }},\n}}\n")
+}
+
+fn insert_devshell_packages_into_record(
+    original: &str,
+    packages: &[String],
+) -> Result<String, RunError> {
+    let Some(close_brace) = original.rfind('}') else {
+        return Err(RunError::Eval(
+            "manifest does not contain a Nickel record `{ ... }`".to_string(),
+        ));
+    };
+    let array = format_nickel_string_array(packages, "  ", true);
+    let prefix = original[..close_brace].trim_end();
+    let needs_comma = !prefix.is_empty() && !prefix.ends_with('{') && !prefix.ends_with(',');
+    let mut out = String::with_capacity(original.len() + array.len() + 64);
+    out.push_str(prefix);
+    if needs_comma {
+        out.push(',');
+    }
+    out.push('\n');
+    let _ = writeln!(out, "  devShells.default.packages = {array},");
+    out.push_str(&original[close_brace..]);
+    Ok(out)
+}
+
+struct ArraySpan {
+    open_bracket: usize,
+    close_bracket: usize,
+}
+
+fn find_packages_array_span(src: &str) -> Option<ArraySpan> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        if bytes[i..].starts_with(b"packages") {
+            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let after_kw = i + b"packages".len();
+            let next_ok = after_kw >= bytes.len() || !is_ident_byte(bytes[after_kw]);
+            if prev_ok && next_ok {
+                let mut j = skip_ws_and_comments(bytes, after_kw);
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j = skip_ws_and_comments(bytes, j + 1);
+                    if j < bytes.len()
+                        && bytes[j] == b'['
+                        && let Some(close) = find_matching_bracket(bytes, j)
+                    {
+                        return Some(ArraySpan {
+                            open_bracket: j,
+                            close_bracket: close,
+                        });
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn find_matching_bracket(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_pos;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'#' => in_comment = true,
+            b'"' => in_string = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_quoted_strings(slice: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let start = i + 1;
+            i = start;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                out.push(slice[start..i].to_string());
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn line_indent_at(src: &str, byte_offset: usize) -> String {
+    let line_start = src[..byte_offset].rfind('\n').map_or(0, |pos| pos + 1);
+    src[line_start..byte_offset]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+fn format_nickel_string_array(items: &[String], indent: &str, prefer_multiline: bool) -> String {
+    if items.is_empty() {
+        return "[]".to_string();
+    }
+    if !prefer_multiline && items.len() <= 3 {
+        let joined = items
+            .iter()
+            .map(|item| format!("\"{item}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("[{joined}]");
+    }
+    let mut out = String::from("[\n");
+    for item in items {
+        let _ = writeln!(out, "{indent}  \"{item}\",");
+    }
+    out.push_str(indent);
+    out.push(']');
+    out
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            RunError::Internal(format!("creating directory '{}': {err}", parent.display()))
+        })?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("mantle.ncl");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut file = fs::File::create(&tmp_path).map_err(|err| {
+        RunError::Internal(format!("creating temp file '{}': {err}", tmp_path.display()))
+    })?;
+    file.write_all(bytes).map_err(|err| {
+        RunError::Internal(format!("writing '{}': {err}", tmp_path.display()))
+    })?;
+    file.sync_all().map_err(|err| {
+        RunError::Internal(format!("syncing '{}': {err}", tmp_path.display()))
+    })?;
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        RunError::Internal(format!(
+            "renaming '{}' to '{}': {err}",
+            tmp_path.display(),
+            path.display()
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Visual Closure Size Tree & `nvd`-style Closure Diff
+// ---------------------------------------------------------------------------
+
+/// One store path node in a closure size tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureNode {
+    pub store_path: PathBuf,
+    pub name: String,
+    pub self_bytes: u64,
+    pub closure_bytes: u64,
+    pub unique_bytes: u64,
+    pub shared_bytes: u64,
+    pub direct_refs: Vec<PathBuf>,
+}
+
+/// Complete closure size analysis and rendered Unicode tree lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureTreeReport {
+    pub root: PathBuf,
+    pub total_closure_bytes: u64,
+    pub total_paths: usize,
+    pub nodes: Vec<ClosureNode>,
+    pub tree_lines: Vec<String>,
+}
+
+/// One package-level difference between two closures (`nvd`-style).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureDiffEntry {
+    pub name: String,
+    pub old_version: Option<String>,
+    pub new_version: Option<String>,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub delta_bytes: i64,
+}
+
+/// Complete `nvd`-style closure diff report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureDiffReport {
+    pub before: PathBuf,
+    pub after: PathBuf,
+    pub added: Vec<ClosureDiffEntry>,
+    pub removed: Vec<ClosureDiffEntry>,
+    pub changed: Vec<ClosureDiffEntry>,
+    pub net_delta_bytes: i64,
+    pub before_total_bytes: u64,
+    pub after_total_bytes: u64,
+}
+
+/// Compute exact recursive sizes, transitive store-path references, unique bytes, and shared
+/// bytes for `root_path` and its transitive closure.
+pub fn build_closure_tree(
+    root_path: &Path,
+    max_depth: usize,
+) -> Result<ClosureTreeReport, RunError> {
+    if fs::symlink_metadata(root_path).is_err() {
+        return Err(RunError::Eval(format!(
+            "closure root '{}' does not exist",
+            root_path.display()
+        )));
+    }
+
+    let root = normalize_closure_root(root_path);
+    let store_prefixes = detect_store_prefixes(&root);
+
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut raw_nodes: HashMap<PathBuf, (u64, Vec<PathBuf>)> = HashMap::new();
+
+    visited.insert(root.clone());
+    queue.push_back(root.clone());
+
+    while let Some(current) = queue.pop_front() {
+        let (self_bytes, mut refs) = scan_node_size_and_refs(&current, &store_prefixes)?;
+        refs.retain(|r| r != &current);
+        refs.sort();
+        refs.dedup();
+        for ref_path in &refs {
+            if visited.len() < MAX_CLOSURE_NODES && visited.insert(ref_path.clone()) {
+                queue.push_back(ref_path.clone());
+            }
+        }
+        raw_nodes.insert(current, (self_bytes, refs));
+    }
+
+    // Filter direct_refs to nodes present in raw_nodes (in case MAX_CLOSURE_NODES capped BFS).
+    for (_, refs) in raw_nodes.values_mut() {
+        refs.retain(|r| visited.contains(r));
+    }
+
+    let mut nodes_by_path: HashMap<PathBuf, ClosureNode> = HashMap::with_capacity(raw_nodes.len());
+    let total_closure_bytes: u64 = raw_nodes
+        .values()
+        .map(|(sz, _)| *sz)
+        .fold(0u64, u64::saturating_add);
+
+    for (path, (self_bytes, direct_refs)) in &raw_nodes {
+        let reachable = collect_reachable(path, &raw_nodes, None);
+        let closure_bytes: u64 = reachable
+            .iter()
+            .filter_map(|p| raw_nodes.get(p).map(|(sz, _)| *sz))
+            .fold(0u64, u64::saturating_add);
+
+        let unique_bytes = if path == &root {
+            closure_bytes
+        } else {
+            let without = collect_reachable(&root, &raw_nodes, Some(path));
+            reachable
+                .iter()
+                .filter(|p| !without.contains(*p))
+                .filter_map(|p| raw_nodes.get(p).map(|(sz, _)| *sz))
+                .fold(0u64, u64::saturating_add)
+        };
+        let shared_bytes = closure_bytes.saturating_sub(unique_bytes);
+
+        nodes_by_path.insert(
+            path.clone(),
+            ClosureNode {
+                store_path: path.clone(),
+                name: display_store_node_name(path),
+                self_bytes: *self_bytes,
+                closure_bytes,
+                unique_bytes,
+                shared_bytes,
+                direct_refs: direct_refs.clone(),
+            },
+        );
+    }
+
+    let tree_lines = build_tree_lines(&root, &nodes_by_path, total_closure_bytes, max_depth, false);
+
+    let mut nodes: Vec<ClosureNode> = nodes_by_path.into_values().collect();
+    nodes.sort_by(|a, b| {
+        let a_is_root = a.store_path == root;
+        let b_is_root = b.store_path == root;
+        b_is_root
+            .cmp(&a_is_root)
+            .then_with(|| b.closure_bytes.cmp(&a.closure_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(ClosureTreeReport {
+        root,
+        total_closure_bytes,
+        total_paths: nodes.len(),
+        nodes,
+        tree_lines,
+    })
+}
+
+/// Render a [`ClosureTreeReport`] as a crisp Unicode tree with human-readable sizes and `%`
+/// of total closure.
+pub fn render_closure_tree(report: &ClosureTreeReport, color: bool) -> String {
+    let mut out = String::new();
+    let total_str = format_human_bytes(report.total_closure_bytes);
+    if color {
+        let _ = writeln!(
+            out,
+            "{ANSI_BOLD}{}{ANSI_RESET}  {ANSI_CYAN}{total_str}{ANSI_RESET}  {ANSI_DIM}({} paths){ANSI_RESET}",
+            display_store_node_name(&report.root),
+            report.total_paths
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}  {total_str}  ({} paths)",
+            display_store_node_name(&report.root),
+            report.total_paths
+        );
+    }
+
+    if !color {
+        for line in &report.tree_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let nodes_by_path: HashMap<PathBuf, ClosureNode> = report
+        .nodes
+        .iter()
+        .map(|n| (n.store_path.clone(), n.clone()))
+        .collect();
+    let max_depth = report.tree_lines.len().max(1);
+    let colored_lines = build_tree_lines(
+        &report.root,
+        &nodes_by_path,
+        report.total_closure_bytes,
+        max_depth,
+        true,
+    );
+    for line in colored_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Diff two store paths (or closures) by package name, version, and size (`nvd`-style).
+pub fn diff_closure_paths(before: &Path, after: &Path) -> Result<ClosureDiffReport, RunError> {
+    let before_report = build_closure_tree(before, 64)?;
+    let after_report = build_closure_tree(after, 64)?;
+
+    let before_pkgs = aggregate_closure_packages(&before_report.nodes);
+    let after_pkgs = aggregate_closure_packages(&after_report.nodes);
+
+    let all_names: BTreeSet<&String> = before_pkgs.keys().chain(after_pkgs.keys()).collect();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+
+    for name in all_names {
+        match (before_pkgs.get(name), after_pkgs.get(name)) {
+            (None, Some((new_ver, new_bytes))) => {
+                added.push(ClosureDiffEntry {
+                    name: name.clone(),
+                    old_version: None,
+                    new_version: new_ver.clone(),
+                    old_bytes: 0,
+                    new_bytes: *new_bytes,
+                    delta_bytes: saturating_i64_delta(0, *new_bytes),
+                });
+            }
+            (Some((old_ver, old_bytes)), None) => {
+                removed.push(ClosureDiffEntry {
+                    name: name.clone(),
+                    old_version: old_ver.clone(),
+                    new_version: None,
+                    old_bytes: *old_bytes,
+                    new_bytes: 0,
+                    delta_bytes: saturating_i64_delta(*old_bytes, 0),
+                });
+            }
+            (Some((old_ver, old_bytes)), Some((new_ver, new_bytes))) => {
+                if old_ver != new_ver || old_bytes != new_bytes {
+                    changed.push(ClosureDiffEntry {
+                        name: name.clone(),
+                        old_version: old_ver.clone(),
+                        new_version: new_ver.clone(),
+                        old_bytes: *old_bytes,
+                        new_bytes: *new_bytes,
+                        delta_bytes: saturating_i64_delta(*old_bytes, *new_bytes),
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let net_delta_bytes = saturating_i64_delta(
+        before_report.total_closure_bytes,
+        after_report.total_closure_bytes,
+    );
+
+    Ok(ClosureDiffReport {
+        before: before_report.root,
+        after: after_report.root,
+        added,
+        removed,
+        changed,
+        net_delta_bytes,
+        before_total_bytes: before_report.total_closure_bytes,
+        after_total_bytes: after_report.total_closure_bytes,
+    })
+}
+
+/// Render a [`ClosureDiffReport`] in `nvd`-style `[A]` / `[R]` / `[U]` / `[D]` format with
+/// per-package and net size deltas.
+pub fn render_closure_diff(report: &ClosureDiffReport, color: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<<< {} ({})",
+        display_store_node_name(&report.before),
+        format_human_bytes(report.before_total_bytes)
+    );
+    let _ = writeln!(
+        out,
+        ">>> {} ({})",
+        display_store_node_name(&report.after),
+        format_human_bytes(report.after_total_bytes)
+    );
+
+    if report.added.is_empty() && report.removed.is_empty() && report.changed.is_empty() {
+        out.push_str("No closure differences.\n");
+    } else {
+        for entry in &report.added {
+            let tag = colorize("[A]", ANSI_GREEN, color);
+            let ver = entry.new_version.as_deref().unwrap_or("-");
+            let delta = format_signed_bytes(entry.delta_bytes);
+            let _ = writeln!(out, "{tag} {}  {ver}  ({delta})", entry.name);
+        }
+        for entry in &report.removed {
+            let tag = colorize("[R]", ANSI_RED, color);
+            let ver = entry.old_version.as_deref().unwrap_or("-");
+            let delta = format_signed_bytes(entry.delta_bytes);
+            let _ = writeln!(out, "{tag} {}  {ver}  ({delta})", entry.name);
+        }
+        for entry in &report.changed {
+            let old_v = entry.old_version.as_deref().unwrap_or("-");
+            let new_v = entry.new_version.as_deref().unwrap_or("-");
+            let (raw_tag, ansi) = match compare_versions(old_v, new_v) {
+                Ordering::Less => ("[U]", ANSI_CYAN),
+                Ordering::Greater => ("[D]", ANSI_MAGENTA),
+                Ordering::Equal => ("[C]", ANSI_YELLOW),
+            };
+            let tag = colorize(raw_tag, ansi, color);
+            let delta = format_signed_bytes(entry.delta_bytes);
+            let _ = writeln!(out, "{tag} {}  {old_v} -> {new_v}  ({delta})", entry.name);
+        }
+    }
+
+    let net_str = format_signed_bytes(report.net_delta_bytes);
+    let net_colored = if report.net_delta_bytes > 0 {
+        colorize(&net_str, ANSI_YELLOW, color)
+    } else if report.net_delta_bytes < 0 {
+        colorize(&net_str, ANSI_GREEN, color)
+    } else {
+        net_str
+    };
+    let _ = writeln!(
+        out,
+        "Net closure size delta: {net_colored} ({} -> {})",
+        format_human_bytes(report.before_total_bytes),
+        format_human_bytes(report.after_total_bytes)
+    );
+    out
+}
+
+fn normalize_closure_root(root_path: &Path) -> PathBuf {
+    if let Ok(meta) = fs::symlink_metadata(root_path)
+        && meta.file_type().is_symlink()
+        && let Ok(canon) = fs::canonicalize(root_path)
+    {
+        return canon;
+    }
+    root_path.to_path_buf()
+}
+
+fn detect_store_prefixes(root: &Path) -> Vec<Vec<u8>> {
+    let mut prefixes: Vec<Vec<u8>> = vec![b"/nix/store/".to_vec()];
+    if let Some(parent) = root.parent() {
+        let mut custom = parent.to_string_lossy().into_owned();
+        if !custom.ends_with('/') {
+            custom.push('/');
+        }
+        let custom_bytes = custom.into_bytes();
+        if !prefixes.contains(&custom_bytes) && root.file_name().and_then(OsStr::to_str).is_some_and(|n| split_store_basename(n).is_some()) {
+            prefixes.push(custom_bytes);
+        }
+    }
+    prefixes
+}
+
+fn scan_node_size_and_refs(
+    node_path: &Path,
+    store_prefixes: &[Vec<u8>],
+) -> Result<(u64, Vec<PathBuf>), RunError> {
+    let mut total_bytes: u64 = 0;
+    let mut refs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stack: Vec<PathBuf> = vec![node_path.to_path_buf()];
+    let mut visited_entries: usize = 0;
+    let mut scanned_bytes: usize = 0;
+
+    while let Some(current) = stack.pop() {
+        if visited_entries >= MAX_WALK_ENTRIES_PER_NODE {
+            break;
+        }
+        visited_entries += 1;
+
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if let Ok(target) = fs::read_link(&current) {
+                let target_bytes = target.to_string_lossy();
+                extract_store_refs_from_slice(target_bytes.as_bytes(), store_prefixes, &mut refs);
+            }
+        } else if ft.is_dir() {
+            if let Ok(entries) = fs::read_dir(&current) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if ft.is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if scanned_bytes < MAX_SCAN_BYTES_PER_NODE {
+                let budget = (MAX_SCAN_BYTES_PER_NODE - scanned_bytes).min(MAX_SCAN_BYTES_PER_FILE);
+                scanned_bytes = scanned_bytes.saturating_add(scan_file_for_refs(
+                    &current,
+                    store_prefixes,
+                    budget,
+                    &mut refs,
+                ));
+            }
+        }
+    }
+
+    Ok((total_bytes, refs.into_iter().collect()))
+}
+
+fn scan_file_for_refs(
+    path: &Path,
+    store_prefixes: &[Vec<u8>],
+    max_bytes: usize,
+    out: &mut BTreeSet<PathBuf>,
+) -> usize {
+    let Ok(mut file) = fs::File::open(path) else {
+        return 0;
+    };
+    let mut buf = vec![0u8; SCAN_CHUNK_BYTES + SCAN_OVERLAP_BYTES];
+    let mut carry = 0usize;
+    let mut total_read = 0usize;
+
+    while total_read < max_bytes {
+        let to_read = SCAN_CHUNK_BYTES.min(max_bytes - total_read);
+        let Ok(n) = file.read(&mut buf[carry..carry + to_read]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+        let window_len = carry + n;
+        extract_store_refs_from_slice(&buf[..window_len], store_prefixes, out);
+
+        if window_len > SCAN_OVERLAP_BYTES {
+            let keep_start = window_len - SCAN_OVERLAP_BYTES;
+            buf.copy_within(keep_start..window_len, 0);
+            carry = SCAN_OVERLAP_BYTES;
+        } else {
+            carry = window_len;
+        }
+    }
+
+    total_read
+}
+
+fn extract_store_refs_from_slice(
+    data: &[u8],
+    store_prefixes: &[Vec<u8>],
+    out: &mut BTreeSet<PathBuf>,
+) {
+    for prefix in store_prefixes {
+        if prefix.is_empty() || data.len() < prefix.len() + NIX_BASE32_HASH_LEN + 2 {
+            continue;
+        }
+        let mut search_start = 0usize;
+        while search_start + prefix.len() + NIX_BASE32_HASH_LEN + 2 <= data.len() {
+            let Some(rel) = find_subslice(&data[search_start..], prefix) else {
+                break;
+            };
+            let match_start = search_start + rel;
+            let hash_start = match_start + prefix.len();
+            let hash_end = hash_start + NIX_BASE32_HASH_LEN;
+            if hash_end + 1 < data.len()
+                && data[hash_end] == b'-'
+                && data[hash_start..hash_end].iter().all(|&b| is_nix_base32(b))
+            {
+                let name_start = hash_end + 1;
+                let mut name_end = name_start;
+                while name_end < data.len()
+                    && name_end - name_start < 211
+                    && is_store_name_byte(data[name_end])
+                {
+                    name_end += 1;
+                }
+                if name_end > name_start
+                    && let Ok(candidate_str) = std::str::from_utf8(&data[match_start..name_end])
+                {
+                    let candidate = PathBuf::from(candidate_str);
+                    if !out.contains(&candidate) && fs::symlink_metadata(&candidate).is_ok() {
+                        out.insert(candidate);
+                    }
+                }
+            }
+            search_start = match_start + 1;
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut pos = 0usize;
+    while pos + needle.len() <= haystack.len() {
+        let rel = haystack[pos..].iter().position(|&b| b == first)?;
+        let candidate = pos + rel;
+        if candidate + needle.len() > haystack.len() {
+            return None;
+        }
+        if &haystack[candidate..candidate + needle.len()] == needle {
+            return Some(candidate);
+        }
+        pos = candidate + 1;
+    }
+    None
+}
+
+fn collect_reachable(
+    start: &Path,
+    graph: &HashMap<PathBuf, (u64, Vec<PathBuf>)>,
+    forbidden: Option<&Path>,
+) -> HashSet<PathBuf> {
+    let mut visited = HashSet::new();
+    if forbidden.is_some_and(|f| f == start) {
+        return visited;
+    }
+    let mut queue = VecDeque::new();
+    visited.insert(start.to_path_buf());
+    queue.push_back(start.to_path_buf());
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some((_, refs)) = graph.get(&curr) {
+            for next in refs {
+                if forbidden.is_some_and(|f| f == next.as_path()) {
+                    continue;
+                }
+                if visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn build_tree_lines(
+    root: &Path,
+    nodes_by_path: &HashMap<PathBuf, ClosureNode>,
+    total_closure_bytes: u64,
+    max_depth: usize,
+    color: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut expanded: HashSet<PathBuf> = HashSet::new();
+    expanded.insert(root.to_path_buf());
+
+    let Some(root_node) = nodes_by_path.get(root) else {
+        return lines;
+    };
+
+    if max_depth == 0 {
+        return lines;
+    }
+
+    let children = sorted_children(&root_node.direct_refs, nodes_by_path);
+    for (idx, child) in children.iter().enumerate() {
+        let is_last = idx + 1 == children.len();
+        render_tree_branch(
+            child,
+            nodes_by_path,
+            total_closure_bytes,
+            "",
+            is_last,
+            1,
+            max_depth,
+            color,
+            &mut expanded,
+            &mut lines,
+        );
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tree_branch(
+    path: &Path,
+    nodes_by_path: &HashMap<PathBuf, ClosureNode>,
+    total_closure_bytes: u64,
+    prefix: &str,
+    is_last: bool,
+    depth: usize,
+    max_depth: usize,
+    color: bool,
+    expanded: &mut HashSet<PathBuf>,
+    lines: &mut Vec<String>,
+) {
+    let Some(node) = nodes_by_path.get(path) else {
+        return;
+    };
+    let connector = if is_last { "└── " } else { "├── " };
+    let already_seen = !expanded.insert(path.to_path_buf());
+    let pct = if total_closure_bytes == 0 {
+        0.0
+    } else {
+        (node.closure_bytes as f64 / total_closure_bytes as f64) * 100.0
+    };
+    let size_str = format_human_bytes(node.closure_bytes);
+    let self_str = format_human_bytes(node.self_bytes);
+    let shared_marker = if already_seen { " (*)" } else { "" };
+
+    let line = if color {
+        format!(
+            "{prefix}{connector}{ANSI_BOLD}{}{ANSI_RESET}  {ANSI_CYAN}{size_str}{ANSI_RESET} {ANSI_DIM}({pct:4.1}%, self {self_str}){shared_marker}{ANSI_RESET}",
+            node.name
+        )
+    } else {
+        format!(
+            "{prefix}{connector}{}  {size_str} ({pct:4.1}%, self {self_str}){shared_marker}",
+            node.name
+        )
+    };
+    lines.push(line);
+
+    if already_seen || depth >= max_depth {
+        return;
+    }
+
+    let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+    let children = sorted_children(&node.direct_refs, nodes_by_path);
+    for (idx, child) in children.iter().enumerate() {
+        let child_is_last = idx + 1 == children.len();
+        render_tree_branch(
+            child,
+            nodes_by_path,
+            total_closure_bytes,
+            &child_prefix,
+            child_is_last,
+            depth + 1,
+            max_depth,
+            color,
+            expanded,
+            lines,
+        );
+    }
+}
+
+fn sorted_children(
+    direct_refs: &[PathBuf],
+    nodes_by_path: &HashMap<PathBuf, ClosureNode>,
+) -> Vec<PathBuf> {
+    let mut children: Vec<PathBuf> = direct_refs
+        .iter()
+        .filter(|p| nodes_by_path.contains_key(*p))
+        .cloned()
+        .collect();
+    children.sort_by(|a, b| {
+        let na = &nodes_by_path[a];
+        let nb = &nodes_by_path[b];
+        nb.closure_bytes
+            .cmp(&na.closure_bytes)
+            .then_with(|| na.name.cmp(&nb.name))
+    });
+    children
+}
+
+fn aggregate_closure_packages(
+    nodes: &[ClosureNode],
+) -> BTreeMap<String, (Option<String>, u64)> {
+    let mut grouped: BTreeMap<String, (BTreeSet<String>, u64)> = BTreeMap::new();
+    for node in nodes {
+        let (pkg_name, version) = split_package_name_version(&node.name);
+        let entry = grouped
+            .entry(pkg_name.to_string())
+            .or_insert_with(|| (BTreeSet::new(), 0));
+        if let Some(ver) = version {
+            entry.0.insert(ver.to_string());
+        }
+        entry.1 = entry.1.saturating_add(node.self_bytes);
+    }
+    grouped
+        .into_iter()
+        .map(|(name, (versions, bytes))| {
+            let ver = if versions.is_empty() {
+                None
+            } else {
+                Some(versions.into_iter().collect::<Vec<_>>().join(", "))
+            };
+            (name, (ver, bytes))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Shared formatting & store-path helpers
+// ---------------------------------------------------------------------------
+
+fn current_nix_system() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-linux",
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        _ => "x86_64-linux",
+    }
+}
+
+fn is_nix_base32(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'a'..=b'd'
+            | b'f'..=b'n'
+            | b'p'..=b's'
+            | b'v'..=b'z'
+    )
+}
+
+fn is_store_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+}
+
+fn split_store_basename(basename: &str) -> Option<(&str, &str)> {
+    let bytes = basename.as_bytes();
+    if bytes.len() <= NIX_BASE32_HASH_LEN + 1 || bytes[NIX_BASE32_HASH_LEN] != b'-' {
+        return None;
+    }
+    if !bytes[..NIX_BASE32_HASH_LEN].iter().all(|&b| is_nix_base32(b)) {
+        return None;
+    }
+    Some((
+        &basename[..NIX_BASE32_HASH_LEN],
+        &basename[NIX_BASE32_HASH_LEN + 1..],
+    ))
+}
+
+fn display_store_node_name(path: &Path) -> String {
+    let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+        return path.display().to_string();
+    };
+    if let Some((_, pkg_name)) = split_store_basename(file_name) {
+        return pkg_name.to_string();
+    }
+    // If path is inside a store path (e.g. /nix/store/<hash>-jq-1.7/bin/jq), show `<pkg>/<rel>`.
+    for ancestor in path.ancestors().skip(1) {
+        if let Some(anc_name) = ancestor.file_name().and_then(OsStr::to_str)
+            && let Some((_, pkg_name)) = split_store_basename(anc_name)
+        {
+            if let Ok(rel) = path.strip_prefix(ancestor) {
+                return format!("{pkg_name}/{}", rel.display());
+            }
+            return pkg_name.to_string();
+        }
+    }
+    file_name.to_string()
+}
+
+fn split_package_name_version(pkg_full: &str) -> (&str, Option<&str>) {
+    let bytes = pkg_full.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
+            return (&pkg_full[..i], Some(&pkg_full[i + 1..]));
+        }
+    }
+    (pkg_full, None)
+}
+
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    let mut a_parts = a.split(['.', '-', '_']);
+    let mut b_parts = b.split(['.', '-', '_']);
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    _ => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+fn saturating_i64_delta(before: u64, after: u64) -> i64 {
+    let diff = i128::from(after) - i128::from(before);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_signed_bytes(delta: i64) -> String {
+    if delta == 0 {
+        return "0 B".to_string();
+    }
+    let sign = if delta > 0 { '+' } else { '-' };
+    format!("{sign}{}", format_human_bytes(delta.unsigned_abs()))
+}
+
+fn colorize(text: &str, ansi: &str, color: bool) -> String {
+    if color {
+        format!("{ansi}{text}{ANSI_RESET}")
+    } else {
+        text.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    fn write_canonical_index(path: &Path, entries: &[(&str, &str, Option<&str>)]) {
+        let mut out = format!(
+            "{{\"schema\":\"{NIX_INDEX_SCHEMA}\",\"system\":\"{}\",\"entries\":[\n",
+            current_nix_system()
+        );
+        for (idx, (bin, attr, sp)) in entries.iter().enumerate() {
+            let line = serde_json::to_string(&(bin, attr, sp)).expect("serialize entry");
+            out.push_str(&line);
+            if idx + 1 < entries.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("]}\n");
+        fs::write(path, out).expect("write index");
+    }
+
+    // --- 1. Zero-flag smart defaults ---
+
+    #[test]
+    fn auto_enable_nix_compat_detects_targets_and_subcommands() {
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "run", "nixpkgs#jq"])));
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "build", "flake.nix"])));
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "build", "./sub/flake.nix#default"])));
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "build", "/tmp/foo.drv"])));
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "tree", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"])));
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "try", "rg"])));
+        assert!(should_auto_enable_nix_compat(&s(&["x", "jq"])));
+        assert!(should_auto_enable_nix_compat(&s(&["mantle", "--json", "search", "ripgrep"])));
+    }
+
+    #[test]
+    fn auto_enable_nix_compat_respects_explicit_flags_and_native_commands() {
+        assert!(!should_auto_enable_nix_compat(&s(&["mantle", "--nix-compat", "try", "rg"])));
+        assert!(!should_auto_enable_nix_compat(&s(&["mantle", "--store-prefix", "/tmp/store", "run", "nixpkgs#jq"])));
+        assert!(!should_auto_enable_nix_compat(&s(&["mantle", "--store-prefix=/tmp/store", "search", "jq"])));
+        assert!(!should_auto_enable_nix_compat(&s(&[
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-mantle-0.1.0/bin/mantle",
+            "build",
+            "mantle.ncl"
+        ])));
+        assert!(!should_auto_enable_nix_compat(&s(&["mantle", "build", "crunch.ncl"])));
+        assert!(!should_auto_enable_nix_compat(&[]));
+    }
+
+    #[test]
+    fn discover_project_manifest_prefers_mantle_over_crunch() {
+        let dir = TempDir::new().expect("tempdir");
+        assert_eq!(discover_project_manifest(dir.path()), None);
+
+        let crunch = dir.path().join("crunch.ncl");
+        fs::write(&crunch, "{}\n").expect("write crunch.ncl");
+        assert_eq!(discover_project_manifest(dir.path()), Some(crunch));
+
+        let mantle = dir.path().join("mantle.ncl");
+        fs::write(&mantle, "{}\n").expect("write mantle.ncl");
+        assert_eq!(discover_project_manifest(dir.path()), Some(mantle));
+    }
+
+    // --- 2. Binary -> nixpkgs attr resolution ---
+
+    #[test]
+    fn resolve_try_spec_resolves_rg_and_jq_with_local_store() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        let rg_store = store_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.1");
+        let jq_store = store_dir.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-jq-1.7.1");
+        fs::create_dir_all(rg_store.join("bin")).expect("mkdir rg");
+        fs::create_dir_all(jq_store.join("bin")).expect("mkdir jq");
+        fs::write(rg_store.join("bin/rg"), b"elf").expect("write rg");
+        fs::write(jq_store.join("bin/jq"), b"elf").expect("write jq");
+
+        let idx_path = tmp.path().join("index.json");
+        let rg_sp = rg_store.to_string_lossy().into_owned();
+        write_canonical_index(
+            &idx_path,
+            &[
+                ("jq", "jq", None),
+                ("jq", "python3Packages.jq", None),
+                ("rg", "ripgrep", Some(rg_sp.as_str())),
+                ("rg", "pkgsStatic.ripgrep", None),
+            ],
+        );
+
+        let rg = resolve_try_spec("nixpkgs#rg", Some(&idx_path), std::slice::from_ref(&store_dir));
+        assert_eq!(rg.input, "nixpkgs#rg");
+        assert_eq!(rg.attr, "ripgrep");
+        assert_eq!(rg.binary.as_deref(), Some("rg"));
+        assert_eq!(rg.local_store_path.as_deref(), Some(rg_store.as_path()));
+        assert_eq!(rg.resolution, "nix-index-alias");
+
+        let jq = resolve_try_spec("jq", Some(&idx_path), std::slice::from_ref(&store_dir));
+        assert_eq!(jq.attr, "jq");
+        assert_eq!(jq.binary.as_deref(), Some("jq"));
+        assert_eq!(jq.local_store_path.as_deref(), Some(jq_store.as_path()));
+        assert_eq!(jq.resolution, "nix-index-exact");
+
+        let unknown = resolve_try_spec("nixpkgs#nonexistent-tool", Some(&idx_path), &[store_dir]);
+        assert_eq!(unknown.attr, "nonexistent-tool");
+        assert_eq!(unknown.binary, None);
+        assert_eq!(unknown.local_store_path, None);
+        assert_eq!(unknown.resolution, "direct");
+    }
+
+    // --- 3. Unified sub-10ms search ---
+
+    #[test]
+    fn search_packages_ranks_exact_prefix_substring_and_deduplicates() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        let rip_store = store_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.1");
+        fs::create_dir_all(rip_store.join("bin")).expect("mkdir");
+        fs::write(rip_store.join("bin/rg"), b"elf").expect("write");
+
+        let idx_path = tmp.path().join("index.json");
+        write_canonical_index(
+            &idx_path,
+            &[
+                ("grep-rip", "my-ripgrep-wrapper", None),
+                ("rg", "ripgrep", None),
+                ("rga", "ripgrep-all", None),
+            ],
+        );
+
+        let hits = search_packages("ripgrep", Some(&idx_path), &[store_dir], 10).expect("search");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].attr, "ripgrep");
+        assert_eq!(hits[0].status, PackageSearchStatus::Local);
+        assert_eq!(hits[0].binary.as_deref(), Some("rg"));
+        assert_eq!(hits[1].attr, "ripgrep-all");
+        assert_eq!(hits[1].status, PackageSearchStatus::Indexed);
+        assert_eq!(hits[2].attr, "my-ripgrep-wrapper");
+        assert!(hits[0].score > hits[1].score);
+        assert!(hits[1].score > hits[2].score);
+
+        let limited = search_packages("ripgrep", Some(&idx_path), &[], 2).expect("limited");
+        assert_eq!(limited.len(), 2);
+
+        let rendered = render_search_results(&hits, "ripgrep", false);
+        assert!(rendered.contains("[local]"));
+        assert!(rendered.contains("[index]"));
+        assert!(rendered.contains("mantle try ripgrep"));
+    }
+
+    // --- 4. Manifest add / rm ---
+
+    #[test]
+    fn edit_manifest_packages_creates_adds_removes_idempotently_and_preserves_comments() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest = tmp.path().join("mantle.ncl");
+
+        // Create when missing.
+        let r1 = edit_manifest_packages(&manifest, ManifestPkgOp::Add, &s(&["ripgrep", "jq"]), true)
+            .expect("create manifest");
+        assert!(r1.created);
+        assert_eq!(r1.added, s(&["jq", "ripgrep"]));
+        assert_eq!(r1.packages, s(&["jq", "ripgrep"]));
+
+        // Add again -> idempotent.
+        let r2 = edit_manifest_packages(
+            &manifest,
+            ManifestPkgOp::Add,
+            &s(&["nixpkgs#jq", "fd"]),
+            false,
+        )
+        .expect("add fd");
+        assert!(!r2.created);
+        assert_eq!(r2.added, s(&["fd"]));
+        assert_eq!(r2.unchanged, s(&["jq"]));
+        assert_eq!(r2.packages, s(&["fd", "jq", "ripgrep"]));
+
+        // Preserve surrounding Nickel comments and fields.
+        let custom = tmp.path().join("custom.ncl");
+        let custom_src = concat!(
+            "# Project header comment\n",
+            "{\n",
+            "  name = \"demo\",\n",
+            "  devShells.default = {\n",
+            "    env.RUST_LOG = \"info\",\n",
+            "    packages = [\n",
+            "      \"jq\",\n",
+            "      \"ripgrep\",\n",
+            "    ],\n",
+            "  },\n",
+            "}\n",
+        );
+        fs::write(&custom, custom_src).expect("write custom");
+
+        let r3 = edit_manifest_packages(
+            &custom,
+            ManifestPkgOp::Remove,
+            &s(&["jq", "missing-pkg"]),
+            false,
+        )
+        .expect("remove jq");
+        assert_eq!(r3.removed, s(&["jq"]));
+        assert_eq!(r3.unchanged, s(&["missing-pkg"]));
+        assert_eq!(r3.packages, s(&["ripgrep"]));
+
+        let after = fs::read_to_string(&custom).expect("read custom");
+        assert!(after.contains("# Project header comment"));
+        assert!(after.contains("env.RUST_LOG = \"info\""));
+        assert!(after.contains("\"ripgrep\""));
+        assert!(!after.contains("\"jq\""));
+    }
+
+    // --- 5. Closure size tree & nvd-style diff ---
+
+    #[test]
+    fn synthetic_closure_tree_and_nvd_diff() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).expect("mkdir store");
+
+        // Shared leaf library: glibc-2.39 (1000 bytes) and glibc-2.40 (1200 bytes)
+        let glibc_old = store.join("00000000000000000000000000000001-glibc-2.39");
+        let glibc_new = store.join("00000000000000000000000000000002-glibc-2.40");
+        let liba = store.join("00000000000000000000000000000003-liba-1.0");
+        let libb = store.join("00000000000000000000000000000004-libb-2.0");
+        let libc_extra = store.join("00000000000000000000000000000005-extra-0.5");
+        let app_v1 = store.join("00000000000000000000000000000006-myapp-1.0");
+        let app_v2 = store.join("00000000000000000000000000000007-myapp-2.0");
+
+        for p in [&glibc_old, &glibc_new, &liba, &libb, &libc_extra, &app_v1, &app_v2] {
+            fs::create_dir_all(p).expect("mkdir node");
+        }
+
+        fs::write(glibc_old.join("libc.so"), vec![b'x'; 1000]).expect("write");
+        fs::write(glibc_new.join("libc.so"), vec![b'y'; 1200]).expect("write");
+        fs::write(
+            liba.join("liba.so"),
+            format!("ref:{}\n", glibc_old.display()),
+        )
+        .expect("write");
+        fs::write(
+            libb.join("libb.so"),
+            format!("ref:{}\n{}", glibc_old.display(), "z".repeat(400)),
+        )
+        .expect("write");
+        fs::write(libc_extra.join("extra.so"), vec![b'e'; 500]).expect("write");
+
+        // app_v1 -> liba + libb (both reference glibc_old, so glibc_old is shared!)
+        fs::write(
+            app_v1.join("bin"),
+            format!("{}\n{}\n", liba.display(), libb.display()),
+        )
+        .expect("write");
+        // app_v2 -> glibc_new + extra (liba & libb removed, extra added, glibc upgraded)
+        fs::write(
+            app_v2.join("bin"),
+            format!("{}\n{}\n", glibc_new.display(), libc_extra.display()),
+        )
+        .expect("write");
+
+        let tree = build_closure_tree(&app_v1, 8).expect("build tree");
+        assert_eq!(tree.total_paths, 4);
+        let liba_node = tree
+            .nodes
+            .iter()
+            .find(|n| n.store_path == liba)
+            .expect("liba node");
+        assert_eq!(liba_node.unique_bytes, liba_node.self_bytes);
+        assert_eq!(liba_node.shared_bytes, 1000);
+        assert_eq!(liba_node.closure_bytes, liba_node.self_bytes + 1000);
+
+        let rendered_tree = render_closure_tree(&tree, false);
+        assert!(rendered_tree.contains("myapp-1.0"));
+        assert!(rendered_tree.contains("├── ") || rendered_tree.contains("└── "));
+        assert!(rendered_tree.contains("glibc-2.39"));
+
+        let diff = diff_closure_paths(&app_v1, &app_v2).expect("diff");
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].name, "extra");
+        assert_eq!(diff.removed.len(), 2);
+        assert!(diff.changed.iter().any(|c| c.name == "glibc"
+            && c.old_version.as_deref() == Some("2.39")
+            && c.new_version.as_deref() == Some("2.40")));
+
+        let rendered_diff = render_closure_diff(&diff, false);
+        assert!(rendered_diff.contains("[A] extra"));
+        assert!(rendered_diff.contains("[R] liba"));
+        assert!(rendered_diff.contains("[U] glibc  2.39 -> 2.40"));
+        assert!(rendered_diff.contains("Net closure size delta:"));
+    }
+
+    #[test]
+    fn real_nix_store_jq_closure_tree_if_present() {
+        let Ok(entries) = fs::read_dir("/nix/store") else {
+            return;
+        };
+        let jq_bin = entries
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.contains("-jq-") && !n.ends_with(".drv"))
+                    && p.join("bin/jq").is_file()
+            })
+            .map(|p| p.join("bin/jq"));
+
+        let Some(jq_bin) = jq_bin else {
+            return;
+        };
+
+        let report = build_closure_tree(&jq_bin, 4).expect("jq closure tree");
+        assert!(report.total_paths >= 1);
+        assert!(report.total_closure_bytes > 0);
+        let rendered = render_closure_tree(&report, false);
+        assert!(rendered.contains("jq"));
+    }
+}

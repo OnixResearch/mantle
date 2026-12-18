@@ -1838,3 +1838,6 @@ pub mod nix_index_db;
 #[cfg(target_os = "linux")]
 pub mod omnibin_fuse;
 pub mod sandbox_profile_hash;
+pub mod ux_diagnostics;
+pub mod ux_packages;
+pub mod ux_setup_status;
