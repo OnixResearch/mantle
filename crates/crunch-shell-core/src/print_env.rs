@@ -47,7 +47,16 @@ _mantle_find_bin() {
 
 _mantle_has_live_nix_daemon() {
   local sock="${MANTLE_NIX_DAEMON_SOCKET:-/nix/var/nix/daemon-socket/socket}"
-  command -v nix >/dev/null 2>&1 && [ -S "$sock" ]
+  local nix_bin
+  nix_bin="$(command -v nix 2>/dev/null)" || return 1
+  if [ -f "$nix_bin" ] && head -n 4 "$nix_bin" 2>/dev/null | grep -Fq 'mantle-compat-shim-v1'; then
+    return 1
+  fi
+  if [ -r /proc/net/unix ]; then
+    grep -Fq "$sock" /proc/net/unix 2>/dev/null
+    return $?
+  fi
+  [ -S "$sock" ]
 }
 
 _mantle_extract_flake_shell_name() {
@@ -320,6 +329,17 @@ use_flake() {
   if [ -f ".mantle/devshell-lock/devenv.json" ] || [ -d .devenv/profile ] || [ -f .devenv/print-dev-env.sh ]; then
     use_mantle --from-devenv .
     return $?
+  fi
+  if [ -f .git ] || [ -f flake.lock ]; then
+    if [ "$shell_name" = "default" ]; then
+      if use_mantle; then
+        return 0
+      fi
+    else
+      if use_mantle "$shell_name"; then
+        return 0
+      fi
+    fi
   fi
   if _mantle_has_live_nix_daemon && declare -F _mantle_orig_use_flake >/dev/null 2>&1; then
     _mantle_orig_use_flake "$@"
