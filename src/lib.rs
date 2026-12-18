@@ -314,6 +314,7 @@ mod external_batch_dispatch;
 mod filegen_cmd;
 mod final_native_row_receipt_shell;
 mod fix;
+pub mod flake_devshell_bridge;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(
