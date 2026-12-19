@@ -56,6 +56,48 @@ def which_or_none(name: str) -> Optional[str]:
     return shutil.which(name)
 
 
+def read_proc_vmhwm_mib(pid: int) -> Optional[float]:
+    """Read VmHWM (peak RSS) from /proc/<pid>/status in MiB."""
+    try:
+        text = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return None
+    m = re.search(r"^VmHWM:\s+(\d+)\s+kB", text, re.MULTILINE)
+    if not m:
+        m = re.search(r"^VmRSS:\s+(\d+)\s+kB", text, re.MULTILINE)
+    if not m:
+        return None
+    return int(m.group(1)) / 1024.0
+
+
+def find_buck2_daemon_pid(buck2_bin: str, buck_iso: str, ws: Path, env: Dict[str, str]) -> Optional[int]:
+    m = run_cmd_measured([buck2_bin, "--isolation-dir", buck_iso, "status"], ws, env, check=False)
+    if m.returncode == 0 and m.stdout.strip():
+        try:
+            data = json.loads(m.stdout)
+            pid = data.get("process_info", {}).get("pid")
+            if isinstance(pid, int):
+                return pid
+        except json.JSONDecodeError:
+            pass
+    pg = run_cmd_measured(["pgrep", "-f", f"buck2.*{buck_iso}"], ws, env, check=False)
+    if pg.returncode == 0:
+        for line in pg.stdout.strip().splitlines():
+            if line.strip().isdigit():
+                return int(line.strip())
+    return None
+
+
+def find_bazel_daemon_pid(bz_base: List[str], ws: Path, env: Dict[str, str]) -> Optional[int]:
+    m = run_cmd_measured(bz_base + ["info", "server_pid"], ws, env, check=False)
+    if m.returncode == 0:
+        for line in m.stdout.strip().splitlines():
+            line = line.strip()
+            if line.isdigit():
+                return int(line)
+    return None
+
+
 def run_cmd_measured(
     argv: List[str],
     cwd: Path,
@@ -106,7 +148,10 @@ def run_cmd_measured(
     )
 
 
-def summarize_samples(samples: List[RunMeasurement]) -> Dict[str, Any]:
+def summarize_samples(
+    samples: List[RunMeasurement],
+    daemon_vmhwm_mib: Optional[float] = None,
+) -> Dict[str, Any]:
     walls = [s.wall_ms for s in samples]
     cpus = [s.cpu_time_ms for s in samples]
     rss_vals = [s.peak_rss_mib for s in samples]
@@ -116,21 +161,32 @@ def summarize_samples(samples: List[RunMeasurement]) -> Dict[str, Any]:
     p95_idx = min(n - 1, max(0, int(math.ceil(0.95 * n)) - 1))
     p95 = sorted_w[p95_idx]
     stddev = statistics.stdev(walls) if n >= 2 else 0.0
-    return {
+    peak_rss = max(rss_vals) if rss_vals else 0.0
+    if daemon_vmhwm_mib is not None and daemon_vmhwm_mib > peak_rss:
+        peak_rss = daemon_vmhwm_mib
+    out: Dict[str, Any] = {
         "p50_ms": round(p50, 2),
         "p95_ms": round(p95, 2),
         "min_ms": round(sorted_w[0], 2),
         "max_ms": round(sorted_w[-1], 2),
         "stddev_ms": round(stddev, 2),
-        "peak_rss_mib": round(max(rss_vals), 2) if rss_vals else 0.0,
+        "peak_rss_mib": round(peak_rss, 2),
         "cpu_time_ms": round(statistics.median(cpus), 2) if cpus else 0.0,
         "samples_ms": [round(w, 2) for w in walls],
     }
+    if daemon_vmhwm_mib is not None:
+        out["daemon_vmhwm_mib"] = round(daemon_vmhwm_mib, 2)
+    return out
 
 
-def measure_repeats(fn: Callable[[], RunMeasurement], repeats: int) -> Dict[str, Any]:
+def measure_repeats(
+    fn: Callable[[], RunMeasurement],
+    repeats: int,
+    daemon_rss_fn: Optional[Callable[[], Optional[float]]] = None,
+) -> Dict[str, Any]:
     samples = [fn() for _ in range(repeats)]
-    return summarize_samples(samples)
+    d_rss = daemon_rss_fn() if daemon_rss_fn is not None else None
+    return summarize_samples(samples, daemon_vmhwm_mib=d_rss)
 
 
 def sha256_file(path: Path) -> str:
@@ -916,15 +972,19 @@ def run_polyglot_benchmark(
         verify_fn: Callable[[], int],
         expected_cold: Optional[int] = None,
         on_after_edit: Optional[Callable[[], None]] = None,
+        daemon_rss_fn: Optional[Callable[[], Optional[float]]] = None,
     ) -> int:
         native_c.write_text(native_c_source(1))
         cold_m = build_fn()
-        out["scenarios"]["cold_build"][tool_key] = summarize_samples([cold_m])
+        cold_d_rss = daemon_rss_fn() if daemon_rss_fn is not None else None
+        out["scenarios"]["cold_build"][tool_key] = summarize_samples([cold_m], daemon_vmhwm_mib=cold_d_rss)
         cold_val = verify_fn()
         if expected_cold is not None and cold_val != expected_cold:
             raise RuntimeError(f"[polyglot:{tool_key}] cold stdout mismatch: {cold_val} != {expected_cold}")
 
-        out["scenarios"]["noop_incremental"][tool_key] = measure_repeats(build_fn, repeats)
+        out["scenarios"]["noop_incremental"][tool_key] = measure_repeats(
+            build_fn, repeats, daemon_rss_fn=daemon_rss_fn
+        )
 
         edit_seq = [100]
 
@@ -936,7 +996,9 @@ def run_polyglot_benchmark(
                 on_after_edit()
             return m
 
-        out["scenarios"]["private_c_lib_edit"][tool_key] = measure_repeats(do_edit, repeats)
+        out["scenarios"]["private_c_lib_edit"][tool_key] = measure_repeats(
+            do_edit, repeats, daemon_rss_fn=daemon_rss_fn
+        )
         edit_val = verify_fn()
         if edit_val == cold_val:
             raise RuntimeError(f"[polyglot:{tool_key}] poly_app did not update after native.c edit")
@@ -1003,7 +1065,12 @@ def run_polyglot_benchmark(
     # 5. Buck2
     if buck2_bin:
         print("[realworld:polyglot] Benchmarking Buck2...", file=sys.stderr)
-        b2 = [buck2_bin, "--isolation-dir", "polyglot-gauntlet"]
+        buck_iso = f"polyglot-gauntlet-{os.getpid()}"
+        b2 = [buck2_bin, "--isolation-dir", buck_iso]
+
+        def buck2_daemon_rss() -> Optional[float]:
+            pid = find_buck2_daemon_pid(buck2_bin, buck_iso, ws, env)
+            return read_proc_vmhwm_mib(pid) if pid is not None else None
 
         def buck2_verify() -> int:
             m = run_cmd_measured(
@@ -1028,6 +1095,7 @@ def run_polyglot_benchmark(
                 lambda: run_cmd_measured(b2 + ["build", "//crates/poly_app:poly_app"], ws, env),
                 buck2_verify,
                 expected_cold=mantle_cold,
+                daemon_rss_fn=buck2_daemon_rss,
             )
         finally:
             run_cmd_measured(b2 + ["kill"], ws, env, check=False)
@@ -1036,12 +1104,21 @@ def run_polyglot_benchmark(
     if bazel_bin:
         print("[realworld:polyglot] Benchmarking Bazel 7...", file=sys.stderr)
         bz_root = tmp / "poly_bazel_out"
+        bz_disk_cache = tmp / "poly_bazel_disk_cache"
+        bz_disk_cache.mkdir(parents=True, exist_ok=True)
         bz = [bazel_bin, f"--output_user_root={bz_root}", "--nohome_rc"]
         bz_flags = [
             "--noenable_bzlmod",
             "--noshow_progress",
             f"--action_env=PATH={env.get('PATH', '')}",
+            f"--disk_cache={bz_disk_cache}",
+            "--remote_download_outputs=all",
         ]
+
+        def bazel_daemon_rss() -> Optional[float]:
+            pid = find_bazel_daemon_pid(bz, ws, env)
+            return read_proc_vmhwm_mib(pid) if pid is not None else None
+
         try:
             run_tool_3(
                 "bazel",
@@ -1050,6 +1127,7 @@ def run_polyglot_benchmark(
                 ),
                 lambda: verify_poly_app(ws / "bazel-bin" / "crates" / "poly_app" / "poly_app", env),
                 expected_cold=mantle_cold,
+                daemon_rss_fn=bazel_daemon_rss,
             )
         finally:
             run_cmd_measured(bz + ["shutdown"], ws, env, check=False)

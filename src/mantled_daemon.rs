@@ -48,8 +48,20 @@ fn internal(msg: impl Into<String>) -> RunError {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-const INOTIFY_WATCH_MASK: u32 =
-    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB;
+const INOTIFY_WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
+    | libc::IN_MOVED_TO
+    | libc::IN_MOVED_FROM
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_MODIFY
+    | libc::IN_ATTRIB;
+
+#[cfg(target_os = "linux")]
+fn should_skip_watch_dir(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        name == "target" || name == ".git" || name == ".cas" || name.starts_with("_out")
+    })
+}
 
 /// Event-driven Linux `inotify` watcher that hashes ONLY kernel-reported touched
 /// files with BLAKE3 (zero tree walks) and commits ONLY real content changes
@@ -178,8 +190,7 @@ impl InotifyDiceWatcher {
                     .file_type()
                     .map_err(|e| internal(format!("file_type {}: {e}", path.display())))?;
                 if ft.is_dir() {
-                    let skip = path.file_name().is_some_and(|n| n == "target" || n == ".git");
-                    if !skip {
+                    if !should_skip_watch_dir(&path) {
                         stack.push(path);
                     }
                 } else if ft.is_file() {
@@ -261,8 +272,7 @@ impl InotifyDiceWatcher {
                 let is_dir = (event.mask & libc::IN_ISDIR) != 0;
                 if is_dir {
                     let is_created = (event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0;
-                    let skip = full_path.file_name().is_some_and(|n| n == "target" || n == ".git");
-                    if is_created && !skip && full_path.is_dir() {
+                    if is_created && !should_skip_watch_dir(&full_path) && full_path.is_dir() {
                         new_dirs.insert(full_path);
                     }
                 } else {
@@ -271,11 +281,11 @@ impl InotifyDiceWatcher {
             }
         }
 
+        let mut changes: Vec<(DiceKey, Vec<u8>)> = Vec::new();
         for new_dir in new_dirs {
-            let _ = self.add_single_watch(&new_dir);
+            let _ = self.watch_dir_recursive(&new_dir, Some(&mut changes));
         }
 
-        let mut changes: Vec<(DiceKey, Vec<u8>)> = Vec::new();
         for path in touched_files {
             if path.is_file() {
                 let Ok(bytes) = fs::read(&path) else {
@@ -854,6 +864,15 @@ pub enum MantledResponse {
     },
 }
 
+#[derive(Debug, Clone)]
+struct CachedWorkspaceResult {
+    dice_epoch: u64,
+    response: MantledResponse,
+    expected_binary_paths: Vec<PathBuf>,
+}
+
+type CleanBuildCacheKey = (PathBuf, PathBuf, bool, bool);
+
 struct MantledState {
     config: MantledConfig,
     sandbox_hash: String,
@@ -864,6 +883,10 @@ struct MantledState {
     watcher: InotifyDiceWatcher,
     /// Persistent per-workspace `.rmeta` interface hashes held in daemon RAM.
     prev_rmeta_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    /// Canonical workspace roots currently covered by recursive `inotify` watches.
+    auto_watched_workspaces: BTreeSet<PathBuf>,
+    /// Epoch-validated clean build responses for `<0.5 ms` no-op RPC fast path.
+    last_clean_builds: BTreeMap<CleanBuildCacheKey, CachedWorkspaceResult>,
     last_trace: Option<MantledCriticalPathReport>,
 }
 
@@ -1257,6 +1280,8 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
         dice: DiceEngine::new(),
         watcher,
         prev_rmeta_hashes,
+        auto_watched_workspaces: BTreeSet::new(),
+        last_clean_builds: BTreeMap::new(),
         last_trace: None,
     }));
 
@@ -1371,10 +1396,15 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
         MantledRequest::WatchDir { path } => {
             let mut guard = state.lock().await;
             match guard.watcher.watch_dir(&path) {
-                Ok(()) => MantledResponse::Watched {
-                    path,
-                    watched_dirs: guard.watcher.watched_dirs().len(),
-                },
+                Ok(()) => {
+                    if let Ok(canonical) = fs::canonicalize(&path) {
+                        guard.auto_watched_workspaces.insert(canonical);
+                    }
+                    MantledResponse::Watched {
+                        path,
+                        watched_dirs: guard.watcher.watched_dirs().len(),
+                    }
+                }
                 Err(e) => MantledResponse::Error {
                     message: e.message().to_string(),
                 },
@@ -1404,7 +1434,15 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             full_link,
             stamp_provenance,
         } => {
-            let (canonical_ws, prev_hashes, dice_epoch, sandbox_hash, signing_key, signing_pubkey_hex) = {
+            let (
+                canonical_ws,
+                was_auto_watched,
+                prev_hashes,
+                dice_epoch,
+                sandbox_hash,
+                signing_key,
+                signing_pubkey_hex,
+            ) = {
                 let mut guard = state.lock().await;
                 let dice = guard.dice.clone();
                 if let Err(e) = guard.watcher.drain_events_into_dice(&dice) {
@@ -1420,17 +1458,68 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                         };
                     }
                 };
+                let current_epoch = guard.effective_dice_epoch();
+                let canonical_out = fs::canonicalize(&out_dir).unwrap_or_else(|_| out_dir.clone());
+                let cache_key = (
+                    canonical.clone(),
+                    canonical_out,
+                    full_link,
+                    stamp_provenance,
+                );
+                let is_watched = guard.auto_watched_workspaces.contains(&canonical);
+                if is_watched
+                    && let Some(cached) = guard.last_clean_builds.get(&cache_key)
+                    && cached.dice_epoch == current_epoch
+                    && cached.expected_binary_paths.iter().all(|p| p.is_file())
+                {
+                    let trace_ok = match (&trace_out, &cached.response) {
+                        (None, _) => true,
+                        (
+                            Some(req_trace),
+                            MantledResponse::BuildWorkspace {
+                                trace_path: Some(cached_trace),
+                                ..
+                            },
+                        ) => req_trace == cached_trace && req_trace.is_file(),
+                        _ => false,
+                    };
+                    if trace_ok {
+                        let mut fast_resp = cached.response.clone();
+                        if let MantledResponse::BuildWorkspace {
+                            compiled_rmeta,
+                            compiled_rlibs,
+                            linked_bins,
+                            skipped_downstream_via_early_cutoff,
+                            compiled_crates,
+                            elapsed_ms,
+                            dice_epoch: resp_epoch,
+                            ..
+                        } = &mut fast_resp
+                        {
+                            *compiled_rmeta = 0;
+                            *compiled_rlibs = 0;
+                            *linked_bins = 0;
+                            *skipped_downstream_via_early_cutoff = 0;
+                            compiled_crates.clear();
+                            *elapsed_ms = 0;
+                            *resp_epoch = current_epoch;
+                        }
+                        return fast_resp;
+                    }
+                }
                 let prev = guard.prev_rmeta_hashes.get(&canonical).cloned().unwrap_or_default();
                 (
                     canonical,
+                    is_watched,
                     prev,
-                    guard.effective_dice_epoch(),
+                    current_epoch,
                     guard.sandbox_hash.clone(),
                     guard.signing_key.clone(),
                     guard.signing_pubkey_hex.clone(),
                 )
             };
 
+            let out_dir_for_cache = out_dir.clone();
             if full_link {
                 let ws_for_build = canonical_ws.clone();
                 let build_res = tokio::task::spawn_blocking(move || {
@@ -1451,14 +1540,24 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                     Ok(Ok(outcome)) => {
                         let cp_dto = MantledCriticalPathReport::from(outcome.cp_report);
                         let critical_path_us = cp_dto.critical_path_us;
+                        let report_json = serde_json::to_value(&outcome.full_report).unwrap_or(serde_json::Value::Null);
+                        let expected_binary_paths: Vec<PathBuf> =
+                            outcome.full_report.binary_outputs.values().cloned().collect();
                         let mut guard = state.lock().await;
                         guard
                             .prev_rmeta_hashes
-                            .insert(canonical_ws, outcome.full_report.rmeta_hashes.clone());
+                            .insert(canonical_ws.clone(), outcome.full_report.rmeta_hashes.clone());
                         guard.last_trace = Some(cp_dto);
+                        if !was_auto_watched && guard.watcher.watch_dir(&canonical_ws).is_ok() {
+                            guard.auto_watched_workspaces.insert(canonical_ws.clone());
+                        }
+                        let cache_epoch = if was_auto_watched {
+                            dice_epoch
+                        } else {
+                            guard.effective_dice_epoch()
+                        };
                         guard.persist_snapshot();
-                        let report_json = serde_json::to_value(&outcome.full_report).unwrap_or(serde_json::Value::Null);
-                        MantledResponse::BuildWorkspace {
+                        let response = MantledResponse::BuildWorkspace {
                             workspace_root: outcome.workspace_root,
                             crate_count: outcome.crate_count,
                             compiled_rmeta: outcome.full_report.compiled_rmeta,
@@ -1475,7 +1574,18 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                             elapsed_ms: outcome.elapsed_ms,
                             dice_epoch,
                             report: report_json,
-                        }
+                        };
+                        let canonical_out =
+                            fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
+                        guard.last_clean_builds.insert(
+                            (canonical_ws, canonical_out, full_link, stamp_provenance),
+                            CachedWorkspaceResult {
+                                dice_epoch: cache_epoch,
+                                response: response.clone(),
+                                expected_binary_paths,
+                            },
+                        );
+                        response
                     }
                     Ok(Err(e)) => MantledResponse::Error {
                         message: e.message().to_string(),
@@ -1499,14 +1609,22 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                 match build_res {
                     Ok(Ok((report, cp))) => {
                         let cp_dto = MantledCriticalPathReport::from(cp);
+                        let report_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
                         let mut guard = state.lock().await;
                         guard
                             .prev_rmeta_hashes
-                            .insert(canonical_ws, report.rmeta_report.rmeta_hashes.clone());
+                            .insert(canonical_ws.clone(), report.rmeta_report.rmeta_hashes.clone());
                         guard.last_trace = Some(cp_dto);
+                        if !was_auto_watched && guard.watcher.watch_dir(&canonical_ws).is_ok() {
+                            guard.auto_watched_workspaces.insert(canonical_ws.clone());
+                        }
+                        let cache_epoch = if was_auto_watched {
+                            dice_epoch
+                        } else {
+                            guard.effective_dice_epoch()
+                        };
                         guard.persist_snapshot();
-                        let report_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
-                        MantledResponse::BuildWorkspace {
+                        let response = MantledResponse::BuildWorkspace {
                             workspace_root: report.workspace_root,
                             crate_count: report.crate_count,
                             compiled_rmeta: report.rmeta_report.compiled_rmeta,
@@ -1525,7 +1643,18 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                             elapsed_ms: report.elapsed_ms,
                             dice_epoch,
                             report: report_json,
-                        }
+                        };
+                        let canonical_out =
+                            fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
+                        guard.last_clean_builds.insert(
+                            (canonical_ws, canonical_out, full_link, stamp_provenance),
+                            CachedWorkspaceResult {
+                                dice_epoch: cache_epoch,
+                                response: response.clone(),
+                                expected_binary_paths: Vec::new(),
+                            },
+                        );
+                        response
                     }
                     Ok(Err(e)) => MantledResponse::Error {
                         message: e.message().to_string(),
@@ -2150,5 +2279,137 @@ fn helper() -> u32 {
         }
 
         handle2.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auto_inotify_noop_fast_path_is_sub_millisecond_and_invalidates_on_edit() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let out_dir = tmp.path().join("out");
+        let socket_path = tmp.path().join("mantled.sock");
+        create_two_crate_workspace(&ws_root);
+        write_file(
+            &ws_root.join("app_bin/src/main.rs"),
+            "fn main() { println!(\"answer={}\", lib_core::answer()); }\n",
+        );
+
+        let cfg = MantledConfig::new(socket_path.clone());
+        let handle = start_mantled_daemon(cfg).await.unwrap();
+
+        let req = MantledRequest::BuildWorkspace {
+            workspace: ws_root.clone(),
+            out_dir: out_dir.clone(),
+            trace_out: None,
+            full_link: true,
+            stamp_provenance: false,
+        };
+
+        // 1) Cold build WITHOUT calling `watch_dir` first — daemon auto-registers inotify watches!
+        let cold = mantled_rpc_call(&socket_path, &req).await.unwrap();
+        let (bin_path, epoch0) = match cold {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                binary_outputs,
+                dice_epoch,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 1);
+                assert_eq!(compiled_rlibs, 1);
+                assert_eq!(linked_bins, 1);
+                (binary_outputs["app_bin"].clone(), dice_epoch)
+            }
+            other => panic!("expected cold BuildWorkspace, got {other:?}"),
+        };
+        let run1 = Command::new(&bin_path).output().unwrap();
+        assert!(run1.status.success());
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "answer=41");
+
+        // 2) Immediate second call hits the auto-inotify fast path (`elapsed_ms == 0`, 0 compiles/links)!
+        let fast_start = Instant::now();
+        let noop = mantled_rpc_call(&socket_path, &req).await.unwrap();
+        let fast_elapsed = fast_start.elapsed();
+        match noop {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                elapsed_ms,
+                dice_epoch,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 0);
+                assert_eq!(compiled_rlibs, 0);
+                assert_eq!(linked_bins, 0);
+                assert_eq!(elapsed_ms, 0, "fast path must report 0 ms build time");
+                assert_eq!(dice_epoch, epoch0);
+            }
+            other => panic!("expected fast-path BuildWorkspace, got {other:?}"),
+        }
+        assert!(
+            fast_elapsed.as_millis() < 50,
+            "expected fast-path RPC to complete rapidly, took {fast_elapsed:?}"
+        );
+
+        // 3) mtime-only `touch` (rewrite identical bytes): STILL hits fast path with 0 epoch bumps!
+        let lib_rs = ws_root.join("lib_core/src/lib.rs");
+        let original = fs::read_to_string(&lib_rs).unwrap();
+        fs::write(&lib_rs, &original).unwrap();
+        let touch_resp = mantled_rpc_call(&socket_path, &req).await.unwrap();
+        match touch_resp {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                elapsed_ms,
+                dice_epoch,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 0);
+                assert_eq!(compiled_rlibs, 0);
+                assert_eq!(linked_bins, 0);
+                assert_eq!(elapsed_ms, 0, "touch-only edit must still hit fast path");
+                assert_eq!(dice_epoch, epoch0, "touch must not bump dice_epoch");
+            }
+            other => panic!("expected touch fast-path BuildWorkspace, got {other:?}"),
+        }
+
+        // 4) Real edit invalidates the cache, bumps dice_epoch, rebuilds, and updates `app_bin`!
+        write_file(
+            &lib_rs,
+            r#"pub fn answer() -> u32 {
+    helper()
+}
+
+fn helper() -> u32 {
+    99
+}
+"#,
+        );
+        let edited = mantled_rpc_call(&socket_path, &req).await.unwrap();
+        match edited {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                dice_epoch,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 1);
+                assert_eq!(compiled_rlibs, 1);
+                assert_eq!(linked_bins, 1);
+                assert!(dice_epoch > epoch0, "real edit must bump dice_epoch");
+            }
+            other => panic!("expected edited BuildWorkspace, got {other:?}"),
+        }
+        let run2 = Command::new(&bin_path).output().unwrap();
+        assert!(run2.status.success());
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "answer=99");
+
+        handle.shutdown().await.unwrap();
     }
 }

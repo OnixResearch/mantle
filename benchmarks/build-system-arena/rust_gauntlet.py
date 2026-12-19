@@ -259,7 +259,11 @@ def wait_for_unix_socket(sock_path: Path, timeout_s: float = 10.0) -> bool:
     return False
 
 
-def mantled_rpc(sock_path: Path, req: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+def mantled_rpc(
+    sock_path: Path,
+    req: Dict[str, Any],
+    allow_error: bool = False,
+) -> Tuple[float, Dict[str, Any]]:
     payload = (json.dumps(req) + "\n").encode("utf-8")
     t0 = time.perf_counter()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -276,7 +280,7 @@ def mantled_rpc(sock_path: Path, req: Dict[str, Any]) -> Tuple[float, Dict[str, 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     line = b"".join(chunks).decode("utf-8").splitlines()[0]
     resp = json.loads(line)
-    if resp.get("status") == "error":
+    if not allow_error and resp.get("status") == "error":
         raise RuntimeError(f"mantled RPC error: {resp}")
     return elapsed_ms, resp
 
@@ -810,6 +814,52 @@ pub fn compute_c{crate_idx}(seed: u64) -> u64 {{
 {extra_api}"""
 
 
+def chain_lib_source_line_adding(
+    crate_idx: int,
+    private_val: int,
+    edit_seq: int,
+) -> str:
+    """Adversarial private edit: inserts 15 new lines + comments + private_stage2 ABOVE pub fn."""
+    base = chain_lib_source(crate_idx, private_val, api_version=None)
+    inserted_block = (
+        f"// Adversarial span-shifting private edit #{edit_seq}\n"
+        f"// Shifts every downstream pub fn span & changes file byte length.\n"
+        f"// Verifies span-independent Rust early cutoff without changing public API.\n"
+        f"#[inline(never)]\n"
+        f"fn private_stage2(x: u64) -> u64 {{\n"
+        f"    // Extra multi-line private mixing stage (revision {edit_seq})\n"
+        f"    let salt: u64 = 0x517C_C1B7_2722_0A95u64.wrapping_add({edit_seq}u64);\n"
+        f"    let mut v = x ^ salt;\n"
+        f"    v = v.wrapping_mul(0x9E37_79B9_7F4A_7C15u64);\n"
+        f"    v ^= v >> 17;\n"
+        f"    v = v.wrapping_add({private_val}u64.wrapping_mul(31));\n"
+        f"    v.rotate_left(11) ^ salt\n"
+        f"}}\n"
+        f"// End of inserted 15-line private helper block above pub fn\n"
+        f"\n"
+    )
+    marker = f"#[inline(never)]\npub fn compute_c{crate_idx}(seed: u64) -> u64 {{"
+    assert marker in base, f"Expected marker not found in chain_lib_source({crate_idx})"
+    updated = base.replace(
+        "    x.wrapping_mul(6364136223846793005).wrapping_add(k)",
+        "    private_stage2(x.wrapping_mul(6364136223846793005).wrapping_add(k))",
+        1,
+    )
+    return updated.replace(marker, inserted_block + marker, 1)
+
+
+def chain_lib_source_type_error(crate_idx: int, seq: int = 0) -> str:
+    """Inject a real Rust E0308 type mismatch into compute_c{crate_idx} for fail-fast timing."""
+    base = chain_lib_source(crate_idx, 2000, api_version=None)
+    marker = "    let rep = node.eval_node(upstream);"
+    assert marker in base, f"Expected marker not found in chain_lib_source({crate_idx})"
+    return base.replace(
+        marker,
+        f"    let _bad: &str = {12345 + seq}u64;\n{marker}",
+        1,
+    )
+
+
 def chain_bin_source(last_idx: int, seed_val: int = 4200) -> str:
     sval = f"{seed_val:04d}"
     return (
@@ -1004,48 +1054,97 @@ def generate_workspace(
         )
     (root / "Makefile").write_text("\n".join(mk_lines) + "\n")
 
-    # 4. Bazel 7 workspace (offline pure Starlark)
+    # 4. Bazel 7 workspace (offline pure Starlark, true 2-stage .rmeta + .rlib pipelining)
+    sh_bin = which_or_none("sh") or "/bin/sh"
+    ar_bin = which_or_none("ar") or "ar"
+    mktemp_bin = which_or_none("mktemp") or "mktemp"
+    cp_bin = which_or_none("cp") or "cp"
+    rm_bin = which_or_none("rm") or "rm"
+    rlib_wrap_sh = (
+        f'set -e; td=$("{mktemp_bin}" -d); trap \'"{rm_bin}" -rf "$td"\' EXIT; '
+        f'rmeta="$1"; out="$2"; cname="$3"; src="$4"; shift 4; '
+        f'"{rustc_path}" --edition 2021 --crate-type lib --crate-name "$cname" "$src" '
+        f'--emit=obj="$td/$cname.o" -C codegen-units=1 "$@"; '
+        f'"{cp_bin}" "$rmeta" "$td/lib.rmeta"; '
+        f'"{ar_bin}" rcs "$out" "$td/lib.rmeta" "$td/$cname.o"'
+    )
     (root / "WORKSPACE").write_text('workspace(name = "gauntlet")\n')
     (root / "BUILD.bazel").write_text("# Root package\n")
     (root / "bazel_rust.bzl").write_text(
-        f"""RustLibInfo = provider(fields = ["crate_name", "rlib", "transitive_rlibs"])
+        f"""RustLibInfo = provider(fields = ["crate_name", "rmeta", "rlib", "transitive_rmetas", "transitive_rlibs"])
 
 def _rust_lib_impl(ctx):
-    out = ctx.actions.declare_file("lib" + ctx.attr.crate_name + ".rlib")
+    out_rmeta = ctx.actions.declare_file("meta/lib" + ctx.attr.crate_name + ".rmeta")
+    out_rlib = ctx.actions.declare_file("rlib/lib" + ctx.attr.crate_name + ".rlib")
+    direct_rmetas = []
+    trans_rmetas = []
     direct_rlibs = []
-    trans = []
-    args = ctx.actions.args()
-    args.add("--edition", "2021")
-    args.add("--crate-type", "lib")
-    args.add("--crate-name", ctx.attr.crate_name)
-    args.add(ctx.file.src.path)
-    args.add("-o", out.path)
-    seen_dirs = {{}}
+    trans_rlibs = []
+    dep_args = []
     for d in ctx.attr.deps:
         info = d[RustLibInfo]
+        direct_rmetas.append(info.rmeta)
+        trans_rmetas.append(info.transitive_rmetas)
         direct_rlibs.append(info.rlib)
-        trans.append(info.transitive_rlibs)
-        args.add("--extern", info.crate_name + "=" + info.rlib.path)
-    all_rlibs = depset(direct = direct_rlibs, transitive = trans)
-    for f in all_rlibs.to_list():
+        trans_rlibs.append(info.transitive_rlibs)
+        dep_args.extend(["--extern", info.crate_name + "=" + info.rmeta.path])
+    all_rmetas = depset(direct = direct_rmetas, transitive = trans_rmetas)
+    all_rlibs = depset(direct = direct_rlibs, transitive = trans_rlibs)
+    seen_dirs = {{}}
+    for f in all_rmetas.to_list():
         d = f.dirname
         if d not in seen_dirs:
             seen_dirs[d] = True
-            args.add("-L", "dependency=" + d)
+            dep_args.extend(["-L", "dependency=" + d])
     src_inputs = [ctx.file.src] + ctx.files.extra_srcs
+
+    # Stage 1: Fast .rmeta metadata emission (no LLVM codegen; unblocks downstream .rmeta & .rlib!)
+    meta_args = ctx.actions.args()
+    meta_args.add_all([
+        "--edition", "2021",
+        "--crate-type", "lib",
+        "--crate-name", ctx.attr.crate_name,
+        ctx.file.src.path,
+        "--emit=metadata=" + out_rmeta.path,
+        "-Zalways-encode-mir",
+    ])
+    meta_args.add_all(dep_args)
     ctx.actions.run(
         executable = "{rustc_path}",
-        arguments = [args],
-        inputs = depset(direct = src_inputs, transitive = [all_rlibs]),
-        outputs = [out],
+        arguments = [meta_args],
+        inputs = depset(direct = src_inputs, transitive = [all_rmetas]),
+        outputs = [out_rmeta],
+        env = {{"RUSTC_BOOTSTRAP": "1"}},
+        mnemonic = "RustcMeta",
+    )
+
+    # Stage 2: Pipelined .rlib codegen consuming ONLY upstream .rmeta files (overlaps with downstream!)
+    rlib_args = ctx.actions.args()
+    rlib_args.add_all([
+        "-c",
+        {json.dumps(rlib_wrap_sh)},
+        "--",
+        out_rmeta.path,
+        out_rlib.path,
+        ctx.attr.crate_name,
+        ctx.file.src.path,
+    ])
+    rlib_args.add_all(dep_args)
+    ctx.actions.run(
+        executable = "{sh_bin}",
+        arguments = [rlib_args],
+        inputs = depset(direct = src_inputs + [out_rmeta], transitive = [all_rmetas]),
+        outputs = [out_rlib],
         mnemonic = "RustcLib",
     )
     return [
-        DefaultInfo(files = depset([out])),
+        DefaultInfo(files = depset([out_rlib])),
         RustLibInfo(
             crate_name = ctx.attr.crate_name,
-            rlib = out,
-            transitive_rlibs = depset(direct = [out], transitive = [all_rlibs]),
+            rmeta = out_rmeta,
+            rlib = out_rlib,
+            transitive_rmetas = depset(direct = [out_rmeta], transitive = [all_rmetas]),
+            transitive_rlibs = depset(direct = [out_rlib], transitive = [all_rlibs]),
         ),
     ]
 
@@ -1193,7 +1292,9 @@ local_exec_platform = rule(impl = _platform_impl, attrs = {})
     (root / "buck_rust.bzl").write_text(
         f"""RustLibInfo = provider(fields = {{
     "crate_name": provider_field(str),
+    "rmeta": provider_field(Artifact),
     "rlib": provider_field(Artifact),
+    "transitive_rmetas": provider_field(list[Artifact]),
     "transitive_rlibs": provider_field(list[Artifact]),
 }})
 
@@ -1208,32 +1309,70 @@ def _unique_artifacts(items):
     return out
 
 def _rust_lib_impl(ctx: AnalysisContext) -> list[Provider]:
-    out = ctx.actions.declare_output("lib" + ctx.attrs.crate_name + ".rlib")
-    cmd = cmd_args([
+    out_rmeta = ctx.actions.declare_output("meta/lib" + ctx.attrs.crate_name + ".rmeta")
+    out_rlib = ctx.actions.declare_output("rlib/lib" + ctx.attrs.crate_name + ".rlib")
+
+    trans_rmetas = []
+    trans_rlibs = []
+    direct_meta_flags = []
+    for d in ctx.attrs.deps:
+        info = d[RustLibInfo]
+        direct_meta_flags.append(["--extern", cmd_args([info.crate_name, "=", info.rmeta], delimiter = "")])
+        trans_rmetas.extend(info.transitive_rmetas)
+        trans_rlibs.extend(info.transitive_rlibs)
+    trans_rmetas = _unique_artifacts(trans_rmetas)
+    trans_rlibs = _unique_artifacts(trans_rlibs)
+
+    # Stage 1: Fast .rmeta metadata emission (no LLVM codegen; unblocks downstream .rmeta & .rlib!)
+    cmd_meta = cmd_args([
         "{rustc_path}",
         "--edition", "2021",
         "--crate-type", "lib",
         "--crate-name", ctx.attrs.crate_name,
         ctx.attrs.src,
-        "-o", out.as_output(),
+        cmd_args(["--emit=metadata=", out_rmeta.as_output()], delimiter = ""),
+        "-Zalways-encode-mir",
     ])
     if ctx.attrs.extra_srcs:
-        cmd.add(cmd_args(hidden = ctx.attrs.extra_srcs))
-    trans = []
-    for d in ctx.attrs.deps:
-        info = d[RustLibInfo]
-        cmd.add(["--extern", cmd_args([info.crate_name, "=", info.rlib], delimiter = "")])
-        trans.extend(info.transitive_rlibs)
-    trans = _unique_artifacts(trans)
-    for r in trans:
-        cmd.add(["-L", cmd_args(["dependency=", r], delimiter = "", parent = 1)])
-    ctx.actions.run(cmd, category = "rustc_lib", identifier = ctx.attrs.crate_name)
+        cmd_meta.add(cmd_args(hidden = ctx.attrs.extra_srcs))
+    for fl in direct_meta_flags:
+        cmd_meta.add(fl)
+    for m in trans_rmetas:
+        cmd_meta.add(["-L", cmd_args(["dependency=", m], delimiter = "", parent = 1)])
+    ctx.actions.run(
+        cmd_meta,
+        category = "rustc_meta",
+        identifier = ctx.attrs.crate_name,
+        env = {{"RUSTC_BOOTSTRAP": "1"}},
+    )
+
+    # Stage 2: Pipelined .rlib codegen consuming ONLY upstream .rmeta files (overlaps with downstream!)
+    cmd_rlib = cmd_args([
+        "{sh_bin}",
+        "-c",
+        {json.dumps(rlib_wrap_sh)},
+        "--",
+        out_rmeta,
+        out_rlib.as_output(),
+        ctx.attrs.crate_name,
+        ctx.attrs.src,
+    ])
+    if ctx.attrs.extra_srcs:
+        cmd_rlib.add(cmd_args(hidden = ctx.attrs.extra_srcs))
+    for fl in direct_meta_flags:
+        cmd_rlib.add(fl)
+    for m in trans_rmetas:
+        cmd_rlib.add(["-L", cmd_args(["dependency=", m], delimiter = "", parent = 1)])
+    ctx.actions.run(cmd_rlib, category = "rustc_lib", identifier = ctx.attrs.crate_name)
+
     return [
-        DefaultInfo(default_output = out),
+        DefaultInfo(default_output = out_rlib),
         RustLibInfo(
             crate_name = ctx.attrs.crate_name,
-            rlib = out,
-            transitive_rlibs = _unique_artifacts(trans + [out]),
+            rmeta = out_rmeta,
+            rlib = out_rlib,
+            transitive_rmetas = _unique_artifacts(trans_rmetas + [out_rmeta]),
+            transitive_rlibs = _unique_artifacts(trans_rlibs + [out_rlib]),
         ),
     ]
 
@@ -1525,6 +1664,7 @@ def run_suite_chain(
     tools: Dict[str, Optional[str]],
     repeats: int,
     nproc: str,
+    cold_repeats: int = 3,
 ) -> Dict[str, Any]:
     crates = build_chain_spec(24)
     bin_names = ["app_bin"]
@@ -1534,8 +1674,10 @@ def run_suite_chain(
         "leaf_edit",
         "mid_chain_private_edit",
         "root_private_edit",
+        "line_adding_private_edit",
         "root_public_api_cascade",
         "branch_switch_ping_pong",
+        "compile_error_fail_fast",
         "daemon_cold_restart_warm_build",
     ]
     res: Dict[str, Any] = {
@@ -1543,6 +1685,7 @@ def run_suite_chain(
         "description": "Heavy-Codegen 24-Crate Deep Serial Chain (c0 -> c1 -> ... -> c23 -> app_bin = 25 crates)",
         "crate_count": len(crates),
         "repeats": repeats,
+        "cold_repeats": cold_repeats,
         "scenarios": {s: {} for s in scenarios},
         "resources": {},
         "verified_binaries": {},
@@ -1574,22 +1717,36 @@ def run_suite_chain(
             c12_rs.write_text(chain_lib_source(12, 2000, api_version=None))
             app_rs.write_text(chain_bin_source(23, 4200))
 
-        # Helper to run standard 7 scenarios for non-daemon or daemon tools
-        def record_verif(tool_name: str, cold_val: int, leaf_val: int, mid_val: int, root_priv_val: int, pub_val: int, restored_val: int) -> None:
+        # Helper to run standard scenarios for non-daemon or daemon tools
+        def record_verif(
+            tool_name: str,
+            cold_val: int,
+            leaf_val: int,
+            mid_val: int,
+            root_priv_val: int,
+            line_add_val: int,
+            pub_val: int,
+            restored_val: int,
+            fail_fast_e0308: bool = True,
+        ) -> None:
             assert leaf_val != cold_val, f"{tool_name}: leaf_edit did not change stdout"
             assert mid_val != cold_val, f"{tool_name}: mid_chain_private_edit did not change stdout"
             assert root_priv_val != cold_val, f"{tool_name}: root_private_edit did not change stdout"
+            assert line_add_val != cold_val, f"{tool_name}: line_adding_private_edit did not change stdout"
             assert pub_val != cold_val, f"{tool_name}: root_public_api_cascade did not change stdout"
             assert restored_val == cold_val, (
                 f"{tool_name}: branch_switch_ping_pong restore mismatch: got {restored_val}, expected {cold_val}"
             )
+            assert fail_fast_e0308, f"{tool_name}: compile_error_fail_fast did not report E0308"
             res["verified_binaries"][tool_name] = {
                 "cold": cold_val,
                 "leaf_edit": leaf_val,
                 "mid_private_edit": mid_val,
                 "root_private_edit": root_priv_val,
+                "line_adding_private_edit": line_add_val,
                 "root_public_api": pub_val,
                 "branch_a_restored": restored_val,
+                "compile_error_e0308": fail_fast_e0308,
                 "all_verified": True,
             }
 
@@ -1631,9 +1788,25 @@ def run_suite_chain(
                     mantled_rpc(mantled_sock, {"op": "watch_dir", "path": str(wdir)})
                 return p
 
+            def stop_mantled(p: subprocess.Popen) -> None:
+                run_cmd_measured(
+                    [mantle_bin, "daemon", "--socket", str(mantled_sock), "stop"],
+                    ws,
+                    env,
+                    check=False,
+                )
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+                if mantled_sock.exists():
+                    mantled_sock.unlink(missing_ok=True)
+
             mantled_proc = start_mantled()
             try:
-                def m_build() -> Tuple[float, Dict[str, Any]]:
+                def m_build(allow_error: bool = False) -> Tuple[float, Dict[str, Any]]:
                     ms, r = mantled_rpc(
                         mantled_sock,
                         {
@@ -1642,13 +1815,24 @@ def run_suite_chain(
                             "out_dir": str(mantle_out),
                             "full_link": True,
                         },
+                        allow_error=allow_error,
                     )
                     tracker.record_daemon_pid(mantled_proc.pid)
                     return ms, r
 
-                # 1. Cold build
-                cold_ms, cold_resp = m_build()
-                res["scenarios"]["cold_build"]["mantle"] = compute_stats([cold_ms])
+                # 1. Cold build (multi-sample)
+                cold_samples: List[float] = []
+                cold_resp: Dict[str, Any] = {}
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        stop_mantled(mantled_proc)
+                        shutil.rmtree(mantle_out, ignore_errors=True)
+                        shutil.rmtree(mantle_state, ignore_errors=True)
+                        mantle_state.mkdir(parents=True, exist_ok=True)
+                        mantled_proc = start_mantled()
+                    c_ms, cold_resp = m_build()
+                    cold_samples.append(c_ms)
+                res["scenarios"]["cold_build"]["mantle"] = compute_stats(cold_samples)
                 m_bin = extract_mantle_bin(cold_resp, mantle_out, "app_bin")
                 if m_bin is None:
                     raise RuntimeError(f"Mantle did not produce runnable app_bin: {cold_resp}")
@@ -1721,6 +1905,28 @@ def run_suite_chain(
                 reset_baseline()
                 m_build()
 
+                # 5b. Adversarial line-adding private edit (c0: +15 lines + helper above pub fn)
+                la_c = [1]
+                la_val = [cold_val]
+
+                def m_line_adding() -> float:
+                    la_c[0] += 1
+                    c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                    ms, r = m_build()
+                    bp = extract_mantle_bin(r, mantle_out, "app_bin") or m_bin
+                    la_val[0] = verify_app_bin(bp, env)
+                    res["notes"]["mantle_line_adding_cutoff"] = (
+                        f"compiled={r.get('compiled_rmeta')}/{r.get('crate_count')} "
+                        f"skipped={r.get('skipped_downstream_via_early_cutoff')}"
+                    )
+                    return ms
+
+                res["scenarios"]["line_adding_private_edit"]["mantle"] = measure_repeats(
+                    m_line_adding, repeats
+                )
+                reset_baseline()
+                m_build()
+
                 # 6. Root public API cascade (c0)
                 pub_c = [1]
                 pub_val = [cold_val]
@@ -1761,7 +1967,36 @@ def run_suite_chain(
                     return ms
 
                 res["scenarios"]["branch_switch_ping_pong"]["mantle"] = measure_repeats(m_ping_pong, repeats)
-                record_verif("mantle", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+                # 7b. Compile error fail-fast (E0308 in c12)
+                err_c = [0]
+                err_ok = [True]
+
+                def m_fail_fast() -> float:
+                    err_c[0] += 1
+                    c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                    ms, r = m_build(allow_error=True)
+                    msg = json.dumps(r)
+                    if r.get("status") != "error" or "E0308" not in msg:
+                        err_ok[0] = False
+                        raise RuntimeError(f"mantle compile_error_fail_fast did not report E0308: {msg[:500]}")
+                    return ms
+
+                res["scenarios"]["compile_error_fail_fast"]["mantle"] = measure_repeats(m_fail_fast, repeats)
+                reset_baseline()
+                m_build()
+
+                record_verif(
+                    "mantle",
+                    cold_val,
+                    leaf_val[0],
+                    mid_val[0],
+                    root_val[0],
+                    la_val[0],
+                    pub_val[0],
+                    restored_val[0],
+                    err_ok[0],
+                )
 
                 # 8. Daemon cold restart warm build (stop daemon, measure cold restart + first warm no-op build)
                 def m_daemon_restart() -> float:
@@ -1819,11 +2054,20 @@ def run_suite_chain(
             cenv["CARGO_TARGET_DIR"] = str(cargo_target)
             cargo_out = cargo_target / "debug" / "app_bin"
 
-            def c_build() -> float:
-                return run_cmd_measured([cargo_bin, "build", "--offline", "-q"], ws, cenv, tracker=tracker).wall_ms
+            def c_build_m(check: bool = True) -> RunMetrics:
+                return run_cmd_measured(
+                    [cargo_bin, "build", "--offline", "-q"], ws, cenv, check=check, tracker=tracker
+                )
 
-            cold_ms = c_build()
-            res["scenarios"]["cold_build"]["cargo"] = compute_stats([cold_ms])
+            def c_build() -> float:
+                return c_build_m(check=True).wall_ms
+
+            cold_samples = []
+            for ci in range(cold_repeats):
+                if ci > 0:
+                    shutil.rmtree(cargo_target, ignore_errors=True)
+                cold_samples.append(c_build())
+            res["scenarios"]["cold_build"]["cargo"] = compute_stats(cold_samples)
             cold_val = verify_app_bin(cargo_out, cenv)
 
             res["scenarios"]["noop_incremental"]["cargo"] = measure_repeats(c_build, repeats)
@@ -1861,6 +2105,16 @@ def run_suite_chain(
             res["scenarios"]["root_private_edit"]["cargo"] = measure_repeats(c_root_priv, repeats)
             reset_baseline(); c_build()
 
+            la_c = [10]; la_val = [cold_val]
+            def c_line_adding() -> float:
+                la_c[0] += 1
+                c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                ms = c_build()
+                la_val[0] = verify_app_bin(cargo_out, cenv)
+                return ms
+            res["scenarios"]["line_adding_private_edit"]["cargo"] = measure_repeats(c_line_adding, repeats)
+            reset_baseline(); c_build()
+
             pub_c = [10]
             pub_val = [cold_val]
             def c_root_pub() -> float:
@@ -1882,7 +2136,19 @@ def run_suite_chain(
                 restored_val[0] = verify_app_bin(cargo_out, cenv)
                 return ms
             res["scenarios"]["branch_switch_ping_pong"]["cargo"] = measure_repeats(c_ping_pong, repeats)
-            record_verif("cargo", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+            err_c = [10]
+            def c_fail_fast() -> float:
+                err_c[0] += 1
+                c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                m = c_build_m(check=False)
+                if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                    raise RuntimeError(f"cargo compile_error_fail_fast missing E0308 (rc={m.returncode}): {m.stderr[-400:]}")
+                return m.wall_ms
+            res["scenarios"]["compile_error_fail_fast"]["cargo"] = measure_repeats(c_fail_fast, repeats)
+            reset_baseline(); c_build()
+
+            record_verif("cargo", cold_val, leaf_val[0], mid_val[0], root_val[0], la_val[0], pub_val[0], restored_val[0], True)
             res["resources"]["cargo"] = tracker.to_dict()
             reset_baseline()
 
@@ -1893,13 +2159,21 @@ def run_suite_chain(
         if ninja_bin:
             print("[gauntlet:chain] Benchmarking Ninja...", file=sys.stderr)
             tracker = ToolResourceStats()
-            ninja_out = ws / "_ninja_out" / "app_bin"
+            ninja_dir = ws / "_ninja_out"
+            ninja_out = ninja_dir / "app_bin"
+
+            def n_build_m(check: bool = True) -> RunMetrics:
+                return run_cmd_measured([ninja_bin, "-j", nproc], ws, env, check=check, tracker=tracker)
 
             def n_build() -> float:
-                return run_cmd_measured([ninja_bin, "-j", nproc], ws, env, tracker=tracker).wall_ms
+                return n_build_m(check=True).wall_ms
 
-            cold_ms = n_build()
-            res["scenarios"]["cold_build"]["ninja"] = compute_stats([cold_ms])
+            cold_samples = []
+            for ci in range(cold_repeats):
+                if ci > 0:
+                    shutil.rmtree(ninja_dir, ignore_errors=True)
+                cold_samples.append(n_build())
+            res["scenarios"]["cold_build"]["ninja"] = compute_stats(cold_samples)
             cold_val = verify_app_bin(ninja_out, env)
 
             res["scenarios"]["noop_incremental"]["ninja"] = measure_repeats(n_build, repeats)
@@ -1934,6 +2208,16 @@ def run_suite_chain(
             res["scenarios"]["root_private_edit"]["ninja"] = measure_repeats(n_root_priv, repeats)
             reset_baseline(); n_build()
 
+            la_c = [20]; la_val = [cold_val]
+            def n_line_adding() -> float:
+                la_c[0] += 1
+                c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                ms = n_build()
+                la_val[0] = verify_app_bin(ninja_out, env)
+                return ms
+            res["scenarios"]["line_adding_private_edit"]["ninja"] = measure_repeats(n_line_adding, repeats)
+            reset_baseline(); n_build()
+
             pub_c = [20]; pub_val = [cold_val]
             def n_root_pub() -> float:
                 pub_c[0] += 1
@@ -1954,7 +2238,19 @@ def run_suite_chain(
                 restored_val[0] = verify_app_bin(ninja_out, env)
                 return ms
             res["scenarios"]["branch_switch_ping_pong"]["ninja"] = measure_repeats(n_ping_pong, repeats)
-            record_verif("ninja", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+            err_c = [20]
+            def n_fail_fast() -> float:
+                err_c[0] += 1
+                c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                m = n_build_m(check=False)
+                if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                    raise RuntimeError(f"ninja compile_error_fail_fast missing E0308 (rc={m.returncode}): {(m.stderr + m.stdout)[-400:]}")
+                return m.wall_ms
+            res["scenarios"]["compile_error_fail_fast"]["ninja"] = measure_repeats(n_fail_fast, repeats)
+            reset_baseline(); n_build()
+
+            record_verif("ninja", cold_val, leaf_val[0], mid_val[0], root_val[0], la_val[0], pub_val[0], restored_val[0], True)
             res["resources"]["ninja"] = tracker.to_dict()
             reset_baseline()
 
@@ -1965,13 +2261,21 @@ def run_suite_chain(
         if make_bin:
             print("[gauntlet:chain] Benchmarking GNU Make...", file=sys.stderr)
             tracker = ToolResourceStats()
-            make_out = ws / "_make_out" / "app_bin"
+            make_dir = ws / "_make_out"
+            make_out = make_dir / "app_bin"
+
+            def mk_build_m(check: bool = True) -> RunMetrics:
+                return run_cmd_measured([make_bin, f"-j{nproc}"], ws, env, check=check, tracker=tracker)
 
             def mk_build() -> float:
-                return run_cmd_measured([make_bin, f"-j{nproc}"], ws, env, tracker=tracker).wall_ms
+                return mk_build_m(check=True).wall_ms
 
-            cold_ms = mk_build()
-            res["scenarios"]["cold_build"]["make"] = compute_stats([cold_ms])
+            cold_samples = []
+            for ci in range(cold_repeats):
+                if ci > 0:
+                    shutil.rmtree(make_dir, ignore_errors=True)
+                cold_samples.append(mk_build())
+            res["scenarios"]["cold_build"]["make"] = compute_stats(cold_samples)
             cold_val = verify_app_bin(make_out, env)
 
             res["scenarios"]["noop_incremental"]["make"] = measure_repeats(mk_build, repeats)
@@ -2006,6 +2310,16 @@ def run_suite_chain(
             res["scenarios"]["root_private_edit"]["make"] = measure_repeats(mk_root_priv, repeats)
             reset_baseline(); mk_build()
 
+            la_c = [30]; la_val = [cold_val]
+            def mk_line_adding() -> float:
+                la_c[0] += 1
+                c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                ms = mk_build()
+                la_val[0] = verify_app_bin(make_out, env)
+                return ms
+            res["scenarios"]["line_adding_private_edit"]["make"] = measure_repeats(mk_line_adding, repeats)
+            reset_baseline(); mk_build()
+
             pub_c = [30]; pub_val = [cold_val]
             def mk_root_pub() -> float:
                 pub_c[0] += 1
@@ -2026,7 +2340,19 @@ def run_suite_chain(
                 restored_val[0] = verify_app_bin(make_out, env)
                 return ms
             res["scenarios"]["branch_switch_ping_pong"]["make"] = measure_repeats(mk_ping_pong, repeats)
-            record_verif("make", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+            err_c = [30]
+            def mk_fail_fast() -> float:
+                err_c[0] += 1
+                c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                m = mk_build_m(check=False)
+                if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                    raise RuntimeError(f"make compile_error_fail_fast missing E0308 (rc={m.returncode}): {(m.stderr + m.stdout)[-400:]}")
+                return m.wall_ms
+            res["scenarios"]["compile_error_fail_fast"]["make"] = measure_repeats(mk_fail_fast, repeats)
+            reset_baseline(); mk_build()
+
+            record_verif("make", cold_val, leaf_val[0], mid_val[0], root_val[0], la_val[0], pub_val[0], restored_val[0], True)
             res["resources"]["make"] = tracker.to_dict()
             reset_baseline()
 
@@ -2050,9 +2376,15 @@ def run_suite_chain(
                     out_p = Path(m.stdout.strip().splitlines()[-1])
                     return m.wall_ms, out_p
 
-                cold_ms, b2_out = b2_build()
+                cold_samples = []
+                b2_out = ws / "app_bin"
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        run_cmd_measured(b2 + ["clean"], ws, env, check=False)
+                    c_ms, b2_out = b2_build()
+                    cold_samples.append(c_ms)
                 tracker.record_daemon_pid(find_buck2_daemon_pid(buck2_bin, buck_iso, ws, env))
-                res["scenarios"]["cold_build"]["buck2"] = compute_stats([cold_ms])
+                res["scenarios"]["cold_build"]["buck2"] = compute_stats(cold_samples)
                 cold_val = verify_app_bin(b2_out, env)
 
                 res["scenarios"]["noop_incremental"]["buck2"] = measure_repeats(
@@ -2090,6 +2422,16 @@ def run_suite_chain(
                 res["scenarios"]["root_private_edit"]["buck2"] = measure_repeats(b2_root_priv, repeats)
                 reset_baseline(); b2_build()
 
+                la_c = [40]; la_val = [cold_val]
+                def b2_line_adding() -> float:
+                    la_c[0] += 1
+                    c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                    ms, bp = b2_build()
+                    la_val[0] = verify_app_bin(bp, env)
+                    return ms
+                res["scenarios"]["line_adding_private_edit"]["buck2"] = measure_repeats(b2_line_adding, repeats)
+                reset_baseline(); b2_build()
+
                 pub_c = [40]; pub_val = [cold_val]
                 def b2_root_pub() -> float:
                     pub_c[0] += 1
@@ -2110,7 +2452,25 @@ def run_suite_chain(
                     restored_val[0] = verify_app_bin(bpa, env)
                     return ms
                 res["scenarios"]["branch_switch_ping_pong"]["buck2"] = measure_repeats(b2_ping_pong, repeats)
-                record_verif("buck2", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+                err_c = [40]
+                def b2_fail_fast() -> float:
+                    err_c[0] += 1
+                    c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                    m = run_cmd_measured(
+                        b2 + ["build", "//crates/app_bin:app_bin"],
+                        ws,
+                        env,
+                        check=False,
+                        tracker=tracker,
+                    )
+                    if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                        raise RuntimeError(f"buck2 compile_error_fail_fast missing E0308 (rc={m.returncode}): {(m.stderr + m.stdout)[-400:]}")
+                    return m.wall_ms
+                res["scenarios"]["compile_error_fail_fast"]["buck2"] = measure_repeats(b2_fail_fast, repeats)
+                reset_baseline(); b2_build()
+
+                record_verif("buck2", cold_val, leaf_val[0], mid_val[0], root_val[0], la_val[0], pub_val[0], restored_val[0], True)
                 tracker.record_daemon_pid(find_buck2_daemon_pid(buck2_bin, buck_iso, ws, env))
 
                 # 8. Daemon cold restart warm build
@@ -2134,22 +2494,37 @@ def run_suite_chain(
             print("[gauntlet:chain] Benchmarking Bazel 7...", file=sys.stderr)
             tracker = ToolResourceStats()
             bazel_out_base = tmp / "bazel_out"
+            bazel_disk_cache = tmp / "bazel_disk_cache"
+            bazel_disk_cache.mkdir(parents=True, exist_ok=True)
             bz = [bazel_bin, f"--output_user_root={bazel_out_base}", "--nohome_rc"]
             bz_query_flags = ["--noenable_bzlmod", "--noshow_progress"]
-            bz_flags = bz_query_flags + [f"--action_env=PATH={env.get('PATH', '')}"]
+            bz_flags = bz_query_flags + [
+                f"--action_env=PATH={env.get('PATH', '')}",
+                f"--disk_cache={bazel_disk_cache}",
+            ]
             bazel_bin_out = ws / "bazel-bin" / "crates" / "app_bin" / "app_bin"
             try:
-                def bz_build() -> float:
+                def bz_build_m(check: bool = True) -> RunMetrics:
                     return run_cmd_measured(
                         bz + ["build"] + bz_flags + ["//crates/app_bin:app_bin"],
                         ws,
                         env,
+                        check=check,
                         tracker=tracker,
-                    ).wall_ms
+                    )
 
-                cold_ms = bz_build()
+                def bz_build() -> float:
+                    return bz_build_m(check=True).wall_ms
+
+                cold_samples = []
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        run_cmd_measured(bz + ["clean"], ws, env, check=False)
+                        shutil.rmtree(bazel_disk_cache, ignore_errors=True)
+                        bazel_disk_cache.mkdir(parents=True, exist_ok=True)
+                    cold_samples.append(bz_build())
                 tracker.record_daemon_pid(find_bazel_daemon_pid(bz, ws, env))
-                res["scenarios"]["cold_build"]["bazel"] = compute_stats([cold_ms])
+                res["scenarios"]["cold_build"]["bazel"] = compute_stats(cold_samples)
                 cold_val = verify_app_bin(bazel_bin_out, env)
 
                 res["scenarios"]["noop_incremental"]["bazel"] = measure_repeats(bz_build, repeats)
@@ -2184,6 +2559,16 @@ def run_suite_chain(
                 res["scenarios"]["root_private_edit"]["bazel"] = measure_repeats(bz_root_priv, repeats)
                 reset_baseline(); bz_build()
 
+                la_c = [50]; la_val = [cold_val]
+                def bz_line_adding() -> float:
+                    la_c[0] += 1
+                    c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                    ms = bz_build()
+                    la_val[0] = verify_app_bin(bazel_bin_out, env)
+                    return ms
+                res["scenarios"]["line_adding_private_edit"]["bazel"] = measure_repeats(bz_line_adding, repeats)
+                reset_baseline(); bz_build()
+
                 pub_c = [50]; pub_val = [cold_val]
                 def bz_root_pub() -> float:
                     pub_c[0] += 1
@@ -2204,7 +2589,19 @@ def run_suite_chain(
                     restored_val[0] = verify_app_bin(bazel_bin_out, env)
                     return ms
                 res["scenarios"]["branch_switch_ping_pong"]["bazel"] = measure_repeats(bz_ping_pong, repeats)
-                record_verif("bazel", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+                err_c = [50]
+                def bz_fail_fast() -> float:
+                    err_c[0] += 1
+                    c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                    m = bz_build_m(check=False)
+                    if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                        raise RuntimeError(f"bazel compile_error_fail_fast missing E0308 (rc={m.returncode}): {(m.stderr + m.stdout)[-400:]}")
+                    return m.wall_ms
+                res["scenarios"]["compile_error_fail_fast"]["bazel"] = measure_repeats(bz_fail_fast, repeats)
+                reset_baseline(); bz_build()
+
+                record_verif("bazel", cold_val, leaf_val[0], mid_val[0], root_val[0], la_val[0], pub_val[0], restored_val[0], True)
                 tracker.record_daemon_pid(find_bazel_daemon_pid(bz, ws, env))
 
                 # 8. Daemon cold restart warm build
@@ -2251,21 +2648,34 @@ def run_suite_chain(
                 nproc,
             ]
             try:
-                def nx_build() -> Tuple[float, Path]:
-                    m = run_cmd_measured(
+                def nx_build_m(check: bool = True) -> RunMetrics:
+                    return run_cmd_measured(
                         nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link", "--print-out-paths"],
                         ws,
                         env,
+                        check=check,
                         tracker=tracker,
                     )
+
+                def nx_build() -> Tuple[float, Path]:
+                    m = nx_build_m(check=True)
                     out_s = m.stdout.strip().splitlines()[-1]
                     bp = resolve_nix_bin(out_s, [nix_local_store], "app_bin")
                     if bp is None:
                         raise RuntimeError(f"Could not resolve nix app_bin from {out_s}")
                     return m.wall_ms, bp
 
-                cold_ms, nx_out = nx_build()
-                res["scenarios"]["cold_build"]["nix"] = compute_stats([cold_ms])
+                cold_samples = []
+                nx_out = ws / "app_bin"
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        safe_rmtree_prep(nix_local_store)
+                        shutil.rmtree(nix_local_store, ignore_errors=True)
+                        shutil.rmtree(nix_local_state, ignore_errors=True)
+                        shutil.rmtree(nix_local_log, ignore_errors=True)
+                    c_ms, nx_out = nx_build()
+                    cold_samples.append(c_ms)
+                res["scenarios"]["cold_build"]["nix"] = compute_stats(cold_samples)
                 cold_val = verify_app_bin(nx_out, env)
 
                 res["scenarios"]["noop_incremental"]["nix"] = measure_repeats(lambda: nx_build()[0], repeats)
@@ -2300,6 +2710,16 @@ def run_suite_chain(
                 res["scenarios"]["root_private_edit"]["nix"] = measure_repeats(nx_root_priv, repeats)
                 reset_baseline(); nx_build()
 
+                la_c = [60]; la_val = [cold_val]
+                def nx_line_adding() -> float:
+                    la_c[0] += 1
+                    c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                    ms, bp = nx_build()
+                    la_val[0] = verify_app_bin(bp, env)
+                    return ms
+                res["scenarios"]["line_adding_private_edit"]["nix"] = measure_repeats(nx_line_adding, repeats)
+                reset_baseline(); nx_build()
+
                 pub_c = [60]; pub_val = [cold_val]
                 def nx_root_pub() -> float:
                     pub_c[0] += 1
@@ -2320,7 +2740,19 @@ def run_suite_chain(
                     restored_val[0] = verify_app_bin(bpa, env)
                     return ms
                 res["scenarios"]["branch_switch_ping_pong"]["nix"] = measure_repeats(nx_ping_pong, repeats)
-                record_verif("nix", cold_val, leaf_val[0], mid_val[0], root_val[0], pub_val[0], restored_val[0])
+
+                err_c = [60]
+                def nx_fail_fast() -> float:
+                    err_c[0] += 1
+                    c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                    m = nx_build_m(check=False)
+                    if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                        raise RuntimeError(f"nix compile_error_fail_fast missing E0308 (rc={m.returncode}): {(m.stderr + m.stdout)[-400:]}")
+                    return m.wall_ms
+                res["scenarios"]["compile_error_fail_fast"]["nix"] = measure_repeats(nx_fail_fast, repeats)
+                reset_baseline(); nx_build()
+
+                record_verif("nix", cold_val, leaf_val[0], mid_val[0], root_val[0], la_val[0], pub_val[0], restored_val[0], True)
                 res["resources"]["nix"] = tracker.to_dict()
             finally:
                 safe_rmtree_prep(nix_local_store)
@@ -2433,6 +2865,18 @@ def run_suite_chain(
                     res["scenarios"]["root_private_edit"][label] = measure_repeats(i_root_priv, repeats)
                     reset_baseline(); ibuild()
 
+                    la_c = [70]
+                    la_val: List[Optional[int]] = [None]
+                    def i_line_adding() -> float:
+                        la_c[0] += 1
+                        c0_rs.write_text(chain_lib_source_line_adding(0, 1200 + la_c[0], la_c[0]))
+                        m, bp = ibuild()
+                        if bp:
+                            la_val[0] = verify_app_bin(bp, env)
+                        return m.wall_ms
+                    res["scenarios"]["line_adding_private_edit"][label] = measure_repeats(i_line_adding, repeats)
+                    reset_baseline(); ibuild()
+
                     pub_c = [70]
                     pub_val: List[Optional[int]] = [None]
                     def i_root_pub() -> float:
@@ -2458,15 +2902,29 @@ def run_suite_chain(
                         return m.wall_ms
                     res["scenarios"]["branch_switch_ping_pong"][label] = measure_repeats(i_ping_pong, repeats)
 
+                    err_c = [70]
+                    def i_fail_fast() -> float:
+                        err_c[0] += 1
+                        c12_rs.write_text(chain_lib_source_type_error(12, err_c[0]))
+                        m, _ = ibuild(check=False)
+                        if m.returncode == 0 or "E0308" not in (m.stderr + m.stdout):
+                            raise RuntimeError(f"{label} compile_error_fail_fast missing E0308 (rc={m.returncode})")
+                        return m.wall_ms
+                    res["scenarios"]["compile_error_fail_fast"][label] = measure_repeats(i_fail_fast, repeats)
+                    reset_baseline(); ibuild()
+
                     if cold_val is not None and root_val[0] is not None and pub_val[0] is not None and restored_val[0] is not None:
                         assert root_val[0] != cold_val
+                        assert la_val[0] != cold_val
                         assert pub_val[0] != cold_val
                         assert restored_val[0] == cold_val
                         res["verified_binaries"][label] = {
                             "cold": cold_val,
                             "root_private_edit": root_val[0],
+                            "line_adding_private_edit": la_val[0],
                             "root_public_api": pub_val[0],
                             "branch_a_restored": restored_val[0],
+                            "compile_error_e0308": True,
                             "all_verified": True,
                         }
                     tracker.record_daemon_pid(srv_proc.pid)
@@ -2498,6 +2956,7 @@ def run_suite_scale250(
     tools: Dict[str, Optional[str]],
     repeats: int,
     nproc: str,
+    cold_repeats: int = 3,
 ) -> Dict[str, Any]:
     crates, bin_names = build_scale250_spec()
     scenarios = [
@@ -2516,6 +2975,7 @@ def run_suite_scale250(
         "crate_count": len(crates),
         "binary_count": len(bin_names),
         "repeats": repeats,
+        "cold_repeats": cold_repeats,
         "scenarios": {s: {} for s in scenarios},
         "resources": {},
         "verified_binaries": {},
@@ -2585,27 +3045,46 @@ def run_suite_scale250(
             mantle_state = tmp / "mantle_state"
             mantle_out = tmp / "mantle_out"
             mantle_state.mkdir(exist_ok=True)
-            mantled_proc = subprocess.Popen(
-                [
-                    mantle_bin,
-                    "serve",
-                    "daemon",
-                    "--socket",
-                    str(mantled_sock),
-                    "--state-dir",
-                    str(mantle_state),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-            )
-            try:
+            def start_scale_mantled() -> subprocess.Popen:
+                p = subprocess.Popen(
+                    [
+                        mantle_bin,
+                        "serve",
+                        "daemon",
+                        "--socket",
+                        str(mantled_sock),
+                        "--state-dir",
+                        str(mantle_state),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
                 if not wait_for_unix_socket(mantled_sock, timeout_s=10.0):
                     raise RuntimeError("mantled failed to create socket within 10s")
                 mantled_rpc(mantled_sock, {"op": "ping"})
                 for wdir in (ws / "crates" / "crate_00" / "src", ws / "crates" / "app_0" / "src"):
                     mantled_rpc(mantled_sock, {"op": "watch_dir", "path": str(wdir)})
+                return p
 
+            def stop_scale_mantled(p: subprocess.Popen) -> None:
+                run_cmd_measured(
+                    [mantle_bin, "daemon", "--socket", str(mantled_sock), "stop"],
+                    ws,
+                    env,
+                    check=False,
+                )
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+                if mantled_sock.exists():
+                    mantled_sock.unlink(missing_ok=True)
+
+            mantled_proc = start_scale_mantled()
+            try:
                 def m_build() -> Tuple[float, Dict[str, Any]]:
                     ms, r = mantled_rpc(
                         mantled_sock,
@@ -2628,9 +3107,19 @@ def run_suite_scale250(
                         out[b] = p
                     return out
 
-                # 1. Cold build
-                cold_ms, cold_resp = m_build()
-                res["scenarios"]["cold_build"]["mantle"] = compute_stats([cold_ms])
+                # 1. Cold build (multi-sample)
+                cold_samples: List[float] = []
+                cold_resp: Dict[str, Any] = {}
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        stop_scale_mantled(mantled_proc)
+                        shutil.rmtree(mantle_out, ignore_errors=True)
+                        shutil.rmtree(mantle_state, ignore_errors=True)
+                        mantle_state.mkdir(parents=True, exist_ok=True)
+                        mantled_proc = start_scale_mantled()
+                    c_ms, cold_resp = m_build()
+                    cold_samples.append(c_ms)
+                res["scenarios"]["cold_build"]["mantle"] = compute_stats(cold_samples)
                 cold_vals = verify_all_bins(m_bin_paths(cold_resp), env)
                 res["notes"]["mantle_cold"] = (
                     f"crates={cold_resp.get('crate_count')} compiled_rmeta={cold_resp.get('compiled_rmeta')}"
@@ -2760,8 +3249,12 @@ def run_suite_scale250(
             def c_build() -> float:
                 return run_cmd_measured([cargo_bin, "build", "--offline", "-q"], ws, cenv, tracker=tracker).wall_ms
 
-            cold_ms = c_build()
-            res["scenarios"]["cold_build"]["cargo"] = compute_stats([cold_ms])
+            cold_samples = []
+            for ci in range(cold_repeats):
+                if ci > 0:
+                    shutil.rmtree(cargo_target, ignore_errors=True)
+                cold_samples.append(c_build())
+            res["scenarios"]["cold_build"]["cargo"] = compute_stats(cold_samples)
             cold_vals = verify_all_bins(c_bins, cenv)
 
             res["scenarios"]["noop_incremental"]["cargo"] = measure_repeats(c_build, repeats)
@@ -2830,8 +3323,12 @@ def run_suite_scale250(
             def n_build() -> float:
                 return run_cmd_measured([ninja_bin, "-j", nproc], ws, env, tracker=tracker).wall_ms
 
-            cold_ms = n_build()
-            res["scenarios"]["cold_build"]["ninja"] = compute_stats([cold_ms])
+            cold_samples = []
+            for ci in range(cold_repeats):
+                if ci > 0:
+                    shutil.rmtree(ws / "_ninja_out", ignore_errors=True)
+                cold_samples.append(n_build())
+            res["scenarios"]["cold_build"]["ninja"] = compute_stats(cold_samples)
             cold_vals = verify_all_bins(n_bins, env)
 
             res["scenarios"]["noop_incremental"]["ninja"] = measure_repeats(n_build, repeats)
@@ -2887,8 +3384,12 @@ def run_suite_scale250(
             def mk_build() -> float:
                 return run_cmd_measured([make_bin, f"-j{nproc}"], ws, env, tracker=tracker).wall_ms
 
-            cold_ms = mk_build()
-            res["scenarios"]["cold_build"]["make"] = compute_stats([cold_ms])
+            cold_samples = []
+            for ci in range(cold_repeats):
+                if ci > 0:
+                    shutil.rmtree(ws / "_make_out", ignore_errors=True)
+                cold_samples.append(mk_build())
+            res["scenarios"]["cold_build"]["make"] = compute_stats(cold_samples)
             cold_vals = verify_all_bins(mk_bins, env)
 
             res["scenarios"]["noop_incremental"]["make"] = measure_repeats(mk_build, repeats)
@@ -2965,9 +3466,15 @@ def run_suite_scale250(
                 def b2_build() -> float:
                     return run_cmd_measured(b2 + ["build"] + b2_targets, ws, env, tracker=tracker).wall_ms
 
-                cold_ms, b2_bins = b2_build_with_paths()
+                cold_samples = []
+                b2_bins: Dict[str, Path] = {}
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        run_cmd_measured(b2 + ["clean"], ws, env, check=False)
+                    c_ms, b2_bins = b2_build_with_paths()
+                    cold_samples.append(c_ms)
                 tracker.record_daemon_pid(find_buck2_daemon_pid(buck2_bin, buck_iso, ws, env))
-                res["scenarios"]["cold_build"]["buck2"] = compute_stats([cold_ms])
+                res["scenarios"]["cold_build"]["buck2"] = compute_stats(cold_samples)
                 cold_vals = verify_all_bins(b2_bins, env)
 
                 res["scenarios"]["noop_incremental"]["buck2"] = measure_repeats(b2_build, repeats)
@@ -3032,9 +3539,14 @@ def run_suite_scale250(
             print("[gauntlet:scale250] Benchmarking Bazel 7...", file=sys.stderr)
             tracker = ToolResourceStats()
             bazel_out_base = tmp / "bazel_out"
+            bazel_disk_cache = tmp / "bazel_disk_cache"
+            bazel_disk_cache.mkdir(parents=True, exist_ok=True)
             bz = [bazel_bin, f"--output_user_root={bazel_out_base}", "--nohome_rc"]
             bz_query_flags = ["--noenable_bzlmod", "--noshow_progress"]
-            bz_flags = bz_query_flags + [f"--action_env=PATH={env.get('PATH', '')}"]
+            bz_flags = bz_query_flags + [
+                f"--action_env=PATH={env.get('PATH', '')}",
+                f"--disk_cache={bazel_disk_cache}",
+            ]
             bz_targets = [f"//crates/{b}:{b}" for b in bin_names]
             bz_bins = {b: ws / "bazel-bin" / "crates" / b / b for b in bin_names}
             try:
@@ -3046,9 +3558,15 @@ def run_suite_scale250(
                         tracker=tracker,
                     ).wall_ms
 
-                cold_ms = bz_build()
+                cold_samples = []
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        run_cmd_measured(bz + ["clean"], ws, env, check=False)
+                        shutil.rmtree(bazel_disk_cache, ignore_errors=True)
+                        bazel_disk_cache.mkdir(parents=True, exist_ok=True)
+                    cold_samples.append(bz_build())
                 tracker.record_daemon_pid(find_bazel_daemon_pid(bz, ws, env))
-                res["scenarios"]["cold_build"]["bazel"] = compute_stats([cold_ms])
+                res["scenarios"]["cold_build"]["bazel"] = compute_stats(cold_samples)
                 cold_vals = verify_all_bins(bz_bins, env)
 
                 res["scenarios"]["noop_incremental"]["bazel"] = measure_repeats(bz_build, repeats)
@@ -3162,8 +3680,17 @@ def run_suite_scale250(
                         out_paths[b] = p
                     return m.wall_ms, out_paths
 
-                cold_ms, nx_bins = nx_build()
-                res["scenarios"]["cold_build"]["nix"] = compute_stats([cold_ms])
+                cold_samples = []
+                nx_bins: Dict[str, Path] = {}
+                for ci in range(cold_repeats):
+                    if ci > 0:
+                        safe_rmtree_prep(nix_local_store)
+                        shutil.rmtree(nix_local_store, ignore_errors=True)
+                        shutil.rmtree(nix_local_state, ignore_errors=True)
+                        shutil.rmtree(nix_local_log, ignore_errors=True)
+                    c_ms, nx_bins = nx_build()
+                    cold_samples.append(c_ms)
+                res["scenarios"]["cold_build"]["nix"] = compute_stats(cold_samples)
                 cold_vals = verify_all_bins(nx_bins, env)
 
                 res["scenarios"]["noop_incremental"]["nix"] = measure_repeats(lambda: nx_build()[0], repeats)
@@ -3278,10 +3805,11 @@ def run_suite_scale250(
 # =============================================================================
 
 def render_suite_md(suite: Dict[str, Any]) -> List[str]:
+    cold_rep = suite.get("cold_repeats", 1)
     lines = [
         f"## Suite: `{suite['name']}` — {suite['description']}",
         "",
-        f"- **Crates**: `{suite['crate_count']}` | **Repeats**: `{suite['repeats']}`",
+        f"- **Crates**: `{suite['crate_count']}` | **Repeats**: `{suite['repeats']}` | **Cold Repeats**: `{cold_rep}`",
         "",
     ]
 
@@ -3292,10 +3820,12 @@ def render_suite_md(suite: Dict[str, Any]) -> List[str]:
         "leaf_edit": "3. Leaf Edit (`app_bin/src/main.rs`)",
         "leaf_bin_edit": "5. Leaf Binary Edit (`app_0/src/main.rs`)",
         "mid_chain_private_edit": "4. Mid-Chain Private-Body Edit (`c12` — 11 Downstream Crates Cut Off)",
-        "root_private_edit": "Root Private-Body Edit (Early Cutoff)",
-        "root_public_api_cascade": "6. Root Public-API Cascade (Full 25-Crate Pipelined Rebuild)",
-        "branch_switch_ping_pong": "Branch Switch Ping-Pong (Branch A -> Branch B Public API -> Restore Branch A)",
-        "daemon_cold_restart_warm_build": "8. Daemon Cold Restart -> First Warm No-Op Build",
+        "root_private_edit": "5. Root Private-Body Edit (Early Cutoff)",
+        "line_adding_private_edit": "6. Adversarial Line-Adding Private Edit (`c0`: +15 Lines & Helper Above `pub fn`)",
+        "root_public_api_cascade": "7. Root Public-API Cascade (Full 25-Crate Pipelined Rebuild)",
+        "branch_switch_ping_pong": "8. Branch Switch Ping-Pong (Branch A -> Branch B Public API -> Restore Branch A)",
+        "compile_error_fail_fast": "9. Compile Error Fail-Fast (`E0308` Type Mismatch in `c12`)",
+        "daemon_cold_restart_warm_build": "10. Daemon Cold Restart -> First Warm No-Op Build",
         "rdeps_query": "7. Reverse-Dependency Query (`rdeps`)",
         "cached_test_rerun": "8. Cached Test Re-Run",
     }
@@ -3401,6 +3931,12 @@ def main() -> None:
         default=None,
         help="Override repeat count (default: 5 for chain, 3 for scale250)",
     )
+    parser.add_argument(
+        "--cold-repeats",
+        type=int,
+        default=3,
+        help="Number of cold-build samples per tool (default: 3)",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="Path to write JSON telemetry")
     parser.add_argument("--md-out", type=Path, default=None, help="Path to write Markdown report")
     args = parser.parse_args()
@@ -3413,6 +3949,7 @@ def main() -> None:
             "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "cpus": int(nproc),
             "suite": args.suite,
+            "cold_repeats": args.cold_repeats,
             "tools": collect_tool_versions(tools),
         },
         "suites": {},
@@ -3420,11 +3957,11 @@ def main() -> None:
 
     if args.suite in ("chain", "all"):
         chain_repeats = args.repeats if args.repeats is not None else 5
-        results["suites"]["chain"] = run_suite_chain(tools, chain_repeats, nproc)
+        results["suites"]["chain"] = run_suite_chain(tools, chain_repeats, nproc, args.cold_repeats)
 
     if args.suite in ("scale250", "all"):
         scale_repeats = args.repeats if args.repeats is not None else 3
-        results["suites"]["scale250"] = run_suite_scale250(tools, scale_repeats, nproc)
+        results["suites"]["scale250"] = run_suite_scale250(tools, scale_repeats, nproc, args.cold_repeats)
 
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

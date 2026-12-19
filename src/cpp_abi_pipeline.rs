@@ -1503,4 +1503,88 @@ int main() {
         assert_eq!(back_to_a.abi_digests, branch_a.abi_digests);
         assert_eq!(run_binary_stdout(&app_bin), "cpp20=42:43");
     }
+
+    #[test]
+    fn cpp_header_comment_only_edit_rebuilds_zero_targets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = tmp.path().join("src");
+        let inc_dir = tmp.path().join("include");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&inc_dir).expect("mkdir include");
+
+        let core_hpp = inc_dir.join("core.hpp");
+        fs::write(
+            &core_hpp,
+            "#pragma once\nextern \"C\" int core_value(int x);\n",
+        )
+        .expect("write core.hpp");
+
+        let core_cpp = src_dir.join("core.cpp");
+        let app_cpp = src_dir.join("app.cpp");
+        fs::write(
+            &core_cpp,
+            "#include \"core.hpp\"\nextern \"C\" int core_value(int x) { return x + 7; }\n",
+        )
+        .expect("write core.cpp");
+        fs::write(
+            &app_cpp,
+            "#include \"core.hpp\"\n#include <iostream>\nint main() { std::cout << core_value(35) << \"\\n\"; return 0; }\n",
+        )
+        .expect("write app.cpp");
+
+        let libs = vec![CppSharedLibSpec {
+            name: "core".to_owned(),
+            sources: vec![core_cpp],
+            include_dirs: vec![inc_dir.clone()],
+            dep_libs: vec![],
+            cflags: vec!["-std=c++20".to_owned(), "-O2".to_owned()],
+        }];
+        let bins = vec![CppBinSpec {
+            name: "app_bin".to_owned(),
+            sources: vec![app_cpp],
+            include_dirs: vec![inc_dir],
+            dep_libs: vec!["core".to_owned()],
+            cflags: vec!["-std=c++20".to_owned(), "-O2".to_owned()],
+        }];
+
+        let cold = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &BTreeMap::new())
+            .expect("cold C++20 build");
+        assert_eq!(cold.compiled_libs, 1);
+        assert_eq!(cold.linked_bins, 1);
+        assert_eq!(run_binary_stdout(&cold.binary_outputs["app_bin"]), "42");
+
+        // Edit core.hpp with doc comments, block comments, blank lines, and horizontal whitespace only!
+        fs::write(
+            &core_hpp,
+            r#"#pragma once
+
+/// Computes the core value with an internal offset.
+/* Multi-line docblock
+   explaining core_value(int x) in detail. */
+
+extern "C"    int   core_value(int x);   // trailing inline comment
+"#,
+        )
+        .expect("comment-only edit to core.hpp");
+
+        let comment_only =
+            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &cold.abi_digests)
+                .expect("comment-only header edit build");
+        assert_eq!(comment_only.compiled_libs, 0, "{comment_only:?}");
+        assert_eq!(comment_only.linked_bins, 0, "{comment_only:?}");
+        assert_eq!(comment_only.skipped_unchanged, 2, "{comment_only:?}");
+
+        // Real declaration change in core.hpp MUST invalidate and rebuild!
+        fs::write(
+            &core_hpp,
+            "#pragma once\nextern \"C\" int core_value(int x);\nextern \"C\" int core_other(void);\n",
+        )
+        .expect("real header edit");
+        let real_edit =
+            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &comment_only.abi_digests)
+                .expect("real header edit build");
+        assert_eq!(real_edit.compiled_libs, 1, "{real_edit:?}");
+        assert_eq!(real_edit.linked_bins, 1, "{real_edit:?}");
+    }
 }

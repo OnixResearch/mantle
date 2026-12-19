@@ -27,6 +27,8 @@
 //! compile sees the SVH of the `.rlib` it links against; the planner keeps
 //! `B:link` ordered after `A:link` for that reason.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,14 +38,17 @@ use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::errors::RunError;
 
 /// Domain tag for per-crate early-cutoff input keys.
 pub const RMETA_INPUT_KEY_DOMAIN: &str = "mantle.rmeta-input-key.v1";
+/// Domain tag for span-independent semantic Rust public-API hashes.
+pub const RUST_SEMANTIC_API_DOMAIN: &str = "mantle.rust-semantic-api.v1";
 /// Domain tag for per-crate `.rlib` early-cutoff input keys.
 pub const RLIB_INPUT_KEY_DOMAIN: &str = "mantle.rlib-input-key.v1";
+/// Domain tag for single-pass leaf-lib early-cutoff input keys.
+pub const LEAF_LIB_INPUT_KEY_DOMAIN: &str = "mantle.leaf-lib-input-key.v1";
 /// Domain tag for per-binary link input keys.
 pub const BIN_INPUT_KEY_DOMAIN: &str = "mantle.bin-input-key.v1";
 /// Domain tag for header-set digests.
@@ -367,23 +372,6 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RunError> 
 struct SourceSet {
     /// BLAKE3 over relative paths and contents.
     digest: String,
-    /// SHA-256 of rustc-normalized contents (as embedded in `.rmeta`).
-    sha256: Vec<[u8; 32]>,
-}
-
-fn normalize_source_text(bytes: &[u8]) -> Vec<u8> {
-    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let mut out = Vec::with_capacity(stripped.len());
-    let mut i = 0;
-    while i < stripped.len() {
-        if stripped[i] == b'\r' && stripped.get(i + 1) == Some(&b'\n') {
-            i += 1;
-            continue;
-        }
-        out.push(stripped[i]);
-        i += 1;
-    }
-    out
 }
 
 fn hash_sources(spec: &PipelinedCrateSpec) -> Result<SourceSet, RunError> {
@@ -395,84 +383,785 @@ fn hash_sources(spec: &PipelinedCrateSpec) -> Result<SourceSet, RunError> {
     collect_rs_files(root_dir, &mut files)?;
     files.sort();
     let mut hasher = blake3::Hasher::new();
-    let mut sha256 = Vec::with_capacity(files.len());
     feed(&mut hasher, RMETA_INPUT_KEY_DOMAIN.as_bytes());
     for file in &files {
         let bytes = fs::read(file).map_err(|e| internal(format!("read {}: {e}", file.display())))?;
         let rel = file.strip_prefix(root_dir).unwrap_or(file);
         feed(&mut hasher, rel.to_string_lossy().as_bytes());
         feed(&mut hasher, &bytes);
-        let digest: [u8; 32] = Sha256::digest(normalize_source_text(&bytes)).into();
-        sha256.push(digest);
     }
     Ok(SourceSet {
         digest: blake3_tag(&hasher),
-        sha256,
     })
 }
 
-fn decode_hex16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 || !s.is_ascii() {
+// ---------------------------------------------------------------------------
+// Span-independent semantic Rust public-API hasher
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RustToken {
+    Ident(String),
+    Lifetime(String),
+    Literal(String),
+    Punct(char),
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn try_lex_raw_string(chars: &[char], start: usize, prefix_len: usize) -> Option<(String, usize)> {
+    let mut j = start + prefix_len;
+    let mut hashes = 0usize;
+    while chars.get(j) == Some(&'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if chars.get(j) != Some(&'"') {
         return None;
     }
-    let mut out = [0u8; 16];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
-/// Parses every `hash <32-hex>` pair from `rustc -Zls=root` output.
-fn parse_ls_hashes(text: &str) -> Vec<[u8; 16]> {
-    let mut hashes = Vec::new();
-    let mut tokens = text.split_whitespace();
-    while let Some(token) = tokens.next() {
-        if token == "hash"
-            && let Some(hex) = tokens.next()
-            && let Some(bytes) = decode_hex16(hex)
-        {
-            hashes.push(bytes);
+    j += 1;
+    while j < chars.len() {
+        if chars[j] == '"' {
+            let mut matched = 0usize;
+            while matched < hashes && chars.get(j + 1 + matched) == Some(&'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                let end = j + 1 + hashes;
+                let text: String = chars[start..end].iter().collect();
+                return Some((text, end));
+            }
         }
+        j += 1;
     }
-    hashes
+    let text: String = chars[start..].iter().collect();
+    Some((text, chars.len()))
 }
 
-fn mask_pattern(data: &mut [u8], pattern: &[u8]) {
-    if pattern.is_empty() || data.len() < pattern.len() {
-        return;
+fn lex_quoted_literal(chars: &[char], start: usize, quote_pos: usize, quote: char) -> (String, usize) {
+    let mut j = quote_pos + 1;
+    while j < chars.len() {
+        if chars[j] == '\\' {
+            j = (j + 2).min(chars.len());
+            continue;
+        }
+        if chars[j] == quote {
+            j += 1;
+            break;
+        }
+        j += 1;
     }
-    let mut i = 0;
-    while i + pattern.len() <= data.len() {
-        if &data[i..i + pattern.len()] == pattern {
-            data[i..i + pattern.len()].fill(0);
-            i += pattern.len();
-        } else {
+    let text: String = chars[start..j].iter().collect();
+    (text, j)
+}
+
+fn lex_rust_source(src: &str) -> Vec<RustToken> {
+    let chars: Vec<char> = src.chars().collect();
+    let len = chars.len();
+    let mut tokens = Vec::with_capacity(len / 4);
+    let mut i = 0usize;
+
+    while i < len {
+        let c = chars[i];
+        if c.is_whitespace() {
             i += 1;
+            continue;
+        }
+        // Line comment `//...`
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... /* ... */ ... */`
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw byte / raw c-string literals: `br#"..."#`, `cr#"..."#`
+        if (c == 'b' || c == 'c')
+            && chars.get(i + 1) == Some(&'r')
+            && let Some((lit, next)) = try_lex_raw_string(&chars, i, 2)
+        {
+            tokens.push(RustToken::Literal(lit));
+            i = next;
+            continue;
+        }
+        // Raw string literal `r#"..."#` or raw identifier `r#ident`
+        if c == 'r' {
+            if let Some((lit, next)) = try_lex_raw_string(&chars, i, 1) {
+                tokens.push(RustToken::Literal(lit));
+                i = next;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'#') && chars.get(i + 2).is_some_and(|&ch| is_ident_start(ch)) {
+                let start = i;
+                i += 2;
+                while i < len && is_ident_continue(chars[i]) {
+                    i += 1;
+                }
+                tokens.push(RustToken::Ident(chars[start..i].iter().collect()));
+                continue;
+            }
+        }
+        // Byte string `b"..."`, c-string `c"..."`, byte literal `b'...'`
+        if (c == 'b' || c == 'c') && chars.get(i + 1) == Some(&'"') {
+            let (lit, next) = lex_quoted_literal(&chars, i, i + 1, '"');
+            tokens.push(RustToken::Literal(lit));
+            i = next;
+            continue;
+        }
+        if c == 'b' && chars.get(i + 1) == Some(&'\'') {
+            let (lit, next) = lex_quoted_literal(&chars, i, i + 1, '\'');
+            tokens.push(RustToken::Literal(lit));
+            i = next;
+            continue;
+        }
+        // Normal string literal `"..."`
+        if c == '"' {
+            let (lit, next) = lex_quoted_literal(&chars, i, i, '"');
+            tokens.push(RustToken::Literal(lit));
+            i = next;
+            continue;
+        }
+        // Char literal `'a'` / `'\''` / `'\u{...}'` vs lifetime `'a`
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\\') {
+                let (lit, next) = lex_quoted_literal(&chars, i, i, '\'');
+                tokens.push(RustToken::Literal(lit));
+                i = next;
+                continue;
+            }
+            if chars.get(i + 1).is_some_and(|&ch| ch != '\'' && ch != '\n' && ch != '\r')
+                && chars.get(i + 2) == Some(&'\'')
+            {
+                let text: String = chars[i..i + 3].iter().collect();
+                tokens.push(RustToken::Literal(text));
+                i += 3;
+                continue;
+            }
+            if chars.get(i + 1).is_some_and(|&ch| is_ident_start(ch)) {
+                let start = i;
+                i += 1;
+                while i < len && is_ident_continue(chars[i]) {
+                    i += 1;
+                }
+                tokens.push(RustToken::Lifetime(chars[start..i].iter().collect()));
+                continue;
+            }
+            tokens.push(RustToken::Punct('\''));
+            i += 1;
+            continue;
+        }
+        // Numeric literal
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            tokens.push(RustToken::Literal(chars[start..i].iter().collect()));
+            continue;
+        }
+        // Identifier / keyword
+        if is_ident_start(c) {
+            let start = i;
+            while i < len && is_ident_continue(chars[i]) {
+                i += 1;
+            }
+            tokens.push(RustToken::Ident(chars[start..i].iter().collect()));
+            continue;
+        }
+        tokens.push(RustToken::Punct(c));
+        i += 1;
+    }
+    tokens
+}
+
+fn find_matching_delim(tokens: &[RustToken], open_idx: usize, open: char, close: char) -> usize {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < tokens.len() {
+        match tokens[i] {
+            RustToken::Punct(ch) if ch == open => depth += 1,
+            RustToken::Punct(ch) if ch == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len().saturating_sub(1)
+}
+
+fn is_ident(tok: Option<&RustToken>, name: &str) -> bool {
+    matches!(tok, Some(RustToken::Ident(s)) if s == name)
+}
+
+fn is_punct(tok: Option<&RustToken>, ch: char) -> bool {
+    matches!(tok, Some(RustToken::Punct(c)) if *c == ch)
+}
+
+/// Returns `true` if the `<...>` generic parameter list starting at `open_idx`
+/// declares any type or const parameter (not just lifetimes).
+fn generic_list_has_type_or_const_params(tokens: &[RustToken], open_idx: usize) -> (bool, usize) {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut has_non_lifetime = false;
+    while i < tokens.len() {
+        match &tokens[i] {
+            RustToken::Punct('<') => depth += 1,
+            RustToken::Punct('>') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (has_non_lifetime, i);
+                }
+            }
+            RustToken::Ident(_) if depth == 1 => {
+                has_non_lifetime = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (has_non_lifetime, tokens.len().saturating_sub(1))
+}
+
+fn attr_has_name(tokens: &[RustToken], attrs: &[(usize, usize)], target: &str) -> bool {
+    for &(start, end) in attrs {
+        // `#[ <name> ... ]` or `#[ unsafe ( <name> ... ) ]`
+        if start + 2 <= end && is_ident(tokens.get(start + 2), target) {
+            return true;
+        }
+        if start + 4 <= end
+            && is_ident(tokens.get(start + 2), "unsafe")
+            && is_punct(tokens.get(start + 3), '(')
+            && is_ident(tokens.get(start + 4), target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` for `#[inline]` and `#[inline(always)]`, and `false` for `#[inline(never)]`.
+fn has_inlineable_attr(tokens: &[RustToken], attrs: &[(usize, usize)]) -> bool {
+    for &(start, end) in attrs {
+        if start + 2 <= end && is_ident(tokens.get(start + 2), "inline") {
+            let inner_end = end; // index of `]`
+            if start + 3 == inner_end {
+                // Bare `#[inline]`
+                return true;
+            }
+            if is_punct(tokens.get(start + 3), '(') {
+                if is_ident(tokens.get(start + 4), "never") {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn push_attrs(out: &mut Vec<RustToken>, tokens: &[RustToken], attrs: &[(usize, usize)]) {
+    for &(start, end) in attrs {
+        out.extend_from_slice(&tokens[start..=end]);
+    }
+}
+
+/// Advances past an item ending in `;` (skipping balanced `{}`, `()`, `[]`).
+fn scan_to_semicolon(tokens: &[RustToken], mut i: usize) -> usize {
+    while i < tokens.len() {
+        match tokens[i] {
+            RustToken::Punct(';') => return i,
+            RustToken::Punct('{') => i = find_matching_delim(tokens, i, '{', '}'),
+            RustToken::Punct('(') => i = find_matching_delim(tokens, i, '(', ')'),
+            RustToken::Punct('[') => i = find_matching_delim(tokens, i, '[', ']'),
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len().saturating_sub(1)
+}
+
+/// Advances to the next top-level `{` or `;` (skipping balanced `()`, `[]`).
+fn scan_to_brace_or_semicolon(tokens: &[RustToken], mut i: usize) -> usize {
+    while i < tokens.len() {
+        match tokens[i] {
+            RustToken::Punct('{') | RustToken::Punct(';') => return i,
+            RustToken::Punct('(') => i = find_matching_delim(tokens, i, '(', ')'),
+            RustToken::Punct('[') => i = find_matching_delim(tokens, i, '[', ']'),
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len().saturating_sub(1)
+}
+
+fn extract_semantic_items(
+    tokens: &[RustToken],
+    in_trait_impl: bool,
+    enclosing_is_generic: bool,
+    out: &mut Vec<RustToken>,
+) {
+    let len = tokens.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Inner attribute `#![...]` always affects crate/module semantics.
+        if is_punct(tokens.get(i), '#')
+            && is_punct(tokens.get(i + 1), '!')
+            && is_punct(tokens.get(i + 2), '[')
+        {
+            let close = find_matching_delim(tokens, i + 2, '[', ']');
+            out.extend_from_slice(&tokens[i..=close]);
+            i = close + 1;
+            continue;
+        }
+
+        // Skip stray semicolons.
+        if is_punct(tokens.get(i), ';') {
+            i += 1;
+            continue;
+        }
+
+        // Collect leading outer attributes `#[...]`.
+        let mut attrs: Vec<(usize, usize)> = Vec::new();
+        while i + 1 < len && is_punct(tokens.get(i), '#') && is_punct(tokens.get(i + 1), '[') {
+            let close = find_matching_delim(tokens, i + 1, '[', ']');
+            attrs.push((i, close));
+            i = close + 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        let item_start = i;
+
+        // Parse optional visibility: `pub` or `pub(...)`.
+        let mut is_pub = false;
+        if is_ident(tokens.get(i), "pub") {
+            is_pub = true;
+            i += 1;
+            if is_punct(tokens.get(i), '(') {
+                i = find_matching_delim(tokens, i, '(', ')') + 1;
+            }
+        }
+
+        // Parse optional item qualifiers: `default`, `const`, `async`, `unsafe`, `auto`, `extern ["ABI"]`.
+        let mut is_const = false;
+        let mut is_async = false;
+        let mut saw_extern = false;
+        loop {
+            if is_ident(tokens.get(i), "const") {
+                // Distinguish `const fn` from `const NAME: T = ...;`
+                if is_ident(tokens.get(i + 1), "fn")
+                    || is_ident(tokens.get(i + 1), "unsafe")
+                    || is_ident(tokens.get(i + 1), "extern")
+                {
+                    is_const = true;
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if is_ident(tokens.get(i), "async") && is_ident(tokens.get(i + 1), "fn") {
+                is_async = true;
+                i += 1;
+                continue;
+            }
+            if is_ident(tokens.get(i), "unsafe") || is_ident(tokens.get(i), "default") || is_ident(tokens.get(i), "auto")
+            {
+                i += 1;
+                continue;
+            }
+            if is_ident(tokens.get(i), "extern") {
+                saw_extern = true;
+                i += 1;
+                if matches!(tokens.get(i), Some(RustToken::Literal(_))) {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+
+        let exported_sym = attr_has_name(tokens, &attrs, "no_mangle")
+            || attr_has_name(tokens, &attrs, "export_name");
+        let macro_export = attr_has_name(tokens, &attrs, "macro_export");
+        let inlineable = has_inlineable_attr(tokens, &attrs);
+
+        // `extern crate foo;` or `extern "C" { ... }`
+        if saw_extern && is_ident(tokens.get(i), "crate") {
+            let end = scan_to_semicolon(tokens, i);
+            if is_pub {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+        if saw_extern && is_punct(tokens.get(i), '{') {
+            let close = find_matching_delim(tokens, i, '{', '}');
+            let mut inner_out = Vec::new();
+            extract_semantic_items(&tokens[i + 1..close], false, false, &mut inner_out);
+            if is_pub || !inner_out.is_empty() {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..i]);
+                out.push(RustToken::Punct('{'));
+                out.extend(inner_out);
+                out.push(RustToken::Punct('}'));
+            }
+            i = close + 1;
+            continue;
+        }
+
+        // Dispatch on item keyword.
+        if is_ident(tokens.get(i), "fn") {
+            let sig_end = scan_to_brace_or_semicolon(tokens, i + 1);
+            // Detect generic parameters `<T>` / `<const N: usize>` or `impl Trait` in arg list.
+            let mut fn_is_generic = false;
+            let mut scan = i + 2;
+            if is_punct(tokens.get(scan), '<') {
+                let (has_gen, close_ang) = generic_list_has_type_or_const_params(tokens, scan);
+                fn_is_generic |= has_gen;
+                scan = close_ang + 1;
+            }
+            if is_punct(tokens.get(scan), '(') {
+                let close_paren = find_matching_delim(tokens, scan, '(', ')');
+                if tokens[scan..=close_paren].iter().any(|t| matches!(t, RustToken::Ident(s) if s == "impl")) {
+                    fn_is_generic = true;
+                }
+            }
+
+            let keep = is_pub || exported_sym || in_trait_impl;
+            if is_punct(tokens.get(sig_end), '{') {
+                let body_close = find_matching_delim(tokens, sig_end, '{', '}');
+                if keep {
+                    push_attrs(out, tokens, &attrs);
+                    let hash_body = is_const || is_async || fn_is_generic || enclosing_is_generic || inlineable;
+                    if hash_body {
+                        out.extend_from_slice(&tokens[item_start..=body_close]);
+                    } else {
+                        out.extend_from_slice(&tokens[item_start..sig_end]);
+                        out.push(RustToken::Punct(';'));
+                    }
+                }
+                i = body_close + 1;
+            } else {
+                if keep {
+                    push_attrs(out, tokens, &attrs);
+                    out.extend_from_slice(&tokens[item_start..=sig_end]);
+                }
+                i = sig_end + 1;
+            }
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "struct")
+            || is_ident(tokens.get(i), "enum")
+            || is_ident(tokens.get(i), "union")
+        {
+            let delim = scan_to_brace_or_semicolon(tokens, i + 1);
+            let end = if is_punct(tokens.get(delim), '{') {
+                find_matching_delim(tokens, delim, '{', '}')
+            } else {
+                delim
+            };
+            if is_pub {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "trait") {
+            let delim = scan_to_brace_or_semicolon(tokens, i + 1);
+            let end = if is_punct(tokens.get(delim), '{') {
+                find_matching_delim(tokens, delim, '{', '}')
+            } else {
+                delim
+            };
+            if is_pub {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "type") {
+            let end = scan_to_semicolon(tokens, i + 1);
+            if is_pub || in_trait_impl {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "const") || is_ident(tokens.get(i), "static") {
+            let end = scan_to_semicolon(tokens, i + 1);
+            if is_pub || exported_sym || in_trait_impl {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "use") {
+            let end = scan_to_semicolon(tokens, i + 1);
+            if is_pub {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "mod") {
+            let delim = scan_to_brace_or_semicolon(tokens, i + 1);
+            if is_punct(tokens.get(delim), '{') {
+                let close = find_matching_delim(tokens, delim, '{', '}');
+                let mut inner_out = Vec::new();
+                extract_semantic_items(&tokens[delim + 1..close], false, false, &mut inner_out);
+                if is_pub {
+                    push_attrs(out, tokens, &attrs);
+                    out.extend_from_slice(&tokens[item_start..delim]);
+                    out.push(RustToken::Punct('{'));
+                    out.extend(inner_out);
+                    out.push(RustToken::Punct('}'));
+                } else if !inner_out.is_empty() {
+                    // Private inline module containing trait impls, `#[macro_export]`, or re-exportable `pub` items.
+                    out.extend_from_slice(&tokens[i..delim]);
+                    out.push(RustToken::Punct('{'));
+                    out.extend(inner_out);
+                    out.push(RustToken::Punct('}'));
+                }
+                i = close + 1;
+            } else {
+                if is_pub {
+                    push_attrs(out, tokens, &attrs);
+                    out.extend_from_slice(&tokens[item_start..=delim]);
+                }
+                i = delim + 1;
+            }
+            continue;
+        }
+
+        if is_ident(tokens.get(i), "impl") {
+            let brace = scan_to_brace_or_semicolon(tokens, i + 1);
+            if !is_punct(tokens.get(brace), '{') {
+                i = brace + 1;
+                continue;
+            }
+            let close = find_matching_delim(tokens, brace, '{', '}');
+            let mut impl_is_generic = false;
+            let mut scan = i + 1;
+            if is_punct(tokens.get(scan), '<') {
+                let (has_gen, close_ang) = generic_list_has_type_or_const_params(tokens, scan);
+                impl_is_generic = has_gen;
+                scan = close_ang + 1;
+            }
+            // Detect trait impl (`impl ... Trait for Type`) at top level of header.
+            let mut is_trait_impl = false;
+            let mut angle_depth = 0usize;
+            while scan < brace {
+                match &tokens[scan] {
+                    RustToken::Punct('<') => angle_depth += 1,
+                    RustToken::Punct('>') => angle_depth = angle_depth.saturating_sub(1),
+                    RustToken::Punct('(') => scan = find_matching_delim(tokens, scan, '(', ')'),
+                    RustToken::Punct('[') => scan = find_matching_delim(tokens, scan, '[', ']'),
+                    RustToken::Ident(s) if s == "for" && angle_depth == 0 => {
+                        is_trait_impl = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                scan += 1;
+            }
+
+            let mut body_out = Vec::new();
+            extract_semantic_items(
+                &tokens[brace + 1..close],
+                is_trait_impl,
+                enclosing_is_generic || impl_is_generic,
+                &mut body_out,
+            );
+            if is_trait_impl || !body_out.is_empty() {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..brace]);
+                out.push(RustToken::Punct('{'));
+                out.extend(body_out);
+                out.push(RustToken::Punct('}'));
+            }
+            i = close + 1;
+            continue;
+        }
+
+        // `macro_rules! name { ... }` or `pub macro name(...) { ... }`
+        if is_ident(tokens.get(i), "macro_rules") && is_punct(tokens.get(i + 1), '!') {
+            let mut j = i + 2;
+            if matches!(tokens.get(j), Some(RustToken::Ident(_))) {
+                j += 1;
+            }
+            let end = match tokens.get(j) {
+                Some(RustToken::Punct('{')) => find_matching_delim(tokens, j, '{', '}'),
+                Some(RustToken::Punct('(')) => {
+                    let c = find_matching_delim(tokens, j, '(', ')');
+                    if is_punct(tokens.get(c + 1), ';') { c + 1 } else { c }
+                }
+                Some(RustToken::Punct('[')) => {
+                    let c = find_matching_delim(tokens, j, '[', ']');
+                    if is_punct(tokens.get(c + 1), ';') { c + 1 } else { c }
+                }
+                _ => scan_to_semicolon(tokens, j),
+            };
+            if is_pub || macro_export {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+        if is_ident(tokens.get(i), "macro") {
+            let delim = scan_to_brace_or_semicolon(tokens, i + 1);
+            let end = if is_punct(tokens.get(delim), '{') {
+                find_matching_delim(tokens, delim, '{', '}')
+            } else {
+                delim
+            };
+            if is_pub {
+                push_attrs(out, tokens, &attrs);
+                out.extend_from_slice(&tokens[item_start..=end]);
+            }
+            i = end + 1;
+            continue;
+        }
+
+        // Fallback: top-level macro invocation (e.g. `foo::bar!(...);` or `foo! { ... }`).
+        // Soundness: macros may expand to public items or trait impls, so hash full tokens.
+        let mut j = i;
+        while j < len {
+            match tokens[j] {
+                RustToken::Punct('{') => {
+                    j = find_matching_delim(tokens, j, '{', '}');
+                    break;
+                }
+                RustToken::Punct('(') => {
+                    j = find_matching_delim(tokens, j, '(', ')');
+                    if is_punct(tokens.get(j + 1), ';') {
+                        j += 1;
+                    }
+                    break;
+                }
+                RustToken::Punct('[') => {
+                    j = find_matching_delim(tokens, j, '[', ']');
+                    if is_punct(tokens.get(j + 1), ';') {
+                        j += 1;
+                    }
+                    break;
+                }
+                RustToken::Punct(';') => break,
+                _ => j += 1,
+            }
+        }
+        let end = j.min(len - 1);
+        push_attrs(out, tokens, &attrs);
+        out.extend_from_slice(&tokens[item_start..=end]);
+        i = end + 1;
+    }
+}
+
+fn feed_rust_tokens(hasher: &mut blake3::Hasher, tokens: &[RustToken]) {
+    hasher.update(&(tokens.len() as u64).to_le_bytes());
+    for tok in tokens {
+        match tok {
+            RustToken::Ident(s) => {
+                hasher.update(b"I");
+                feed(hasher, s.as_bytes());
+            }
+            RustToken::Lifetime(s) => {
+                hasher.update(b"L");
+                feed(hasher, s.as_bytes());
+            }
+            RustToken::Literal(s) => {
+                hasher.update(b"S");
+                feed(hasher, s.as_bytes());
+            }
+            RustToken::Punct(c) => {
+                hasher.update(b"P");
+                let mut buf = [0u8; 4];
+                let s = c.encode_utf8(&mut buf);
+                feed(hasher, s.as_bytes());
+            }
         }
     }
 }
 
-/// Interface digest of an emitted `.rmeta`; see the module docs.
-fn interface_hash(rmeta: &Path, sources: &SourceSet) -> Result<String, RunError> {
-    let mut data = fs::read(rmeta).map_err(|e| internal(format!("read {}: {e}", rmeta.display())))?;
-    let ls = Command::new(rustc_binary()).env("RUSTC_BOOTSTRAP", "1").arg("-Zls=root").arg(rmeta).output();
+/// Computes a span- and line-number-independent BLAKE3 digest of a Rust crate's
+/// downstream-visible semantic public API across all `.rs` files under its root.
+///
+/// Strips all comments and non-semantic whitespace, skips private items and the
+/// bodies of non-generic, non-`const`, non-`async`, non-`#[inline]` `pub fn`s,
+/// while hashing full normalized token bodies for `const fn`/`const`/`static`,
+/// generic functions/impls, `#[inline]`/`#[inline(always)]` functions, `trait`s,
+/// `#[macro_export]` macros, and top-level macro invocations.
+pub fn rust_semantic_api_hash(spec: &PipelinedCrateSpec) -> Result<String, RunError> {
+    let root_file = crate_root_file(spec);
+    let root_dir = root_file
+        .parent()
+        .ok_or_else(|| internal(format!("crate root {} has no parent", root_file.display())))?;
+    let mut files = Vec::new();
+    collect_rs_files(root_dir, &mut files)?;
+    files.sort();
+
     let mut hasher = blake3::Hasher::new();
-    match ls {
-        Ok(out) if out.status.success() => {
-            for svh in parse_ls_hashes(&String::from_utf8_lossy(&out.stdout)) {
-                mask_pattern(&mut data, &svh);
-                let mut svh_le = svh;
-                svh_le.reverse();
-                mask_pattern(&mut data, &svh_le);
-            }
-            for sha in &sources.sha256 {
-                mask_pattern(&mut data, sha);
-            }
-            feed(&mut hasher, b"mantle.rmeta-interface.v1");
-        }
-        _ => feed(&mut hasher, b"mantle.rmeta-raw.v1"),
+    feed(&mut hasher, RUST_SEMANTIC_API_DOMAIN.as_bytes());
+    feed(&mut hasher, spec.crate_name.as_bytes());
+    feed(&mut hasher, spec.crate_type.as_bytes());
+    feed(&mut hasher, spec.edition.as_bytes());
+    for flag in &spec.extra_flags {
+        feed(&mut hasher, flag.as_bytes());
     }
-    feed(&mut hasher, &data);
+
+    for file in &files {
+        let text = fs::read_to_string(file).map_err(|e| internal(format!("read {}: {e}", file.display())))?;
+        let tokens = lex_rust_source(&text);
+        let mut semantic = Vec::new();
+        extract_semantic_items(&tokens, false, false, &mut semantic);
+        if !semantic.is_empty() {
+            let rel = file.strip_prefix(root_dir).unwrap_or(file);
+            feed(&mut hasher, rel.to_string_lossy().as_bytes());
+            feed_rust_tokens(&mut hasher, &semantic);
+        }
+    }
+
     Ok(blake3_tag(&hasher))
 }
 
@@ -727,7 +1416,6 @@ fn execute_one_rmeta_crate(
     let argv = base_argv(spec, out_dir, &format!("--emit=metadata={}", out.display()), false);
     let output = Command::new(&argv[0])
         .env("RUSTC_BOOTSTRAP", "1")
-        .arg("-Zsrc-hash-algorithm=sha256")
         .args(&argv[1..])
         .output()
         .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
@@ -737,7 +1425,7 @@ fn execute_one_rmeta_crate(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let interface = interface_hash(&out, &sources)?;
+    let interface = rust_semantic_api_hash(spec)?;
     let sidecar = RmetaSidecar {
         input_key: key,
         rmeta_raw_blake3: raw_hash(&out)?,
@@ -923,6 +1611,13 @@ struct RlibSidecar {
 }
 
 #[derive(Serialize, Deserialize)]
+struct LeafLibSidecar {
+    input_key: String,
+    interface_blake3: String,
+    rlib_raw_blake3: String,
+}
+
+#[derive(Serialize, Deserialize)]
 struct BinSidecar {
     input_key: String,
     bin_raw_blake3: String,
@@ -932,11 +1627,20 @@ fn rlib_sidecar_path(rlib_dir: &Path, name: &str) -> PathBuf {
     rlib_dir.join(format!("lib{name}.rlib.key.json"))
 }
 
+fn leaf_lib_sidecar_path(rlib_dir: &Path, name: &str) -> PathBuf {
+    rlib_dir.join(format!("lib{name}.leaf.key.json"))
+}
+
 fn bin_sidecar_path(out_dir: &Path, name: &str) -> PathBuf {
     out_dir.join(format!("{name}.bin.key.json"))
 }
 
 fn read_rlib_sidecar(path: &Path) -> Option<RlibSidecar> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_leaf_lib_sidecar(path: &Path) -> Option<LeafLibSidecar> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1006,10 +1710,32 @@ fn compute_bin_input_key(
     blake3_tag(&hasher)
 }
 
+fn compute_leaf_lib_input_key(
+    spec: &PipelinedCrateSpec,
+    sources: &SourceSet,
+    dep_rmeta_raw_hashes: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    feed(&mut hasher, LEAF_LIB_INPUT_KEY_DOMAIN.as_bytes());
+    feed(&mut hasher, spec.crate_name.as_bytes());
+    feed(&mut hasher, spec.edition.as_bytes());
+    feed(&mut hasher, sources.digest.as_bytes());
+    for flag in &spec.extra_flags {
+        feed(&mut hasher, flag.as_bytes());
+    }
+    feed(&mut hasher, b"deps");
+    for (dep, hash) in dep_rmeta_raw_hashes {
+        feed(&mut hasher, dep.as_bytes());
+        feed(&mut hasher, hash.as_bytes());
+    }
+    blake3_tag(&hasher)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum FullActionId {
     Rmeta(usize),
     Rlib(usize),
+    LeafLib(usize),
     Bin(usize),
 }
 
@@ -1027,7 +1753,7 @@ impl ScheduledAction {
     fn new(action: FullActionId, critical_path_depth: &[usize]) -> Self {
         let (priority_tier, depth) = match action {
             FullActionId::Rmeta(i) => (2, critical_path_depth[i]),
-            FullActionId::Rlib(i) => (1, critical_path_depth[i]),
+            FullActionId::Rlib(i) | FullActionId::LeafLib(i) => (1, critical_path_depth[i]),
             FullActionId::Bin(i) => (0, critical_path_depth[i]),
         };
         Self {
@@ -1204,6 +1930,52 @@ fn populate_bin_cas(out_dir: &Path, name: &str, bin_out: &Path, sidecar: &BinSid
     }
 }
 
+fn try_restore_leaf_lib_from_cas(
+    out_dir: &Path,
+    name: &str,
+    key: &str,
+    rlib_out: &Path,
+    side: &Path,
+) -> Option<LeafLibSidecar> {
+    let cas_dir = cas_entry_dir(out_dir, "leaf_lib", key);
+    let cas_sidecar = read_leaf_lib_sidecar(&cas_dir.join("sidecar.json"))?;
+    if cas_sidecar.input_key != key {
+        return None;
+    }
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if !cas_rlib.is_file() {
+        return None;
+    }
+    if raw_hash(&cas_rlib).ok().as_deref() != Some(cas_sidecar.rlib_raw_blake3.as_str()) {
+        return None;
+    }
+    link_or_copy_atomic(&cas_rlib, rlib_out).ok()?;
+    let json = serde_json::to_vec(&cas_sidecar).ok()?;
+    write_atomic(side, &json).ok()?;
+    Some(cas_sidecar)
+}
+
+fn populate_leaf_lib_cas(out_dir: &Path, name: &str, rlib_out: &Path, sidecar: &LeafLibSidecar) {
+    let cas_dir = cas_entry_dir(out_dir, "leaf_lib", &sidecar.input_key);
+    let cas_sidecar_path = cas_dir.join("sidecar.json");
+    if read_leaf_lib_sidecar(&cas_sidecar_path).is_some_and(|existing| {
+        existing.input_key == sidecar.input_key
+            && existing.rlib_raw_blake3 == sidecar.rlib_raw_blake3
+    }) {
+        return;
+    }
+    if fs::create_dir_all(&cas_dir).is_err() {
+        return;
+    }
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if link_or_copy_atomic(rlib_out, &cas_rlib).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_vec(sidecar) {
+        let _ = write_atomic(&cas_sidecar_path, &json);
+    }
+}
+
 enum FullActionOutcome {
     Rmeta {
         name: String,
@@ -1215,6 +1987,13 @@ enum FullActionOutcome {
     },
     Rlib {
         name: String,
+        rlib_raw_blake3: String,
+        compiled: bool,
+        upstream_touched: bool,
+    },
+    LeafLib {
+        name: String,
+        interface: String,
         rlib_raw_blake3: String,
         compiled: bool,
         upstream_touched: bool,
@@ -1320,7 +2099,6 @@ fn execute_full_rmeta_action(
         .current_dir(rmeta_dir)
         .env("RUSTC_BOOTSTRAP", "1")
         .arg("-Zno-codegen")
-        .arg("-Zsrc-hash-algorithm=sha256")
         .args(&argv[1..])
         .output()
         .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
@@ -1333,7 +2111,7 @@ fn execute_full_rmeta_action(
         )));
     }
 
-    let interface = interface_hash(&rmeta_new, &sources)?;
+    let interface = rust_semantic_api_hash(spec)?;
     let preserve_canonical_svh = !upstream_svh_changed
         && prev_rmeta_hashes.get(name) == Some(&interface)
         && rmeta_out.is_file()
@@ -1461,6 +2239,95 @@ fn execute_full_rlib_action(
 
     Ok(FullActionOutcome::Rlib {
         name: spec.crate_name.clone(),
+        rlib_raw_blake3: rlib_raw,
+        compiled: true,
+        upstream_touched,
+    })
+}
+
+/// Single-pass compile for leaf library crates (lib crates with 0 other lib
+/// crates depending on them — only binaries depend on them). Emits `.rlib`
+/// directly in ONE `rustc` invocation without a separate `-Zno-codegen` pass
+/// or `.rlib.stub` archive patching.
+fn execute_full_leaf_lib_action(
+    spec: &PipelinedCrateSpec,
+    out_dir: &Path,
+    rmeta_dir: &Path,
+    rlib_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    dep_rmeta_raw_hashes: &BTreeMap<String, String>,
+    upstream_touched: bool,
+    upstream_svh_changed: bool,
+) -> Result<FullActionOutcome, RunError> {
+    let name = spec.crate_name.as_str();
+    let sources = hash_sources(spec)?;
+    let key = compute_leaf_lib_input_key(spec, &sources, dep_rmeta_raw_hashes);
+
+    let rlib_out = rlib_path(rlib_dir, name);
+    let side = leaf_lib_sidecar_path(rlib_dir, name);
+
+    let reusable = read_leaf_lib_sidecar(&side).filter(|s| {
+        !upstream_svh_changed
+            && s.input_key == key
+            && rlib_out.is_file()
+            && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
+            && prev_rmeta_hashes.get(name) == Some(&s.interface_blake3)
+    });
+
+    if let Some(sidecar) = reusable {
+        return Ok(FullActionOutcome::LeafLib {
+            name: spec.crate_name.clone(),
+            interface: sidecar.interface_blake3,
+            rlib_raw_blake3: sidecar.rlib_raw_blake3,
+            compiled: false,
+            upstream_touched,
+        });
+    }
+
+    if let Some(restored) = try_restore_leaf_lib_from_cas(out_dir, name, &key, &rlib_out, &side) {
+        return Ok(FullActionOutcome::LeafLib {
+            name: spec.crate_name.clone(),
+            interface: restored.interface_blake3,
+            rlib_raw_blake3: restored.rlib_raw_blake3,
+            compiled: false,
+            upstream_touched,
+        });
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rlib_new = rlib_dir.join(format!("tmp-{}-{seq}-lib{name}.rlib", std::process::id()));
+    let argv = base_argv(spec, rmeta_dir, &format!("--emit=link={}", rlib_new.display()), false);
+    let output = Command::new(&argv[0])
+        .current_dir(rlib_dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&rlib_new);
+        return Err(RunError::Build(format!(
+            "rustc --emit=link (leaf rlib) failed for `{name}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    fs::rename(&rlib_new, &rlib_out)
+        .map_err(|e| internal(format!("rename {} -> {}: {e}", rlib_new.display(), rlib_out.display())))?;
+
+    let interface = rust_semantic_api_hash(spec)?;
+    let rlib_raw = raw_hash(&rlib_out)?;
+    let sidecar = LeafLibSidecar {
+        input_key: key,
+        interface_blake3: interface.clone(),
+        rlib_raw_blake3: rlib_raw.clone(),
+    };
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode leaf lib sidecar: {e}")))?;
+    write_atomic(&side, &json)?;
+    populate_leaf_lib_cas(out_dir, name, &rlib_out, &sidecar);
+
+    Ok(FullActionOutcome::LeafLib {
+        name: spec.crate_name.clone(),
+        interface,
         rlib_raw_blake3: rlib_raw,
         compiled: true,
         upstream_touched,
@@ -1604,19 +2471,39 @@ pub fn execute_full_pipelined_rust_build(
     let mut in_degree: BTreeMap<FullActionId, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<FullActionId, Vec<FullActionId>> = BTreeMap::new();
     let mut transitive_lib_deps_by_crate: Vec<BTreeSet<usize>> = Vec::with_capacity(crates.len());
+    // Leaf library crates have 0 other "lib" crates depending on them (only "bin"
+    // crates depend on them), so they compile directly to `.rlib` in a single `rustc` pass.
+    let is_leaf_lib: Vec<bool> = crates
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            spec.crate_type == "lib"
+                && !crate_dependents[i].iter().any(|&child| crates[child].crate_type == "lib")
+        })
+        .collect();
 
     for (i, spec) in crates.iter().enumerate() {
         let trans = collect_transitive_lib_deps(i, crates, &index_by_name);
         transitive_lib_deps_by_crate.push(trans);
         if spec.crate_type == "lib" {
-            let rmeta_id = FullActionId::Rmeta(i);
-            let rlib_id = FullActionId::Rlib(i);
-            in_degree.insert(rmeta_id, spec.deps.len());
-            in_degree.insert(rlib_id, 1);
-            dependents.entry(rmeta_id).or_default().push(rlib_id);
-            for dep in &spec.deps {
-                if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
-                    dependents.entry(FullActionId::Rmeta(dep_idx)).or_default().push(rmeta_id);
+            if is_leaf_lib[i] {
+                let leaf_id = FullActionId::LeafLib(i);
+                in_degree.insert(leaf_id, spec.deps.len());
+                for dep in &spec.deps {
+                    if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
+                        dependents.entry(FullActionId::Rmeta(dep_idx)).or_default().push(leaf_id);
+                    }
+                }
+            } else {
+                let rmeta_id = FullActionId::Rmeta(i);
+                let rlib_id = FullActionId::Rlib(i);
+                in_degree.insert(rmeta_id, spec.deps.len());
+                in_degree.insert(rlib_id, 1);
+                dependents.entry(rmeta_id).or_default().push(rlib_id);
+                for dep in &spec.deps {
+                    if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
+                        dependents.entry(FullActionId::Rmeta(dep_idx)).or_default().push(rmeta_id);
+                    }
                 }
             }
         } else {
@@ -1624,7 +2511,12 @@ pub fn execute_full_pipelined_rust_build(
             let trans_deps = &transitive_lib_deps_by_crate[i];
             in_degree.insert(bin_id, trans_deps.len());
             for &dep_idx in trans_deps {
-                dependents.entry(FullActionId::Rlib(dep_idx)).or_default().push(bin_id);
+                let dep_action = if is_leaf_lib[dep_idx] {
+                    FullActionId::LeafLib(dep_idx)
+                } else {
+                    FullActionId::Rlib(dep_idx)
+                };
+                dependents.entry(dep_action).or_default().push(bin_id);
             }
         }
     }
@@ -1747,6 +2639,21 @@ pub fn execute_full_pipelined_rust_build(
                                 });
                                 (action, dep_hashes, own_hash, upstream_touched, false)
                             }
+                            FullActionId::LeafLib(idx) => {
+                                let spec = &crates[idx];
+                                let dep_hashes: BTreeMap<String, String> = spec
+                                    .deps
+                                    .iter()
+                                    .filter_map(|d| guard.rmeta_raw_hashes.get(d).map(|h| (d.clone(), h.clone())))
+                                    .collect();
+                                let upstream_touched = spec.deps.iter().any(|d| {
+                                    guard.rmeta_upstream_recompiled.contains(d)
+                                        || guard.rlib_upstream_recompiled.contains(d)
+                                });
+                                let upstream_svh_changed =
+                                    spec.deps.iter().any(|d| guard.rmeta_svh_changed.contains(d));
+                                (action, dep_hashes, String::new(), upstream_touched, upstream_svh_changed)
+                            }
                             FullActionId::Bin(idx) => {
                                 let trans_rlibs: BTreeMap<String, String> = trans_ref[idx]
                                     .iter()
@@ -1783,6 +2690,16 @@ pub fn execute_full_pipelined_rust_build(
                             &own_hash,
                             &dep_map,
                             upstream_touched,
+                        ),
+                        FullActionId::LeafLib(idx) => execute_full_leaf_lib_action(
+                            &crates[idx],
+                            out_dir,
+                            rmeta_dir_ref,
+                            rlib_dir_ref,
+                            prev_rmeta_hashes,
+                            &dep_map,
+                            upstream_touched,
+                            upstream_svh_changed,
                         ),
                         FullActionId::Bin(idx) => execute_full_bin_action(
                             &crates[idx],
@@ -1841,6 +2758,27 @@ pub fn execute_full_pipelined_rust_build(
                                         guard.compiled_rlibs += 1;
                                         guard.rlib_upstream_recompiled.insert(name);
                                     } else if upstream_touched {
+                                        guard.skipped_rlib_via_early_cutoff += 1;
+                                        guard.rlib_upstream_recompiled.insert(name);
+                                    } else {
+                                        guard.skipped_unchanged += 1;
+                                    }
+                                }
+                                FullActionOutcome::LeafLib {
+                                    name,
+                                    interface,
+                                    rlib_raw_blake3,
+                                    compiled,
+                                    upstream_touched,
+                                } => {
+                                    guard.rmeta_hashes.insert(name.clone(), interface);
+                                    guard.rlib_raw_hashes.insert(name.clone(), rlib_raw_blake3);
+                                    if compiled {
+                                        guard.compiled_rmeta += 1;
+                                        guard.compiled_rlibs += 1;
+                                        guard.rlib_upstream_recompiled.insert(name);
+                                    } else if upstream_touched {
+                                        guard.skipped_rmeta_via_early_cutoff += 1;
                                         guard.skipped_rlib_via_early_cutoff += 1;
                                         guard.rlib_upstream_recompiled.insert(name);
                                     } else {
@@ -1989,11 +2927,128 @@ pub fn parse_makefile_depfile(contents: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Canonical digest (`blake3:<64-hex>`) over the *contents* of `headers`.
+/// Normalizes C/C++ header bytes by stripping `//` line comments and `/* */`
+/// block comments (respecting `"..."` and `'...'` literals with `\` escapes)
+/// and collapsing horizontal whitespace runs while preserving newlines and `#`
+/// preprocessor lines.
+pub fn normalize_c_header_source(bytes: &[u8]) -> Vec<u8> {
+    let mut stripped = Vec::with_capacity(bytes.len());
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Quoted string or char literal: preserve verbatim including escapes.
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            stripped.push(b);
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                stripped.push(c);
+                i += 1;
+                if c == b'\\' && i < len {
+                    stripped.push(bytes[i]);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Line comment `//...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/*...*/`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            stripped.push(b' ');
+            continue;
+        }
+        if b == b'\r' {
+            if i + 1 < len && bytes[i + 1] == b'\n' {
+                i += 1;
+            } else {
+                stripped.push(b'\n');
+                i += 1;
+            }
+            continue;
+        }
+        stripped.push(b);
+        i += 1;
+    }
+
+    // Collapse horizontal whitespace runs outside string/char literals, trim
+    // leading/trailing spaces on each line, and drop blank lines.
+    let mut out = Vec::with_capacity(stripped.len());
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut j = 0usize;
+    let slen = stripped.len();
+
+    let flush_line = |line_buf: &mut Vec<u8>, out: &mut Vec<u8>| {
+        while line_buf.last() == Some(&b' ') {
+            line_buf.pop();
+        }
+        if !line_buf.is_empty() {
+            out.extend_from_slice(line_buf);
+            out.push(b'\n');
+            line_buf.clear();
+        }
+    };
+
+    while j < slen {
+        let b = stripped[j];
+        if b == b'\n' {
+            flush_line(&mut line_buf, &mut out);
+            j += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            line_buf.push(b);
+            j += 1;
+            while j < slen {
+                let c = stripped[j];
+                line_buf.push(c);
+                j += 1;
+                if c == b'\\' && j < slen {
+                    line_buf.push(stripped[j]);
+                    j += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | 0x0b | 0x0c) {
+            if !line_buf.is_empty() && line_buf.last() != Some(&b' ') {
+                line_buf.push(b' ');
+            }
+            j += 1;
+            continue;
+        }
+        line_buf.push(b);
+        j += 1;
+    }
+    flush_line(&mut line_buf, &mut out);
+    out
+}
+
+/// Canonical digest (`blake3:<64-hex>`) over the comment/whitespace-normalized
+/// contents of `headers`.
 ///
-/// Headers are de-duplicated by canonical path and their content digests are
-/// sorted, so ordering, path spelling and checkout location do not matter:
-/// only a content change in some header changes the digest.
+/// Headers are de-duplicated by canonical path and their normalized content
+/// digests are sorted, so ordering, path spelling, checkout location, and
+/// comment/whitespace-only edits do not change the digest.
 pub fn compute_c_header_digest(headers: &[PathBuf]) -> Result<String, RunError> {
     let mut canonical = BTreeSet::new();
     for header in headers {
@@ -2003,7 +3058,8 @@ pub fn compute_c_header_digest(headers: &[PathBuf]) -> Result<String, RunError> 
     let mut content_digests = Vec::with_capacity(canonical.len());
     for path in &canonical {
         let bytes = fs::read(path).map_err(|e| internal(format!("read {}: {e}", path.display())))?;
-        content_digests.push(*blake3::hash(&bytes).as_bytes());
+        let normalized = normalize_c_header_source(&bytes);
+        content_digests.push(*blake3::hash(&normalized).as_bytes());
     }
     content_digests.sort_unstable();
     let mut hasher = blake3::Hasher::new();
@@ -2399,32 +3455,33 @@ mod tests {
         assert!(out1.status.success());
         assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "res=17");
 
-        // Span/length-shifting edit (`1` -> `101`) changes c0's .rmeta SVH;
-        // c1, c2, c3 must all propagate the new SVH so app links without E0460/E0463.
+        // 1) Span/length-shifting private edit (`1` -> `101`) hits full 3-layer early cutoff
+        //    with span-independent `rust_semantic_api_hash` (only c0 + app rebuild, 0 E0460)!
         write(
             &root.join("c0/lib.rs"),
             "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(101) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
         );
-        let shifted = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
-        assert_eq!(shifted.compiled_rmeta, 4, "{shifted:?}");
-        assert_eq!(shifted.compiled_rlibs, 4, "{shifted:?}");
-        assert_eq!(shifted.linked_bins, 1, "{shifted:?}");
-        let out2 = Command::new(&shifted.binary_outputs["app"]).output().unwrap();
-        assert!(out2.status.success());
-        assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "res=117");
-
-        // Subsequent same-span private edit (`101` -> `102`) hits full 3-layer early cutoff!
-        write(
-            &root.join("c0/lib.rs"),
-            "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(102) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
-        );
-        let cutoff = execute_full_pipelined_rust_build(&crates, &out, &shifted.rmeta_hashes).unwrap();
+        let cutoff = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
         assert_eq!(cutoff.compiled_rmeta, 1, "{cutoff:?}");
         assert_eq!(cutoff.compiled_rlibs, 1, "{cutoff:?}");
         assert_eq!(cutoff.linked_bins, 1, "{cutoff:?}");
         assert_eq!(cutoff.skipped_rmeta_via_early_cutoff, 3, "{cutoff:?}");
         assert_eq!(cutoff.skipped_rlib_via_early_cutoff, 3, "{cutoff:?}");
-        let out3 = Command::new(&cutoff.binary_outputs["app"]).output().unwrap();
+        let out2 = Command::new(&cutoff.binary_outputs["app"]).output().unwrap();
+        assert!(out2.status.success());
+        assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "res=117");
+
+        // 2) Public API edit in c0 changes c0's semantic API hash and SVH;
+        //    c1, c2, c3 must all propagate the new SVH so app links without E0460/E0463.
+        write(
+            &root.join("c0/lib.rs"),
+            "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(102) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\npub fn c0_extra() -> u64 { 0 }\n",
+        );
+        let propagated = execute_full_pipelined_rust_build(&crates, &out, &cutoff.rmeta_hashes).unwrap();
+        assert_eq!(propagated.compiled_rmeta, 4, "{propagated:?}");
+        assert_eq!(propagated.compiled_rlibs, 4, "{propagated:?}");
+        assert_eq!(propagated.linked_bins, 1, "{propagated:?}");
+        let out3 = Command::new(&propagated.binary_outputs["app"]).output().unwrap();
         assert!(out3.status.success());
         assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "res=118");
     }
@@ -2525,5 +3582,206 @@ mod tests {
         let run_b2 = Command::new(&back_to_b.binary_outputs["app_bin"]).output().unwrap();
         assert!(run_b2.status.success(), "{run_b2:?}");
         assert_eq!(String::from_utf8_lossy(&run_b2.stdout).trim(), "branch_b_v2:11");
+    }
+
+    #[test]
+    fn line_and_comment_adding_private_edit_above_pub_fn_hits_early_cutoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out = root.join("out");
+
+        write(
+            &root.join("crate_00/lib.rs"),
+            "pub fn compute(x: u64) -> u64 {\n    x + 1\n}\n",
+        );
+        write(
+            &root.join("mid_1/lib.rs"),
+            "pub fn wrap_1(x: u64) -> u64 { crate_00::compute(x) * 2 }\n",
+        );
+        write(
+            &root.join("mid_2/lib.rs"),
+            "pub fn wrap_2(x: u64) -> u64 { crate_00::compute(x) + 10 }\n",
+        );
+        write(
+            &root.join("app_bin/main.rs"),
+            "fn main() { println!(\"{}:{}\", mid_1::wrap_1(5), mid_2::wrap_2(5)); }\n",
+        );
+
+        let mut app_spec = spec(root, "app_bin", &["mid_1", "mid_2"]);
+        app_spec.crate_type = "bin".to_string();
+        app_spec.src_root = root.join("app_bin/main.rs");
+
+        let crates = vec![
+            spec(root, "crate_00", &[]),
+            spec(root, "mid_1", &["crate_00"]),
+            spec(root, "mid_2", &["crate_00"]),
+            app_spec,
+        ];
+
+        let cold = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        assert_eq!(cold.compiled_rmeta, 3, "{cold:?}");
+        assert_eq!(cold.compiled_rlibs, 3, "{cold:?}");
+        assert_eq!(cold.linked_bins, 1, "{cold:?}");
+        let run1 = Command::new(&cold.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run1.status.success());
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "12:16");
+
+        // Add 20+ lines, nested block comments, line comments, blank lines, and a
+        // brand-new private helper function ABOVE `pub fn compute`!
+        let edited_crate_00 = r#"// Line 1: header comment
+// Line 2: more docs
+/* Outer block comment
+   /* nested block comment */
+   spanning multiple lines
+*/
+
+
+
+
+/// Doc comment on private helper
+#[inline(never)]
+fn brand_new_private_helper(v: u64) -> u64 {
+    let a = v + 10;
+    let b = a + 20;
+    let c = b + 30;
+    let d = c + 40;
+    d
+}
+
+
+
+
+// Another comment right above the public API
+pub fn compute(x: u64) -> u64 {
+    brand_new_private_helper(x)
+}
+"#;
+        write(&root.join("crate_00/lib.rs"), edited_crate_00);
+
+        let inc = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
+        assert_eq!(
+            inc.rmeta_hashes["crate_00"], cold.rmeta_hashes["crate_00"],
+            "adding lines/comments/private helpers above pub fn must preserve semantic API hash"
+        );
+        assert_eq!(inc.compiled_rmeta, 1, "{inc:?}");
+        assert_eq!(inc.compiled_rlibs, 1, "{inc:?}");
+        assert_eq!(inc.linked_bins, 1, "{inc:?}");
+        assert_eq!(inc.skipped_rmeta_via_early_cutoff, 2, "{inc:?}");
+        assert_eq!(inc.skipped_rlib_via_early_cutoff, 2, "{inc:?}");
+
+        let run2 = Command::new(&inc.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run2.status.success(), "re-linked app_bin failed: {run2:?}");
+        // compute(5) = 5 + 100 = 105 -> wrap_1 = 210, wrap_2 = 115
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "210:115");
+    }
+
+    #[test]
+    fn generic_and_inline_pub_fn_body_edit_invalidates_downstream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out = root.join("out");
+
+        write(
+            &root.join("core_lib/lib.rs"),
+            concat!(
+                "pub fn generic_id<T: Copy>(x: T, _fallback: T) -> T { x }\n",
+                "#[inline]\n",
+                "pub fn inline_add(x: u64) -> u64 { x + 1 }\n",
+                "#[inline(always)]\n",
+                "pub fn always_inline_mul(x: u64) -> u64 { x * 2 }\n",
+                "#[inline(never)]\n",
+                "pub fn never_inline_bias(x: u64) -> u64 { x + 5 }\n",
+            ),
+        );
+        write(
+            &root.join("mid_lib/lib.rs"),
+            "pub fn run(x: u64) -> u64 { core_lib::generic_id(x, 0) + core_lib::inline_add(x) + core_lib::always_inline_mul(x) + core_lib::never_inline_bias(x) }\n",
+        );
+        write(
+            &root.join("app_bin/main.rs"),
+            "fn main() { println!(\"{}\", mid_lib::run(10)); }\n",
+        );
+
+        let mut app_spec = spec(root, "app_bin", &["mid_lib"]);
+        app_spec.crate_type = "bin".to_string();
+        app_spec.src_root = root.join("app_bin/main.rs");
+
+        let crates = vec![
+            spec(root, "core_lib", &[]),
+            spec(root, "mid_lib", &["core_lib"]),
+            app_spec,
+        ];
+
+        let cold = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        let run1 = Command::new(&cold.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run1.status.success());
+        // 10 + 11 + 20 + 15 = 56
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "56");
+
+        // 1) Editing `#[inline(never)] pub fn` body MUST still hit early cutoff!
+        write(
+            &root.join("core_lib/lib.rs"),
+            concat!(
+                "pub fn generic_id<T: Copy>(x: T, _fallback: T) -> T { x }\n",
+                "#[inline]\n",
+                "pub fn inline_add(x: u64) -> u64 { x + 1 }\n",
+                "#[inline(always)]\n",
+                "pub fn always_inline_mul(x: u64) -> u64 { x * 2 }\n",
+                "#[inline(never)]\n",
+                "pub fn never_inline_bias(x: u64) -> u64 { x + 50 }\n",
+            ),
+        );
+        let never_inline = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
+        assert_eq!(never_inline.rmeta_hashes["core_lib"], cold.rmeta_hashes["core_lib"]);
+        assert_eq!(never_inline.compiled_rmeta, 1, "{never_inline:?}");
+        assert_eq!(never_inline.skipped_rmeta_via_early_cutoff, 1, "{never_inline:?}");
+        let run2 = Command::new(&never_inline.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run2.status.success());
+        // 10 + 11 + 20 + 60 = 101
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "101");
+
+        // 2) Editing generic `pub fn` body MUST invalidate downstream `mid_lib`!
+        write(
+            &root.join("core_lib/lib.rs"),
+            concat!(
+                "pub fn generic_id<T: Copy>(_x: T, fallback: T) -> T { fallback }\n",
+                "#[inline]\n",
+                "pub fn inline_add(x: u64) -> u64 { x + 1 }\n",
+                "#[inline(always)]\n",
+                "pub fn always_inline_mul(x: u64) -> u64 { x * 2 }\n",
+                "#[inline(never)]\n",
+                "pub fn never_inline_bias(x: u64) -> u64 { x + 50 }\n",
+            ),
+        );
+        let gen_edit = execute_full_pipelined_rust_build(&crates, &out, &never_inline.rmeta_hashes).unwrap();
+        assert_ne!(gen_edit.rmeta_hashes["core_lib"], never_inline.rmeta_hashes["core_lib"]);
+        assert_eq!(gen_edit.compiled_rmeta, 2, "{gen_edit:?}");
+        assert_eq!(gen_edit.compiled_rlibs, 2, "{gen_edit:?}");
+        let run3 = Command::new(&gen_edit.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run3.status.success());
+        // 0 + 11 + 20 + 60 = 91
+        assert_eq!(String::from_utf8_lossy(&run3.stdout).trim(), "91");
+
+        // 3) Editing `#[inline] pub fn` body MUST invalidate downstream `mid_lib`!
+        write(
+            &root.join("core_lib/lib.rs"),
+            concat!(
+                "pub fn generic_id<T: Copy>(_x: T, fallback: T) -> T { fallback }\n",
+                "#[inline]\n",
+                "pub fn inline_add(x: u64) -> u64 { x + 100 }\n",
+                "#[inline(always)]\n",
+                "pub fn always_inline_mul(x: u64) -> u64 { x * 2 }\n",
+                "#[inline(never)]\n",
+                "pub fn never_inline_bias(x: u64) -> u64 { x + 50 }\n",
+            ),
+        );
+        let inline_edit = execute_full_pipelined_rust_build(&crates, &out, &gen_edit.rmeta_hashes).unwrap();
+        assert_ne!(inline_edit.rmeta_hashes["core_lib"], gen_edit.rmeta_hashes["core_lib"]);
+        assert_eq!(inline_edit.compiled_rmeta, 2, "{inline_edit:?}");
+        assert_eq!(inline_edit.compiled_rlibs, 2, "{inline_edit:?}");
+        let run4 = Command::new(&inline_edit.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run4.status.success());
+        // 0 + 110 + 20 + 60 = 190
+        assert_eq!(String::from_utf8_lossy(&run4.stdout).trim(), "190");
     }
 }

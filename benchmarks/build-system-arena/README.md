@@ -78,9 +78,11 @@ Adversarial multi-topology stress suites reporting `p50 / p95 / min / max / stdd
 2. **Massive-Scale 250-Crate 5-Binary Monorepo** (`rust_gauntlet.py --suite scale250`): cold, no-op, `touch`, root private edit (244 crates cut off), leaf binary edit, branch-switch ping-pong, `rdeps` query, and cached test re-run. Results: [`RUST_250_GAUNTLET.md`](./RUST_250_GAUNTLET.md).
 3. **Heavy C++20 STL-Template 20-Target `.so` ABI Gauntlet** (`cpp20_gauntlet.py`, `g++ -std=c++20 -O2` via native `mantle elf cpp-build`): cold, no-op, private `.cpp` edit + new `static` helper (`STT_FUNC` code size change), header comment-only edit, **breaking ABI edit**, and branch-switch ping-pong. Results: [`CPP20_GAUNTLET.md`](./CPP20_GAUNTLET.md).
 4. **Real-World Polyglot, `proc-macro`/`build.rs`, 1,197-Crate `OnixResearch/mantle` Monorepo & SLSA-4 Audit** (`realworld_gauntlet.py`): polyglot C `.so` → 6 Rust FFI crates → binary, `proc-macro` + `build.rs` graph lowering, `mantle ide cargo-graph` vs `cargo metadata --locked` on `OnixResearch/mantle`, bit-for-bit hermetic reproducibility, and Ed25519 `.note.mantle.provenance` verification + 1-byte tamper rejection. Results: [`REALWORLD_GAUNTLET.md`](./REALWORLD_GAUNTLET.md).
+5. **Live Cross-Host Aspen Fleet Iroh QUIC Mesh & 256 MiB Bao Range-Streaming TTFB Gauntlet** (`fleet_mesh_gauntlet.py`): 64 MiB warm-peer pull (`mantle share` → `mantle pull` vs raw HTTP), 256 MiB large-closure Bao 16 KiB range-verified TTFB vs full download+unpack, and live `aspen3 ↔ aspen2` cross-host Iroh QUIC transfer. Results: [`FLEET_MESH_GAUNTLET.md`](./FLEET_MESH_GAUNTLET.md).
 
 ```bash
-mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/rust_gauntlet.py --suite all --repeats 3
+mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/rust_gauntlet.py --suite all --repeats 3 --cold-repeats 3
 mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/cpp20_gauntlet.py --repeats 3
 mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/realworld_gauntlet.py --repeats 5
+python3 benchmarks/build-system-arena/fleet_mesh_gauntlet.py --peer-host aspen2 --closure-mb 256 --repeats 3
 ```

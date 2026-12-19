@@ -2140,6 +2140,16 @@ pub(crate) enum IdeAction {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Build a real Cargo workspace end-to-end (build.rs, proc-macro, crates.io registry, features, and local .cas/)
+    #[command(name = "cargo-build")]
+    CargoBuild {
+        /// Cargo workspace root directory (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Output directory for compiled libraries, executables, and `.cas/`
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -7117,7 +7127,7 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             elf_path: elf_path.clone(),
         },
         ElfAction::Abi { elf_path } => {
-            let surface = crate::elf_abi_cutoff::extract_elf64_abi_surface(elf_path)?;
+            let surface = crate::macho_pe_abi_cutoff::extract_native_abi_surface(elf_path)?;
             if ctx.json {
                 println!(
                     "{}",
@@ -7126,9 +7136,10 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
                 );
             } else {
                 println!(
-                    "elf={} soname={} symbols={} abi_digest={}",
-                    surface.elf_path.display(),
-                    surface.soname.as_deref().unwrap_or("-"),
+                    "format={} file={} soname={} symbols={} abi_digest={}",
+                    surface.format.as_str(),
+                    elf_path.display(),
+                    surface.soname_or_install_name.as_deref().unwrap_or("-"),
                     surface.exported_symbols.len(),
                     surface.abi_digest,
                 );
@@ -7136,7 +7147,7 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             return Ok(());
         }
         ElfAction::AbiDiff { old_elf, new_elf } => {
-            let diff = crate::elf_abi_cutoff::diff_elf64_abi(old_elf, new_elf)?;
+            let diff = crate::macho_pe_abi_cutoff::diff_native_abi(old_elf, new_elf)?;
             if ctx.json {
                 println!(
                     "{}",
@@ -7145,7 +7156,8 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
                 );
             } else {
                 println!(
-                    "abi_identical={} can_skip_downstream_rebuild={} raw_bytes_changed={} added={} removed={} changed={}",
+                    "format={} abi_identical={} can_skip_downstream_rebuild={} raw_bytes_changed={} added={} removed={} changed={}",
+                    diff.format.as_str(),
                     diff.abi_identical,
                     diff.can_skip_downstream_rebuild,
                     diff.raw_bytes_changed,
@@ -7301,6 +7313,35 @@ fn run_ux_ide_command(ctx: &RunContext, action: &IdeAction) -> Result<(), RunErr
                     graph.proc_macros,
                     graph.build_scripts,
                     graph.total_edges,
+                );
+            }
+            Ok(())
+        }
+        IdeAction::CargoBuild { workspace, out_dir } => {
+            let root = match workspace {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            let reg_dirs = crate::cargo_lock_lowering::discover_default_registry_dirs();
+            let report = crate::cargo_full_executor::execute_cargo_lock_workspace_build(&root, out_dir, &reg_dirs)?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|err| RunError::Internal(format!("serializing cargo build report: {err}")))?
+                );
+            } else {
+                println!(
+                    "cargo-build {}: build_scripts={} proc_macros={} external_crates={} workspace_libs={} bins={} cas_hits={} elapsed_ms={}",
+                    root.display(),
+                    report.executed_build_scripts,
+                    report.compiled_proc_macros,
+                    report.compiled_external_crates,
+                    report.compiled_workspace_libs,
+                    report.linked_bins,
+                    report.cas_hits,
+                    report.elapsed_ms,
                 );
             }
             Ok(())

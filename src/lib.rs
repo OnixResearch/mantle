@@ -1834,12 +1834,14 @@ pub use errors::RunError;
 #[cfg(target_os = "linux")]
 pub mod bao_range_fuse;
 pub mod binary_provenance_verify;
+pub mod cargo_full_executor;
 pub mod cargo_lock_lowering;
 pub mod cas_test_runner;
 pub mod cpp_abi_pipeline;
 pub mod debug_sandbox;
 pub mod elf_abi_cutoff;
 pub mod elf_shrinkwrap;
+pub mod macho_pe_abi_cutoff;
 pub mod fleet_action_gossip;
 pub mod graph_query_ide;
 pub mod hybrid_exec;

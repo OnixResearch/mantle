@@ -15,6 +15,28 @@ pub enum BinaryFormat {
     Unknown,
 }
 
+impl BinaryFormat {
+    /// Returns a stable lowercase identifier for this binary format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Elf64 => "elf64",
+            Self::MachO64 => "macho64",
+            Self::MachOUniversal => "macho-universal",
+            Self::Pe64 => "pe64",
+            Self::Wasm => "wasm",
+            Self::Script => "script",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classifies the binary format of a raw byte slice from its leading magic bytes.
+#[must_use]
+pub fn detect_binary_format(bytes: &[u8]) -> BinaryFormat {
+    inspect_binary_header(bytes).format
+}
+
 /// Summary extracted from a binary's header bytes without executing or loading it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BinaryHeaderSummary {
@@ -339,6 +361,30 @@ mod tests {
 
         let unknown = inspect_binary_header(b"plain text file");
         assert_eq!(unknown.format, BinaryFormat::Unknown);
+    }
+
+    #[test]
+    fn detect_binary_format_covers_elf64_macho64_le_be_and_pe64() {
+        assert_eq!(detect_binary_format(&make_elf64(0x003E)), BinaryFormat::Elf64);
+        assert_eq!(
+            detect_binary_format(&make_macho64_le(0x0100_000C)),
+            BinaryFormat::MachO64
+        );
+
+        let mut macho_be = vec![0u8; 32];
+        macho_be[0..4].copy_from_slice(&[0xFE, 0xED, 0xFA, 0xCF]);
+        macho_be[4..8].copy_from_slice(&0x0100_0012u32.to_be_bytes());
+        assert_eq!(detect_binary_format(&macho_be), BinaryFormat::MachO64);
+        assert_eq!(
+            inspect_binary_header(&macho_be).arch_hint.as_deref(),
+            Some("powerpc64")
+        );
+
+        assert_eq!(detect_binary_format(&make_pe64(0x8664)), BinaryFormat::Pe64);
+        assert_eq!(detect_binary_format(b""), BinaryFormat::Unknown);
+        assert_eq!(BinaryFormat::Elf64.as_str(), "elf64");
+        assert_eq!(BinaryFormat::MachO64.as_str(), "macho64");
+        assert_eq!(BinaryFormat::Pe64.as_str(), "pe64");
     }
 
     #[test]
