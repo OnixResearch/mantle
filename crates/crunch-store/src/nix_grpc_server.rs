@@ -20,6 +20,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use async_compression::tokio::bufread::BzDecoder;
 use crunch_nar::CaseHackPolicy;
@@ -66,10 +68,12 @@ pub mod proto {
 
 use proto::AddMultipleChunk;
 use proto::AddMultipleReply;
+use proto::Assigned;
 use proto::BuildDerivationChunk;
 use proto::BuildDerivationDone;
 use proto::BuildDerivationRequest;
 use proto::Chunk;
+use proto::ClientMsgs;
 use proto::FetchNarsRequest;
 use proto::GetBuildLogChunk;
 use proto::GetBuildLogRequest;
@@ -81,11 +85,19 @@ use proto::QueryPathInfosReply;
 use proto::QueryPathInfosRequest;
 use proto::QueryValidPathsReply;
 use proto::QueryValidPathsRequest;
+use proto::SchedCmds;
+use proto::SchedMsg;
+use proto::SchedMsgs;
 use proto::StoreInfoReply;
 use proto::StoreInfoRequest;
+use proto::WorkerMsgs;
 use proto::build_derivation_chunk;
+use proto::client_msg;
 use proto::nix_remote_server::NixRemote;
 use proto::nix_remote_server::NixRemoteServer;
+use proto::sched_msg;
+use proto::scheduler_server::Scheduler;
+use proto::scheduler_server::SchedulerServer;
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WIRE_STRING_BYTES: u64 = 64 * 1024 * 1024;
@@ -292,11 +304,15 @@ impl Drop for NixGrpcServerHandle {
     }
 }
 
-/// `tonic` gRPC service implementing `nix.remote.NixRemote` backed by Mantle's [`StoreHandle`].
+/// `tonic` gRPC service implementing `nix.remote.NixRemote` and `nix.remote.Scheduler`
+/// backed by Mantle's [`StoreHandle`].
+#[derive(Clone)]
 pub struct NixRemoteService {
     store: Arc<StoreHandle>,
     config: NixGrpcServerConfig,
     build_hook: Option<Arc<dyn BuildDerivationHook>>,
+    advertise_addr: String,
+    next_assign_id: Arc<AtomicU64>,
 }
 
 impl NixRemoteService {
@@ -307,6 +323,8 @@ impl NixRemoteService {
             store,
             config,
             build_hook: None,
+            advertise_addr: "127.0.0.1:0".to_string(),
+            next_assign_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -314,6 +332,14 @@ impl NixRemoteService {
     #[must_use]
     pub fn with_build_hook(mut self, hook: Arc<dyn BuildDerivationHook>) -> Self {
         self.build_hook = Some(hook);
+        self
+    }
+
+    /// Set the worker address advertised in `nix.remote.Scheduler/Schedule` `Assigned` replies
+    /// (typically the server's bound `IP:port`, e.g. `"127.0.0.1:50051"`).
+    #[must_use]
+    pub fn with_advertise_addr(mut self, addr: impl Into<String>) -> Self {
+        self.advertise_addr = addr.into();
         self
     }
 
@@ -327,6 +353,14 @@ impl NixRemoteService {
     #[must_use]
     pub fn into_server(self) -> NixRemoteServer<Self> {
         NixRemoteServer::new(self)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+
+    /// Wrap this service in a configured `SchedulerServer` with generous message limits.
+    #[must_use]
+    pub fn into_scheduler_server(self) -> SchedulerServer<Self> {
+        SchedulerServer::new(self)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
     }
@@ -794,7 +828,9 @@ impl NixRemote for NixRemoteService {
                 .await
                 .map_err(|err| Status::internal(format!("persisting PathInfo for {store_path}: {err}")))?;
 
-            if let Some(host_root) = &self.config.host_store_root {
+            if let Some(host_root) = &self.config.host_store_root
+                && dir_is_writable(host_root)
+            {
                 let dest = host_root.join(store_path.to_string());
                 let should_export = repair || fs::symlink_metadata(&dest).is_err();
                 if should_export {
@@ -991,6 +1027,62 @@ impl NixRemote for NixRemoteService {
     }
 }
 
+#[tonic::async_trait]
+impl Scheduler for NixRemoteService {
+    type ScheduleStream = Pin<Box<dyn Stream<Item = Result<SchedMsgs, Status>> + Send + 'static>>;
+    type WorkerSessionStream = Pin<Box<dyn Stream<Item = Result<SchedCmds, Status>> + Send + 'static>>;
+
+    async fn schedule(
+        &self,
+        request: Request<Streaming<ClientMsgs>>,
+    ) -> Result<Response<Self::ScheduleStream>, Status> {
+        let mut incoming = request.into_inner();
+        let advertise_addr = self.advertise_addr.clone();
+        let next_assign_id = Arc::clone(&self.next_assign_id);
+        let (tx, rx) = mpsc::channel::<Result<SchedMsgs, Status>>(32);
+
+        tokio::spawn(async move {
+            while let Some(batch_res) = incoming.next().await {
+                let batch = match batch_res {
+                    Ok(batch) => batch,
+                    Err(_) => break,
+                };
+                let mut out = Vec::with_capacity(batch.msgs.len());
+                for msg in batch.msgs {
+                    match msg.msg {
+                        Some(client_msg::Msg::Want(want)) => {
+                            let assign_id = next_assign_id.fetch_add(1, Ordering::Relaxed);
+                            out.push(SchedMsg {
+                                msg: Some(sched_msg::Msg::Assigned(Assigned {
+                                    drv_path: want.drv_path,
+                                    worker_addr: advertise_addr.clone(),
+                                    assign_id,
+                                    worker_system: want.system,
+                                })),
+                            });
+                        }
+                        Some(client_msg::Msg::Cancel(_)) | None => {}
+                    }
+                }
+                if !out.is_empty() && tx.send(Ok(SchedMsgs { msgs: out })).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn worker_session(
+        &self,
+        _request: Request<Streaming<WorkerMsgs>>,
+    ) -> Result<Response<Self::WorkerSessionStream>, Status> {
+        Err(Status::unimplemented(
+            "WorkerSession is not implemented on standalone Mantle gRPC store",
+        ))
+    }
+}
+
 /// Bind a [`TcpListener`] at `bind_addr` and start a background `nix.remote.NixRemote` gRPC server
 /// backed by `store`.
 pub async fn start_nix_grpc_server(
@@ -1032,7 +1124,7 @@ async fn start_nix_grpc_server_inner(
         .local_addr()
         .map_err(|err| Error::Store(format!("reading bound nix gRPC server address: {err}")))?;
 
-    let mut service = NixRemoteService::new(store, config);
+    let mut service = NixRemoteService::new(store, config).with_advertise_addr(addr.to_string());
     if let Some(hook) = build_hook {
         service = service.with_build_hook(hook);
     }
@@ -1041,7 +1133,8 @@ async fn start_nix_grpc_server_inner(
     let incoming = TcpListenerStream::new(listener);
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(service.into_server())
+            .add_service(service.clone().into_server())
+            .add_service(service.into_scheduler_server())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown_rx.await;
             })
@@ -1671,6 +1764,23 @@ async fn read_build_log_plain(logs_dir: &Path, drv_base: &str) -> Result<Vec<u8>
     }
 
     Err(Status::not_found(format!("no build log found for '{drv_base}'")))
+}
+
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    if !dir.is_dir() {
+        return false;
+    }
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".mantle-write-probe-{}-{seq}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn remove_path_any(path: &Path) -> io::Result<()> {
@@ -2467,6 +2577,87 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(valid.paths.is_empty());
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nix_grpc_scheduler_assigns_wants_with_incrementing_ids() {
+        use proto::Cancel;
+        use proto::ClientMsg;
+        use proto::Want;
+        use proto::scheduler_client::SchedulerClient;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store"), "/nix/store").await;
+        let handle = start_nix_grpc_server(
+            store,
+            NixGrpcServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .unwrap();
+        let expected_addr = handle.addr().to_string();
+
+        let channel = tonic::transport::Endpoint::from_shared(handle.http_url())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut sched = SchedulerClient::new(channel);
+        let (tx, rx) = mpsc::channel::<ClientMsgs>(8);
+        let mut resp = sched.schedule(ReceiverStream::new(rx)).await.unwrap().into_inner();
+
+        tx.send(ClientMsgs {
+            msgs: vec![
+                ClientMsg {
+                    msg: Some(client_msg::Msg::Want(Want {
+                        drv_path: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv".to_string(),
+                        system: "x86_64-linux".to_string(),
+                        ..Want::default()
+                    })),
+                },
+                ClientMsg {
+                    msg: Some(client_msg::Msg::Cancel(Cancel {
+                        drv_path: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-unused.drv".to_string(),
+                    })),
+                },
+                ClientMsg {
+                    msg: Some(client_msg::Msg::Want(Want {
+                        drv_path: "cccccccccccccccccccccccccccccccc-b.drv".to_string(),
+                        system: "x86_64-linux".to_string(),
+                        ..Want::default()
+                    })),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+        let batch = resp.next().await.unwrap().unwrap();
+        assert_eq!(batch.msgs.len(), 2);
+        match &batch.msgs[0].msg {
+            Some(sched_msg::Msg::Assigned(a)) => {
+                assert_eq!(a.drv_path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv");
+                assert_eq!(a.worker_addr, expected_addr);
+                assert_eq!(a.assign_id, 1);
+                assert_eq!(a.worker_system, "x86_64-linux");
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        }
+        match &batch.msgs[1].msg {
+            Some(sched_msg::Msg::Assigned(a)) => {
+                assert_eq!(a.drv_path, "cccccccccccccccccccccccccccccccc-b.drv");
+                assert_eq!(a.worker_addr, expected_addr);
+                assert_eq!(a.assign_id, 2);
+                assert_eq!(a.worker_system, "x86_64-linux");
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        }
+
+        // Closing client stream closes server response stream cleanly.
+        drop(tx);
+        assert!(resp.next().await.is_none());
 
         handle.shutdown().await.unwrap();
     }

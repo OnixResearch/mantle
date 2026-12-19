@@ -27,10 +27,12 @@
 //! compile sees the SVH of the `.rlib` it links against; the planner keeps
 //! `B:link` ordered after `A:link` for that reason.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -40,8 +42,14 @@ use crate::errors::RunError;
 
 /// Domain tag for per-crate early-cutoff input keys.
 pub const RMETA_INPUT_KEY_DOMAIN: &str = "mantle.rmeta-input-key.v1";
+/// Domain tag for per-crate `.rlib` early-cutoff input keys.
+pub const RLIB_INPUT_KEY_DOMAIN: &str = "mantle.rlib-input-key.v1";
+/// Domain tag for per-binary link input keys.
+pub const BIN_INPUT_KEY_DOMAIN: &str = "mantle.bin-input-key.v1";
 /// Domain tag for header-set digests.
 pub const C_HEADER_DIGEST_DOMAIN: &str = "mantle.c-header-digest.v1";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cost units: a full crate compile is 1000; the metadata stage is 300 of it.
 const RMETA_COST_UNITS: u64 = 300;
@@ -106,6 +114,21 @@ pub struct RmetaEarlyCutoffReport {
     /// Names of crates that were recompiled, in execution order.
     pub compiled_crates: Vec<String>,
     /// Interface hash (`blake3:<hex>`) per crate; feed back as `prev_rmeta_hashes`.
+    pub rmeta_hashes: BTreeMap<String, String>,
+    pub elapsed_ms: u64,
+}
+
+/// Result of a full 2-stage concurrent `.rmeta` + `.rlib`/binary pipelined build
+/// with full-binary interface-hash early cutoff.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FullPipelinedBuildReport {
+    pub compiled_rmeta: usize,
+    pub compiled_rlibs: usize,
+    pub linked_bins: usize,
+    pub skipped_rmeta_via_early_cutoff: usize,
+    pub skipped_rlib_via_early_cutoff: usize,
+    pub skipped_unchanged: usize,
+    pub binary_outputs: BTreeMap<String, PathBuf>,
     pub rmeta_hashes: BTreeMap<String, String>,
     pub elapsed_ms: u64,
 }
@@ -475,7 +498,8 @@ fn read_sidecar(path: &Path) -> Option<RmetaSidecar> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| internal(format!("write {}: {e}", tmp.display())))?;
     fs::rename(&tmp, path).map_err(|e| internal(format!("rename {}: {e}", path.display())))
 }
@@ -686,6 +710,900 @@ fn execute_one_rmeta_crate(
     let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode sidecar: {e}")))?;
     write_atomic(&side, &json)?;
     Ok((interface, true, upstream_touched))
+}
+
+// ---------------------------------------------------------------------------
+// Full 2-stage concurrent `.rmeta` + `.rlib` / binary pipelining
+// ---------------------------------------------------------------------------
+
+const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+const AR_HEADER_LEN: usize = 60;
+
+struct ArMember {
+    old_offset: usize,
+    raw_name: [u8; 16],
+    header: [u8; AR_HEADER_LEN],
+    payload: Vec<u8>,
+}
+
+fn ar_member_name(raw_name: &[u8; 16]) -> &str {
+    let trimmed = std::str::from_utf8(raw_name).unwrap_or("").trim_end();
+    if trimmed == "/" || trimmed == "//" || trimmed == "/SYM64/" {
+        trimmed
+    } else {
+        trimmed.strip_suffix('/').unwrap_or(trimmed)
+    }
+}
+
+fn parse_ar_archive(bytes: &[u8]) -> Result<Vec<ArMember>, RunError> {
+    if bytes.len() < AR_MAGIC.len() || &bytes[..AR_MAGIC.len()] != AR_MAGIC {
+        return Err(internal("invalid GNU ar archive magic in .rlib"));
+    }
+    let mut members = Vec::new();
+    let mut pos = AR_MAGIC.len();
+    while pos < bytes.len() {
+        if pos + AR_HEADER_LEN > bytes.len() {
+            return Err(internal("truncated GNU ar member header in .rlib"));
+        }
+        let mut header = [0u8; AR_HEADER_LEN];
+        header.copy_from_slice(&bytes[pos..pos + AR_HEADER_LEN]);
+        if &header[58..60] != b"`\n" {
+            return Err(internal("corrupt GNU ar member header trailer in .rlib"));
+        }
+        let mut raw_name = [0u8; 16];
+        raw_name.copy_from_slice(&header[0..16]);
+        let size_str = std::str::from_utf8(&header[48..58])
+            .map_err(|_| internal("non-UTF8 member size in .rlib"))?
+            .trim();
+        let size: usize = size_str
+            .parse()
+            .map_err(|e| internal(format!("invalid member size `{size_str}` in .rlib: {e}")))?;
+        let payload_start = pos + AR_HEADER_LEN;
+        let payload_end = payload_start
+            .checked_add(size)
+            .ok_or_else(|| internal("member size overflow in .rlib"))?;
+        if payload_end > bytes.len() {
+            return Err(internal("truncated GNU ar member payload in .rlib"));
+        }
+        members.push(ArMember {
+            old_offset: pos,
+            raw_name,
+            header,
+            payload: bytes[payload_start..payload_end].to_vec(),
+        });
+        pos = payload_end + (size % 2);
+    }
+    Ok(members)
+}
+
+fn extract_ar_member(archive_bytes: &[u8], target_name: &str) -> Result<Vec<u8>, RunError> {
+    let members = parse_ar_archive(archive_bytes)?;
+    members
+        .into_iter()
+        .find(|m| ar_member_name(&m.raw_name) == target_name)
+        .map(|m| m.payload)
+        .ok_or_else(|| internal(format!("member `{target_name}` not found in .rlib archive")))
+}
+
+fn replace_ar_member(archive_bytes: &[u8], target_name: &str, new_payload: &[u8]) -> Result<Vec<u8>, RunError> {
+    let mut members = parse_ar_archive(archive_bytes)?;
+    let mut replaced = false;
+    for m in &mut members {
+        if ar_member_name(&m.raw_name) == target_name {
+            let size_field = format!("{:<10}", new_payload.len());
+            if size_field.len() != 10 {
+                return Err(internal("replacement archive member exceeds 10-digit ar size limit"));
+            }
+            m.header[48..58].copy_from_slice(size_field.as_bytes());
+            m.payload = new_payload.to_vec();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        return Err(internal(format!("member `{target_name}` not found in .rlib archive")));
+    }
+
+    // Recompute member header offsets and remap GNU ar symbol-table offsets.
+    let mut old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut cursor = AR_MAGIC.len();
+    for m in &members {
+        old_to_new.insert(m.old_offset, cursor);
+        cursor += AR_HEADER_LEN + m.payload.len() + (m.payload.len() % 2);
+    }
+
+    for m in &mut members {
+        let name = ar_member_name(&m.raw_name);
+        if name == "/" && m.payload.len() >= 4 {
+            let count = u32::from_be_bytes([m.payload[0], m.payload[1], m.payload[2], m.payload[3]]) as usize;
+            let table_end = 4usize.saturating_add(count.saturating_mul(4));
+            if table_end <= m.payload.len() {
+                for idx in 0..count {
+                    let off = 4 + idx * 4;
+                    let old_off = u32::from_be_bytes([
+                        m.payload[off],
+                        m.payload[off + 1],
+                        m.payload[off + 2],
+                        m.payload[off + 3],
+                    ]) as usize;
+                    if let Some(&new_off) = old_to_new.get(&old_off) {
+                        let new_u32 = u32::try_from(new_off)
+                            .map_err(|_| internal("ar symbol table offset exceeded u32::MAX"))?;
+                        m.payload[off..off + 4].copy_from_slice(&new_u32.to_be_bytes());
+                    }
+                }
+            }
+        } else if name == "/SYM64/" && m.payload.len() >= 8 {
+            let count = u64::from_be_bytes([
+                m.payload[0],
+                m.payload[1],
+                m.payload[2],
+                m.payload[3],
+                m.payload[4],
+                m.payload[5],
+                m.payload[6],
+                m.payload[7],
+            ]) as usize;
+            let table_end = 8usize.saturating_add(count.saturating_mul(8));
+            if table_end <= m.payload.len() {
+                for idx in 0..count {
+                    let off = 8 + idx * 8;
+                    let old_off = u64::from_be_bytes([
+                        m.payload[off],
+                        m.payload[off + 1],
+                        m.payload[off + 2],
+                        m.payload[off + 3],
+                        m.payload[off + 4],
+                        m.payload[off + 5],
+                        m.payload[off + 6],
+                        m.payload[off + 7],
+                    ]) as usize;
+                    if let Some(&new_off) = old_to_new.get(&old_off) {
+                        let new_u64 = u64::try_from(new_off)
+                            .map_err(|_| internal("ar sym64 offset exceeded u64::MAX"))?;
+                        m.payload[off..off + 8].copy_from_slice(&new_u64.to_be_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(cursor);
+    out.extend_from_slice(AR_MAGIC);
+    for m in &members {
+        out.extend_from_slice(&m.header);
+        out.extend_from_slice(&m.payload);
+        if m.payload.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Serialize, Deserialize)]
+struct RlibSidecar {
+    input_key: String,
+    rlib_raw_blake3: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BinSidecar {
+    input_key: String,
+    bin_raw_blake3: String,
+}
+
+fn rlib_sidecar_path(rlib_dir: &Path, name: &str) -> PathBuf {
+    rlib_dir.join(format!("lib{name}.rlib.key.json"))
+}
+
+fn bin_sidecar_path(out_dir: &Path, name: &str) -> PathBuf {
+    out_dir.join(format!("{name}.bin.key.json"))
+}
+
+fn read_rlib_sidecar(path: &Path) -> Option<RlibSidecar> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_bin_sidecar(path: &Path) -> Option<BinSidecar> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Refreshes the recorded raw BLAKE3 digest in a binary's sidecar after an
+/// in-place post-link transformation (such as `.note.mantle.provenance` stamping)
+/// so subsequent warm builds recognize the stamped binary as up to date.
+pub(crate) fn refresh_pipelined_binary_sidecar(out_dir: &Path, crate_name: &str) -> Result<(), RunError> {
+    let bin_path = out_dir.join(crate_name);
+    let side_path = bin_sidecar_path(out_dir, crate_name);
+    let Some(mut sidecar) = read_bin_sidecar(&side_path) else {
+        return Ok(());
+    };
+    sidecar.bin_raw_blake3 = raw_hash(&bin_path)?;
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode bin sidecar: {e}")))?;
+    write_atomic(&side_path, &json)
+}
+
+fn compute_rlib_input_key(
+    spec: &PipelinedCrateSpec,
+    sources: &SourceSet,
+    own_interface_hash: &str,
+    stub_raw_hash: &str,
+    dep_rmeta_hashes: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    feed(&mut hasher, RLIB_INPUT_KEY_DOMAIN.as_bytes());
+    feed(&mut hasher, spec.crate_name.as_bytes());
+    feed(&mut hasher, spec.edition.as_bytes());
+    feed(&mut hasher, sources.digest.as_bytes());
+    feed(&mut hasher, own_interface_hash.as_bytes());
+    feed(&mut hasher, stub_raw_hash.as_bytes());
+    for flag in &spec.extra_flags {
+        feed(&mut hasher, flag.as_bytes());
+    }
+    feed(&mut hasher, b"deps");
+    for (dep, hash) in dep_rmeta_hashes {
+        feed(&mut hasher, dep.as_bytes());
+        feed(&mut hasher, hash.as_bytes());
+    }
+    blake3_tag(&hasher)
+}
+
+fn compute_bin_input_key(
+    spec: &PipelinedCrateSpec,
+    sources: &SourceSet,
+    transitive_rlib_hashes: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    feed(&mut hasher, BIN_INPUT_KEY_DOMAIN.as_bytes());
+    feed(&mut hasher, spec.crate_name.as_bytes());
+    feed(&mut hasher, spec.edition.as_bytes());
+    feed(&mut hasher, sources.digest.as_bytes());
+    for flag in &spec.extra_flags {
+        feed(&mut hasher, flag.as_bytes());
+    }
+    feed(&mut hasher, b"transitive_rlibs");
+    for (dep, hash) in transitive_rlib_hashes {
+        feed(&mut hasher, dep.as_bytes());
+        feed(&mut hasher, hash.as_bytes());
+    }
+    blake3_tag(&hasher)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum FullActionId {
+    Rmeta(usize),
+    Rlib(usize),
+    Bin(usize),
+}
+
+enum FullActionOutcome {
+    Rmeta {
+        name: String,
+        interface: String,
+        rmeta_raw_blake3: String,
+        svh_changed: bool,
+        compiled: bool,
+        upstream_touched: bool,
+    },
+    Rlib {
+        name: String,
+        rlib_raw_blake3: String,
+        compiled: bool,
+        upstream_touched: bool,
+    },
+    Bin {
+        name: String,
+        bin_path: PathBuf,
+        linked: bool,
+    },
+}
+
+fn collect_transitive_lib_deps(
+    crate_idx: usize,
+    crates: &[PipelinedCrateSpec],
+    index_by_name: &BTreeMap<&str, usize>,
+) -> BTreeSet<usize> {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<usize> = crates[crate_idx]
+        .deps
+        .iter()
+        .filter_map(|d| index_by_name.get(d.as_str()).copied())
+        .collect();
+    while let Some(idx) = stack.pop() {
+        if visited.insert(idx) {
+            for dep in &crates[idx].deps {
+                if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
+                    stack.push(dep_idx);
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn execute_full_rmeta_action(
+    spec: &PipelinedCrateSpec,
+    rmeta_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    dep_rmeta_raw_hashes: &BTreeMap<String, String>,
+    upstream_touched: bool,
+    upstream_svh_changed: bool,
+) -> Result<FullActionOutcome, RunError> {
+    let name = spec.crate_name.as_str();
+    let sources = hash_sources(spec)?;
+    let dep_ref: BTreeMap<&str, &str> = dep_rmeta_raw_hashes
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let key = compute_input_key(spec, &sources, &dep_ref);
+
+    let rmeta_out = rmeta_path(rmeta_dir, name);
+    let stub_out = rmeta_dir.join(format!("lib{name}.rlib.stub"));
+    let side = sidecar_path(rmeta_dir, name);
+
+    let existing_sidecar = read_sidecar(&side);
+    let reusable = existing_sidecar.as_ref().filter(|s| {
+        !upstream_svh_changed
+            && s.input_key == key
+            && rmeta_out.is_file()
+            && stub_out.is_file()
+            && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
+            && prev_rmeta_hashes.get(name) == Some(&s.rmeta_interface_blake3)
+    });
+
+    if let Some(sidecar) = reusable {
+        return Ok(FullActionOutcome::Rmeta {
+            name: spec.crate_name.clone(),
+            interface: sidecar.rmeta_interface_blake3.clone(),
+            rmeta_raw_blake3: sidecar.rmeta_raw_blake3.clone(),
+            svh_changed: false,
+            compiled: false,
+            upstream_touched,
+        });
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rmeta_new = rmeta_dir.join(format!("tmp-{}-{seq}-lib{name}.rmeta", std::process::id()));
+    let stub_new = rmeta_dir.join(format!("tmp-{}-{seq}-lib{name}.rlib", std::process::id()));
+
+    let emit = format!("--emit=metadata={},link={}", rmeta_new.display(), stub_new.display());
+    let argv = base_argv(spec, rmeta_dir, &emit, false);
+    let output = Command::new(&argv[0])
+        .current_dir(rmeta_dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .arg("-Zno-codegen")
+        .arg("-Zsrc-hash-algorithm=sha256")
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&rmeta_new);
+        let _ = fs::remove_file(&stub_new);
+        return Err(RunError::Build(format!(
+            "rustc --emit=metadata failed for `{name}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    let interface = interface_hash(&rmeta_new, &sources)?;
+    let preserve_canonical_svh = !upstream_svh_changed
+        && prev_rmeta_hashes.get(name) == Some(&interface)
+        && rmeta_out.is_file()
+        && stub_out.is_file()
+        && existing_sidecar
+            .as_ref()
+            .is_some_and(|s| s.rmeta_interface_blake3 == interface);
+
+    let svh_changed = if preserve_canonical_svh {
+        let _ = fs::remove_file(&rmeta_new);
+        let _ = fs::remove_file(&stub_new);
+        false
+    } else {
+        fs::rename(&rmeta_new, &rmeta_out)
+            .map_err(|e| internal(format!("rename {} -> {}: {e}", rmeta_new.display(), rmeta_out.display())))?;
+        fs::rename(&stub_new, &stub_out)
+            .map_err(|e| internal(format!("rename {} -> {}: {e}", stub_new.display(), stub_out.display())))?;
+        true
+    };
+
+    let rmeta_raw_blake3 = raw_hash(&rmeta_out)?;
+    let sidecar = RmetaSidecar {
+        input_key: key,
+        rmeta_raw_blake3: rmeta_raw_blake3.clone(),
+        rmeta_interface_blake3: interface.clone(),
+    };
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode sidecar: {e}")))?;
+    write_atomic(&side, &json)?;
+
+    Ok(FullActionOutcome::Rmeta {
+        name: spec.crate_name.clone(),
+        interface,
+        rmeta_raw_blake3,
+        svh_changed,
+        compiled: true,
+        upstream_touched,
+    })
+}
+
+fn execute_full_rlib_action(
+    spec: &PipelinedCrateSpec,
+    rmeta_dir: &Path,
+    rlib_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    own_interface_hash: &str,
+    dep_rmeta_hashes: &BTreeMap<String, String>,
+    upstream_touched: bool,
+) -> Result<FullActionOutcome, RunError> {
+    let name = spec.crate_name.as_str();
+    let sources = hash_sources(spec)?;
+    let stub_path = rmeta_dir.join(format!("lib{name}.rlib.stub"));
+    let stub_raw = raw_hash(&stub_path)?;
+    let key = compute_rlib_input_key(spec, &sources, own_interface_hash, &stub_raw, dep_rmeta_hashes);
+
+    let rlib_out = rlib_path(rlib_dir, name);
+    let side = rlib_sidecar_path(rlib_dir, name);
+
+    let reusable = read_rlib_sidecar(&side).filter(|s| {
+        s.input_key == key
+            && rlib_out.is_file()
+            && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
+            && prev_rmeta_hashes.get(name).map(String::as_str) == Some(own_interface_hash)
+    });
+
+    if let Some(sidecar) = reusable {
+        return Ok(FullActionOutcome::Rlib {
+            name: spec.crate_name.clone(),
+            rlib_raw_blake3: sidecar.rlib_raw_blake3,
+            compiled: false,
+            upstream_touched,
+        });
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rlib_new = rlib_dir.join(format!("tmp-{}-{seq}-lib{name}.rlib", std::process::id()));
+    // Buck2-style Rust pipelining: `--crate-type lib --emit=link` consumes ONLY
+    // dependency `.rmeta` files (`-L dependency=<rmeta_dir>` + `--extern d=libd.rmeta`),
+    // allowing `A:rlib` to execute concurrently with downstream `B:rmeta` and `B:rlib`.
+    let argv = base_argv(spec, rmeta_dir, &format!("--emit=link={}", rlib_new.display()), false);
+    let output = Command::new(&argv[0])
+        .current_dir(rlib_dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&rlib_new);
+        return Err(RunError::Build(format!(
+            "rustc --emit=link (rlib) failed for `{name}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    // Align the embedded `lib.rmeta` inside the freshly emitted `.rlib` with the
+    // canonical SVH-preserving `lib.rmeta` from `stub_path` so unchanged downstream
+    // `.rlib`s never trigger E0460 SVH mismatches at final binary link time.
+    let stub_bytes = fs::read(&stub_path).map_err(|e| internal(format!("read {}: {e}", stub_path.display())))?;
+    let canonical_lib_rmeta = extract_ar_member(&stub_bytes, "lib.rmeta")?;
+    let raw_rlib_bytes = fs::read(&rlib_new).map_err(|e| internal(format!("read {}: {e}", rlib_new.display())))?;
+    let patched_rlib_bytes = replace_ar_member(&raw_rlib_bytes, "lib.rmeta", &canonical_lib_rmeta)?;
+    fs::write(&rlib_new, &patched_rlib_bytes)
+        .map_err(|e| internal(format!("write patched {}: {e}", rlib_new.display())))?;
+    fs::rename(&rlib_new, &rlib_out)
+        .map_err(|e| internal(format!("rename {} -> {}: {e}", rlib_new.display(), rlib_out.display())))?;
+
+    let rlib_raw = raw_hash(&rlib_out)?;
+    let sidecar = RlibSidecar {
+        input_key: key,
+        rlib_raw_blake3: rlib_raw.clone(),
+    };
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode rlib sidecar: {e}")))?;
+    write_atomic(&side, &json)?;
+
+    Ok(FullActionOutcome::Rlib {
+        name: spec.crate_name.clone(),
+        rlib_raw_blake3: rlib_raw,
+        compiled: true,
+        upstream_touched,
+    })
+}
+
+fn execute_full_bin_action(
+    spec: &PipelinedCrateSpec,
+    out_dir: &Path,
+    rlib_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    transitive_rlib_hashes: &BTreeMap<String, String>,
+) -> Result<FullActionOutcome, RunError> {
+    let name = spec.crate_name.as_str();
+    let sources = hash_sources(spec)?;
+    let key = compute_bin_input_key(spec, &sources, transitive_rlib_hashes);
+
+    let bin_out = out_dir.join(name);
+    let side = bin_sidecar_path(out_dir, name);
+
+    let prev_ok = !prev_rmeta_hashes.is_empty() || spec.deps.is_empty();
+    let reusable = read_bin_sidecar(&side).filter(|s| {
+        prev_ok
+            && s.input_key == key
+            && bin_out.is_file()
+            && raw_hash(&bin_out).is_ok_and(|h| h == s.bin_raw_blake3)
+    });
+
+    if reusable.is_some() {
+        return Ok(FullActionOutcome::Bin {
+            name: spec.crate_name.clone(),
+            bin_path: bin_out,
+            linked: false,
+        });
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let bin_new = out_dir.join(format!("tmp-{}-{seq}-{name}", std::process::id()));
+    let argv = base_argv(spec, rlib_dir, &format!("--emit=link={}", bin_new.display()), true);
+    let output = Command::new(&argv[0])
+        .current_dir(out_dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&bin_new);
+        return Err(RunError::Build(format!(
+            "rustc --emit=link (bin) failed for `{name}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    fs::rename(&bin_new, &bin_out)
+        .map_err(|e| internal(format!("rename {} -> {}: {e}", bin_new.display(), bin_out.display())))?;
+
+    let sidecar = BinSidecar {
+        input_key: key,
+        bin_raw_blake3: raw_hash(&bin_out)?,
+    };
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode bin sidecar: {e}")))?;
+    write_atomic(&side, &json)?;
+
+    Ok(FullActionOutcome::Bin {
+        name: spec.crate_name.clone(),
+        bin_path: bin_out,
+        linked: true,
+    })
+}
+
+/// Executes a full 2-stage concurrent `.rmeta` + `.rlib`/binary pipelined Rust
+/// build across CPU cores with true full-binary early cutoff.
+///
+/// - Every `"lib"` crate `A` has two actions: `A:rmeta` and `A:rlib`. `A:rlib`
+///   depends only on `A:rmeta` (and transitively `deps(A):rmeta`), never on
+///   `deps(A):rlib`, so `A:rlib` runs concurrently with downstream `B:rmeta`
+///   and `B:rlib`.
+/// - Every `"bin"` crate `B` links `<out_dir>/<B>` once all of its transitive
+///   library `.rlib`s are ready, keying its sidecar on the raw BLAKE3 hashes of
+///   every transitive `.rlib` so private-body edits in any root library always
+///   re-link `B` while skipping all unchanged downstream library crates.
+pub fn execute_full_pipelined_rust_build(
+    crates: &[PipelinedCrateSpec],
+    out_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+) -> Result<FullPipelinedBuildReport, RunError> {
+    let started = Instant::now();
+    let _order = topo_order(crates)?;
+    let rmeta_dir = out_dir.join("rmeta");
+    let rlib_dir = out_dir.join("rlib");
+    fs::create_dir_all(&rmeta_dir).map_err(|e| internal(format!("create {}: {e}", rmeta_dir.display())))?;
+    fs::create_dir_all(&rlib_dir).map_err(|e| internal(format!("create {}: {e}", rlib_dir.display())))?;
+
+    if crates.is_empty() {
+        return Ok(FullPipelinedBuildReport {
+            compiled_rmeta: 0,
+            compiled_rlibs: 0,
+            linked_bins: 0,
+            skipped_rmeta_via_early_cutoff: 0,
+            skipped_rlib_via_early_cutoff: 0,
+            skipped_unchanged: 0,
+            binary_outputs: BTreeMap::new(),
+            rmeta_hashes: BTreeMap::new(),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    let index_by_name: BTreeMap<&str, usize> = crates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.crate_name.as_str(), i))
+        .collect();
+
+    let mut in_degree: BTreeMap<FullActionId, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<FullActionId, Vec<FullActionId>> = BTreeMap::new();
+    let mut transitive_lib_deps_by_crate: Vec<BTreeSet<usize>> = Vec::with_capacity(crates.len());
+
+    for (i, spec) in crates.iter().enumerate() {
+        let trans = collect_transitive_lib_deps(i, crates, &index_by_name);
+        transitive_lib_deps_by_crate.push(trans);
+        if spec.crate_type == "lib" {
+            let rmeta_id = FullActionId::Rmeta(i);
+            let rlib_id = FullActionId::Rlib(i);
+            in_degree.insert(rmeta_id, spec.deps.len());
+            in_degree.insert(rlib_id, 1);
+            dependents.entry(rmeta_id).or_default().push(rlib_id);
+            for dep in &spec.deps {
+                if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
+                    dependents.entry(FullActionId::Rmeta(dep_idx)).or_default().push(rmeta_id);
+                }
+            }
+        } else {
+            let bin_id = FullActionId::Bin(i);
+            let trans_deps = &transitive_lib_deps_by_crate[i];
+            in_degree.insert(bin_id, trans_deps.len());
+            for &dep_idx in trans_deps {
+                dependents.entry(FullActionId::Rlib(dep_idx)).or_default().push(bin_id);
+            }
+        }
+    }
+
+    let total_actions = in_degree.len();
+    let mut ready = VecDeque::new();
+    for (&action, &deg) in &in_degree {
+        if deg == 0 {
+            ready.push_back(action);
+        }
+    }
+
+    struct SchedulerState {
+        ready: VecDeque<FullActionId>,
+        in_degree: BTreeMap<FullActionId, usize>,
+        remaining: usize,
+        error: Option<RunError>,
+        rmeta_hashes: BTreeMap<String, String>,
+        rmeta_raw_hashes: BTreeMap<String, String>,
+        rmeta_svh_changed: BTreeSet<String>,
+        rmeta_upstream_recompiled: BTreeSet<String>,
+        rlib_raw_hashes: BTreeMap<String, String>,
+        rlib_upstream_recompiled: BTreeSet<String>,
+        compiled_rmeta: usize,
+        compiled_rlibs: usize,
+        linked_bins: usize,
+        skipped_rmeta_via_early_cutoff: usize,
+        skipped_rlib_via_early_cutoff: usize,
+        skipped_unchanged: usize,
+        binary_outputs: BTreeMap<String, PathBuf>,
+    }
+
+    let shared = (
+        Mutex::new(SchedulerState {
+            ready,
+            in_degree,
+            remaining: total_actions,
+            error: None,
+            rmeta_hashes: BTreeMap::new(),
+            rmeta_raw_hashes: BTreeMap::new(),
+            rmeta_svh_changed: BTreeSet::new(),
+            rmeta_upstream_recompiled: BTreeSet::new(),
+            rlib_raw_hashes: BTreeMap::new(),
+            rlib_upstream_recompiled: BTreeSet::new(),
+            compiled_rmeta: 0,
+            compiled_rlibs: 0,
+            linked_bins: 0,
+            skipped_rmeta_via_early_cutoff: 0,
+            skipped_rlib_via_early_cutoff: 0,
+            skipped_unchanged: 0,
+            binary_outputs: BTreeMap::new(),
+        }),
+        Condvar::new(),
+    );
+
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(total_actions.max(1));
+
+    let dependents_ref = &dependents;
+    let trans_ref = &transitive_lib_deps_by_crate;
+    let rmeta_dir_ref = &rmeta_dir;
+    let rlib_dir_ref = &rlib_dir;
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let shared_ref = &shared;
+            scope.spawn(move || {
+                let (lock, cvar) = shared_ref;
+                loop {
+                    let next_job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.ready.is_empty() && guard.remaining > 0 && guard.error.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if guard.error.is_some() || guard.remaining == 0 {
+                            break;
+                        }
+                        let Some(action) = guard.ready.pop_front() else {
+                            continue;
+                        };
+                        match action {
+                            FullActionId::Rmeta(idx) => {
+                                let spec = &crates[idx];
+                                let dep_hashes: BTreeMap<String, String> = spec
+                                    .deps
+                                    .iter()
+                                    .filter_map(|d| guard.rmeta_raw_hashes.get(d).map(|h| (d.clone(), h.clone())))
+                                    .collect();
+                                let upstream_touched =
+                                    spec.deps.iter().any(|d| guard.rmeta_upstream_recompiled.contains(d));
+                                let upstream_svh_changed =
+                                    spec.deps.iter().any(|d| guard.rmeta_svh_changed.contains(d));
+                                (action, dep_hashes, String::new(), upstream_touched, upstream_svh_changed)
+                            }
+                            FullActionId::Rlib(idx) => {
+                                let spec = &crates[idx];
+                                let own_hash = guard
+                                    .rmeta_hashes
+                                    .get(&spec.crate_name)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let dep_hashes: BTreeMap<String, String> = spec
+                                    .deps
+                                    .iter()
+                                    .filter_map(|d| guard.rmeta_raw_hashes.get(d).map(|h| (d.clone(), h.clone())))
+                                    .collect();
+                                let upstream_touched = spec.deps.iter().any(|d| {
+                                    guard.rmeta_upstream_recompiled.contains(d)
+                                        || guard.rlib_upstream_recompiled.contains(d)
+                                });
+                                (action, dep_hashes, own_hash, upstream_touched, false)
+                            }
+                            FullActionId::Bin(idx) => {
+                                let trans_rlibs: BTreeMap<String, String> = trans_ref[idx]
+                                    .iter()
+                                    .filter_map(|&dep_idx| {
+                                        let dep_name = &crates[dep_idx].crate_name;
+                                        guard
+                                            .rlib_raw_hashes
+                                            .get(dep_name)
+                                            .map(|h| (dep_name.clone(), h.clone()))
+                                    })
+                                    .collect();
+                                (action, trans_rlibs, String::new(), false, false)
+                            }
+                        }
+                    };
+
+                    let (action, dep_map, own_hash, upstream_touched, upstream_svh_changed) = next_job;
+                    let result = match action {
+                        FullActionId::Rmeta(idx) => execute_full_rmeta_action(
+                            &crates[idx],
+                            rmeta_dir_ref,
+                            prev_rmeta_hashes,
+                            &dep_map,
+                            upstream_touched,
+                            upstream_svh_changed,
+                        ),
+                        FullActionId::Rlib(idx) => execute_full_rlib_action(
+                            &crates[idx],
+                            rmeta_dir_ref,
+                            rlib_dir_ref,
+                            prev_rmeta_hashes,
+                            &own_hash,
+                            &dep_map,
+                            upstream_touched,
+                        ),
+                        FullActionId::Bin(idx) => execute_full_bin_action(
+                            &crates[idx],
+                            out_dir,
+                            rlib_dir_ref,
+                            prev_rmeta_hashes,
+                            &dep_map,
+                        ),
+                    };
+
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    match result {
+                        Err(err) => {
+                            if guard.error.is_none() {
+                                guard.error = Some(err);
+                            }
+                            cvar.notify_all();
+                            break;
+                        }
+                        Ok(outcome) => {
+                            match outcome {
+                                FullActionOutcome::Rmeta {
+                                    name,
+                                    interface,
+                                    rmeta_raw_blake3,
+                                    svh_changed,
+                                    compiled,
+                                    upstream_touched,
+                                } => {
+                                    guard.rmeta_hashes.insert(name.clone(), interface);
+                                    guard.rmeta_raw_hashes.insert(name.clone(), rmeta_raw_blake3);
+                                    if svh_changed {
+                                        guard.rmeta_svh_changed.insert(name.clone());
+                                    }
+                                    if compiled {
+                                        guard.compiled_rmeta += 1;
+                                        guard.rmeta_upstream_recompiled.insert(name);
+                                    } else if upstream_touched {
+                                        guard.skipped_rmeta_via_early_cutoff += 1;
+                                        guard.rmeta_upstream_recompiled.insert(name);
+                                    } else {
+                                        guard.skipped_unchanged += 1;
+                                    }
+                                }
+                                FullActionOutcome::Rlib {
+                                    name,
+                                    rlib_raw_blake3,
+                                    compiled,
+                                    upstream_touched,
+                                } => {
+                                    guard.rlib_raw_hashes.insert(name.clone(), rlib_raw_blake3);
+                                    if compiled {
+                                        guard.compiled_rlibs += 1;
+                                        guard.rlib_upstream_recompiled.insert(name);
+                                    } else if upstream_touched {
+                                        guard.skipped_rlib_via_early_cutoff += 1;
+                                        guard.rlib_upstream_recompiled.insert(name);
+                                    } else {
+                                        guard.skipped_unchanged += 1;
+                                    }
+                                }
+                                FullActionOutcome::Bin { name, bin_path, linked } => {
+                                    guard.binary_outputs.insert(name, bin_path);
+                                    if linked {
+                                        guard.linked_bins += 1;
+                                    } else {
+                                        guard.skipped_unchanged += 1;
+                                    }
+                                }
+                            }
+                            guard.remaining = guard.remaining.saturating_sub(1);
+                            if let Some(next_list) = dependents_ref.get(&action) {
+                                for &dep_action in next_list {
+                                    if let Some(deg) = guard.in_degree.get_mut(&dep_action) {
+                                        *deg = deg.saturating_sub(1);
+                                        if *deg == 0 {
+                                            guard.ready.push_back(dep_action);
+                                        }
+                                    }
+                                }
+                            }
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut final_state = match shared.0.into_inner() {
+        Ok(s) => s,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(err) = final_state.error.take() {
+        return Err(err);
+    }
+
+    Ok(FullPipelinedBuildReport {
+        compiled_rmeta: final_state.compiled_rmeta,
+        compiled_rlibs: final_state.compiled_rlibs,
+        linked_bins: final_state.linked_bins,
+        skipped_rmeta_via_early_cutoff: final_state.skipped_rmeta_via_early_cutoff,
+        skipped_rlib_via_early_cutoff: final_state.skipped_rlib_via_early_cutoff,
+        skipped_unchanged: final_state.skipped_unchanged,
+        binary_outputs: final_state.binary_outputs,
+        rmeta_hashes: final_state.rmeta_hashes,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,5 +1946,193 @@ mod tests {
             .collect();
         assert_eq!(headers, vec![h.clone()]);
         assert!(compute_c_header_digest(&headers).is_ok());
+    }
+
+    #[test]
+    fn real_rustc_full_pipelined_6_crate_diamond_early_cutoff_and_runnable_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out = root.join("out");
+
+        // 6-crate diamond workspace:
+        //   crate_00 -> mid_1, mid_2 -> app_bin
+        //   indep_a  -> indep_b (unrelated branch that stays untouched)
+        write(
+            &root.join("crate_00/lib.rs"),
+            "pub fn root_val() -> &'static str { private_impl() }\n#[inline(never)]\nfn private_impl() -> &'static str { \"val_1\" }\n",
+        );
+        write(
+            &root.join("mid_1/lib.rs"),
+            "pub fn left() -> &'static str { crate_00::root_val() }\n",
+        );
+        write(
+            &root.join("mid_2/lib.rs"),
+            "pub fn right() -> usize { crate_00::root_val().len() }\n",
+        );
+        write(
+            &root.join("indep_a/lib.rs"),
+            "pub fn a() -> u32 { 10 }\n",
+        );
+        write(
+            &root.join("indep_b/lib.rs"),
+            "pub fn b() -> u32 { indep_a::a() + 1 }\n",
+        );
+        write(
+            &root.join("app_bin/main.rs"),
+            "fn main() { println!(\"{}:{}\", mid_1::left(), mid_2::right()); }\n",
+        );
+
+        let mut app_spec = spec(root, "app_bin", &["mid_1", "mid_2"]);
+        app_spec.crate_type = "bin".to_string();
+        app_spec.src_root = root.join("app_bin/main.rs");
+
+        let crates = vec![
+            spec(root, "crate_00", &[]),
+            spec(root, "mid_1", &["crate_00"]),
+            spec(root, "mid_2", &["crate_00"]),
+            spec(root, "indep_a", &[]),
+            spec(root, "indep_b", &["indep_a"]),
+            app_spec,
+        ];
+
+        // 1) Cold build: all 5 libs emit rmeta + rlib and app_bin links.
+        let cold = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        assert_eq!(cold.compiled_rmeta, 5, "{cold:?}");
+        assert_eq!(cold.compiled_rlibs, 5, "{cold:?}");
+        assert_eq!(cold.linked_bins, 1, "{cold:?}");
+        assert_eq!(cold.skipped_rmeta_via_early_cutoff, 0);
+        assert_eq!(cold.skipped_rlib_via_early_cutoff, 0);
+        let bin_path = cold.binary_outputs.get("app_bin").expect("app_bin output present");
+        assert!(bin_path.is_file());
+        let run1 = Command::new(bin_path).output().unwrap();
+        assert!(run1.status.success(), "app_bin failed: {:?}", run1);
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "val_1:5");
+
+        // 2) No-op re-run: 0 compiles, 0 links.
+        let noop = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
+        assert_eq!(noop.compiled_rmeta, 0, "{noop:?}");
+        assert_eq!(noop.compiled_rlibs, 0, "{noop:?}");
+        assert_eq!(noop.linked_bins, 0, "{noop:?}");
+        assert_eq!(noop.skipped_rmeta_via_early_cutoff, 0);
+        assert_eq!(noop.skipped_rlib_via_early_cutoff, 0);
+        assert_eq!(noop.rmeta_hashes, cold.rmeta_hashes);
+
+        // 3) Private-body edit in crate_00 (public API unchanged):
+        //    ONLY crate_00:rmeta, crate_00:rlib, and app_bin run!
+        //    mid_1 and mid_2 skip BOTH rmeta AND rlib via early cutoff!
+        //    Executing app_bin reflects the new private body (`val_2`)!
+        write(
+            &root.join("crate_00/lib.rs"),
+            "pub fn root_val() -> &'static str { private_impl() }\n#[inline(never)]\nfn private_impl() -> &'static str { \"val_2\" }\n",
+        );
+        let private = execute_full_pipelined_rust_build(&crates, &out, &noop.rmeta_hashes).unwrap();
+        assert_eq!(private.compiled_rmeta, 1, "{private:?}");
+        assert_eq!(private.compiled_rlibs, 1, "{private:?}");
+        assert_eq!(private.linked_bins, 1, "{private:?}");
+        assert_eq!(private.skipped_rmeta_via_early_cutoff, 2, "{private:?}");
+        assert_eq!(private.skipped_rlib_via_early_cutoff, 2, "{private:?}");
+        assert_eq!(private.rmeta_hashes["crate_00"], cold.rmeta_hashes["crate_00"]);
+
+        let run2 = Command::new(&private.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run2.status.success(), "re-linked app_bin failed: {:?}", run2);
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "val_2:5");
+
+        // 4) Public signature edit in crate_00: downstream mid_1, mid_2, and app_bin all rebuild.
+        write(
+            &root.join("crate_00/lib.rs"),
+            "pub fn root_val() -> &'static str { private_impl() }\npub fn extra() -> u32 { 9 }\n#[inline(never)]\nfn private_impl() -> &'static str { \"val_3\" }\n",
+        );
+        let public = execute_full_pipelined_rust_build(&crates, &out, &private.rmeta_hashes).unwrap();
+        assert_ne!(public.rmeta_hashes["crate_00"], cold.rmeta_hashes["crate_00"]);
+        assert_eq!(public.compiled_rmeta, 3, "{public:?}");
+        assert_eq!(public.compiled_rlibs, 3, "{public:?}");
+        assert_eq!(public.linked_bins, 1, "{public:?}");
+        assert_eq!(public.skipped_rmeta_via_early_cutoff, 0, "{public:?}");
+        assert_eq!(public.skipped_rlib_via_early_cutoff, 0, "{public:?}");
+
+        let run3 = Command::new(&public.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run3.status.success());
+        assert_eq!(String::from_utf8_lossy(&run3.stdout).trim(), "val_3:5");
+    }
+
+    #[test]
+    fn full_pipelined_three_layer_svh_propagation_never_hits_e0460() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let out = dir.path().join("out");
+
+        let write = |p: &Path, body: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+        write(
+            &root.join("c0/lib.rs"),
+            "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(1) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
+        );
+        write(
+            &root.join("c1/lib.rs"),
+            "pub fn c1(x: u64) -> u64 { c0::c0(x) + 1 }\n",
+        );
+        write(
+            &root.join("c2/lib.rs"),
+            "pub fn c2(x: u64) -> u64 { c1::c1(x) + 2 }\n",
+        );
+        write(
+            &root.join("c3/lib.rs"),
+            "pub fn c3(x: u64) -> u64 { c2::c2(x) + 3 }\n",
+        );
+        write(
+            &root.join("app/main.rs"),
+            "fn main() { println!(\"res={}\", c3::c3(10)); }\n",
+        );
+
+        let crates = vec![
+            spec(&root, "c0", &[]),
+            spec(&root, "c1", &["c0"]),
+            spec(&root, "c2", &["c1"]),
+            spec(&root, "c3", &["c2"]),
+            PipelinedCrateSpec {
+                crate_name: "app".to_string(),
+                crate_type: "bin".to_string(),
+                edition: "2021".to_string(),
+                src_root: root.join("app/main.rs"),
+                deps: vec!["c3".to_string()],
+                extra_flags: Vec::new(),
+            },
+        ];
+
+        let cold = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        let out1 = Command::new(&cold.binary_outputs["app"]).output().unwrap();
+        assert!(out1.status.success());
+        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "res=17");
+
+        // Span/length-shifting edit (`1` -> `101`) changes c0's .rmeta SVH;
+        // c1, c2, c3 must all propagate the new SVH so app links without E0460/E0463.
+        write(
+            &root.join("c0/lib.rs"),
+            "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(101) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
+        );
+        let shifted = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
+        assert_eq!(shifted.compiled_rmeta, 4, "{shifted:?}");
+        assert_eq!(shifted.compiled_rlibs, 4, "{shifted:?}");
+        assert_eq!(shifted.linked_bins, 1, "{shifted:?}");
+        let out2 = Command::new(&shifted.binary_outputs["app"]).output().unwrap();
+        assert!(out2.status.success());
+        assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "res=117");
+
+        // Subsequent same-span private edit (`101` -> `102`) hits full 3-layer early cutoff!
+        write(
+            &root.join("c0/lib.rs"),
+            "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(102) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
+        );
+        let cutoff = execute_full_pipelined_rust_build(&crates, &out, &shifted.rmeta_hashes).unwrap();
+        assert_eq!(cutoff.compiled_rmeta, 1, "{cutoff:?}");
+        assert_eq!(cutoff.compiled_rlibs, 1, "{cutoff:?}");
+        assert_eq!(cutoff.linked_bins, 1, "{cutoff:?}");
+        assert_eq!(cutoff.skipped_rmeta_via_early_cutoff, 3, "{cutoff:?}");
+        assert_eq!(cutoff.skipped_rlib_via_early_cutoff, 3, "{cutoff:?}");
+        let out3 = Command::new(&cutoff.binary_outputs["app"]).output().unwrap();
+        assert!(out3.status.success());
+        assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "res=118");
     }
 }

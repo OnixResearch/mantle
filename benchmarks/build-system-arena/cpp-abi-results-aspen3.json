@@ -1,0 +1,80 @@
+{
+  "meta": {
+    "host": "aspen3",
+    "os": "Linux 6.18.60 (x86_64)",
+    "cpus": 32,
+    "target_count": 20,
+    "repeats": 5,
+    "tools": {
+      "mantle": "mantle 0.1.0",
+      "gcc": "gcc (GCC) 16.2.0",
+      "make": "GNU Make 4.4.1",
+      "ninja": "1.13.2",
+      "nix": "nix (Nix) 2.36.0",
+      "buck2": "buck2 2026-11-30-18eb3682be53f039c676bf68b76db91d7fda9afb",
+      "bazel": "bazel 7.6.0- (@non-git)"
+    }
+  },
+  "scenarios": {
+    "cold_build_ms": {
+      "mantle": 252.23,
+      "make": 192.18,
+      "ninja": 211.58,
+      "nix": 426.78,
+      "buck2": 289.76,
+      "bazel": 1944.39
+    },
+    "noop_incremental_ms": {
+      "mantle": 0.87,
+      "make": 1.05,
+      "ninja": 1.45,
+      "nix": 20.91,
+      "buck2": 11.91,
+      "bazel": 68.25
+    },
+    "private_edit_abi_cutoff_ms": {
+      "mantle": 44.88,
+      "make": 197.79,
+      "ninja": 205.42,
+      "nix": 404.58,
+      "buck2": 230.72,
+      "bazel": 263.52
+    }
+  },
+  "verified_binaries": {
+    "mantle": {
+      "cold_result": 863410629,
+      "after_edit_result": 219003333,
+      "changed": true
+    },
+    "make": {
+      "cold_result": 863410629,
+      "after_edit_result": 918773445,
+      "changed": true
+    },
+    "ninja": {
+      "cold_result": 863410629,
+      "after_edit_result": 985598021,
+      "changed": true
+    },
+    "nix": {
+      "cold_result": 863410629,
+      "after_edit_result": 291436997,
+      "changed": true
+    },
+    "buck2": {
+      "cold_result": 863410629,
+      "after_edit_result": 242543045,
+      "changed": true
+    },
+    "bazel": {
+      "cold_result": 863410629,
+      "after_edit_result": 741694149,
+      "changed": true
+    }
+  },
+  "notes": {
+    "mantle_cold": "rebuilt=20/20",
+    "mantle_abi_cutoff": "rebuilt=1/20 skipped_downstream=19 (verified via mantle elf abi-diff)"
+  }
+}

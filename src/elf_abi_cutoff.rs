@@ -482,11 +482,20 @@ fn extract_exported_dynsym(
             _ => "OTHER",
         };
 
+        // Only data symbols (OBJECT/TLS) expose st_size as part of the dynamic ABI
+        // (e.g. R_X86_64_COPY relocations). Function code length (FUNC/IFUNC) is an
+        // internal implementation detail and must not cause false ABI invalidations.
+        let abi_size = if matches!(raw_type, STT_FUNC | STT_GNU_IFUNC) {
+            0
+        } else {
+            st_size
+        };
+
         symbols.push(ExportedElfSymbol {
             name,
             sym_type: sym_type.to_owned(),
             binding: binding.to_owned(),
-            size: st_size,
+            size: abi_size,
         });
     }
 
@@ -923,5 +932,94 @@ mod tests {
         let err = extract_elf64_abi_surface_bytes(&bad_magic, Path::new("bad.bin"))
             .expect_err("bad magic must fail");
         assert!(err.message().contains("invalid magic"));
+    }
+
+    #[test]
+    fn func_code_size_change_preserves_abi_but_object_size_change_invalidates() {
+        let base = build_synthetic_elf64_so(
+            Some("libcore.so.1"),
+            &[0x90, 0xc3],
+            b"v1",
+            &[
+                SynthSym {
+                    name: "core_fn",
+                    bind: STB_GLOBAL,
+                    sym_type: STT_FUNC,
+                    shndx: 1,
+                    value: 0x1000,
+                    size: 16,
+                },
+                SynthSym {
+                    name: "core_table",
+                    bind: STB_GLOBAL,
+                    sym_type: STT_OBJECT,
+                    shndx: 1,
+                    value: 0x2000,
+                    size: 64,
+                },
+            ],
+        );
+        let longer_fn = build_synthetic_elf64_so(
+            Some("libcore.so.1"),
+            &[0x90, 0x90, 0x90, 0xc3],
+            b"v2",
+            &[
+                SynthSym {
+                    name: "core_fn",
+                    bind: STB_GLOBAL,
+                    sym_type: STT_FUNC,
+                    shndx: 1,
+                    value: 0x1040,
+                    size: 128,
+                },
+                SynthSym {
+                    name: "core_table",
+                    bind: STB_GLOBAL,
+                    sym_type: STT_OBJECT,
+                    shndx: 1,
+                    value: 0x2000,
+                    size: 64,
+                },
+            ],
+        );
+        let bigger_obj = build_synthetic_elf64_so(
+            Some("libcore.so.1"),
+            &[0x90, 0xc3],
+            b"v3",
+            &[
+                SynthSym {
+                    name: "core_fn",
+                    bind: STB_GLOBAL,
+                    sym_type: STT_FUNC,
+                    shndx: 1,
+                    value: 0x1000,
+                    size: 16,
+                },
+                SynthSym {
+                    name: "core_table",
+                    bind: STB_GLOBAL,
+                    sym_type: STT_OBJECT,
+                    shndx: 1,
+                    value: 0x2000,
+                    size: 128,
+                },
+            ],
+        );
+
+        let s_base = extract_elf64_abi_surface_bytes(&base, Path::new("libcore.so")).expect("base");
+        let s_longer_fn =
+            extract_elf64_abi_surface_bytes(&longer_fn, Path::new("libcore.so")).expect("longer_fn");
+        let s_bigger_obj =
+            extract_elf64_abi_surface_bytes(&bigger_obj, Path::new("libcore.so")).expect("bigger_obj");
+
+        let fn_diff = diff_elf64_abi_surfaces(&s_base, &s_longer_fn);
+        assert!(fn_diff.raw_bytes_changed);
+        assert!(fn_diff.abi_identical);
+        assert!(fn_diff.can_skip_downstream_rebuild);
+
+        let obj_diff = diff_elf64_abi_surfaces(&s_base, &s_bigger_obj);
+        assert!(!obj_diff.abi_identical);
+        assert!(!obj_diff.can_skip_downstream_rebuild);
+        assert_eq!(obj_diff.changed_symbols, vec!["core_table".to_owned()]);
     }
 }

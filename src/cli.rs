@@ -2072,8 +2072,52 @@ pub(crate) enum Command {
         service_manifest: Option<String>,
     },
 
+    /// Talk to the persistent `mantled` incremental DICE + `.rmeta` pipelining daemon (`status`, `build`, `query`, `stop`)
+    Daemon {
+        /// Explicit `mantled` Unix-domain socket path (defaults to `<state-dir>/mantled.sock`)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum DaemonAction {
+    /// Ping `mantled` and print its live epoch, watched dirs, fleet peers, and Ed25519 signing key
+    Status,
+    /// Build a Cargo workspace via `mantled` with true 2-stage `.rmeta` + `.rlib` pipelining and optional SLSA-4 stamping
+    Build {
+        /// Cargo workspace root directory (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Output directory for `.rmeta`, `.rlib`, and linked binaries
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional path to write a Perfetto/Chrome critical-path `trace.json`
+        #[arg(long)]
+        trace_out: Option<PathBuf>,
+        /// Link full `.rlib` and runnable binaries (default: true)
+        #[arg(long, default_value_t = true)]
+        full_link: bool,
+        /// Automatically stamp linked ELF64 binaries in O(1) RAM with `.note.mantle.provenance`
+        #[arg(long)]
+        stamp_provenance: bool,
+    },
+    /// Run a graph query (`rdeps(...)`, `deps(...)`, `//...`) through the warm `mantled` daemon
+    Query {
+        /// Query DSL expression
+        expr: String,
+        /// Cargo workspace root directory (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Gracefully shut down `mantled` and flush its cross-restart snapshot
+    Stop,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2088,6 +2132,13 @@ pub(crate) enum IdeAction {
         /// Optional destination path (prints to stdout when omitted)
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
+    },
+    /// Lower a real `Cargo.lock` + workspace + local registry/vendor tree into a lock-free dependency graph (with proc-macro & build.rs detection)
+    #[command(name = "cargo-graph")]
+    CargoGraph {
+        /// Cargo workspace root directory (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
 }
 
@@ -5248,6 +5299,7 @@ fn enforce_portable_command_admission(
         | Command::Verify { .. }
         | Command::Debug { .. }
         | Command::Platform { .. }
+        | Command::Daemon { .. }
         | Command::Plumbing
     ) {
         return Ok(());
@@ -5369,6 +5421,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Verify { .. } => "verify",
         Command::Debug { .. } => "debug",
         Command::Platform { .. } => "platform",
+        Command::Daemon { .. } => "daemon",
         Command::Plumbing => "plumbing",
     }
 }
@@ -5459,6 +5512,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Verify { .. }
         | Command::Debug { .. }
         | Command::Platform { .. }
+        | Command::Daemon { .. }
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
@@ -5598,6 +5652,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Verify { .. } => "verify",
         Command::Debug { .. } => "debug",
         Command::Platform { .. } => "platform",
+        Command::Daemon { .. } => "daemon",
         Command::Plumbing => "plumbing",
     }
 }
@@ -6513,6 +6568,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             audit_crate,
             service_manifest,
         } => run_ux_platform_command(ctx, audit_crate.as_deref(), service_manifest.as_deref()),
+        Command::Daemon { socket, action } => run_ux_daemon_client_command(ctx, socket.as_deref(), action),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
@@ -7191,7 +7247,143 @@ fn run_ux_ide_command(ctx: &RunContext, action: &IdeAction) -> Result<(), RunErr
             }
             Ok(())
         }
+        IdeAction::CargoGraph { workspace } => {
+            let root = match workspace {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            let reg_dirs = crate::cargo_lock_lowering::discover_default_registry_dirs();
+            let graph = crate::cargo_lock_lowering::lower_cargo_lock_workspace(&root, &reg_dirs)?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&graph)
+                        .map_err(|err| RunError::Internal(format!("serializing cargo graph: {err}")))?
+                );
+            } else {
+                println!(
+                    "cargo-graph {}: lockfile=v{} workspace_crates={} external_crates={} proc_macros={} build_scripts={} edges={}",
+                    graph.workspace_root.display(),
+                    graph.lockfile_version,
+                    graph.workspace_crates,
+                    graph.external_crates,
+                    graph.proc_macros,
+                    graph.build_scripts,
+                    graph.total_edges,
+                );
+            }
+            Ok(())
+        }
     }
+}
+
+fn run_ux_daemon_client_command(
+    ctx: &RunContext,
+    socket: Option<&Path>,
+    action: &DaemonAction,
+) -> Result<(), RunError> {
+    let socket_path = socket
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ctx.resolved_state_dir.join("mantled.sock"));
+    let req = match action {
+        DaemonAction::Status => crate::mantled_daemon::MantledRequest::Ping,
+        DaemonAction::Stop => crate::mantled_daemon::MantledRequest::Shutdown,
+        DaemonAction::Query { expr, workspace } => {
+            let root = match workspace {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            crate::mantled_daemon::MantledRequest::Query {
+                workspace: root,
+                expr: expr.clone(),
+            }
+        }
+        DaemonAction::Build {
+            workspace,
+            out,
+            trace_out,
+            full_link,
+            stamp_provenance,
+        } => {
+            let root = match workspace {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            crate::mantled_daemon::MantledRequest::BuildWorkspace {
+                workspace: root,
+                out_dir: out.clone(),
+                trace_out: trace_out.clone(),
+                full_link: *full_link,
+                stamp_provenance: *stamp_provenance,
+            }
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("creating daemon client runtime: {err}")))?;
+    let resp = rt.block_on(crate::mantled_daemon::mantled_rpc_call(&socket_path, &req))?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp)
+                .map_err(|err| RunError::Internal(format!("serializing mantled response: {err}")))?
+        );
+    } else {
+        match resp {
+            crate::mantled_daemon::MantledResponse::Pong {
+                version,
+                pid,
+                dice_epoch,
+                watched_dirs,
+                fleet_peers,
+                sandbox_hash,
+                signing_pubkey_hex,
+            } => {
+                println!(
+                    "mantled v{version} pid={pid} epoch={dice_epoch} watched={} fleet_peers={} pubkey={} sandbox={sandbox_hash}",
+                    watched_dirs.len(),
+                    fleet_peers.len(),
+                    &signing_pubkey_hex[..signing_pubkey_hex.len().min(16)],
+                );
+            }
+            crate::mantled_daemon::MantledResponse::BuildWorkspace {
+                crate_count,
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                skipped_downstream_via_early_cutoff,
+                stamped_binaries,
+                elapsed_ms,
+                ..
+            } => {
+                println!(
+                    "mantled build: crates={crate_count} rmeta={compiled_rmeta} rlibs={compiled_rlibs} bins={linked_bins} early_cutoff_skips={skipped_downstream_via_early_cutoff} stamped={} ({elapsed_ms} ms)",
+                    stamped_binaries.len(),
+                );
+            }
+            crate::mantled_daemon::MantledResponse::QueryResult { targets, .. } => {
+                for t in targets {
+                    println!("{t}");
+                }
+            }
+            crate::mantled_daemon::MantledResponse::ShutdownAck => {
+                println!("mantled stopped cleanly");
+            }
+            other => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&other)
+                        .map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_ux_test_cached_command(
@@ -7424,6 +7616,7 @@ fn run_ux_serve_daemon(ctx: &RunContext, socket: Option<&Path>, emit_systemd_use
     }
     let mut config = crate::mantled_daemon::MantledConfig::new(socket_path.clone());
     config.store_prefix = ctx.store_prefix.clone();
+    config.snapshot_path = Some(ctx.resolved_state_dir.join("mantled-snapshot.json"));
     if let Some(summary) = mantle_iroh_mesh::load_iroh_fleet_summary(Path::new(
         mantle_iroh_mesh::store_mesh::DEFAULT_IROH_FLEET_CONFIG_PATH,
     )) {
@@ -7455,8 +7648,7 @@ fn run_ux_serve_daemon(ctx: &RunContext, socket: Option<&Path>, emit_systemd_use
             );
         }
         let _ = std::io::stdout().flush();
-        wait_for_shutdown_signal().await;
-        handle.shutdown().await?;
+        handle.wait_or_shutdown(wait_for_shutdown_signal()).await?;
         Ok(())
     })
 }
@@ -19118,6 +19310,9 @@ mod eval_cache_cli_tests {
         assert!(parse_eval_args(&["mantle", "verify", "/bin/sh", "--min-quorum", "2"]).is_ok());
         assert!(parse_eval_args(&["mantle", "debug", "/tmp/replay.json", "--run", "--", "/bin/true"]).is_ok());
         assert!(parse_eval_args(&["mantle", "platform", "--service-manifest", "launchd"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "daemon", "status"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "daemon", "build", "--out", "/tmp/out", "--stamp-provenance"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "ide", "cargo-graph"]).is_ok());
         assert!(parse_eval_args(&["mantle", "test-cached", "--name", "smoke", "--", "/bin/true"]).is_ok());
         assert!(parse_eval_args(&["mantle", "plumbing"]).is_ok());
         // Hidden plumbing commands remain 100% callable for backwards compatibility.

@@ -3027,7 +3027,7 @@ pub async fn start_nix_grpc_server_on_listener(
         .local_addr()
         .map_err(|err| crunch_store::Error::Store(format!("reading adopted listener address: {err}")))?;
 
-    let mut service = NixRemoteService::new(store, config);
+    let mut service = NixRemoteService::new(store, config).with_advertise_addr(addr.to_string());
     if let Some(hook) = build_hook {
         service = service.with_build_hook(hook);
     }
@@ -3048,7 +3048,8 @@ pub async fn start_nix_grpc_server_on_listener(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(service.into_server())
+            .add_service(service.clone().into_server())
+            .add_service(service.into_scheduler_server())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown_rx.await;
             })
@@ -4153,5 +4154,218 @@ mod tests {
             fs::read(fx.physical(&out).join("msg")).unwrap(),
             b"local-fallback-ok\n"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nix_grpc_builder_live_iets_e2e_grpc_and_unix_daemon() {
+        use crunch_store::nix_daemon_server::NixDaemonServerConfig;
+        use crunch_store::nix_daemon_server::start_nix_daemon_server_with_arc;
+
+        let iets_bin = Path::new("/home/brittonr/.local/bin/iets");
+        if !iets_bin.is_file() {
+            eprintln!("skipping live iets E2E test: {} not present", iets_bin.display());
+            return;
+        }
+        if !Path::new("/nix/store").is_dir() {
+            eprintln!("skipping live iets E2E test: /nix/store not present");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_file = tmp.path().join("hello.txt");
+        fs::write(&src_file, b"hello-from-mantle-iets-e2e\n").unwrap();
+
+        let sh_path = if Path::new("/bin/sh").exists() {
+            "/bin/sh"
+        } else {
+            "/usr/bin/env"
+        };
+        let host_sys = current_nix_system();
+        let nix_file = tmp.path().join("t.nix");
+        let nix_expr = format!(
+            r#"
+let
+  sys = "{host_sys}";
+  src = ./hello.txt;
+  a = derivation {{
+    name = "mantle-e2e-a";
+    system = sys;
+    builder = "{sh_path}";
+    args = [ "-c" "while IFS= read -r line; do printf '%s\n' \"a:$line\"; done < \"${{src}}\" > \"$out\"" ];
+    inherit src;
+  }};
+  b = derivation {{
+    name = "mantle-e2e-b";
+    system = sys;
+    builder = "{sh_path}";
+    args = [ "-c" "while IFS= read -r line; do printf '%s\n' \"b:$line\"; done < \"${{a}}\" > \"$out\"" ];
+    inherit a;
+  }};
+  c = derivation {{
+    name = "mantle-e2e-c";
+    system = sys;
+    builder = "{sh_path}";
+    args = [ "-c" "while IFS= read -r line; do printf '%s\n' \"c:$line\"; done < \"${{b}}\" > \"$out\"" ];
+    inherit b;
+  }};
+in {{ inherit a b c; }}
+"#
+        );
+        fs::write(&nix_file, nix_expr).unwrap();
+
+        // ── 1. Live `iets build` over gRPC (`NixRemote` + `Scheduler/Schedule`) ─────────
+        let grpc_state_dir = tmp.path().join("grpc-state");
+        let grpc_output_dir = tmp.path().join("grpc-output");
+        let grpc_user_store = tmp.path().join("grpc-user-store");
+        let grpc_logs = tmp.path().join("grpc-logs");
+        fs::create_dir_all(&grpc_state_dir).unwrap();
+        fs::create_dir_all(&grpc_output_dir).unwrap();
+        fs::create_dir_all(&grpc_user_store).unwrap();
+        fs::create_dir_all(&grpc_logs).unwrap();
+
+        let grpc_store = Arc::new(
+            StoreHandle::open(StoreConfig::new(
+                StoreBackend::Snix,
+                grpc_state_dir,
+                grpc_output_dir,
+                "/nix/store".to_string(),
+            ))
+            .await
+            .unwrap(),
+        );
+        let grpc_cfg = NixGrpcServerConfig {
+            store_dir: "/nix/store".to_string(),
+            trusted: true,
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            host_store_root: Some(PathBuf::from("/nix/store")),
+            build_logs_dir: Some(grpc_logs),
+        };
+        let grpc_hook: Arc<dyn BuildDerivationHook> = Arc::new(
+            MantleBuildDerivationHook::from_grpc_config(
+                Arc::clone(&grpc_store),
+                &grpc_cfg,
+                &grpc_user_store,
+            )
+            .with_sandbox_mode(BuildSandboxMode::UserNamespaceOverlay),
+        );
+        let grpc_handle = start_nix_grpc_server_with_hook(
+            Arc::clone(&grpc_store),
+            grpc_cfg,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            grpc_hook,
+        )
+        .await
+        .unwrap();
+
+        let grpc_url = format!("{}?insecure=true", grpc_handle.grpc_url());
+        let grpc_cache = tmp.path().join("iets-grpc-cache");
+        let grpc_out = tokio::process::Command::new(iets_bin)
+            .arg("build")
+            .arg("--builder")
+            .arg(&grpc_url)
+            .arg("--cache-dir")
+            .arg(&grpc_cache)
+            .arg("-f")
+            .arg(&nix_file)
+            .arg("-A")
+            .arg("c")
+            .output()
+            .await
+            .unwrap();
+        let grpc_stdout = String::from_utf8_lossy(&grpc_out.stdout).trim().to_string();
+        let grpc_stderr = String::from_utf8_lossy(&grpc_out.stderr).trim().to_string();
+        eprintln!("[iets grpc] status={} stdout={:?}\nstderr:\n{}", grpc_out.status, grpc_stdout, grpc_stderr);
+        assert!(
+            grpc_out.status.success(),
+            "iets build over gRPC failed ({}): stdout={grpc_stdout:?} stderr={grpc_stderr}",
+            grpc_out.status
+        );
+        assert!(
+            grpc_stdout.starts_with("/nix/store/") && grpc_stdout.ends_with("-mantle-e2e-c"),
+            "unexpected gRPC output path: {grpc_stdout:?}"
+        );
+        let grpc_base = grpc_stdout.strip_prefix("/nix/store/").unwrap();
+        assert_eq!(
+            fs::read_to_string(grpc_user_store.join(grpc_base)).unwrap(),
+            "c:b:a:hello-from-mantle-iets-e2e\n"
+        );
+        grpc_handle.shutdown().await.unwrap();
+
+        // ── 2. Live `iets build` over Unix nix-daemon (`BuildPathsWithResults` op 46) ──
+        let unix_state_dir = tmp.path().join("unix-state");
+        let unix_output_dir = tmp.path().join("unix-output");
+        let unix_user_store = tmp.path().join("unix-user-store");
+        let unix_logs = tmp.path().join("unix-logs");
+        let unix_sock = tmp.path().join("mantle-daemon.sock");
+        fs::create_dir_all(&unix_state_dir).unwrap();
+        fs::create_dir_all(&unix_output_dir).unwrap();
+        fs::create_dir_all(&unix_user_store).unwrap();
+        fs::create_dir_all(&unix_logs).unwrap();
+
+        let unix_store = Arc::new(
+            StoreHandle::open(StoreConfig::new(
+                StoreBackend::Snix,
+                unix_state_dir,
+                unix_output_dir,
+                "/nix/store".to_string(),
+            ))
+            .await
+            .unwrap(),
+        );
+        let unix_cfg = NixDaemonServerConfig {
+            socket_path: unix_sock.clone(),
+            store_dir: "/nix/store".to_string(),
+            trusted: true,
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            host_store_root: Some(PathBuf::from("/nix/store")),
+            build_logs_dir: Some(unix_logs),
+        };
+        let unix_hook: Arc<dyn BuildDerivationHook> = Arc::new(
+            MantleBuildDerivationHook::from_grpc_config(
+                Arc::clone(&unix_store),
+                &unix_cfg.grpc_config(),
+                &unix_user_store,
+            )
+            .with_sandbox_mode(BuildSandboxMode::UserNamespaceOverlay),
+        );
+        let unix_handle =
+            start_nix_daemon_server_with_arc(Arc::clone(&unix_store), unix_cfg, Some(unix_hook))
+                .await
+                .unwrap();
+
+        let unix_url = unix_handle.unix_url();
+        let unix_cache = tmp.path().join("iets-unix-cache");
+        let unix_out = tokio::process::Command::new(iets_bin)
+            .arg("build")
+            .arg("--builder")
+            .arg(&unix_url)
+            .arg("--cache-dir")
+            .arg(&unix_cache)
+            .arg("-f")
+            .arg(&nix_file)
+            .arg("-A")
+            .arg("c")
+            .output()
+            .await
+            .unwrap();
+        let unix_stdout = String::from_utf8_lossy(&unix_out.stdout).trim().to_string();
+        let unix_stderr = String::from_utf8_lossy(&unix_out.stderr).trim().to_string();
+        eprintln!("[iets unix] status={} stdout={:?}\nstderr:\n{}", unix_out.status, unix_stdout, unix_stderr);
+        assert!(
+            unix_out.status.success(),
+            "iets build over unix:// failed ({}): stdout={unix_stdout:?} stderr={unix_stderr}",
+            unix_out.status
+        );
+        assert_eq!(
+            unix_stdout, grpc_stdout,
+            "unix:// and grpc:// must produce the exact same store path"
+        );
+        assert_eq!(
+            fs::read_to_string(unix_user_store.join(grpc_base)).unwrap(),
+            "c:b:a:hello-from-mantle-iets-e2e\n"
+        );
+        unix_handle.shutdown().await.unwrap();
     }
 }

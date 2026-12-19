@@ -16,6 +16,7 @@ use super::NixDaemonIO;
 use super::framing::NixFramedReader;
 use super::framing::StderrReadFramedReader;
 use super::types::AddToStoreNarRequest;
+use super::types::BuildPathsWithResultsRequest;
 use super::types::QueryValidPaths;
 use super::worker_protocol::ClientSettings;
 use super::worker_protocol::Operation;
@@ -196,6 +197,10 @@ where
                                 }
                             }
                         }
+                    }
+                    Operation::BuildPathsWithResults => {
+                        let request: BuildPathsWithResultsRequest = self.reader.read_value().await?;
+                        Self::handle(&self.writer, io.build_paths_with_results(&request)).await?
                     }
                     _ => {
                         return Err(std::io::Error::other(format!("Operation {operation:?} is not implemented")));
@@ -385,6 +390,59 @@ mod tests {
             ClientSettings::default(),
             NixReader::new(reader),
             NixWriter::new(writer),
+        );
+        assert_eq!(ErrorKind::UnexpectedEof, daemon.handle_client().await.expect_err("Expecting eof").kind());
+    }
+
+    #[tokio::test]
+    async fn test_handle_build_paths_with_results_ok() {
+        use std::collections::BTreeMap;
+
+        use super::super::types::KeyedBuildResult;
+        use super::super::types::OptionalMicros;
+
+        let version = ProtocolVersion::from_parts(1, 37);
+        let (io, mut handle) = tokio_test::io::Builder::new().build_with_handle();
+        let mut mock = MockNixDaemonIO::new();
+        let (reader, writer) = split(io);
+
+        let request = BuildPathsWithResultsRequest {
+            paths: vec!["/nix/store/33l4p0pn0mybmqzaxfkpppyh7vx1c74p-hello-2.12.1.drv!out".to_string()],
+            build_mode: 0,
+        };
+        let expected_reply = vec![KeyedBuildResult {
+            path: request.paths[0].clone(),
+            status: 0,
+            error_msg: String::new(),
+            times_built: 1,
+            is_non_deterministic: false,
+            start_time: 100,
+            stop_time: 101,
+            cpu_user_us: OptionalMicros(Some(42)),
+            cpu_system_us: OptionalMicros(None),
+            built_outputs: BTreeMap::new(),
+        }];
+
+        let reply_for_mock = expected_reply.clone();
+        mock.expect_build_paths_with_results()
+            .with(predicate::eq(request.clone()))
+            .times(1)
+            .returning(move |_| {
+                let r = reply_for_mock.clone();
+                Box::pin(async move { Ok(r) })
+            });
+
+        handle.read(&Into::<u64>::into(Operation::BuildPathsWithResults).to_le_bytes());
+        handle.read(&serialize(&request, version).await);
+        handle.write(&respond(&Ok(expected_reply), version).await);
+        drop(handle);
+
+        let mut daemon = NixDaemon::new(
+            Arc::new(mock),
+            version,
+            ClientSettings::default(),
+            NixReader::builder().set_version(version).build(reader),
+            NixWriterBuilder::default().set_version(version).build(writer),
         );
         assert_eq!(ErrorKind::UnexpectedEof, daemon.handle_client().await.expect_err("Expecting eof").kind());
     }

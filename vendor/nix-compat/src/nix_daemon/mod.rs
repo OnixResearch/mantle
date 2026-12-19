@@ -5,6 +5,8 @@ use std::io::Result;
 use tokio::io::AsyncRead;
 use tracing::warn;
 use types::AddToStoreNarRequest;
+use types::BuildPathsWithResultsRequest;
+use types::KeyedBuildResult;
 use types::QueryValidPaths;
 use types::UnkeyedValidPathInfo;
 
@@ -74,6 +76,18 @@ pub trait NixDaemonIO: Sync {
     ) -> impl std::future::Future<Output = Result<()>> + Send
     where
         R: AsyncRead + Send + Unpin;
+
+    fn build_paths_with_results(
+        &self,
+        _request: &BuildPathsWithResultsRequest,
+    ) -> impl std::future::Future<Output = Result<Vec<KeyedBuildResult>>> + Send {
+        async move {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "BuildPathsWithResults is not implemented",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use nix_compat_derive::NixDeserialize;
@@ -275,4 +276,56 @@ pub struct AddToStoreNarRequest {
     pub repair: bool,
     // - dontCheckSigs :: [Bool64][se-Bool64]
     pub dont_check_sigs: bool,
+}
+
+/// Optional microsecond duration carried by `BuildResult` at protocol >= 1.37
+/// (`0` for absent, `1` followed by a `u64` microsecond value for present).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OptionalMicros(pub Option<u64>);
+
+impl NixSerialize for OptionalMicros {
+    async fn serialize<W>(&self, writer: &mut W) -> Result<(), W::Error>
+    where W: NixWrite {
+        match self.0 {
+            Some(us) => {
+                writer.write_number(1).await?;
+                writer.write_number(us).await
+            }
+            None => writer.write_number(0).await,
+        }
+    }
+}
+
+/// Request payload for [super::worker_protocol::Operation::BuildPathsWithResults] (op 46).
+#[derive(Debug, Clone, PartialEq, Eq, NixDeserialize, NixSerialize)]
+pub struct BuildPathsWithResultsRequest {
+    /// Legacy derived paths (`"<store_path>"` or `"<drv_path>!<out1,out2|*>"`).
+    pub paths: Vec<String>,
+    /// Build mode (`0` = Normal, `1` = Repair, `2` = Check).
+    pub build_mode: u64,
+}
+
+/// One entry in the response of [super::worker_protocol::Operation::BuildPathsWithResults] (op 46),
+/// matching Nix's `Serialise<KeyedBuildResult>` at protocol >= 1.29 (with optional CPU times at >= 1.37).
+#[derive(Debug, Clone, Default, PartialEq, Eq, NixSerialize)]
+pub struct KeyedBuildResult {
+    /// Requested derived path string.
+    pub path: String,
+    /// Nix `BuildResult::Status` discriminant (`0` = Built, `1` = Substituted, `2` = AlreadyValid, ...).
+    pub status: u64,
+    pub error_msg: String,
+    #[nix(version = "29..")]
+    pub times_built: u64,
+    #[nix(version = "29..")]
+    pub is_non_deterministic: bool,
+    #[nix(version = "29..")]
+    pub start_time: u64,
+    #[nix(version = "29..")]
+    pub stop_time: u64,
+    #[nix(version = "37..")]
+    pub cpu_user_us: OptionalMicros,
+    #[nix(version = "37..")]
+    pub cpu_system_us: OptionalMicros,
+    #[nix(version = "28..")]
+    pub built_outputs: BTreeMap<String, String>,
 }

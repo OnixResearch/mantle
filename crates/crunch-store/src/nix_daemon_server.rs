@@ -13,6 +13,7 @@
 //! [`BuildDerivationHook`].
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::io::Cursor;
 use std::path::Path;
@@ -22,6 +23,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
+use nix_compat::derivation::Derivation;
 use nix_compat::narinfo::NarInfo;
 use nix_compat::narinfo::Signature;
 use nix_compat::nixbase32;
@@ -31,6 +33,7 @@ use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
 use sha2::Digest as _;
 use sha2::Sha256;
+use snix_castore::Node;
 use snix_store::nar::ingest_nar_and_hash;
 use snix_store::path_info::PathInfo;
 use tokio::io::AsyncRead;
@@ -90,6 +93,7 @@ pub mod opcode {
     pub const IS_VALID_PATH: u64 = 1;
     pub const ENSURE_PATH: u64 = 10;
     pub const ADD_TEMP_ROOT: u64 = 11;
+    pub const ADD_INDIRECT_ROOT: u64 = 12;
     pub const SET_OPTIONS: u64 = 19;
     pub const QUERY_PATH_INFO: u64 = 26;
     pub const QUERY_PATH_FROM_HASH_PART: u64 = 29;
@@ -100,7 +104,9 @@ pub mod opcode {
     pub const NAR_FROM_PATH: u64 = 38;
     pub const ADD_TO_STORE_NAR: u64 = 39;
     pub const QUERY_MISSING: u64 = 40;
+    pub const QUERY_DERIVATION_OUTPUT_MAP: u64 = 41;
     pub const ADD_MULTIPLE_TO_STORE: u64 = 44;
+    pub const BUILD_PATHS_WITH_RESULTS: u64 = 46;
 }
 
 const MAX_WIRE_STRING_BYTES: u64 = 64 * 1024 * 1024;
@@ -538,9 +544,11 @@ fn put_build_result(out: &mut Vec<u8>, version: u64, result: &WireBuildResult) {
         put_u64(out, result.built_outputs.len() as u64);
         for (out_name, out_path) in &result.built_outputs {
             let id = format!("{PLACEHOLDER_DRV_HASH}!{out_name}");
+            // Nix `Realisation::toJSON()` stores the store path base name in `outPath`.
+            let out_base = out_path.rsplit('/').next().unwrap_or(out_path);
             let json = serde_json::json!({
                 "id": id,
-                "outPath": out_path,
+                "outPath": out_base,
                 "signatures": [],
                 "dependentRealisations": {},
             })
@@ -744,6 +752,11 @@ impl DaemonContext {
                 put_u64(&mut out, STDERR_LAST);
                 put_u64(&mut out, 1);
             }
+            opcode::ADD_INDIRECT_ROOT => {
+                let _path = read_string(r).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, 1);
+            }
             opcode::SET_OPTIONS => {
                 self.read_set_options(state, r).await?;
                 put_u64(&mut out, STDERR_LAST);
@@ -858,12 +871,28 @@ impl DaemonContext {
                 put_u64(&mut out, reply.download_size);
                 put_u64(&mut out, reply.nar_size);
             }
+            opcode::QUERY_DERIVATION_OUTPUT_MAP => {
+                let drv_path = read_string(r).await?;
+                let outputs = self.query_derivation_output_map(&drv_path).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, outputs.len() as u64);
+                for (name, path) in &outputs {
+                    put_str(&mut out, name);
+                    put_str(&mut out, path);
+                }
+            }
             opcode::ADD_MULTIPLE_TO_STORE => {
                 let repair = read_bool(r).await?;
                 let _dont_check_sigs = read_bool(r).await?;
                 let payload = read_framed(r, MAX_FRAMED_BYTES).await?;
                 self.add_multiple(&payload, repair).await?;
                 put_u64(&mut out, STDERR_LAST);
+            }
+            opcode::BUILD_PATHS_WITH_RESULTS => {
+                let paths = read_strings(r).await?;
+                let build_mode = read_u64(r).await?;
+                self.build_paths_with_results(state, paths, build_mode, w).await?;
+                return Ok(());
             }
             other => {
                 return Err(DaemonError::Fatal(format!(
@@ -1083,6 +1112,239 @@ impl DaemonContext {
         Ok(())
     }
 
+    async fn load_derivation(&self, drv_sp: &StorePath<String>) -> Result<Derivation, DaemonError> {
+        let bytes = if let Some(pi) = self
+            .store
+            .pathinfo_service()
+            .get(*drv_sp.digest())
+            .await
+            .map_err(|err| DaemonError::Op(format!("pathinfo lookup failed for {drv_sp}: {err}")))?
+        {
+            let Node::File { digest, .. } = &pi.node else {
+                return Err(DaemonError::Op(format!(
+                    "derivation store path '{drv_sp}' is not a regular file"
+                )));
+            };
+            let Some(mut reader) = self
+                .store
+                .blob_service()
+                .open_read(digest)
+                .await
+                .map_err(|err| DaemonError::Op(format!("reading derivation blob for {drv_sp}: {err}")))?
+            else {
+                return Err(DaemonError::Op(format!(
+                    "derivation blob missing for '{drv_sp}'"
+                )));
+            };
+            let mut buf = Vec::new();
+            reader
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|err| DaemonError::Op(format!("reading derivation bytes for {drv_sp}: {err}")))?;
+            buf
+        } else if let Some(root) = &self.config.host_store_root {
+            let disk_path = root.join(drv_sp.to_string());
+            tokio::fs::read(&disk_path).await.map_err(|err| {
+                DaemonError::Op(format!("derivation '{drv_sp}' not found in store or host_store_root: {err}"))
+            })?
+        } else {
+            return Err(DaemonError::Op(format!("derivation '{drv_sp}' is not present in store")));
+        };
+
+        Derivation::from_aterm_bytes(&bytes)
+            .map_err(|err| DaemonError::Op(format!("parsing derivation ATerm '{drv_sp}': {err:?}")))
+    }
+
+    async fn query_derivation_output_map(&self, drv_path: &str) -> Result<Vec<(String, String)>, DaemonError> {
+        let sp = self.parse_store_path(drv_path)?;
+        let drv = self.load_derivation(&sp).await?;
+        let store_dir = self.store_dir();
+        Ok(drv
+            .outputs
+            .iter()
+            .map(|(name, out)| (name.clone(), out.path_str_with_prefix(store_dir).into_owned()))
+            .collect())
+    }
+
+    async fn build_paths_with_results<W: AsyncWrite + Unpin + Send>(
+        &self,
+        state: &ConnState,
+        paths: Vec<String>,
+        build_mode: u64,
+        w: &mut W,
+    ) -> OpResult {
+        let mut built_drvs: BTreeMap<StorePath<String>, WireBuildResult> = BTreeMap::new();
+        let mut results: Vec<(String, WireBuildResult)> = Vec::with_capacity(paths.len());
+
+        for raw in paths {
+            let (base_raw, has_bang) = match raw.rsplit_once('!') {
+                Some((lhs, _rhs)) => (lhs, true),
+                None => (raw.as_str(), false),
+            };
+            let sp = self.parse_store_path(base_raw)?;
+            let res = if has_bang || sp.name().ends_with(".drv") {
+                self.build_drv_closure(state, &sp, build_mode, &mut built_drvs, w).await?
+            } else if !self.query_valid(vec![raw.clone()], true).await?.is_empty() {
+                WireBuildResult {
+                    status: 2, // AlreadyValid
+                    ..WireBuildResult::default()
+                }
+            } else {
+                WireBuildResult {
+                    status: 4, // InputRejected
+                    error_msg: format!("path '{raw}' is not valid"),
+                    ..WireBuildResult::default()
+                }
+            };
+            results.push((raw, res));
+        }
+
+        let mut out = Vec::new();
+        put_u64(&mut out, STDERR_LAST);
+        put_u64(&mut out, results.len() as u64);
+        for (path, res) in &results {
+            put_str(&mut out, path);
+            put_build_result(&mut out, state.version, res);
+        }
+        w.write_all(&out).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    async fn build_drv_closure<W: AsyncWrite + Unpin + Send>(
+        &self,
+        state: &ConnState,
+        drv_sp: &StorePath<String>,
+        build_mode: u64,
+        built_drvs: &mut BTreeMap<StorePath<String>, WireBuildResult>,
+        w: &mut W,
+    ) -> Result<WireBuildResult, DaemonError> {
+        if let Some(existing) = built_drvs.get(drv_sp) {
+            return Ok(existing.clone());
+        }
+        if !drv_sp.name().ends_with(".drv") {
+            return Err(DaemonError::Op(format!(
+                "derivation path '{drv_sp}' must end with '.drv'"
+            )));
+        }
+        let Some(hook) = &self.build_hook else {
+            return Err(DaemonError::Op(
+                "no BuildDerivationHook attached to Mantle nix daemon server".to_string(),
+            ));
+        };
+
+        let drv = self.load_derivation(drv_sp).await?;
+        let store_dir = self.store_dir().to_string();
+
+        // Recursively build input_derivations first and collect their output paths into input_srcs.
+        let mut input_srcs: BTreeSet<String> = drv
+            .input_sources
+            .iter()
+            .map(|sp| format!("{store_dir}/{sp}"))
+            .collect();
+
+        for (dep_sp, dep_out_names) in &drv.input_derivations {
+            let dep_res = Box::pin(self.build_drv_closure(state, dep_sp, build_mode, built_drvs, w)).await?;
+            if !matches!(dep_res.status, 0 | 1 | 2 | 13) {
+                let fail = WireBuildResult {
+                    status: 10, // DependencyFailed
+                    error_msg: format!(
+                        "dependency '{}' failed: {}",
+                        self.full_path(&dep_sp.to_string()),
+                        dep_res.error_msg
+                    ),
+                    ..WireBuildResult::default()
+                };
+                built_drvs.insert(drv_sp.clone(), fail.clone());
+                return Ok(fail);
+            }
+            let dep_drv = self.load_derivation(dep_sp).await?;
+            for out_name in dep_out_names {
+                if let Some(out) = dep_drv.outputs.get(out_name) {
+                    let abs = out.path_str_with_prefix(&store_dir);
+                    if !abs.is_empty() {
+                        input_srcs.insert(abs.into_owned());
+                    }
+                }
+            }
+        }
+
+        let outputs = drv
+            .outputs
+            .iter()
+            .map(|(name, out)| {
+                let (hash_algo, hash) = match &out.ca_hash {
+                    Some(CAHash::Flat(h)) => (
+                        h.algo().to_string(),
+                        data_encoding::HEXLOWER.encode(h.digest_as_bytes()),
+                    ),
+                    Some(CAHash::Nar(h)) => (
+                        format!("r:{}", h.algo()),
+                        data_encoding::HEXLOWER.encode(h.digest_as_bytes()),
+                    ),
+                    _ => (String::new(), String::new()),
+                };
+                WireBasicDerivationOutput {
+                    name: name.clone(),
+                    path: out.path_str_with_prefix(&store_dir).into_owned(),
+                    hash_algo,
+                    hash,
+                }
+            })
+            .collect();
+
+        let env = drv
+            .environment
+            .iter()
+            .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v.as_ref()).into_owned()))
+            .collect();
+
+        let basic_drv = WireBasicDerivation {
+            outputs,
+            input_srcs: input_srcs.into_iter().collect(),
+            platform: drv.system.clone(),
+            builder: drv.builder.clone(),
+            args: drv.arguments.clone(),
+            env,
+        };
+
+        let mut drv_wire_bytes = Vec::new();
+        encode_basic_derivation(&mut drv_wire_bytes, &basic_drv)?;
+        let request = BuildDerivationHookRequest {
+            drv_path: drv_sp.to_string(),
+            drv_wire_bytes,
+            parsed_drv: basic_drv,
+            build_mode: u32::try_from(build_mode)
+                .map_err(|_| DaemonError::Op(format!("invalid build mode {build_mode}")))?,
+            protocol: u32::try_from(state.version).unwrap_or(u32::MAX),
+            assign_id: self.next_assign_id.fetch_add(1, Ordering::Relaxed),
+            build_timeout: state.build_timeout,
+            max_silent_time: state.max_silent_time,
+        };
+        let output = hook.build_derivation(request).await?;
+
+        let mut stderr_buf = Vec::new();
+        for phase in &output.phases {
+            put_u64(&mut stderr_buf, STDERR_NEXT);
+            put_str(&mut stderr_buf, &format!("Running phase: {phase}\n"));
+        }
+        for line in &output.log_lines {
+            let mut text = String::from_utf8_lossy(line).into_owned();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            put_u64(&mut stderr_buf, STDERR_NEXT);
+            put_str(&mut stderr_buf, &text);
+        }
+        if !stderr_buf.is_empty() {
+            w.write_all(&stderr_buf).await?;
+            w.flush().await?;
+        }
+
+        built_drvs.insert(drv_sp.clone(), output.result.clone());
+        Ok(output.result)
+    }
+
     async fn add_multiple(&self, payload: &[u8], repair: bool) -> OpResult {
         let mut cursor = Cursor::new(payload);
         let mut count_buf = [0u8; 8];
@@ -1206,7 +1468,9 @@ impl DaemonContext {
             .await
             .map_err(|err| DaemonError::Op(format!("persisting PathInfo for {store_path}: {err}")))?;
 
-        if let Some(host_root) = &self.config.host_store_root {
+        if let Some(host_root) = &self.config.host_store_root
+            && crate::nix_grpc_server::dir_is_writable(host_root)
+        {
             let dest = host_root.join(store_path.to_string());
             let exists = std::fs::symlink_metadata(&dest).is_ok();
             if repair && exists {
@@ -1771,7 +2035,8 @@ mod tests {
         let id = client.string().await;
         assert!(id.ends_with("!out"), "{id}");
         let json: serde_json::Value = serde_json::from_str(&client.string().await).unwrap();
-        assert_eq!(json["outPath"], out_path.as_str());
+        let expected_base = out_path.rsplit('/').next().unwrap();
+        assert_eq!(json["outPath"], expected_base);
 
         handle.shutdown().await.unwrap();
     }
@@ -1951,5 +2216,103 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("not a socket"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn build_paths_with_results_and_query_derivation_output_map() {
+        use nix_compat::derivation::Output;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let dep_drv_sp = make_store_path("dep.drv", 0xa1);
+        let dep_out_sp = make_store_path("dep", 0xa2);
+        let root_drv_sp = make_store_path("root.drv", 0xa3);
+        let root_out_sp = make_store_path("root", 0xa4);
+
+        let dep_drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                Output {
+                    path: Some(dep_out_sp.clone()),
+                    ca_hash: None,
+                },
+            )]),
+            system: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            arguments: vec!["-c".to_string(), "echo dep > $out".to_string()],
+            environment: BTreeMap::from([("out".to_string(), full(&dep_out_sp).into())]),
+            ..Derivation::default()
+        };
+        let root_drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                Output {
+                    path: Some(root_out_sp.clone()),
+                    ca_hash: None,
+                },
+            )]),
+            input_derivations: BTreeMap::from([(
+                dep_drv_sp.clone(),
+                BTreeSet::from(["out".to_string()]),
+            )]),
+            system: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            arguments: vec!["-c".to_string(), "echo root > $out".to_string()],
+            environment: BTreeMap::from([("out".to_string(), full(&root_out_sp).into())]),
+            ..Derivation::default()
+        };
+
+        let _ = put_file_path(&store, "dep.drv", 0xa1, &dep_drv.to_aterm_bytes(), vec![], None).await;
+        let _ = put_file_path(
+            &store,
+            "root.drv",
+            0xa3,
+            &root_drv.to_aterm_bytes(),
+            vec![dep_drv_sp.clone()],
+            None,
+        )
+        .await;
+
+        let hook: Arc<dyn BuildDerivationHook> = Arc::new(StubHook);
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), Some(hook))
+            .await
+            .unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        client.set_options(&[("timeout", "60"), ("max-silent-time", "30")]).await;
+
+        let derived_path = format!("{}!out", full(&root_drv_sp));
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::BUILD_PATHS_WITH_RESULTS);
+        put_strs(&mut req, &[derived_path.clone()]);
+        put_u64(&mut req, 0); // bmNormal
+        client.send(&req).await;
+
+        let logs = client.stderr().await.unwrap();
+        assert!(logs.len() >= 4, "expected logs from both dep and root builds: {logs:?}");
+
+        assert_eq!(client.u64().await, 1); // 1 KeyedBuildResult
+        assert_eq!(client.string().await, derived_path);
+        assert_eq!(client.u64().await, 0); // Built
+        assert_eq!(client.string().await, "");
+        assert_eq!(client.u64().await, 1); // timesBuilt
+        assert_eq!(client.u64().await, 0); // isNonDeterministic
+        assert_eq!(client.u64().await, 10);
+        assert_eq!(client.u64().await, 20);
+        assert_eq!(client.u64().await, 1);
+        assert_eq!(client.u64().await, 5);
+        assert_eq!(client.u64().await, 0);
+        assert_eq!(client.u64().await, 1);
+        let id = client.string().await;
+        assert!(id.ends_with("!out"), "{id}");
+        let json: serde_json::Value = serde_json::from_str(&client.string().await).unwrap();
+        assert_eq!(json["outPath"], root_out_sp.to_string());
+
+        // QueryDerivationOutputMap (op 41)
+        client.op_with_path(opcode::QUERY_DERIVATION_OUTPUT_MAP, &full(&root_drv_sp)).await.unwrap();
+        assert_eq!(client.u64().await, 1);
+        assert_eq!(client.string().await, "out");
+        assert_eq!(client.string().await, full(&root_out_sp));
+
+        handle.shutdown().await.unwrap();
     }
 }

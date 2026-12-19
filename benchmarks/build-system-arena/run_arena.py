@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """
 Mantle Build System Arena — Head-to-head benchmark comparing:
-  - Mantle (mantled inotify+DICE daemon, parallel .rmeta early cutoff, mantle query, mantle test-cached)
-  - iets   (numtide/iets 0.4.1 incremental Nix evaluator + gRPC builder transport)
-  - Nix    (real upstream Nix 2.36.0, pure 20-derivation default.nix, local store)
+  - Mantle (mantled inotify+DICE daemon, full_link + .rmeta early cutoff, mantle query, mantle test-cached)
+  - iets   (numtide/iets 0.4.1 incremental Nix evaluator + live gRPC & Unix daemon builds)
+  - Nix    (real upstream Nix 2.36.0, pure N-derivation default.nix, local store)
   - Buck2  (live buck2 daemon + Starlark rustc rules)
   - Bazel  (live bazel 7 JVM server + Starlark rustc rules)
   - Cargo  (native Cargo workspace)
   - Ninja  (native build.ninja rustc DAG)
   - Make   (GNU Make -jN rustc DAG)
 
-All 8 build systems compile the EXACT same 20-crate Rust workspace using the
-EXACT same host `rustc` binary, offline, with zero per-invocation wrapper bias.
+All 8 build systems compile the EXACT same N-crate Rust diamond workspace
+(--scale 20 default, --scale 100, or custom LxP) using the EXACT same host
+`rustc` binary, offline, with end-to-end runnable `app_bin` verification.
 """
 
 import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import statistics
@@ -29,8 +31,104 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-NUM_LAYERS = 3
-CRATES_PER_LAYER = 6  # crate_00 (root) + 3*6 (18 mid crates) + app_bin = 20 crates
+DEFAULT_SCALE = "20"
+
+
+def parse_scale(scale: str) -> List[int]:
+    """Parse --scale preset ('20', '100') or 'LAYERSxPER_LAYER' / 'LAYERS,PER_LAYER' into layer sizes.
+
+    Total crates = 1 (crate_00) + sum(layer_sizes) + 1 (app_bin).
+      - '20'  -> [6, 6, 6]          = 20 crates
+      - '100' -> [24, 24, 24, 26]   = 100 crates (exact)
+    """
+    s = scale.strip().lower()
+    if s == "20":
+        return [6, 6, 6]
+    if s == "100":
+        return [24, 24, 24, 26]
+    m = re.fullmatch(r"(\d+)\s*[x,]\s*(\d+)", s)
+    if m:
+        layers, per_layer = int(m.group(1)), int(m.group(2))
+        if layers < 1 or per_layer < 1:
+            raise ValueError(f"Invalid scale {scale!r}: layers and per_layer must be >= 1")
+        return [per_layer] * layers
+    if s.isdigit():
+        total = int(s)
+        if total < 3:
+            raise ValueError(f"Invalid scale {scale!r}: total crate count must be >= 3")
+        mid = total - 2
+        layers = 3 if mid <= 30 else 4
+        base, rem = divmod(mid, layers)
+        if base == 0:
+            return [mid]
+        sizes = [base] * layers
+        sizes[-1] += rem
+        return sizes
+    raise ValueError(
+        f"Invalid --scale {scale!r}: expected '20', '100', integer >= 3, or 'LAYERSxPER_LAYER' (e.g. '4x24')"
+    )
+
+
+def verify_app_bin(bin_path: Path, env: Optional[Dict[str, str]] = None) -> int:
+    """Execute compiled app_bin and return parsed `arena_result=<int>` value."""
+    if not bin_path.is_file():
+        raise RuntimeError(f"Expected runnable binary not found: {bin_path}")
+    _, proc = run_cmd([str(bin_path)], bin_path.parent, env=env, check=True)
+    m = re.search(r"arena_result=(\d+)", proc.stdout)
+    if not m:
+        raise RuntimeError(
+            f"Binary {bin_path} did not print 'arena_result=<u64>'. STDOUT={proc.stdout!r}"
+        )
+    return int(m.group(1))
+
+
+def extract_mantle_app_bin(resp: Dict[str, Any], mantle_out: Path) -> Optional[Path]:
+    """Extract runnable app_bin path from mantled build_workspace RPC response, if present."""
+    bin_outs = resp.get("binary_outputs")
+    if isinstance(bin_outs, dict):
+        val = bin_outs.get("app_bin")
+        if isinstance(val, str) and Path(val).is_file():
+            return Path(val)
+        for k, v in bin_outs.items():
+            if k == "app_bin" or (isinstance(v, str) and Path(v).name == "app_bin"):
+                p = Path(v)
+                if p.is_file():
+                    return p
+    elif isinstance(bin_outs, list):
+        for item in bin_outs:
+            if isinstance(item, str) and Path(item).name == "app_bin" and Path(item).is_file():
+                return Path(item)
+            if isinstance(item, dict):
+                p_str = item.get("path") or item.get("binary")
+                if p_str and (item.get("name") == "app_bin" or Path(p_str).name == "app_bin"):
+                    if Path(p_str).is_file():
+                        return Path(p_str)
+    # Fallback: check standard output location only if daemon indicated full_link
+    if resp.get("full_link"):
+        cand = mantle_out / "app_bin"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def wait_for_tcp_port(host: str, port: int, timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.1):
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def wait_for_unix_socket(sock_path: Path, timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if sock_path.exists():
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def which_or_none(name: str) -> Optional[str]:
@@ -89,14 +187,16 @@ def mantled_rpc(sock_path: Path, req: Dict[str, Any]) -> Tuple[float, Dict[str, 
     return elapsed_ms, resp
 
 
-def build_dag_spec() -> List[Tuple[str, str, List[str]]]:
+def build_dag_spec(layer_sizes: Optional[List[int]] = None) -> List[Tuple[str, str, List[str]]]:
     """Return list of (crate_name, kind ['lib'|'bin'], deps) in topological order."""
+    if layer_sizes is None:
+        layer_sizes = parse_scale(DEFAULT_SCALE)
     crates: List[Tuple[str, str, List[str]]] = [("crate_00", "lib", [])]
     prev_layer = ["crate_00"]
     idx = 1
-    for _layer in range(NUM_LAYERS):
+    for layer_width in layer_sizes:
         cur_layer = []
-        for pos in range(CRATES_PER_LAYER):
+        for pos in range(layer_width):
             name = f"crate_{idx:02d}"
             # Diamond dependencies: depend on 2 crates from previous layer (or root)
             if len(prev_layer) == 1:
@@ -184,7 +284,7 @@ def generate_workspace(root: Path, rustc_path: str, crates: List[Tuple[str, str,
             f"[dependencies]\n{dep_lines}\n"
         )
         if name == "crate_00":
-            (cdir / "src" / "lib.rs").write_text(root_crate_source(1))
+            (cdir / "src" / "lib.rs").write_text(root_crate_source(100))
         elif kind == "lib":
             (cdir / "src" / "lib.rs").write_text(mid_crate_source(name, deps))
         else:
@@ -651,7 +751,12 @@ def median_ms(fn: Callable[[], float], repeats: int) -> float:
     return round(statistics.median(samples), 2)
 
 
-def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[str, Any]:
+def run_arena(
+    mantle_bin: str,
+    repeats: int,
+    json_out: Optional[Path],
+    scale: str = DEFAULT_SCALE,
+) -> Dict[str, Any]:
     rustc_bin = which_or_none("rustc")
     if not rustc_bin:
         raise RuntimeError("rustc not found on PATH")
@@ -680,13 +785,16 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             pass
 
     nproc = str(os.cpu_count() or 8)
-    crates = build_dag_spec()
+    layer_sizes = parse_scale(scale)
+    crates = build_dag_spec(layer_sizes)
 
     results: Dict[str, Any] = {
         "meta": {
             "host": platform.node(),
             "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "cpus": int(nproc),
+            "scale": scale,
+            "layer_sizes": layer_sizes,
             "crate_count": len(crates),
             "repeats": repeats,
             "tools": {},
@@ -701,6 +809,7 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             "eval_noop_ms": {},
             "eval_after_edit_ms": {},
         },
+        "verified_binaries": {},
         "notes": {},
     }
 
@@ -727,9 +836,12 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
         env["RUSTC"] = rustc_bin
 
         # =====================================================================
-        # 1. MANTLE (live mantled daemon + inotify + .rmeta early cutoff + query + test-cached)
+        # 1. MANTLE (live mantled daemon + inotify + full_link + .rmeta early cutoff + query + test-cached)
         # =====================================================================
-        print("[arena] Benchmarking Mantle (mantled + inotify DICE + .rmeta early cutoff)...", file=sys.stderr)
+        print(
+            f"[arena] Benchmarking Mantle ({len(crates)} crates, full_link + inotify DICE + .rmeta early cutoff)...",
+            file=sys.stderr,
+        )
         mantled_sock = tmp / "mantled.sock"
         mantle_out = tmp / "mantle_out"
         mantle_trace = tmp / "mantle_trace.json"
@@ -747,7 +859,7 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             _, pong = mantled_rpc(mantled_sock, {"op": "ping"})
             mantled_rpc(mantled_sock, {"op": "watch_dir", "path": str(ws / "crates" / "crate_00" / "src")})
 
-            # Cold build
+            # Cold build (request honest full_link runnable binary mode)
             cold_ms, cold_resp = mantled_rpc(
                 mantled_sock,
                 {
@@ -755,18 +867,32 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                     "workspace": str(ws),
                     "out_dir": str(mantle_out),
                     "trace_out": str(mantle_trace),
+                    "full_link": True,
                 },
             )
             results["scenarios"]["cold_build_ms"]["mantle"] = round(cold_ms, 2)
+            mantle_bin_path = extract_mantle_app_bin(cold_resp, mantle_out)
+            mantle_cold_val: Optional[int] = None
+            if mantle_bin_path is not None:
+                mantle_cold_val = verify_app_bin(mantle_bin_path, env)
+                results["notes"]["mantle_mode"] = "full_link (verified runnable app_bin)"
+            else:
+                results["notes"]["mantle_mode"] = "rmeta-only (legacy mantled without full_link)"
             results["notes"]["mantle_cold"] = (
-                f"crates={cold_resp['crate_count']} compiled_rmeta={cold_resp['compiled_rmeta']}"
+                f"crates={cold_resp['crate_count']} compiled_rmeta={cold_resp['compiled_rmeta']} "
+                f"full_link={mantle_bin_path is not None}"
             )
 
             # No-op incremental
             def mantle_noop() -> float:
                 ms, r = mantled_rpc(
                     mantled_sock,
-                    {"op": "build_workspace", "workspace": str(ws), "out_dir": str(mantle_out)},
+                    {
+                        "op": "build_workspace",
+                        "workspace": str(ws),
+                        "out_dir": str(mantle_out),
+                        "full_link": True,
+                    },
                 )
                 assert r["compiled_rmeta"] == 0, f"expected 0 compiled on noop, got {r}"
                 return ms
@@ -778,7 +904,12 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                 os.utime(root_rs, None)
                 ms, r = mantled_rpc(
                     mantled_sock,
-                    {"op": "build_workspace", "workspace": str(ws), "out_dir": str(mantle_out)},
+                    {
+                        "op": "build_workspace",
+                        "workspace": str(ws),
+                        "out_dir": str(mantle_out),
+                        "full_link": True,
+                    },
                 )
                 assert r["compiled_rmeta"] == 0, f"expected 0 compiled on touch, got {r}"
                 return ms
@@ -787,14 +918,21 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
 
             # Private-body edit early cutoff
             edit_counter = [100]
+            mantle_last_resp: List[Dict[str, Any]] = [{}]
 
             def mantle_private_edit() -> float:
                 edit_counter[0] += 1
                 root_rs.write_text(root_crate_source(edit_counter[0]))
                 ms, r = mantled_rpc(
                     mantled_sock,
-                    {"op": "build_workspace", "workspace": str(ws), "out_dir": str(mantle_out)},
+                    {
+                        "op": "build_workspace",
+                        "workspace": str(ws),
+                        "out_dir": str(mantle_out),
+                        "full_link": True,
+                    },
                 )
+                mantle_last_resp[0] = r
                 results["notes"]["mantle_early_cutoff"] = (
                     f"compiled={r['compiled_rmeta']}/{r['crate_count']} "
                     f"skipped_via_early_cutoff={r['skipped_downstream_via_early_cutoff']}"
@@ -804,6 +942,21 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             results["scenarios"]["private_edit_early_cutoff_ms"]["mantle"] = median_ms(
                 mantle_private_edit, repeats
             )
+
+            # Verify runnable app_bin output changed after private-body edit (if full_link supported)
+            edit_bin_path = extract_mantle_app_bin(mantle_last_resp[0], mantle_out) or mantle_bin_path
+            if edit_bin_path is not None and mantle_cold_val is not None:
+                mantle_edit_val = verify_app_bin(edit_bin_path, env)
+                if mantle_edit_val == mantle_cold_val:
+                    raise RuntimeError(
+                        f"Mantle full_link app_bin output did NOT change after private-body edit "
+                        f"(both {mantle_cold_val})"
+                    )
+                results["verified_binaries"]["mantle"] = {
+                    "cold_result": mantle_cold_val,
+                    "after_edit_result": mantle_edit_val,
+                    "changed": True,
+                }
 
             # Reset root_rs cleanly
             root_rs.write_text(root_crate_source(1))
@@ -886,6 +1039,8 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
 
             cold_ms, _ = run_cmd([cargo_bin, "build", "--offline", "-q"], ws, cenv)
             results["scenarios"]["cold_build_ms"]["cargo"] = round(cold_ms, 2)
+            cargo_bin_out = cargo_target / "debug" / "app_bin"
+            cargo_cold_val = verify_app_bin(cargo_bin_out, cenv)
 
             results["scenarios"]["noop_incremental_ms"]["cargo"] = median_ms(
                 lambda: run_cmd([cargo_bin, "build", "--offline", "-q"], ws, cenv)[0],
@@ -906,6 +1061,13 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             results["scenarios"]["private_edit_early_cutoff_ms"]["cargo"] = median_ms(
                 cargo_private_edit, repeats
             )
+            cargo_edit_val = verify_app_bin(cargo_bin_out, cenv)
+            assert cargo_edit_val != cargo_cold_val, f"cargo app_bin did not update: {cargo_cold_val}"
+            results["verified_binaries"]["cargo"] = {
+                "cold_result": cargo_cold_val,
+                "after_edit_result": cargo_edit_val,
+                "changed": True,
+            }
             root_rs.write_text(root_crate_source(1))
 
             results["scenarios"]["graph_query_rdeps_ms"]["cargo (metadata)"] = median_ms(
@@ -926,6 +1088,8 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             print("[arena] Benchmarking Ninja...", file=sys.stderr)
             cold_ms, _ = run_cmd([ninja_bin, "-j", nproc], ws, env)
             results["scenarios"]["cold_build_ms"]["ninja"] = round(cold_ms, 2)
+            ninja_bin_out = ws / "_ninja_out" / "app_bin"
+            ninja_cold_val = verify_app_bin(ninja_bin_out, env)
 
             results["scenarios"]["noop_incremental_ms"]["ninja"] = median_ms(
                 lambda: run_cmd([ninja_bin, "-j", nproc], ws, env)[0],
@@ -946,6 +1110,13 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             results["scenarios"]["private_edit_early_cutoff_ms"]["ninja"] = median_ms(
                 ninja_private_edit, repeats
             )
+            ninja_edit_val = verify_app_bin(ninja_bin_out, env)
+            assert ninja_edit_val != ninja_cold_val, f"ninja app_bin did not update: {ninja_cold_val}"
+            results["verified_binaries"]["ninja"] = {
+                "cold_result": ninja_cold_val,
+                "after_edit_result": ninja_edit_val,
+                "changed": True,
+            }
             root_rs.write_text(root_crate_source(1))
 
         # =====================================================================
@@ -955,6 +1126,8 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             print("[arena] Benchmarking GNU Make...", file=sys.stderr)
             cold_ms, _ = run_cmd([make_bin, f"-j{nproc}"], ws, env)
             results["scenarios"]["cold_build_ms"]["make"] = round(cold_ms, 2)
+            make_bin_out = ws / "_make_out" / "app_bin"
+            make_cold_val = verify_app_bin(make_bin_out, env)
 
             results["scenarios"]["noop_incremental_ms"]["make"] = median_ms(
                 lambda: run_cmd([make_bin, f"-j{nproc}"], ws, env)[0],
@@ -975,6 +1148,13 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             results["scenarios"]["private_edit_early_cutoff_ms"]["make"] = median_ms(
                 make_private_edit, repeats
             )
+            make_edit_val = verify_app_bin(make_bin_out, env)
+            assert make_edit_val != make_cold_val, f"make app_bin did not update: {make_cold_val}"
+            results["verified_binaries"]["make"] = {
+                "cold_result": make_cold_val,
+                "after_edit_result": make_edit_val,
+                "changed": True,
+            }
             root_rs.write_text(root_crate_source(1))
 
         # =====================================================================
@@ -987,6 +1167,11 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
             try:
                 cold_ms, _ = run_cmd(b2 + ["build", "//crates/app_bin:app_bin"], ws, env)
                 results["scenarios"]["cold_build_ms"]["buck2"] = round(cold_ms, 2)
+                _, b2_out_p = run_cmd(
+                    b2 + ["build", "//crates/app_bin:app_bin", "--show-full-simple-output"], ws, env
+                )
+                buck2_bin_out = Path(b2_out_p.stdout.strip().splitlines()[-1])
+                buck2_cold_val = verify_app_bin(buck2_bin_out, env)
 
                 results["scenarios"]["noop_incremental_ms"]["buck2"] = median_ms(
                     lambda: run_cmd(b2 + ["build", "//crates/app_bin:app_bin"], ws, env)[0],
@@ -1007,6 +1192,16 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                 results["scenarios"]["private_edit_early_cutoff_ms"]["buck2"] = median_ms(
                     buck2_private_edit, repeats
                 )
+                _, b2_edit_p = run_cmd(
+                    b2 + ["build", "//crates/app_bin:app_bin", "--show-full-simple-output"], ws, env
+                )
+                buck2_edit_val = verify_app_bin(Path(b2_edit_p.stdout.strip().splitlines()[-1]), env)
+                assert buck2_edit_val != buck2_cold_val, f"buck2 app_bin did not update: {buck2_cold_val}"
+                results["verified_binaries"]["buck2"] = {
+                    "cold_result": buck2_cold_val,
+                    "after_edit_result": buck2_edit_val,
+                    "changed": True,
+                }
                 root_rs.write_text(root_crate_source(1))
 
                 results["scenarios"]["graph_query_rdeps_ms"]["buck2"] = median_ms(
@@ -1040,6 +1235,8 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                     env,
                 )
                 results["scenarios"]["cold_build_ms"]["bazel"] = round(cold_ms, 2)
+                bazel_bin_out = ws / "bazel-bin" / "crates" / "app_bin" / "app_bin"
+                bazel_cold_val = verify_app_bin(bazel_bin_out, env)
 
                 results["scenarios"]["noop_incremental_ms"]["bazel"] = median_ms(
                     lambda: run_cmd(
@@ -1072,6 +1269,13 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                 results["scenarios"]["private_edit_early_cutoff_ms"]["bazel"] = median_ms(
                     bazel_private_edit, repeats
                 )
+                bazel_edit_val = verify_app_bin(bazel_bin_out, env)
+                assert bazel_edit_val != bazel_cold_val, f"bazel app_bin did not update: {bazel_cold_val}"
+                results["verified_binaries"]["bazel"] = {
+                    "cold_result": bazel_cold_val,
+                    "after_edit_result": bazel_edit_val,
+                    "changed": True,
+                }
                 root_rs.write_text(root_crate_source(1))
 
                 results["scenarios"]["graph_query_rdeps_ms"]["bazel"] = median_ms(
@@ -1099,7 +1303,7 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
         # 7. NIX (real upstream Nix 2.36.0 with local daemon-less store!)
         # =====================================================================
         if nix_bin:
-            print("[arena] Benchmarking Nix (pure 20-derivation default.nix)...", file=sys.stderr)
+            print(f"[arena] Benchmarking Nix (pure {len(crates)}-derivation default.nix)...", file=sys.stderr)
             nix_local_store = tmp / "nix_local_store"
             nix_local_state = tmp / "nix_local_state"
             nix_local_log = tmp / "nix_local_log"
@@ -1124,9 +1328,22 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                 nproc,
             ]
 
+            def resolve_nix_app_bin(out_path_str: str) -> Path:
+                p = Path(out_path_str) / "bin" / "app_bin"
+                if p.is_file():
+                    return p
+                alt = Path(out_path_str.replace("/nix/store", str(nix_local_store), 1)) / "bin" / "app_bin"
+                return alt
+
             try:
-                cold_ms, _ = run_cmd(nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link"], ws, env)
+                cold_ms, nix_cold_p = run_cmd(
+                    nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link", "--print-out-paths"],
+                    ws,
+                    env,
+                )
                 results["scenarios"]["cold_build_ms"]["nix"] = round(cold_ms, 2)
+                nix_cold_out = nix_cold_p.stdout.strip().splitlines()[-1]
+                nix_cold_val = verify_app_bin(resolve_nix_app_bin(nix_cold_out), env)
 
                 results["scenarios"]["noop_incremental_ms"]["nix"] = median_ms(
                     lambda: run_cmd(nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link"], ws, env)[0],
@@ -1139,14 +1356,29 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
 
                 results["scenarios"]["touch_mtime_only_ms"]["nix"] = median_ms(nix_touch, repeats)
 
+                nix_last_out: List[str] = [""]
+
                 def nix_private_edit() -> float:
                     edit_counter[0] += 1
                     root_rs.write_text(root_crate_source(edit_counter[0]))
-                    return run_cmd(nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link"], ws, env)[0]
+                    ms, p = run_cmd(
+                        nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link", "--print-out-paths"],
+                        ws,
+                        env,
+                    )
+                    nix_last_out[0] = p.stdout.strip().splitlines()[-1]
+                    return ms
 
                 results["scenarios"]["private_edit_early_cutoff_ms"]["nix"] = median_ms(
                     nix_private_edit, repeats
                 )
+                nix_edit_val = verify_app_bin(resolve_nix_app_bin(nix_last_out[0]), env)
+                assert nix_edit_val != nix_cold_val, f"nix app_bin did not update: {nix_cold_val}"
+                results["verified_binaries"]["nix"] = {
+                    "cold_result": nix_cold_val,
+                    "after_edit_result": nix_edit_val,
+                    "changed": True,
+                }
                 root_rs.write_text(root_crate_source(1))
                 run_cmd(nix_base + ["build", "-f", "default.nix", "app_bin", "--no-link"], ws, env)
 
@@ -1193,10 +1425,13 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                     subprocess.run(["chmod", "-R", "u+w", str(nix_local_store)], check=False)
 
         # =====================================================================
-        # 8. IETS (numtide/iets 0.4.1 incremental Nix evaluator + tracing/IR cache)
+        # 8. IETS (numtide/iets 0.4.1 incremental Nix evaluator + live gRPC & Unix daemon builds)
         # =====================================================================
         if iets_bin:
-            print("[arena] Benchmarking iets 0.4.1 (incremental tracing+IR cache evaluator)...", file=sys.stderr)
+            print(
+                "[arena] Benchmarking iets 0.4.1 (incremental tracing+IR cache evaluator + live gRPC/Unix builds)...",
+                file=sys.stderr,
+            )
             iets_cache = tmp / "iets_cache"
             iets_eval_cmd = [
                 iets_bin,
@@ -1239,6 +1474,178 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
                 repeats,
             )
 
+            # 8a. Live `iets build --builder grpc://127.0.0.1:<port>?insecure=true`
+            grpc_port = find_free_tcp_port()
+            grpc_state = tmp / "iets_grpc_state"
+            grpc_store = tmp / "iets_grpc_store"
+            grpc_host_store = tmp / "iets_grpc_host_store"
+            grpc_cache = tmp / "iets_grpc_cache"
+            grpc_host_store.mkdir(parents=True, exist_ok=True)
+            grpc_store.mkdir(parents=True, exist_ok=True)
+            grpc_proc = subprocess.Popen(
+                [
+                    mantle_bin,
+                    "store",
+                    "serve-grpc",
+                    "--bind",
+                    f"127.0.0.1:{grpc_port}",
+                    "--state-dir",
+                    str(grpc_state),
+                    "--store",
+                    str(grpc_store),
+                    "--host-store",
+                    str(grpc_host_store),
+                    "--nix-compat",
+                    "--trusted",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            try:
+                if wait_for_tcp_port("127.0.0.1", grpc_port, timeout_s=5.0):
+                    iets_grpc_cmd = [
+                        iets_bin,
+                        "build",
+                        "--builder",
+                        f"grpc://127.0.0.1:{grpc_port}?insecure=true",
+                        "--cache-dir",
+                        str(grpc_cache),
+                        "-f",
+                        "default.nix",
+                        "-A",
+                        "app_bin",
+                    ]
+                    cold_ms, grpc_p = run_cmd(iets_grpc_cmd, ws, env, check=False)
+                    if grpc_p.returncode == 0:
+                        results["scenarios"]["cold_build_ms"]["iets (grpc)"] = round(cold_ms, 2)
+                        results["scenarios"]["noop_incremental_ms"]["iets (grpc)"] = median_ms(
+                            lambda: run_cmd(iets_grpc_cmd, ws, env)[0],
+                            repeats,
+                        )
+
+                        def iets_grpc_touch() -> float:
+                            os.utime(root_rs, None)
+                            return run_cmd(iets_grpc_cmd, ws, env)[0]
+
+                        results["scenarios"]["touch_mtime_only_ms"]["iets (grpc)"] = median_ms(
+                            iets_grpc_touch, repeats
+                        )
+
+                        def iets_grpc_edit() -> float:
+                            edit_counter[0] += 1
+                            root_rs.write_text(root_crate_source(edit_counter[0]))
+                            return run_cmd(iets_grpc_cmd, ws, env)[0]
+
+                        results["scenarios"]["private_edit_early_cutoff_ms"]["iets (grpc)"] = median_ms(
+                            iets_grpc_edit, repeats
+                        )
+                        root_rs.write_text(root_crate_source(1))
+                        results["notes"]["iets_grpc"] = "live iets build over mantle store serve-grpc succeeded"
+                    else:
+                        err_line = (grpc_p.stderr.strip() or grpc_p.stdout.strip()).splitlines()
+                        tail = err_line[-1] if err_line else f"rc={grpc_p.returncode}"
+                        results["notes"]["iets_grpc"] = f"transport note (rc={grpc_p.returncode}): {tail[:200]}"
+                else:
+                    results["notes"]["iets_grpc"] = "serve-grpc did not bind within 5s"
+            except Exception as exc:
+                results["notes"]["iets_grpc"] = f"transport note: {str(exc)[:200]}"
+            finally:
+                grpc_proc.terminate()
+                try:
+                    grpc_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    grpc_proc.kill()
+                for d in (grpc_store, grpc_host_store):
+                    if d.exists():
+                        subprocess.run(["chmod", "-R", "u+w", str(d)], check=False)
+
+            # 8b. Live `iets build --builder unix://<sock>`
+            unix_sock = tmp / "mantle-nix-daemon.sock"
+            unix_state = tmp / "iets_unix_state"
+            unix_store = tmp / "iets_unix_store"
+            unix_host_store = tmp / "iets_unix_host_store"
+            unix_cache = tmp / "iets_unix_cache"
+            unix_host_store.mkdir(parents=True, exist_ok=True)
+            unix_store.mkdir(parents=True, exist_ok=True)
+            unix_proc = subprocess.Popen(
+                [
+                    mantle_bin,
+                    "store",
+                    "serve-nix-daemon",
+                    "--socket",
+                    str(unix_sock),
+                    "--state-dir",
+                    str(unix_state),
+                    "--store",
+                    str(unix_store),
+                    "--host-store",
+                    str(unix_host_store),
+                    "--nix-compat",
+                    "--trusted",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            try:
+                if wait_for_unix_socket(unix_sock, timeout_s=5.0):
+                    iets_unix_cmd = [
+                        iets_bin,
+                        "build",
+                        "--builder",
+                        f"unix://{unix_sock}",
+                        "--cache-dir",
+                        str(unix_cache),
+                        "-f",
+                        "default.nix",
+                        "-A",
+                        "app_bin",
+                    ]
+                    cold_ms, unix_p = run_cmd(iets_unix_cmd, ws, env, check=False)
+                    if unix_p.returncode == 0:
+                        results["scenarios"]["cold_build_ms"]["iets (unix)"] = round(cold_ms, 2)
+                        results["scenarios"]["noop_incremental_ms"]["iets (unix)"] = median_ms(
+                            lambda: run_cmd(iets_unix_cmd, ws, env)[0],
+                            repeats,
+                        )
+
+                        def iets_unix_touch() -> float:
+                            os.utime(root_rs, None)
+                            return run_cmd(iets_unix_cmd, ws, env)[0]
+
+                        results["scenarios"]["touch_mtime_only_ms"]["iets (unix)"] = median_ms(
+                            iets_unix_touch, repeats
+                        )
+
+                        def iets_unix_edit() -> float:
+                            edit_counter[0] += 1
+                            root_rs.write_text(root_crate_source(edit_counter[0]))
+                            return run_cmd(iets_unix_cmd, ws, env)[0]
+
+                        results["scenarios"]["private_edit_early_cutoff_ms"]["iets (unix)"] = median_ms(
+                            iets_unix_edit, repeats
+                        )
+                        root_rs.write_text(root_crate_source(1))
+                        results["notes"]["iets_unix"] = "live iets build over mantle store serve-nix-daemon succeeded"
+                    else:
+                        err_line = (unix_p.stderr.strip() or unix_p.stdout.strip()).splitlines()
+                        tail = err_line[-1] if err_line else f"rc={unix_p.returncode}"
+                        results["notes"]["iets_unix"] = f"transport note (rc={unix_p.returncode}): {tail[:200]}"
+                else:
+                    results["notes"]["iets_unix"] = "serve-nix-daemon did not create socket within 5s"
+            except Exception as exc:
+                results["notes"]["iets_unix"] = f"transport note: {str(exc)[:200]}"
+            finally:
+                unix_proc.terminate()
+                try:
+                    unix_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    unix_proc.kill()
+                for d in (unix_store, unix_host_store):
+                    if d.exists():
+                        subprocess.run(["chmod", "-R", "u+w", str(d)], check=False)
+
     if json_out:
         json_out.write_text(json.dumps(results, indent=2) + "\n")
     return results
@@ -1246,10 +1653,13 @@ def run_arena(mantle_bin: str, repeats: int, json_out: Optional[Path]) -> Dict[s
 
 def render_markdown(results: Dict[str, Any]) -> str:
     meta = results["meta"]
+    crate_count = meta["crate_count"]
+    layer_sizes = meta.get("layer_sizes", [])
     lines = [
-        f"# Mantle Build System Arena ({meta['crate_count']}-Crate Rust Diamond DAG)",
+        f"# Mantle Build System Arena ({crate_count}-Crate Rust Diamond DAG)",
         "",
         f"- **Host**: `{meta['host']}` (`{meta['os']}`, `{meta['cpus']}` CPUs)",
+        f"- **Scale**: `--scale {meta.get('scale', '20')}` (`crate_00` -> layers `{layer_sizes}` -> `app_bin` = `{crate_count}` crates)",
         f"- **Repeats**: median of `{meta['repeats']}` runs per warm scenario (same host `rustc`, 100% offline)",
         "",
         "## Tool Versions",
@@ -1259,7 +1669,7 @@ def render_markdown(results: Dict[str, Any]) -> str:
     lines.append("")
 
     titles = [
-        ("cold_build_ms", "1. Cold Build (20-Crate Rust Workspace)"),
+        ("cold_build_ms", f"1. Cold Build ({crate_count}-Crate Rust Workspace)"),
         ("noop_incremental_ms", "2. No-Op Incremental Build (0 Files Changed)"),
         ("touch_mtime_only_ms", "3. `touch` Only (mtime Changed, Content Identical)"),
         ("private_edit_early_cutoff_ms", "4. Root Crate Private-Body Edit (Public API Unchanged — Early Cutoff)"),
@@ -1285,6 +1695,18 @@ def render_markdown(results: Dict[str, Any]) -> str:
             lines.append(f"| `{tool}` | {ms:.2f} ms | {tag} |")
         lines.append("")
 
+    if results.get("verified_binaries"):
+        lines.append("## End-to-End Runnable Binary Verification (`app_bin`)")
+        lines.append("")
+        lines.append("| Build System | Cold `arena_result` | After Private Edit | Output Updated? |")
+        lines.append("|---|---:|---:|---|")
+        for tool, info in results["verified_binaries"].items():
+            lines.append(
+                f"| `{tool}` | `{info['cold_result']}` | `{info['after_edit_result']}` | "
+                f"{'YES' if info['changed'] else 'NO'} |"
+            )
+        lines.append("")
+
     if results.get("notes"):
         lines.append("## Details")
         for k, v in results["notes"].items():
@@ -1296,12 +1718,17 @@ def render_markdown(results: Dict[str, Any]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Mantle Build System Arena benchmark")
     parser.add_argument("--mantle-bin", default=which_or_none("mantle") or "/home/brittonr/.local/bin/mantle")
+    parser.add_argument(
+        "--scale",
+        default=DEFAULT_SCALE,
+        help="Workspace scale preset ('20' default, '100' exact 100 crates, or 'LAYERSxPER_LAYER' e.g. '4x24')",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--md-out", type=Path, default=None)
     args = parser.parse_args()
 
-    results = run_arena(args.mantle_bin, args.repeats, args.json_out)
+    results = run_arena(args.mantle_bin, args.repeats, args.json_out, scale=args.scale)
     md = render_markdown(results)
     if args.md_out:
         args.md_out.write_text(md)

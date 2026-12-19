@@ -6,27 +6,38 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use data_encoding::HEXLOWER;
+use ed25519_dalek::SigningKey;
 use mantle_dice::{CommitReport, DiceEngine, DiceKey, hash_bytes};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, oneshot};
 
+use crate::binary_provenance_verify::{
+    MantleProvenanceClaims, SLSA_PROVENANCE_SCHEMA_V1, sign_provenance_claims, stamp_signed_provenance_on_elf,
+};
 use crate::errors::RunError;
 use crate::graph_query_ide::{
     BuildTargetGraph, BuildTraceRecorder, CriticalPathReport, TraceSpan, TraceSpanCategory, eval_graph_query,
 };
 use crate::rust_pipelining::{
-    PipelinedBuildGraph, PipelinedCrateSpec, RmetaEarlyCutoffReport, execute_pipelined_rust_with_early_cutoff,
-    plan_pipelined_rust_graph,
+    FullPipelinedBuildReport, PipelinedBuildGraph, PipelinedCrateSpec, RmetaEarlyCutoffReport,
+    execute_full_pipelined_rust_build, execute_pipelined_rust_with_early_cutoff, plan_pipelined_rust_graph,
+    refresh_pipelined_binary_sidecar,
 };
 use crate::sandbox_profile_hash::{compute_sandbox_profile_hash, detect_current_sandbox_profile};
 
 const MANIFEST_NAME: &str = "Cargo.toml";
 const DEFAULT_EDITION: &str = "2015";
 const MANTLED_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MANTLED_SNAPSHOT_VERSION: u32 = 1;
+
+static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn internal(msg: impl Into<String>) -> RunError {
     RunError::Internal(msg.into())
@@ -705,19 +716,38 @@ pub struct MantledConfig {
     pub sandbox_mode: String,
     pub network_mode: String,
     pub fleet_peers: Vec<String>,
+    /// Optional path for persistent cross-restart DICE epoch and `.rmeta` hash snapshots.
+    #[serde(default)]
+    pub snapshot_path: Option<PathBuf>,
 }
 
 impl MantledConfig {
     /// Creates a `MantledConfig` with standard local defaults for `socket_path`.
     pub fn new(socket_path: PathBuf) -> Self {
+        let snapshot_path = Some(
+            socket_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("mantled-snapshot.json"),
+        );
         Self {
             socket_path,
             store_prefix: "/nix/store".to_string(),
             sandbox_mode: "local".to_string(),
             network_mode: "restricted".to_string(),
             fleet_peers: Vec::new(),
+            snapshot_path,
         }
     }
+}
+
+/// Persistent cross-restart snapshot of `mantled` DICE epoch and `.rmeta` hashes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MantledSnapshot {
+    pub version: u32,
+    pub dice_epoch: u64,
+    pub prev_rmeta_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
 }
 
 /// Serializable/deserializable mirror of [`CriticalPathReport`] for RPC responses.
@@ -762,6 +792,10 @@ pub enum MantledRequest {
         workspace: PathBuf,
         out_dir: PathBuf,
         trace_out: Option<PathBuf>,
+        #[serde(default)]
+        full_link: bool,
+        #[serde(default)]
+        stamp_provenance: bool,
     },
     LastTrace,
     Shutdown,
@@ -778,6 +812,8 @@ pub enum MantledResponse {
         watched_dirs: Vec<PathBuf>,
         fleet_peers: Vec<String>,
         sandbox_hash: String,
+        #[serde(default)]
+        signing_pubkey_hex: String,
     },
     Watched {
         path: PathBuf,
@@ -791,10 +827,18 @@ pub enum MantledResponse {
         workspace_root: PathBuf,
         crate_count: usize,
         compiled_rmeta: usize,
+        #[serde(default)]
+        compiled_rlibs: usize,
+        #[serde(default)]
+        linked_bins: usize,
         skipped_downstream_via_early_cutoff: usize,
         skipped_unchanged: usize,
         compiled_crates: Vec<String>,
         rmeta_hashes: BTreeMap<String, String>,
+        #[serde(default)]
+        binary_outputs: BTreeMap<String, PathBuf>,
+        #[serde(default)]
+        stamped_binaries: Vec<PathBuf>,
         trace_path: Option<PathBuf>,
         critical_path_us: u64,
         elapsed_ms: u64,
@@ -813,11 +857,292 @@ pub enum MantledResponse {
 struct MantledState {
     config: MantledConfig,
     sandbox_hash: String,
+    signing_key: SigningKey,
+    signing_pubkey_hex: String,
+    base_dice_epoch: u64,
     dice: DiceEngine,
     watcher: InotifyDiceWatcher,
     /// Persistent per-workspace `.rmeta` interface hashes held in daemon RAM.
     prev_rmeta_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
     last_trace: Option<MantledCriticalPathReport>,
+}
+
+impl MantledState {
+    fn effective_dice_epoch(&self) -> u64 {
+        self.base_dice_epoch.saturating_add(self.dice.epoch())
+    }
+
+    fn persist_snapshot(&self) {
+        let Some(path) = &self.config.snapshot_path else {
+            return;
+        };
+        let snapshot = MantledSnapshot {
+            version: MANTLED_SNAPSHOT_VERSION,
+            dice_epoch: self.effective_dice_epoch(),
+            prev_rmeta_hashes: self.prev_rmeta_hashes.clone(),
+        };
+        let _ = save_snapshot_atomic(path, &snapshot);
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| internal(format!("create dir {}: {e}", parent.display())))?;
+    }
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| internal(format!("write {}: {e}", tmp.display())))?;
+    fs::rename(&tmp, path).map_err(|e| internal(format!("rename {} -> {}: {e}", tmp.display(), path.display())))
+}
+
+fn load_snapshot(path: &Path) -> Result<Option<MantledSnapshot>, RunError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|e| internal(format!("read snapshot {}: {e}", path.display())))?;
+    let snapshot: MantledSnapshot = serde_json::from_slice(&bytes)
+        .map_err(|e| internal(format!("decode snapshot {}: {e}", path.display())))?;
+    Ok(Some(snapshot))
+}
+
+fn save_snapshot_atomic(path: &Path, snapshot: &MantledSnapshot) -> Result<(), RunError> {
+    let bytes = serde_json::to_vec_pretty(snapshot).map_err(|e| internal(format!("encode snapshot: {e}")))?;
+    write_file_atomic(path, &bytes)
+}
+
+fn signing_key_path_for(config: &MantledConfig) -> PathBuf {
+    if let Some(snap) = &config.snapshot_path {
+        snap.with_extension("ed25519.key")
+    } else {
+        config.socket_path.with_extension("ed25519.key")
+    }
+}
+
+fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, RunError> {
+    if path.is_file() {
+        let raw = fs::read(path).map_err(|e| internal(format!("read signing key {}: {e}", path.display())))?;
+        if raw.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            return Ok(SigningKey::from_bytes(&arr));
+        }
+        let text = std::str::from_utf8(&raw)
+            .map_err(|e| internal(format!("invalid utf8 signing key {}: {e}", path.display())))?
+            .trim();
+        let decoded = HEXLOWER
+            .decode(text.as_bytes())
+            .map_err(|e| internal(format!("invalid hex signing key {}: {e}", path.display())))?;
+        if decoded.len() != 32 {
+            return Err(internal(format!(
+                "invalid signing key length {} in {} (expected 32 bytes)",
+                decoded.len(),
+                path.display()
+            )));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&decoded);
+        return Ok(SigningKey::from_bytes(&arr));
+    }
+
+    let mut secret = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    let key = SigningKey::from_bytes(&secret);
+    let hex = HEXLOWER.encode(&secret);
+    write_file_atomic(path, hex.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+fn is_elf64_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 5];
+    file.read_exact(&mut magic).is_ok() && magic[0..4] == *b"\x7fELF" && magic[4] == 2
+}
+
+struct FullWorkspaceBuildOutcome {
+    workspace_root: PathBuf,
+    crate_count: usize,
+    full_report: FullPipelinedBuildReport,
+    stamped_binaries: Vec<PathBuf>,
+    trace_path: Option<PathBuf>,
+    cp_report: CriticalPathReport,
+    elapsed_ms: u64,
+}
+
+fn build_cargo_workspace_full_pipelined_with_trace(
+    workspace_root: &Path,
+    out_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    trace_out: Option<&Path>,
+    stamp_provenance: bool,
+    sandbox_hash: &str,
+    signing_key: &SigningKey,
+    signing_pubkey_hex: &str,
+) -> Result<FullWorkspaceBuildOutcome, RunError> {
+    let started = Instant::now();
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|e| internal(format!("canonicalize {}: {e}", workspace_root.display())))?;
+
+    let lower_start = Instant::now();
+    let specs = synthesize_cargo_workspace_pipelined_specs(&canonical_root)?;
+    let lower_us = u64::try_from(lower_start.elapsed().as_micros()).unwrap_or(u64::MAX).max(1);
+
+    let _plan = plan_pipelined_rust_graph(&specs, out_dir)?;
+    let exec_start_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let full_report = execute_full_pipelined_rust_build(&specs, out_dir, prev_rmeta_hashes)?;
+    let exec_total_us = u64::try_from(started.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(exec_start_us)
+        .max(1);
+
+    let mut stamped_binaries = Vec::new();
+    if stamp_provenance {
+        let built_at_unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for (bin_name, bin_path) in &full_report.binary_outputs {
+            if !is_elf64_file(bin_path) {
+                continue;
+            }
+            let mut src_hasher = blake3::Hasher::new();
+            src_hasher.update(b"mantle.workspace-source.v1\0");
+            src_hasher.update(bin_name.as_bytes());
+            for (crate_name, rmeta_hash) in &full_report.rmeta_hashes {
+                src_hasher.update(crate_name.as_bytes());
+                src_hasher.update(b"=");
+                src_hasher.update(rmeta_hash.as_bytes());
+                src_hasher.update(b"\n");
+            }
+            let source_blake3 = format!("blake3:{}", src_hasher.finalize().to_hex());
+
+            let mut act_hasher = blake3::Hasher::new();
+            act_hasher.update(b"mantle.full-link-action.v1\0");
+            act_hasher.update(sandbox_hash.as_bytes());
+            act_hasher.update(b"\0");
+            act_hasher.update(bin_name.as_bytes());
+            act_hasher.update(b"\0");
+            act_hasher.update(source_blake3.as_bytes());
+            let action_digest = format!("blake3:{}", act_hasher.finalize().to_hex());
+
+            let claims = MantleProvenanceClaims {
+                schema: SLSA_PROVENANCE_SCHEMA_V1.to_string(),
+                action_digest,
+                sandbox_profile_hash: sandbox_hash.to_string(),
+                source_blake3,
+                output_name: bin_name.clone(),
+                builder_endpoint_id: format!("mantled:{signing_pubkey_hex}"),
+                built_at_unix_s,
+            };
+            let signed = sign_provenance_claims(&claims, &[("mantled", signing_key)])?;
+            stamp_signed_provenance_on_elf(bin_path, &signed)?;
+            refresh_pipelined_binary_sidecar(out_dir, bin_name)?;
+            stamped_binaries.push(bin_path.clone());
+        }
+    }
+
+    let mut recorder = BuildTraceRecorder::new();
+    let lower_span_id = "workspace:lower".to_string();
+    recorder.record(TraceSpan {
+        id: lower_span_id.clone(),
+        name: "cargo workspace lower".to_string(),
+        category: TraceSpanCategory::Eval,
+        worker_tid: 1,
+        start_us: 0,
+        duration_us: lower_us,
+        cache_hit: false,
+        deps: Vec::new(),
+    });
+
+    let active_units = (full_report.compiled_rmeta + full_report.compiled_rlibs + full_report.linked_bins).max(1);
+    let per_unit_us = (exec_total_us / active_units as u64).max(1);
+    let mut cursor_us = lower_us;
+    for spec in &specs {
+        if spec.crate_type == "lib" {
+            let mut rmeta_deps = vec![lower_span_id.clone()];
+            rmeta_deps.extend(spec.deps.iter().map(|d| format!("{d}:rmeta")));
+            let rmeta_hit = full_report.compiled_rmeta == 0;
+            let rmeta_dur = if rmeta_hit { 1 } else { per_unit_us };
+            recorder.record(TraceSpan {
+                id: format!("{}:rmeta", spec.crate_name),
+                name: format!("rustc --emit=metadata {}", spec.crate_name),
+                category: TraceSpanCategory::Rmeta,
+                worker_tid: 2,
+                start_us: cursor_us,
+                duration_us: rmeta_dur,
+                cache_hit: rmeta_hit,
+                deps: rmeta_deps,
+            });
+            cursor_us = cursor_us.saturating_add(rmeta_dur);
+
+            let rlib_hit = full_report.compiled_rlibs == 0;
+            let rlib_dur = if rlib_hit { 1 } else { per_unit_us };
+            recorder.record(TraceSpan {
+                id: format!("{}:rlib", spec.crate_name),
+                name: format!("rustc --emit=link (rlib) {}", spec.crate_name),
+                category: TraceSpanCategory::Codegen,
+                worker_tid: 3,
+                start_us: cursor_us,
+                duration_us: rlib_dur,
+                cache_hit: rlib_hit,
+                deps: vec![format!("{}:rmeta", spec.crate_name)],
+            });
+            cursor_us = cursor_us.saturating_add(rlib_dur);
+        } else {
+            let bin_hit = full_report.linked_bins == 0;
+            let bin_dur = if bin_hit { 1 } else { per_unit_us };
+            let mut bin_deps = vec![lower_span_id.clone()];
+            bin_deps.extend(spec.deps.iter().map(|d| format!("{d}:rlib")));
+            recorder.record(TraceSpan {
+                id: format!("{}:bin", spec.crate_name),
+                name: format!("rustc --emit=link (bin) {}", spec.crate_name),
+                category: TraceSpanCategory::Link,
+                worker_tid: 4,
+                start_us: cursor_us,
+                duration_us: bin_dur,
+                cache_hit: bin_hit,
+                deps: bin_deps,
+            });
+            cursor_us = cursor_us.saturating_add(bin_dur);
+        }
+    }
+
+    let cp_report = recorder.compute_critical_path();
+    let trace_path = if let Some(path) = trace_out {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| internal(format!("create trace dir {}: {e}", parent.display())))?;
+        }
+        let chrome_json = recorder.to_chrome_trace_json();
+        let bytes = serde_json::to_vec_pretty(&chrome_json)
+            .map_err(|e| internal(format!("encode chrome trace: {e}")))?;
+        fs::write(path, bytes).map_err(|e| internal(format!("write trace {}: {e}", path.display())))?;
+        Some(path.to_path_buf())
+    } else {
+        None
+    };
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(FullWorkspaceBuildOutcome {
+        workspace_root: canonical_root,
+        crate_count: specs.len(),
+        full_report,
+        stamped_binaries,
+        trace_path,
+        cp_report,
+        elapsed_ms,
+    })
 }
 
 /// Handle to a running live `mantled` daemon instance.
@@ -842,6 +1167,32 @@ impl MantledServerHandle {
             handle
                 .await
                 .map_err(|e| internal(format!("mantled task join failed: {e}")))?;
+        }
+        let _ = fs::remove_file(&self.socket_path);
+        Ok(())
+    }
+
+    /// Waits until either the daemon exits on its own (for example via a
+    /// `Shutdown` RPC from `mantle daemon stop`) or `signal` completes, then
+    /// gracefully shuts down the daemon and removes its Unix socket file.
+    pub async fn wait_or_shutdown<F>(mut self, signal: F) -> Result<(), RunError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        if let Some(mut handle) = self.join_handle.take() {
+            tokio::select! {
+                res = &mut handle => {
+                    res.map_err(|e| internal(format!("mantled task join failed: {e}")))?;
+                }
+                _ = signal => {
+                    if let Some(tx) = self.shutdown_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    handle
+                        .await
+                        .map_err(|e| internal(format!("mantled task join failed: {e}")))?;
+                }
+            }
         }
         let _ = fs::remove_file(&self.socket_path);
         Ok(())
@@ -882,15 +1233,30 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
         &[],
     );
     let sandbox_hash = compute_sandbox_profile_hash(&profile);
+    let key_path = signing_key_path_for(&config);
+    let signing_key = load_or_create_signing_key(&key_path)?;
+    let signing_pubkey_hex = HEXLOWER.encode(signing_key.verifying_key().as_bytes());
+
+    let (base_dice_epoch, prev_rmeta_hashes) = match &config.snapshot_path {
+        Some(snap_path) => match load_snapshot(snap_path)? {
+            Some(snap) => (snap.dice_epoch, snap.prev_rmeta_hashes),
+            None => (0, BTreeMap::new()),
+        },
+        None => (0, BTreeMap::new()),
+    };
+
     let watcher = InotifyDiceWatcher::new()?;
     let socket_path = config.socket_path.clone();
 
     let state = Arc::new(Mutex::new(MantledState {
         config,
         sandbox_hash,
+        signing_key,
+        signing_pubkey_hex,
+        base_dice_epoch,
         dice: DiceEngine::new(),
         watcher,
-        prev_rmeta_hashes: BTreeMap::new(),
+        prev_rmeta_hashes,
         last_trace: None,
     }));
 
@@ -899,6 +1265,7 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
     let rpc_shutdown_cell = Arc::new(Mutex::new(Some(rpc_shutdown_tx)));
 
     let task_socket = socket_path.clone();
+    let task_state = Arc::clone(&state);
     let join_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -908,13 +1275,17 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
                     let Ok((stream, _addr)) = accepted else {
                         break;
                     };
-                    let state_cloned = Arc::clone(&state);
+                    let state_cloned = Arc::clone(&task_state);
                     let shutdown_cell = Arc::clone(&rpc_shutdown_cell);
                     tokio::spawn(async move {
                         let _ = handle_connection(stream, state_cloned, shutdown_cell).await;
                     });
                 }
             }
+        }
+        {
+            let guard = task_state.lock().await;
+            guard.persist_snapshot();
         }
         drop(listener);
         let _ = fs::remove_file(&task_socket);
@@ -990,10 +1361,11 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             MantledResponse::Pong {
                 version: MANTLED_VERSION.to_string(),
                 pid: std::process::id(),
-                dice_epoch: guard.dice.epoch(),
+                dice_epoch: guard.effective_dice_epoch(),
                 watched_dirs: guard.watcher.watched_dirs(),
                 fleet_peers: guard.config.fleet_peers.clone(),
                 sandbox_hash: guard.sandbox_hash.clone(),
+                signing_pubkey_hex: guard.signing_pubkey_hex.clone(),
             }
         }
         MantledRequest::WatchDir { path } => {
@@ -1029,8 +1401,10 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             workspace,
             out_dir,
             trace_out,
+            full_link,
+            stamp_provenance,
         } => {
-            let (canonical_ws, prev_hashes, dice_epoch) = {
+            let (canonical_ws, prev_hashes, dice_epoch, sandbox_hash, signing_key, signing_pubkey_hex) = {
                 let mut guard = state.lock().await;
                 let dice = guard.dice.clone();
                 if let Err(e) = guard.watcher.drain_events_into_dice(&dice) {
@@ -1047,50 +1421,119 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                     }
                 };
                 let prev = guard.prev_rmeta_hashes.get(&canonical).cloned().unwrap_or_default();
-                (canonical, prev, guard.dice.epoch())
+                (
+                    canonical,
+                    prev,
+                    guard.effective_dice_epoch(),
+                    guard.sandbox_hash.clone(),
+                    guard.signing_key.clone(),
+                    guard.signing_pubkey_hex.clone(),
+                )
             };
 
-            let ws_for_build = canonical_ws.clone();
-            let build_res = tokio::task::spawn_blocking(move || {
-                build_cargo_workspace_pipelined_with_trace(
-                    &ws_for_build,
-                    &out_dir,
-                    &prev_hashes,
-                    trace_out.as_deref(),
-                )
-            })
-            .await;
+            if full_link {
+                let ws_for_build = canonical_ws.clone();
+                let build_res = tokio::task::spawn_blocking(move || {
+                    build_cargo_workspace_full_pipelined_with_trace(
+                        &ws_for_build,
+                        &out_dir,
+                        &prev_hashes,
+                        trace_out.as_deref(),
+                        stamp_provenance,
+                        &sandbox_hash,
+                        &signing_key,
+                        &signing_pubkey_hex,
+                    )
+                })
+                .await;
 
-            match build_res {
-                Ok(Ok((report, cp))) => {
-                    let cp_dto = MantledCriticalPathReport::from(cp);
-                    let mut guard = state.lock().await;
-                    guard
-                        .prev_rmeta_hashes
-                        .insert(canonical_ws, report.rmeta_report.rmeta_hashes.clone());
-                    guard.last_trace = Some(cp_dto);
-                    let report_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
-                    MantledResponse::BuildWorkspace {
-                        workspace_root: report.workspace_root,
-                        crate_count: report.crate_count,
-                        compiled_rmeta: report.rmeta_report.compiled_rmeta,
-                        skipped_downstream_via_early_cutoff: report.rmeta_report.skipped_downstream_via_early_cutoff,
-                        skipped_unchanged: report.rmeta_report.skipped_unchanged,
-                        compiled_crates: report.rmeta_report.compiled_crates,
-                        rmeta_hashes: report.rmeta_report.rmeta_hashes,
-                        trace_path: report.trace_path,
-                        critical_path_us: report.critical_path_us,
-                        elapsed_ms: report.elapsed_ms,
-                        dice_epoch,
-                        report: report_json,
+                match build_res {
+                    Ok(Ok(outcome)) => {
+                        let cp_dto = MantledCriticalPathReport::from(outcome.cp_report);
+                        let critical_path_us = cp_dto.critical_path_us;
+                        let mut guard = state.lock().await;
+                        guard
+                            .prev_rmeta_hashes
+                            .insert(canonical_ws, outcome.full_report.rmeta_hashes.clone());
+                        guard.last_trace = Some(cp_dto);
+                        guard.persist_snapshot();
+                        let report_json = serde_json::to_value(&outcome.full_report).unwrap_or(serde_json::Value::Null);
+                        MantledResponse::BuildWorkspace {
+                            workspace_root: outcome.workspace_root,
+                            crate_count: outcome.crate_count,
+                            compiled_rmeta: outcome.full_report.compiled_rmeta,
+                            compiled_rlibs: outcome.full_report.compiled_rlibs,
+                            linked_bins: outcome.full_report.linked_bins,
+                            skipped_downstream_via_early_cutoff: outcome.full_report.skipped_rmeta_via_early_cutoff,
+                            skipped_unchanged: outcome.full_report.skipped_unchanged,
+                            compiled_crates: Vec::new(),
+                            rmeta_hashes: outcome.full_report.rmeta_hashes,
+                            binary_outputs: outcome.full_report.binary_outputs,
+                            stamped_binaries: outcome.stamped_binaries,
+                            trace_path: outcome.trace_path,
+                            critical_path_us,
+                            elapsed_ms: outcome.elapsed_ms,
+                            dice_epoch,
+                            report: report_json,
+                        }
                     }
+                    Ok(Err(e)) => MantledResponse::Error {
+                        message: e.message().to_string(),
+                    },
+                    Err(e) => MantledResponse::Error {
+                        message: format!("full build worker panicked: {e}"),
+                    },
                 }
-                Ok(Err(e)) => MantledResponse::Error {
-                    message: e.message().to_string(),
-                },
-                Err(e) => MantledResponse::Error {
-                    message: format!("build worker panicked: {e}"),
-                },
+            } else {
+                let ws_for_build = canonical_ws.clone();
+                let build_res = tokio::task::spawn_blocking(move || {
+                    build_cargo_workspace_pipelined_with_trace(
+                        &ws_for_build,
+                        &out_dir,
+                        &prev_hashes,
+                        trace_out.as_deref(),
+                    )
+                })
+                .await;
+
+                match build_res {
+                    Ok(Ok((report, cp))) => {
+                        let cp_dto = MantledCriticalPathReport::from(cp);
+                        let mut guard = state.lock().await;
+                        guard
+                            .prev_rmeta_hashes
+                            .insert(canonical_ws, report.rmeta_report.rmeta_hashes.clone());
+                        guard.last_trace = Some(cp_dto);
+                        guard.persist_snapshot();
+                        let report_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+                        MantledResponse::BuildWorkspace {
+                            workspace_root: report.workspace_root,
+                            crate_count: report.crate_count,
+                            compiled_rmeta: report.rmeta_report.compiled_rmeta,
+                            compiled_rlibs: 0,
+                            linked_bins: 0,
+                            skipped_downstream_via_early_cutoff: report
+                                .rmeta_report
+                                .skipped_downstream_via_early_cutoff,
+                            skipped_unchanged: report.rmeta_report.skipped_unchanged,
+                            compiled_crates: report.rmeta_report.compiled_crates,
+                            rmeta_hashes: report.rmeta_report.rmeta_hashes,
+                            binary_outputs: BTreeMap::new(),
+                            stamped_binaries: Vec::new(),
+                            trace_path: report.trace_path,
+                            critical_path_us: report.critical_path_us,
+                            elapsed_ms: report.elapsed_ms,
+                            dice_epoch,
+                            report: report_json,
+                        }
+                    }
+                    Ok(Err(e)) => MantledResponse::Error {
+                        message: e.message().to_string(),
+                    },
+                    Err(e) => MantledResponse::Error {
+                        message: format!("build worker panicked: {e}"),
+                    },
+                }
             }
         }
         MantledRequest::LastTrace => {
@@ -1099,7 +1542,11 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                 report: guard.last_trace.clone(),
             }
         }
-        MantledRequest::Shutdown => MantledResponse::ShutdownAck,
+        MantledRequest::Shutdown => {
+            let guard = state.lock().await;
+            guard.persist_snapshot();
+            MantledResponse::ShutdownAck
+        }
     }
 }
 
@@ -1388,6 +1835,7 @@ core-lib = { workspace = true }
                 watched_dirs,
                 fleet_peers,
                 sandbox_hash,
+                signing_pubkey_hex,
             } => {
                 assert!(!version.is_empty());
                 assert_eq!(pid, std::process::id());
@@ -1395,6 +1843,7 @@ core-lib = { workspace = true }
                 assert!(watched_dirs.is_empty());
                 assert_eq!(fleet_peers, vec!["peer-a"]);
                 assert!(sandbox_hash.starts_with("blake3:"));
+                assert_eq!(signing_pubkey_hex.len(), 64);
             }
             other => panic!("expected Pong, got {other:?}"),
         }
@@ -1417,6 +1866,8 @@ core-lib = { workspace = true }
                 workspace: ws_root.clone(),
                 out_dir: out_dir.clone(),
                 trace_out: Some(trace_path.clone()),
+                full_link: false,
+                stamp_provenance: false,
             },
         )
         .await
@@ -1459,6 +1910,8 @@ fn helper() -> u32 {
                 workspace: ws_root.clone(),
                 out_dir: out_dir.clone(),
                 trace_out: Some(trace_path.clone()),
+                full_link: false,
+                stamp_provenance: false,
             },
         )
         .await
@@ -1523,5 +1976,179 @@ fn helper() -> u32 {
         assert!(matches!(ack, MantledResponse::ShutdownAck));
         handle.shutdown().await.unwrap();
         assert!(!socket_path.exists(), "socket file must be removed on shutdown");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_mantled_full_link_and_slsa4_provenance_stamping() {
+        use std::process::Command;
+        use crate::binary_provenance_verify::{BinaryVerifyPolicy, verify_elf_provenance_offline};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let out_dir = tmp.path().join("out");
+        let socket_path = tmp.path().join("mantled.sock");
+        create_two_crate_workspace(&ws_root);
+        // Make app_bin print lib_core::answer() so we verify real execution output.
+        write_file(
+            &ws_root.join("app_bin/src/main.rs"),
+            "fn main() { println!(\"answer={}\", lib_core::answer()); }\n",
+        );
+
+        let cfg = MantledConfig::new(socket_path.clone());
+        let handle = start_mantled_daemon(cfg).await.unwrap();
+
+        let (pubkey_hex, sandbox_hash) = match mantled_rpc_call(&socket_path, &MantledRequest::Ping).await.unwrap() {
+            MantledResponse::Pong {
+                signing_pubkey_hex,
+                sandbox_hash,
+                ..
+            } => (signing_pubkey_hex, sandbox_hash),
+            other => panic!("expected Pong, got {other:?}"),
+        };
+        assert_eq!(pubkey_hex.len(), 64);
+
+        let resp = mantled_rpc_call(
+            &socket_path,
+            &MantledRequest::BuildWorkspace {
+                workspace: ws_root.clone(),
+                out_dir: out_dir.clone(),
+                trace_out: None,
+                full_link: true,
+                stamp_provenance: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let bin_path = match resp {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                binary_outputs,
+                stamped_binaries,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 1);
+                assert_eq!(compiled_rlibs, 1);
+                assert_eq!(linked_bins, 1);
+                let path = binary_outputs.get("app_bin").expect("app_bin in binary_outputs").clone();
+                assert_eq!(stamped_binaries, vec![path.clone()]);
+                path
+            }
+            other => panic!("expected BuildWorkspace, got {other:?}"),
+        };
+
+        // Verify offline SLSA-4 provenance with min_quorum == 1.
+        let policy = BinaryVerifyPolicy {
+            trusted_pubkeys_hex: vec![pubkey_hex],
+            min_quorum: 1,
+            expected_sandbox_hash: Some(sandbox_hash),
+            expected_source_blake3: None,
+        };
+        let verify_report = verify_elf_provenance_offline(&bin_path, &policy).unwrap();
+        assert!(verify_report.verified, "provenance verification failed: {verify_report:?}");
+        assert_eq!(verify_report.valid_trusted_signers, vec!["mantled"]);
+
+        // Execute the stamped binary and verify stdout.
+        let run = Command::new(&bin_path).output().unwrap();
+        assert!(run.status.success(), "stamped binary failed to execute: {run:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "answer=41");
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_mantled_cross_restart_snapshot_zero_recompiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let out_dir = tmp.path().join("out");
+        let socket_path = tmp.path().join("mantled.sock");
+        let snapshot_path = tmp.path().join("state/mantled-snapshot.json");
+        create_two_crate_workspace(&ws_root);
+
+        // 1) Start daemon #1 with explicit snapshot_path.
+        let mut cfg1 = MantledConfig::new(socket_path.clone());
+        cfg1.snapshot_path = Some(snapshot_path.clone());
+        let handle1 = start_mantled_daemon(cfg1).await.unwrap();
+
+        let pubkey1 = match mantled_rpc_call(&socket_path, &MantledRequest::Ping).await.unwrap() {
+            MantledResponse::Pong { signing_pubkey_hex, .. } => signing_pubkey_hex,
+            other => panic!("expected Pong, got {other:?}"),
+        };
+
+        let cold = mantled_rpc_call(
+            &socket_path,
+            &MantledRequest::BuildWorkspace {
+                workspace: ws_root.clone(),
+                out_dir: out_dir.clone(),
+                trace_out: None,
+                full_link: true,
+                stamp_provenance: true,
+            },
+        )
+        .await
+        .unwrap();
+        match cold {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 1);
+                assert_eq!(compiled_rlibs, 1);
+                assert_eq!(linked_bins, 1);
+            }
+            other => panic!("expected cold BuildWorkspace, got {other:?}"),
+        }
+
+        // Shutdown daemon #1 cleanly.
+        let ack = mantled_rpc_call(&socket_path, &MantledRequest::Shutdown).await.unwrap();
+        assert!(matches!(ack, MantledResponse::ShutdownAck));
+        handle1.shutdown().await.unwrap();
+        assert!(snapshot_path.is_file(), "snapshot must be persisted on disk");
+
+        // 2) Restart daemon #2 pointing at the SAME snapshot_path.
+        let mut cfg2 = MantledConfig::new(socket_path.clone());
+        cfg2.snapshot_path = Some(snapshot_path.clone());
+        let handle2 = start_mantled_daemon(cfg2).await.unwrap();
+
+        let pubkey2 = match mantled_rpc_call(&socket_path, &MantledRequest::Ping).await.unwrap() {
+            MantledResponse::Pong { signing_pubkey_hex, .. } => signing_pubkey_hex,
+            other => panic!("expected Pong, got {other:?}"),
+        };
+        assert_eq!(pubkey1, pubkey2, "signing key must persist across daemon restarts");
+
+        // Very first build after restart must achieve 0 recompiles and 0 re-links!
+        let post_restart = mantled_rpc_call(
+            &socket_path,
+            &MantledRequest::BuildWorkspace {
+                workspace: ws_root.clone(),
+                out_dir: out_dir.clone(),
+                trace_out: None,
+                full_link: true,
+                stamp_provenance: false,
+            },
+        )
+        .await
+        .unwrap();
+        match post_restart {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                compiled_rlibs,
+                linked_bins,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 0, "expected 0 rmeta compiles after restart");
+                assert_eq!(compiled_rlibs, 0, "expected 0 rlib compiles after restart");
+                assert_eq!(linked_bins, 0, "expected 0 binary re-links after restart");
+            }
+            other => panic!("expected post-restart BuildWorkspace, got {other:?}"),
+        }
+
+        handle2.shutdown().await.unwrap();
     }
 }
