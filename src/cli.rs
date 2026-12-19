@@ -2021,6 +2021,57 @@ pub(crate) enum Command {
         command: Vec<String>,
     },
 
+    /// Offline SLSA-4 binary provenance verification + universal ELF64/Mach-O/PE64/Wasm binary inspector
+    Verify {
+        /// Path to the binary to inspect and verify offline
+        binary: PathBuf,
+
+        /// Trusted Ed25519 public keys (64-char hex, repeatable)
+        #[arg(long = "trusted-pubkey")]
+        trusted_pubkeys: Vec<String>,
+
+        /// Minimum distinct trusted signers required for quorum verification
+        #[arg(long = "min-quorum", default_value_t = 1)]
+        min_quorum: usize,
+
+        /// Optional expected `mantle.sandbox-profile.v1` BLAKE3 digest
+        #[arg(long = "expected-sandbox-hash")]
+        expected_sandbox_hash: Option<String>,
+
+        /// Optional expected source BLAKE3 digest
+        #[arg(long = "expected-source-blake3")]
+        expected_source_blake3: Option<String>,
+    },
+
+    /// Instant time-travel sandbox debugger for `mantle.flake-replay.v1` bundles and `mantle.debug-snapshot.v1` snapshots
+    Debug {
+        /// Path to a `mantle.flake-replay.v1` or `mantle.debug-snapshot.v1` JSON file
+        bundle: PathBuf,
+
+        /// Working directory to stage `repro.sh` and reconstructed inputs (defaults to a fresh temp dir)
+        #[arg(long = "work-dir")]
+        work_dir: Option<PathBuf>,
+
+        /// Execute the recorded command (or override after `--`) inside the reconstructed environment instead of only staging
+        #[arg(long)]
+        run: bool,
+
+        /// Optional override command to execute inside the reconstructed debug environment (after `--`)
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+
+    /// Inspect OS-agnostic host platform profile, Linux remote-offload routing, service manifests, and crate portability audits
+    Platform {
+        /// Audit a Rust crate `src/` directory for un-gated OS-specific imports (`std::os::unix`, `libc::`, `/proc/`, `/dev/fuse`)
+        #[arg(long = "audit-crate")]
+        audit_crate: Option<PathBuf>,
+
+        /// Render a native background service manifest for `systemd`, `launchd`, or `windows`
+        #[arg(long = "service-manifest")]
+        service_manifest: Option<String>,
+    },
+
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,
 }
@@ -2085,6 +2136,19 @@ pub(crate) enum MountAction {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
+    /// Mount a 16 KiB Bao chunk-range-streaming FUSE 3 tree (never downloads untouched pages of huge artifacts)
+    #[command(name = "bao-range")]
+    BaoRange {
+        /// Path to a `mantle.bao-range-mount.v1` JSON manifest
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Mountpoint directory for the read-only range-streaming FUSE 3 tree
+        #[arg(long)]
+        mountpoint: PathBuf,
+        /// Number of FUSE worker threads
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2137,6 +2201,15 @@ pub(crate) enum ServeAction {
         #[arg(long = "secret-key")]
         secret_key: Option<PathBuf>,
     },
+    /// Start the unified `mantled` incremental DICE + Linux `inotify` + `.rmeta` Cargo pipelining daemon
+    Daemon {
+        /// Unix-domain socket path for `mantled` JSON RPC
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Print a `systemd --user` unit file for `mantled` and exit
+        #[arg(long)]
+        emit_systemd_user: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -2160,6 +2233,16 @@ pub(crate) enum ElfAction {
     /// Read `.note.mantle.provenance` from an ELF64 binary in O(1) constant memory
     Read {
         elf_path: PathBuf,
+    },
+    /// Extract canonical ELF64 `.dynsym` exported ABI surface & `mantle.elf-abi.v1` BLAKE3 digest
+    Abi {
+        elf_path: PathBuf,
+    },
+    /// Compare exported ELF64 `.dynsym` ABIs between two shared libraries for zero-rebuild early cutoff
+    #[command(name = "abi-diff")]
+    AbiDiff {
+        old_elf: PathBuf,
+        new_elf: PathBuf,
     },
 }
 
@@ -5162,6 +5245,9 @@ fn enforce_portable_command_admission(
         | Command::Query { .. }
         | Command::Ide { .. }
         | Command::TestCached { .. }
+        | Command::Verify { .. }
+        | Command::Debug { .. }
+        | Command::Platform { .. }
         | Command::Plumbing
     ) {
         return Ok(());
@@ -5280,6 +5366,9 @@ fn command_root(command: &Command) -> &'static str {
         Command::Query { .. } => "query",
         Command::Ide { .. } => "ide",
         Command::TestCached { .. } => "test-cached",
+        Command::Verify { .. } => "verify",
+        Command::Debug { .. } => "debug",
+        Command::Platform { .. } => "platform",
         Command::Plumbing => "plumbing",
     }
 }
@@ -5367,6 +5456,9 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Query { .. }
         | Command::Ide { .. }
         | Command::TestCached { .. }
+        | Command::Verify { .. }
+        | Command::Debug { .. }
+        | Command::Platform { .. }
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
@@ -5503,6 +5595,9 @@ fn command_label(command: &Command) -> &'static str {
         Command::Query { .. } => "query",
         Command::Ide { .. } => "ide",
         Command::TestCached { .. } => "test-cached",
+        Command::Verify { .. } => "verify",
+        Command::Debug { .. } => "debug",
+        Command::Platform { .. } => "platform",
         Command::Plumbing => "plumbing",
     }
 }
@@ -6394,6 +6489,30 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             *retries,
             command,
         ),
+        Command::Verify {
+            binary,
+            trusted_pubkeys,
+            min_quorum,
+            expected_sandbox_hash,
+            expected_source_blake3,
+        } => run_ux_verify_command(
+            ctx,
+            binary,
+            trusted_pubkeys,
+            *min_quorum,
+            expected_sandbox_hash.as_deref(),
+            expected_source_blake3.as_deref(),
+        ),
+        Command::Debug {
+            bundle,
+            work_dir,
+            run,
+            command,
+        } => run_ux_debug_command(ctx, bundle, work_dir.as_deref(), *run, command),
+        Command::Platform {
+            audit_crate,
+            service_manifest,
+        } => run_ux_platform_command(ctx, audit_crate.as_deref(), service_manifest.as_deref()),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
@@ -6625,6 +6744,13 @@ fn run_ux_mount_command(ctx: &RunContext, action: &MountAction) -> Result<(), Ru
         } => {
             return run_ux_mount_virtual_command(ctx, manifest, mountpoint, cache_dir.as_deref(), *threads);
         }
+        MountAction::BaoRange {
+            manifest,
+            mountpoint,
+            threads,
+        } => {
+            return run_ux_mount_bao_range_command(ctx, manifest, mountpoint, *threads);
+        }
     };
     store_cmd::cmd_store(
         store_action,
@@ -6722,6 +6848,10 @@ fn run_ux_serve_command(ctx: &RunContext, action: &ServeAction) -> Result<(), Ru
             fleet_config,
             secret_key,
         } => run_ux_serve_mesh(ctx, *bind_port, fleet_config, secret_key.as_deref()),
+        ServeAction::Daemon {
+            socket,
+            emit_systemd_user,
+        } => run_ux_serve_daemon(ctx, socket.as_deref(), *emit_systemd_user),
     }
 }
 
@@ -6920,6 +7050,46 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
         ElfAction::Read { elf_path } => StoreAction::ElfReadProvenance {
             elf_path: elf_path.clone(),
         },
+        ElfAction::Abi { elf_path } => {
+            let surface = crate::elf_abi_cutoff::extract_elf64_abi_surface(elf_path)?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&surface)
+                        .map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "elf={} soname={} symbols={} abi_digest={}",
+                    surface.elf_path.display(),
+                    surface.soname.as_deref().unwrap_or("-"),
+                    surface.exported_symbols.len(),
+                    surface.abi_digest,
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::AbiDiff { old_elf, new_elf } => {
+            let diff = crate::elf_abi_cutoff::diff_elf64_abi(old_elf, new_elf)?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&diff)
+                        .map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "abi_identical={} can_skip_downstream_rebuild={} raw_bytes_changed={} added={} removed={} changed={}",
+                    diff.abi_identical,
+                    diff.can_skip_downstream_rebuild,
+                    diff.raw_bytes_changed,
+                    diff.added_symbols.len(),
+                    diff.removed_symbols.len(),
+                    diff.changed_symbols.len(),
+                );
+            }
+            return Ok(());
+        }
     };
     store_cmd::cmd_store(
         store_action,
@@ -7178,6 +7348,351 @@ fn run_ux_mount_virtual_command(
     _threads: usize,
 ) -> Result<(), RunError> {
     Err(RunError::Build("mount virtual requires Linux FUSE 3 support".to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn run_ux_mount_bao_range_command(
+    ctx: &RunContext,
+    manifest_path: &Path,
+    mountpoint: &Path,
+    threads: usize,
+) -> Result<(), RunError> {
+    use std::io::Write as _;
+
+    let raw = std::fs::read(manifest_path)
+        .map_err(|err| RunError::Internal(format!("reading bao-range manifest {}: {err}", manifest_path.display())))?;
+    let manifest: crate::bao_range_fuse::BaoRangeManifest = serde_json::from_slice(&raw)
+        .map_err(|err| RunError::Internal(format!("parsing bao-range manifest {}: {err}", manifest_path.display())))?;
+    std::fs::create_dir_all(mountpoint)
+        .map_err(|err| RunError::Build(format!("creating bao-range mountpoint {}: {err}", mountpoint.display())))?;
+    let handle = crate::bao_range_fuse::mount_bao_range_fuse(manifest, mountpoint, threads.max(1))?;
+
+    if ctx.json {
+        let metrics = handle.metrics();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mountpoint": handle.mountpoint(),
+                "files_exposed": metrics.files_exposed,
+                "chunk_faults": metrics.chunk_faults,
+                "bao_bytes_transferred": metrics.bao_bytes_transferred,
+                "total_virtual_bytes": metrics.total_virtual_bytes,
+                "threads": threads.max(1),
+            }))
+            .map_err(|err| RunError::Internal(err.to_string()))?
+        );
+    } else {
+        let metrics = handle.metrics();
+        println!(
+            "mounted 16 KiB Bao range-streaming FUSE 3 tree at {} ({} file(s), {} virtual bytes, 0 bytes fetched)",
+            handle.mountpoint().display(),
+            metrics.files_exposed,
+            metrics.total_virtual_bytes,
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("creating signal runtime: {err}")))?;
+    rt.block_on(wait_for_shutdown_signal());
+    handle.unmount()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_ux_mount_bao_range_command(
+    _ctx: &RunContext,
+    _manifest_path: &Path,
+    _mountpoint: &Path,
+    _threads: usize,
+) -> Result<(), RunError> {
+    Err(RunError::Build("mount bao-range requires Linux FUSE 3 support".to_string()))
+}
+
+fn run_ux_serve_daemon(ctx: &RunContext, socket: Option<&Path>, emit_systemd_user: bool) -> Result<(), RunError> {
+    use std::io::Write as _;
+
+    let socket_path = socket
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ctx.resolved_state_dir.join("mantled.sock"));
+    if emit_systemd_user {
+        let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
+        print!("{}", crate::mantled_daemon::render_mantled_systemd_unit(&mantle_bin, &socket_path));
+        return Ok(());
+    }
+    let mut config = crate::mantled_daemon::MantledConfig::new(socket_path.clone());
+    config.store_prefix = ctx.store_prefix.clone();
+    if let Some(summary) = mantle_iroh_mesh::load_iroh_fleet_summary(Path::new(
+        mantle_iroh_mesh::store_mesh::DEFAULT_IROH_FLEET_CONFIG_PATH,
+    )) {
+        config.fleet_peers = summary.peers.into_iter().map(|p| p.host).collect();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;
+
+    rt.block_on(async move {
+        let handle = crate::mantled_daemon::start_mantled_daemon(config).await?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "socket": handle.socket_path(),
+                    "pid": std::process::id(),
+                    "store_prefix": ctx.store_prefix,
+                }))
+                .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!(
+                "mantled listening on {} (pid={}, live DICE + inotify + Cargo .rmeta pipelining)",
+                handle.socket_path().display(),
+                std::process::id(),
+            );
+        }
+        let _ = std::io::stdout().flush();
+        wait_for_shutdown_signal().await;
+        handle.shutdown().await?;
+        Ok(())
+    })
+}
+
+fn run_ux_verify_command(
+    ctx: &RunContext,
+    binary: &Path,
+    trusted_pubkeys: &[String],
+    min_quorum: usize,
+    expected_sandbox_hash: Option<&str>,
+    expected_source_blake3: Option<&str>,
+) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+
+    let header_bytes = {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(binary)
+            .map_err(|err| RunError::Internal(format!("opening {}: {err}", binary.display())))?;
+        let mut buf = vec![0u8; 4096];
+        let n = f
+            .read(&mut buf)
+            .map_err(|err| RunError::Internal(format!("reading {}: {err}", binary.display())))?;
+        buf.truncate(n);
+        buf
+    };
+    let header = mantle_platform::inspect_binary_header(&header_bytes);
+
+    if header.format != mantle_platform::BinaryFormat::Elf64 {
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "binary": binary,
+                    "header": header,
+                    "verified": false,
+                    "note": "inline .note.mantle.provenance verification currently supports ELF64 binaries",
+                }))
+                .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!(
+                "binary={} format={:?} arch={} bits={}",
+                binary.display(),
+                header.format,
+                header.arch_hint.as_deref().unwrap_or("unknown"),
+                header.pointer_width_bits.map_or_else(|| "?".to_string(), |b| b.to_string()),
+            );
+        }
+        return Ok(());
+    }
+
+    let policy = crate::binary_provenance_verify::BinaryVerifyPolicy {
+        trusted_pubkeys_hex: trusted_pubkeys.to_vec(),
+        min_quorum,
+        expected_sandbox_hash: expected_sandbox_hash.map(ToString::to_string),
+        expected_source_blake3: expected_source_blake3.map(ToString::to_string),
+    };
+    let report = crate::binary_provenance_verify::verify_elf_provenance_offline(binary, &policy)?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "header": header,
+                "verification": report,
+            }))
+            .map_err(|err| RunError::Internal(err.to_string()))?
+        );
+    } else {
+        println!(
+            "binary={} format={:?} arch={}",
+            binary.display(),
+            header.format,
+            header.arch_hint.as_deref().unwrap_or("unknown"),
+        );
+        print!(
+            "{}",
+            crate::binary_provenance_verify::render_binary_verify_report(&report, std::io::stdout().is_terminal())
+        );
+    }
+    if !report.verified && !trusted_pubkeys.is_empty() {
+        return Err(RunError::Build(format!(
+            "binary provenance verification failed for {}: {}",
+            binary.display(),
+            report.failure_reasons.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn run_ux_debug_command(
+    ctx: &RunContext,
+    bundle: &Path,
+    work_dir: Option<&Path>,
+    run_probe: bool,
+    command: &[String],
+) -> Result<(), RunError> {
+    use std::io::IsTerminal as _;
+
+    let spec = crate::debug_sandbox::load_debug_sandbox_spec(bundle)?;
+    let target_dir = match work_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::temp_dir().join(format!("mantle-debug-{}", std::process::id())),
+    };
+    if run_probe || !command.is_empty() {
+        let override_cmd = if command.is_empty() { None } else { Some(command) };
+        let outcome =
+            crate::debug_sandbox::run_debug_sandbox_probe(&spec, &target_dir, &ctx.store_prefix, override_cmd)?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome)
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            print!(
+                "{}",
+                crate::debug_sandbox::render_debug_session_plan(&outcome.plan, std::io::stdout().is_terminal())
+            );
+            println!("probe exit_code={}", outcome.exit_code);
+            if !outcome.stdout.is_empty() {
+                print!("{}", outcome.stdout);
+            }
+            if !outcome.stderr.is_empty() {
+                eprint!("{}", outcome.stderr);
+            }
+        }
+    } else {
+        let plan = crate::debug_sandbox::prepare_debug_sandbox_session(&spec, &target_dir, &ctx.store_prefix)?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan).map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            print!(
+                "{}",
+                crate::debug_sandbox::render_debug_session_plan(&plan, std::io::stdout().is_terminal())
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_ux_platform_command(
+    ctx: &RunContext,
+    audit_crate: Option<&Path>,
+    service_manifest: Option<&str>,
+) -> Result<(), RunError> {
+    if let Some(kind_str) = service_manifest {
+        let kind = match kind_str.to_ascii_lowercase().as_str() {
+            "systemd" => mantle_platform::ServiceManagerKind::SystemdUser,
+            "launchd" => mantle_platform::ServiceManagerKind::LaunchdUser,
+            "windows" => mantle_platform::ServiceManagerKind::WindowsService,
+            "foreground" => mantle_platform::ServiceManagerKind::Foreground,
+            other => {
+                return Err(RunError::Build(format!(
+                    "unknown service manifest target `{other}` (expected: systemd, launchd, windows, foreground)"
+                )));
+            }
+        };
+        let mantle_bin = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "mantle".to_string());
+        print!(
+            "{}",
+            mantle_platform::render_service_manifest(kind, "mantled", &mantle_bin, &["serve", "daemon"])
+        );
+        return Ok(());
+    }
+
+    if let Some(src_dir) = audit_crate {
+        let report = mantle_platform::audit_crate_source_tree(src_dir)
+            .map_err(|err| RunError::Internal(err.to_string()))?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!(
+                "portability audit {}: passed={} files_scanned={} violations={}",
+                report.root_dir.display(),
+                report.passed,
+                report.files_scanned,
+                report.violations.len(),
+            );
+            for v in &report.violations {
+                println!("  {}:{} [{}] {}", v.file.display(), v.line, v.rule, v.snippet);
+            }
+        }
+        if !report.passed {
+            return Err(RunError::Build(format!(
+                "portability audit found {} un-gated OS-specific violation(s) under {}",
+                report.violations.len(),
+                report.root_dir.display()
+            )));
+        }
+        return Ok(());
+    }
+
+    let profile = mantle_platform::detect_host_platform_profile();
+    let iroh_peers_available = mantle_iroh_mesh::load_iroh_fleet_summary(Path::new(
+        mantle_iroh_mesh::store_mesh::DEFAULT_IROH_FLEET_CONFIG_PATH,
+    ))
+    .is_some_and(|s| s.peer_count > 0);
+    let linux_route = mantle_platform::route_build_execution(
+        &profile,
+        mantle_platform::TargetOs::Linux,
+        profile.arch.clone(),
+        iroh_peers_available,
+    );
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile": profile,
+                "sandbox_tag": profile.platform_sandbox_tag(),
+                "iroh_peers_available": iroh_peers_available,
+                "linux_build_route": linux_route,
+            }))
+            .map_err(|err| RunError::Internal(err.to_string()))?
+        );
+    } else {
+        println!(
+            "platform={} sandbox_backend={:?} mount_backend={:?} watcher={:?} service_mgr={:?} case_sensitive={} linux_route={:?}",
+            profile.platform_sandbox_tag(),
+            profile.sandbox_backend,
+            profile.mount_backend,
+            profile.watcher_backend,
+            profile.service_manager,
+            profile.case_sensitive_fs,
+            linux_route,
+        );
+    }
+    Ok(())
 }
 
 fn run_ux_plumbing_command() -> Result<(), RunError> {
@@ -18596,6 +19111,13 @@ mod eval_cache_cli_tests {
         assert!(parse_eval_args(&["mantle", "query", "rdeps(//..., //crates/crunch-store:crunch-store)", "--dot"]).is_ok());
         assert!(parse_eval_args(&["mantle", "ide", "rust-project", "--out", "/tmp/rust-project.json"]).is_ok());
         assert!(parse_eval_args(&["mantle", "mount", "virtual", "--manifest", "/tmp/m.json", "--mountpoint", "/tmp/v"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "mount", "bao-range", "--manifest", "/tmp/b.json", "--mountpoint", "/tmp/r"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "serve", "daemon", "--emit-systemd-user"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "elf", "abi", "/bin/sh"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "elf", "abi-diff", "/lib/a.so", "/lib/b.so"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "verify", "/bin/sh", "--min-quorum", "2"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "debug", "/tmp/replay.json", "--run", "--", "/bin/true"]).is_ok());
+        assert!(parse_eval_args(&["mantle", "platform", "--service-manifest", "launchd"]).is_ok());
         assert!(parse_eval_args(&["mantle", "test-cached", "--name", "smoke", "--", "/bin/true"]).is_ok());
         assert!(parse_eval_args(&["mantle", "plumbing"]).is_ok());
         // Hidden plumbing commands remain 100% callable for backwards compatibility.

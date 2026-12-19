@@ -39,6 +39,7 @@ members = [
   "crates/mantle-drvcs",
   "crates/mantle-iroh-mesh",
   "crates/mantle-dice",
+  "crates/mantle-platform",
   "crates/crunch-composition-core",
   "crates/crunch-nar",
   "crates/crunch-rust-cache-core",
@@ -291,6 +292,7 @@ crunch-nar = { path = "crates/crunch-nar" }
 mantle-build-contract = { path = "crates/mantle-build-contract" }
 mantle-iroh-mesh = { path = "crates/mantle-iroh-mesh" }
 mantle-dice = { path = "crates/mantle-dice" }
+mantle-platform = { path = "crates/mantle-platform" }
 mantle-application-contract = { path = "crates/mantle-application-contract" }
 mantle-rust-plan-core = { path = "crates/mantle-rust-plan-core" }
 mantle-rust-plan-app = { path = "crates/mantle-rust-plan-app" }

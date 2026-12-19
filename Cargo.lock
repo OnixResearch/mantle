@@ -6757,6 +6757,7 @@ dependencies = [
  "mantle-dice",
  "mantle-iroh-mesh",
  "mantle-lock-vendor-core",
+ "mantle-platform",
  "mantle-portable-client-core",
  "mantle-rust-plan-app",
  "mantle-rust-plan-core",
@@ -6900,6 +6901,15 @@ version = "0.1.0"
 dependencies = [
  "mantle-lock-vendor-core",
  "serde_json",
+]
+
+[[package]]
+name = "mantle-platform"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

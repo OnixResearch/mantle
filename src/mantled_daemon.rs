@@ -1,0 +1,1527 @@
+//! Frontier Pillars #1 & #2: Unified always-on `mantled` daemon with real Linux
+//! `inotify` DICE file watching, Unix-socket JSON-RPC, and zero-`BUILD`-file
+//! native Cargo workspace `.rmeta`-pipelined builds with early cutoff.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use mantle_dice::{CommitReport, DiceEngine, DiceKey, hash_bytes};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, oneshot};
+
+use crate::errors::RunError;
+use crate::graph_query_ide::{
+    BuildTargetGraph, BuildTraceRecorder, CriticalPathReport, TraceSpan, TraceSpanCategory, eval_graph_query,
+};
+use crate::rust_pipelining::{
+    PipelinedBuildGraph, PipelinedCrateSpec, RmetaEarlyCutoffReport, execute_pipelined_rust_with_early_cutoff,
+    plan_pipelined_rust_graph,
+};
+use crate::sandbox_profile_hash::{compute_sandbox_profile_hash, detect_current_sandbox_profile};
+
+const MANIFEST_NAME: &str = "Cargo.toml";
+const DEFAULT_EDITION: &str = "2015";
+const MANTLED_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn internal(msg: impl Into<String>) -> RunError {
+    RunError::Internal(msg.into())
+}
+
+// ---------------------------------------------------------------------------
+// Pillar #1a: Real Linux inotify DICE watcher
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+const INOTIFY_WATCH_MASK: u32 =
+    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB;
+
+/// Event-driven Linux `inotify` watcher that hashes ONLY kernel-reported touched
+/// files with BLAKE3 (zero tree walks) and commits ONLY real content changes
+/// into a [`DiceEngine`].
+pub struct InotifyDiceWatcher {
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::RawFd,
+    watch_dirs: BTreeMap<i32, PathBuf>,
+    dir_to_wd: BTreeMap<PathBuf, i32>,
+    known_digests: BTreeMap<PathBuf, String>,
+}
+
+impl InotifyDiceWatcher {
+    /// Creates a new non-blocking, close-on-exec Linux `inotify` watcher.
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Result<Self, RunError> {
+        // SAFETY: `inotify_init1` takes only flag bits and returns a new fd or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(internal(format!("inotify_init1 failed: {}", std::io::Error::last_os_error())));
+        }
+        Ok(Self {
+            fd,
+            watch_dirs: BTreeMap::new(),
+            dir_to_wd: BTreeMap::new(),
+            known_digests: BTreeMap::new(),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn new() -> Result<Self, RunError> {
+        Err(internal("InotifyDiceWatcher requires Linux"))
+    }
+
+    /// Registers `dir` (and its non-`target`/non-`.git` subdirectories) with
+    /// `inotify_add_watch` and records initial BLAKE3 digests of existing files
+    /// so mtime-only `touch` events produce zero DICE epoch bumps.
+    #[cfg(target_os = "linux")]
+    pub fn watch_dir(&mut self, dir: impl AsRef<Path>) -> Result<(), RunError> {
+        let root = fs::canonicalize(dir.as_ref())
+            .map_err(|e| internal(format!("canonicalize {}: {e}", dir.as_ref().display())))?;
+        if !root.is_dir() {
+            return Err(internal(format!("watch_dir target is not a directory: {}", root.display())));
+        }
+        self.watch_dir_recursive(&root, None)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn watch_dir(&mut self, _dir: impl AsRef<Path>) -> Result<(), RunError> {
+        Err(internal("InotifyDiceWatcher requires Linux"))
+    }
+
+    /// Registers `dir` recursively and seeds all existing regular files into
+    /// `engine` in a single DICE commit batch.
+    #[cfg(target_os = "linux")]
+    pub fn watch_dir_and_seed(&mut self, dir: impl AsRef<Path>, engine: &DiceEngine) -> Result<CommitReport, RunError> {
+        let root = fs::canonicalize(dir.as_ref())
+            .map_err(|e| internal(format!("canonicalize {}: {e}", dir.as_ref().display())))?;
+        if !root.is_dir() {
+            return Err(internal(format!("watch_dir target is not a directory: {}", root.display())));
+        }
+        let mut initial_batch = Vec::new();
+        self.watch_dir_recursive(&root, Some(&mut initial_batch))?;
+        if initial_batch.is_empty() {
+            return Ok(CommitReport {
+                epoch: engine.epoch(),
+                changed: Vec::new(),
+            });
+        }
+        Ok(engine.commit_changes(initial_batch))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn watch_dir_and_seed(
+        &mut self,
+        _dir: impl AsRef<Path>,
+        _engine: &DiceEngine,
+    ) -> Result<CommitReport, RunError> {
+        Err(internal("InotifyDiceWatcher requires Linux"))
+    }
+
+    /// Currently watched canonical directories.
+    pub fn watched_dirs(&self) -> Vec<PathBuf> {
+        self.dir_to_wd.keys().cloned().collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add_single_watch(&mut self, dir: &Path) -> Result<(), RunError> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        if self.dir_to_wd.contains_key(dir) {
+            return Ok(());
+        }
+        let c_path = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|e| internal(format!("invalid watch path {}: {e}", dir.display())))?;
+        // SAFETY: `self.fd` is a valid inotify fd and `c_path` is a valid NUL-terminated string.
+        let wd = unsafe { libc::inotify_add_watch(self.fd, c_path.as_ptr(), INOTIFY_WATCH_MASK) };
+        if wd < 0 {
+            return Err(internal(format!(
+                "inotify_add_watch({}) failed: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        self.watch_dirs.insert(wd, dir.to_path_buf());
+        self.dir_to_wd.insert(dir.to_path_buf(), wd);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_dir_recursive(
+        &mut self,
+        dir: &Path,
+        mut seed_batch: Option<&mut Vec<(DiceKey, Vec<u8>)>>,
+    ) -> Result<(), RunError> {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            self.add_single_watch(&current)?;
+            let entries = fs::read_dir(&current)
+                .map_err(|e| internal(format!("read_dir {}: {e}", current.display())))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| internal(format!("read_dir entry {}: {e}", current.display())))?;
+                let path = entry.path();
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| internal(format!("file_type {}: {e}", path.display())))?;
+                if ft.is_dir() {
+                    let skip = path.file_name().is_some_and(|n| n == "target" || n == ".git");
+                    if !skip {
+                        stack.push(path);
+                    }
+                } else if ft.is_file() {
+                    let bytes =
+                        fs::read(&path).map_err(|e| internal(format!("read {}: {e}", path.display())))?;
+                    let digest = hash_bytes(&bytes);
+                    self.known_digests.insert(path.clone(), digest);
+                    if let Some(batch) = seed_batch.as_deref_mut() {
+                        batch.push((DiceKey::FileContent(path), bytes));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains all pending `inotify` events from the kernel fd, hashes ONLY the
+    /// touched files with BLAKE3 (zero tree walks), and commits ONLY real content
+    /// changes into `engine`.
+    ///
+    /// - An mtime-only `touch` produces 0 `DiceEngine` epoch bumps.
+    /// - A real content edit invalidates the exact `DiceKey::FileContent(path)`.
+    #[cfg(target_os = "linux")]
+    pub fn drain_events_into_dice(&mut self, engine: &DiceEngine) -> Result<CommitReport, RunError> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut touched_files: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut new_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        // 8-byte aligned 4096-byte buffer (exceeds `align_of::<libc::inotify_event>()`).
+        let mut aligned_buf = [0u64; 512];
+        let buf_len = std::mem::size_of_val(&aligned_buf);
+        let header_size = std::mem::size_of::<libc::inotify_event>();
+
+        loop {
+            // SAFETY: `self.fd` is a valid non-blocking inotify fd; `aligned_buf` is writable for `buf_len` bytes.
+            let n = unsafe { libc::read(self.fd, aligned_buf.as_mut_ptr().cast::<libc::c_void>(), buf_len) };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => break,
+                    Some(code) if code == libc::EINTR => continue,
+                    _ => return Err(internal(format!("inotify read failed: {err}"))),
+                }
+            }
+
+            let bytes_read = usize::try_from(n).unwrap_or(0);
+            // SAFETY: `aligned_buf` holds `bytes_read` initialized bytes from `libc::read`.
+            let raw_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), bytes_read) };
+
+            let mut offset = 0usize;
+            while offset + header_size <= bytes_read {
+                // SAFETY: `offset + header_size <= bytes_read` guarantees a full `inotify_event` header is in bounds.
+                let event = unsafe {
+                    std::ptr::read_unaligned(raw_bytes.as_ptr().add(offset).cast::<libc::inotify_event>())
+                };
+                let name_len = usize::try_from(event.len).unwrap_or(0);
+                let name_start = offset + header_size;
+                let name_end = (name_start.saturating_add(name_len)).min(bytes_read);
+                offset = name_end;
+
+                if name_len == 0 {
+                    continue;
+                }
+                let name_slice = &raw_bytes[name_start..name_end];
+                let nul_pos = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+                let name_bytes = &name_slice[..nul_pos];
+                if name_bytes.is_empty() {
+                    continue;
+                }
+                let Some(dir) = self.watch_dirs.get(&event.wd) else {
+                    continue;
+                };
+                let full_path = dir.join(OsStr::from_bytes(name_bytes));
+                let is_dir = (event.mask & libc::IN_ISDIR) != 0;
+                if is_dir {
+                    let is_created = (event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0;
+                    let skip = full_path.file_name().is_some_and(|n| n == "target" || n == ".git");
+                    if is_created && !skip && full_path.is_dir() {
+                        new_dirs.insert(full_path);
+                    }
+                } else {
+                    touched_files.insert(full_path);
+                }
+            }
+        }
+
+        for new_dir in new_dirs {
+            let _ = self.add_single_watch(&new_dir);
+        }
+
+        let mut changes: Vec<(DiceKey, Vec<u8>)> = Vec::new();
+        for path in touched_files {
+            if path.is_file() {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let new_hash = hash_bytes(&bytes);
+                if self.known_digests.get(&path).is_some_and(|prev| prev == &new_hash) {
+                    continue;
+                }
+                self.known_digests.insert(path.clone(), new_hash);
+                changes.push((DiceKey::FileContent(path), bytes));
+            } else if !path.exists() && self.known_digests.remove(&path).is_some() {
+                changes.push((DiceKey::FileContent(path), Vec::new()));
+            }
+        }
+
+        if changes.is_empty() {
+            return Ok(CommitReport {
+                epoch: engine.epoch(),
+                changed: Vec::new(),
+            });
+        }
+        Ok(engine.commit_changes(changes))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn drain_events_into_dice(&mut self, _engine: &DiceEngine) -> Result<CommitReport, RunError> {
+        Err(internal("InotifyDiceWatcher requires Linux"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for InotifyDiceWatcher {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is exclusively owned by `self` and closed once on drop.
+            unsafe {
+                let _ = libc::close(self.fd);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pillar #2: Zero-BUILD-file native Cargo workspace lowering & execution
+// ---------------------------------------------------------------------------
+
+fn normalize_rel(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(c) => parts.push(c.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn read_toml(path: &Path) -> Result<toml::Table, RunError> {
+    let text = fs::read_to_string(path).map_err(|e| internal(format!("read {}: {e}", path.display())))?;
+    text.parse::<toml::Table>().map_err(|e| internal(format!("parse {}: {e}", path.display())))
+}
+
+fn str_of<'a>(table: &'a toml::Table, key: &str) -> Option<&'a str> {
+    table.get(key).and_then(toml::Value::as_str)
+}
+
+fn table_of<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Table> {
+    table.get(key).and_then(toml::Value::as_table)
+}
+
+fn expand_workspace_members(root: &Path, ws: &toml::Table) -> Result<Vec<String>, RunError> {
+    let list = |key: &str| -> Vec<String> {
+        ws.get(key)
+            .and_then(toml::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| normalize_rel(Path::new(s)))).collect())
+            .unwrap_or_default()
+    };
+    let excluded: BTreeSet<String> = list("exclude").into_iter().collect();
+    let mut dirs = BTreeSet::new();
+    for raw in ws
+        .get("members")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+    {
+        if let Some(parent) = raw.strip_suffix("/*") {
+            let base = root.join(parent);
+            let entries = fs::read_dir(&base).map_err(|e| internal(format!("read_dir {}: {e}", base.display())))?;
+            for entry in entries.flatten() {
+                let rel = normalize_rel(&Path::new(parent).join(entry.file_name()));
+                if entry.path().join(MANIFEST_NAME).is_file() {
+                    dirs.insert(rel);
+                }
+            }
+        } else {
+            dirs.insert(normalize_rel(Path::new(raw)));
+        }
+    }
+    Ok(dirs.into_iter().filter(|d| !excluded.contains(d)).collect())
+}
+
+fn dep_tables<'a>(manifest: &'a toml::Table, section: &str) -> Vec<&'a toml::Table> {
+    let mut tables: Vec<&toml::Table> = table_of(manifest, section).into_iter().collect();
+    if let Some(targets) = table_of(manifest, "target") {
+        for cfg in targets.values().filter_map(toml::Value::as_table) {
+            tables.extend(table_of(cfg, section));
+        }
+    }
+    tables
+}
+
+fn collect_workspace_dep_dirs(
+    tables: &[&toml::Table],
+    ws_deps: Option<&toml::Table>,
+    member_dir: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in tables {
+        for (key, spec) in *table {
+            let Some(spec) = spec.as_table() else { continue };
+            let dir = if let Some(p) = str_of(spec, "path") {
+                Some(normalize_rel(&Path::new(member_dir).join(p)))
+            } else if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                ws_deps
+                    .and_then(|w| table_of(w, key))
+                    .and_then(|w| str_of(w, "path"))
+                    .map(|p| normalize_rel(Path::new(p)))
+            } else {
+                None
+            };
+            if let Some(d) = dir {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+struct ScannedCargoMember {
+    dir: String,
+    package_name: String,
+    edition: String,
+    lib_crate_name: Option<String>,
+    lib_root: Option<PathBuf>,
+    bin_crate_name: Option<String>,
+    bin_root: Option<PathBuf>,
+    dep_dirs: Vec<String>,
+}
+
+/// Scans an untouched Cargo workspace (`Cargo.toml` members + member `Cargo.toml`s
+/// directly, zero Cargo lock contention, zero `BUILD` files, zero `flake.nix`)
+/// and lowers it into [`PipelinedCrateSpec`]s ready for `.rmeta`-pipelined execution.
+pub fn synthesize_cargo_workspace_pipelined_specs(workspace_root: &Path) -> Result<Vec<PipelinedCrateSpec>, RunError> {
+    let root = fs::canonicalize(workspace_root)
+        .map_err(|e| internal(format!("canonicalize {}: {e}", workspace_root.display())))?;
+    let root_manifest = read_toml(&root.join(MANIFEST_NAME))?;
+    let ws = table_of(&root_manifest, "workspace");
+    let ws_deps = ws.and_then(|w| table_of(w, "dependencies"));
+    let ws_pkg = ws.and_then(|w| table_of(w, "package"));
+
+    let mut dirs: Vec<String> = Vec::new();
+    if root_manifest.contains_key("package") {
+        dirs.push(String::new());
+    }
+    if let Some(ws_table) = ws {
+        dirs.extend(expand_workspace_members(&root, ws_table)?);
+    }
+    if dirs.is_empty() {
+        return Err(internal(format!(
+            "no Cargo packages or workspace members found in {}",
+            root.display()
+        )));
+    }
+
+    let mut scanned = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let member_root = if dir.is_empty() { root.clone() } else { root.join(&dir) };
+        let manifest_path = member_root.join(MANIFEST_NAME);
+        let manifest = if dir.is_empty() {
+            root_manifest.clone()
+        } else {
+            read_toml(&manifest_path)?
+        };
+        let Some(pkg) = table_of(&manifest, "package") else {
+            continue;
+        };
+        let package_name = str_of(pkg, "name")
+            .ok_or_else(|| internal(format!("{}: missing package.name", manifest_path.display())))?
+            .to_string();
+        let edition = match pkg.get("edition") {
+            Some(toml::Value::String(s)) => s.clone(),
+            Some(toml::Value::Table(t)) if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) => ws_pkg
+                .and_then(|w| str_of(w, "edition"))
+                .unwrap_or(DEFAULT_EDITION)
+                .to_string(),
+            _ => DEFAULT_EDITION.to_string(),
+        };
+
+        let lib_table = table_of(&manifest, "lib");
+        let lib_rel = lib_table
+            .and_then(|l| str_of(l, "path"))
+            .map_or_else(|| "src/lib.rs".to_string(), |p| normalize_rel(Path::new(p)));
+        let lib_path = member_root.join(&lib_rel);
+        let (lib_crate_name, lib_root) = if lib_path.is_file() {
+            let cname = lib_table
+                .and_then(|l| str_of(l, "name"))
+                .unwrap_or(&package_name)
+                .replace('-', "_");
+            (Some(cname), Some(lib_path))
+        } else {
+            (None, None)
+        };
+
+        let explicit_bin = manifest
+            .get("bin")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_table)
+            .find_map(|b| {
+                let rel = str_of(b, "path").map(|p| normalize_rel(Path::new(p)))?;
+                let full = member_root.join(&rel);
+                full.is_file().then(|| {
+                    let bname = str_of(b, "name").unwrap_or(&package_name).replace('-', "_");
+                    (bname, full)
+                })
+            });
+        let default_bin_path = member_root.join("src/main.rs");
+        let (bin_crate_name, bin_root) = if let Some((bname, bpath)) = explicit_bin {
+            (Some(bname), Some(bpath))
+        } else if default_bin_path.is_file() {
+            (Some(package_name.replace('-', "_")), Some(default_bin_path))
+        } else {
+            (None, None)
+        };
+
+        let dep_secs = dep_tables(&manifest, "dependencies");
+        let dep_dirs = collect_workspace_dep_dirs(&dep_secs, ws_deps, &dir);
+        scanned.push(ScannedCargoMember {
+            dir,
+            package_name,
+            edition,
+            lib_crate_name,
+            lib_root,
+            bin_crate_name,
+            bin_root,
+            dep_dirs,
+        });
+    }
+
+    // Map workspace-relative member directory -> its lib crate name.
+    let lib_by_dir: BTreeMap<&str, &str> = scanned
+        .iter()
+        .filter_map(|m| m.lib_crate_name.as_deref().map(|cname| (m.dir.as_str(), cname)))
+        .collect();
+
+    let mut specs = Vec::new();
+    for m in &scanned {
+        let mut resolved_deps: Vec<String> = m
+            .dep_dirs
+            .iter()
+            .filter(|d| d.as_str() != m.dir.as_str())
+            .filter_map(|d| lib_by_dir.get(d.as_str()).map(|s| (*s).to_string()))
+            .collect();
+        resolved_deps.sort();
+        resolved_deps.dedup();
+
+        if let (Some(lib_name), Some(lib_path)) = (&m.lib_crate_name, &m.lib_root) {
+            specs.push(PipelinedCrateSpec {
+                crate_name: lib_name.clone(),
+                crate_type: "lib".to_string(),
+                edition: m.edition.clone(),
+                src_root: lib_path.clone(),
+                deps: resolved_deps.clone(),
+                extra_flags: Vec::new(),
+            });
+        }
+
+        if let (Some(bin_name), Some(bin_path)) = (&m.bin_crate_name, &m.bin_root) {
+            let effective_bin_name = if m.lib_crate_name.as_deref() == Some(bin_name.as_str()) {
+                format!("{bin_name}_bin")
+            } else {
+                bin_name.clone()
+            };
+            let mut bin_deps = resolved_deps;
+            if let Some(lib_name) = &m.lib_crate_name
+                && !bin_deps.contains(lib_name)
+            {
+                bin_deps.push(lib_name.clone());
+                bin_deps.sort();
+            }
+            let _ = &m.package_name;
+            specs.push(PipelinedCrateSpec {
+                crate_name: effective_bin_name,
+                crate_type: "bin".to_string(),
+                edition: m.edition.clone(),
+                src_root: bin_path.clone(),
+                deps: bin_deps,
+                extra_flags: Vec::new(),
+            });
+        }
+    }
+
+    specs.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+    Ok(specs)
+}
+
+/// Result of a zero-`BUILD`-file Cargo workspace `.rmeta`-pipelined build.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceBuildReport {
+    pub workspace_root: PathBuf,
+    pub crate_count: usize,
+    pub plan: PipelinedBuildGraph,
+    pub rmeta_report: RmetaEarlyCutoffReport,
+    pub trace_path: Option<PathBuf>,
+    pub critical_path_us: u64,
+    pub elapsed_ms: u64,
+}
+
+fn build_cargo_workspace_pipelined_with_trace(
+    workspace_root: &Path,
+    out_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    trace_out: Option<&Path>,
+) -> Result<(WorkspaceBuildReport, CriticalPathReport), RunError> {
+    let started = Instant::now();
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|e| internal(format!("canonicalize {}: {e}", workspace_root.display())))?;
+
+    let lower_start = Instant::now();
+    let specs = synthesize_cargo_workspace_pipelined_specs(&canonical_root)?;
+    let lower_us = u64::try_from(lower_start.elapsed().as_micros()).unwrap_or(u64::MAX).max(1);
+
+    let plan = plan_pipelined_rust_graph(&specs, out_dir)?;
+    let rmeta_start_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let rmeta_report = execute_pipelined_rust_with_early_cutoff(&specs, out_dir, prev_rmeta_hashes)?;
+    let rmeta_total_us = u64::try_from(started.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(rmeta_start_us)
+        .max(1);
+
+    let mut recorder = BuildTraceRecorder::new();
+    let lower_span_id = "workspace:lower".to_string();
+    recorder.record(TraceSpan {
+        id: lower_span_id.clone(),
+        name: "cargo workspace lower".to_string(),
+        category: TraceSpanCategory::Eval,
+        worker_tid: 1,
+        start_us: 0,
+        duration_us: lower_us,
+        cache_hit: false,
+        deps: Vec::new(),
+    });
+
+    let compiled_set: BTreeSet<&str> = rmeta_report.compiled_crates.iter().map(String::as_str).collect();
+    let per_compiled_us = if compiled_set.is_empty() {
+        1
+    } else {
+        (rmeta_total_us / compiled_set.len() as u64).max(1)
+    };
+
+    let mut cursor_us = lower_us;
+    for spec in &specs {
+        let is_hit = !compiled_set.contains(spec.crate_name.as_str());
+        let dur_us = if is_hit { 1 } else { per_compiled_us };
+        let mut deps = vec![lower_span_id.clone()];
+        deps.extend(spec.deps.iter().map(|d| format!("{d}:rmeta")));
+        recorder.record(TraceSpan {
+            id: format!("{}:rmeta", spec.crate_name),
+            name: format!("rustc --emit=metadata {}", spec.crate_name),
+            category: TraceSpanCategory::Rmeta,
+            worker_tid: 2,
+            start_us: cursor_us,
+            duration_us: dur_us,
+            cache_hit: is_hit,
+            deps,
+        });
+        cursor_us = cursor_us.saturating_add(dur_us);
+    }
+
+    let cp_report = recorder.compute_critical_path();
+    let trace_path = if let Some(path) = trace_out {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| internal(format!("create trace dir {}: {e}", parent.display())))?;
+        }
+        let chrome_json = recorder.to_chrome_trace_json();
+        let bytes = serde_json::to_vec_pretty(&chrome_json)
+            .map_err(|e| internal(format!("encode chrome trace: {e}")))?;
+        fs::write(path, bytes).map_err(|e| internal(format!("write trace {}: {e}", path.display())))?;
+        Some(path.to_path_buf())
+    } else {
+        None
+    };
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let report = WorkspaceBuildReport {
+        workspace_root: canonical_root,
+        crate_count: specs.len(),
+        plan,
+        rmeta_report,
+        trace_path,
+        critical_path_us: cp_report.critical_path_us,
+        elapsed_ms,
+    };
+    Ok((report, cp_report))
+}
+
+/// Synthesizes `.rmeta`-pipelined specs directly from a Cargo workspace, executes
+/// them with interface-hash early cutoff, records `TraceSpan`s into
+/// [`BuildTraceRecorder`], and optionally writes Perfetto/Chrome `trace.json`.
+pub fn build_cargo_workspace_pipelined(
+    workspace_root: &Path,
+    out_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    trace_out: Option<&Path>,
+) -> Result<WorkspaceBuildReport, RunError> {
+    let (report, _cp) = build_cargo_workspace_pipelined_with_trace(workspace_root, out_dir, prev_rmeta_hashes, trace_out)?;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Pillar #1b: Unified live `mantled` daemon (Unix-socket JSON-RPC)
+// ---------------------------------------------------------------------------
+
+/// Configuration for the always-on `mantled` daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MantledConfig {
+    pub socket_path: PathBuf,
+    pub store_prefix: String,
+    pub sandbox_mode: String,
+    pub network_mode: String,
+    pub fleet_peers: Vec<String>,
+}
+
+impl MantledConfig {
+    /// Creates a `MantledConfig` with standard local defaults for `socket_path`.
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            store_prefix: "/nix/store".to_string(),
+            sandbox_mode: "local".to_string(),
+            network_mode: "restricted".to_string(),
+            fleet_peers: Vec::new(),
+        }
+    }
+}
+
+/// Serializable/deserializable mirror of [`CriticalPathReport`] for RPC responses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MantledCriticalPathReport {
+    pub total_wall_us: u64,
+    pub total_work_us: u64,
+    pub critical_path_us: u64,
+    pub parallelism_factor: f64,
+    pub critical_path_span_ids: Vec<String>,
+    pub cache_hit_count: usize,
+    pub total_spans: usize,
+}
+
+impl From<CriticalPathReport> for MantledCriticalPathReport {
+    fn from(r: CriticalPathReport) -> Self {
+        Self {
+            total_wall_us: r.total_wall_us,
+            total_work_us: r.total_work_us,
+            critical_path_us: r.critical_path_us,
+            parallelism_factor: r.parallelism_factor,
+            critical_path_span_ids: r.critical_path_span_ids,
+            cache_hit_count: r.cache_hit_count,
+            total_spans: r.total_spans,
+        }
+    }
+}
+
+/// Newline-delimited JSON-RPC request accepted by `mantled`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MantledRequest {
+    Ping,
+    WatchDir {
+        path: PathBuf,
+    },
+    Query {
+        workspace: PathBuf,
+        expr: String,
+    },
+    BuildWorkspace {
+        workspace: PathBuf,
+        out_dir: PathBuf,
+        trace_out: Option<PathBuf>,
+    },
+    LastTrace,
+    Shutdown,
+}
+
+/// Newline-delimited JSON-RPC response returned by `mantled`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum MantledResponse {
+    Pong {
+        version: String,
+        pid: u32,
+        dice_epoch: u64,
+        watched_dirs: Vec<PathBuf>,
+        fleet_peers: Vec<String>,
+        sandbox_hash: String,
+    },
+    Watched {
+        path: PathBuf,
+        watched_dirs: usize,
+    },
+    QueryResult {
+        targets: Vec<String>,
+        path_order: Option<Vec<String>>,
+    },
+    BuildWorkspace {
+        workspace_root: PathBuf,
+        crate_count: usize,
+        compiled_rmeta: usize,
+        skipped_downstream_via_early_cutoff: usize,
+        skipped_unchanged: usize,
+        compiled_crates: Vec<String>,
+        rmeta_hashes: BTreeMap<String, String>,
+        trace_path: Option<PathBuf>,
+        critical_path_us: u64,
+        elapsed_ms: u64,
+        dice_epoch: u64,
+        report: serde_json::Value,
+    },
+    LastTrace {
+        report: Option<MantledCriticalPathReport>,
+    },
+    ShutdownAck,
+    Error {
+        message: String,
+    },
+}
+
+struct MantledState {
+    config: MantledConfig,
+    sandbox_hash: String,
+    dice: DiceEngine,
+    watcher: InotifyDiceWatcher,
+    /// Persistent per-workspace `.rmeta` interface hashes held in daemon RAM.
+    prev_rmeta_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    last_trace: Option<MantledCriticalPathReport>,
+}
+
+/// Handle to a running live `mantled` daemon instance.
+pub struct MantledServerHandle {
+    socket_path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MantledServerHandle {
+    /// Path to the Unix domain socket served by this daemon.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Gracefully stops the daemon listener and removes its Unix socket file.
+    pub async fn shutdown(mut self) -> Result<(), RunError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            handle
+                .await
+                .map_err(|e| internal(format!("mantled task join failed: {e}")))?;
+        }
+        let _ = fs::remove_file(&self.socket_path);
+        Ok(())
+    }
+}
+
+impl Drop for MantledServerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            handle.abort();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Starts the live `mantled` daemon listening on `config.socket_path`.
+pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServerHandle, RunError> {
+    if let Some(parent) = config.socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| internal(format!("create socket parent {}: {e}", parent.display())))?;
+    }
+    if config.socket_path.exists() {
+        let _ = fs::remove_file(&config.socket_path);
+    }
+
+    let listener = UnixListener::bind(&config.socket_path)
+        .map_err(|e| internal(format!("bind unix socket {}: {e}", config.socket_path.display())))?;
+
+    let profile = detect_current_sandbox_profile(
+        &config.store_prefix,
+        &config.sandbox_mode,
+        &config.network_mode,
+        &[],
+    );
+    let sandbox_hash = compute_sandbox_profile_hash(&profile);
+    let watcher = InotifyDiceWatcher::new()?;
+    let socket_path = config.socket_path.clone();
+
+    let state = Arc::new(Mutex::new(MantledState {
+        config,
+        sandbox_hash,
+        dice: DiceEngine::new(),
+        watcher,
+        prev_rmeta_hashes: BTreeMap::new(),
+        last_trace: None,
+    }));
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (rpc_shutdown_tx, mut rpc_shutdown_rx) = oneshot::channel::<()>();
+    let rpc_shutdown_cell = Arc::new(Mutex::new(Some(rpc_shutdown_tx)));
+
+    let task_socket = socket_path.clone();
+    let join_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                _ = &mut rpc_shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _addr)) = accepted else {
+                        break;
+                    };
+                    let state_cloned = Arc::clone(&state);
+                    let shutdown_cell = Arc::clone(&rpc_shutdown_cell);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, state_cloned, shutdown_cell).await;
+                    });
+                }
+            }
+        }
+        drop(listener);
+        let _ = fs::remove_file(&task_socket);
+    });
+
+    Ok(MantledServerHandle {
+        socket_path,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    })
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    state: Arc<Mutex<MantledState>>,
+    shutdown_cell: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+) -> Result<(), RunError> {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader);
+    let mut line = String::new();
+    let n = lines
+        .read_line(&mut line)
+        .await
+        .map_err(|e| internal(format!("read rpc request: {e}")))?;
+    if n == 0 {
+        return Ok(());
+    }
+
+    let request: MantledRequest = match serde_json::from_str(line.trim()) {
+        Ok(req) => req,
+        Err(e) => {
+            let err_resp = MantledResponse::Error {
+                message: format!("invalid request json: {e}"),
+            };
+            write_response(&mut writer, &err_resp).await?;
+            return Ok(());
+        }
+    };
+
+    let is_shutdown = matches!(request, MantledRequest::Shutdown);
+    let response = dispatch_request(request, state).await;
+    write_response(&mut writer, &response).await?;
+
+    if is_shutdown && let Some(tx) = shutdown_cell.lock().await.take() {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
+async fn write_response(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    response: &MantledResponse,
+) -> Result<(), RunError> {
+    let mut payload = serde_json::to_vec(response).map_err(|e| internal(format!("encode rpc response: {e}")))?;
+    payload.push(b'\n');
+    writer
+        .write_all(&payload)
+        .await
+        .map_err(|e| internal(format!("write rpc response: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| internal(format!("flush rpc response: {e}")))?;
+    Ok(())
+}
+
+async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState>>) -> MantledResponse {
+    match request {
+        MantledRequest::Ping => {
+            let mut guard = state.lock().await;
+            let dice = guard.dice.clone();
+            let _ = guard.watcher.drain_events_into_dice(&dice);
+            MantledResponse::Pong {
+                version: MANTLED_VERSION.to_string(),
+                pid: std::process::id(),
+                dice_epoch: guard.dice.epoch(),
+                watched_dirs: guard.watcher.watched_dirs(),
+                fleet_peers: guard.config.fleet_peers.clone(),
+                sandbox_hash: guard.sandbox_hash.clone(),
+            }
+        }
+        MantledRequest::WatchDir { path } => {
+            let mut guard = state.lock().await;
+            match guard.watcher.watch_dir(&path) {
+                Ok(()) => MantledResponse::Watched {
+                    path,
+                    watched_dirs: guard.watcher.watched_dirs().len(),
+                },
+                Err(e) => MantledResponse::Error {
+                    message: e.message().to_string(),
+                },
+            }
+        }
+        MantledRequest::Query { workspace, expr } => {
+            let res = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Option<Vec<String>>), RunError> {
+                let graph = BuildTargetGraph::from_cargo_workspace(&workspace)?;
+                let qr = eval_graph_query(&graph, &expr)?;
+                Ok((qr.targets.into_iter().collect(), qr.path_order))
+            })
+            .await;
+            match res {
+                Ok(Ok((targets, path_order))) => MantledResponse::QueryResult { targets, path_order },
+                Ok(Err(e)) => MantledResponse::Error {
+                    message: e.message().to_string(),
+                },
+                Err(e) => MantledResponse::Error {
+                    message: format!("query worker panicked: {e}"),
+                },
+            }
+        }
+        MantledRequest::BuildWorkspace {
+            workspace,
+            out_dir,
+            trace_out,
+        } => {
+            let (canonical_ws, prev_hashes, dice_epoch) = {
+                let mut guard = state.lock().await;
+                let dice = guard.dice.clone();
+                if let Err(e) = guard.watcher.drain_events_into_dice(&dice) {
+                    return MantledResponse::Error {
+                        message: e.message().to_string(),
+                    };
+                }
+                let canonical = match fs::canonicalize(&workspace) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return MantledResponse::Error {
+                            message: format!("canonicalize {}: {e}", workspace.display()),
+                        };
+                    }
+                };
+                let prev = guard.prev_rmeta_hashes.get(&canonical).cloned().unwrap_or_default();
+                (canonical, prev, guard.dice.epoch())
+            };
+
+            let ws_for_build = canonical_ws.clone();
+            let build_res = tokio::task::spawn_blocking(move || {
+                build_cargo_workspace_pipelined_with_trace(
+                    &ws_for_build,
+                    &out_dir,
+                    &prev_hashes,
+                    trace_out.as_deref(),
+                )
+            })
+            .await;
+
+            match build_res {
+                Ok(Ok((report, cp))) => {
+                    let cp_dto = MantledCriticalPathReport::from(cp);
+                    let mut guard = state.lock().await;
+                    guard
+                        .prev_rmeta_hashes
+                        .insert(canonical_ws, report.rmeta_report.rmeta_hashes.clone());
+                    guard.last_trace = Some(cp_dto);
+                    let report_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+                    MantledResponse::BuildWorkspace {
+                        workspace_root: report.workspace_root,
+                        crate_count: report.crate_count,
+                        compiled_rmeta: report.rmeta_report.compiled_rmeta,
+                        skipped_downstream_via_early_cutoff: report.rmeta_report.skipped_downstream_via_early_cutoff,
+                        skipped_unchanged: report.rmeta_report.skipped_unchanged,
+                        compiled_crates: report.rmeta_report.compiled_crates,
+                        rmeta_hashes: report.rmeta_report.rmeta_hashes,
+                        trace_path: report.trace_path,
+                        critical_path_us: report.critical_path_us,
+                        elapsed_ms: report.elapsed_ms,
+                        dice_epoch,
+                        report: report_json,
+                    }
+                }
+                Ok(Err(e)) => MantledResponse::Error {
+                    message: e.message().to_string(),
+                },
+                Err(e) => MantledResponse::Error {
+                    message: format!("build worker panicked: {e}"),
+                },
+            }
+        }
+        MantledRequest::LastTrace => {
+            let guard = state.lock().await;
+            MantledResponse::LastTrace {
+                report: guard.last_trace.clone(),
+            }
+        }
+        MantledRequest::Shutdown => MantledResponse::ShutdownAck,
+    }
+}
+
+/// Sends a single newline-delimited JSON-RPC request to a running `mantled`
+/// daemon over `socket_path` and returns the parsed response.
+pub async fn mantled_rpc_call(socket_path: &Path, request: &MantledRequest) -> Result<MantledResponse, RunError> {
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| internal(format!("connect {}: {e}", socket_path.display())))?;
+    let (reader, mut writer) = stream.into_split();
+
+    let mut payload = serde_json::to_vec(request).map_err(|e| internal(format!("encode rpc request: {e}")))?;
+    payload.push(b'\n');
+    writer
+        .write_all(&payload)
+        .await
+        .map_err(|e| internal(format!("write rpc request: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| internal(format!("flush rpc request: {e}")))?;
+
+    let mut lines = BufReader::new(reader);
+    let mut line = String::new();
+    let n = lines
+        .read_line(&mut line)
+        .await
+        .map_err(|e| internal(format!("read rpc response: {e}")))?;
+    if n == 0 {
+        return Err(internal("mantled closed connection without response"));
+    }
+    serde_json::from_str(line.trim()).map_err(|e| internal(format!("decode rpc response: {e}")))
+}
+
+/// Renders a `systemd --user` service unit file for the always-on `mantled` daemon.
+pub fn render_mantled_systemd_unit(mantle_bin: &Path, socket_path: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Mantle always-on build daemon (mantled)\n\
+         After=network.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={} daemon --socket {}\n\
+         Restart=on-failure\n\
+         RestartSec=1\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        mantle_bin.display(),
+        socket_path.display(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn create_two_crate_workspace(root: &Path) {
+        write_file(
+            &root.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "2"
+members = ["lib_core", "app_bin"]
+"#,
+        );
+        write_file(
+            &root.join("lib_core/Cargo.toml"),
+            r#"[package]
+name = "lib_core"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+        write_file(
+            &root.join("lib_core/src/lib.rs"),
+            r#"pub fn answer() -> u32 {
+    helper()
+}
+
+fn helper() -> u32 {
+    41
+}
+"#,
+        );
+        write_file(
+            &root.join("app_bin/Cargo.toml"),
+            r#"[package]
+name = "app_bin"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lib_core = { path = "../lib_core" }
+"#,
+        );
+        write_file(
+            &root.join("app_bin/src/main.rs"),
+            r#"fn main() {
+    let _ = lib_core::answer();
+}
+"#,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inotify_touch_is_zero_epoch_bumps_and_real_edit_invalidates_exact_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = fs::canonicalize(dir.path()).unwrap();
+        let file_a = canonical_dir.join("a.rs");
+        let file_b = canonical_dir.join("b.rs");
+        fs::write(&file_a, "pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(&file_b, "pub fn b() -> u32 { 2 }\n").unwrap();
+
+        let engine = DiceEngine::new();
+        let mut watcher = InotifyDiceWatcher::new().unwrap();
+        let seed_report = watcher.watch_dir_and_seed(&canonical_dir, &engine).unwrap();
+        assert_eq!(seed_report.changed.len(), 2);
+        let epoch0 = engine.epoch();
+
+        // Register a derived DICE node depending on file_a only.
+        let key_a = DiceKey::FileContent(file_a.clone());
+        let key_b = DiceKey::FileContent(file_b.clone());
+        let eval_key = DiceKey::EvalNode("len-a".to_string());
+        let runs = Arc::new(AtomicU64::new(0));
+        let runs_c = Arc::clone(&runs);
+        let key_a_c = key_a.clone();
+        engine.register_compute(&eval_key, move |ctx| {
+            let runs_c = Arc::clone(&runs_c);
+            let key_a_c = key_a_c.clone();
+            async move {
+                runs_c.fetch_add(1, Ordering::SeqCst);
+                let bytes = ctx.eval(&key_a_c).await?;
+                Ok(bytes.len().to_string().into_bytes())
+            }
+        });
+        assert_eq!(engine.eval(&eval_key).await.unwrap().as_slice(), b"24");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 1) `touch` (rewrite identical bytes + update mtime): must cause 0 epoch bumps.
+        fs::write(&file_a, "pub fn a() -> u32 { 1 }\n").unwrap();
+        let touch_report = watcher.drain_events_into_dice(&engine).unwrap();
+        assert!(touch_report.changed.is_empty(), "touch must invalidate nothing: {touch_report:?}");
+        assert_eq!(engine.epoch(), epoch0, "touch must not bump DICE epoch");
+        engine.eval(&eval_key).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 2) Real content edit on file_a: instant epoch bump & exact key invalidation.
+        fs::write(&file_a, "pub fn a() -> u32 { 999 }\n").unwrap();
+        let edit_report = watcher.drain_events_into_dice(&engine).unwrap();
+        assert_eq!(edit_report.changed, vec![key_a.clone()]);
+        assert_eq!(engine.epoch(), epoch0 + 1);
+        assert_eq!(engine.eval(&eval_key).await.unwrap().as_slice(), b"26");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // Untouched file_b retains its original changed_at_epoch.
+        assert_eq!(engine.snapshot(&key_b).unwrap().changed_at_epoch, epoch0);
+    }
+
+    #[test]
+    fn synthesize_cargo_workspace_specs_zero_build_files() {
+        let dir = tempfile::tempdir().unwrap();
+        create_two_crate_workspace(dir.path());
+
+        let specs = synthesize_cargo_workspace_pipelined_specs(dir.path()).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].crate_name, "app_bin");
+        assert_eq!(specs[0].crate_type, "bin");
+        assert_eq!(specs[0].deps, vec!["lib_core"]);
+        assert_eq!(specs[1].crate_name, "lib_core");
+        assert_eq!(specs[1].crate_type, "lib");
+        assert!(specs[1].deps.is_empty());
+    }
+
+    #[test]
+    fn synthesize_cargo_workspace_glob_and_workspace_deps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            &root.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+core-lib = { path = "crates/core-lib" }
+"#,
+        );
+        write_file(
+            &root.join("crates/core-lib/Cargo.toml"),
+            r#"[package]
+name = "core-lib"
+edition.workspace = true
+"#,
+        );
+        write_file(&root.join("crates/core-lib/src/lib.rs"), "pub fn v() -> u32 { 7 }\n");
+        write_file(
+            &root.join("crates/cli-app/Cargo.toml"),
+            r#"[package]
+name = "cli-app"
+edition.workspace = true
+
+[dependencies]
+core-lib = { workspace = true }
+"#,
+        );
+        write_file(
+            &root.join("crates/cli-app/src/main.rs"),
+            "fn main() { let _ = core_lib::v(); }\n",
+        );
+
+        let specs = synthesize_cargo_workspace_pipelined_specs(root).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].crate_name, "cli_app");
+        assert_eq!(specs[0].edition, "2024");
+        assert_eq!(specs[0].deps, vec!["core_lib"]);
+        assert_eq!(specs[1].crate_name, "core_lib");
+        assert_eq!(specs[1].edition, "2024");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_unseeded_watch_dir_touch_zero_epoch_bumps_then_real_edit_bumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+        let file = canonical.join("mod.rs");
+        fs::write(&file, "pub const X: u32 = 1;\n").unwrap();
+
+        let engine = DiceEngine::new();
+        let mut watcher = InotifyDiceWatcher::new().unwrap();
+        watcher.watch_dir(&canonical).unwrap();
+        let epoch0 = engine.epoch();
+
+        // Identical rewrite (`touch` equivalent): 0 epoch bumps.
+        fs::write(&file, "pub const X: u32 = 1;\n").unwrap();
+        let r1 = watcher.drain_events_into_dice(&engine).unwrap();
+        assert!(r1.changed.is_empty());
+        assert_eq!(engine.epoch(), epoch0);
+
+        // Real edit: 1 epoch bump with exact DiceKey::FileContent.
+        fs::write(&file, "pub const X: u32 = 2;\n").unwrap();
+        let r2 = watcher.drain_events_into_dice(&engine).unwrap();
+        assert_eq!(r2.changed, vec![DiceKey::FileContent(file)]);
+        assert_eq!(engine.epoch(), epoch0 + 1);
+    }
+
+    #[test]
+    fn render_systemd_unit_contains_exec_start_and_socket() {
+        let unit = render_mantled_systemd_unit(Path::new("/usr/local/bin/mantle"), Path::new("/run/user/1000/mantled.sock"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/mantle daemon --socket /run/user/1000/mantled.sock"));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_mantled_rpc_zero_build_file_workspace_with_early_cutoff_and_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let out_dir = tmp.path().join("out");
+        let trace_path = tmp.path().join("traces/build.trace.json");
+        let socket_path = tmp.path().join("mantled.sock");
+        create_two_crate_workspace(&ws_root);
+
+        let mut cfg = MantledConfig::new(socket_path.clone());
+        cfg.fleet_peers = vec!["peer-a".to_string()];
+        let handle = start_mantled_daemon(cfg).await.unwrap();
+
+        // 1) Ping
+        let ping = mantled_rpc_call(&socket_path, &MantledRequest::Ping).await.unwrap();
+        match ping {
+            MantledResponse::Pong {
+                version,
+                pid,
+                dice_epoch,
+                watched_dirs,
+                fleet_peers,
+                sandbox_hash,
+            } => {
+                assert!(!version.is_empty());
+                assert_eq!(pid, std::process::id());
+                assert_eq!(dice_epoch, 0);
+                assert!(watched_dirs.is_empty());
+                assert_eq!(fleet_peers, vec!["peer-a"]);
+                assert!(sandbox_hash.starts_with("blake3:"));
+            }
+            other => panic!("expected Pong, got {other:?}"),
+        }
+
+        // 2) WatchDir
+        let watched = mantled_rpc_call(&socket_path, &MantledRequest::WatchDir { path: ws_root.clone() })
+            .await
+            .unwrap();
+        match watched {
+            MantledResponse::Watched { watched_dirs, .. } => {
+                assert!(watched_dirs >= 3, "expected workspace root + member dirs watched, got {watched_dirs}");
+            }
+            other => panic!("expected Watched, got {other:?}"),
+        }
+
+        // 3) Cold BuildWorkspace
+        let cold = mantled_rpc_call(
+            &socket_path,
+            &MantledRequest::BuildWorkspace {
+                workspace: ws_root.clone(),
+                out_dir: out_dir.clone(),
+                trace_out: Some(trace_path.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        match cold {
+            MantledResponse::BuildWorkspace {
+                crate_count,
+                compiled_rmeta,
+                skipped_downstream_via_early_cutoff,
+                critical_path_us,
+                ..
+            } => {
+                assert_eq!(crate_count, 2);
+                assert_eq!(compiled_rmeta, 2);
+                assert_eq!(skipped_downstream_via_early_cutoff, 0);
+                assert!(critical_path_us > 0);
+            }
+            other => panic!("expected cold BuildWorkspace, got {other:?}"),
+        }
+        assert!(trace_path.is_file(), "Perfetto trace.json must be written");
+
+        // 4) Edit private body in lib_core/src/lib.rs (same line count & signature)
+        write_file(
+            &ws_root.join("lib_core/src/lib.rs"),
+            r#"pub fn answer() -> u32 {
+    helper()
+}
+
+fn helper() -> u32 {
+    42
+}
+"#,
+        );
+
+        // 5) Warm BuildWorkspace: inotify bumps DICE epoch + daemon RAM prev_rmeta_hashes
+        // gives automatic .rmeta early cutoff on app_bin!
+        let warm = mantled_rpc_call(
+            &socket_path,
+            &MantledRequest::BuildWorkspace {
+                workspace: ws_root.clone(),
+                out_dir: out_dir.clone(),
+                trace_out: Some(trace_path.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        match warm {
+            MantledResponse::BuildWorkspace {
+                compiled_rmeta,
+                skipped_downstream_via_early_cutoff,
+                compiled_crates,
+                dice_epoch,
+                trace_path: returned_trace,
+                ..
+            } => {
+                assert_eq!(compiled_rmeta, 1);
+                assert_eq!(compiled_crates, vec!["lib_core"]);
+                assert!(
+                    skipped_downstream_via_early_cutoff >= 1,
+                    "expected app_bin skipped via early cutoff, got {skipped_downstream_via_early_cutoff}"
+                );
+                assert!(dice_epoch >= 1, "expected inotify edit to bump DICE epoch");
+                assert_eq!(returned_trace.as_deref(), Some(trace_path.as_path()));
+            }
+            other => panic!("expected warm BuildWorkspace, got {other:?}"),
+        }
+
+        // Verify Perfetto/Chrome trace.json is valid JSON with traceEvents
+        let trace_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
+        assert!(trace_json["traceEvents"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // 6) LastTrace
+        let last_trace = mantled_rpc_call(&socket_path, &MantledRequest::LastTrace).await.unwrap();
+        match last_trace {
+            MantledResponse::LastTrace { report: Some(cp) } => {
+                assert_eq!(cp.total_spans, 3);
+                assert!(cp.cache_hit_count >= 1);
+                assert!(cp.critical_path_us > 0);
+            }
+            other => panic!("expected LastTrace(Some), got {other:?}"),
+        }
+
+        // 7) Query
+        let query = mantled_rpc_call(
+            &socket_path,
+            &MantledRequest::Query {
+                workspace: ws_root.clone(),
+                expr: "deps(//app_bin:app_bin)".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        match query {
+            MantledResponse::QueryResult { targets, .. } => {
+                assert!(targets.contains(&"//app_bin:app_bin".to_string()));
+                assert!(targets.contains(&"//lib_core:lib_core".to_string()));
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 8) Shutdown
+        let ack = mantled_rpc_call(&socket_path, &MantledRequest::Shutdown).await.unwrap();
+        assert!(matches!(ack, MantledResponse::ShutdownAck));
+        handle.shutdown().await.unwrap();
+        assert!(!socket_path.exists(), "socket file must be removed on shutdown");
+    }
+}

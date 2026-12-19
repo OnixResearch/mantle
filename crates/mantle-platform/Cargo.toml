@@ -1,0 +1,13 @@
+[package]
+name = "mantle-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OS-agnostic platform traits, portable path normalization, binary header inspection, and portability audit guardrails for Mantle"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3"

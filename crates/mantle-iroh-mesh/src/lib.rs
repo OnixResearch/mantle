@@ -33,9 +33,18 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+pub mod bao_range_stream;
 pub mod eval_cache_mesh;
 pub mod store_mesh;
 pub mod ticket_share;
+
+pub use bao_range_stream::{
+    BAO_CHUNK_BYTES, BAO_CHUNK_GROUP_BYTES, BaoRangeError, DEFAULT_RANGE_FETCH_TIMEOUT,
+    MAX_RANGE_FETCH_BYTES, RangeFetchResult, bind_range_client_endpoint, byte_range_to_chunk_range,
+    fetch_bao_verified_byte_range, fetch_bao_verified_byte_range_with_endpoint,
+    fetch_bao_verified_byte_range_with_endpoint_timeout, fetch_bao_verified_byte_range_with_options,
+    parse_raw_blob_ticket,
+};
 
 use eval_cache_mesh::{BoundedEvalCacheStore, EVAL_CACHE_ALPN, EvalCacheMeshHandler};
 use store_mesh::{
