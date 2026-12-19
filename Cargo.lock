@@ -6885,6 +6885,7 @@ dependencies = [
  "iroh-gossip",
  "iroh-smol-kv",
  "iroh-tickets",
+ "mantle-drvcs-core",
  "serde",
  "serde_json",
  "tempfile",

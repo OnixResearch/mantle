@@ -1,0 +1,49 @@
+{
+  "schema": "onix.quality-ratchet.v1",
+  "repo": "OnixResearch/mantle",
+  "vein_large_cluster_min_lines": 40,
+  "scopes": {
+    "mantle_iroh_mesh": {
+      "path_prefix": "crates/mantle-iroh-mesh/src",
+      "octet_tier1_max": 27,
+      "octet_tier2_max": 37,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 27,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 3,
+        "fallible_int_fallback": 4,
+        "sentinel_fallback": 1,
+        "raw_bool_parameter": 9,
+        "usize_in_public_api": 20
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 5,
+      "bug_class_allow_max": 0
+    },
+    "mantle_iroh_mesh_drvcs_bridge": {
+      "path_prefix": "crates/mantle-iroh-mesh/src/drvcs_bridge.rs",
+      "octet_tier1_max": 0,
+      "octet_tier2_max": 0,
+      "octet_lint_ceilings": {
+        "no_unwrap": 0,
+        "no_recursion": 0,
+        "ignored_result": 0,
+        "unchecked_division": 0,
+        "unchecked_narrowing": 0,
+        "platform_dependent_cast": 0,
+        "unbounded_collection_growth": 0,
+        "fallible_int_fallback": 0,
+        "sentinel_fallback": 0,
+        "raw_bool_parameter": 0,
+        "usize_in_public_api": 0
+      },
+      "vein_algo_equiv_max": 0,
+      "vein_large_seam_max": 0,
+      "bug_class_allow_max": 0
+    }
+  }
+}

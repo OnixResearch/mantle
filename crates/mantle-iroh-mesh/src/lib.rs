@@ -1,62 +1,119 @@
 //! Authoritative Mantle Iroh 1.5.0 mesh crate.
 //!
 //! Owns:
-//! - [`store_mesh`]: Bao-verified `iroh-blobs` store & generation mesh
-//!   (`/onix/store-blobs/1`, `/onix/store-lookup/1`, `onix.store-have.v1`).
-//! - [`eval_cache_mesh`]: Fleet-shared BLAKE3 eval-cache & drvcs-proof mesh
-//!   (`/onix/eval-cache/1`).
-//! - [`ticket_share`]: Live P2P `BlobTicket` sharing & Bao-verified pulling
-//!   (`mantle share` / `mantle pull`).
-//! - [`UnifiedMeshNode`]: Single live Iroh `Endpoint` + `Router` serving all four
-//!   Mantle mesh protocols simultaneously (`mantle serve mesh`).
+//! - [`store_mesh`]: Bao-verified `iroh-blobs` store & generation mesh (`/onix/store-blobs/1`,
+//!   `/onix/store-lookup/1`, `onix.store-have.v1`).
+//! - [`eval_cache_mesh`]: Fleet-shared BLAKE3 eval-cache & drvcs-proof mesh (`/onix/eval-cache/1`).
+//! - [`ticket_share`]: Live P2P `BlobTicket` sharing & Bao-verified pulling (`mantle share` /
+//!   `mantle pull`).
+//! - [`UnifiedMeshNode`]: Single live Iroh `Endpoint` + `Router` serving all four Mantle mesh
+//!   protocols simultaneously (`mantle serve mesh`).
 //! - [`load_iroh_fleet_summary`]: Read-only, non-fatal `/etc/kiln/iroh-fleet.json`
 //!   (`onix.iroh-fleet.v1`) fleet peer visibility for `mantle status`.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
+use std::fs::{self};
 use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
+use std::net::SocketAddrV4;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
+use iroh::Endpoint;
+use iroh::EndpointAddr;
+use iroh::EndpointId;
+use iroh::RelayMode;
+use iroh::SecretKey;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
-use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteScope};
-use serde::{Deserialize, Serialize};
+use iroh_smol_kv::Client as KvClient;
+use iroh_smol_kv::Config as KvConfig;
+use iroh_smol_kv::ExpiryConfig;
+use iroh_smol_kv::WriteScope;
+use serde::Deserialize;
+use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 pub mod bao_range_stream;
+pub mod drvcs_bridge;
 pub mod eval_cache_mesh;
 pub mod store_mesh;
 pub mod ticket_share;
 
-pub use bao_range_stream::{
-    BAO_CHUNK_BYTES, BAO_CHUNK_GROUP_BYTES, BaoRangeError, DEFAULT_RANGE_FETCH_TIMEOUT,
-    MAX_RANGE_FETCH_BYTES, RangeFetchResult, bind_range_client_endpoint, byte_range_to_chunk_range,
-    fetch_bao_verified_byte_range, fetch_bao_verified_byte_range_with_endpoint,
-    fetch_bao_verified_byte_range_with_endpoint_timeout, fetch_bao_verified_byte_range_with_options,
-    parse_raw_blob_ticket,
-};
-
-use eval_cache_mesh::{BoundedEvalCacheStore, EVAL_CACHE_ALPN, EvalCacheMeshHandler};
-use store_mesh::{
-    AllowlistedBlobsProtocol, AllowlistedGossipProtocol, IrohFleetConfig, LocalStoreCatalog,
-    STORE_BLOBS_ALPN, STORE_LOOKUP_ALPN, StoreLookupProtocolHandler, StoreMeshConfig,
-    StoreMeshError, StoreMeshPeerPolicy, wait_for_endpoint_addrs,
-};
-pub use ticket_share::{
-    DEFAULT_TICKET_TRANSFER_TIMEOUT, MAX_TICKET_BLOB_BYTES, PullBlobReport, SharedBlobHandle,
-    TicketShareError, pull_blob_ticket_to_file, pull_blob_ticket_to_file_with_options,
-    start_sharing_file_ticket, start_sharing_file_ticket_with_options,
-};
+pub use bao_range_stream::BAO_CHUNK_BYTES;
+pub use bao_range_stream::BAO_CHUNK_GROUP_BYTES;
+pub use bao_range_stream::BaoRangeError;
+pub use bao_range_stream::DEFAULT_RANGE_FETCH_TIMEOUT;
+pub use bao_range_stream::MAX_RANGE_FETCH_BYTES;
+pub use bao_range_stream::RangeFetchResult;
+pub use bao_range_stream::bind_range_client_endpoint;
+pub use bao_range_stream::byte_range_to_chunk_range;
+pub use bao_range_stream::fetch_bao_verified_byte_range;
+pub use bao_range_stream::fetch_bao_verified_byte_range_with_endpoint;
+pub use bao_range_stream::fetch_bao_verified_byte_range_with_endpoint_timeout;
+pub use bao_range_stream::fetch_bao_verified_byte_range_with_options;
+pub use bao_range_stream::parse_raw_blob_ticket;
+pub use drvcs_bridge::ClosureSyncItem;
+pub use drvcs_bridge::ClosureSyncReport;
+pub use drvcs_bridge::DRVCS_EVAL_MEMO_SCHEMA;
+pub use drvcs_bridge::DrvcsBridgeError;
+pub use drvcs_bridge::DrvcsEvalMemoRecord;
+pub use drvcs_bridge::DrvcsMemoQuery;
+pub use drvcs_bridge::EarlyCutoffDecision;
+pub use drvcs_bridge::EarlyCutoffLedger;
+pub use drvcs_bridge::MAX_CLOSURE_SYNC_ITEMS;
+pub use drvcs_bridge::MAX_DRVCS_ARTIFACT_BYTES;
+pub use drvcs_bridge::MAX_DRVCS_MEMO_JSON_BYTES;
+pub use drvcs_bridge::MAX_EARLY_CUTOFF_LEDGER_ENTRIES;
+pub use drvcs_bridge::MAX_NIX_STORE_NAME_BYTES;
+pub use drvcs_bridge::MaterializedSource;
+pub use drvcs_bridge::SyncedClosureArtifact;
+pub use drvcs_bridge::compute_drvcs_memo_key;
+pub use drvcs_bridge::evaluate_early_cutoff;
+pub use drvcs_bridge::evaluate_memo_early_cutoff;
+pub use drvcs_bridge::fetch_drvcs_memo_verified;
+pub use drvcs_bridge::format_drvcs_blake3_digest;
+pub use drvcs_bridge::materialize_verified_atomic;
+pub use drvcs_bridge::publish_drvcs_memo;
+pub use drvcs_bridge::publish_drvcs_output;
+pub use drvcs_bridge::store_path_basename;
+pub use drvcs_bridge::strip_drvcs_blake3_prefix;
+pub use drvcs_bridge::sync_closure_from_ranked_peers;
+pub use drvcs_bridge::validate_strict_nix_store_path;
+use eval_cache_mesh::BoundedEvalCacheStore;
+use eval_cache_mesh::EVAL_CACHE_ALPN;
+use eval_cache_mesh::EvalCacheMeshHandler;
+use store_mesh::AllowlistedBlobsProtocol;
+use store_mesh::AllowlistedGossipProtocol;
+use store_mesh::IrohFleetConfig;
+use store_mesh::LocalStoreCatalog;
+use store_mesh::STORE_BLOBS_ALPN;
+use store_mesh::STORE_LOOKUP_ALPN;
+use store_mesh::StoreLookupProtocolHandler;
+use store_mesh::StoreMeshConfig;
+use store_mesh::StoreMeshError;
+use store_mesh::StoreMeshPeerPolicy;
+use store_mesh::wait_for_endpoint_addrs;
+pub use ticket_share::DEFAULT_TICKET_TRANSFER_TIMEOUT;
+pub use ticket_share::MAX_TICKET_BLOB_BYTES;
+pub use ticket_share::PullBlobReport;
+pub use ticket_share::SharedBlobHandle;
+pub use ticket_share::TicketShareError;
+pub use ticket_share::pull_blob_ticket_to_file;
+pub use ticket_share::pull_blob_ticket_to_file_with_options;
+pub use ticket_share::start_sharing_file_ticket;
+pub use ticket_share::start_sharing_file_ticket_with_options;
 
 /// Canonical lowercase hex length of a 32-byte BLAKE3 digest.
 pub const BLAKE3_HEX_LEN: usize = 64;
@@ -67,10 +124,7 @@ const MAX_FLEET_SUMMARY_JSON_BYTES: u64 = 1024 * 1024;
 /// Return `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Compute the canonical lowercase 64-hex BLAKE3 digest of `input`.
@@ -137,9 +191,7 @@ pub struct FleetSummary {
 pub fn load_iroh_fleet_summary(path: &Path) -> Option<FleetSummary> {
     let file = File::open(path).ok()?;
     let mut raw = String::new();
-    file.take(MAX_FLEET_SUMMARY_JSON_BYTES.saturating_add(1))
-        .read_to_string(&mut raw)
-        .ok()?;
+    file.take(MAX_FLEET_SUMMARY_JSON_BYTES.saturating_add(1)).read_to_string(&mut raw).ok()?;
     if raw.len() as u64 > MAX_FLEET_SUMMARY_JSON_BYTES {
         return None;
     }
@@ -155,10 +207,7 @@ pub fn load_iroh_fleet_summary(path: &Path) -> Option<FleetSummary> {
         .peers
         .into_iter()
         .map(|peer| {
-            let endpoint_id = peer
-                .mantle_endpoint_id
-                .or(peer.endpoint_id)
-                .or(peer.kiln_endpoint_id);
+            let endpoint_id = peer.mantle_endpoint_id.or(peer.endpoint_id).or(peer.kiln_endpoint_id);
             let host = peer
                 .host
                 .or_else(|| peer.lan_ipv4.clone())
@@ -217,10 +266,7 @@ pub fn load_or_generate_secret_key(path: Option<&Path>) -> Result<SecretKey, Sto
         }
     }
     Err(StoreMeshError::InvalidFleetConfig {
-        detail: format!(
-            "secret key {} must be 32 raw bytes or 64 hex characters",
-            path.display()
-        ),
+        detail: format!("secret key {} must be 32 raw bytes or 64 hex characters", path.display()),
     })
 }
 
@@ -264,33 +310,24 @@ impl UnifiedMeshNode {
         } else {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
         };
-        builder = builder
-            .secret_key(secret_key.clone())
-            .address_lookup(address_lookup);
+        builder = builder.secret_key(secret_key.clone()).address_lookup(address_lookup);
 
         if config.store_config.bind_loopback_only {
             let port = config.bind_port.unwrap_or(0);
             let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-            builder = builder
-                .bind_addr(loopback_v4)
-                .map_err(|err| StoreMeshError::Transport {
-                    detail: format!("bind_addr failed: {err}"),
-                })?;
+            builder = builder.bind_addr(loopback_v4).map_err(|err| StoreMeshError::Transport {
+                detail: format!("bind_addr failed: {err}"),
+            })?;
         } else if let Some(port) = config.bind_port {
             let bind_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
-            builder = builder
-                .bind_addr(bind_v4)
-                .map_err(|err| StoreMeshError::Transport {
-                    detail: format!("bind_addr failed: {err}"),
-                })?;
+            builder = builder.bind_addr(bind_v4).map_err(|err| StoreMeshError::Transport {
+                detail: format!("bind_addr failed: {err}"),
+            })?;
         }
 
-        let endpoint = builder
-            .bind()
-            .await
-            .map_err(|err| StoreMeshError::Transport {
-                detail: format!("endpoint bind failed: {err}"),
-            })?;
+        let endpoint = builder.bind().await.map_err(|err| StoreMeshError::Transport {
+            detail: format!("endpoint bind failed: {err}"),
+        })?;
 
         wait_for_endpoint_addrs(&endpoint).await?;
 
@@ -306,26 +343,21 @@ impl UnifiedMeshNode {
         let blobs_handler = AllowlistedBlobsProtocol {
             store: store.clone().into(),
             policy: Arc::clone(&policy),
-            concurrency: Arc::new(Semaphore::new(
-                config.store_config.max_concurrent_blob_connections,
-            )),
+            concurrency: Arc::new(Semaphore::new(config.store_config.max_concurrent_blob_connections)),
             transfer_timeout: config.store_config.rpc_timeout,
         };
         let lookup_handler = StoreLookupProtocolHandler {
             policy: Arc::clone(&policy),
             catalog,
-            concurrency: Arc::new(Semaphore::new(
-                config.store_config.max_concurrent_lookup_streams,
-            )),
+            concurrency: Arc::new(Semaphore::new(config.store_config.max_concurrent_lookup_streams)),
             rpc_timeout: config.store_config.rpc_timeout,
         };
         let gossip_handler = AllowlistedGossipProtocol {
             gossip: gossip.clone(),
             policy: Arc::clone(&policy),
         };
-        let eval_cache_handler =
-            EvalCacheMeshHandler::new(Arc::clone(&eval_cache), Arc::clone(&policy))
-                .with_rpc_timeout(config.store_config.rpc_timeout);
+        let eval_cache_handler = EvalCacheMeshHandler::new(Arc::clone(&eval_cache), Arc::clone(&policy))
+            .with_rpc_timeout(config.store_config.rpc_timeout);
 
         let router = Router::builder(endpoint.clone())
             .accept(STORE_BLOBS_ALPN, blobs_handler)
@@ -334,15 +366,13 @@ impl UnifiedMeshNode {
             .accept(EVAL_CACHE_ALPN, eval_cache_handler)
             .spawn();
 
-        let topic = timeout(
-            config.store_config.rpc_timeout,
-            gossip.subscribe(config.store_config.gossip_topic_id, Vec::new()),
-        )
-        .await
-        .map_err(|_| StoreMeshError::Deadline)?
-        .map_err(|err| StoreMeshError::Transport {
-            detail: format!("gossip subscribe failed: {err}"),
-        })?;
+        let topic =
+            timeout(config.store_config.rpc_timeout, gossip.subscribe(config.store_config.gossip_topic_id, Vec::new()))
+                .await
+                .map_err(|_| StoreMeshError::Deadline)?
+                .map_err(|err| StoreMeshError::Transport {
+                    detail: format!("gossip subscribe failed: {err}"),
+                })?;
         let kv_config = KvConfig {
             anti_entropy_interval: Duration::from_secs(5),
             fast_anti_entropy_interval: Duration::from_millis(250),
@@ -399,8 +429,9 @@ impl UnifiedMeshNode {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     #[test]
     fn blake3_helpers_round_trip_and_reject_non_canonical() {
@@ -467,15 +498,10 @@ mod tests {
         assert_eq!(handle.hash_hex, blake3_hash_hex(&payload));
         assert!(handle.ticket.starts_with("blob"));
 
-        let report = pull_blob_ticket_to_file_with_options(
-            &handle.ticket,
-            &dst_path,
-            false,
-            true,
-            Duration::from_secs(15),
-        )
-        .await
-        .expect("pull blob ticket to file");
+        let report =
+            pull_blob_ticket_to_file_with_options(&handle.ticket, &dst_path, false, true, Duration::from_secs(15))
+                .await
+                .expect("pull blob ticket to file");
 
         assert_eq!(report.hash_hex, handle.hash_hex);
         assert_eq!(report.bytes, handle.bytes);
