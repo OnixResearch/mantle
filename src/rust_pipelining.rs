@@ -31,10 +31,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -1774,9 +1775,75 @@ fn replace_ar_member(archive_bytes: &[u8], target_name: &str, new_payload: &[u8]
     Ok(out)
 }
 
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn find_in_path(binary: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(binary)))
+}
+
+fn resolve_fast_linker_args(override_val: Option<&str>) -> Vec<String> {
+    if let Some(raw) = override_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return match trimmed.to_ascii_lowercase().as_str() {
+                "default" | "none" | "ld" => Vec::new(),
+                "wild" => vec!["-C".to_string(), "link-arg=-fuse-ld=wild".to_string()],
+                "mold" => vec!["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()],
+                "lld" => vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()],
+                other => vec!["-C".to_string(), format!("link-arg=-fuse-ld={other}")],
+            };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if find_in_path("wild") {
+            return vec!["-C".to_string(), "link-arg=-fuse-ld=wild".to_string()];
+        }
+        if find_in_path("mold") {
+            return vec!["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()];
+        }
+        if find_in_path("ld.lld") || find_in_path("lld") {
+            return vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()];
+        }
+    }
+
+    Vec::new()
+}
+
+/// Detects the fastest available system linker (`wild` -> `mold` -> `lld`) for
+/// binary linking, cached for the process lifetime in a [`OnceLock`].
+///
+/// Respects `MANTLE_LINKER=wild|mold|lld|default` when set.
+pub fn detect_fast_linker_args() -> &'static [String] {
+    static LINKER_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+    LINKER_ARGS
+        .get_or_init(|| {
+            let env_val = std::env::var("MANTLE_LINKER").ok();
+            resolve_fast_linker_args(env_val.as_deref())
+        })
+        .as_slice()
+}
+
 #[derive(Serialize, Deserialize)]
-struct RlibSidecar {
+struct PipelinedLibSidecar {
     input_key: String,
+    rmeta_raw_blake3: String,
+    rmeta_interface_blake3: String,
     rlib_raw_blake3: String,
 }
 
@@ -1793,8 +1860,8 @@ struct BinSidecar {
     bin_raw_blake3: String,
 }
 
-fn rlib_sidecar_path(rlib_dir: &Path, name: &str) -> PathBuf {
-    rlib_dir.join(format!("lib{name}.rlib.key.json"))
+fn pipelined_lib_sidecar_path(rmeta_dir: &Path, name: &str) -> PathBuf {
+    rmeta_dir.join(format!("lib{name}.pipelined.key.json"))
 }
 
 fn leaf_lib_sidecar_path(rlib_dir: &Path, name: &str) -> PathBuf {
@@ -1805,7 +1872,7 @@ fn bin_sidecar_path(out_dir: &Path, name: &str) -> PathBuf {
     out_dir.join(format!("{name}.bin.key.json"))
 }
 
-fn read_rlib_sidecar(path: &Path) -> Option<RlibSidecar> {
+fn read_pipelined_lib_sidecar(path: &Path) -> Option<PipelinedLibSidecar> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1834,35 +1901,11 @@ pub(crate) fn refresh_pipelined_binary_sidecar(out_dir: &Path, crate_name: &str)
     write_atomic(&side_path, &json)
 }
 
-fn compute_rlib_input_key(
-    spec: &PipelinedCrateSpec,
-    sources: &SourceSet,
-    own_interface_hash: &str,
-    stub_raw_hash: &str,
-    dep_rmeta_hashes: &BTreeMap<String, String>,
-) -> String {
-    let mut hasher = blake3::Hasher::new();
-    feed(&mut hasher, RLIB_INPUT_KEY_DOMAIN.as_bytes());
-    feed(&mut hasher, spec.crate_name.as_bytes());
-    feed(&mut hasher, spec.edition.as_bytes());
-    feed(&mut hasher, sources.digest.as_bytes());
-    feed(&mut hasher, own_interface_hash.as_bytes());
-    feed(&mut hasher, stub_raw_hash.as_bytes());
-    for flag in &spec.extra_flags {
-        feed(&mut hasher, flag.as_bytes());
-    }
-    feed(&mut hasher, b"deps");
-    for (dep, hash) in dep_rmeta_hashes {
-        feed(&mut hasher, dep.as_bytes());
-        feed(&mut hasher, hash.as_bytes());
-    }
-    blake3_tag(&hasher)
-}
-
 fn compute_bin_input_key(
     spec: &PipelinedCrateSpec,
     sources: &SourceSet,
     transitive_rlib_hashes: &BTreeMap<String, String>,
+    linker_args: &[String],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     feed(&mut hasher, BIN_INPUT_KEY_DOMAIN.as_bytes());
@@ -1871,6 +1914,10 @@ fn compute_bin_input_key(
     feed(&mut hasher, sources.digest.as_bytes());
     for flag in &spec.extra_flags {
         feed(&mut hasher, flag.as_bytes());
+    }
+    feed(&mut hasher, b"linker");
+    for arg in linker_args {
+        feed(&mut hasher, arg.as_bytes());
     }
     feed(&mut hasher, b"transitive_rlibs");
     for (dep, hash) in transitive_rlib_hashes {
@@ -1903,15 +1950,15 @@ fn compute_leaf_lib_input_key(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum FullActionId {
-    Rmeta(usize),
-    Rlib(usize),
+    PipelinedLib(usize),
     LeafLib(usize),
     Bin(usize),
 }
 
-/// Priority-queue wrapper for [`FullActionId`] so `.rmeta` wavefronts always
-/// preempt slower LLVM `.rlib` codegen and final binary links, ordered by
-/// descending critical-path depth within each tier.
+/// Priority-queue wrapper for [`FullActionId`] so non-leaf pipelined libraries
+/// (which unblock downstream crates mid-compile upon `.rmeta` emission) always
+/// preempt leaf libraries and final binary links, ordered by descending
+/// critical-path depth within each tier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ScheduledAction {
     priority_tier: u8,
@@ -1922,8 +1969,8 @@ struct ScheduledAction {
 impl ScheduledAction {
     fn new(action: FullActionId, critical_path_depth: &[usize]) -> Self {
         let (priority_tier, depth) = match action {
-            FullActionId::Rmeta(i) => (2, critical_path_depth[i]),
-            FullActionId::Rlib(i) | FullActionId::LeafLib(i) => (1, critical_path_depth[i]),
+            FullActionId::PipelinedLib(i) => (2, critical_path_depth[i]),
+            FullActionId::LeafLib(i) => (1, critical_path_depth[i]),
             FullActionId::Bin(i) => (0, critical_path_depth[i]),
         };
         Self {
@@ -1949,103 +1996,66 @@ impl PartialOrd for ScheduledAction {
     }
 }
 
-fn try_restore_rmeta_from_cas(
+fn try_restore_pipelined_lib_from_cas(
     out_dir: &Path,
     name: &str,
     key: &str,
     rmeta_out: &Path,
-    stub_out: &Path,
+    rlib_out: &Path,
     side: &Path,
-) -> Option<RmetaSidecar> {
-    let cas_dir = cas_entry_dir(out_dir, "rmeta", key);
-    let cas_sidecar = read_sidecar(&cas_dir.join("sidecar.json"))?;
-    if cas_sidecar.input_key != key {
+) -> Option<PipelinedLibSidecar> {
+    let cas_dir = cas_entry_dir(out_dir, "pipelined_lib", key);
+    if !cas_dir.is_dir() {
         return None;
     }
+    let Some(cas_sidecar) = read_pipelined_lib_sidecar(&cas_dir.join("sidecar.json")) else {
+        let _ = fs::remove_dir_all(&cas_dir);
+        return None;
+    };
     let cas_rmeta = cas_dir.join(format!("lib{name}.rmeta"));
-    let cas_stub = cas_dir.join(format!("lib{name}.rlib.stub"));
-    if !cas_rmeta.is_file() || !cas_stub.is_file() {
-        return None;
-    }
-    if raw_hash(&cas_rmeta).ok().as_deref() != Some(cas_sidecar.rmeta_raw_blake3.as_str()) {
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if cas_sidecar.input_key != key
+        || !cas_rmeta.is_file()
+        || !cas_rlib.is_file()
+        || raw_hash(&cas_rmeta).ok().as_deref() != Some(cas_sidecar.rmeta_raw_blake3.as_str())
+        || raw_hash(&cas_rlib).ok().as_deref() != Some(cas_sidecar.rlib_raw_blake3.as_str())
+    {
+        let _ = fs::remove_dir_all(&cas_dir);
         return None;
     }
     link_or_copy_atomic(&cas_rmeta, rmeta_out).ok()?;
-    link_or_copy_atomic(&cas_stub, stub_out).ok()?;
-    let json = serde_json::to_vec(&cas_sidecar).ok()?;
-    write_atomic(side, &json).ok()?;
-    Some(cas_sidecar)
-}
-
-fn populate_rmeta_cas(
-    out_dir: &Path,
-    name: &str,
-    rmeta_out: &Path,
-    stub_out: &Path,
-    sidecar: &RmetaSidecar,
-) {
-    let cas_dir = cas_entry_dir(out_dir, "rmeta", &sidecar.input_key);
-    let cas_sidecar_path = cas_dir.join("sidecar.json");
-    if read_sidecar(&cas_sidecar_path).is_some_and(|existing| {
-        existing.input_key == sidecar.input_key
-            && existing.rmeta_raw_blake3 == sidecar.rmeta_raw_blake3
-    }) {
-        return;
-    }
-    if fs::create_dir_all(&cas_dir).is_err() {
-        return;
-    }
-    let cas_rmeta = cas_dir.join(format!("lib{name}.rmeta"));
-    let cas_stub = cas_dir.join(format!("lib{name}.rlib.stub"));
-    if link_or_copy_atomic(rmeta_out, &cas_rmeta).is_err() {
-        return;
-    }
-    if link_or_copy_atomic(stub_out, &cas_stub).is_err() {
-        return;
-    }
-    if let Ok(json) = serde_json::to_vec(sidecar) {
-        let _ = write_atomic(&cas_sidecar_path, &json);
-    }
-}
-
-fn try_restore_rlib_from_cas(
-    out_dir: &Path,
-    name: &str,
-    key: &str,
-    rlib_out: &Path,
-    side: &Path,
-) -> Option<RlibSidecar> {
-    let cas_dir = cas_entry_dir(out_dir, "rlib", key);
-    let cas_sidecar = read_rlib_sidecar(&cas_dir.join("sidecar.json"))?;
-    if cas_sidecar.input_key != key {
-        return None;
-    }
-    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
-    if !cas_rlib.is_file() {
-        return None;
-    }
-    if raw_hash(&cas_rlib).ok().as_deref() != Some(cas_sidecar.rlib_raw_blake3.as_str()) {
-        return None;
-    }
     link_or_copy_atomic(&cas_rlib, rlib_out).ok()?;
     let json = serde_json::to_vec(&cas_sidecar).ok()?;
     write_atomic(side, &json).ok()?;
     Some(cas_sidecar)
 }
 
-fn populate_rlib_cas(out_dir: &Path, name: &str, rlib_out: &Path, sidecar: &RlibSidecar) {
-    let cas_dir = cas_entry_dir(out_dir, "rlib", &sidecar.input_key);
+fn populate_pipelined_lib_cas(
+    out_dir: &Path,
+    name: &str,
+    rmeta_out: &Path,
+    rlib_out: &Path,
+    sidecar: &PipelinedLibSidecar,
+) {
+    let cas_dir = cas_entry_dir(out_dir, "pipelined_lib", &sidecar.input_key);
     let cas_sidecar_path = cas_dir.join("sidecar.json");
-    if read_rlib_sidecar(&cas_sidecar_path).is_some_and(|existing| {
+    let cas_rmeta = cas_dir.join(format!("lib{name}.rmeta"));
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if read_pipelined_lib_sidecar(&cas_sidecar_path).is_some_and(|existing| {
         existing.input_key == sidecar.input_key
+            && existing.rmeta_raw_blake3 == sidecar.rmeta_raw_blake3
             && existing.rlib_raw_blake3 == sidecar.rlib_raw_blake3
-    }) {
+    }) && raw_hash(&cas_rmeta).ok().as_deref() == Some(sidecar.rmeta_raw_blake3.as_str())
+        && raw_hash(&cas_rlib).ok().as_deref() == Some(sidecar.rlib_raw_blake3.as_str())
+    {
         return;
     }
     if fs::create_dir_all(&cas_dir).is_err() {
         return;
     }
-    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if link_or_copy_atomic(rmeta_out, &cas_rmeta).is_err() {
+        return;
+    }
     if link_or_copy_atomic(rlib_out, &cas_rlib).is_err() {
         return;
     }
@@ -2062,15 +2072,19 @@ fn try_restore_bin_from_cas(
     side: &Path,
 ) -> Option<BinSidecar> {
     let cas_dir = cas_entry_dir(out_dir, "bin", key);
-    let cas_sidecar = read_bin_sidecar(&cas_dir.join("sidecar.json"))?;
-    if cas_sidecar.input_key != key {
+    if !cas_dir.is_dir() {
         return None;
     }
+    let Some(cas_sidecar) = read_bin_sidecar(&cas_dir.join("sidecar.json")) else {
+        let _ = fs::remove_dir_all(&cas_dir);
+        return None;
+    };
     let cas_bin = cas_dir.join(name);
-    if !cas_bin.is_file() {
-        return None;
-    }
-    if raw_hash(&cas_bin).ok().as_deref() != Some(cas_sidecar.bin_raw_blake3.as_str()) {
+    if cas_sidecar.input_key != key
+        || !cas_bin.is_file()
+        || raw_hash(&cas_bin).ok().as_deref() != Some(cas_sidecar.bin_raw_blake3.as_str())
+    {
+        let _ = fs::remove_dir_all(&cas_dir);
         return None;
     }
     link_or_copy_atomic(&cas_bin, bin_out).ok()?;
@@ -2082,16 +2096,17 @@ fn try_restore_bin_from_cas(
 fn populate_bin_cas(out_dir: &Path, name: &str, bin_out: &Path, sidecar: &BinSidecar) {
     let cas_dir = cas_entry_dir(out_dir, "bin", &sidecar.input_key);
     let cas_sidecar_path = cas_dir.join("sidecar.json");
+    let cas_bin = cas_dir.join(name);
     if read_bin_sidecar(&cas_sidecar_path).is_some_and(|existing| {
         existing.input_key == sidecar.input_key
             && existing.bin_raw_blake3 == sidecar.bin_raw_blake3
-    }) {
+    }) && raw_hash(&cas_bin).ok().as_deref() == Some(sidecar.bin_raw_blake3.as_str())
+    {
         return;
     }
     if fs::create_dir_all(&cas_dir).is_err() {
         return;
     }
-    let cas_bin = cas_dir.join(name);
     if link_or_copy_atomic(bin_out, &cas_bin).is_err() {
         return;
     }
@@ -2108,15 +2123,19 @@ fn try_restore_leaf_lib_from_cas(
     side: &Path,
 ) -> Option<LeafLibSidecar> {
     let cas_dir = cas_entry_dir(out_dir, "leaf_lib", key);
-    let cas_sidecar = read_leaf_lib_sidecar(&cas_dir.join("sidecar.json"))?;
-    if cas_sidecar.input_key != key {
+    if !cas_dir.is_dir() {
         return None;
     }
+    let Some(cas_sidecar) = read_leaf_lib_sidecar(&cas_dir.join("sidecar.json")) else {
+        let _ = fs::remove_dir_all(&cas_dir);
+        return None;
+    };
     let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
-    if !cas_rlib.is_file() {
-        return None;
-    }
-    if raw_hash(&cas_rlib).ok().as_deref() != Some(cas_sidecar.rlib_raw_blake3.as_str()) {
+    if cas_sidecar.input_key != key
+        || !cas_rlib.is_file()
+        || raw_hash(&cas_rlib).ok().as_deref() != Some(cas_sidecar.rlib_raw_blake3.as_str())
+    {
+        let _ = fs::remove_dir_all(&cas_dir);
         return None;
     }
     link_or_copy_atomic(&cas_rlib, rlib_out).ok()?;
@@ -2128,16 +2147,17 @@ fn try_restore_leaf_lib_from_cas(
 fn populate_leaf_lib_cas(out_dir: &Path, name: &str, rlib_out: &Path, sidecar: &LeafLibSidecar) {
     let cas_dir = cas_entry_dir(out_dir, "leaf_lib", &sidecar.input_key);
     let cas_sidecar_path = cas_dir.join("sidecar.json");
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
     if read_leaf_lib_sidecar(&cas_sidecar_path).is_some_and(|existing| {
         existing.input_key == sidecar.input_key
             && existing.rlib_raw_blake3 == sidecar.rlib_raw_blake3
-    }) {
+    }) && raw_hash(&cas_rlib).ok().as_deref() == Some(sidecar.rlib_raw_blake3.as_str())
+    {
         return;
     }
     if fs::create_dir_all(&cas_dir).is_err() {
         return;
     }
-    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
     if link_or_copy_atomic(rlib_out, &cas_rlib).is_err() {
         return;
     }
@@ -2146,20 +2166,27 @@ fn populate_leaf_lib_cas(out_dir: &Path, name: &str, rlib_out: &Path, sidecar: &
     }
 }
 
+#[derive(Deserialize)]
+struct RustcJsonMessage {
+    #[serde(rename = "$message_type")]
+    message_type: Option<String>,
+    artifact: Option<String>,
+    emit: Option<String>,
+    rendered: Option<String>,
+}
+
 enum FullActionOutcome {
-    Rmeta {
+    PipelinedLibReused {
         name: String,
         interface: String,
         rmeta_raw_blake3: String,
+        rlib_raw_blake3: String,
         svh_changed: bool,
-        compiled: bool,
         upstream_touched: bool,
     },
-    Rlib {
+    PipelinedLibCompiled {
         name: String,
         rlib_raw_blake3: String,
-        compiled: bool,
-        upstream_touched: bool,
     },
     LeafLib {
         name: String,
@@ -2198,15 +2225,31 @@ fn collect_transitive_lib_deps(
     visited
 }
 
-fn execute_full_rmeta_action(
+/// Single-pass `rustc --error-format=json --json=artifacts` pipelined build for
+/// a non-leaf library crate.
+///
+/// Emits both `.rmeta` and `.rlib` in ONE `rustc` invocation. The instant
+/// `rustc` prints the JSON artifact notification for `.rmeta` (before LLVM
+/// codegen finishes), `on_rmeta_ready` fires to unlock all downstream `"lib"`
+/// crates concurrently. On cold builds and API changes, zero GNU `ar` parsing
+/// or rewriting occurs; on private-body early-cutoff edits, `lib.rmeta` is
+/// lazily extracted from the existing on-disk `.rlib` to preserve the canonical
+/// SVH without any `.rlib.stub` files.
+#[allow(clippy::too_many_arguments)]
+fn execute_full_pipelined_lib_action<F>(
     spec: &PipelinedCrateSpec,
     out_dir: &Path,
     rmeta_dir: &Path,
+    rlib_dir: &Path,
     prev_rmeta_hashes: &BTreeMap<String, String>,
     dep_rmeta_raw_hashes: &BTreeMap<String, String>,
     upstream_touched: bool,
     upstream_svh_changed: bool,
-) -> Result<FullActionOutcome, RunError> {
+    mut on_rmeta_ready: F,
+) -> Result<FullActionOutcome, RunError>
+where
+    F: FnMut(String, String, bool),
+{
     let name = spec.crate_name.as_str();
     let sources = hash_sources(spec)?;
     let dep_ref: BTreeMap<&str, &str> = dep_rmeta_raw_hashes
@@ -2216,26 +2259,27 @@ fn execute_full_rmeta_action(
     let key = compute_input_key(spec, &sources, &dep_ref);
 
     let rmeta_out = rmeta_path(rmeta_dir, name);
-    let stub_out = rmeta_dir.join(format!("lib{name}.rlib.stub"));
-    let side = sidecar_path(rmeta_dir, name);
+    let rlib_out = rlib_path(rlib_dir, name);
+    let side = pipelined_lib_sidecar_path(rmeta_dir, name);
 
-    let existing_sidecar = read_sidecar(&side);
+    let existing_sidecar = read_pipelined_lib_sidecar(&side);
     let reusable = existing_sidecar.as_ref().filter(|s| {
         !upstream_svh_changed
             && s.input_key == key
             && rmeta_out.is_file()
-            && stub_out.is_file()
+            && rlib_out.is_file()
             && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
+            && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
             && prev_rmeta_hashes.get(name) == Some(&s.rmeta_interface_blake3)
     });
 
     if let Some(sidecar) = reusable {
-        return Ok(FullActionOutcome::Rmeta {
+        return Ok(FullActionOutcome::PipelinedLibReused {
             name: spec.crate_name.clone(),
             interface: sidecar.rmeta_interface_blake3.clone(),
             rmeta_raw_blake3: sidecar.rmeta_raw_blake3.clone(),
+            rlib_raw_blake3: sidecar.rlib_raw_blake3.clone(),
             svh_changed: false,
-            compiled: false,
             upstream_touched,
         });
     }
@@ -2246,179 +2290,199 @@ fn execute_full_rmeta_action(
         None
     };
     if let Some(restored) =
-        try_restore_rmeta_from_cas(out_dir, name, &key, &rmeta_out, &stub_out, &side)
+        try_restore_pipelined_lib_from_cas(out_dir, name, &key, &rmeta_out, &rlib_out, &side)
     {
         let svh_changed = old_rmeta_raw.as_deref() != Some(restored.rmeta_raw_blake3.as_str());
-        return Ok(FullActionOutcome::Rmeta {
+        return Ok(FullActionOutcome::PipelinedLibReused {
             name: spec.crate_name.clone(),
             interface: restored.rmeta_interface_blake3,
             rmeta_raw_blake3: restored.rmeta_raw_blake3,
+            rlib_raw_blake3: restored.rlib_raw_blake3,
             svh_changed,
-            compiled: false,
             upstream_touched,
         });
-    }
-
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let rmeta_new = rmeta_dir.join(format!("tmp-{}-{seq}-lib{name}.rmeta", std::process::id()));
-    let stub_new = rmeta_dir.join(format!("tmp-{}-{seq}-lib{name}.rlib", std::process::id()));
-
-    let emit = format!("--emit=metadata={},link={}", rmeta_new.display(), stub_new.display());
-    let argv = base_argv(spec, rmeta_dir, &emit, false);
-    let output = Command::new(&argv[0])
-        .current_dir(rmeta_dir)
-        .env("RUSTC_BOOTSTRAP", "1")
-        .arg("-Zno-codegen")
-        .args(&argv[1..])
-        .output()
-        .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&rmeta_new);
-        let _ = fs::remove_file(&stub_new);
-        return Err(RunError::Build(format!(
-            "rustc --emit=metadata failed for `{name}`: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
     }
 
     let interface = rust_semantic_api_hash(spec)?;
-    let preserve_canonical_svh = !upstream_svh_changed
+    // Verify integrity of existing `.rmeta` + `.rlib` and pre-extract `lib.rmeta`
+    // BEFORE opting into SVH preservation. If either artifact on disk was truncated
+    // or corrupted, fall back cleanly to fresh SVH emission and atomically replace it.
+    let canonical_lib_rmeta: Option<Vec<u8>> = if !upstream_svh_changed
         && prev_rmeta_hashes.get(name) == Some(&interface)
         && rmeta_out.is_file()
-        && stub_out.is_file()
-        && existing_sidecar
-            .as_ref()
-            .is_some_and(|s| s.rmeta_interface_blake3 == interface);
-
-    let svh_changed = if preserve_canonical_svh {
-        let _ = fs::remove_file(&rmeta_new);
-        let _ = fs::remove_file(&stub_new);
-        false
+        && rlib_out.is_file()
+        && existing_sidecar.as_ref().is_some_and(|s| {
+            s.rmeta_interface_blake3 == interface
+                && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
+                && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
+        }) {
+        fs::read(&rlib_out)
+            .ok()
+            .and_then(|existing_bytes| extract_ar_member(&existing_bytes, "lib.rmeta").ok())
     } else {
-        fs::rename(&rmeta_new, &rmeta_out)
-            .map_err(|e| internal(format!("rename {} -> {}: {e}", rmeta_new.display(), rmeta_out.display())))?;
-        fs::rename(&stub_new, &stub_out)
-            .map_err(|e| internal(format!("rename {} -> {}: {e}", stub_new.display(), stub_out.display())))?;
-        true
+        None
     };
-
-    let rmeta_raw_blake3 = raw_hash(&rmeta_out)?;
-    let sidecar = RmetaSidecar {
-        input_key: key,
-        rmeta_raw_blake3: rmeta_raw_blake3.clone(),
-        rmeta_interface_blake3: interface.clone(),
-    };
-    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode sidecar: {e}")))?;
-    write_atomic(&side, &json)?;
-    populate_rmeta_cas(out_dir, name, &rmeta_out, &stub_out, &sidecar);
-
-    Ok(FullActionOutcome::Rmeta {
-        name: spec.crate_name.clone(),
-        interface,
-        rmeta_raw_blake3,
-        svh_changed,
-        compiled: true,
-        upstream_touched,
-    })
-}
-
-fn execute_full_rlib_action(
-    spec: &PipelinedCrateSpec,
-    out_dir: &Path,
-    rmeta_dir: &Path,
-    rlib_dir: &Path,
-    prev_rmeta_hashes: &BTreeMap<String, String>,
-    own_interface_hash: &str,
-    dep_rmeta_hashes: &BTreeMap<String, String>,
-    upstream_touched: bool,
-) -> Result<FullActionOutcome, RunError> {
-    let name = spec.crate_name.as_str();
-    let sources = hash_sources(spec)?;
-    let stub_path = rmeta_dir.join(format!("lib{name}.rlib.stub"));
-    let stub_raw = raw_hash(&stub_path)?;
-    let key = compute_rlib_input_key(spec, &sources, own_interface_hash, &stub_raw, dep_rmeta_hashes);
-
-    let rlib_out = rlib_path(rlib_dir, name);
-    let side = rlib_sidecar_path(rlib_dir, name);
-
-    let reusable = read_rlib_sidecar(&side).filter(|s| {
-        s.input_key == key
-            && rlib_out.is_file()
-            && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
-            && prev_rmeta_hashes.get(name).map(String::as_str) == Some(own_interface_hash)
-    });
-
-    if let Some(sidecar) = reusable {
-        return Ok(FullActionOutcome::Rlib {
-            name: spec.crate_name.clone(),
-            rlib_raw_blake3: sidecar.rlib_raw_blake3,
-            compiled: false,
-            upstream_touched,
-        });
-    }
-
-    if let Some(restored) = try_restore_rlib_from_cas(out_dir, name, &key, &rlib_out, &side) {
-        return Ok(FullActionOutcome::Rlib {
-            name: spec.crate_name.clone(),
-            rlib_raw_blake3: restored.rlib_raw_blake3,
-            compiled: false,
-            upstream_touched,
-        });
-    }
+    let preserve_canonical_svh = canonical_lib_rmeta.is_some();
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rmeta_new = rmeta_dir.join(format!("tmp-{}-{seq}-lib{name}.rmeta", std::process::id()));
     let rlib_new = rlib_dir.join(format!("tmp-{}-{seq}-lib{name}.rlib", std::process::id()));
-    // Buck2-style Rust pipelining: `--crate-type lib --emit=link` consumes ONLY
-    // dependency `.rmeta` files (`-L dependency=<rmeta_dir>` + `--extern d=libd.rmeta`),
-    // allowing `A:rlib` to execute concurrently with downstream `B:rmeta` and `B:rlib`.
-    let argv = base_argv(spec, rmeta_dir, &format!("--emit=link={}", rlib_new.display()), false);
-    let output = Command::new(&argv[0])
-        .current_dir(rlib_dir)
+    let rmeta_new_fname = rmeta_new
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let emit = format!("--emit=metadata={},link={}", rmeta_new.display(), rlib_new.display());
+    let argv = base_argv(spec, rmeta_dir, &emit, false);
+    let mut child = Command::new(&argv[0])
+        .current_dir(rmeta_dir)
         .env("RUSTC_BOOTSTRAP", "1")
+        .arg("--error-format=json")
+        .arg("--json=artifacts")
         .args(&argv[1..])
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
-    if !output.status.success() {
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| internal("failed to capture rustc stderr pipe"))?;
+
+    let mut diagnostics = String::new();
+    let mut rmeta_unlocked = false;
+    let mut rmeta_raw_blake3: Option<String> = None;
+
+    let finalize_rmeta = |rmeta_new: &Path,
+                          rmeta_out: &Path,
+                          preserve_canonical_svh: bool,
+                          interface: &str,
+                          on_rmeta_ready: &mut F|
+     -> Result<String, RunError> {
+        // Keep `rmeta_new` intact on disk while `rustc` is still running: `rustc`
+        // reads `rmeta_new` back when packing `lib.rmeta` into `rlib_new`!
+        let svh_changed = if preserve_canonical_svh {
+            false
+        } else {
+            link_or_copy_atomic(rmeta_new, rmeta_out)?;
+            true
+        };
+        let rmeta_raw = raw_hash(rmeta_out)?;
+        on_rmeta_ready(interface.to_string(), rmeta_raw.clone(), svh_changed);
+        Ok(rmeta_raw)
+    };
+
+    let reader = BufReader::new(stderr);
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&rmeta_new);
+                let _ = fs::remove_file(&rlib_new);
+                return Err(internal(format!("read rustc stderr for `{name}`: {e}")));
+            }
+        };
+        if let Ok(msg) = serde_json::from_str::<RustcJsonMessage>(&line) {
+            if msg.message_type.as_deref() == Some("artifact") {
+                if !rmeta_unlocked
+                    && msg.emit.as_deref() == Some("metadata")
+                    && msg.artifact.as_deref().is_some_and(|art| {
+                        Path::new(art) == rmeta_new || art.ends_with(&rmeta_new_fname)
+                    })
+                {
+                    match finalize_rmeta(
+                        &rmeta_new,
+                        &rmeta_out,
+                        preserve_canonical_svh,
+                        &interface,
+                        &mut on_rmeta_ready,
+                    ) {
+                        Ok(raw) => {
+                            rmeta_raw_blake3 = Some(raw);
+                            rmeta_unlocked = true;
+                        }
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = fs::remove_file(&rmeta_new);
+                            let _ = fs::remove_file(&rlib_new);
+                            return Err(e);
+                        }
+                    }
+                }
+            } else if let Some(rendered) = msg.rendered {
+                diagnostics.push_str(&rendered);
+                if !rendered.ends_with('\n') {
+                    diagnostics.push('\n');
+                }
+            }
+        } else if !line.is_empty() {
+            diagnostics.push_str(&line);
+            diagnostics.push('\n');
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| internal(format!("wait rustc for `{name}`: {e}")))?;
+    if !status.success() {
+        let _ = fs::remove_file(&rmeta_new);
         let _ = fs::remove_file(&rlib_new);
         return Err(RunError::Build(format!(
-            "rustc --emit=link (rlib) failed for `{name}`: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "rustc pipelined build failed for `{name}`: {diagnostics}"
         )));
     }
 
-    // Align the embedded `lib.rmeta` inside the freshly emitted `.rlib` with the
-    // canonical SVH-preserving `lib.rmeta` from `stub_path` so unchanged downstream
-    // `.rlib`s never trigger E0460 SVH mismatches at final binary link time.
-    let stub_bytes = fs::read(&stub_path).map_err(|e| internal(format!("read {}: {e}", stub_path.display())))?;
-    let canonical_lib_rmeta = extract_ar_member(&stub_bytes, "lib.rmeta")?;
-    let raw_rlib_bytes = fs::read(&rlib_new).map_err(|e| internal(format!("read {}: {e}", rlib_new.display())))?;
-    let patched_rlib_bytes = replace_ar_member(&raw_rlib_bytes, "lib.rmeta", &canonical_lib_rmeta)?;
-    fs::write(&rlib_new, &patched_rlib_bytes)
-        .map_err(|e| internal(format!("write patched {}: {e}", rlib_new.display())))?;
+    let rmeta_raw_blake3 = match rmeta_raw_blake3 {
+        Some(raw) => raw,
+        None => finalize_rmeta(
+            &rmeta_new,
+            &rmeta_out,
+            preserve_canonical_svh,
+            &interface,
+            &mut on_rmeta_ready,
+        )?,
+    };
+    let _ = fs::remove_file(&rmeta_new);
+
+    if let Some(canonical_lib_rmeta) = canonical_lib_rmeta {
+        // Patch the newly compiled `.rlib` with the pre-validated canonical
+        // SVH-preserving `lib.rmeta` — zero `.stub` files on disk and zero `ar`
+        // work on cold builds or API-changing edits.
+        let raw_rlib_bytes =
+            fs::read(&rlib_new).map_err(|e| internal(format!("read {}: {e}", rlib_new.display())))?;
+        let patched_rlib_bytes = replace_ar_member(&raw_rlib_bytes, "lib.rmeta", &canonical_lib_rmeta)?;
+        fs::write(&rlib_new, &patched_rlib_bytes)
+            .map_err(|e| internal(format!("write patched {}: {e}", rlib_new.display())))?;
+    }
+
     fs::rename(&rlib_new, &rlib_out)
         .map_err(|e| internal(format!("rename {} -> {}: {e}", rlib_new.display(), rlib_out.display())))?;
 
-    let rlib_raw = raw_hash(&rlib_out)?;
-    let sidecar = RlibSidecar {
+    let rlib_raw_blake3 = raw_hash(&rlib_out)?;
+    let sidecar = PipelinedLibSidecar {
         input_key: key,
-        rlib_raw_blake3: rlib_raw.clone(),
+        rmeta_raw_blake3,
+        rmeta_interface_blake3: interface,
+        rlib_raw_blake3: rlib_raw_blake3.clone(),
     };
-    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode rlib sidecar: {e}")))?;
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode pipelined lib sidecar: {e}")))?;
     write_atomic(&side, &json)?;
-    populate_rlib_cas(out_dir, name, &rlib_out, &sidecar);
+    populate_pipelined_lib_cas(out_dir, name, &rmeta_out, &rlib_out, &sidecar);
 
-    Ok(FullActionOutcome::Rlib {
+    Ok(FullActionOutcome::PipelinedLibCompiled {
         name: spec.crate_name.clone(),
-        rlib_raw_blake3: rlib_raw,
-        compiled: true,
-        upstream_touched,
+        rlib_raw_blake3,
     })
 }
 
 /// Single-pass compile for leaf library crates (lib crates with 0 other lib
 /// crates depending on them — only binaries depend on them). Emits `.rlib`
-/// directly in ONE `rustc` invocation without a separate `-Zno-codegen` pass
-/// or `.rlib.stub` archive patching.
+/// directly in ONE `rustc` invocation without emitting a separate `.rmeta`.
 fn execute_full_leaf_lib_action(
     spec: &PipelinedCrateSpec,
     out_dir: &Path,
@@ -2513,7 +2577,16 @@ fn execute_full_bin_action(
 ) -> Result<FullActionOutcome, RunError> {
     let name = spec.crate_name.as_str();
     let sources = hash_sources(spec)?;
-    let key = compute_bin_input_key(spec, &sources, transitive_rlib_hashes);
+    let linker_args = if spec
+        .extra_flags
+        .iter()
+        .any(|f| f.contains("fuse-ld=") || f.starts_with("linker="))
+    {
+        &[][..]
+    } else {
+        detect_fast_linker_args()
+    };
+    let key = compute_bin_input_key(spec, &sources, transitive_rlib_hashes, linker_args);
 
     let bin_out = out_dir.join(name);
     let side = bin_sidecar_path(out_dir, name);
@@ -2548,6 +2621,7 @@ fn execute_full_bin_action(
     let output = Command::new(&argv[0])
         .current_dir(out_dir)
         .env("RUSTC_BOOTSTRAP", "1")
+        .args(linker_args)
         .args(&argv[1..])
         .output()
         .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
@@ -2577,17 +2651,20 @@ fn execute_full_bin_action(
     })
 }
 
-/// Executes a full 2-stage concurrent `.rmeta` + `.rlib`/binary pipelined Rust
-/// build across CPU cores with true full-binary early cutoff.
+/// Executes a full single-pass concurrent `rustc --json=artifacts` pipelined
+/// Rust build across CPU cores with span-independent early cutoff and auto
+/// fast-linker detection (`wild` -> `mold` -> `lld`).
 ///
-/// - Every `"lib"` crate `A` has two actions: `A:rmeta` and `A:rlib`. `A:rlib`
-///   depends only on `A:rmeta` (and transitively `deps(A):rmeta`), never on
-///   `deps(A):rlib`, so `A:rlib` runs concurrently with downstream `B:rmeta`
-///   and `B:rlib`.
+/// - Every non-leaf `"lib"` crate `A` runs a SINGLE `rustc` process emitting
+///   both `.rmeta` and `.rlib` with `--error-format=json --json=artifacts`. The
+///   exact millisecond `rustc` emits `A`'s `.rmeta`, all dependent `"lib"`
+///   crates are unlocked while `A`'s `rustc` finishes LLVM codegen in parallel.
+/// - Every leaf `"lib"` crate emits `.rlib` directly in one `rustc` pass.
 /// - Every `"bin"` crate `B` links `<out_dir>/<B>` once all of its transitive
 ///   library `.rlib`s are ready, keying its sidecar on the raw BLAKE3 hashes of
-///   every transitive `.rlib` so private-body edits in any root library always
-///   re-link `B` while skipping all unchanged downstream library crates.
+///   every transitive `.rlib` and active linker flags so private-body edits in
+///   any root library always re-link `B` while skipping all unchanged downstream
+///   library crates.
 pub fn execute_full_pipelined_rust_build(
     crates: &[PipelinedCrateSpec],
     out_dir: &Path,
@@ -2639,7 +2716,10 @@ pub fn execute_full_pipelined_rust_build(
     }
 
     let mut in_degree: BTreeMap<FullActionId, usize> = BTreeMap::new();
-    let mut dependents: BTreeMap<FullActionId, Vec<FullActionId>> = BTreeMap::new();
+    // Downstream `"lib"` actions unlocked as soon as a non-leaf lib emits `.rmeta`.
+    let mut lib_dependents: Vec<Vec<FullActionId>> = vec![Vec::new(); crates.len()];
+    // Downstream `"bin"` actions unlocked once a lib's `.rlib` is complete on disk.
+    let mut bin_dependents: Vec<Vec<FullActionId>> = vec![Vec::new(); crates.len()];
     let mut transitive_lib_deps_by_crate: Vec<BTreeSet<usize>> = Vec::with_capacity(crates.len());
     // Leaf library crates have 0 other "lib" crates depending on them (only "bin"
     // crates depend on them), so they compile directly to `.rlib` in a single `rustc` pass.
@@ -2656,24 +2736,15 @@ pub fn execute_full_pipelined_rust_build(
         let trans = collect_transitive_lib_deps(i, crates, &index_by_name);
         transitive_lib_deps_by_crate.push(trans);
         if spec.crate_type == "lib" {
-            if is_leaf_lib[i] {
-                let leaf_id = FullActionId::LeafLib(i);
-                in_degree.insert(leaf_id, spec.deps.len());
-                for dep in &spec.deps {
-                    if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
-                        dependents.entry(FullActionId::Rmeta(dep_idx)).or_default().push(leaf_id);
-                    }
-                }
+            let action_id = if is_leaf_lib[i] {
+                FullActionId::LeafLib(i)
             } else {
-                let rmeta_id = FullActionId::Rmeta(i);
-                let rlib_id = FullActionId::Rlib(i);
-                in_degree.insert(rmeta_id, spec.deps.len());
-                in_degree.insert(rlib_id, 1);
-                dependents.entry(rmeta_id).or_default().push(rlib_id);
-                for dep in &spec.deps {
-                    if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
-                        dependents.entry(FullActionId::Rmeta(dep_idx)).or_default().push(rmeta_id);
-                    }
+                FullActionId::PipelinedLib(i)
+            };
+            in_degree.insert(action_id, spec.deps.len());
+            for dep in &spec.deps {
+                if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
+                    lib_dependents[dep_idx].push(action_id);
                 }
             }
         } else {
@@ -2681,12 +2752,7 @@ pub fn execute_full_pipelined_rust_build(
             let trans_deps = &transitive_lib_deps_by_crate[i];
             in_degree.insert(bin_id, trans_deps.len());
             for &dep_idx in trans_deps {
-                let dep_action = if is_leaf_lib[dep_idx] {
-                    FullActionId::LeafLib(dep_idx)
-                } else {
-                    FullActionId::Rlib(dep_idx)
-                };
-                dependents.entry(dep_action).or_default().push(bin_id);
+                bin_dependents[dep_idx].push(bin_id);
             }
         }
     }
@@ -2719,6 +2785,17 @@ pub fn execute_full_pipelined_rust_build(
         binary_outputs: BTreeMap<String, PathBuf>,
     }
 
+    let unlock_actions = |guard: &mut SchedulerState, actions: &[FullActionId], depths: &[usize]| {
+        for &dep_action in actions {
+            if let Some(deg) = guard.in_degree.get_mut(&dep_action) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    guard.ready.push(ScheduledAction::new(dep_action, depths));
+                }
+            }
+        }
+    };
+
     let shared = (
         Mutex::new(SchedulerState {
             ready,
@@ -2745,9 +2822,10 @@ pub fn execute_full_pipelined_rust_build(
     let worker_count = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4)
-        .min(total_actions.max(1));
+        .min(crates.len().max(1));
 
-    let dependents_ref = &dependents;
+    let lib_dependents_ref = &lib_dependents;
+    let bin_dependents_ref = &bin_dependents;
     let trans_ref = &transitive_lib_deps_by_crate;
     let critical_path_depth_ref = &critical_path_depth;
     let rmeta_dir_ref = &rmeta_dir;
@@ -2778,38 +2856,7 @@ pub fn execute_full_pipelined_rust_build(
                         };
                         let action = scheduled.action;
                         match action {
-                            FullActionId::Rmeta(idx) => {
-                                let spec = &crates[idx];
-                                let dep_hashes: BTreeMap<String, String> = spec
-                                    .deps
-                                    .iter()
-                                    .filter_map(|d| guard.rmeta_raw_hashes.get(d).map(|h| (d.clone(), h.clone())))
-                                    .collect();
-                                let upstream_touched =
-                                    spec.deps.iter().any(|d| guard.rmeta_upstream_recompiled.contains(d));
-                                let upstream_svh_changed =
-                                    spec.deps.iter().any(|d| guard.rmeta_svh_changed.contains(d));
-                                (action, dep_hashes, String::new(), upstream_touched, upstream_svh_changed)
-                            }
-                            FullActionId::Rlib(idx) => {
-                                let spec = &crates[idx];
-                                let own_hash = guard
-                                    .rmeta_hashes
-                                    .get(&spec.crate_name)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let dep_hashes: BTreeMap<String, String> = spec
-                                    .deps
-                                    .iter()
-                                    .filter_map(|d| guard.rmeta_raw_hashes.get(d).map(|h| (d.clone(), h.clone())))
-                                    .collect();
-                                let upstream_touched = spec.deps.iter().any(|d| {
-                                    guard.rmeta_upstream_recompiled.contains(d)
-                                        || guard.rlib_upstream_recompiled.contains(d)
-                                });
-                                (action, dep_hashes, own_hash, upstream_touched, false)
-                            }
-                            FullActionId::LeafLib(idx) => {
+                            FullActionId::PipelinedLib(idx) | FullActionId::LeafLib(idx) => {
                                 let spec = &crates[idx];
                                 let dep_hashes: BTreeMap<String, String> = spec
                                     .deps
@@ -2822,7 +2869,7 @@ pub fn execute_full_pipelined_rust_build(
                                 });
                                 let upstream_svh_changed =
                                     spec.deps.iter().any(|d| guard.rmeta_svh_changed.contains(d));
-                                (action, dep_hashes, String::new(), upstream_touched, upstream_svh_changed)
+                                (action, dep_hashes, upstream_touched, upstream_svh_changed)
                             }
                             FullActionId::Bin(idx) => {
                                 let trans_rlibs: BTreeMap<String, String> = trans_ref[idx]
@@ -2835,32 +2882,41 @@ pub fn execute_full_pipelined_rust_build(
                                             .map(|h| (dep_name.clone(), h.clone()))
                                     })
                                     .collect();
-                                (action, trans_rlibs, String::new(), false, false)
+                                (action, trans_rlibs, false, false)
                             }
                         }
                     };
 
-                    let (action, dep_map, own_hash, upstream_touched, upstream_svh_changed) = next_job;
+                    let (action, dep_map, upstream_touched, upstream_svh_changed) = next_job;
                     let result = match action {
-                        FullActionId::Rmeta(idx) => execute_full_rmeta_action(
-                            &crates[idx],
-                            out_dir,
-                            rmeta_dir_ref,
-                            prev_rmeta_hashes,
-                            &dep_map,
-                            upstream_touched,
-                            upstream_svh_changed,
-                        ),
-                        FullActionId::Rlib(idx) => execute_full_rlib_action(
-                            &crates[idx],
-                            out_dir,
-                            rmeta_dir_ref,
-                            rlib_dir_ref,
-                            prev_rmeta_hashes,
-                            &own_hash,
-                            &dep_map,
-                            upstream_touched,
-                        ),
+                        FullActionId::PipelinedLib(idx) => {
+                            let crate_name = crates[idx].crate_name.clone();
+                            execute_full_pipelined_lib_action(
+                                &crates[idx],
+                                out_dir,
+                                rmeta_dir_ref,
+                                rlib_dir_ref,
+                                prev_rmeta_hashes,
+                                &dep_map,
+                                upstream_touched,
+                                upstream_svh_changed,
+                                |interface, rmeta_raw_blake3, svh_changed| {
+                                    let mut guard = match lock.lock() {
+                                        Ok(g) => g,
+                                        Err(poisoned) => poisoned.into_inner(),
+                                    };
+                                    guard.rmeta_hashes.insert(crate_name.clone(), interface);
+                                    guard.rmeta_raw_hashes.insert(crate_name.clone(), rmeta_raw_blake3);
+                                    if svh_changed {
+                                        guard.rmeta_svh_changed.insert(crate_name.clone());
+                                    }
+                                    guard.compiled_rmeta += 1;
+                                    guard.rmeta_upstream_recompiled.insert(crate_name.clone());
+                                    unlock_actions(&mut guard, &lib_dependents_ref[idx], critical_path_depth_ref);
+                                    cvar.notify_all();
+                                },
+                            )
+                        }
                         FullActionId::LeafLib(idx) => execute_full_leaf_lib_action(
                             &crates[idx],
                             out_dir,
@@ -2894,45 +2950,45 @@ pub fn execute_full_pipelined_rust_build(
                         }
                         Ok(outcome) => {
                             match outcome {
-                                FullActionOutcome::Rmeta {
+                                FullActionOutcome::PipelinedLibReused {
                                     name,
                                     interface,
                                     rmeta_raw_blake3,
+                                    rlib_raw_blake3,
                                     svh_changed,
-                                    compiled,
                                     upstream_touched,
                                 } => {
+                                    let FullActionId::PipelinedLib(idx) = action else {
+                                        unreachable!();
+                                    };
                                     guard.rmeta_hashes.insert(name.clone(), interface);
                                     guard.rmeta_raw_hashes.insert(name.clone(), rmeta_raw_blake3);
                                     if svh_changed {
                                         guard.rmeta_svh_changed.insert(name.clone());
                                     }
-                                    if compiled {
-                                        guard.compiled_rmeta += 1;
-                                        guard.rmeta_upstream_recompiled.insert(name);
-                                    } else if upstream_touched {
+                                    guard.rlib_raw_hashes.insert(name.clone(), rlib_raw_blake3);
+                                    if upstream_touched {
                                         guard.skipped_rmeta_via_early_cutoff += 1;
-                                        guard.rmeta_upstream_recompiled.insert(name);
+                                        guard.skipped_rlib_via_early_cutoff += 1;
+                                        guard.rmeta_upstream_recompiled.insert(name.clone());
+                                        guard.rlib_upstream_recompiled.insert(name);
                                     } else {
                                         guard.skipped_unchanged += 1;
                                     }
+                                    unlock_actions(&mut guard, &lib_dependents_ref[idx], critical_path_depth_ref);
+                                    unlock_actions(&mut guard, &bin_dependents_ref[idx], critical_path_depth_ref);
                                 }
-                                FullActionOutcome::Rlib {
+                                FullActionOutcome::PipelinedLibCompiled {
                                     name,
                                     rlib_raw_blake3,
-                                    compiled,
-                                    upstream_touched,
                                 } => {
+                                    let FullActionId::PipelinedLib(idx) = action else {
+                                        unreachable!();
+                                    };
                                     guard.rlib_raw_hashes.insert(name.clone(), rlib_raw_blake3);
-                                    if compiled {
-                                        guard.compiled_rlibs += 1;
-                                        guard.rlib_upstream_recompiled.insert(name);
-                                    } else if upstream_touched {
-                                        guard.skipped_rlib_via_early_cutoff += 1;
-                                        guard.rlib_upstream_recompiled.insert(name);
-                                    } else {
-                                        guard.skipped_unchanged += 1;
-                                    }
+                                    guard.compiled_rlibs += 1;
+                                    guard.rlib_upstream_recompiled.insert(name);
+                                    unlock_actions(&mut guard, &bin_dependents_ref[idx], critical_path_depth_ref);
                                 }
                                 FullActionOutcome::LeafLib {
                                     name,
@@ -2941,6 +2997,9 @@ pub fn execute_full_pipelined_rust_build(
                                     compiled,
                                     upstream_touched,
                                 } => {
+                                    let FullActionId::LeafLib(idx) = action else {
+                                        unreachable!();
+                                    };
                                     guard.rmeta_hashes.insert(name.clone(), interface);
                                     guard.rlib_raw_hashes.insert(name.clone(), rlib_raw_blake3);
                                     if compiled {
@@ -2954,6 +3013,7 @@ pub fn execute_full_pipelined_rust_build(
                                     } else {
                                         guard.skipped_unchanged += 1;
                                     }
+                                    unlock_actions(&mut guard, &bin_dependents_ref[idx], critical_path_depth_ref);
                                 }
                                 FullActionOutcome::Bin { name, bin_path, linked } => {
                                     guard.binary_outputs.insert(name, bin_path);
@@ -2965,19 +3025,6 @@ pub fn execute_full_pipelined_rust_build(
                                 }
                             }
                             guard.remaining = guard.remaining.saturating_sub(1);
-                            if let Some(next_list) = dependents_ref.get(&action) {
-                                for &dep_action in next_list {
-                                    if let Some(deg) = guard.in_degree.get_mut(&dep_action) {
-                                        *deg = deg.saturating_sub(1);
-                                        if *deg == 0 {
-                                            guard.ready.push(ScheduledAction::new(
-                                                dep_action,
-                                                critical_path_depth_ref,
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
                             cvar.notify_all();
                         }
                     }
@@ -3658,23 +3705,23 @@ mod tests {
 
     #[test]
     fn full_pipelined_branch_switch_ping_pong_zero_recompiles() {
-        // Verify BinaryHeap scheduler ordering: Rmeta (tier 2) > Rlib (tier 1) > Bin (tier 0),
+        // Verify BinaryHeap scheduler ordering: PipelinedLib (tier 2) > LeafLib (tier 1) > Bin (tier 0),
         // ordered by descending critical_path_depth within each tier.
         let depths = vec![3usize, 1, 0];
         let mut heap = BinaryHeap::new();
         heap.push(ScheduledAction::new(FullActionId::Bin(2), &depths));
-        heap.push(ScheduledAction::new(FullActionId::Rlib(0), &depths));
-        heap.push(ScheduledAction::new(FullActionId::Rlib(1), &depths));
-        heap.push(ScheduledAction::new(FullActionId::Rmeta(1), &depths));
-        heap.push(ScheduledAction::new(FullActionId::Rmeta(0), &depths));
+        heap.push(ScheduledAction::new(FullActionId::LeafLib(0), &depths));
+        heap.push(ScheduledAction::new(FullActionId::LeafLib(1), &depths));
+        heap.push(ScheduledAction::new(FullActionId::PipelinedLib(1), &depths));
+        heap.push(ScheduledAction::new(FullActionId::PipelinedLib(0), &depths));
         let popped: Vec<FullActionId> = std::iter::from_fn(|| heap.pop().map(|s| s.action)).collect();
         assert_eq!(
             popped,
             vec![
-                FullActionId::Rmeta(0),
-                FullActionId::Rmeta(1),
-                FullActionId::Rlib(0),
-                FullActionId::Rlib(1),
+                FullActionId::PipelinedLib(0),
+                FullActionId::PipelinedLib(1),
+                FullActionId::LeafLib(0),
+                FullActionId::LeafLib(1),
                 FullActionId::Bin(2),
             ]
         );
@@ -4155,5 +4202,198 @@ pub fn compute(x: u64) -> u64 {
             attr1, attr2,
             "crate with non-builtin outer attribute must fall back so private edits change the hash"
         );
+    }
+
+    #[test]
+    fn single_pass_artifacts_pipelining_uses_fast_linker_and_zero_stub_files() {
+        // 1) Verify linker resolution semantics for MANTLE_LINKER overrides and auto-detection.
+        assert!(resolve_fast_linker_args(Some("default")).is_empty());
+        assert!(resolve_fast_linker_args(Some("none")).is_empty());
+        assert_eq!(
+            resolve_fast_linker_args(Some("wild")),
+            vec!["-C".to_string(), "link-arg=-fuse-ld=wild".to_string()]
+        );
+        assert_eq!(
+            resolve_fast_linker_args(Some("mold")),
+            vec!["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()]
+        );
+        assert_eq!(
+            resolve_fast_linker_args(Some("lld")),
+            vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()]
+        );
+        let detected = detect_fast_linker_args();
+        if cfg!(target_os = "linux") && find_in_path("mold") && !find_in_path("wild") {
+            assert_eq!(
+                detected,
+                &["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()]
+            );
+        }
+
+        // 2) Verify compute_bin_input_key invalidates cleanly when linker args change.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out = root.join("out");
+
+        write(
+            &root.join("base_lib/lib.rs"),
+            "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 40 }\n",
+        );
+        write(
+            &root.join("mid_lib/lib.rs"),
+            "pub fn wrapped() -> u64 { base_lib::value() + 2 }\n",
+        );
+        write(
+            &root.join("app_bin/main.rs"),
+            "fn main() { println!(\"ans={}\", mid_lib::wrapped()); }\n",
+        );
+
+        let mut app_spec = spec(root, "app_bin", &["mid_lib"]);
+        app_spec.crate_type = "bin".to_string();
+        app_spec.src_root = root.join("app_bin/main.rs");
+
+        let sources = hash_sources(&app_spec).unwrap();
+        let k_default = compute_bin_input_key(&app_spec, &sources, &BTreeMap::new(), &[]);
+        let k_mold = compute_bin_input_key(
+            &app_spec,
+            &sources,
+            &BTreeMap::new(),
+            &["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()],
+        );
+        assert_ne!(k_default, k_mold, "changing linker flags must invalidate binary input key");
+
+        let crates = vec![
+            spec(root, "base_lib", &[]),
+            spec(root, "mid_lib", &["base_lib"]),
+            app_spec,
+        ];
+
+        // 3) Cold build via single-pass `--json=artifacts` + fast linker.
+        let cold = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        assert_eq!(cold.compiled_rmeta, 2, "{cold:?}");
+        assert_eq!(cold.compiled_rlibs, 2, "{cold:?}");
+        assert_eq!(cold.linked_bins, 1, "{cold:?}");
+
+        let run1 = Command::new(&cold.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run1.status.success(), "app_bin failed: {run1:?}");
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "ans=42");
+
+        // Assert ZERO `.rlib.stub` files anywhere under `out_dir`!
+        let mut stack = vec![out.clone()];
+        let mut stub_files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".stub")) {
+                    stub_files.push(p);
+                }
+            }
+        }
+        assert!(
+            stub_files.is_empty(),
+            "single-pass pipelining must produce zero .stub files, found: {stub_files:?}"
+        );
+
+        // 4) Private-body edit in base_lib: lazy `ar` patch from existing `rlib_out`, early cutoff on mid_lib.
+        write(
+            &root.join("base_lib/lib.rs"),
+            "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 98 }\n",
+        );
+        let inc = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
+        assert_eq!(inc.compiled_rmeta, 1, "{inc:?}");
+        assert_eq!(inc.compiled_rlibs, 1, "{inc:?}");
+        assert_eq!(inc.linked_bins, 1, "{inc:?}");
+        assert_eq!(inc.skipped_rmeta_via_early_cutoff, 1, "{inc:?}");
+        assert_eq!(inc.skipped_rlib_via_early_cutoff, 1, "{inc:?}");
+        let run2 = Command::new(&inc.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run2.status.success(), "re-linked app_bin failed: {run2:?}");
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "ans=100");
+
+        // 5) Compile error on non-leaf lib preserves `E0308` diagnostic verbatim through JSON stderr.
+        write(
+            &root.join("base_lib/lib.rs"),
+            "pub fn value() -> u64 { \"not_a_u64\" }\n",
+        );
+        let err = execute_full_pipelined_rust_build(&crates, &out, &inc.rmeta_hashes).unwrap_err();
+        match err {
+            RunError::Build(msg) => {
+                assert!(
+                    msg.contains("E0308"),
+                    "expected E0308 in rendered JSON diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected RunError::Build with E0308, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn corrupt_rlib_and_cas_self_heal_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out = root.join("out");
+
+        write(
+            &root.join("base_lib/lib.rs"),
+            "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 40 }\n",
+        );
+        write(
+            &root.join("mid_lib/lib.rs"),
+            "pub fn wrapped() -> u64 { base_lib::value() + 2 }\n",
+        );
+        write(
+            &root.join("app_bin/main.rs"),
+            "fn main() { println!(\"ans={}\", mid_lib::wrapped()); }\n",
+        );
+
+        let mut app_spec = spec(root, "app_bin", &["mid_lib"]);
+        app_spec.crate_type = "bin".to_string();
+        app_spec.src_root = root.join("app_bin/main.rs");
+        let crates = vec![
+            spec(root, "base_lib", &[]),
+            spec(root, "mid_lib", &["base_lib"]),
+            app_spec,
+        ];
+
+        // 1) Cold build -> ans=42
+        let cold = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        let run1 = Command::new(&cold.binary_outputs["app_bin"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "ans=42");
+
+        // 2) Truncate on-disk `libbase_lib.rlib` to 0 bytes AND do a private-body edit.
+        // Previously this crashed in lazy SVH `extract_ar_member` instead of self-healing!
+        fs::write(out.join("rlib/libbase_lib.rlib"), b"").unwrap();
+        write(
+            &root.join("base_lib/lib.rs"),
+            "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 98 }\n",
+        );
+        let healed1 = execute_full_pipelined_rust_build(&crates, &out, &cold.rmeta_hashes).unwrap();
+        let run2 = Command::new(&healed1.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run2.status.success());
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "ans=100");
+
+        // 3) Corrupt ALL `.cas/` `.rlib` entries and revert back to value=40 (CAS key hit path!).
+        // Must detect BLAKE3 mismatch, evict corrupt CAS entries, rebuild cleanly, and repopulate CAS.
+        let mut stack = vec![out.join(".cas")];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rlib") {
+                        fs::write(&p, b"NOT_AN_AR_ARCHIVE").unwrap();
+                    }
+                }
+            }
+        }
+        write(
+            &root.join("base_lib/lib.rs"),
+            "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 40 }\n",
+        );
+        let healed2 = execute_full_pipelined_rust_build(&crates, &out, &healed1.rmeta_hashes).unwrap();
+        let run3 = Command::new(&healed2.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run3.status.success());
+        assert_eq!(String::from_utf8_lossy(&run3.stdout).trim(), "ans=42");
     }
 }

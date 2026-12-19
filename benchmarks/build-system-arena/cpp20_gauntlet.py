@@ -165,7 +165,8 @@ def summarize_samples(
     p95_idx = min(n - 1, max(0, int(math.ceil(0.95 * n)) - 1))
     p95 = sorted_w[p95_idx]
     stddev = statistics.stdev(walls) if n >= 2 else 0.0
-    peak_rss = max(rss_vals) if rss_vals else 0.0
+    client_peak_rss = max(rss_vals) if rss_vals else 0.0
+    peak_rss = client_peak_rss
     if daemon_vmhwm_mib is not None and daemon_vmhwm_mib > peak_rss:
         peak_rss = daemon_vmhwm_mib
     out: Dict[str, Any] = {
@@ -180,6 +181,7 @@ def summarize_samples(
     }
     if daemon_vmhwm_mib is not None:
         out["daemon_vmhwm_mib"] = round(daemon_vmhwm_mib, 2)
+        out["client_peak_rss_mib"] = round(client_peak_rss, 2)
     return out
 
 
@@ -934,8 +936,25 @@ def mantle_supports_cpp_build(mantle_bin: str, cwd: Path, env: Dict[str, str]) -
     return m.returncode == 0
 
 
+def mantle_supports_daemon_cpp_build(
+    mantle_bin: str,
+    daemon_sock: Optional[Path],
+    cwd: Path,
+    env: Dict[str, str],
+) -> bool:
+    if daemon_sock is None or not daemon_sock.exists():
+        return False
+    m = run_cmd_measured(
+        [mantle_bin, "daemon", "--socket", str(daemon_sock), "cpp-build", "--help"],
+        cwd,
+        env,
+        check=False,
+    )
+    return m.returncode == 0
+
+
 class MantleCpp20Builder:
-    """Native `mantle elf cpp-build` driver with graceful fallback to `mantle elf abi-diff`."""
+    """Native `mantle daemon cpp-build` / `mantle elf cpp-build` driver with fallback to `abi-diff`."""
 
     def __init__(
         self,
@@ -948,6 +967,7 @@ class MantleCpp20Builder:
         waves: List[List[str]],
         env: Dict[str, str],
         max_workers: int,
+        daemon_sock: Optional[Path] = None,
     ) -> None:
         self.ws = ws
         self.out_dir = out_dir
@@ -958,9 +978,19 @@ class MantleCpp20Builder:
         self.waves = waves
         self.env = env
         self.max_workers = max_workers
+        self.daemon_sock = daemon_sock
+        self.use_daemon_cpp_build = mantle_supports_daemon_cpp_build(mantle_bin, daemon_sock, ws, env)
         self.use_native_cpp_build = mantle_supports_cpp_build(mantle_bin, ws, env)
         self.src_hashes: Dict[str, str] = {}
         self.last_stats: Dict[str, Any] = {}
+        self._daemon_probed = False
+
+    def driver_label(self) -> str:
+        if self.use_daemon_cpp_build:
+            return "mantle daemon cpp-build (mantled live daemon)"
+        if self.use_native_cpp_build:
+            return "mantle elf cpp-build (native)"
+        return "mantle elf abi-diff fallback (cpp-build subcommand not yet installed)"
 
     def _source_files(self, name: str, kind: str) -> List[Path]:
         tdir = self.ws / "libs" / name
@@ -1018,6 +1048,34 @@ class MantleCpp20Builder:
         return run_cmd_measured(cmd, self.ws, self.env, check=True)
 
     def build(self) -> RunMeasurement:
+        if self.use_daemon_cpp_build and self.daemon_sock is not None:
+            m = run_cmd_measured(
+                [
+                    self.mantle_bin,
+                    "daemon",
+                    "--socket",
+                    str(self.daemon_sock),
+                    "cpp-build",
+                    "--manifest",
+                    str(self.manifest_path),
+                    "--out-dir",
+                    str(self.out_dir),
+                    "--json",
+                ],
+                self.ws,
+                self.env,
+                check=self._daemon_probed,
+            )
+            if m.returncode == 0:
+                self._daemon_probed = True
+                try:
+                    self.last_stats = json.loads(m.stdout)
+                except json.JSONDecodeError:
+                    self.last_stats = {"raw_stdout": m.stdout[:500]}
+                return m
+            # Daemon `cpp-build` not supported on this binary/daemon; gracefully fall back
+            self.use_daemon_cpp_build = False
+
         if self.use_native_cpp_build:
             m = run_cmd_measured(
                 [
@@ -1329,42 +1387,103 @@ def run_cpp20_gauntlet(
             return cold_val
 
         # =====================================================================
-        # 1. MANTLE
+        # 1. MANTLE (live `mantled` daemon + `mantle daemon cpp-build`, with fallback)
         # =====================================================================
         print("[cpp20-gauntlet] Benchmarking Mantle...", file=sys.stderr)
         mantle_out = ws / "_mantle_out"
-        builder = MantleCpp20Builder(
-            ws, mantle_out, manifest_path, gxx_bin, mantle_bin, targets, waves, env, nproc
-        )
-        results["notes"]["mantle_driver"] = (
-            "mantle elf cpp-build (native)"
-            if builder.use_native_cpp_build
-            else "mantle elf abi-diff fallback (cpp-build subcommand not yet installed)"
-        )
+        mantle_sock = tmp / "mantled_cpp20.sock"
+        mantle_state = tmp / "mantled_cpp20_state"
+        mantle_state.mkdir(parents=True, exist_ok=True)
+        mantle_daemon: Optional[subprocess.Popen] = None
+        daemon_ready = False
 
-        def check_mantle_private_edit() -> None:
-            st = builder.last_stats
-            if not builder.use_native_cpp_build:
-                assert st.get("rebuilt") == 1 and st.get("abi_cutoffs") == 1, (
-                    f"Expected Mantle ABI cutoff (rebuilt=1, abi_cutoffs=1), got {st}"
+        try:
+            mantle_daemon = subprocess.Popen(
+                [
+                    mantle_bin,
+                    "serve",
+                    "daemon",
+                    "--socket",
+                    str(mantle_sock),
+                    "--state-dir",
+                    str(mantle_state),
+                ],
+                cwd=str(ws),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            for _ in range(100):
+                if mantle_sock.exists():
+                    daemon_ready = True
+                    break
+                if mantle_daemon.poll() is not None:
+                    break
+                time.sleep(0.05)
+
+            builder = MantleCpp20Builder(
+                ws,
+                mantle_out,
+                manifest_path,
+                gxx_bin,
+                mantle_bin,
+                targets,
+                waves,
+                env,
+                nproc,
+                daemon_sock=mantle_sock if daemon_ready else None,
+            )
+
+            def mantle_daemon_rss() -> Optional[float]:
+                if mantle_daemon is not None and mantle_daemon.poll() is None:
+                    return read_proc_vmhwm_mib(mantle_daemon.pid)
+                return None
+
+            def check_mantle_private_edit() -> None:
+                st = builder.last_stats
+                if not builder.use_daemon_cpp_build and not builder.use_native_cpp_build:
+                    assert st.get("rebuilt") == 1 and st.get("abi_cutoffs") == 1, (
+                        f"Expected Mantle ABI cutoff (rebuilt=1, abi_cutoffs=1), got {st}"
+                    )
+                results["notes"]["mantle_private_edit"] = json.dumps(st)
+
+            def check_mantle_breaking_abi() -> None:
+                st = builder.last_stats
+                if not builder.use_daemon_cpp_build and not builder.use_native_cpp_build:
+                    assert st.get("abi_breaks", 0) >= 1 and st.get("rebuilt", 0) >= 2, (
+                        f"Expected Mantle to detect breaking ABI change on libcore.so, got {st}"
+                    )
+                results["notes"]["mantle_breaking_abi"] = json.dumps(st)
+
+            mantle_cold_val = run_all_6_scenarios(
+                "mantle",
+                builder.build,
+                lambda: verify_cpp_app(mantle_out / "cpp_app", env),
+                on_after_private_edit=check_mantle_private_edit,
+                on_after_breaking_abi=check_mantle_breaking_abi,
+                daemon_rss_fn=mantle_daemon_rss if daemon_ready else None,
+            )
+            results["notes"]["mantle_driver"] = builder.driver_label()
+            final_daemon_rss = mantle_daemon_rss()
+            if final_daemon_rss is not None:
+                results["notes"]["mantle_daemon_vmhwm_mib"] = f"{final_daemon_rss:.2f}"
+        finally:
+            if daemon_ready and mantle_sock.exists():
+                run_cmd_measured(
+                    [mantle_bin, "daemon", "--socket", str(mantle_sock), "stop"],
+                    ws,
+                    env,
+                    check=False,
                 )
-            results["notes"]["mantle_private_edit"] = json.dumps(st)
-
-        def check_mantle_breaking_abi() -> None:
-            st = builder.last_stats
-            if not builder.use_native_cpp_build:
-                assert st.get("abi_breaks", 0) >= 1 and st.get("rebuilt", 0) >= 2, (
-                    f"Expected Mantle to detect breaking ABI change on libcore.so, got {st}"
-                )
-            results["notes"]["mantle_breaking_abi"] = json.dumps(st)
-
-        mantle_cold_val = run_all_6_scenarios(
-            "mantle",
-            builder.build,
-            lambda: verify_cpp_app(mantle_out / "cpp_app", env),
-            on_after_private_edit=check_mantle_private_edit,
-            on_after_breaking_abi=check_mantle_breaking_abi,
-        )
+            if mantle_daemon is not None:
+                try:
+                    mantle_daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    mantle_daemon.terminate()
+                    try:
+                        mantle_daemon.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        mantle_daemon.kill()
 
         # =====================================================================
         # 2. GNU MAKE

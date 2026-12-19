@@ -31,6 +31,9 @@ use crate::rust_pipelining::{compute_c_header_digest, parse_makefile_depfile};
 /// Domain tag for per-target C/C++ ABI early-cutoff input keys.
 pub const CPP_ABI_INPUT_KEY_DOMAIN: &str = "mantle.cpp-abi-input-key.v1";
 
+/// Domain tag for content-addressed C++ precompiled header (`.gch`) keys.
+pub const CPP_PCH_KEY_DOMAIN: &str = "mantle.cpp-pch.v1";
+
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Specification of one C/C++ shared library (`lib<name>.so`) in the pipeline.
@@ -271,12 +274,14 @@ fn validate_and_partition_lib_waves(
     Ok(waves)
 }
 
+fn is_cpp_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "cpp" | "cc" | "cxx" | "C"))
+}
+
 fn compiler_for_sources(sources: &[PathBuf]) -> String {
-    let is_cpp = sources.iter().any(|p| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| matches!(ext, "cpp" | "cc" | "cxx" | "C"))
-    });
+    let is_cpp = sources.iter().any(|p| is_cpp_source(p));
     if is_cpp {
         std::env::var("CXX")
             .ok()
@@ -288,6 +293,276 @@ fn compiler_for_sources(sources: &[PathBuf]) -> String {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "gcc".to_owned())
     }
+}
+
+fn cflags_without_output(cflags: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(cflags.len());
+    let mut skip_next = false;
+    for flag in cflags {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if flag == "-o" {
+            skip_next = true;
+            continue;
+        }
+        if flag.starts_with("-o") || flag == "-c" || flag == "-shared" || flag == "-fPIC" {
+            continue;
+        }
+        out.push(flag.clone());
+    }
+    out
+}
+
+/// Extracts contiguous leading `#include <...>` system-header lines from a C++
+/// source file, ignoring leading blank lines and `//` / `/* ... */` comments,
+/// and stopping at the first `#include "..."` or non-system-include code line.
+fn extract_leading_system_include_preamble(source_text: &str) -> Vec<String> {
+    let mut preamble = Vec::new();
+    let mut in_block_comment = false;
+
+    for raw_line in source_text.lines() {
+        let mut cleaned = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+            } else {
+                cleaned.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let Some(after_hash) = trimmed.strip_prefix('#') else {
+            break;
+        };
+        let after_hash = after_hash.trim_start();
+        let Some(after_inc) = after_hash.strip_prefix("include") else {
+            break;
+        };
+        // Ensure `include` is followed by whitespace or `<` (not `include_next`, etc.).
+        if !after_inc.starts_with(|c: char| c.is_ascii_whitespace() || c == '<') {
+            break;
+        }
+        let header_part = after_inc.trim();
+        let Some(inner) = header_part.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+            break;
+        };
+        if inner.is_empty() || inner.contains('<') || inner.contains('>') {
+            break;
+        }
+        preamble.push(format!("#include <{inner}>"));
+    }
+
+    preamble
+}
+
+#[derive(Clone, Debug)]
+struct SynthesizedPch {
+    pch_key: String,
+    header_path: PathBuf,
+}
+
+type PchTargetKey = (String, String, usize);
+
+fn compute_pch_key(compiler: &str, cflags: &[String], preamble: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    feed(&mut hasher, CPP_PCH_KEY_DOMAIN.as_bytes());
+    feed(&mut hasher, compiler.as_bytes());
+    feed(&mut hasher, b"cflags");
+    for flag in cflags {
+        feed(&mut hasher, flag.as_bytes());
+    }
+    feed(&mut hasher, b"preamble");
+    for line in preamble {
+        feed(&mut hasher, line.as_bytes());
+    }
+    blake3_tag(&hasher)
+}
+
+struct PchBuildJob {
+    pch_key: String,
+    compiler: String,
+    cflags: Vec<String>,
+    preamble: Vec<String>,
+    pch_dir: PathBuf,
+    header_path: PathBuf,
+    gch_path: PathBuf,
+}
+
+fn build_one_pch(job: &PchBuildJob) -> Result<(), RunError> {
+    fs::create_dir_all(&job.pch_dir)
+        .map_err(|err| internal(format!("create PCH dir {}: {err}", job.pch_dir.display())))?;
+    let mut header_content = job.preamble.join("\n");
+    header_content.push('\n');
+    write_atomic(&job.header_path, header_content.as_bytes())?;
+
+    let gch_tmp = atomic_tmp_path(&job.gch_path, "gch");
+    let mut args = Vec::with_capacity(job.cflags.len() + 6);
+    args.push("-x".to_owned());
+    args.push("c++-header".to_owned());
+    args.push("-fPIC".to_owned());
+    args.extend(job.cflags.iter().cloned());
+    args.push(job.header_path.display().to_string());
+    args.push("-o".to_owned());
+    args.push(gch_tmp.display().to_string());
+
+    if let Err(err) = run_compiler(&job.compiler, &args, &format!("pch:{}", job.pch_key)) {
+        let _ = fs::remove_file(&gch_tmp);
+        return Err(err);
+    }
+    fs::rename(&gch_tmp, &job.gch_path).map_err(|err| {
+        let _ = fs::remove_file(&gch_tmp);
+        internal(format!(
+            "rename {} -> {}: {err}",
+            gch_tmp.display(),
+            job.gch_path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Scans all C++ targets before Wave 0, groups targets sharing identical
+/// `(compiler, cflags_without_output, leading_system_include_preamble)` with
+/// `>= 2` targets and `>= 2` system headers, and concurrently builds or reuses
+/// content-addressed `.gch` precompiled headers under `<out_dir>/.cas/pch/<key>/`.
+fn synthesize_shared_pchs(
+    libs: &[CppSharedLibSpec],
+    bins: &[CppBinSpec],
+    out_dir: &Path,
+) -> Result<BTreeMap<PchTargetKey, SynthesizedPch>, RunError> {
+    type GroupKey = (String, Vec<String>, Vec<String>);
+    struct GroupEntry {
+        targets: BTreeSet<(String, String)>,
+        members: Vec<PchTargetKey>,
+    }
+
+    let mut groups: BTreeMap<GroupKey, GroupEntry> = BTreeMap::new();
+
+    let mut scan_target = |kind: &str, name: &str, sources: &[PathBuf], cflags: &[String]| {
+        if !sources.iter().any(|p| is_cpp_source(p)) {
+            return;
+        }
+        let compiler = compiler_for_sources(sources);
+        let norm_cflags = cflags_without_output(cflags);
+        for (src_idx, src) in sources.iter().enumerate() {
+            if !is_cpp_source(src) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(src) else {
+                continue;
+            };
+            let preamble = extract_leading_system_include_preamble(&text);
+            if preamble.len() < 2 {
+                continue;
+            }
+            let gkey = (compiler.clone(), norm_cflags.clone(), preamble);
+            let entry = groups.entry(gkey).or_insert_with(|| GroupEntry {
+                targets: BTreeSet::new(),
+                members: Vec::new(),
+            });
+            entry.targets.insert((kind.to_owned(), name.to_owned()));
+            entry.members.push((kind.to_owned(), name.to_owned(), src_idx));
+        }
+    };
+
+    for lib in libs {
+        scan_target("shared_lib", &lib.name, &lib.sources, &lib.cflags);
+    }
+    for bin in bins {
+        scan_target("bin", &bin.name, &bin.sources, &bin.cflags);
+    }
+
+    let mut result: BTreeMap<PchTargetKey, SynthesizedPch> = BTreeMap::new();
+    let mut build_jobs: Vec<PchBuildJob> = Vec::new();
+
+    for ((compiler, cflags, preamble), entry) in groups {
+        if entry.targets.len() < 2 {
+            continue;
+        }
+        let pch_key = compute_pch_key(&compiler, &cflags, &preamble);
+        let pch_dir = cas_entry_dir(out_dir, "pch", &pch_key);
+        let header_path = pch_dir.join("preamble.hpp");
+        let gch_path = pch_dir.join("preamble.hpp.gch");
+
+        if !(header_path.is_file() && gch_path.is_file()) {
+            build_jobs.push(PchBuildJob {
+                pch_key: pch_key.clone(),
+                compiler,
+                cflags,
+                preamble,
+                pch_dir,
+                header_path: header_path.clone(),
+                gch_path,
+            });
+        }
+
+        let synth = SynthesizedPch {
+            pch_key,
+            header_path,
+        };
+        for member in entry.members {
+            result.insert(member, synth.clone());
+        }
+    }
+
+    if build_jobs.len() == 1 {
+        build_one_pch(&build_jobs[0])?;
+    } else if build_jobs.len() > 1 {
+        let job_results: Vec<Result<(), RunError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = build_jobs
+                .iter()
+                .map(|job| scope.spawn(move || build_one_pch(job)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| internal("parallel C++ PCH worker thread panicked"))?
+                })
+                .collect()
+        });
+        for res in job_results {
+            res?;
+        }
+    }
+
+    Ok(result)
+}
+
+fn target_pch_key_tag(source_pchs: &[Option<&SynthesizedPch>]) -> String {
+    if source_pchs.iter().all(Option::is_none) {
+        return String::new();
+    }
+    if source_pchs.len() == 1
+        && let Some(pch) = source_pchs[0]
+    {
+        return pch.pch_key.clone();
+    }
+    let mut parts = Vec::with_capacity(source_pchs.len());
+    for (idx, pch) in source_pchs.iter().enumerate() {
+        if let Some(p) = pch {
+            parts.push(format!("{idx}:{}", p.pch_key));
+        }
+    }
+    parts.join(",")
 }
 
 fn hash_source_files(sources: &[PathBuf]) -> Result<String, RunError> {
@@ -304,6 +579,7 @@ fn hash_source_files(sources: &[PathBuf]) -> Result<String, RunError> {
     Ok(blake3_tag(&hasher))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_target_input_key(
     kind: &str,
     name: &str,
@@ -312,6 +588,7 @@ fn compute_target_input_key(
     include_dirs: &[PathBuf],
     cflags: &[String],
     dep_abi_digests: &BTreeMap<&str, &str>,
+    pch_key: &str,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     feed(&mut hasher, CPP_ABI_INPUT_KEY_DOMAIN.as_bytes());
@@ -331,6 +608,10 @@ fn compute_target_input_key(
     for (dep, digest) in dep_abi_digests {
         feed(&mut hasher, dep.as_bytes());
         feed(&mut hasher, digest.as_bytes());
+    }
+    if !pch_key.is_empty() {
+        feed(&mut hasher, b"pch_key");
+        feed(&mut hasher, pch_key.as_bytes());
     }
     blake3_tag(&hasher)
 }
@@ -365,6 +646,7 @@ fn run_compiler(compiler: &str, args: &[String], label: &str) -> Result<(), RunE
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_and_collect_depfile_headers(
     compiler: &str,
     name: &str,
@@ -373,6 +655,7 @@ fn compile_and_collect_depfile_headers(
     include_dirs: &[PathBuf],
     dep_libs: &[String],
     cflags: &[String],
+    source_pchs: &[Option<&SynthesizedPch>],
     out_dir: &Path,
     out_path: &Path,
 ) -> Result<Vec<PathBuf>, RunError> {
@@ -383,6 +666,13 @@ fn compile_and_collect_depfile_headers(
     if sources.len() == 1 {
         let depfile = out_dir.join(format!("{name}.d"));
         let mut args = Vec::new();
+        if let Some(pch) = source_pchs.first().copied().flatten() {
+            args.push("-include".to_owned());
+            args.push(pch.header_path.display().to_string());
+            if !is_shared {
+                args.push("-fPIC".to_owned());
+            }
+        }
         if is_shared {
             args.push("-shared".to_owned());
             args.push("-fPIC".to_owned());
@@ -425,7 +715,15 @@ fn compile_and_collect_depfile_headers(
     for (idx, src) in sources.iter().enumerate() {
         let obj = out_dir.join(format!("{name}_{idx}.o"));
         let depfile = out_dir.join(format!("{name}_{idx}.d"));
-        let mut compile_args = vec!["-c".to_owned()];
+        let mut compile_args = Vec::new();
+        if let Some(pch) = source_pchs.get(idx).copied().flatten() {
+            compile_args.push("-include".to_owned());
+            compile_args.push(pch.header_path.display().to_string());
+            if !is_shared {
+                compile_args.push("-fPIC".to_owned());
+            }
+        }
+        compile_args.push("-c".to_owned());
         if is_shared {
             compile_args.push("-fPIC".to_owned());
         }
@@ -517,6 +815,7 @@ fn try_restore_cpp_from_cas(
     include_dirs: &[PathBuf],
     cflags: &[String],
     dep_abi_digests: &BTreeMap<&str, &str>,
+    pch_key: &str,
     require_abi_digest: bool,
 ) -> Option<CppTargetSidecar> {
     let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
@@ -554,6 +853,7 @@ fn try_restore_cpp_from_cas(
             include_dirs,
             cflags,
             dep_abi_digests,
+            pch_key,
         );
         if recomputed_key != cas_sidecar.input_key {
             continue;
@@ -615,11 +915,17 @@ fn execute_one_shared_lib(
     prev_abi_digests: &BTreeMap<String, String>,
     current_abi_digests: &BTreeMap<String, String>,
     upstream_recompiled: &BTreeSet<String>,
+    pch_map: &BTreeMap<PchTargetKey, SynthesizedPch>,
 ) -> Result<LibOutcome, RunError> {
     let name = spec.name.as_str();
     let artifact_name = format!("lib{name}.so");
     let out_path = shared_lib_path(out_dir, name);
     let sidecar_path = shared_lib_sidecar_path(out_dir, name);
+
+    let source_pchs: Vec<Option<&SynthesizedPch>> = (0..spec.sources.len())
+        .map(|idx| pch_map.get(&("shared_lib".to_owned(), spec.name.clone(), idx)))
+        .collect();
+    let pch_key = target_pch_key_tag(&source_pchs);
 
     let sources_digest = hash_source_files(&spec.sources)?;
     let dep_abi_digests: BTreeMap<&str, &str> = spec
@@ -643,6 +949,7 @@ fn execute_one_shared_lib(
         &spec.include_dirs,
         &spec.cflags,
         &dep_abi_digests,
+        &pch_key,
     );
 
     let existing_sidecar = read_sidecar(&sidecar_path);
@@ -656,6 +963,7 @@ fn execute_one_shared_lib(
             &spec.include_dirs,
             &spec.cflags,
             &dep_abi_digests,
+            &pch_key,
         ))
     });
 
@@ -687,6 +995,7 @@ fn execute_one_shared_lib(
         &spec.include_dirs,
         &spec.cflags,
         &dep_abi_digests,
+        &pch_key,
         true,
     ) && let Some(restored_abi) = restored.abi_digest
     {
@@ -707,6 +1016,7 @@ fn execute_one_shared_lib(
         &spec.include_dirs,
         &spec.dep_libs,
         &spec.cflags,
+        &source_pchs,
         out_dir,
         &out_tmp,
     ) {
@@ -734,6 +1044,7 @@ fn execute_one_shared_lib(
         &spec.include_dirs,
         &spec.cflags,
         &dep_abi_digests,
+        &pch_key,
     );
     let surface = extract_elf64_abi_surface(&out_path)?;
     let sidecar = CppTargetSidecar {
@@ -758,10 +1069,16 @@ fn execute_one_bin(
     out_dir: &Path,
     current_abi_digests: &BTreeMap<String, String>,
     upstream_recompiled: &BTreeSet<String>,
+    pch_map: &BTreeMap<PchTargetKey, SynthesizedPch>,
 ) -> Result<BinOutcome, RunError> {
     let name = spec.name.as_str();
     let out_path = bin_path(out_dir, name);
     let sidecar_path = bin_sidecar_path(out_dir, name);
+
+    let source_pchs: Vec<Option<&SynthesizedPch>> = (0..spec.sources.len())
+        .map(|idx| pch_map.get(&("bin".to_owned(), spec.name.clone(), idx)))
+        .collect();
+    let pch_key = target_pch_key_tag(&source_pchs);
 
     let sources_digest = hash_source_files(&spec.sources)?;
     let dep_abi_digests: BTreeMap<&str, &str> = spec
@@ -785,6 +1102,7 @@ fn execute_one_bin(
         &spec.include_dirs,
         &spec.cflags,
         &dep_abi_digests,
+        &pch_key,
     );
 
     let existing_sidecar = read_sidecar(&sidecar_path);
@@ -798,6 +1116,7 @@ fn execute_one_bin(
             &spec.include_dirs,
             &spec.cflags,
             &dep_abi_digests,
+            &pch_key,
         ))
     });
 
@@ -827,6 +1146,7 @@ fn execute_one_bin(
         &spec.include_dirs,
         &spec.cflags,
         &dep_abi_digests,
+        &pch_key,
         false,
     )
     .is_some()
@@ -848,6 +1168,7 @@ fn execute_one_bin(
         &spec.include_dirs,
         &spec.dep_libs,
         &spec.cflags,
+        &source_pchs,
         out_dir,
         &out_tmp,
     ) {
@@ -875,6 +1196,7 @@ fn execute_one_bin(
         &spec.include_dirs,
         &spec.cflags,
         &dep_abi_digests,
+        &pch_key,
     );
     let sidecar = CppTargetSidecar {
         input_key,
@@ -910,6 +1232,8 @@ pub fn execute_cpp_abi_cutoff_pipeline(
     fs::create_dir_all(out_dir)
         .map_err(|err| internal(format!("create {}: {err}", out_dir.display())))?;
     let canonical_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let pch_map = synthesize_shared_pchs(libs, bins, &canonical_out)?;
+    let pch_ref = &pch_map;
 
     let mut abi_digests: BTreeMap<String, String> = BTreeMap::new();
     let mut upstream_recompiled: BTreeSet<String> = BTreeSet::new();
@@ -934,6 +1258,7 @@ pub fn execute_cpp_abi_cutoff_pipeline(
                         prev_abi_digests,
                         abi_ref,
                         upstream_ref,
+                        pch_ref,
                     )
                 })
                 .collect()
@@ -950,6 +1275,7 @@ pub fn execute_cpp_abi_cutoff_pipeline(
                                 prev_abi_digests,
                                 abi_ref,
                                 upstream_ref,
+                                pch_ref,
                             )
                         })
                     })
@@ -995,14 +1321,16 @@ pub fn execute_cpp_abi_cutoff_pipeline(
 
     let bin_results: Vec<Result<BinOutcome, RunError>> = if bins.len() <= 1 {
         bins.iter()
-            .map(|spec| execute_one_bin(spec, out_ref, abi_ref, upstream_ref))
+            .map(|spec| execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref))
             .collect()
     } else {
         std::thread::scope(|scope| {
             let handles: Vec<_> = bins
                 .iter()
                 .map(|spec| {
-                    scope.spawn(move || execute_one_bin(spec, out_ref, abi_ref, upstream_ref))
+                    scope.spawn(move || {
+                        execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref)
+                    })
                 })
                 .collect();
             handles
@@ -1586,5 +1914,246 @@ extern "C"    int   core_value(int x);   // trailing inline comment
                 .expect("real header edit build");
         assert_eq!(real_edit.compiled_libs, 1, "{real_edit:?}");
         assert_eq!(real_edit.linked_bins, 1, "{real_edit:?}");
+    }
+
+    #[test]
+    fn cpp20_auto_pch_accelerates_and_preserves_abi_cutoff() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = tmp.path().join("src");
+        let inc_dir = tmp.path().join("include");
+        let out_dir = tmp.path().join("out");
+        let manifest_path = tmp.path().join("cpp_pch_manifest.json");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&inc_dir).expect("mkdir include");
+
+        let core_hpp = inc_dir.join("core.hpp");
+        fs::write(
+            &core_hpp,
+            "#pragma once\nextern \"C\" int core_compute(int seed);\n",
+        )
+        .expect("write core.hpp");
+        fs::write(
+            inc_dir.join("mid1.hpp"),
+            "#pragma once\nextern \"C\" int mid1_compute(int seed);\n",
+        )
+        .expect("write mid1.hpp");
+        fs::write(
+            inc_dir.join("mid2.hpp"),
+            "#pragma once\nextern \"C\" int mid2_compute(int seed);\n",
+        )
+        .expect("write mid2.hpp");
+
+        let shared_preamble = r#"// Shared C++20 STL preamble
+/* Multi-line leading comment */
+#include <algorithm>
+#include <array>
+#include <numeric>
+#include <string>
+#include <unordered_map>
+#include <vector>
+"#;
+
+        let core_cpp = src_dir.join("core.cpp");
+        let mid1_cpp = src_dir.join("mid1.cpp");
+        let mid2_cpp = src_dir.join("mid2.cpp");
+        let app_cpp = src_dir.join("app.cpp");
+
+        let core_branch_a = format!(
+            r#"{shared_preamble}#include "core.hpp"
+extern "C" int core_compute(int seed) {{
+    std::vector<int> v = {{seed, seed + 1, seed + 2}};
+    std::unordered_map<std::string, int> m = {{{{"a", 10}}}};
+    return std::accumulate(v.begin(), v.end(), m["a"]);
+}}
+"#
+        );
+        let core_private_edit = format!(
+            r#"{shared_preamble}#include "core.hpp"
+static __attribute__((noinline)) int helper_sum(const std::vector<int>& v, int bonus) {{
+    return std::accumulate(v.begin(), v.end(), bonus);
+}}
+extern "C" int core_compute(int seed) {{
+    std::vector<int> v = {{seed, seed + 1, seed + 2}};
+    std::unordered_map<std::string, int> m = {{{{"a", 100}}}};
+    return helper_sum(v, m["a"]);
+}}
+"#
+        );
+        let core_branch_b_abi_break = format!(
+            r#"{shared_preamble}#include "core.hpp"
+extern "C" int core_compute(int seed) {{
+    std::array<int, 2> arr = {{seed, 50}};
+    return arr[0] + arr[1];
+}}
+extern "C" int core_extra_symbol(void) {{ return 999; }}
+"#
+        );
+
+        fs::write(&core_cpp, &core_branch_a).expect("write core.cpp");
+        fs::write(
+            &mid1_cpp,
+            format!(
+                r#"{shared_preamble}#include "core.hpp"
+#include "mid1.hpp"
+extern "C" int mid1_compute(int seed) {{
+    std::vector<int> xs = {{core_compute(seed), 1}};
+    return std::accumulate(xs.begin(), xs.end(), 0);
+}}
+"#
+            ),
+        )
+        .expect("write mid1.cpp");
+        fs::write(
+            &mid2_cpp,
+            format!(
+                r#"{shared_preamble}#include "core.hpp"
+#include "mid2.hpp"
+extern "C" int mid2_compute(int seed) {{
+    std::string tag = "m2";
+    return core_compute(seed) + static_cast<int>(tag.size());
+}}
+"#
+            ),
+        )
+        .expect("write mid2.cpp");
+        fs::write(
+            &app_cpp,
+            format!(
+                r#"{shared_preamble}#include "mid1.hpp"
+#include "mid2.hpp"
+#include <cstdio>
+int main() {{
+    std::printf("pch=%d:%d\n", mid1_compute(10), mid2_compute(10));
+    return 0;
+}}
+"#
+            ),
+        )
+        .expect("write app.cpp");
+
+        let flags = vec!["-std=c++20".to_owned(), "-O2".to_owned()];
+        let manifest = CppAbiManifest {
+            libs: vec![
+                CppSharedLibSpec {
+                    name: "core".to_owned(),
+                    sources: vec![core_cpp.clone()],
+                    include_dirs: vec![inc_dir.clone()],
+                    dep_libs: vec![],
+                    cflags: flags.clone(),
+                },
+                CppSharedLibSpec {
+                    name: "mid1".to_owned(),
+                    sources: vec![mid1_cpp],
+                    include_dirs: vec![inc_dir.clone()],
+                    dep_libs: vec!["core".to_owned()],
+                    cflags: flags.clone(),
+                },
+                CppSharedLibSpec {
+                    name: "mid2".to_owned(),
+                    sources: vec![mid2_cpp],
+                    include_dirs: vec![inc_dir.clone()],
+                    dep_libs: vec!["core".to_owned()],
+                    cflags: flags.clone(),
+                },
+            ],
+            bins: vec![CppBinSpec {
+                name: "app_bin".to_owned(),
+                sources: vec![app_cpp],
+                include_dirs: vec![inc_dir],
+                dep_libs: vec!["mid1".to_owned(), "mid2".to_owned()],
+                cflags: flags,
+            }],
+        };
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        // 1. Cold build synthesizes .cas/pch/<key>/preamble.hpp.gch and builds all 4 targets.
+        let cold =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("cold PCH C++20 build");
+        assert_eq!(cold.compiled_libs, 3, "{cold:?}");
+        assert_eq!(cold.linked_bins, 1, "{cold:?}");
+        let app_bin = cold.binary_outputs["app_bin"].clone();
+        // core_compute(10) = 10 + 11 + 12 + 10 = 43 -> mid1 = 44, mid2 = 45
+        assert_eq!(run_binary_stdout(&app_bin), "pch=44:45");
+
+        // Verify .cas/pch/<key>/preamble.hpp.gch exists and record its mtime.
+        let pch_root = out_dir.join(".cas").join("pch");
+        assert!(pch_root.is_dir(), "expected .cas/pch directory");
+        let pch_gchs: Vec<PathBuf> = fs::read_dir(&pch_root)
+            .expect("read .cas/pch")
+            .flatten()
+            .map(|e| e.path().join("preamble.hpp.gch"))
+            .filter(|p| p.is_file())
+            .collect();
+        assert_eq!(
+            pch_gchs.len(),
+            1,
+            "expected exactly 1 synthesized preamble.hpp.gch, found {pch_gchs:?}"
+        );
+        let gch_mtime_cold = fs::metadata(&pch_gchs[0])
+            .expect("stat gch")
+            .modified()
+            .expect("gch mtime");
+
+        // 2. Warm no-op build reuses the .gch without rebuilding it.
+        let warm =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("warm PCH C++20 build");
+        assert_eq!(warm.compiled_libs, 0, "{warm:?}");
+        assert_eq!(warm.linked_bins, 0, "{warm:?}");
+        assert_eq!(warm.skipped_unchanged, 4, "{warm:?}");
+        let gch_mtime_warm = fs::metadata(&pch_gchs[0])
+            .expect("stat gch warm")
+            .modified()
+            .expect("gch mtime warm");
+        assert_eq!(
+            gch_mtime_cold, gch_mtime_warm,
+            "warm run must reuse existing preamble.hpp.gch"
+        );
+
+        // 3. Private .cpp edit preserves ABI early cutoff AND reuses the PCH.
+        fs::write(&core_cpp, &core_private_edit).expect("write private edit");
+        let priv_edit =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("private edit build");
+        assert_eq!(priv_edit.compiled_libs, 1, "{priv_edit:?}");
+        assert_eq!(priv_edit.linked_bins, 0, "{priv_edit:?}");
+        assert!(
+            priv_edit.skipped_downstream_via_abi_cutoff >= 2,
+            "{priv_edit:?}"
+        );
+        assert_eq!(priv_edit.abi_digests["core"], cold.abi_digests["core"]);
+        // helper_sum({10,11,12}) = 133 -> mid1 = 134, mid2 = 135
+        assert_eq!(run_binary_stdout(&app_bin), "pch=134:135");
+
+        // 4. Header comment-only edit on core.hpp rebuilds 0 targets!
+        fs::write(
+            &core_hpp,
+            "#pragma once\n// doc comment only\n/* block comment */\nextern \"C\" int core_compute(int seed);\n",
+        )
+        .expect("comment-only edit core.hpp");
+        let comment_only =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("comment-only build");
+        assert_eq!(comment_only.compiled_libs, 0, "{comment_only:?}");
+        assert_eq!(comment_only.linked_bins, 0, "{comment_only:?}");
+
+        // 5. Breaking ABI edit rebuilds downstream libs cleanly.
+        fs::write(&core_cpp, &core_branch_b_abi_break).expect("write ABI break");
+        let branch_b =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("ABI break build");
+        assert_ne!(branch_b.abi_digests["core"], cold.abi_digests["core"]);
+        assert_eq!(branch_b.compiled_libs, 3, "{branch_b:?}");
+        // core_compute(10) = 60 -> mid1 = 61, mid2 = 62
+        assert_eq!(run_binary_stdout(&app_bin), "pch=61:62");
+
+        // 6. Branch ping-pong back to Branch A: 0 compiles, 0 links via .cas/!
+        fs::write(&core_cpp, &core_branch_a).expect("restore branch A");
+        let back_to_a =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("restore branch A");
+        assert_eq!(back_to_a.compiled_libs, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.linked_bins, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.abi_digests, cold.abi_digests);
+        assert_eq!(run_binary_stdout(&app_bin), "pch=44:45");
     }
 }

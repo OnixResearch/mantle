@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use bao_tree::io::BaoContentItem;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Watcher};
 use iroh_blobs::api::TempTag;
@@ -1627,7 +1627,8 @@ impl StoreMeshNode {
         };
         builder = builder
             .secret_key(secret_key.clone())
-            .address_lookup(address_lookup.clone());
+            .address_lookup(address_lookup.clone())
+            .transport_config(high_throughput_transport_config());
 
         if config.bind_loopback_only {
             let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
@@ -2214,6 +2215,22 @@ pub(crate) async fn fetch_bao_verified_blob(
         })?;
 
     Ok(output)
+}
+
+/// Tuned QUIC transport windows for high-throughput LAN, Tailscale, and loopback transfers.
+pub(crate) fn high_throughput_transport_config() -> QuicTransportConfig {
+    const STREAM_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+    const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
+    const SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_CONCURRENT_STREAMS: u32 = 256;
+
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))
+        .send_window(SEND_WINDOW_BYTES)
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_STREAMS))
+        .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_STREAMS))
+        .build()
 }
 
 pub(crate) async fn wait_for_endpoint_addrs(endpoint: &Endpoint) -> Result<(), StoreMeshError> {

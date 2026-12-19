@@ -6842,6 +6842,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mantle-client"
+version = "0.1.0"
+
+[[package]]
 name = "mantle-dice"
 version = "0.1.0"
 dependencies = [

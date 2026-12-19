@@ -1956,6 +1956,12 @@ pub(crate) enum Command {
         action: ElfAction,
     },
 
+    /// Language-agnostic polyglot action DAG execution with pluggable early cutoff (Go, Zig, TypeScript, Python, Native ABI, Codegen)
+    Dag {
+        #[command(subcommand)]
+        action: DagAction,
+    },
+
     /// Generate dynamic shell completion scripts (`fish`, `zsh`, `bash`, `nu`)
     Completions {
         /// Target shell (`fish`, `zsh`, `bash`, `nu`)
@@ -2126,6 +2132,39 @@ pub(crate) enum DaemonAction {
     },
     /// Gracefully shut down `mantled` and flush its cross-restart snapshot
     Stop,
+    /// Build a C/C++ shared-library + binary manifest through warm `mantled` (auto-PCH + ELF ABI cutoff + sub-ms inotify no-op)
+    #[command(name = "cpp-build")]
+    CppBuild {
+        /// Path to JSON manifest (`{ "libs": [...], "bins": [...] }`)
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Output directory for `.so` libraries, executables, `.cas/`, and `abi_digests.json`
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+    },
+    /// Build a real Cargo workspace end-to-end through warm `mantled` (`build.rs`, `proc-macro`, `crates.io`, features, `.cas/`)
+    #[command(name = "cargo-build")]
+    CargoBuild {
+        /// Cargo workspace root directory (default: current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Output directory for compiled libraries, executables, and `.cas/`
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum DagAction {
+    /// Execute a language-agnostic polyglot action DAG manifest with pluggable early cutoff & `.cas/`
+    Build {
+        /// Path to JSON `PolyglotDagManifest`
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Output directory for artifacts, `.cas/polyglot/`, and `polyglot_interfaces.json`
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -5319,6 +5358,7 @@ fn enforce_portable_command_admission(
         | Command::Share { .. }
         | Command::Pull { .. }
         | Command::Elf { .. }
+        | Command::Dag { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
         | Command::Query { .. }
@@ -5441,6 +5481,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Share { .. } => "share",
         Command::Pull { .. } => "pull",
         Command::Elf { .. } => "elf",
+        Command::Dag { .. } => "dag",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
         Command::Query { .. } => "query",
@@ -5532,6 +5573,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Share { .. }
         | Command::Pull { .. }
         | Command::Elf { .. }
+        | Command::Dag { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
         | Command::Query { .. }
@@ -5672,6 +5714,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Share { .. } => "share",
         Command::Pull { .. } => "pull",
         Command::Elf { .. } => "elf",
+        Command::Dag { .. } => "dag",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
         Command::Query { .. } => "query",
@@ -6552,6 +6595,28 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             repeats,
         } => run_ux_pull_command(ctx, ticket, out, range.as_deref(), *repeats),
         Command::Elf { action } => run_ux_elf_command(ctx, action),
+        Command::Dag { action } => match action {
+            DagAction::Build { manifest, out_dir } => {
+                let report = crate::polyglot_dag::execute_polyglot_dag_manifest_file(manifest, out_dir)?;
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .map_err(|err| RunError::Internal(err.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "dag build: executed={} cas_hits={} skipped_cutoff={} skipped_unchanged={} elapsed_ms={}",
+                        report.executed_actions,
+                        report.cas_hits,
+                        report.skipped_via_early_cutoff,
+                        report.skipped_unchanged,
+                        report.elapsed_ms,
+                    );
+                }
+                Ok(())
+            }
+        },
         Command::Completions { shell } => run_ux_completions_command(shell),
         Command::InternalComplete { kind, prefix, limit } => run_ux_internal_complete_command(kind, prefix, *limit),
         Command::Query {
@@ -7320,17 +7385,27 @@ fn run_ux_pull_command(
         return Ok(());
     }
 
-    let mut samples_ms = Vec::with_capacity(repeats);
-    let mut last_report = None;
-    for _ in 0..repeats {
-        let started = std::time::Instant::now();
-        let report = rt
-            .block_on(mantle_iroh_mesh::pull_blob_ticket_to_file(ticket, out))
+    let parsed_ticket = mantle_iroh_mesh::bao_range_stream::parse_raw_blob_ticket(ticket)
+        .map_err(|err| RunError::Internal(err.to_string()))?;
+    let has_direct_addrs = parsed_ticket.addr().ip_addrs().next().is_some();
+    let (samples_ms, report) = rt.block_on(async {
+        let endpoint = mantle_iroh_mesh::ticket_share::bind_fast_pull_endpoint(!has_direct_addrs)
+            .await
             .map_err(|err| RunError::Internal(err.to_string()))?;
-        samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-        last_report = Some(report);
-    }
-    let report = last_report.ok_or_else(|| RunError::Internal("no pull samples recorded".to_string()))?;
+        let mut samples_ms = Vec::with_capacity(repeats);
+        let mut last_report = None;
+        for _ in 0..repeats {
+            let started = std::time::Instant::now();
+            let res = mantle_iroh_mesh::ticket_share::pull_file_with_endpoint(&endpoint, &parsed_ticket, out)
+                .await
+                .map_err(|err| RunError::Internal(err.to_string()))?;
+            samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            last_report = Some(res);
+        }
+        endpoint.close().await;
+        let report = last_report.ok_or_else(|| RunError::Internal("no pull samples recorded".to_string()))?;
+        Ok::<_, RunError>((samples_ms, report))
+    })?;
 
     if ctx.json {
         let payload = serde_json::json!({
@@ -7647,6 +7722,23 @@ fn run_ux_daemon_client_command(
                 stamp_provenance: *stamp_provenance,
             }
         }
+        DaemonAction::CppBuild { manifest, out_dir } => {
+            crate::mantled_daemon::MantledRequest::BuildCppAbi {
+                manifest: manifest.clone(),
+                out_dir: out_dir.clone(),
+            }
+        }
+        DaemonAction::CargoBuild { workspace, out_dir } => {
+            let root = match workspace {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?,
+            };
+            crate::mantled_daemon::MantledRequest::BuildCargoFull {
+                workspace: root,
+                out_dir: out_dir.clone(),
+            }
+        }
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -7957,6 +8049,7 @@ fn run_ux_serve_daemon(ctx: &RunContext, socket: Option<&Path>, emit_systemd_use
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()
         .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;

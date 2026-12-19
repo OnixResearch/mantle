@@ -1,0 +1,41 @@
+{
+  "mantle_bin": "/home/brittonr/.local/bin/mantle",
+  "results": {
+    "stress_1_concurrency_hammer": {
+      "status": "PASS",
+      "concurrent_builds": 24,
+      "mutations_during_builds": 292,
+      "concurrent_failures": [],
+      "final_verified_val": 3112,
+      "elapsed_ms": 4989.45
+    },
+    "stress_2_crash_and_corruption": {
+      "status": "PASS",
+      "findings": [],
+      "elapsed_ms": 801.5
+    },
+    "stress_3_adversarial_soundness_and_paths": {
+      "status": "PASS",
+      "findings": [],
+      "elapsed_ms": 829.31
+    },
+    "stress_4_binary_parser_fuzz": {
+      "status": "PASS",
+      "samples_tested": 50,
+      "panics": [],
+      "elapsed_ms": 262.43
+    },
+    "stress_5_scale_and_leak_audit": {
+      "status": "PASS",
+      "chain_50_cold_ms": 882.92,
+      "ping_pong_20x_avg_ms": 9.88,
+      "fd_before": 11,
+      "fd_after": 11,
+      "rss_before_mib": 21.33,
+      "rss_after_mib": 75.63,
+      "findings": [],
+      "elapsed_ms": 1407.75
+    }
+  },
+  "all_pass": true
+}

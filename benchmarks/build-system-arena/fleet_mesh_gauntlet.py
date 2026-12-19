@@ -319,6 +319,15 @@ def start_mantle_share(
     return proc, ticket, hash_hex
 
 
+def mantle_pull_supports_repeats(mantle_bin: str, cwd: Path, env: Dict[str, str]) -> bool:
+    """Return True if the installed `mantle pull` CLI supports `--repeats`."""
+    _, _, _, rc, stdout, stderr = run_cmd_measured(
+        [mantle_bin, "pull", "--help"], cwd, env, check=False
+    )
+    help_text = stdout + "\n" + stderr
+    return rc == 0 and "--repeats" in help_text
+
+
 # =============================================================================
 # BENCHMARK 1: Warm-Peer Remote Cache Pull (64 MiB Closure)
 # =============================================================================
@@ -361,7 +370,9 @@ def run_benchmark_1_remote_cache_pull(
     # 1a. Mantle Iroh QUIC Mesh (`mantle share` -> `mantle pull`, Bao-verified)
     share_proc, ticket, share_blake3 = start_mantle_share(mantle_bin, bundle_tar, tmp, env)
     iroh_samples: List[Sample] = []
+    iroh_warm_stats: Optional[Dict[str, Any]] = None
     pulled_blake3 = ""
+    supports_repeats = mantle_pull_supports_repeats(mantle_bin, tmp, env)
     try:
         for i in range(repeats):
             dst = tmp / f"iroh_pull_{i}.tar"
@@ -381,6 +392,57 @@ def run_benchmark_1_remote_cache_pull(
             assert sha256_file(dst) == bundle_sha256, "SHA-256 mismatch on Iroh pull"
             iroh_samples.append(Sample(wall_ms, cpu_ms, rss_mib, bundle_size))
             dst.unlink(missing_ok=True)
+
+        # 1a-warm. Warm-endpoint steady-state pull (`mantle pull <ticket> -o <out> --repeats <repeats + 1> --json`)
+        if supports_repeats:
+            warm_dst = tmp / "iroh_pull_warm.tar"
+            if warm_dst.exists():
+                warm_dst.unlink()
+            total_repeats = repeats + 1
+            _, w_cpu_ms, w_rss_mib, _, w_stdout, _ = run_cmd_measured(
+                [
+                    mantle_bin,
+                    "pull",
+                    ticket,
+                    "-o",
+                    str(warm_dst),
+                    "--repeats",
+                    str(total_repeats),
+                    "--json",
+                ],
+                tmp,
+                env,
+                check=True,
+            )
+            w_info = json.loads(w_stdout)
+            if "bytes" in w_info:
+                assert int(w_info["bytes"]) == bundle_size, f"Warm pull size mismatch: {w_info}"
+            w_blake3 = str(w_info.get("hash_hex") or w_info.get("blake3") or "")
+            if share_blake3 and w_blake3:
+                assert w_blake3 == share_blake3, f"Warm pull BLAKE3 mismatch: {w_blake3} != {share_blake3}"
+            assert sha256_file(warm_dst) == bundle_sha256, "SHA-256 mismatch on warm Iroh pull"
+            warm_ms_vals = [float(x) for x in w_info.get("warm_samples_ms", [])]
+            if not warm_ms_vals:
+                all_ms = [float(x) for x in w_info.get("samples_ms", [])]
+                if len(all_ms) > 1:
+                    warm_ms_vals = all_ms[1:]
+                elif all_ms:
+                    warm_ms_vals = all_ms
+            if not warm_ms_vals and "warm_p50_ms" in w_info:
+                warm_ms_vals = [float(w_info["warm_p50_ms"])]
+            if warm_ms_vals:
+                per_iter_cpu = w_cpu_ms / max(1, total_repeats)
+                iroh_warm_stats = summarize_samples(
+                    [Sample(w, per_iter_cpu, w_rss_mib, bundle_size) for w in warm_ms_vals],
+                    bundle_size,
+                )
+                if "warm_p50_ms" in w_info:
+                    iroh_warm_stats["reported_warm_p50_ms"] = round(float(w_info["warm_p50_ms"]), 2)
+                if "endpoint_bind_ms" in w_info:
+                    iroh_warm_stats["endpoint_bind_ms"] = round(float(w_info["endpoint_bind_ms"]), 2)
+                if "cold_fetch_ms" in w_info:
+                    iroh_warm_stats["cold_fetch_ms"] = round(float(w_info["cold_fetch_ms"]), 2)
+            warm_dst.unlink(missing_ok=True)
     finally:
         share_proc.terminate()
         try:
@@ -456,6 +518,8 @@ def run_benchmark_1_remote_cache_pull(
         "http_raw_cache_pull": summarize_samples(http_raw_samples, bundle_size),
         "verified": True,
     }
+    if iroh_warm_stats is not None:
+        res["mantle_iroh_quic_warm_pull"] = iroh_warm_stats
     if http_zstd_samples:
         res["nix_http_zstd_cache_pull"] = summarize_samples(http_zstd_samples, bundle_size)
     return res
@@ -885,7 +949,8 @@ def render_markdown(results: Dict[str, Any]) -> str:
     lines.append("| Transport | p50 (ms) | p95 (ms) | min (ms) | max (ms) | Throughput (MiB/s) | Peak RSS (MiB) |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for label, key in [
-        ("Mantle Iroh QUIC (`mantle share` -> `mantle pull`)", "mantle_iroh_quic_pull"),
+        ("Mantle Iroh QUIC (`mantle share` -> `mantle pull` one-shot)", "mantle_iroh_quic_pull"),
+        ("Mantle Iroh QUIC (`mantle pull --repeats` warm endpoint)", "mantle_iroh_quic_warm_pull"),
         ("HTTP Binary Cache (raw)", "http_raw_cache_pull"),
         ("Nix HTTP Binary Cache (zstd + decompress)", "nix_http_zstd_cache_pull"),
     ]:

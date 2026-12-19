@@ -85,6 +85,7 @@ members = [
   "crates/crunch-wasm-component-core",
   "crates/crunch-wasm-component",
   "crates/mantle-wasm-consumer-verifier",
+  "crates/mantle-client",
   "vendor/nix-compat",
   "vendor/nix-compat-derive",
   "vendor/snix-build",

@@ -1615,6 +1615,277 @@ def run_repro_provenance_audit(
     }
 
 
+# =============================================================================
+# BENCHMARK 5: Real End-to-End `mantle ide cargo-build` vs `cargo build`
+# =============================================================================
+
+def discover_local_registry_crate() -> Tuple[str, str, Path, Optional[str]]:
+    """Find an offline crates.io crate (adler2, adler32, itoa, or hex) in ~/.cargo/registry/src/*."""
+    candidates = ["adler2", "adler32", "itoa", "hex"]
+    search_roots: List[Path] = []
+    cargo_home = os.environ.get("CARGO_HOME")
+    if cargo_home:
+        search_roots.append(Path(cargo_home) / "registry" / "src")
+    search_roots.append(Path.home() / ".cargo" / "registry" / "src")
+    search_roots.append(Path("/home/brittonr/.cargo/registry/src"))
+
+    seen_roots = set()
+    reg_src_dirs: List[Path] = []
+    for r in search_roots:
+        rp = r.resolve() if r.exists() else r
+        if rp.is_dir() and str(rp) not in seen_roots:
+            seen_roots.add(str(rp))
+            for idx_dir in sorted(rp.iterdir()):
+                if idx_dir.is_dir():
+                    reg_src_dirs.append(idx_dir)
+
+    for crate_name in candidates:
+        prefix = f"{crate_name}-"
+        matches: List[Tuple[str, Path]] = []
+        for idx_dir in reg_src_dirs:
+            for entry in sorted(idx_dir.iterdir()):
+                if entry.is_dir() and entry.name.startswith(prefix):
+                    ver = entry.name[len(prefix) :]
+                    if ver and ver[0].isdigit() and (entry / "Cargo.toml").is_file() and (entry / "src" / "lib.rs").is_file():
+                        matches.append((ver, entry))
+        if matches:
+            # Pick highest lexicographical version
+            ver, path = sorted(matches, key=lambda x: [int(p) if p.isdigit() else p for p in re.split(r"([0-9]+)", x[0])])[-1]
+            checksum: Optional[str] = None
+            ck_file = path / ".cargo-checksum.json"
+            if ck_file.is_file():
+                try:
+                    ck_data = json.loads(ck_file.read_text())
+                    if isinstance(ck_data.get("package"), str):
+                        checksum = ck_data["package"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+            return crate_name, ver, path, checksum
+
+    raise RuntimeError(
+        "No supported crates.io dependency (adler2, adler32, itoa, hex) found in ~/.cargo/registry/src/*"
+    )
+
+
+def external_crate_call_expr(crate_name: str) -> str:
+    if crate_name == "adler2":
+        return 'adler2::adler32_slice(b"mantle-cargo-full-build") as u64'
+    if crate_name == "adler32":
+        return 'adler32::adler32(&b"mantle-cargo-full-build"[..]).unwrap() as u64'
+    if crate_name == "itoa":
+        return (
+            "{ let mut b = itoa::Buffer::new(); "
+            "b.format(123456789u64).bytes().fold(0u64, |a, x| a.wrapping_mul(31).wrapping_add(x as u64)) }"
+        )
+    if crate_name == "hex":
+        return (
+            'hex::encode(b"mantle-cargo-full-build").bytes()'
+            ".fold(0u64, |a, x| a.wrapping_mul(31).wrapping_add(x as u64))"
+        )
+    raise RuntimeError(f"Unsupported external crate: {crate_name}")
+
+
+def run_cargo_full_build_benchmark(
+    tmp: Path,
+    mantle_bin: str,
+    cargo_bin: str,
+    repeats: int,
+    env: Dict[str, str],
+) -> Dict[str, Any]:
+    print("[realworld:cargo-full-build] Benchmarking `mantle ide cargo-build` vs `cargo build --offline`...", file=sys.stderr)
+    ext_name, ext_ver, ext_path, ext_checksum = discover_local_registry_crate()
+    ext_expr = external_crate_call_expr(ext_name)
+
+    ws = tmp / "cargo_full_build_ws"
+    crates = ws / "crates"
+    crates.mkdir(parents=True, exist_ok=True)
+
+    (ws / "Cargo.toml").write_text(
+        '[workspace]\nresolver = "2"\nmembers = [\n'
+        '  "crates/full_macros",\n'
+        '  "crates/full_codegen",\n'
+        '  "crates/full_app",\n'
+        "]\n"
+    )
+
+    # 1. proc-macro crate
+    pm_dir = crates / "full_macros"
+    (pm_dir / "src").mkdir(parents=True)
+    (pm_dir / "Cargo.toml").write_text(
+        '[package]\nname = "full_macros"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        "[lib]\nproc-macro = true\n"
+    )
+    (pm_dir / "src" / "lib.rs").write_text(
+        "extern crate proc_macro;\n"
+        "use proc_macro::TokenStream;\n\n"
+        "#[proc_macro]\n"
+        "pub fn full_magic(_input: TokenStream) -> TokenStream {\n"
+        '    "4919u64".parse().unwrap()\n'
+        "}\n"
+    )
+
+    # 2. build.rs codegen crate (OUT_DIR + cargo:rustc-cfg + cargo:rustc-env)
+    cg_dir = crates / "full_codegen"
+    (cg_dir / "src").mkdir(parents=True)
+    (cg_dir / "Cargo.toml").write_text(
+        '[package]\nname = "full_codegen"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (cg_dir / "build.rs").write_text(
+        "use std::env;\nuse std::fs;\nuse std::path::Path;\n"
+        "fn main() {\n"
+        '    let out = env::var("OUT_DIR").unwrap();\n'
+        '    fs::write(Path::new(&out).join("generated.rs"), "pub fn generated_val() -> u64 { 1337 }\\n").unwrap();\n'
+        '    println!("cargo:rustc-cfg=mantle_codegen_enabled");\n'
+        '    println!("cargo:rustc-env=MANTLE_CODEGEN_TAG=slsa4_realworld");\n'
+        "}\n"
+    )
+    (cg_dir / "src" / "lib.rs").write_text(
+        'include!(concat!(env!("OUT_DIR"), "/generated.rs"));\n\n'
+        "#[cfg(mantle_codegen_enabled)]\n"
+        "pub fn cfg_bonus() -> u64 { 777 }\n\n"
+        "#[cfg(not(mantle_codegen_enabled))]\n"
+        "pub fn cfg_bonus() -> u64 { 0 }\n\n"
+        'pub fn codegen_tag() -> &\'static str { env!("MANTLE_CODEGEN_TAG") }\n'
+    )
+
+    # 3. app binary depending on proc-macro, build.rs codegen crate, and real crates.io crate
+    app_dir = crates / "full_app"
+    (app_dir / "src").mkdir(parents=True)
+    (app_dir / "Cargo.toml").write_text(
+        '[package]\nname = "full_app"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        "[dependencies]\n"
+        'full_macros = { path = "../full_macros" }\n'
+        'full_codegen = { path = "../full_codegen" }\n'
+        f'{ext_name} = "={ext_ver}"\n'
+    )
+    (app_dir / "src" / "main.rs").write_text(
+        "fn main() {\n"
+        "    let magic = full_macros::full_magic!();\n"
+        "    let gen_v = full_codegen::generated_val();\n"
+        "    let cfg_v = full_codegen::cfg_bonus();\n"
+        f"    let ext_v: u64 = {ext_expr};\n"
+        "    let total = magic.wrapping_add(gen_v).wrapping_add(cfg_v).wrapping_add(ext_v);\n"
+        f'    println!("cargo_full_result={{total}} tag={{}} ext={ext_name}:{ext_ver}", full_codegen::codegen_tag());\n'
+        "}\n"
+    )
+
+    # Generate real Cargo.lock offline (falling back to deterministic v3 lockfile if index metadata differs)
+    gen_m = run_cmd_measured([cargo_bin, "generate-lockfile", "--offline"], ws, env, check=False)
+    if gen_m.returncode != 0 or not (ws / "Cargo.lock").is_file():
+        ck_line = f'checksum = "{ext_checksum}"\n' if ext_checksum else ""
+        (ws / "Cargo.lock").write_text(
+            "version = 3\n\n"
+            "[[package]]\n"
+            f'name = "{ext_name}"\n'
+            f'version = "{ext_ver}"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            f"{ck_line}\n"
+            "[[package]]\n"
+            'name = "full_app"\n'
+            'version = "0.1.0"\n'
+            "dependencies = [\n"
+            f' "{ext_name}",\n'
+            ' "full_codegen",\n'
+            ' "full_macros",\n'
+            "]\n\n"
+            "[[package]]\n"
+            'name = "full_codegen"\n'
+            'version = "0.1.0"\n\n'
+            "[[package]]\n"
+            'name = "full_macros"\n'
+            'version = "0.1.0"\n'
+        )
+
+    # A. Benchmark `mantle ide cargo-build` (cold + warm no-op)
+    mantle_out = tmp / "cargo_full_mantle_out"
+    mantle_cold_m = run_cmd_measured(
+        [mantle_bin, "ide", "cargo-build", "--workspace", str(ws), "--out-dir", str(mantle_out), "--json"],
+        ws,
+        env,
+        check=True,
+    )
+    mantle_cold_report = json.loads(mantle_cold_m.stdout)
+    mantle_bin_path = Path(mantle_cold_report["binary_outputs"]["full_app"])
+    mantle_run = run_cmd_measured([str(mantle_bin_path)], mantle_bin_path.parent, env, check=True)
+    mantle_stdout = mantle_run.stdout.strip()
+
+    mantle_warm_reports: List[Dict[str, Any]] = []
+
+    def run_mantle_warm() -> RunMeasurement:
+        m = run_cmd_measured(
+            [mantle_bin, "ide", "cargo-build", "--workspace", str(ws), "--out-dir", str(mantle_out), "--json"],
+            ws,
+            env,
+            check=True,
+        )
+        mantle_warm_reports.append(json.loads(m.stdout))
+        return m
+
+    mantle_warm_stats = measure_repeats(run_mantle_warm, repeats)
+
+    # B. Benchmark `cargo build --offline` (cold + warm no-op)
+    cargo_target = tmp / "cargo_full_cargo_target"
+    cenv = env.copy()
+    cenv["CARGO_TARGET_DIR"] = str(cargo_target)
+    cargo_cold_m = run_cmd_measured(
+        [cargo_bin, "build", "--offline", "--locked", "-q"],
+        ws,
+        cenv,
+        check=True,
+    )
+    cargo_bin_path = cargo_target / "debug" / "full_app"
+    cargo_run = run_cmd_measured([str(cargo_bin_path)], cargo_bin_path.parent, cenv, check=True)
+    cargo_stdout = cargo_run.stdout.strip()
+
+    cargo_warm_stats = measure_repeats(
+        lambda: run_cmd_measured([cargo_bin, "build", "--offline", "--locked", "-q"], ws, cenv, check=True),
+        repeats,
+    )
+
+    stdout_identical = (
+        mantle_stdout == cargo_stdout
+        and "cargo_full_result=" in mantle_stdout
+        and "tag=slsa4_realworld" in mantle_stdout
+    )
+    if not stdout_identical:
+        raise RuntimeError(
+            f"mantle ide cargo-build vs cargo build stdout mismatch!\n"
+            f"  mantle: {mantle_stdout!r}\n"
+            f"  cargo:  {cargo_stdout!r}"
+        )
+
+    last_warm = mantle_warm_reports[-1] if mantle_warm_reports else {}
+    return {
+        "external_crate": {
+            "name": ext_name,
+            "version": ext_ver,
+            "registry_dir": str(ext_path),
+        },
+        "cold_build": {
+            "mantle_ide_cargo_build": summarize_samples([mantle_cold_m]),
+            "cargo_build_offline": summarize_samples([cargo_cold_m]),
+        },
+        "warm_noop": {
+            "mantle_ide_cargo_build": mantle_warm_stats,
+            "cargo_build_offline": cargo_warm_stats,
+        },
+        "mantle_report": {
+            "executed_build_scripts": mantle_cold_report.get("executed_build_scripts"),
+            "compiled_proc_macros": mantle_cold_report.get("compiled_proc_macros"),
+            "compiled_external_crates": mantle_cold_report.get("compiled_external_crates"),
+            "compiled_workspace_libs": mantle_cold_report.get("compiled_workspace_libs"),
+            "linked_bins": mantle_cold_report.get("linked_bins"),
+            "warm_cas_hits": last_warm.get("cas_hits"),
+        },
+        "verification": {
+            "mantle_stdout": mantle_stdout,
+            "cargo_stdout": cargo_stdout,
+            "stdout_identical": stdout_identical,
+            "verified": stdout_identical,
+        },
+    }
+
+
 def run_realworld_gauntlet(
     mantle_bin: str,
     mantle_repo: Path,
@@ -1694,6 +1965,9 @@ def run_realworld_gauntlet(
         )
         results["reproducibility_slsa4_audit"] = run_repro_provenance_audit(
             tmp, mantle_bin, rustc_bin, env
+        )
+        results["cargo_full_build_benchmark"] = run_cargo_full_build_benchmark(
+            tmp, mantle_bin, cargo_bin, repeats, env
         )
 
     if json_out:
@@ -1801,6 +2075,42 @@ def render_markdown(results: Dict[str, Any]) -> str:
     lines.append(f"- **Provenance Verification (`mantle verify`)**: `out_a={slsa['provenance_stamped']['out_a_verified']}`, `out_b={slsa['provenance_stamped']['out_b_verified']}`, signers=`{slsa['provenance_stamped']['valid_signers_a']}`")
     lines.append(f"- **1-Byte Tamper Detection**: `{'PASS (rejected)' if slsa['tamper_detection']['rejected'] else 'FAIL'}` (offset `{slsa['tamper_detection']['flipped_byte_offset']}`, exit code `{slsa['tamper_detection']['verify_exit_code']}`)")
     lines.append("")
+
+    # Section 5: Real End-to-End `mantle ide cargo-build` vs `cargo build`
+    cfb = results.get("cargo_full_build_benchmark")
+    if cfb:
+        ext = cfb["external_crate"]
+        lines.append(
+            f"## 5. End-to-End `mantle ide cargo-build` vs `cargo build --offline` "
+            f"(proc-macro + build.rs + `{ext['name']} {ext['version']}`)"
+        )
+        lines.append("")
+        lines.append("| Scenario | Tool | p50 (ms) | p95 (ms) | Peak RSS (MiB) | CPU (ms) |")
+        lines.append("|---|---|---:|---:|---:|---:|")
+        for scen_label, scen_key in [("Cold Build", "cold_build"), ("Warm No-Op", "warm_noop")]:
+            for tool_label, tool_key in [
+                ("mantle ide cargo-build", "mantle_ide_cargo_build"),
+                ("cargo build --offline", "cargo_build_offline"),
+            ]:
+                st = cfb[scen_key][tool_key]
+                lines.append(
+                    f"| {scen_label} | `{tool_label}` | {st['p50_ms']:.2f} | {st['p95_ms']:.2f} | "
+                    f"{st['peak_rss_mib']:.1f} | {st['cpu_time_ms']:.1f} |"
+                )
+        v5 = cfb["verification"]
+        rep5 = cfb["mantle_report"]
+        lines.append("")
+        lines.append(
+            f"- **Verified Runtime Parity**: `{'PASS' if v5['verified'] else 'FAIL'}` "
+            f"(`{v5['mantle_stdout']}`)"
+        )
+        lines.append(
+            f"- **Mantle Execution Counts**: `build_scripts={rep5['executed_build_scripts']}`, "
+            f"`proc_macros={rep5['compiled_proc_macros']}`, `external_crates={rep5['compiled_external_crates']}`, "
+            f"`workspace_libs={rep5['compiled_workspace_libs']}`, `bins={rep5['linked_bins']}`, "
+            f"`warm_cas_hits={rep5['warm_cas_hits']}`"
+        )
+        lines.append("")
     return "\n".join(lines)
 
 

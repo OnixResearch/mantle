@@ -87,6 +87,8 @@ struct RustcToolchain {
     host_triple: String,
     version_fingerprint: String,
     num_jobs: usize,
+    fast_linker_tag: String,
+    fast_linker_args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -133,6 +135,69 @@ fn feed_str(hasher: &mut blake3::Hasher, s: &str) {
     feed(hasher, s.as_bytes());
 }
 
+fn find_executable_in_path(bin_name: &str) -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_os) {
+        let candidate = dir.join(bin_name);
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Detects an available fast linker (`wild` -> `mold` -> `ld.lld`/`lld`),
+/// honoring `MANTLE_LINKER` when set, and returns `(linker_tag, rustc_args)`.
+fn detect_fast_linker_args() -> (String, Vec<String>) {
+    if let Ok(raw) = std::env::var("MANTLE_LINKER") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "default" | "ld" | "none" | "off") {
+                return ("default".to_owned(), Vec::new());
+            }
+            let fuse_arg = match lower.as_str() {
+                "wild" | "mold" | "lld" => lower,
+                "ld.lld" => "lld".to_owned(),
+                _ => trimmed.to_owned(),
+            };
+            return (
+                format!("fuse-ld={fuse_arg}"),
+                vec!["-C".to_owned(), format!("link-arg=-fuse-ld={fuse_arg}")],
+            );
+        }
+    }
+
+    for (bin_name, fuse_name) in [
+        ("wild", "wild"),
+        ("mold", "mold"),
+        ("ld.lld", "lld"),
+        ("lld", "lld"),
+    ] {
+        if find_executable_in_path(bin_name) {
+            return (
+                format!("fuse-ld={fuse_name}"),
+                vec!["-C".to_owned(), format!("link-arg=-fuse-ld={fuse_name}")],
+            );
+        }
+    }
+
+    ("default".to_owned(), Vec::new())
+}
+
 fn probe_rustc_toolchain() -> Result<RustcToolchain, RunError> {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let output = Command::new(&rustc)
@@ -152,12 +217,15 @@ fn probe_rustc_toolchain() -> Result<RustcToolchain, RunError> {
     let num_jobs = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
+    let (fast_linker_tag, fast_linker_args) = detect_fast_linker_args();
 
     Ok(RustcToolchain {
         rustc,
         host_triple,
         version_fingerprint: stdout,
         num_jobs,
+        fast_linker_tag,
+        fast_linker_args,
     })
 }
 
@@ -948,6 +1016,7 @@ fn execute_link_bin_action(
     feed_str(&mut hasher, BIN_CAS_DOMAIN);
     feed_str(&mut hasher, &toolchain.version_fingerprint);
     feed_str(&mut hasher, &toolchain.host_triple);
+    feed_str(&mut hasher, &toolchain.fast_linker_tag);
     feed_str(&mut hasher, &crate_info.id);
     feed_str(&mut hasher, bin_name);
     feed_str(&mut hasher, &crate_info.edition);
@@ -1021,6 +1090,7 @@ fn execute_link_bin_action(
     for lib in &link_libs {
         cmd.arg("-l").arg(lib);
     }
+    cmd.args(&toolchain.fast_linker_args);
 
     apply_cargo_pkg_env(&mut cmd, crate_info);
     cmd.env("CARGO_CRATE_NAME", &bin_crate_name);

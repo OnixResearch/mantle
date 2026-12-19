@@ -22,6 +22,8 @@ use iroh_blobs::BlobFormat;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
+use crate::store_mesh::high_throughput_transport_config;
+
 /// BLAKE3 / Bao leaf chunk size in bytes (1 KiB).
 pub const BAO_CHUNK_BYTES: u64 = 1024;
 
@@ -143,7 +145,8 @@ pub async fn bind_range_client_endpoint(
         Endpoint::builder(presets::N0)
     } else {
         Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
-    };
+    }
+    .transport_config(high_throughput_transport_config());
     if loopback_only {
         let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         builder = builder
