@@ -273,6 +273,26 @@ fn set_path_mode(_dest: &str, _mode: u32) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+pub(crate) fn ensure_owner_writable(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    let writable_mode = mode | 0o200;
+    if writable_mode != mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(writable_mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_owner_writable(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn normalize_symlink_timestamp(dest: &str) -> Result<(), String> {
     let fixed_time = normalized_file_time();
     filetime::set_symlink_file_times(dest, fixed_time, fixed_time)

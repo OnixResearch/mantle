@@ -71,6 +71,8 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::ElfShrinkwrap { .. }
         | Action::ElfStampProvenance { .. }
         | Action::ElfReadProvenance { .. }
+        | Action::AddPath { .. }
+        | Action::Adopt { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
@@ -564,6 +566,10 @@ async fn cmd_store_mutation_or_transfer(
         crate::StoreAction::ElfReadProvenance { elf_path } => {
             cmd_store_elf_read_provenance_action(context, &elf_path)
         }
+        crate::StoreAction::AddPath { name, export, path } => {
+            cmd_store_add_path_action(context, name.as_deref(), export, &path).await
+        }
+        crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
         crate::StoreAction::PublishUserStore {
             paths,
             cache_dir,
@@ -4915,6 +4921,89 @@ async fn collect_matching_pathinfos(
         })
         .collect();
     Ok(results)
+}
+
+async fn cmd_store_add_path_action(
+    context: StoreCommandContext<'_>,
+    explicit_name: Option<&str>,
+    export: bool,
+    source_path: &Path,
+) -> Result<(), RunError> {
+    crunch_store::validate_source_path_no_traversal(source_path)
+        .map_err(|error| RunError::Build(format!("{error}")))?;
+    let resolved_name = resolve_add_path_name(explicit_name, source_path)?;
+    crunch_store::validate_nix_store_name(&resolved_name).map_err(|error| RunError::Build(format!("{error}")))?;
+
+    let guard = store_mutation_guard(context, "store-add-path")?;
+    let store = open_store_under_guard(context, &guard).await?;
+    let result = crunch_store::add_path_to_store(&store, &crunch_store::AddPathRequest {
+        source_path,
+        name: &resolved_name,
+        export,
+        signing_key: None,
+    })
+    .await
+    .map_err(|error| RunError::Build(format!("store add-path failed: {error}")))?;
+
+    if context.is_json_output {
+        let json = serde_json::to_string_pretty(&result)
+            .map_err(|error| RunError::Internal(format!("serializing store add-path JSON: {error}")))?;
+        println!("{json}");
+    } else {
+        println!("{}", result.store_path);
+    }
+    Ok(())
+}
+
+fn resolve_add_path_name(explicit_name: Option<&str>, source_path: &Path) -> Result<String, RunError> {
+    if let Some(name) = explicit_name {
+        return Ok(name.to_string());
+    }
+    let derived = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            RunError::Build(format!(
+                "store add-path requires --name when '{}' has no UTF-8 basename",
+                source_path.display()
+            ))
+        })?;
+    assert!(!derived.is_empty(), "derived basename must not be empty");
+    Ok(derived.to_string())
+}
+
+async fn cmd_store_adopt_action(context: StoreCommandContext<'_>, paths: &[String]) -> Result<(), RunError> {
+    if paths.is_empty() {
+        return Err(RunError::Build("store adopt requires at least one store path".to_string()));
+    }
+    let guard = store_mutation_guard(context, "store-adopt")?;
+    let store = open_store_under_guard(context, &guard).await?;
+    let report = crunch_store::adopt_store_paths(&store, paths, None)
+        .await
+        .map_err(|error| RunError::Build(format!("store adopt failed: {error}")))?;
+
+    if context.is_json_output {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|error| RunError::Internal(format!("serializing store adopt JSON: {error}")))?;
+        println!("{json}");
+    } else {
+        for entry in &report.paths {
+            match entry.status {
+                crunch_store::AdoptPathStatus::Adopted => {
+                    println!(
+                        "adopted {} (nar_size={}, refs={})",
+                        entry.store_path,
+                        entry.nar_size,
+                        entry.references.len()
+                    );
+                }
+                crunch_store::AdoptPathStatus::Skipped => {
+                    println!("skipped {} (already present)", entry.store_path);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

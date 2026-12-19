@@ -55,7 +55,22 @@ fn ca_path_identity_matches(path_info: &PathInfo, store_dir: &str) -> Result<boo
         .collect::<Vec<_>>();
     let standard_path: Result<StorePath<String>, _> =
         build_ca_path_with_store_dir(path_info.store_path.name(), ca_hash, references, is_self_reference, store_dir);
-    Ok(standard_path.is_ok_and(|candidate| candidate == path_info.store_path))
+    if standard_path.is_ok_and(|candidate| candidate == path_info.store_path) {
+        return Ok(true);
+    }
+
+    let mut nix_references = path_info
+        .references
+        .iter()
+        .filter(|reference| *reference != &path_info.store_path)
+        .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
+        .collect::<Vec<_>>();
+    if is_self_reference {
+        nix_references.push("self".to_string());
+    }
+    let nix_ca_path =
+        crate::ingest::derive_nix_ca_store_path(path_info.store_path.name(), ca_hash, &nix_references, store_dir);
+    Ok(nix_ca_path.is_ok_and(|candidate| candidate == path_info.store_path))
 }
 
 #[cfg(test)]
@@ -162,5 +177,26 @@ mod tests {
         let error = require_ca_path_identity(&path_info, STORE_DIR).unwrap_err();
         assert!(error.contains("does not derive"));
         assert!(error.contains(path_info.store_path.name()));
+    }
+
+    #[test]
+    fn standard_nix_sha256_ca_path_is_accepted() {
+        let nar_sha256 = [CA_HASH_BYTE; SHA256_DIGEST_BYTES];
+        let ca_hash = CAHash::Nar(NixHash::Sha256(nar_sha256));
+        let store_path = crate::ingest::derive_nix_fixed_nar_store_path("nix-compat-ca", &nar_sha256, STORE_DIR)
+            .expect("derive Nix CA path");
+        let path_info = PathInfo {
+            store_path,
+            node: Node::Symlink {
+                target: SymlinkTarget::try_from("target").unwrap(),
+            },
+            references: Vec::new(),
+            nar_size: 1,
+            nar_sha256,
+            signatures: Vec::new(),
+            deriver: None,
+            ca: Some(ca_hash),
+        };
+        assert!(require_ca_path_identity(&path_info, STORE_DIR).is_ok());
     }
 }

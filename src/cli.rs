@@ -4517,6 +4517,26 @@ pub enum StoreAction {
         /// Path to the ELF64 binary to inspect
         elf_path: PathBuf,
     },
+    /// Ingest a local file or directory into Mantle's local store in pure Rust (zero `nix` binary)
+    AddPath {
+        /// Nix store path name (defaults to the UTF-8 basename of PATH)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Atomically materialize the ingested path into `--store` (fails closed if not writable)
+        #[arg(long)]
+        export: bool,
+
+        /// Local file or directory to ingest
+        path: PathBuf,
+    },
+    /// Adopt one or more materialized `<store-prefix>/<hash>-<name>` paths from disk into Mantle's
+    /// local store
+    Adopt {
+        /// One or more materialized store paths strictly under `<store-prefix>`
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<String>,
+    },
     /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
     PublishUserStore {
         /// Target directory for `nix-cache-info`, `.narinfo`, `nar/*.nar.zst`, and `.ls`
@@ -6030,6 +6050,8 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::ElfShrinkwrap { .. } => "store.elf-shrinkwrap",
         StoreAction::ElfStampProvenance { .. } => "store.elf-stamp-provenance",
         StoreAction::ElfReadProvenance { .. } => "store.elf-read-provenance",
+        StoreAction::AddPath { .. } => "store.add-path",
+        StoreAction::Adopt { .. } => "store.adopt",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
@@ -14097,6 +14119,42 @@ fn dispatch_compat_store_passthrough(
                 legacy_dry_run,
             }
         }
+        "add-path" => {
+            let mut name: Option<String> = None;
+            let mut path: Option<PathBuf> = None;
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let raw = args[idx].to_string_lossy();
+                match raw.as_ref() {
+                    "-n" | "--name" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            name = Some(val.to_string_lossy().into_owned());
+                        }
+                        idx += 2;
+                    }
+                    "--store" | "--mode" | "--hash-algo" => {
+                        idx += 2;
+                    }
+                    _ if raw.starts_with('-') => {
+                        idx += 1;
+                    }
+                    _ => {
+                        if path.is_none() {
+                            path = Some(PathBuf::from(&args[idx]));
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(path) = path else {
+                return Err(RunError::Internal("`nix store add-path` requires a PATH argument".to_string()));
+            };
+            StoreAction::AddPath {
+                name,
+                export: false,
+                path,
+            }
+        }
         other => {
             return Err(RunError::Internal(format!(
                 "unsupported `nix store {other}` passthrough subcommand; use `mantle store`"
@@ -19452,6 +19510,54 @@ mod eval_cache_cli_tests {
                 assert_eq!(paths, vec!["/nix/store/00000000000000000000000000000000-hello".to_string()]);
             }
             other => panic!("expected StoreAction::PublishUserStore, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn store_add_path_and_adopt_parse_flags() {
+        let add_path = parse_eval_args(&[
+            "mantle",
+            "store",
+            "add-path",
+            "--name",
+            "source-tree",
+            "/tmp/src",
+            "--export",
+            "--json",
+        ])
+        .expect("store add-path must parse");
+        assert!(add_path.json);
+        match add_path.command {
+            Command::Store {
+                action: StoreAction::AddPath { name, export, path },
+            } => {
+                assert_eq!(name.as_deref(), Some("source-tree"));
+                assert!(export);
+                assert_eq!(path, PathBuf::from("/tmp/src"));
+            }
+            other => panic!("expected StoreAction::AddPath, got {other:?}"),
+        }
+
+        let adopt = parse_eval_args(&[
+            "mantle",
+            "store",
+            "adopt",
+            "/nix/store/00000000000000000000000000000000-a",
+            "/nix/store/11111111111111111111111111111111-b",
+            "--json",
+        ])
+        .expect("store adopt must parse");
+        assert!(adopt.json);
+        match adopt.command {
+            Command::Store {
+                action: StoreAction::Adopt { paths },
+            } => {
+                assert_eq!(paths, vec![
+                    "/nix/store/00000000000000000000000000000000-a".to_string(),
+                    "/nix/store/11111111111111111111111111111111-b".to_string(),
+                ]);
+            }
+            other => panic!("expected StoreAction::Adopt, got {other:?}"),
         }
     }
 

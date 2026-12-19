@@ -570,14 +570,10 @@ pub fn extract_go_export_surface(bytes: &[u8]) -> String {
 
     while i < n {
         match tokens[i].as_str() {
-            "package" => {
-                if i + 1 < n {
-                    feed_str(&mut hasher, "package");
-                    feed_str(&mut hasher, &tokens[i + 1]);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+            "package" if i + 1 < n => {
+                feed_str(&mut hasher, "package");
+                feed_str(&mut hasher, &tokens[i + 1]);
+                i += 2;
             }
             "import" => {
                 i += 1;

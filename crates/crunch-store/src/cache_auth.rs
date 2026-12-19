@@ -552,25 +552,17 @@ pub fn parse_netrc(input: &str) -> Vec<NetrcEntry> {
                 });
                 idx += 1;
             }
-            "login" => {
-                if idx + 1 < tokens.len() {
-                    if let Some(entry) = current.as_mut() {
-                        entry.login = Some(tokens[idx + 1].clone());
-                    }
-                    idx += 2;
-                } else {
-                    idx += 1;
+            "login" if idx + 1 < tokens.len() => {
+                if let Some(entry) = current.as_mut() {
+                    entry.login = Some(tokens[idx + 1].clone());
                 }
+                idx += 2;
             }
-            "password" => {
-                if idx + 1 < tokens.len() {
-                    if let Some(entry) = current.as_mut() {
-                        entry.password = Some(tokens[idx + 1].clone());
-                    }
-                    idx += 2;
-                } else {
-                    idx += 1;
+            "password" if idx + 1 < tokens.len() => {
+                if let Some(entry) = current.as_mut() {
+                    entry.password = Some(tokens[idx + 1].clone());
                 }
+                idx += 2;
             }
             "account" => {
                 idx += if idx + 1 < tokens.len() { 2 } else { 1 };

@@ -115,6 +115,8 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::ElfShrinkwrap { .. }
         | StoreAction::ElfStampProvenance { .. }
         | StoreAction::ElfReadProvenance { .. }
+        | StoreAction::AddPath { .. }
+        | StoreAction::Adopt { .. }
         | StoreAction::PublishUserStore { .. }
         | StoreAction::Archive { .. }
         | StoreAction::Composition { .. }

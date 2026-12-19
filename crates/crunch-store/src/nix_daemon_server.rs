@@ -2283,7 +2283,7 @@ mod tests {
         let derived_path = format!("{}!out", full(&root_drv_sp));
         let mut req = Vec::new();
         put_u64(&mut req, opcode::BUILD_PATHS_WITH_RESULTS);
-        put_strs(&mut req, &[derived_path.clone()]);
+        put_strs(&mut req, std::slice::from_ref(&derived_path));
         put_u64(&mut req, 0); // bmNormal
         client.send(&req).await;
 
