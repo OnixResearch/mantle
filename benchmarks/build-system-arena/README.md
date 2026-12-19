@@ -79,10 +79,20 @@ Adversarial multi-topology stress suites reporting `p50 / p95 / min / max / stdd
 3. **Heavy C++20 STL-Template 20-Target `.so` ABI Gauntlet** (`cpp20_gauntlet.py`, `g++ -std=c++20 -O2` via native `mantle elf cpp-build`): cold, no-op, private `.cpp` edit + new `static` helper (`STT_FUNC` code size change), header comment-only edit, **breaking ABI edit**, and branch-switch ping-pong. Results: [`CPP20_GAUNTLET.md`](./CPP20_GAUNTLET.md).
 4. **Real-World Polyglot, `proc-macro`/`build.rs`, 1,197-Crate `OnixResearch/mantle` Monorepo & SLSA-4 Audit** (`realworld_gauntlet.py`): polyglot C `.so` → 6 Rust FFI crates → binary, `proc-macro` + `build.rs` graph lowering, `mantle ide cargo-graph` vs `cargo metadata --locked` on `OnixResearch/mantle`, bit-for-bit hermetic reproducibility, and Ed25519 `.note.mantle.provenance` verification + 1-byte tamper rejection. Results: [`REALWORLD_GAUNTLET.md`](./REALWORLD_GAUNTLET.md).
 5. **Live Cross-Host Aspen Fleet Iroh QUIC Mesh & 256 MiB Bao Range-Streaming TTFB Gauntlet** (`fleet_mesh_gauntlet.py`): 64 MiB warm-peer pull (`mantle share` → `mantle pull` vs raw HTTP), 256 MiB large-closure Bao 16 KiB range-verified TTFB vs full download+unpack, and live `aspen3 ↔ aspen2` cross-host Iroh QUIC transfer. Results: [`FLEET_MESH_GAUNTLET.md`](./FLEET_MESH_GAUNTLET.md).
+6. **Universal 5-Language Polyglot Monorepo Gauntlet** (`polyglot_universal_gauntlet.py`): 16-target Zig + C + Go + TypeScript/Node + Python monorepo comparing `mantle dag build` (pluggable language-specific early cutoff + `.cas/polyglot/`) vs Make, Ninja, Buck2, Bazel 7, and Nix 2.36. Results: [`POLYGLOT_UNIVERSAL_GAUNTLET.md`](./POLYGLOT_UNIVERSAL_GAUNTLET.md).
+7. **`mantlepkgs` vs `nixpkgs` Head-to-Head Gauntlet** (`mantlepkgs_vs_nixpkgs_gauntlet.py --gate`): 26-package CVE ABI-cutoff hot-swap (`1/26` vs `26/26`), 10k catalog search + blast radius, native Zen 5 SIMD optimization tiers, side-by-side multi-version semver resolution, 128 MiB lazy Bao TTFB, and SLSA-4 Ed25519 verification + tamper rejection. Results: [`MANTLEPKGS_VS_NIXPKGS_GAUNTLET.md`](./MANTLEPKGS_VS_NIXPKGS_GAUNTLET.md).
+8. **BLAKE3 100× Gauntlet & Hard Gate Checker** (`blake3_100x_gauntlet.py --gate`): `nm -C` binary kernel audit (`avx512` + `RayonJoin`), 128 MiB `mmap` + Rayon file hashing, persistent `.bao` outboards + poisoned-peer failover, `O(log N)` Merkle-subtree sync, incremental Merkle-directory cache, SHA-256 eviction + translation bridge, zero-alloc `[u8; 32]` primitives, and 16 KiB chunked CAS dedup. Results: [`BLAKE3_100X_GAUNTLET.md`](./BLAKE3_100X_GAUNTLET.md).
+9. **Adversarial Chaos Stress Suite** (`chaos_stress_suite.py`): 24-way concurrent build hammer + live source mutations, `SIGKILL` & corrupt `.rlib`/`.cas/` self-healing, Unicode/space paths + cyclic DAG rejection, 50-sample ELF64/Mach-O/PE32+ binary parser fuzzer, and 50-crate FD/RSS leak audit.
+10. **21-Gate Hard Performance & Correctness Scorecard** (`gate_check.py`): machine-checked pass/fail scorecard across all arena suites. Results: [`GATE_SCORECARD.md`](./GATE_SCORECARD.md).
 
 ```bash
 mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/rust_gauntlet.py --suite all --repeats 3 --cold-repeats 3
 mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/cpp20_gauntlet.py --repeats 3
 mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/realworld_gauntlet.py --repeats 5
 python3 benchmarks/build-system-arena/fleet_mesh_gauntlet.py --peer-host aspen2 --closure-mb 256 --repeats 3
+mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/polyglot_universal_gauntlet.py --repeats 3
+mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/mantlepkgs_vs_nixpkgs_gauntlet.py --repeats 3 --gate
+python3 benchmarks/build-system-arena/blake3_100x_gauntlet.py --size-mb 128 --repeats 3 --gate
+python3 benchmarks/build-system-arena/chaos_stress_suite.py
+python3 benchmarks/build-system-arena/gate_check.py --arena-dir benchmarks/build-system-arena --md-out benchmarks/build-system-arena/GATE_SCORECARD.md
 ```

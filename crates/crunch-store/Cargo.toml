@@ -30,7 +30,7 @@ sha2 = "0.10.8"
 snix-build = { path = "../../vendor/snix-build" }
 snix-castore = { path = "../../vendor/snix-castore" }
 snix-store = { path = "../../vendor/snix-store" }
-blake3 = "=1.8.5"
+blake3 = { version = "=1.8.5", features = ["rayon", "mmap"] }
 data-encoding = "2.6"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 prost = "0.14"

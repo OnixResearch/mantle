@@ -386,10 +386,10 @@ fn hash_sources(spec: &PipelinedCrateSpec) -> Result<SourceSet, RunError> {
     let mut hasher = blake3::Hasher::new();
     feed(&mut hasher, RMETA_INPUT_KEY_DOMAIN.as_bytes());
     for file in &files {
-        let bytes = fs::read(file).map_err(|e| internal(format!("read {}: {e}", file.display())))?;
+        let file_tag = crate::blake3_fast::fast_hash_file_stat_cached_tagged(file)?;
         let rel = file.strip_prefix(root_dir).unwrap_or(file);
         feed(&mut hasher, rel.to_string_lossy().as_bytes());
-        feed(&mut hasher, &bytes);
+        feed(&mut hasher, file_tag.as_bytes());
     }
     Ok(SourceSet {
         digest: blake3_tag(&hasher),
@@ -1337,8 +1337,7 @@ pub fn rust_semantic_api_hash(spec: &PipelinedCrateSpec) -> Result<String, RunEr
 }
 
 fn raw_hash(path: &Path) -> Result<String, RunError> {
-    let data = fs::read(path).map_err(|e| internal(format!("read {}: {e}", path.display())))?;
-    Ok(format!("blake3:{}", blake3::hash(&data).to_hex()))
+    crate::blake3_fast::fast_hash_file_stat_cached_tagged(path)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1795,6 +1794,103 @@ fn find_in_path(binary: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(binary)))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_cc_file_name(name: &str) -> Option<PathBuf> {
+    let out = Command::new("cc")
+        .arg(format!("-print-file-name={name}"))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    let p = PathBuf::from(&trimmed);
+    if p.is_absolute() && p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Probes for `rustc`'s bundled `rust-lld` + host CRT objects so binary linking
+/// invokes `ld.lld` directly with zero `cc` / shell-wrapper fork overhead (~28 ms
+/// vs ~55 ms through `gcc-wrapper` on NixOS/OnixOS!). Falls back cleanly to
+/// `None` on non-glibc / non-x86_64 environments.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_direct_rust_lld_args() -> Option<Vec<String>> {
+    let sysroot_out = Command::new(rustc_binary())
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !sysroot_out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8(sysroot_out.stdout).ok()?.trim());
+    let lld_candidates = [
+        sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld-unwrapped/ld.lld"),
+        sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"),
+    ];
+    let lld = lld_candidates.into_iter().find(|p| is_executable_file(p))?;
+
+    let scrt1 = probe_cc_file_name("Scrt1.o")?;
+    let crti = probe_cc_file_name("crti.o")?;
+    let crtbegin = probe_cc_file_name("crtbeginS.o")?;
+    let crtend = probe_cc_file_name("crtendS.o")?;
+    let crtn = probe_cc_file_name("crtn.o")?;
+    let libgcc_s = probe_cc_file_name("libgcc_s.so")?;
+
+    let glibc_dir = scrt1.parent()?;
+    let gcc_crt_dir = crtbegin.parent()?;
+    let gcc_lib_dir = libgcc_s.parent()?;
+    let dl_candidates = [
+        glibc_dir.join("ld-linux-x86-64.so.2"),
+        PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
+    ];
+    let dyn_linker = dl_candidates.into_iter().find(|p| p.is_file())?;
+
+    let mut args = vec![
+        "-Z".to_string(),
+        "unstable-options".to_string(),
+        "-C".to_string(),
+        "linker-flavor=gnu".to_string(),
+        "-C".to_string(),
+        format!("linker={}", lld.display()),
+        "-C".to_string(),
+        "link-arg=-dynamic-linker".to_string(),
+        "-C".to_string(),
+        format!("link-arg={}", dyn_linker.display()),
+        "-C".to_string(),
+        format!("link-arg={}", scrt1.display()),
+        "-C".to_string(),
+        format!("link-arg={}", crti.display()),
+        "-C".to_string(),
+        format!("link-arg={}", crtbegin.display()),
+        "-C".to_string(),
+        format!("link-arg=-L{}", glibc_dir.display()),
+        "-C".to_string(),
+        format!("link-arg=-L{}", gcc_crt_dir.display()),
+    ];
+    if gcc_lib_dir != gcc_crt_dir && gcc_lib_dir != glibc_dir {
+        args.push("-C".to_string());
+        args.push(format!("link-arg=-L{}", gcc_lib_dir.display()));
+    }
+    args.extend([
+        "-C".to_string(),
+        "link-arg=-pie".to_string(),
+        "-C".to_string(),
+        "link-arg=--eh-frame-hdr".to_string(),
+        "-C".to_string(),
+        "link-arg=-lc".to_string(),
+        "-C".to_string(),
+        "link-arg=-lgcc_s".to_string(),
+        "-C".to_string(),
+        format!("link-arg={}", crtend.display()),
+        "-C".to_string(),
+        format!("link-arg={}", crtn.display()),
+    ]);
+    Some(args)
+}
+
 fn resolve_fast_linker_args(override_val: Option<&str>) -> Vec<String> {
     if let Some(raw) = override_val {
         let trimmed = raw.trim();
@@ -1806,6 +1902,13 @@ fn resolve_fast_linker_args(override_val: Option<&str>) -> Vec<String> {
                 "lld" => vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()],
                 other => vec!["-C".to_string(), format!("link-arg=-fuse-ld={other}")],
             };
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if let Some(direct_lld) = probe_direct_rust_lld_args() {
+            return direct_lld;
         }
     }
 
@@ -2303,22 +2406,30 @@ where
         });
     }
 
-    let interface = rust_semantic_api_hash(spec)?;
-    // Verify integrity of existing `.rmeta` + `.rlib` and pre-extract `lib.rmeta`
-    // BEFORE opting into SVH preservation. If either artifact on disk was truncated
-    // or corrupted, fall back cleanly to fresh SVH emission and atomically replace it.
+    // On cold builds (`prev_rmeta_hashes` has no entry for `name`), SVH preservation
+    // is impossible; defer `syn::parse_file` (`rust_semantic_api_hash`) until AFTER
+    // `rustc` is spawned so syntax parsing overlaps with `rustc` startup on another core!
+    let mut precomputed_interface: Option<String> = None;
     let canonical_lib_rmeta: Option<Vec<u8>> = if !upstream_svh_changed
-        && prev_rmeta_hashes.get(name) == Some(&interface)
+        && prev_rmeta_hashes.contains_key(name)
         && rmeta_out.is_file()
         && rlib_out.is_file()
-        && existing_sidecar.as_ref().is_some_and(|s| {
-            s.rmeta_interface_blake3 == interface
-                && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
-                && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
-        }) {
-        fs::read(&rlib_out)
-            .ok()
-            .and_then(|existing_bytes| extract_ar_member(&existing_bytes, "lib.rmeta").ok())
+    {
+        let iface = rust_semantic_api_hash(spec)?;
+        let eligible = prev_rmeta_hashes.get(name) == Some(&iface)
+            && existing_sidecar.as_ref().is_some_and(|s| {
+                s.rmeta_interface_blake3 == iface
+                    && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
+                    && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
+            });
+        precomputed_interface = Some(iface);
+        if eligible {
+            fs::read(&rlib_out)
+                .ok()
+                .and_then(|existing_bytes| extract_ar_member(&existing_bytes, "lib.rmeta").ok())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2345,6 +2456,11 @@ where
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
+
+    let interface = match precomputed_interface {
+        Some(iface) => iface,
+        None => rust_semantic_api_hash(spec)?,
+    };
 
     let stderr = child
         .stderr
@@ -2618,9 +2734,15 @@ fn execute_full_bin_action(
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let bin_new = out_dir.join(format!("tmp-{}-{seq}-{name}", std::process::id()));
     let argv = base_argv(spec, rlib_dir, &format!("--emit=link={}", bin_new.display()), true);
+    let mut cgu_args: Vec<&str> = Vec::new();
+    if !spec.extra_flags.iter().any(|f| f.contains("codegen-units")) {
+        cgu_args.push("-C");
+        cgu_args.push("codegen-units=1");
+    }
     let output = Command::new(&argv[0])
         .current_dir(out_dir)
         .env("RUSTC_BOOTSTRAP", "1")
+        .args(&cgu_args)
         .args(linker_args)
         .args(&argv[1..])
         .output()
@@ -4223,9 +4345,9 @@ pub fn compute(x: u64) -> u64 {
         );
         let detected = detect_fast_linker_args();
         if cfg!(target_os = "linux") && find_in_path("mold") && !find_in_path("wild") {
-            assert_eq!(
-                detected,
-                &["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()]
+            assert!(
+                detected.iter().any(|a| a.contains("ld.lld") || a.contains("fuse-ld=mold")),
+                "expected direct rust-lld or mold fast linker args, got: {detected:?}"
             );
         }
 

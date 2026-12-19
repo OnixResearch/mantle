@@ -482,6 +482,7 @@ impl Loaded {
         UcanEnforcementBoundaries {
             verification_time: ucan::VerificationTime::from_unix_seconds(now),
             key_resolver: &self.keys,
+            trusted_roots: &self.snapshot.trusted_roots,
             proof_store: &self.proofs,
             revocations,
             caveat_policies: policies,

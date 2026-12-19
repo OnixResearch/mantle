@@ -98,7 +98,7 @@ pub enum InterfaceCutoffMode {
     #[serde(alias = "GoExportSurface")]
     GoExportSurface,
     /// TypeScript / ES module `export` surface signatures.
-    #[serde(alias = "TypeScriptExportSurface")]
+    #[serde(alias = "TypeScriptExportSurface", alias = "typescript_export_surface")]
     TypeScriptExportSurface,
     /// Python public `def`/`class` stub signatures + `ALL_CAPS` constants.
     #[serde(alias = "PythonStubSurface")]

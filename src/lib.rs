@@ -1834,6 +1834,12 @@ pub use errors::RunError;
 #[cfg(target_os = "linux")]
 pub mod bao_range_fuse;
 pub mod binary_provenance_verify;
+pub mod blake3_chunk_cas;
+pub mod blake3_fast;
+pub mod blake3_merkle_dir;
+pub mod blake3_merkle_sync;
+pub mod blake3_primitives;
+pub mod blake3_sha256_bridge;
 pub mod cargo_full_executor;
 pub mod cargo_lock_lowering;
 pub mod cas_test_runner;

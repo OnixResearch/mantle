@@ -1344,7 +1344,7 @@ genrule(
     name = "c_zig_adapter",
     srcs = ["src/c/c_zig_adapter.c", ":zig_core"],
     outs = ["libczigadapter.so"],
-    cmd = "ZDIR=$$(dirname $(location :zig_core)) && {tc.gcc} -O2 -shared -fPIC $(location src/c/c_zig_adapter.c) -L$$ZDIR -lzigcore -Wl,-rpath,$$PWD/$$ZDIR -o $@",
+    cmd = "ZDIR=$$(dirname $(location :zig_core)) && {tc.gcc} -O2 -shared -fPIC $(location src/c/c_zig_adapter.c) -L$$ZDIR -lzigcore -Wl,-rpath,'$$ORIGIN' -o $@",
 )
 
 genrule(
@@ -1373,7 +1373,7 @@ genrule(
     srcs = ["src/app/gen_app.py", "src/config/weights.conf", "src/ts/api.{ext}", "src/py/py_api.py", ":c_zig_adapter", ":go_svc", ":ts_api", ":py_api"],
     outs = ["polyglot_app_bin"],
     executable = True,
-    cmd = "{tc.python3} $(location src/app/gen_app.py) $@ $(location :c_zig_adapter) $(location :go_svc) {tc.node} $(location src/ts/api.{ext}) $$(dirname $(location src/py/py_api.py)) {tc.python3} $(location src/config/weights.conf)",
+    cmd = "{tc.python3} $(location src/app/gen_app.py) $@ $(location :c_zig_adapter) $(location :go_svc) {tc.node} {ws}/src/ts/api.{ext} {ws}/src/py {tc.python3} {ws}/src/config/weights.conf",
 )
 '''
     (ws / "BUILD.bazel").write_text(build_text)
@@ -1382,49 +1382,77 @@ genrule(
 def write_buck2_files(ws: Path, tc: Toolchains, use_ts: bool) -> None:
     ext = "ts" if use_ts else "mjs"
     (ws / ".buckconfig").write_text("[cells]\nroot = .\n")
+    (ws / "polyglot.bzl").write_text(
+        '''def _polyglot_cmd_impl(ctx: AnalysisContext) -> list[Provider]:
+    out = ctx.actions.declare_output(ctx.attrs.out)
+    dep_outs = [d[DefaultInfo].default_outputs[0] for d in ctx.attrs.deps]
+    sh_cmd = cmd_args(
+        ["/bin/sh", "-c", ctx.attrs.cmd, "--", out.as_output()],
+        hidden = list(ctx.attrs.srcs) + dep_outs,
+    )
+    for d in dep_outs:
+        sh_cmd.add(d)
+    for s in ctx.attrs.srcs:
+        sh_cmd.add(s)
+    ctx.actions.run(sh_cmd, category = "polyglot_cmd")
+    return [DefaultInfo(default_output = out)]
+
+polyglot_cmd = rule(
+    impl = _polyglot_cmd_impl,
+    attrs = {
+        "srcs": attrs.list(attrs.source(), default = []),
+        "deps": attrs.list(attrs.dep(), default = []),
+        "out": attrs.string(),
+        "cmd": attrs.string(),
+    },
+)
+'''
+    )
     (ws / "BUCK").write_text(
-        f'''
-genrule(
+        f'''load(":polyglot.bzl", "polyglot_cmd")
+
+polyglot_cmd(
     name = "zig_core",
     srcs = ["src/zig/zigcore.zig"],
     out = "libzigcore.so",
-    cmd = "ZIG_LOCAL_CACHE_DIR=$TMP/zc ZIG_GLOBAL_CACHE_DIR=$TMP/zc HOME=$TMP {tc.zig} build-lib -dynamic -OReleaseFast -femit-bin=$OUT $SRCS",
+    cmd = 'OUT="$1"; shift; SRC="$1"; TMPD=$(mktemp -d); trap "rm -rf $TMPD" EXIT; ZIG_LOCAL_CACHE_DIR="$TMPD/zc" ZIG_GLOBAL_CACHE_DIR="$TMPD/zc" HOME="$TMPD" {tc.zig} build-lib -dynamic -OReleaseFast -femit-bin="$OUT" "$SRC"',
 )
 
-genrule(
+polyglot_cmd(
     name = "c_zig_adapter",
     srcs = ["src/c/c_zig_adapter.c"],
+    deps = [":zig_core"],
     out = "libczigadapter.so",
-    cmd = "ZDIR=$(dirname $(location :zig_core)) && {tc.gcc} -O2 -shared -fPIC src/c/c_zig_adapter.c -L$ZDIR -lzigcore -Wl,-rpath,$ZDIR -o $OUT",
+    cmd = 'OUT="$1"; ZIG_SO="$2"; SRC="$3"; ZDIR=$(realpath "$(dirname "$ZIG_SO")"); {tc.gcc} -O2 -shared -fPIC "$SRC" -L"$ZDIR" -lzigcore -Wl,-rpath,"$ZDIR" -o "$OUT"',
 )
 
-genrule(
+polyglot_cmd(
     name = "go_svc",
     srcs = ["src/go/go.mod", "src/go/pkg/alpha/alpha.go", "src/go/pkg/beta/beta.go", "src/go/pkg/gamma/gamma.go", "src/go/cmd/go_svc/main.go"],
     out = "go_svc",
-    cmd = "OUT=$OUT && cd src/go && GOCACHE=$TMP/gc GOPATH=$TMP/gp HOME=$TMP CGO_ENABLED=0 {tc.go} build -o $OUT ./cmd/go_svc",
+    cmd = 'OUT="$(realpath -m "$1")"; TMPD=$(mktemp -d); trap "rm -rf $TMPD" EXIT; cd src/go && GOCACHE="$TMPD/gc" GOPATH="$TMPD/gp" HOME="$TMPD" CGO_ENABLED=0 {tc.go} build -o "$OUT" ./cmd/go_svc',
 )
 
-genrule(
+polyglot_cmd(
     name = "ts_api",
     srcs = ["src/ts/core.{ext}", "src/ts/transform.{ext}", "src/ts/format.{ext}", "src/ts/api.{ext}"],
     out = "ts_api.stamp",
-    cmd = "{tc.node} src/ts/api.{ext} > $OUT",
+    cmd = 'OUT="$1"; {tc.node} src/ts/api.{ext} > "$OUT"',
 )
 
-genrule(
+polyglot_cmd(
     name = "py_api",
     srcs = ["src/py/py_core.py", "src/py/py_layer1.py", "src/py/py_layer2.py", "src/py/py_api.py"],
     out = "py_api.stamp",
-    cmd = "{tc.python3} -m py_compile $SRCS && printf ok > $OUT",
+    cmd = 'OUT="$1"; shift; {tc.python3} -m py_compile "$@" && printf ok > "$OUT"',
 )
 
-genrule(
+polyglot_cmd(
     name = "polyglot_app",
     srcs = ["src/app/gen_app.py", "src/config/weights.conf", "src/ts/api.{ext}", "src/py/py_api.py"],
+    deps = [":c_zig_adapter", ":go_svc", ":ts_api", ":py_api"],
     out = "polyglot_app",
-    executable = True,
-    cmd = "{tc.python3} src/app/gen_app.py $OUT $(location :c_zig_adapter) $(location :go_svc) {tc.node} src/ts/api.{ext} src/py {tc.python3} src/config/weights.conf",
+    cmd = 'OUT="$1"; C_SO="$2"; GO_BIN="$3"; {tc.python3} src/app/gen_app.py "$OUT" "$C_SO" "$GO_BIN" {tc.node} src/ts/api.{ext} src/py {tc.python3} src/config/weights.conf',
 )
 '''
     )

@@ -1,0 +1,179 @@
+{
+  "schema": "mantle.blake3-100x-gauntlet.v1",
+  "timestamp_utc": "2026-12-19T08:21:55Z",
+  "host": "aspen3",
+  "platform": "Linux x86_64",
+  "mantle_bin": "/home/brittonr/.local/bin/mantle",
+  "mantle_core_bin": "/home/brittonr/.local/bin/mantle-core",
+  "mantle_version": "mantle 0.1.0",
+  "size_mb": 128,
+  "repeats": 3,
+  "bench_ok": true,
+  "bench_returncode": 0,
+  "bench_elapsed_ms": 379.76,
+  "bench_error": null,
+  "binary_audit": {
+    "ok": true,
+    "binary": "/home/brittonr/.local/bin/mantle-core",
+    "binary_exists": true,
+    "nm_path": "/etc/profiles/per-user/brittonr/bin/nm",
+    "avx512_found": true,
+    "rayon_join_found": true,
+    "avx2_found": true,
+    "sse41_found": true,
+    "avx512_symbol_count": 14,
+    "rayon_join_symbol_count": 11,
+    "avx2_symbol_count": 7,
+    "sse41_symbol_count": 10,
+    "avx512_samples": [
+      "000000000acd9a80 T _blake3_compress_in_place_avx512",
+      "000000000acd9a80 T blake3_compress_in_place_avx512",
+      "000000000b081f40 d blake3_compress_in_place_avx512$got",
+      "000000000acd9c00 T _blake3_compress_xof_avx512",
+      "000000000acd9c00 T blake3_compress_xof_avx512",
+      "000000000acd6340 T _blake3_hash_many_avx512",
+      "000000000acd6340 T blake3_hash_many_avx512",
+      "000000000b081f38 d blake3_hash_many_avx512$got",
+      "000000000acd9dc0 T _blake3_xof_many_avx512",
+      "000000000acd9dc0 T blake3_xof_many_avx512"
+    ],
+    "rayon_join_samples": [
+      "000000000acc7de0 t blake3::compress_subtree_wide::<blake3::join::RayonJoin>",
+      "000000000acc72d0 t <std::thread::local::LocalKey<rayon_core::latch::LockLatch>>::with::<<rayon_core::registry::Registry>::in_worker_cold<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>::{closure#0}, (usize, usize)>",
+      "000000000accbea0 t <rayon_core::registry::Registry>::in_worker_cross::<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>",
+      "000000000acc73f0 t core::ptr::drop_glue::<rayon_core::job::StackJob<rayon_core::latch::LatchRef<rayon_core::latch::LockLatch>, <rayon_core::registry::Registry>::in_worker_cold<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>::{closure#0}::{closure#0}, (usize, usize)>>",
+      "000000000accc050 t core::ptr::drop_glue::<rayon_core::job::StackJob<rayon_core::latch::SpinLatch, <rayon_core::registry::Registry>::in_worker_cross<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>::{closure#0}, (usize, usize)>>",
+      "000000000accc0c0 t core::ptr::drop_glue::<rayon_core::job::StackJob<rayon_core::latch::SpinLatch, rayon_core::join::join_context::call_b<usize, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}>::{closure#0}, usize>>",
+      "000000000accc280 t rayon_core::registry::in_worker::<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>",
+      "000000000accc3b0 t rayon_core::join::join_context::<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}",
+      "000000000accc810 t <rayon_core::job::StackJob<rayon_core::latch::LatchRef<rayon_core::latch::LockLatch>, <rayon_core::registry::Registry>::in_worker_cold<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>::{closure#0}::{closure#0}, (usize, usize)> as rayon_core::job::Job>::execute",
+      "000000000acccaf0 t <rayon_core::job::StackJob<rayon_core::latch::SpinLatch, <rayon_core::registry::Registry>::in_worker_cross<rayon_core::join::join_context<rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#0}>::{closure#0}, rayon_core::join::join::call<usize, blake3::compress_subtree_wide<blake3::join::RayonJoin>::{closure#1}>::{closure#0}, usize, usize>::{closure#0}, (usize, usize)>::{closure#0}, (usize, usize)> as rayon_core::job::Job>::execute"
+    ],
+    "error": null
+  },
+  "bench": {
+    "file_hash": {
+      "size_bytes": 134217728,
+      "serial_read_ms": 55.609587,
+      "mmap_single_ms": 23.24295366666667,
+      "mmap_rayon_ms": 4.4277223333333335,
+      "serial_mibs": 2301.761385136703,
+      "mmap_single_mibs": 5507.045353860003,
+      "mmap_rayon_mibs": 28908.768518832894,
+      "speedup_rayon_vs_serial": 12.559411546960147,
+      "digests_match": true
+    },
+    "bao_outboard": {
+      "blob_bytes": 4194304,
+      "outboard_bytes": 16328,
+      "overhead_pct": 0.38928985595703125,
+      "cold_ingest_us": 1296,
+      "warm_open_us": 6,
+      "range_verify_us": 49,
+      "poisoned_chunks_rejected": 1,
+      "failover_recoveries": 1,
+      "speedup_warm_vs_cold": 216.0
+    },
+    "merkle_sync": {
+      "total_bytes": 16777216,
+      "total_wire_bytes": 17191,
+      "wire_reduction_ratio": 975.9301960328079,
+      "rounds": 11,
+      "diff_us": 55,
+      "verified": true
+    },
+    "merkle_dir": {
+      "total_files": 1000,
+      "cold_build_us": 3598,
+      "incremental_1file_us": 11,
+      "files_rehashed": 1,
+      "speedup_inc_vs_cold": 327.09090909090907,
+      "digests_match": true
+    },
+    "sha256_bridge": {
+      "size_bytes": 16777216,
+      "blake3_mibs": 49576.584978914456,
+      "sha256_mibs": 1885.5726118692553,
+      "blake3_vs_sha256_speedup": 26.29258861039931,
+      "warm_hit_us": 0.43,
+      "cache_hits": 1
+    },
+    "primitives": {
+      "digest32_bytes": 32,
+      "string_key_approx_bytes": 95,
+      "memory_ratio": 2.96875,
+      "keyed_mac_mibs": 4416.6002336381525
+    },
+    "chunk_cas": {
+      "revisions": 10,
+      "revision_bytes": 4194304,
+      "logical_bytes": 41943040,
+      "physical_chunk_bytes": 1245184,
+      "dedup_ratio": 33.68421052631579,
+      "tamper_rejected": true
+    }
+  },
+  "gates": [
+    {
+      "index": 1,
+      "gate": "b3_avx512_and_rayon_compiled",
+      "metric": "nm -C mantle-core contains BLAKE3 AVX-512 kernel & RayonJoin",
+      "measured": "avx512=True (14 syms), RayonJoin=True (11 syms)",
+      "threshold": "avx512 == True AND RayonJoin == True",
+      "passed": true
+    },
+    {
+      "index": 2,
+      "gate": "b3_mmap_rayon_speedup",
+      "metric": "mmap + Rayon BLAKE3 correctness, speedup vs serial & throughput",
+      "measured": "digests_match=True, speedup=12.56x, mmap_rayon=28,908.8 MiB/s",
+      "threshold": "digests_match == True AND speedup >= 4.0x AND mmap_rayon >= 4000 MiB/s",
+      "passed": true
+    },
+    {
+      "index": 3,
+      "gate": "b3_bao_outboard_and_failover",
+      "metric": "Bao outboard overhead, range verify latency, poison reject & failover",
+      "measured": "overhead=0.389%, range_verify=49.0 us, poisoned_rejected=1, failover_recoveries=1",
+      "threshold": "overhead < 1.0% AND range_verify < 2000 us AND poisoned >= 1 AND failover >= 1",
+      "passed": true
+    },
+    {
+      "index": 4,
+      "gate": "b3_merkle_sync_wire_reduction",
+      "metric": "Interactive BLAKE3 Merkle sync verification & wire reduction ratio",
+      "measured": "verified=True, wire_reduction=975.93x",
+      "threshold": "verified == True AND wire_reduction_ratio >= 50.0x",
+      "passed": true
+    },
+    {
+      "index": 5,
+      "gate": "b3_merkle_dir_incremental_speedup",
+      "metric": "Incremental Merkle directory 1-file edit exactness & speedup",
+      "measured": "digests_match=True, files_rehashed=1, speedup=327.09x",
+      "threshold": "digests_match == True AND files_rehashed == 1 AND speedup >= 20.0x",
+      "passed": true
+    },
+    {
+      "index": 6,
+      "gate": "b3_sha256_eviction_speedup",
+      "metric": "BLAKE3 vs SHA-256 throughput speedup & boundary index cache hits",
+      "measured": "blake3_vs_sha256=26.29x, cache_hits=1",
+      "threshold": "blake3_vs_sha256_speedup >= 3.0x AND cache_hits >= 1",
+      "passed": true
+    },
+    {
+      "index": 7,
+      "gate": "b3_chunk_cas_dedup_and_integrity",
+      "metric": "16 KiB BLAKE3 chunk CAS dedup ratio & fail-closed tamper rejection",
+      "measured": "dedup_ratio=33.68x, tamper_rejected=True",
+      "threshold": "dedup_ratio >= 7.0x AND tamper_rejected == True",
+      "passed": true
+    }
+  ],
+  "summary": {
+    "passed": 7,
+    "total": 7,
+    "all_passed": true
+  }
+}

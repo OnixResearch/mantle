@@ -462,10 +462,41 @@ fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
             i += 1;
             continue;
         }
-        let s = std::str::from_utf8(&bytes[i..]).ok()?;
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let end_slice = (i + 4).min(bytes.len());
+        let s = match std::str::from_utf8(&bytes[i..end_slice]) {
+            Ok(valid) => valid,
+            Err(err) if err.valid_up_to() > 0 => {
+                std::str::from_utf8(&bytes[i..i + err.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
         let ch = s.chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
+    }
+    None
+}
+
+fn skip_json_string_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
     }
     None
 }
@@ -481,18 +512,14 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
     let i = skip_ws(bytes, start);
     let b = *bytes.get(i)?;
     match b {
-        b'"' => {
-            let (_, end) = parse_json_string_at(bytes, i)?;
-            Some(end)
-        }
+        b'"' => skip_json_string_at(bytes, i),
         b'{' | b'[' => {
             let mut depth = 0usize;
             let mut j = i;
             while j < bytes.len() {
                 match bytes[j] {
                     b'"' => {
-                        let (_, end) = parse_json_string_at(bytes, j)?;
-                        j = end;
+                        j = skip_json_string_at(bytes, j)?;
                         continue;
                     }
                     b'{' | b'[' => depth += 1,

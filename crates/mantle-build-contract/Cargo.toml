@@ -11,11 +11,12 @@ description = "Versioned no-std build request and observation contract for Mantl
 # build this published contract on stable disable default features.
 default = ["tigerstyle"]
 tigerstyle = []
+pure-blake3 = ["blake3/pure"]
 
 [dependencies]
 # Caret range so downstream consumers can unify with blake3 >= 1.8.5.
 # Workspace consumers must retain the reviewed 1.8.5 cohort.
-blake3 = { version = "1.8.5", default-features = false, features = ["pure"] }
+blake3 = { version = "1.8.5", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 
 [dev-dependencies]

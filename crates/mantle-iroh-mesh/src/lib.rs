@@ -45,12 +45,27 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+pub mod bao_outboard_cas;
 pub mod bao_range_stream;
 pub mod drvcs_bridge;
 pub mod eval_cache_mesh;
 pub mod store_mesh;
 pub mod ticket_share;
 
+pub use bao_outboard_cas::BAO_BLOCK_SIZE;
+pub use bao_outboard_cas::BAO_CHUNK_LOG;
+pub use bao_outboard_cas::BAO_CHUNKS_PER_GROUP;
+pub use bao_outboard_cas::BAO_GROUP_BYTES;
+pub use bao_outboard_cas::BAO_OUTBOARD_PERSIST_THRESHOLD_BYTES;
+pub use bao_outboard_cas::BaoCasStore;
+pub use bao_outboard_cas::BaoIngestReceipt;
+pub use bao_outboard_cas::BaoRangePeer;
+pub use bao_outboard_cas::CasBaoPeer;
+pub use bao_outboard_cas::OpenedBaoOutboard;
+pub use bao_outboard_cas::StripedPullPlan;
+pub use bao_outboard_cas::StripedPullReport;
+pub use bao_outboard_cas::VerifiedRangeSlice;
+pub use bao_outboard_cas::striped_pull_verified;
 pub use bao_range_stream::BAO_CHUNK_BYTES;
 pub use bao_range_stream::BAO_CHUNK_GROUP_BYTES;
 pub use bao_range_stream::BaoRangeError;

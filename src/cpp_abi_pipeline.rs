@@ -357,11 +357,17 @@ fn extract_leading_system_include_preamble(source_text: &str) -> Vec<String> {
         let Some(after_inc) = after_hash.strip_prefix("include") else {
             break;
         };
-        // Ensure `include` is followed by whitespace or `<` (not `include_next`, etc.).
-        if !after_inc.starts_with(|c: char| c.is_ascii_whitespace() || c == '<') {
+        // Ensure `include` is followed by whitespace, `<`, or `"` (not `include_next`, etc.).
+        if !after_inc.starts_with(|c: char| c.is_ascii_whitespace() || c == '<' || c == '"') {
             break;
         }
         let header_part = after_inc.trim();
+        // Skip local `"..."` includes in the leading include block so standard
+        // C++ files that place `#include "self.hpp"` before STL `<...>` headers
+        // still share the precompiled system-header `.gch`.
+        if header_part.starts_with('"') && header_part.ends_with('"') && header_part.len() >= 2 {
+            continue;
+        }
         let Some(inner) = header_part.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
             break;
         };
@@ -632,9 +638,123 @@ fn bin_sidecar_path(out_dir: &Path, name: &str) -> PathBuf {
     out_dir.join(format!("{name}.bin.abi-key.json"))
 }
 
+#[derive(Clone, Debug)]
+struct UnwrappedGccConfig {
+    binary: PathBuf,
+    compile_flags: Vec<String>,
+    link_flags: Vec<String>,
+}
+
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_unwrapped_gcc(compiler_name: &str) -> Option<UnwrappedGccConfig> {
+    if compiler_name != "g++" && compiler_name != "gcc" {
+        return None;
+    }
+    let resolved = find_executable_in_path(compiler_name)?;
+    let canon = fs::canonicalize(&resolved).ok()?;
+    let bin_dir = canon.parent()?;
+    let wrap_root = bin_dir.parent()?;
+    let nix_support = wrap_root.join("nix-support");
+    if !nix_support.is_dir() {
+        return None;
+    }
+    let script = fs::read_to_string(&canon).ok()?;
+    if !script.starts_with("#!") {
+        return None;
+    }
+    let suffix = format!("/bin/{compiler_name}");
+    let unwrapped_bin = script
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=')
+        .find(|tok| tok.starts_with("/nix/store/") && tok.ends_with(&suffix))
+        .map(PathBuf::from)?;
+    if !unwrapped_bin.is_file() {
+        return None;
+    }
+
+    let mut compile_flags = Vec::new();
+    for fname in ["libc-cflags", "cc-cflags", "libcxx-cxxflags"] {
+        if let Ok(text) = fs::read_to_string(nix_support.join(fname)) {
+            compile_flags.extend(text.split_whitespace().map(str::to_owned));
+        }
+    }
+    let mut link_flags = Vec::new();
+    for fname in ["libc-crt1-cflags", "cc-ldflags", "libc-ldflags"] {
+        if let Ok(text) = fs::read_to_string(nix_support.join(fname)) {
+            link_flags.extend(text.split_whitespace().map(str::to_owned));
+        }
+    }
+    if let Ok(dl) = fs::read_to_string(nix_support.join("dynamic-linker")) {
+        let trimmed = dl.trim();
+        if !trimmed.is_empty() {
+            link_flags.push(format!("-Wl,-dynamic-linker,{trimmed}"));
+        }
+    }
+    Some(UnwrappedGccConfig {
+        binary: unwrapped_bin,
+        compile_flags,
+        link_flags,
+    })
+}
+
+fn cached_unwrapped_gcc(compiler_name: &str) -> Option<&'static UnwrappedGccConfig> {
+    use std::sync::OnceLock;
+    static UNWRAPPED_GXX: OnceLock<Option<UnwrappedGccConfig>> = OnceLock::new();
+    static UNWRAPPED_GCC: OnceLock<Option<UnwrappedGccConfig>> = OnceLock::new();
+    match compiler_name {
+        "g++" => UNWRAPPED_GXX
+            .get_or_init(|| probe_unwrapped_gcc("g++"))
+            .as_ref(),
+        "gcc" => UNWRAPPED_GCC
+            .get_or_init(|| probe_unwrapped_gcc("gcc"))
+            .as_ref(),
+        _ => None,
+    }
+}
+
+fn has_mold_linker() -> bool {
+    use std::sync::OnceLock;
+    static HAS_MOLD: OnceLock<bool> = OnceLock::new();
+    *HAS_MOLD.get_or_init(|| find_executable_in_path("mold").is_some())
+}
+
 fn run_compiler(compiler: &str, args: &[String], label: &str) -> Result<(), RunError> {
-    let output = Command::new(compiler)
-        .args(args)
+    let is_compile_only = args
+        .iter()
+        .any(|a| a == "-c" || a == "c++-header" || a == "c-header");
+    let has_explicit_ld = args.iter().any(|a| a.starts_with("-fuse-ld="));
+
+    let mut cmd = if let Some(unwrapped) = cached_unwrapped_gcc(compiler) {
+        let mut c = Command::new(&unwrapped.binary);
+        c.arg("-pipe");
+        c.args(&unwrapped.compile_flags);
+        if !is_compile_only {
+            c.args(&unwrapped.link_flags);
+            if !has_explicit_ld && has_mold_linker() {
+                c.arg("-fuse-ld=mold");
+            }
+        }
+        c.args(args);
+        c
+    } else {
+        let mut c = Command::new(compiler);
+        if !is_compile_only && !has_explicit_ld && has_mold_linker() {
+            c.arg("-fuse-ld=mold");
+        }
+        c.args(args);
+        c
+    };
+
+    let output = cmd
         .output()
         .map_err(|err| internal(format!("failed to spawn `{compiler}` for {label}: {err}")))?;
     if !output.status.success() {
@@ -909,6 +1029,184 @@ fn populate_cpp_cas(
     }
 }
 
+type PrecompiledKey = (String, String);
+
+struct PrecompiledTarget {
+    objects: Vec<PathBuf>,
+    depfile_headers: Vec<PathBuf>,
+}
+
+fn link_precompiled_objects(
+    compiler: &str,
+    name: &str,
+    is_shared: bool,
+    objects: &[PathBuf],
+    dep_libs: &[String],
+    out_dir: &Path,
+    out_path: &Path,
+) -> Result<(), RunError> {
+    let mut link_args = Vec::new();
+    if is_shared {
+        link_args.push("-shared".to_owned());
+        link_args.push("-fPIC".to_owned());
+        link_args.push(format!("-Wl,-soname,lib{name}.so"));
+    }
+    link_args.push(format!("-Wl,-rpath,{}", out_dir.display()));
+    link_args.push(format!("-Wl,-rpath-link,{}", out_dir.display()));
+    link_args.push(format!("-L{}", out_dir.display()));
+    for obj in objects {
+        link_args.push(obj.display().to_string());
+    }
+    for dep in dep_libs {
+        link_args.push(format!("-l{dep}"));
+    }
+    link_args.push("-o".to_owned());
+    link_args.push(out_path.display().to_string());
+    run_compiler(compiler, &link_args, name)
+}
+
+/// On cold builds (where `<out_dir>/.cas/lib` is absent and outputs do not yet exist),
+/// all C/C++ translation units depend ONLY on headers already on disk — NOT on upstream
+/// `.so` link outputs! Compiling all cold `.cpp -> .o` TUs concurrently across all CPU
+/// cores BEFORE topological wave linking cuts multi-wave cold C++20 build latency by ~3x.
+fn precompile_cold_targets(
+    libs: &[CppSharedLibSpec],
+    bins: &[CppBinSpec],
+    out_dir: &Path,
+    pch_map: &BTreeMap<PchTargetKey, SynthesizedPch>,
+) -> Result<BTreeMap<PrecompiledKey, PrecompiledTarget>, RunError> {
+    if libs.len() + bins.len() < 2 || out_dir.join(".cas/lib").is_dir() {
+        return Ok(BTreeMap::new());
+    }
+    struct ColdCompileJob<'a> {
+        kind: &'static str,
+        name: &'a str,
+        is_shared: bool,
+        sources: &'a [PathBuf],
+        include_dirs: &'a [PathBuf],
+        cflags: &'a [String],
+    }
+
+    let mut jobs: Vec<ColdCompileJob<'_>> = Vec::new();
+    for lib in libs {
+        if !shared_lib_path(out_dir, &lib.name).is_file() {
+            jobs.push(ColdCompileJob {
+                kind: "shared_lib",
+                name: &lib.name,
+                is_shared: true,
+                sources: &lib.sources,
+                include_dirs: &lib.include_dirs,
+                cflags: &lib.cflags,
+            });
+        }
+    }
+    for bin in bins {
+        if !bin_path(out_dir, &bin.name).is_file() {
+            jobs.push(ColdCompileJob {
+                kind: "bin",
+                name: &bin.name,
+                is_shared: false,
+                sources: &bin.sources,
+                include_dirs: &bin.include_dirs,
+                cflags: &bin.cflags,
+            });
+        }
+    }
+    if jobs.len() < 2 {
+        return Ok(BTreeMap::new());
+    }
+
+    let obj_dir = out_dir.join("_cold_obj");
+    fs::create_dir_all(&obj_dir)
+        .map_err(|err| internal(format!("create {}: {err}", obj_dir.display())))?;
+
+    let results: Vec<Result<(PrecompiledKey, PrecompiledTarget), RunError>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|job| {
+                    let obj_dir_ref = obj_dir.as_path();
+                    scope.spawn(move || {
+                        let compiler = compiler_for_sources(job.sources);
+                        let mut objects = Vec::with_capacity(job.sources.len());
+                        let mut merged_headers = Vec::new();
+                        let mut seen_headers = BTreeSet::new();
+                        for (idx, src) in job.sources.iter().enumerate() {
+                            let obj =
+                                obj_dir_ref.join(format!("{}_{}_{idx}.o", job.kind, job.name));
+                            let depfile =
+                                obj_dir_ref.join(format!("{}_{}_{idx}.d", job.kind, job.name));
+                            let mut args = Vec::new();
+                            let pch = pch_map.get(&(
+                                job.kind.to_owned(),
+                                job.name.to_owned(),
+                                idx,
+                            ));
+                            if let Some(pch) = pch {
+                                args.push("-include".to_owned());
+                                args.push(pch.header_path.display().to_string());
+                                if !job.is_shared {
+                                    args.push("-fPIC".to_owned());
+                                }
+                            }
+                            args.push("-c".to_owned());
+                            if job.is_shared {
+                                args.push("-fPIC".to_owned());
+                            }
+                            args.push("-MMD".to_owned());
+                            args.push("-MF".to_owned());
+                            args.push(depfile.display().to_string());
+                            for inc in job.include_dirs {
+                                args.push(format!("-I{}", inc.display()));
+                            }
+                            args.extend(job.cflags.iter().cloned());
+                            args.push(src.display().to_string());
+                            args.push("-o".to_owned());
+                            args.push(obj.display().to_string());
+
+                            run_compiler(&compiler, &args, job.name)?;
+                            let dep_contents = fs::read_to_string(&depfile).map_err(|err| {
+                                internal(format!(
+                                    "failed to read depfile {}: {err}",
+                                    depfile.display()
+                                ))
+                            })?;
+                            for header in parse_makefile_depfile(&dep_contents) {
+                                if seen_headers.insert(header.clone()) {
+                                    merged_headers.push(header);
+                                }
+                            }
+                            objects.push(obj);
+                        }
+                        Ok((
+                            (job.kind.to_owned(), job.name.to_owned()),
+                            PrecompiledTarget {
+                                objects,
+                                depfile_headers: merged_headers,
+                            },
+                        ))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        internal("parallel C/C++ cold precompile worker thread panicked")
+                    })?
+                })
+                .collect()
+        });
+
+    let mut map = BTreeMap::new();
+    for res in results {
+        let (k, v) = res?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_one_shared_lib(
     spec: &CppSharedLibSpec,
     out_dir: &Path,
@@ -916,6 +1214,7 @@ fn execute_one_shared_lib(
     current_abi_digests: &BTreeMap<String, String>,
     upstream_recompiled: &BTreeSet<String>,
     pch_map: &BTreeMap<PchTargetKey, SynthesizedPch>,
+    precompiled: &BTreeMap<PrecompiledKey, PrecompiledTarget>,
 ) -> Result<LibOutcome, RunError> {
     let name = spec.name.as_str();
     let artifact_name = format!("lib{name}.so");
@@ -1008,22 +1307,40 @@ fn execute_one_shared_lib(
 
     let compiler = compiler_for_sources(&spec.sources);
     let out_tmp = atomic_tmp_path(&out_path, "build");
-    let depfile_headers = match compile_and_collect_depfile_headers(
-        &compiler,
-        name,
-        true,
-        &spec.sources,
-        &spec.include_dirs,
-        &spec.dep_libs,
-        &spec.cflags,
-        &source_pchs,
-        out_dir,
-        &out_tmp,
-    ) {
-        Ok(headers) => headers,
-        Err(err) => {
+    let depfile_headers = if let Some(pre) =
+        precompiled.get(&("shared_lib".to_owned(), spec.name.clone()))
+    {
+        if let Err(err) = link_precompiled_objects(
+            &compiler,
+            name,
+            true,
+            &pre.objects,
+            &spec.dep_libs,
+            out_dir,
+            &out_tmp,
+        ) {
             let _ = fs::remove_file(&out_tmp);
             return Err(err);
+        }
+        pre.depfile_headers.clone()
+    } else {
+        match compile_and_collect_depfile_headers(
+            &compiler,
+            name,
+            true,
+            &spec.sources,
+            &spec.include_dirs,
+            &spec.dep_libs,
+            &spec.cflags,
+            &source_pchs,
+            out_dir,
+            &out_tmp,
+        ) {
+            Ok(headers) => headers,
+            Err(err) => {
+                let _ = fs::remove_file(&out_tmp);
+                return Err(err);
+            }
         }
     };
     fs::rename(&out_tmp, &out_path).map_err(|err| {
@@ -1070,6 +1387,7 @@ fn execute_one_bin(
     current_abi_digests: &BTreeMap<String, String>,
     upstream_recompiled: &BTreeSet<String>,
     pch_map: &BTreeMap<PchTargetKey, SynthesizedPch>,
+    precompiled: &BTreeMap<PrecompiledKey, PrecompiledTarget>,
 ) -> Result<BinOutcome, RunError> {
     let name = spec.name.as_str();
     let out_path = bin_path(out_dir, name);
@@ -1160,22 +1478,39 @@ fn execute_one_bin(
 
     let compiler = compiler_for_sources(&spec.sources);
     let out_tmp = atomic_tmp_path(&out_path, "build");
-    let depfile_headers = match compile_and_collect_depfile_headers(
-        &compiler,
-        name,
-        false,
-        &spec.sources,
-        &spec.include_dirs,
-        &spec.dep_libs,
-        &spec.cflags,
-        &source_pchs,
-        out_dir,
-        &out_tmp,
-    ) {
-        Ok(headers) => headers,
-        Err(err) => {
+    let depfile_headers = if let Some(pre) = precompiled.get(&("bin".to_owned(), spec.name.clone()))
+    {
+        if let Err(err) = link_precompiled_objects(
+            &compiler,
+            name,
+            false,
+            &pre.objects,
+            &spec.dep_libs,
+            out_dir,
+            &out_tmp,
+        ) {
             let _ = fs::remove_file(&out_tmp);
             return Err(err);
+        }
+        pre.depfile_headers.clone()
+    } else {
+        match compile_and_collect_depfile_headers(
+            &compiler,
+            name,
+            false,
+            &spec.sources,
+            &spec.include_dirs,
+            &spec.dep_libs,
+            &spec.cflags,
+            &source_pchs,
+            out_dir,
+            &out_tmp,
+        ) {
+            Ok(headers) => headers,
+            Err(err) => {
+                let _ = fs::remove_file(&out_tmp);
+                return Err(err);
+            }
         }
     };
     fs::rename(&out_tmp, &out_path).map_err(|err| {
@@ -1234,6 +1569,8 @@ pub fn execute_cpp_abi_cutoff_pipeline(
     let canonical_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
     let pch_map = synthesize_shared_pchs(libs, bins, &canonical_out)?;
     let pch_ref = &pch_map;
+    let precompiled = precompile_cold_targets(libs, bins, &canonical_out, pch_ref)?;
+    let precompiled_ref = &precompiled;
 
     let mut abi_digests: BTreeMap<String, String> = BTreeMap::new();
     let mut upstream_recompiled: BTreeSet<String> = BTreeSet::new();
@@ -1259,6 +1596,7 @@ pub fn execute_cpp_abi_cutoff_pipeline(
                         abi_ref,
                         upstream_ref,
                         pch_ref,
+                        precompiled_ref,
                     )
                 })
                 .collect()
@@ -1276,6 +1614,7 @@ pub fn execute_cpp_abi_cutoff_pipeline(
                                 abi_ref,
                                 upstream_ref,
                                 pch_ref,
+                                precompiled_ref,
                             )
                         })
                     })
@@ -1321,7 +1660,9 @@ pub fn execute_cpp_abi_cutoff_pipeline(
 
     let bin_results: Vec<Result<BinOutcome, RunError>> = if bins.len() <= 1 {
         bins.iter()
-            .map(|spec| execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref))
+            .map(|spec| {
+                execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref, precompiled_ref)
+            })
             .collect()
     } else {
         std::thread::scope(|scope| {
@@ -1329,7 +1670,14 @@ pub fn execute_cpp_abi_cutoff_pipeline(
                 .iter()
                 .map(|spec| {
                     scope.spawn(move || {
-                        execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref)
+                        execute_one_bin(
+                            spec,
+                            out_ref,
+                            abi_ref,
+                            upstream_ref,
+                            pch_ref,
+                            precompiled_ref,
+                        )
                     })
                 })
                 .collect();
@@ -1342,6 +1690,10 @@ pub fn execute_cpp_abi_cutoff_pipeline(
                 .collect()
         })
     };
+
+    if !precompiled.is_empty() {
+        let _ = fs::remove_dir_all(canonical_out.join("_cold_obj"));
+    }
 
     for res in bin_results {
         match res? {

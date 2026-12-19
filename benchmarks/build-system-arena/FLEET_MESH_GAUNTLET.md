@@ -8,10 +8,11 @@
 
 | Transport | p50 (ms) | p95 (ms) | min (ms) | max (ms) | Throughput (MiB/s) | Peak RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Mantle Iroh QUIC (`mantle share` -> `mantle pull`) | 1140.91 | 1156.23 | 1136.39 | 1157.94 | 56.12 | 97.8 |
-| HTTP Binary Cache (raw) | 59.48 | 69.11 | 52.68 | 70.18 | 1076.60 | 28.4 |
+| Mantle Iroh QUIC (`mantle share` -> `mantle pull` one-shot) | 121.26 | 122.17 | 118.52 | 122.27 | 528.08 | 93.2 |
+| Mantle Iroh QUIC (`mantle pull --repeats` warm endpoint) | 112.05 | 118.40 | 111.51 | 119.10 | 571.47 | 117.4 |
+| HTTP Binary Cache (raw) | 51.13 | 61.62 | 47.79 | 62.78 | 1252.43 | 28.6 |
 
-- **Verified**: `BLAKE3=091cb02312a57502...`, `SHA-256=f18ce6158adc3b92...`
+- **Verified**: `BLAKE3=99b7ab6b7111b708...`, `SHA-256=8521242e5c34c427...`
 
 ## 2. Large-Closure Time-To-First-Byte (256 MiB Closure, 4 KiB Target at Offset 182,538,240)
 
@@ -19,11 +20,11 @@
 
 | Strategy | p50 TTFB (ms) | p95 (ms) | min (ms) | max (ms) | Wire Bytes | Peak RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Mantle Iroh QUIC Bao 16 KiB Range (warm persistent endpoint) | 0.80 | 1.72 | 0.74 | 1.82 | 5,128 | 29.9 |
-| Mantle Iroh QUIC Bao 16 KiB Range (cold one-shot CLI incl. endpoint bind) | 4.83 | 4.83 | 4.83 | 4.83 | 5,128 | 29.9 |
-| Full 256 MiB Closure Download + Verify + Unpack (HTTP raw baseline) | 186.61 | 188.22 | 173.30 | 188.40 | 268,435,456 | 29.1 |
+| Mantle Iroh QUIC Bao 16 KiB Range (warm persistent endpoint) | 1.02 | 1.02 | 0.96 | 1.02 | 5,128 | 31.4 |
+| Mantle Iroh QUIC Bao 16 KiB Range (cold one-shot CLI incl. endpoint bind) | 4.49 | 4.49 | 4.49 | 4.49 | 5,128 | 31.4 |
+| Full 256 MiB Closure Download + Verify + Unpack (HTTP raw baseline) | 215.07 | 226.05 | 168.04 | 227.27 | 268,435,456 | 29.3 |
 
-- **TTFB Speedup (warm)**: **233.26x** | **Cold Speedup**: **38.64x** (`endpoint_bind_ms=2.33`, `cold_fetch_ms=2.50`) | **Wire Reduction**: **52347.0x** | `target_sha256=973cb4d4e2c28777...` | `blake3=bc8e2fb72b07c8f7...`
+- **TTFB Speedup (warm)**: **210.85x** | **Cold Speedup**: **47.90x** (`endpoint_bind_ms=2.11`, `cold_fetch_ms=2.38`) | **Wire Reduction**: **52347.0x** | `target_sha256=973cb4d4e2c28777...` | `blake3=bc8e2fb72b07c8f7...`
 
 ## 3. Cross-Host Fleet Baseline & Mesh (`aspen3` <-> `aspen2`)
 
@@ -31,7 +32,7 @@
 
 | Metric | p50 (ms) | p95 (ms) | min (ms) | max (ms) | Throughput (MiB/s) |
 |---|---:|---:|---:|---:|---:|
-| Cross-Host SSH/TCP RTT | 24.55 | 25.43 | 21.44 | 25.53 | 0.00 |
-| Cross-Host 32 MiB Verified Stream | 545.71 | 756.47 | 504.40 | 779.89 | 58.64 |
-| Cross-Host Mantle Iroh QUIC Pull (32 MiB) | 1954.12 | 1959.37 | 1691.15 | 1959.96 | 16.38 |
+| Cross-Host SSH/TCP RTT | 20.16 | 21.79 | 18.87 | 21.97 | 0.00 |
+| Cross-Host 32 MiB Verified Stream | 503.85 | 596.76 | 448.18 | 607.09 | 63.51 |
+| Cross-Host Mantle Iroh QUIC Pull (32 MiB) | 573.65 | 621.35 | 506.62 | 626.65 | 55.78 |
 

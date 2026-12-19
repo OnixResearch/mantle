@@ -1962,6 +1962,12 @@ pub(crate) enum Command {
         action: DagAction,
     },
 
+    /// High-speed BLAKE3 (AVX-512 + Rayon + mmap + Bao + Merkle + Chunked CAS) benchmarks and utilities
+    Blake3 {
+        #[command(subcommand)]
+        action: Blake3Action,
+    },
+
     /// Generate dynamic shell completion scripts (`fish`, `zsh`, `bash`, `nu`)
     Completions {
         /// Target shell (`fish`, `zsh`, `bash`, `nu`)
@@ -2164,6 +2170,22 @@ pub(crate) enum DagAction {
         /// Output directory for artifacts, `.cas/polyglot/`, and `polyglot_interfaces.json`
         #[arg(long = "out-dir")]
         out_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum Blake3Action {
+    /// Run live benchmarks across all 7 BLAKE3 100x subsystems
+    Bench {
+        /// File payload size in MiB for the mmap+Rayon file hashing benchmark
+        #[arg(long = "size-mb", default_value_t = 128)]
+        size_mb: usize,
+        /// Number of repeats for the file hashing benchmark
+        #[arg(long, default_value_t = 3)]
+        repeats: usize,
+        /// Emit structured JSON report
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -5359,6 +5381,7 @@ fn enforce_portable_command_admission(
         | Command::Pull { .. }
         | Command::Elf { .. }
         | Command::Dag { .. }
+        | Command::Blake3 { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
         | Command::Query { .. }
@@ -5482,6 +5505,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Pull { .. } => "pull",
         Command::Elf { .. } => "elf",
         Command::Dag { .. } => "dag",
+        Command::Blake3 { .. } => "blake3",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
         Command::Query { .. } => "query",
@@ -5574,6 +5598,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Pull { .. }
         | Command::Elf { .. }
         | Command::Dag { .. }
+        | Command::Blake3 { .. }
         | Command::Completions { .. }
         | Command::InternalComplete { .. }
         | Command::Query { .. }
@@ -5715,6 +5740,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Pull { .. } => "pull",
         Command::Elf { .. } => "elf",
         Command::Dag { .. } => "dag",
+        Command::Blake3 { .. } => "blake3",
         Command::Completions { .. } => "completions",
         Command::InternalComplete { .. } => "_complete",
         Command::Query { .. } => "query",
@@ -6612,6 +6638,33 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
                         report.skipped_via_early_cutoff,
                         report.skipped_unchanged,
                         report.elapsed_ms,
+                    );
+                }
+                Ok(())
+            }
+        },
+        Command::Blake3 { action } => match action {
+            Blake3Action::Bench {
+                size_mb,
+                repeats,
+                json,
+            } => {
+                let report = crate::blake3_fast::run_all_blake3_benchmarks(*size_mb, *repeats)?;
+                if ctx.json || *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .map_err(|err| RunError::Internal(err.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "blake3 bench: file_hash={} MiB/s ({:.2}x), merkle_sync={:.1}x, merkle_dir={:.1}x, sha256_evict={:.2}x, chunk_cas={:.2}x",
+                        report["file_hash"]["mmap_rayon_mibs"].as_f64().unwrap_or(0.0).round(),
+                        report["file_hash"]["speedup_rayon_vs_serial"].as_f64().unwrap_or(0.0),
+                        report["merkle_sync"]["wire_reduction_ratio"].as_f64().unwrap_or(0.0),
+                        report["merkle_dir"]["speedup_inc_vs_cold"].as_f64().unwrap_or(0.0),
+                        report["sha256_bridge"]["blake3_vs_sha256_speedup"].as_f64().unwrap_or(0.0),
+                        report["chunk_cas"]["dedup_ratio"].as_f64().unwrap_or(0.0),
                     );
                 }
                 Ok(())
