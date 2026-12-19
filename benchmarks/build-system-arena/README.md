@@ -68,4 +68,19 @@ mantle try nix bazel_7 buck2 ninja gnumake -- \
     --repeats 3
 ```
 
-See [`RESULTS.md`](./RESULTS.md) for the latest recorded run on `aspen3`.
+See [`RESULTS.md`](./RESULTS.md), [`RESULTS-100.md`](./RESULTS-100.md), and [`CPP_ABI_RESULTS.md`](./CPP_ABI_RESULTS.md) for the base arena runs.
+
+## 3. Exhaustive Torture Gauntlet
+
+Adversarial multi-topology stress suites reporting `p50 / p95 / min / max / stddev`, Peak RSS (`MiB`), CPU time (`ms`), and verified runtime stdout across every scenario:
+
+1. **Heavy-Codegen 25-Crate Deep Serial Chain** (`rust_gauntlet.py --suite chain`, ~415 LOC/crate monomorphized Rust, 8 tools): cold `.rmeta` pipelining overlap, no-op, leaf edit, mid-chain private edit, root private edit, **public-API breaking cascade**, **git branch-switch ping-pong (`A -> B -> A`)**, and **daemon cold-restart recovery**. Results: [`RUST_CHAIN_GAUNTLET.md`](./RUST_CHAIN_GAUNTLET.md).
+2. **Massive-Scale 250-Crate 5-Binary Monorepo** (`rust_gauntlet.py --suite scale250`): cold, no-op, `touch`, root private edit (244 crates cut off), leaf binary edit, branch-switch ping-pong, `rdeps` query, and cached test re-run. Results: [`RUST_250_GAUNTLET.md`](./RUST_250_GAUNTLET.md).
+3. **Heavy C++20 STL-Template 20-Target `.so` ABI Gauntlet** (`cpp20_gauntlet.py`, `g++ -std=c++20 -O2` via native `mantle elf cpp-build`): cold, no-op, private `.cpp` edit + new `static` helper (`STT_FUNC` code size change), header comment-only edit, **breaking ABI edit**, and branch-switch ping-pong. Results: [`CPP20_GAUNTLET.md`](./CPP20_GAUNTLET.md).
+4. **Real-World Polyglot, `proc-macro`/`build.rs`, 1,197-Crate `OnixResearch/mantle` Monorepo & SLSA-4 Audit** (`realworld_gauntlet.py`): polyglot C `.so` → 6 Rust FFI crates → binary, `proc-macro` + `build.rs` graph lowering, `mantle ide cargo-graph` vs `cargo metadata --locked` on `OnixResearch/mantle`, bit-for-bit hermetic reproducibility, and Ed25519 `.note.mantle.provenance` verification + 1-byte tamper rejection. Results: [`REALWORLD_GAUNTLET.md`](./REALWORLD_GAUNTLET.md).
+
+```bash
+mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/rust_gauntlet.py --suite all --repeats 3
+mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/cpp20_gauntlet.py --repeats 3
+mantle try nix bazel_7 buck2 ninja gnumake -- python3 benchmarks/build-system-arena/realworld_gauntlet.py --repeats 5
+```

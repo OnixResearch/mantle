@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ use crate::rust_pipelining::{compute_c_header_digest, parse_makefile_depfile};
 
 /// Domain tag for per-target C/C++ ABI early-cutoff input keys.
 pub const CPP_ABI_INPUT_KEY_DOMAIN: &str = "mantle.cpp-abi-input-key.v1";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Specification of one C/C++ shared library (`lib<name>.so`) in the pipeline.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -48,6 +51,15 @@ pub struct CppBinSpec {
     pub include_dirs: Vec<PathBuf>,
     pub dep_libs: Vec<String>,
     pub cflags: Vec<String>,
+}
+
+/// Manifest describing a C/C++ shared-library and binary build DAG.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CppAbiManifest {
+    #[serde(default)]
+    pub libs: Vec<CppSharedLibSpec>,
+    #[serde(default)]
+    pub bins: Vec<CppBinSpec>,
 }
 
 /// Execution report for one run of [`execute_cpp_abi_cutoff_pipeline`].
@@ -90,10 +102,66 @@ fn raw_file_blake3(path: &Path) -> Result<String, RunError> {
     Ok(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
 }
 
+fn atomic_tmp_path(dst: &Path, tag: &str) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp_name = format!(".{fname}.{tag}-{}-{seq}", std::process::id());
+    match dst.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let tmp = atomic_tmp_path(path, "tmp");
     fs::write(&tmp, bytes).map_err(|err| internal(format!("write {}: {err}", tmp.display())))?;
-    fs::rename(&tmp, path).map_err(|err| internal(format!("rename {}: {err}", path.display())))
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(format!("rename {}: {err}", path.display())));
+    }
+    Ok(())
+}
+
+fn sanitize_cas_key(key: &str) -> String {
+    key.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn cas_entry_dir(out_dir: &Path, kind: &str, key: &str) -> PathBuf {
+    out_dir.join(".cas").join(kind).join(sanitize_cas_key(key))
+}
+
+fn cas_base_index_path(out_dir: &Path, kind: &str, base_key: &str) -> PathBuf {
+    out_dir
+        .join(".cas")
+        .join("index")
+        .join(kind)
+        .join(sanitize_cas_key(base_key))
+}
+
+fn link_or_copy_atomic(src: &Path, dst: &Path) -> Result<(), RunError> {
+    let tmp = atomic_tmp_path(dst, "cas-tmp");
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(src, &tmp).is_err() {
+        fs::copy(src, &tmp)
+            .map_err(|err| internal(format!("copy {} -> {}: {err}", src.display(), tmp.display())))?;
+    }
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(format!(
+            "rename {} -> {}: {err}",
+            tmp.display(),
+            dst.display()
+        )));
+    }
+    Ok(())
 }
 
 fn read_sidecar(path: &Path) -> Option<CppTargetSidecar> {
@@ -210,9 +278,15 @@ fn compiler_for_sources(sources: &[PathBuf]) -> String {
             .is_some_and(|ext| matches!(ext, "cpp" | "cc" | "cxx" | "C"))
     });
     if is_cpp {
-        std::env::var("CXX").unwrap_or_else(|_| "g++".to_owned())
+        std::env::var("CXX")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "g++".to_owned())
     } else {
-        std::env::var("CC").unwrap_or_else(|_| "gcc".to_owned())
+        std::env::var("CC")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "gcc".to_owned())
     }
 }
 
@@ -428,6 +502,113 @@ enum BinOutcome {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_restore_cpp_from_cas(
+    out_dir: &Path,
+    cas_kind: &str,
+    target_kind: &str,
+    name: &str,
+    artifact_file_name: &str,
+    out_path: &Path,
+    sidecar_path: &Path,
+    candidate_key: Option<&str>,
+    base_key: &str,
+    sources_digest: &str,
+    include_dirs: &[PathBuf],
+    cflags: &[String],
+    dep_abi_digests: &BTreeMap<&str, &str>,
+    require_abi_digest: bool,
+) -> Option<CppTargetSidecar> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Some(key) = candidate_key {
+        candidate_dirs.push(cas_entry_dir(out_dir, cas_kind, key));
+    }
+    let idx_path = cas_base_index_path(out_dir, cas_kind, base_key);
+    if let Ok(stored_key) = fs::read_to_string(&idx_path) {
+        let trimmed = stored_key.trim();
+        if !trimmed.is_empty() {
+            let dir = cas_entry_dir(out_dir, cas_kind, trimmed);
+            if !candidate_dirs.contains(&dir) {
+                candidate_dirs.push(dir);
+            }
+        }
+    }
+
+    for cas_dir in candidate_dirs {
+        let Some(cas_sidecar) = read_sidecar(&cas_dir.join("sidecar.json")) else {
+            continue;
+        };
+        if require_abi_digest && cas_sidecar.abi_digest.is_none() {
+            continue;
+        }
+        // Strictly re-hash all cached depfile headers so header edits NEVER serve stale CAS.
+        let Ok(recomputed_header_digest) = compute_c_header_digest(&cas_sidecar.depfile_headers)
+        else {
+            continue;
+        };
+        let recomputed_key = compute_target_input_key(
+            target_kind,
+            name,
+            sources_digest,
+            &recomputed_header_digest,
+            include_dirs,
+            cflags,
+            dep_abi_digests,
+        );
+        if recomputed_key != cas_sidecar.input_key {
+            continue;
+        }
+        let cas_artifact = cas_dir.join(artifact_file_name);
+        if !cas_artifact.is_file() {
+            continue;
+        }
+        if raw_file_blake3(&cas_artifact).ok().as_deref()
+            != Some(cas_sidecar.output_raw_blake3.as_str())
+        {
+            continue;
+        }
+        if link_or_copy_atomic(&cas_artifact, out_path).is_err() {
+            continue;
+        }
+        if let Ok(json) = serde_json::to_vec(&cas_sidecar)
+            && write_atomic(sidecar_path, &json).is_ok()
+        {
+            return Some(cas_sidecar);
+        }
+    }
+    None
+}
+
+fn populate_cpp_cas(
+    out_dir: &Path,
+    cas_kind: &str,
+    artifact_file_name: &str,
+    out_path: &Path,
+    sidecar: &CppTargetSidecar,
+    base_key: &str,
+) {
+    let cas_dir = cas_entry_dir(out_dir, cas_kind, &sidecar.input_key);
+    let cas_sidecar_path = cas_dir.join("sidecar.json");
+    let already_present = read_sidecar(&cas_sidecar_path).is_some_and(|existing| {
+        existing.input_key == sidecar.input_key
+            && existing.output_raw_blake3 == sidecar.output_raw_blake3
+    });
+    if !already_present && fs::create_dir_all(&cas_dir).is_ok() {
+        let cas_artifact = cas_dir.join(artifact_file_name);
+        if link_or_copy_atomic(out_path, &cas_artifact).is_ok()
+            && let Ok(json) = serde_json::to_vec(sidecar)
+        {
+            let _ = write_atomic(&cas_sidecar_path, &json);
+        }
+    }
+    let idx_path = cas_base_index_path(out_dir, cas_kind, base_key);
+    if let Some(parent) = idx_path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let _ = write_atomic(&idx_path, sidecar.input_key.as_bytes());
+    }
+}
+
 fn execute_one_shared_lib(
     spec: &CppSharedLibSpec,
     out_dir: &Path,
@@ -436,6 +617,7 @@ fn execute_one_shared_lib(
     upstream_recompiled: &BTreeSet<String>,
 ) -> Result<LibOutcome, RunError> {
     let name = spec.name.as_str();
+    let artifact_name = format!("lib{name}.so");
     let out_path = shared_lib_path(out_dir, name);
     let sidecar_path = shared_lib_sidecar_path(out_dir, name);
 
@@ -453,15 +635,20 @@ fn execute_one_shared_lib(
         .dep_libs
         .iter()
         .any(|d| upstream_recompiled.contains(d));
+    let base_key = compute_target_input_key(
+        "shared_lib",
+        name,
+        &sources_digest,
+        "",
+        &spec.include_dirs,
+        &spec.cflags,
+        &dep_abi_digests,
+    );
 
-    if let Some(sidecar) = read_sidecar(&sidecar_path)
-        && let Some(prev_sidecar_abi) = sidecar.abi_digest.as_ref()
-        && prev_abi_digests.get(name) == Some(prev_sidecar_abi)
-        && out_path.is_file()
-        && raw_file_blake3(&out_path).is_ok_and(|h| h == sidecar.output_raw_blake3)
-        && let Ok(header_digest) = compute_c_header_digest(&sidecar.depfile_headers)
-    {
-        let key = compute_target_input_key(
+    let existing_sidecar = read_sidecar(&sidecar_path);
+    let candidate_key = existing_sidecar.as_ref().and_then(|sidecar| {
+        let header_digest = compute_c_header_digest(&sidecar.depfile_headers).ok()?;
+        Some(compute_target_input_key(
             "shared_lib",
             name,
             &sources_digest,
@@ -469,18 +656,50 @@ fn execute_one_shared_lib(
             &spec.include_dirs,
             &spec.cflags,
             &dep_abi_digests,
-        );
-        if key == sidecar.input_key {
-            return Ok(LibOutcome::Reused {
-                name: spec.name.clone(),
-                abi_digest: prev_sidecar_abi.clone(),
-                upstream_touched,
-            });
-        }
+        ))
+    });
+
+    if let Some(sidecar) = existing_sidecar.as_ref()
+        && let Some(prev_sidecar_abi) = sidecar.abi_digest.as_ref()
+        && prev_abi_digests.get(name) == Some(prev_sidecar_abi)
+        && out_path.is_file()
+        && raw_file_blake3(&out_path).is_ok_and(|h| h == sidecar.output_raw_blake3)
+        && candidate_key.as_deref() == Some(sidecar.input_key.as_str())
+    {
+        return Ok(LibOutcome::Reused {
+            name: spec.name.clone(),
+            abi_digest: prev_sidecar_abi.clone(),
+            upstream_touched,
+        });
+    }
+
+    if let Some(restored) = try_restore_cpp_from_cas(
+        out_dir,
+        "lib",
+        "shared_lib",
+        name,
+        &artifact_name,
+        &out_path,
+        &sidecar_path,
+        candidate_key.as_deref(),
+        &base_key,
+        &sources_digest,
+        &spec.include_dirs,
+        &spec.cflags,
+        &dep_abi_digests,
+        true,
+    ) && let Some(restored_abi) = restored.abi_digest
+    {
+        return Ok(LibOutcome::Reused {
+            name: spec.name.clone(),
+            abi_digest: restored_abi,
+            upstream_touched,
+        });
     }
 
     let compiler = compiler_for_sources(&spec.sources);
-    let depfile_headers = compile_and_collect_depfile_headers(
+    let out_tmp = atomic_tmp_path(&out_path, "build");
+    let depfile_headers = match compile_and_collect_depfile_headers(
         &compiler,
         name,
         true,
@@ -489,8 +708,22 @@ fn execute_one_shared_lib(
         &spec.dep_libs,
         &spec.cflags,
         out_dir,
-        &out_path,
-    )?;
+        &out_tmp,
+    ) {
+        Ok(headers) => headers,
+        Err(err) => {
+            let _ = fs::remove_file(&out_tmp);
+            return Err(err);
+        }
+    };
+    fs::rename(&out_tmp, &out_path).map_err(|err| {
+        let _ = fs::remove_file(&out_tmp);
+        internal(format!(
+            "rename {} -> {}: {err}",
+            out_tmp.display(),
+            out_path.display()
+        ))
+    })?;
 
     let header_digest = compute_c_header_digest(&depfile_headers)?;
     let input_key = compute_target_input_key(
@@ -512,6 +745,7 @@ fn execute_one_shared_lib(
     let json = serde_json::to_vec(&sidecar)
         .map_err(|err| internal(format!("encode sidecar for `{name}`: {err}")))?;
     write_atomic(&sidecar_path, &json)?;
+    populate_cpp_cas(out_dir, "lib", &artifact_name, &out_path, &sidecar, &base_key);
 
     Ok(LibOutcome::Compiled {
         name: spec.name.clone(),
@@ -543,13 +777,20 @@ fn execute_one_bin(
         .dep_libs
         .iter()
         .any(|d| upstream_recompiled.contains(d));
+    let base_key = compute_target_input_key(
+        "bin",
+        name,
+        &sources_digest,
+        "",
+        &spec.include_dirs,
+        &spec.cflags,
+        &dep_abi_digests,
+    );
 
-    if let Some(sidecar) = read_sidecar(&sidecar_path)
-        && out_path.is_file()
-        && raw_file_blake3(&out_path).is_ok_and(|h| h == sidecar.output_raw_blake3)
-        && let Ok(header_digest) = compute_c_header_digest(&sidecar.depfile_headers)
-    {
-        let key = compute_target_input_key(
+    let existing_sidecar = read_sidecar(&sidecar_path);
+    let candidate_key = existing_sidecar.as_ref().and_then(|sidecar| {
+        let header_digest = compute_c_header_digest(&sidecar.depfile_headers).ok()?;
+        Some(compute_target_input_key(
             "bin",
             name,
             &sources_digest,
@@ -557,18 +798,49 @@ fn execute_one_bin(
             &spec.include_dirs,
             &spec.cflags,
             &dep_abi_digests,
-        );
-        if key == sidecar.input_key {
-            return Ok(BinOutcome::Reused {
-                name: spec.name.clone(),
-                output_path: out_path,
-                upstream_touched,
-            });
-        }
+        ))
+    });
+
+    if let Some(sidecar) = existing_sidecar.as_ref()
+        && out_path.is_file()
+        && raw_file_blake3(&out_path).is_ok_and(|h| h == sidecar.output_raw_blake3)
+        && candidate_key.as_deref() == Some(sidecar.input_key.as_str())
+    {
+        return Ok(BinOutcome::Reused {
+            name: spec.name.clone(),
+            output_path: out_path,
+            upstream_touched,
+        });
+    }
+
+    if try_restore_cpp_from_cas(
+        out_dir,
+        "bin",
+        "bin",
+        name,
+        name,
+        &out_path,
+        &sidecar_path,
+        candidate_key.as_deref(),
+        &base_key,
+        &sources_digest,
+        &spec.include_dirs,
+        &spec.cflags,
+        &dep_abi_digests,
+        false,
+    )
+    .is_some()
+    {
+        return Ok(BinOutcome::Reused {
+            name: spec.name.clone(),
+            output_path: out_path,
+            upstream_touched,
+        });
     }
 
     let compiler = compiler_for_sources(&spec.sources);
-    let depfile_headers = compile_and_collect_depfile_headers(
+    let out_tmp = atomic_tmp_path(&out_path, "build");
+    let depfile_headers = match compile_and_collect_depfile_headers(
         &compiler,
         name,
         false,
@@ -577,8 +849,22 @@ fn execute_one_bin(
         &spec.dep_libs,
         &spec.cflags,
         out_dir,
-        &out_path,
-    )?;
+        &out_tmp,
+    ) {
+        Ok(headers) => headers,
+        Err(err) => {
+            let _ = fs::remove_file(&out_tmp);
+            return Err(err);
+        }
+    };
+    fs::rename(&out_tmp, &out_path).map_err(|err| {
+        let _ = fs::remove_file(&out_tmp);
+        internal(format!(
+            "rename {} -> {}: {err}",
+            out_tmp.display(),
+            out_path.display()
+        ))
+    })?;
 
     let header_digest = compute_c_header_digest(&depfile_headers)?;
     let input_key = compute_target_input_key(
@@ -599,6 +885,7 @@ fn execute_one_bin(
     let json = serde_json::to_vec(&sidecar)
         .map_err(|err| internal(format!("encode sidecar for `{name}`: {err}")))?;
     write_atomic(&sidecar_path, &json)?;
+    populate_cpp_cas(out_dir, "bin", name, &out_path, &sidecar, &base_key);
 
     Ok(BinOutcome::Linked {
         name: spec.name.clone(),
@@ -760,6 +1047,40 @@ pub fn execute_cpp_abi_cutoff_pipeline(
         binary_outputs,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Loads a [`CppAbiManifest`] JSON file and executes it with persistent
+/// `<out_dir>/abi_digests.json` state so repeated CLI invocations achieve full
+/// incremental early cutoff and local `.cas/` hits across runs.
+pub fn execute_cpp_abi_manifest_file(
+    manifest_path: &Path,
+    out_dir: &Path,
+) -> Result<CppAbiPipelineReport, RunError> {
+    let raw = fs::read(manifest_path).map_err(|err| {
+        internal(format!(
+            "read C/C++ ABI manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: CppAbiManifest = serde_json::from_slice(&raw).map_err(|err| {
+        internal(format!(
+            "parse C/C++ ABI manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    fs::create_dir_all(out_dir)
+        .map_err(|err| internal(format!("create {}: {err}", out_dir.display())))?;
+    let digests_path = out_dir.join("abi_digests.json");
+    let prev_abi_digests: BTreeMap<String, String> = fs::read(&digests_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let report =
+        execute_cpp_abi_cutoff_pipeline(&manifest.libs, &manifest.bins, out_dir, &prev_abi_digests)?;
+    let encoded = serde_json::to_vec_pretty(&report.abi_digests)
+        .map_err(|err| internal(format!("encode {}: {err}", digests_path.display())))?;
+    write_atomic(&digests_path, &encoded)?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -979,5 +1300,207 @@ int core_extra(void) { return 7; }
         let err = execute_cpp_abi_cutoff_pipeline(&cycle_libs, &[], tmp.path(), &BTreeMap::new())
             .expect_err("cycle must fail");
         assert!(err.to_string().contains("cycle"));
+    }
+
+    #[test]
+    fn cpp_abi_pipeline_gxx_cpp20_early_cutoff_and_branch_ping_pong() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = tmp.path().join("src");
+        let inc_dir = tmp.path().join("include");
+        let out_dir = tmp.path().join("out");
+        let manifest_path = tmp.path().join("cpp_manifest.json");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&inc_dir).expect("mkdir include");
+
+        fs::write(
+            inc_dir.join("core.hpp"),
+            "#pragma once\nextern \"C\" int core_compute(int seed);\n",
+        )
+        .expect("write core.hpp");
+        fs::write(
+            inc_dir.join("mid1.hpp"),
+            "#pragma once\nextern \"C\" int mid1_compute(int seed);\n",
+        )
+        .expect("write mid1.hpp");
+        fs::write(
+            inc_dir.join("mid2.hpp"),
+            "#pragma once\nextern \"C\" int mid2_compute(int seed);\n",
+        )
+        .expect("write mid2.hpp");
+
+        let core_cpp = src_dir.join("core.cpp");
+        let mid1_cpp = src_dir.join("mid1.cpp");
+        let mid2_cpp = src_dir.join("mid2.cpp");
+        let app_cpp = src_dir.join("app.cpp");
+
+        let core_branch_a = r#"#include "core.hpp"
+#include <string>
+#include <vector>
+
+extern "C" int core_compute(int seed) {
+    std::vector<int> vals = {seed, seed + 1, seed + 2};
+    std::string tag = "branch_a";
+    int sum = static_cast<int>(tag.size());
+    for (int v : vals) {
+        sum += v;
+    }
+    return sum;
+}
+"#;
+
+        let core_private_edit = r#"#include "core.hpp"
+#include <string>
+#include <vector>
+
+static __attribute__((noinline)) int internal_bonus(const std::vector<int>& vals, const std::string& label) {
+    int acc = static_cast<int>(label.size()) * 10;
+    for (int v : vals) {
+        acc += v * 2;
+    }
+    return acc;
+}
+
+extern "C" int core_compute(int seed) {
+    std::vector<int> vals = {seed, seed + 1, seed + 2, seed + 3};
+    std::string label = "private_v2";
+    return internal_bonus(vals, label);
+}
+"#;
+
+        let core_branch_b_abi_break = r#"#include "core.hpp"
+#include <string>
+#include <vector>
+
+extern "C" int core_compute(int seed) {
+    std::vector<int> vals = {seed, 100};
+    std::string tag = "branch_b_abi";
+    return vals[0] + vals[1] + static_cast<int>(tag.size());
+}
+
+extern "C" int core_new_exported_symbol(void) {
+    return 777;
+}
+"#;
+
+        fs::write(&core_cpp, core_branch_a).expect("write core.cpp");
+        fs::write(
+            &mid1_cpp,
+            r#"#include "core.hpp"
+#include "mid1.hpp"
+#include <vector>
+extern "C" int mid1_compute(int seed) {
+    std::vector<int> xs = {core_compute(seed), 1};
+    return xs[0] + xs[1];
+}
+"#,
+        )
+        .expect("write mid1.cpp");
+        fs::write(
+            &mid2_cpp,
+            r#"#include "core.hpp"
+#include "mid2.hpp"
+#include <string>
+extern "C" int mid2_compute(int seed) {
+    std::string s = "m2";
+    return core_compute(seed) + static_cast<int>(s.size());
+}
+"#,
+        )
+        .expect("write mid2.cpp");
+        fs::write(
+            &app_cpp,
+            r#"#include "mid1.hpp"
+#include "mid2.hpp"
+#include <iostream>
+#include <string>
+int main() {
+    std::string prefix = "cpp20=";
+    std::cout << prefix << mid1_compute(10) << ":" << mid2_compute(10) << "\n";
+    return 0;
+}
+"#,
+        )
+        .expect("write app.cpp");
+
+        let flags = vec!["-std=c++20".to_owned(), "-O2".to_owned()];
+        let manifest = CppAbiManifest {
+            libs: vec![
+                CppSharedLibSpec {
+                    name: "core".to_owned(),
+                    sources: vec![core_cpp.clone()],
+                    include_dirs: vec![inc_dir.clone()],
+                    dep_libs: vec![],
+                    cflags: flags.clone(),
+                },
+                CppSharedLibSpec {
+                    name: "mid1".to_owned(),
+                    sources: vec![mid1_cpp],
+                    include_dirs: vec![inc_dir.clone()],
+                    dep_libs: vec!["core".to_owned()],
+                    cflags: flags.clone(),
+                },
+                CppSharedLibSpec {
+                    name: "mid2".to_owned(),
+                    sources: vec![mid2_cpp],
+                    include_dirs: vec![inc_dir.clone()],
+                    dep_libs: vec!["core".to_owned()],
+                    cflags: flags.clone(),
+                },
+            ],
+            bins: vec![CppBinSpec {
+                name: "app_bin".to_owned(),
+                sources: vec![app_cpp],
+                include_dirs: vec![inc_dir],
+                dep_libs: vec!["mid1".to_owned(), "mid2".to_owned()],
+                cflags: flags,
+            }],
+        };
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        // 1) Branch A cold build via execute_cpp_abi_manifest_file.
+        let branch_a =
+            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("cold C++20 build");
+        assert_eq!(branch_a.compiled_libs, 3, "{branch_a:?}");
+        assert_eq!(branch_a.linked_bins, 1, "{branch_a:?}");
+        assert!(out_dir.join("abi_digests.json").is_file());
+        let app_bin = branch_a.binary_outputs["app_bin"].clone();
+        // core_compute(10) = 8 + (10+11+12) = 41 -> mid1 = 42, mid2 = 43
+        assert_eq!(run_binary_stdout(&app_bin), "cpp20=42:43");
+
+        // 2) Private .cpp edit + new internal static helper (changes code size, keeps ELF ABI).
+        fs::write(&core_cpp, core_private_edit).expect("write private edit");
+        let priv_edit = execute_cpp_abi_manifest_file(&manifest_path, &out_dir)
+            .expect("private C++20 edit build");
+        assert_eq!(priv_edit.compiled_libs, 1, "{priv_edit:?}");
+        assert_eq!(priv_edit.linked_bins, 0, "{priv_edit:?}");
+        assert!(
+            priv_edit.skipped_downstream_via_abi_cutoff >= 2,
+            "{priv_edit:?}"
+        );
+        assert_eq!(priv_edit.abi_digests["core"], branch_a.abi_digests["core"]);
+        // internal_bonus({10,11,12,13}, "private_v2") = 10*10 + 2*(46) = 192 -> mid1 = 193, mid2 = 194
+        assert_eq!(run_binary_stdout(&app_bin), "cpp20=193:194");
+
+        // 3) Breaking ABI edit (new exported extern "C" symbol) -> downstream rebuilds cleanly.
+        fs::write(&core_cpp, core_branch_b_abi_break).expect("write ABI break");
+        let branch_b = execute_cpp_abi_manifest_file(&manifest_path, &out_dir)
+            .expect("ABI-breaking C++20 build");
+        assert_ne!(branch_b.abi_digests["core"], branch_a.abi_digests["core"]);
+        assert_eq!(branch_b.compiled_libs, 3, "{branch_b:?}");
+        // core_compute(10) = 10 + 100 + 12 = 122 -> mid1 = 123, mid2 = 124
+        assert_eq!(run_binary_stdout(&app_bin), "cpp20=123:124");
+
+        // 4) Switch back to Branch A: 0 compiles, 0 links via .cas/!
+        fs::write(&core_cpp, core_branch_a).expect("restore branch A");
+        let back_to_a = execute_cpp_abi_manifest_file(&manifest_path, &out_dir)
+            .expect("CAS restore branch A");
+        assert_eq!(back_to_a.compiled_libs, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.linked_bins, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.abi_digests, branch_a.abi_digests);
+        assert_eq!(run_binary_stdout(&app_bin), "cpp20=42:43");
     }
 }

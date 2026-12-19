@@ -2295,6 +2295,16 @@ pub(crate) enum ElfAction {
         old_elf: PathBuf,
         new_elf: PathBuf,
     },
+    /// Build a C/C++ shared-library + binary manifest with ELF `.dynsym` ABI early cutoff & local CAS
+    #[command(name = "cpp-build")]
+    CppBuild {
+        /// Path to JSON manifest (`{ "libs": [...], "bins": [...] }`)
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Output directory for `.so` libraries, executables, `.cas/`, and `abi_digests.json`
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -7142,6 +7152,26 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
                     diff.added_symbols.len(),
                     diff.removed_symbols.len(),
                     diff.changed_symbols.len(),
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::CppBuild { manifest, out_dir } => {
+            let report = crate::cpp_abi_pipeline::execute_cpp_abi_manifest_file(manifest, out_dir)?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "compiled_libs={} linked_bins={} skipped_abi_cutoff={} skipped_unchanged={} elapsed_ms={}",
+                    report.compiled_libs,
+                    report.linked_bins,
+                    report.skipped_downstream_via_abi_cutoff,
+                    report.skipped_unchanged,
+                    report.elapsed_ms,
                 );
             }
             return Ok(());

@@ -27,7 +27,7 @@
 //! compile sees the SVH of the `.rlib` it links against; the planner keeps
 //! `B:link` ordered after `A:link` for that reason.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -497,11 +497,47 @@ fn read_sidecar(path: &Path) -> Option<RmetaSidecar> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
+fn atomic_tmp_path(dst: &Path, tag: &str) -> PathBuf {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp_name = format!(".{fname}.{tag}-{}-{seq}", std::process::id());
+    match dst.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
+    let tmp = atomic_tmp_path(path, "tmp");
     fs::write(&tmp, bytes).map_err(|e| internal(format!("write {}: {e}", tmp.display())))?;
-    fs::rename(&tmp, path).map_err(|e| internal(format!("rename {}: {e}", path.display())))
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(format!("rename {}: {e}", path.display())));
+    }
+    Ok(())
+}
+
+fn sanitize_cas_key(key: &str) -> String {
+    key.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn cas_entry_dir(out_dir: &Path, kind: &str, key: &str) -> PathBuf {
+    out_dir.join(".cas").join(kind).join(sanitize_cas_key(key))
+}
+
+fn link_or_copy_atomic(src: &Path, dst: &Path) -> Result<(), RunError> {
+    let tmp = atomic_tmp_path(dst, "cas-tmp");
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(src, &tmp).is_err() {
+        fs::copy(src, &tmp).map_err(|e| internal(format!("copy {} -> {}: {e}", src.display(), tmp.display())))?;
+    }
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(format!("rename {} -> {}: {e}", tmp.display(), dst.display())));
+    }
+    Ok(())
 }
 
 fn compute_input_key(spec: &PipelinedCrateSpec, sources: &SourceSet, dep_hashes: &BTreeMap<&str, &str>) -> String {
@@ -977,6 +1013,197 @@ enum FullActionId {
     Bin(usize),
 }
 
+/// Priority-queue wrapper for [`FullActionId`] so `.rmeta` wavefronts always
+/// preempt slower LLVM `.rlib` codegen and final binary links, ordered by
+/// descending critical-path depth within each tier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScheduledAction {
+    priority_tier: u8,
+    critical_path_depth: usize,
+    action: FullActionId,
+}
+
+impl ScheduledAction {
+    fn new(action: FullActionId, critical_path_depth: &[usize]) -> Self {
+        let (priority_tier, depth) = match action {
+            FullActionId::Rmeta(i) => (2, critical_path_depth[i]),
+            FullActionId::Rlib(i) => (1, critical_path_depth[i]),
+            FullActionId::Bin(i) => (0, critical_path_depth[i]),
+        };
+        Self {
+            priority_tier,
+            critical_path_depth: depth,
+            action,
+        }
+    }
+}
+
+impl Ord for ScheduledAction {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority_tier
+            .cmp(&other.priority_tier)
+            .then_with(|| self.critical_path_depth.cmp(&other.critical_path_depth))
+            .then_with(|| other.action.cmp(&self.action))
+    }
+}
+
+impl PartialOrd for ScheduledAction {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn try_restore_rmeta_from_cas(
+    out_dir: &Path,
+    name: &str,
+    key: &str,
+    rmeta_out: &Path,
+    stub_out: &Path,
+    side: &Path,
+) -> Option<RmetaSidecar> {
+    let cas_dir = cas_entry_dir(out_dir, "rmeta", key);
+    let cas_sidecar = read_sidecar(&cas_dir.join("sidecar.json"))?;
+    if cas_sidecar.input_key != key {
+        return None;
+    }
+    let cas_rmeta = cas_dir.join(format!("lib{name}.rmeta"));
+    let cas_stub = cas_dir.join(format!("lib{name}.rlib.stub"));
+    if !cas_rmeta.is_file() || !cas_stub.is_file() {
+        return None;
+    }
+    if raw_hash(&cas_rmeta).ok().as_deref() != Some(cas_sidecar.rmeta_raw_blake3.as_str()) {
+        return None;
+    }
+    link_or_copy_atomic(&cas_rmeta, rmeta_out).ok()?;
+    link_or_copy_atomic(&cas_stub, stub_out).ok()?;
+    let json = serde_json::to_vec(&cas_sidecar).ok()?;
+    write_atomic(side, &json).ok()?;
+    Some(cas_sidecar)
+}
+
+fn populate_rmeta_cas(
+    out_dir: &Path,
+    name: &str,
+    rmeta_out: &Path,
+    stub_out: &Path,
+    sidecar: &RmetaSidecar,
+) {
+    let cas_dir = cas_entry_dir(out_dir, "rmeta", &sidecar.input_key);
+    let cas_sidecar_path = cas_dir.join("sidecar.json");
+    if read_sidecar(&cas_sidecar_path).is_some_and(|existing| {
+        existing.input_key == sidecar.input_key
+            && existing.rmeta_raw_blake3 == sidecar.rmeta_raw_blake3
+    }) {
+        return;
+    }
+    if fs::create_dir_all(&cas_dir).is_err() {
+        return;
+    }
+    let cas_rmeta = cas_dir.join(format!("lib{name}.rmeta"));
+    let cas_stub = cas_dir.join(format!("lib{name}.rlib.stub"));
+    if link_or_copy_atomic(rmeta_out, &cas_rmeta).is_err() {
+        return;
+    }
+    if link_or_copy_atomic(stub_out, &cas_stub).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_vec(sidecar) {
+        let _ = write_atomic(&cas_sidecar_path, &json);
+    }
+}
+
+fn try_restore_rlib_from_cas(
+    out_dir: &Path,
+    name: &str,
+    key: &str,
+    rlib_out: &Path,
+    side: &Path,
+) -> Option<RlibSidecar> {
+    let cas_dir = cas_entry_dir(out_dir, "rlib", key);
+    let cas_sidecar = read_rlib_sidecar(&cas_dir.join("sidecar.json"))?;
+    if cas_sidecar.input_key != key {
+        return None;
+    }
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if !cas_rlib.is_file() {
+        return None;
+    }
+    if raw_hash(&cas_rlib).ok().as_deref() != Some(cas_sidecar.rlib_raw_blake3.as_str()) {
+        return None;
+    }
+    link_or_copy_atomic(&cas_rlib, rlib_out).ok()?;
+    let json = serde_json::to_vec(&cas_sidecar).ok()?;
+    write_atomic(side, &json).ok()?;
+    Some(cas_sidecar)
+}
+
+fn populate_rlib_cas(out_dir: &Path, name: &str, rlib_out: &Path, sidecar: &RlibSidecar) {
+    let cas_dir = cas_entry_dir(out_dir, "rlib", &sidecar.input_key);
+    let cas_sidecar_path = cas_dir.join("sidecar.json");
+    if read_rlib_sidecar(&cas_sidecar_path).is_some_and(|existing| {
+        existing.input_key == sidecar.input_key
+            && existing.rlib_raw_blake3 == sidecar.rlib_raw_blake3
+    }) {
+        return;
+    }
+    if fs::create_dir_all(&cas_dir).is_err() {
+        return;
+    }
+    let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
+    if link_or_copy_atomic(rlib_out, &cas_rlib).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_vec(sidecar) {
+        let _ = write_atomic(&cas_sidecar_path, &json);
+    }
+}
+
+fn try_restore_bin_from_cas(
+    out_dir: &Path,
+    name: &str,
+    key: &str,
+    bin_out: &Path,
+    side: &Path,
+) -> Option<BinSidecar> {
+    let cas_dir = cas_entry_dir(out_dir, "bin", key);
+    let cas_sidecar = read_bin_sidecar(&cas_dir.join("sidecar.json"))?;
+    if cas_sidecar.input_key != key {
+        return None;
+    }
+    let cas_bin = cas_dir.join(name);
+    if !cas_bin.is_file() {
+        return None;
+    }
+    if raw_hash(&cas_bin).ok().as_deref() != Some(cas_sidecar.bin_raw_blake3.as_str()) {
+        return None;
+    }
+    link_or_copy_atomic(&cas_bin, bin_out).ok()?;
+    let json = serde_json::to_vec(&cas_sidecar).ok()?;
+    write_atomic(side, &json).ok()?;
+    Some(cas_sidecar)
+}
+
+fn populate_bin_cas(out_dir: &Path, name: &str, bin_out: &Path, sidecar: &BinSidecar) {
+    let cas_dir = cas_entry_dir(out_dir, "bin", &sidecar.input_key);
+    let cas_sidecar_path = cas_dir.join("sidecar.json");
+    if read_bin_sidecar(&cas_sidecar_path).is_some_and(|existing| {
+        existing.input_key == sidecar.input_key
+            && existing.bin_raw_blake3 == sidecar.bin_raw_blake3
+    }) {
+        return;
+    }
+    if fs::create_dir_all(&cas_dir).is_err() {
+        return;
+    }
+    let cas_bin = cas_dir.join(name);
+    if link_or_copy_atomic(bin_out, &cas_bin).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_vec(sidecar) {
+        let _ = write_atomic(&cas_sidecar_path, &json);
+    }
+}
+
 enum FullActionOutcome {
     Rmeta {
         name: String,
@@ -1024,6 +1251,7 @@ fn collect_transitive_lib_deps(
 
 fn execute_full_rmeta_action(
     spec: &PipelinedCrateSpec,
+    out_dir: &Path,
     rmeta_dir: &Path,
     prev_rmeta_hashes: &BTreeMap<String, String>,
     dep_rmeta_raw_hashes: &BTreeMap<String, String>,
@@ -1058,6 +1286,25 @@ fn execute_full_rmeta_action(
             interface: sidecar.rmeta_interface_blake3.clone(),
             rmeta_raw_blake3: sidecar.rmeta_raw_blake3.clone(),
             svh_changed: false,
+            compiled: false,
+            upstream_touched,
+        });
+    }
+
+    let old_rmeta_raw = if rmeta_out.is_file() {
+        raw_hash(&rmeta_out).ok()
+    } else {
+        None
+    };
+    if let Some(restored) =
+        try_restore_rmeta_from_cas(out_dir, name, &key, &rmeta_out, &stub_out, &side)
+    {
+        let svh_changed = old_rmeta_raw.as_deref() != Some(restored.rmeta_raw_blake3.as_str());
+        return Ok(FullActionOutcome::Rmeta {
+            name: spec.crate_name.clone(),
+            interface: restored.rmeta_interface_blake3,
+            rmeta_raw_blake3: restored.rmeta_raw_blake3,
+            svh_changed,
             compiled: false,
             upstream_touched,
         });
@@ -1115,6 +1362,7 @@ fn execute_full_rmeta_action(
     };
     let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode sidecar: {e}")))?;
     write_atomic(&side, &json)?;
+    populate_rmeta_cas(out_dir, name, &rmeta_out, &stub_out, &sidecar);
 
     Ok(FullActionOutcome::Rmeta {
         name: spec.crate_name.clone(),
@@ -1128,6 +1376,7 @@ fn execute_full_rmeta_action(
 
 fn execute_full_rlib_action(
     spec: &PipelinedCrateSpec,
+    out_dir: &Path,
     rmeta_dir: &Path,
     rlib_dir: &Path,
     prev_rmeta_hashes: &BTreeMap<String, String>,
@@ -1155,6 +1404,15 @@ fn execute_full_rlib_action(
         return Ok(FullActionOutcome::Rlib {
             name: spec.crate_name.clone(),
             rlib_raw_blake3: sidecar.rlib_raw_blake3,
+            compiled: false,
+            upstream_touched,
+        });
+    }
+
+    if let Some(restored) = try_restore_rlib_from_cas(out_dir, name, &key, &rlib_out, &side) {
+        return Ok(FullActionOutcome::Rlib {
+            name: spec.crate_name.clone(),
+            rlib_raw_blake3: restored.rlib_raw_blake3,
             compiled: false,
             upstream_touched,
         });
@@ -1199,6 +1457,7 @@ fn execute_full_rlib_action(
     };
     let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode rlib sidecar: {e}")))?;
     write_atomic(&side, &json)?;
+    populate_rlib_cas(out_dir, name, &rlib_out, &sidecar);
 
     Ok(FullActionOutcome::Rlib {
         name: spec.crate_name.clone(),
@@ -1238,6 +1497,14 @@ fn execute_full_bin_action(
         });
     }
 
+    if try_restore_bin_from_cas(out_dir, name, &key, &bin_out, &side).is_some() {
+        return Ok(FullActionOutcome::Bin {
+            name: spec.crate_name.clone(),
+            bin_path: bin_out,
+            linked: false,
+        });
+    }
+
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let bin_new = out_dir.join(format!("tmp-{}-{seq}-{name}", std::process::id()));
     let argv = base_argv(spec, rlib_dir, &format!("--emit=link={}", bin_new.display()), true);
@@ -1264,6 +1531,7 @@ fn execute_full_bin_action(
     };
     let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode bin sidecar: {e}")))?;
     write_atomic(&side, &json)?;
+    populate_bin_cas(out_dir, name, &bin_out, &sidecar);
 
     Ok(FullActionOutcome::Bin {
         name: spec.crate_name.clone(),
@@ -1289,7 +1557,7 @@ pub fn execute_full_pipelined_rust_build(
     prev_rmeta_hashes: &BTreeMap<String, String>,
 ) -> Result<FullPipelinedBuildReport, RunError> {
     let started = Instant::now();
-    let _order = topo_order(crates)?;
+    let order = topo_order(crates)?;
     let rmeta_dir = out_dir.join("rmeta");
     let rlib_dir = out_dir.join("rlib");
     fs::create_dir_all(&rmeta_dir).map_err(|e| internal(format!("create {}: {e}", rmeta_dir.display())))?;
@@ -1314,6 +1582,24 @@ pub fn execute_full_pipelined_rust_build(
         .enumerate()
         .map(|(i, c)| (c.crate_name.as_str(), i))
         .collect();
+
+    // Compute critical_path_depth[i] = longest path (in crate edges) from crate i to a sink.
+    let mut crate_dependents: Vec<Vec<usize>> = vec![Vec::new(); crates.len()];
+    for (i, spec) in crates.iter().enumerate() {
+        for dep in &spec.deps {
+            if let Some(&dep_idx) = index_by_name.get(dep.as_str()) {
+                crate_dependents[dep_idx].push(i);
+            }
+        }
+    }
+    let mut critical_path_depth = vec![0usize; crates.len()];
+    for &i in order.iter().rev() {
+        critical_path_depth[i] = crate_dependents[i]
+            .iter()
+            .map(|&child| critical_path_depth[child] + 1)
+            .max()
+            .unwrap_or(0);
+    }
 
     let mut in_degree: BTreeMap<FullActionId, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<FullActionId, Vec<FullActionId>> = BTreeMap::new();
@@ -1344,15 +1630,15 @@ pub fn execute_full_pipelined_rust_build(
     }
 
     let total_actions = in_degree.len();
-    let mut ready = VecDeque::new();
+    let mut ready = BinaryHeap::new();
     for (&action, &deg) in &in_degree {
         if deg == 0 {
-            ready.push_back(action);
+            ready.push(ScheduledAction::new(action, &critical_path_depth));
         }
     }
 
     struct SchedulerState {
-        ready: VecDeque<FullActionId>,
+        ready: BinaryHeap<ScheduledAction>,
         in_degree: BTreeMap<FullActionId, usize>,
         remaining: usize,
         error: Option<RunError>,
@@ -1401,6 +1687,7 @@ pub fn execute_full_pipelined_rust_build(
 
     let dependents_ref = &dependents;
     let trans_ref = &transitive_lib_deps_by_crate;
+    let critical_path_depth_ref = &critical_path_depth;
     let rmeta_dir_ref = &rmeta_dir;
     let rlib_dir_ref = &rlib_dir;
 
@@ -1424,9 +1711,10 @@ pub fn execute_full_pipelined_rust_build(
                         if guard.error.is_some() || guard.remaining == 0 {
                             break;
                         }
-                        let Some(action) = guard.ready.pop_front() else {
+                        let Some(scheduled) = guard.ready.pop() else {
                             continue;
                         };
+                        let action = scheduled.action;
                         match action {
                             FullActionId::Rmeta(idx) => {
                                 let spec = &crates[idx];
@@ -1479,6 +1767,7 @@ pub fn execute_full_pipelined_rust_build(
                     let result = match action {
                         FullActionId::Rmeta(idx) => execute_full_rmeta_action(
                             &crates[idx],
+                            out_dir,
                             rmeta_dir_ref,
                             prev_rmeta_hashes,
                             &dep_map,
@@ -1487,6 +1776,7 @@ pub fn execute_full_pipelined_rust_build(
                         ),
                         FullActionId::Rlib(idx) => execute_full_rlib_action(
                             &crates[idx],
+                            out_dir,
                             rmeta_dir_ref,
                             rlib_dir_ref,
                             prev_rmeta_hashes,
@@ -1572,7 +1862,10 @@ pub fn execute_full_pipelined_rust_build(
                                     if let Some(deg) = guard.in_degree.get_mut(&dep_action) {
                                         *deg = deg.saturating_sub(1);
                                         if *deg == 0 {
-                                            guard.ready.push_back(dep_action);
+                                            guard.ready.push(ScheduledAction::new(
+                                                dep_action,
+                                                critical_path_depth_ref,
+                                            ));
                                         }
                                     }
                                 }
@@ -2134,5 +2427,103 @@ mod tests {
         let out3 = Command::new(&cutoff.binary_outputs["app"]).output().unwrap();
         assert!(out3.status.success());
         assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "res=118");
+    }
+
+    #[test]
+    fn full_pipelined_branch_switch_ping_pong_zero_recompiles() {
+        // Verify BinaryHeap scheduler ordering: Rmeta (tier 2) > Rlib (tier 1) > Bin (tier 0),
+        // ordered by descending critical_path_depth within each tier.
+        let depths = vec![3usize, 1, 0];
+        let mut heap = BinaryHeap::new();
+        heap.push(ScheduledAction::new(FullActionId::Bin(2), &depths));
+        heap.push(ScheduledAction::new(FullActionId::Rlib(0), &depths));
+        heap.push(ScheduledAction::new(FullActionId::Rlib(1), &depths));
+        heap.push(ScheduledAction::new(FullActionId::Rmeta(1), &depths));
+        heap.push(ScheduledAction::new(FullActionId::Rmeta(0), &depths));
+        let popped: Vec<FullActionId> = std::iter::from_fn(|| heap.pop().map(|s| s.action)).collect();
+        assert_eq!(
+            popped,
+            vec![
+                FullActionId::Rmeta(0),
+                FullActionId::Rmeta(1),
+                FullActionId::Rlib(0),
+                FullActionId::Rlib(1),
+                FullActionId::Bin(2),
+            ]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out = root.join("out");
+
+        let root_a = "pub fn tag() -> &'static str { \"branch_a\" }\n";
+        let root_b = "pub fn tag() -> &'static str { \"branch_b_v2\" }\npub fn extra_api() -> u32 { 42 }\n";
+
+        write(&root.join("root_lib/lib.rs"), root_a);
+        write(
+            &root.join("mid_a/lib.rs"),
+            "pub fn label() -> &'static str { root_lib::tag() }\n",
+        );
+        write(
+            &root.join("mid_b/lib.rs"),
+            "pub fn size() -> usize { root_lib::tag().len() }\n",
+        );
+        write(
+            &root.join("app_bin/main.rs"),
+            "fn main() { println!(\"{}:{}\", mid_a::label(), mid_b::size()); }\n",
+        );
+
+        let mut app_spec = spec(root, "app_bin", &["mid_a", "mid_b"]);
+        app_spec.crate_type = "bin".to_string();
+        app_spec.src_root = root.join("app_bin/main.rs");
+
+        let crates = vec![
+            spec(root, "root_lib", &[]),
+            spec(root, "mid_a", &["root_lib"]),
+            spec(root, "mid_b", &["root_lib"]),
+            app_spec,
+        ];
+
+        // 1) Branch A cold build.
+        let branch_a = execute_full_pipelined_rust_build(&crates, &out, &BTreeMap::new()).unwrap();
+        assert_eq!(branch_a.compiled_rmeta, 3, "{branch_a:?}");
+        assert_eq!(branch_a.compiled_rlibs, 3, "{branch_a:?}");
+        assert_eq!(branch_a.linked_bins, 1, "{branch_a:?}");
+        let run_a = Command::new(&branch_a.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run_a.status.success(), "{run_a:?}");
+        assert_eq!(String::from_utf8_lossy(&run_a.stdout).trim(), "branch_a:8");
+
+        // 2) Switch to public-API-breaking Branch B.
+        write(&root.join("root_lib/lib.rs"), root_b);
+        let branch_b = execute_full_pipelined_rust_build(&crates, &out, &branch_a.rmeta_hashes).unwrap();
+        assert_ne!(branch_b.rmeta_hashes["root_lib"], branch_a.rmeta_hashes["root_lib"]);
+        assert_eq!(branch_b.compiled_rmeta, 3, "{branch_b:?}");
+        assert_eq!(branch_b.compiled_rlibs, 3, "{branch_b:?}");
+        assert_eq!(branch_b.linked_bins, 1, "{branch_b:?}");
+        let run_b = Command::new(&branch_b.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run_b.status.success(), "{run_b:?}");
+        assert_eq!(String::from_utf8_lossy(&run_b.stdout).trim(), "branch_b_v2:11");
+
+        // 3) Switch back to Branch A: 0 rustc compiles, 0 links via .cas/!
+        write(&root.join("root_lib/lib.rs"), root_a);
+        let back_to_a = execute_full_pipelined_rust_build(&crates, &out, &branch_b.rmeta_hashes).unwrap();
+        assert_eq!(back_to_a.compiled_rmeta, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.compiled_rlibs, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.linked_bins, 0, "{back_to_a:?}");
+        assert_eq!(back_to_a.rmeta_hashes, branch_a.rmeta_hashes);
+        let run_a2 = Command::new(&back_to_a.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run_a2.status.success(), "{run_a2:?}");
+        assert_eq!(String::from_utf8_lossy(&run_a2.stdout).trim(), "branch_a:8");
+
+        // 4) Ping-pong back to Branch B: also 0 compiles, 0 links via .cas/!
+        write(&root.join("root_lib/lib.rs"), root_b);
+        let back_to_b = execute_full_pipelined_rust_build(&crates, &out, &back_to_a.rmeta_hashes).unwrap();
+        assert_eq!(back_to_b.compiled_rmeta, 0, "{back_to_b:?}");
+        assert_eq!(back_to_b.compiled_rlibs, 0, "{back_to_b:?}");
+        assert_eq!(back_to_b.linked_bins, 0, "{back_to_b:?}");
+        assert_eq!(back_to_b.rmeta_hashes, branch_b.rmeta_hashes);
+        let run_b2 = Command::new(&back_to_b.binary_outputs["app_bin"]).output().unwrap();
+        assert!(run_b2.status.success(), "{run_b2:?}");
+        assert_eq!(String::from_utf8_lossy(&run_b2.stdout).trim(), "branch_b_v2:11");
     }
 }
