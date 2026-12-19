@@ -553,6 +553,7 @@
             || pkgs.lib.hasPrefix "${toString ./docs}/" pathString
             || pkgs.lib.hasPrefix "${toString ./scripts}/" pathString
             || pkgs.lib.hasPrefix "${toString ./openspec}/" pathString
+            || pkgs.lib.hasSuffix ".proto" pathString
           );
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
@@ -618,6 +619,7 @@
             lld
             git
             cmake
+            protobuf
             bash
             # Regression tests execute the emitted PerlAsm source wrapper.
             perl
