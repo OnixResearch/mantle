@@ -27,693 +27,769 @@
       "cold_repeats": 2,
       "scenarios": {
         "cold_build": {
-          "mantle": {
-            "p50_ms": 443.65,
-            "p95_ms": 449.37,
-            "min_ms": 437.3,
-            "max_ms": 450.0,
-            "stddev_ms": 8.98,
+          "mantle (daemon rpc)": {
+            "p50_ms": 429.84,
+            "p95_ms": 435.82,
+            "min_ms": 423.19,
+            "max_ms": 436.48,
+            "stddev_ms": 9.4,
             "samples_ms": [
-              450.0,
-              437.3
+              436.48,
+              423.19
             ]
           },
           "cargo": {
-            "p50_ms": 971.45,
-            "p95_ms": 1012.52,
-            "min_ms": 925.81,
-            "max_ms": 1017.09,
-            "stddev_ms": 64.54,
+            "p50_ms": 750.76,
+            "p95_ms": 832.33,
+            "min_ms": 660.13,
+            "max_ms": 841.4,
+            "stddev_ms": 128.18,
             "samples_ms": [
-              1017.09,
-              925.81
+              841.4,
+              660.13
             ]
           },
           "ninja": {
-            "p50_ms": 291.15,
-            "p95_ms": 292.11,
-            "min_ms": 290.09,
-            "max_ms": 292.22,
-            "stddev_ms": 1.51,
+            "p50_ms": 309.64,
+            "p95_ms": 317.12,
+            "min_ms": 301.33,
+            "max_ms": 317.95,
+            "stddev_ms": 11.75,
             "samples_ms": [
-              290.09,
-              292.22
+              301.33,
+              317.95
             ]
           },
           "make": {
-            "p50_ms": 355.32,
-            "p95_ms": 355.59,
-            "min_ms": 355.02,
-            "max_ms": 355.62,
-            "stddev_ms": 0.42,
+            "p50_ms": 334.19,
+            "p95_ms": 337.52,
+            "min_ms": 330.49,
+            "max_ms": 337.89,
+            "stddev_ms": 5.24,
             "samples_ms": [
-              355.02,
-              355.62
+              337.89,
+              330.49
             ]
           },
           "buck2": {
-            "p50_ms": 836.32,
-            "p95_ms": 853.79,
-            "min_ms": 816.91,
-            "max_ms": 855.73,
-            "stddev_ms": 27.45,
+            "p50_ms": 491.88,
+            "p95_ms": 537.63,
+            "min_ms": 441.04,
+            "max_ms": 542.72,
+            "stddev_ms": 71.9,
             "samples_ms": [
-              855.73,
-              816.91
+              441.04,
+              542.72
             ]
           },
           "bazel": {
-            "p50_ms": 1644.44,
-            "p95_ms": 2807.85,
-            "min_ms": 351.76,
-            "max_ms": 2937.12,
-            "stddev_ms": 1828.13,
+            "p50_ms": 1701.57,
+            "p95_ms": 2430.84,
+            "min_ms": 891.26,
+            "max_ms": 2511.87,
+            "stddev_ms": 1145.94,
             "samples_ms": [
-              2937.12,
-              351.76
+              2511.87,
+              891.26
             ]
           },
           "nix": {
-            "p50_ms": 1525.29,
-            "p95_ms": 1666.96,
-            "min_ms": 1367.88,
-            "max_ms": 1682.7,
-            "stddev_ms": 222.61,
+            "p50_ms": 1776.22,
+            "p95_ms": 1925.63,
+            "min_ms": 1610.2,
+            "max_ms": 1942.24,
+            "stddev_ms": 234.78,
             "samples_ms": [
-              1682.7,
-              1367.88
+              1942.24,
+              1610.2
             ]
           }
         },
         "noop_incremental": {
-          "mantle": {
-            "p50_ms": 0.07,
-            "p95_ms": 0.17,
-            "min_ms": 0.06,
-            "max_ms": 0.18,
-            "stddev_ms": 0.07,
+          "mantle (daemon rpc)": {
+            "p50_ms": 0.13,
+            "p95_ms": 0.24,
+            "min_ms": 0.08,
+            "max_ms": 0.25,
+            "stddev_ms": 0.09,
             "samples_ms": [
-              0.18,
-              0.07,
-              0.06
+              0.25,
+              0.13,
+              0.08
+            ]
+          },
+          "mantle (cli)": {
+            "p50_ms": 5.28,
+            "p95_ms": 5.47,
+            "min_ms": 4.79,
+            "max_ms": 5.49,
+            "stddev_ms": 0.36,
+            "samples_ms": [
+              5.28,
+              4.79,
+              5.49
             ]
           },
           "cargo": {
-            "p50_ms": 65.27,
-            "p95_ms": 67.82,
-            "min_ms": 65.12,
-            "max_ms": 68.1,
-            "stddev_ms": 1.68,
+            "p50_ms": 66.94,
+            "p95_ms": 67.58,
+            "min_ms": 60.21,
+            "max_ms": 67.65,
+            "stddev_ms": 4.1,
             "samples_ms": [
-              65.27,
-              68.1,
-              65.12
+              66.94,
+              67.65,
+              60.21
             ]
           },
           "ninja": {
-            "p50_ms": 2.47,
-            "p95_ms": 2.49,
-            "min_ms": 2.39,
-            "max_ms": 2.5,
-            "stddev_ms": 0.06,
+            "p50_ms": 2.68,
+            "p95_ms": 2.72,
+            "min_ms": 2.56,
+            "max_ms": 2.72,
+            "stddev_ms": 0.08,
             "samples_ms": [
-              2.47,
-              2.39,
-              2.5
+              2.72,
+              2.56,
+              2.68
             ]
           },
           "make": {
-            "p50_ms": 23.43,
-            "p95_ms": 25.72,
-            "min_ms": 22.91,
-            "max_ms": 25.97,
-            "stddev_ms": 1.64,
+            "p50_ms": 25.13,
+            "p95_ms": 27.02,
+            "min_ms": 22.87,
+            "max_ms": 27.23,
+            "stddev_ms": 2.18,
             "samples_ms": [
-              22.91,
-              23.43,
-              25.97
+              25.13,
+              27.23,
+              22.87
             ]
           },
           "buck2": {
-            "p50_ms": 14.44,
-            "p95_ms": 18.75,
-            "min_ms": 13.71,
-            "max_ms": 19.22,
-            "stddev_ms": 2.99,
+            "p50_ms": 11.84,
+            "p95_ms": 13.27,
+            "min_ms": 11.19,
+            "max_ms": 13.43,
+            "stddev_ms": 1.15,
             "samples_ms": [
-              19.22,
-              14.44,
-              13.71
+              11.19,
+              13.43,
+              11.84
             ]
           },
           "bazel": {
-            "p50_ms": 82.71,
-            "p95_ms": 97.5,
-            "min_ms": 76.23,
-            "max_ms": 99.14,
-            "stddev_ms": 11.81,
+            "p50_ms": 78.97,
+            "p95_ms": 95.43,
+            "min_ms": 73.43,
+            "max_ms": 97.26,
+            "stddev_ms": 12.47,
             "samples_ms": [
-              99.14,
-              76.23,
-              82.71
+              97.26,
+              73.43,
+              78.97
             ]
           },
           "nix": {
-            "p50_ms": 118.31,
-            "p95_ms": 136.07,
-            "min_ms": 111.87,
-            "max_ms": 138.04,
-            "stddev_ms": 13.63,
+            "p50_ms": 118.43,
+            "p95_ms": 162.42,
+            "min_ms": 112.71,
+            "max_ms": 167.31,
+            "stddev_ms": 30.01,
             "samples_ms": [
-              138.04,
-              111.87,
-              118.31
+              167.31,
+              118.43,
+              112.71
             ]
           }
         },
         "touch_mtime_only": {
-          "mantle": {
-            "p50_ms": 0.06,
-            "p95_ms": 0.07,
-            "min_ms": 0.05,
-            "max_ms": 0.07,
-            "stddev_ms": 0.01,
+          "mantle (daemon rpc)": {
+            "p50_ms": 0.07,
+            "p95_ms": 0.11,
+            "min_ms": 0.07,
+            "max_ms": 0.12,
+            "stddev_ms": 0.03,
             "samples_ms": [
+              0.12,
               0.07,
-              0.06,
-              0.05
+              0.07
+            ]
+          },
+          "mantle (cli)": {
+            "p50_ms": 4.96,
+            "p95_ms": 5.16,
+            "min_ms": 4.42,
+            "max_ms": 5.19,
+            "stddev_ms": 0.39,
+            "samples_ms": [
+              5.19,
+              4.96,
+              4.42
             ]
           },
           "cargo": {
-            "p50_ms": 760.34,
-            "p95_ms": 790.49,
-            "min_ms": 686.14,
-            "max_ms": 793.84,
-            "stddev_ms": 55.11,
+            "p50_ms": 514.48,
+            "p95_ms": 852.33,
+            "min_ms": 478.16,
+            "max_ms": 889.87,
+            "stddev_ms": 227.94,
             "samples_ms": [
-              686.14,
-              793.84,
-              760.34
+              478.16,
+              889.87,
+              514.48
             ]
           },
           "ninja": {
-            "p50_ms": 314.22,
-            "p95_ms": 337.39,
-            "min_ms": 303.97,
-            "max_ms": 339.97,
-            "stddev_ms": 18.55,
+            "p50_ms": 322.1,
+            "p95_ms": 337.5,
+            "min_ms": 310.56,
+            "max_ms": 339.21,
+            "stddev_ms": 14.42,
             "samples_ms": [
-              303.97,
-              314.22,
-              339.97
+              310.56,
+              322.1,
+              339.21
             ]
           },
           "make": {
-            "p50_ms": 355.13,
-            "p95_ms": 379.25,
-            "min_ms": 336.5,
-            "max_ms": 381.93,
-            "stddev_ms": 22.84,
+            "p50_ms": 324.06,
+            "p95_ms": 335.62,
+            "min_ms": 318.87,
+            "max_ms": 336.9,
+            "stddev_ms": 9.28,
             "samples_ms": [
-              336.5,
-              355.13,
-              381.93
+              336.9,
+              324.06,
+              318.87
             ]
           },
           "buck2": {
-            "p50_ms": 14.6,
-            "p95_ms": 16.53,
-            "min_ms": 13.8,
-            "max_ms": 16.75,
-            "stddev_ms": 1.52,
+            "p50_ms": 12.79,
+            "p95_ms": 13.83,
+            "min_ms": 12.39,
+            "max_ms": 13.95,
+            "stddev_ms": 0.81,
             "samples_ms": [
-              14.6,
-              16.75,
-              13.8
+              13.95,
+              12.79,
+              12.39
             ]
           },
           "bazel": {
-            "p50_ms": 88.06,
-            "p95_ms": 88.33,
-            "min_ms": 80.86,
-            "max_ms": 88.36,
-            "stddev_ms": 4.25,
+            "p50_ms": 80.66,
+            "p95_ms": 82.61,
+            "min_ms": 79.97,
+            "max_ms": 82.82,
+            "stddev_ms": 1.49,
             "samples_ms": [
-              88.36,
-              88.06,
-              80.86
+              79.97,
+              82.82,
+              80.66
             ]
           },
           "nix": {
-            "p50_ms": 122.15,
-            "p95_ms": 122.77,
-            "min_ms": 115.71,
-            "max_ms": 122.84,
-            "stddev_ms": 3.93,
+            "p50_ms": 107.31,
+            "p95_ms": 140.22,
+            "min_ms": 98.77,
+            "max_ms": 143.87,
+            "stddev_ms": 23.96,
             "samples_ms": [
-              122.15,
-              122.84,
-              115.71
+              107.31,
+              143.87,
+              98.77
             ]
           }
         },
         "root_private_edit": {
-          "mantle": {
-            "p50_ms": 103.34,
-            "p95_ms": 107.36,
-            "min_ms": 100.49,
-            "max_ms": 107.81,
-            "stddev_ms": 3.69,
+          "mantle (daemon rpc)": {
+            "p50_ms": 104.88,
+            "p95_ms": 106.09,
+            "min_ms": 104.04,
+            "max_ms": 106.22,
+            "stddev_ms": 1.1,
             "samples_ms": [
-              107.81,
-              103.34,
-              100.49
+              106.22,
+              104.88,
+              104.04
+            ]
+          },
+          "mantle (cli)": {
+            "p50_ms": 107.6,
+            "p95_ms": 112.39,
+            "min_ms": 107.28,
+            "max_ms": 112.92,
+            "stddev_ms": 3.17,
+            "samples_ms": [
+              112.92,
+              107.28,
+              107.6
             ]
           },
           "cargo": {
-            "p50_ms": 749.37,
-            "p95_ms": 764.58,
-            "min_ms": 714.9,
-            "max_ms": 766.27,
-            "stddev_ms": 26.18,
+            "p50_ms": 550.56,
+            "p95_ms": 669.42,
+            "min_ms": 544.62,
+            "max_ms": 682.62,
+            "stddev_ms": 78.02,
             "samples_ms": [
-              714.9,
-              749.37,
-              766.27
+              544.62,
+              682.62,
+              550.56
             ]
           },
           "ninja": {
-            "p50_ms": 349.52,
-            "p95_ms": 354.41,
-            "min_ms": 336.5,
-            "max_ms": 354.95,
-            "stddev_ms": 9.48,
+            "p50_ms": 345.45,
+            "p95_ms": 360.61,
+            "min_ms": 338.46,
+            "max_ms": 362.3,
+            "stddev_ms": 12.25,
             "samples_ms": [
-              349.52,
-              354.95,
-              336.5
+              345.45,
+              338.46,
+              362.3
             ]
           },
           "make": {
-            "p50_ms": 350.62,
-            "p95_ms": 357.0,
-            "min_ms": 343.22,
-            "max_ms": 357.71,
-            "stddev_ms": 7.24,
+            "p50_ms": 325.88,
+            "p95_ms": 335.23,
+            "min_ms": 324.82,
+            "max_ms": 336.27,
+            "stddev_ms": 6.33,
             "samples_ms": [
-              343.22,
-              350.62,
-              357.71
+              324.82,
+              336.27,
+              325.88
             ]
           },
           "buck2": {
-            "p50_ms": 777.44,
-            "p95_ms": 784.55,
-            "min_ms": 764.15,
-            "max_ms": 785.34,
-            "stddev_ms": 10.71,
+            "p50_ms": 386.7,
+            "p95_ms": 401.58,
+            "min_ms": 368.42,
+            "max_ms": 403.23,
+            "stddev_ms": 17.41,
             "samples_ms": [
-              764.15,
-              777.44,
-              785.34
+              368.42,
+              403.23,
+              386.7
             ]
           },
           "bazel": {
-            "p50_ms": 1147.27,
-            "p95_ms": 1149.96,
-            "min_ms": 1071.51,
-            "max_ms": 1150.26,
-            "stddev_ms": 44.63,
+            "p50_ms": 571.58,
+            "p95_ms": 587.13,
+            "min_ms": 565.56,
+            "max_ms": 588.85,
+            "stddev_ms": 12.09,
             "samples_ms": [
-              1147.27,
-              1150.26,
-              1071.51
+              571.58,
+              588.85,
+              565.56
             ]
           },
           "nix": {
-            "p50_ms": 1384.23,
-            "p95_ms": 1387.55,
-            "min_ms": 1357.03,
-            "max_ms": 1387.92,
-            "stddev_ms": 16.87,
+            "p50_ms": 1529.5,
+            "p95_ms": 1662.87,
+            "min_ms": 1414.32,
+            "max_ms": 1677.69,
+            "stddev_ms": 132.03,
             "samples_ms": [
-              1384.23,
-              1357.03,
-              1387.92
+              1529.5,
+              1677.69,
+              1414.32
             ]
           }
         },
         "leaf_bin_edit": {
-          "mantle": {
-            "p50_ms": 69.31,
-            "p95_ms": 71.68,
-            "min_ms": 69.2,
-            "max_ms": 71.95,
-            "stddev_ms": 1.56,
+          "mantle (daemon rpc)": {
+            "p50_ms": 70.5,
+            "p95_ms": 71.7,
+            "min_ms": 70.18,
+            "max_ms": 71.84,
+            "stddev_ms": 0.88,
             "samples_ms": [
-              71.95,
-              69.31,
-              69.2
+              70.18,
+              71.84,
+              70.5
+            ]
+          },
+          "mantle (cli)": {
+            "p50_ms": 75.22,
+            "p95_ms": 75.93,
+            "min_ms": 74.19,
+            "max_ms": 76.01,
+            "stddev_ms": 0.91,
+            "samples_ms": [
+              75.22,
+              76.01,
+              74.19
             ]
           },
           "cargo": {
-            "p50_ms": 248.62,
-            "p95_ms": 276.77,
-            "min_ms": 236.4,
-            "max_ms": 279.9,
-            "stddev_ms": 22.44,
+            "p50_ms": 138.36,
+            "p95_ms": 146.14,
+            "min_ms": 136.48,
+            "max_ms": 147.01,
+            "stddev_ms": 5.61,
             "samples_ms": [
-              248.62,
-              236.4,
-              279.9
+              147.01,
+              136.48,
+              138.36
             ]
           },
           "ninja": {
-            "p50_ms": 62.37,
-            "p95_ms": 64.8,
-            "min_ms": 61.47,
-            "max_ms": 65.07,
-            "stddev_ms": 1.87,
+            "p50_ms": 64.75,
+            "p95_ms": 69.28,
+            "min_ms": 63.63,
+            "max_ms": 69.79,
+            "stddev_ms": 3.28,
             "samples_ms": [
-              62.37,
-              61.47,
-              65.07
+              64.75,
+              69.79,
+              63.63
             ]
           },
           "make": {
-            "p50_ms": 62.4,
-            "p95_ms": 63.31,
-            "min_ms": 62.13,
-            "max_ms": 63.41,
-            "stddev_ms": 0.68,
+            "p50_ms": 68.35,
+            "p95_ms": 69.11,
+            "min_ms": 63.5,
+            "max_ms": 69.19,
+            "stddev_ms": 3.07,
             "samples_ms": [
-              63.41,
-              62.4,
-              62.13
+              69.19,
+              68.35,
+              63.5
             ]
           },
           "buck2": {
-            "p50_ms": 91.26,
-            "p95_ms": 102.89,
-            "min_ms": 91.09,
-            "max_ms": 104.19,
-            "stddev_ms": 7.51,
+            "p50_ms": 89.09,
+            "p95_ms": 96.32,
+            "min_ms": 88.29,
+            "max_ms": 97.12,
+            "stddev_ms": 4.89,
             "samples_ms": [
-              104.19,
-              91.09,
-              91.26
+              97.12,
+              88.29,
+              89.09
             ]
           },
           "bazel": {
-            "p50_ms": 150.89,
-            "p95_ms": 157.74,
-            "min_ms": 143.5,
-            "max_ms": 158.5,
-            "stddev_ms": 7.5,
+            "p50_ms": 167.52,
+            "p95_ms": 920.78,
+            "min_ms": 159.67,
+            "max_ms": 1004.47,
+            "stddev_ms": 485.5,
             "samples_ms": [
-              158.5,
-              150.89,
-              143.5
+              159.67,
+              1004.47,
+              167.52
             ]
           },
           "nix": {
-            "p50_ms": 267.7,
-            "p95_ms": 291.53,
-            "min_ms": 258.78,
-            "max_ms": 294.18,
-            "stddev_ms": 18.41,
+            "p50_ms": 280.76,
+            "p95_ms": 281.26,
+            "min_ms": 265.85,
+            "max_ms": 281.32,
+            "stddev_ms": 8.77,
             "samples_ms": [
-              267.7,
-              294.18,
-              258.78
+              281.32,
+              280.76,
+              265.85
             ]
           }
         },
         "branch_switch_ping_pong": {
-          "mantle": {
-            "p50_ms": 16.07,
-            "p95_ms": 16.24,
-            "min_ms": 15.89,
-            "max_ms": 16.26,
-            "stddev_ms": 0.18,
+          "mantle (daemon rpc)": {
+            "p50_ms": 15.29,
+            "p95_ms": 15.45,
+            "min_ms": 15.21,
+            "max_ms": 15.47,
+            "stddev_ms": 0.13,
             "samples_ms": [
-              16.26,
-              16.07,
-              15.89
+              15.29,
+              15.21,
+              15.47
+            ]
+          },
+          "mantle (cli)": {
+            "p50_ms": 20.11,
+            "p95_ms": 20.38,
+            "min_ms": 19.96,
+            "max_ms": 20.41,
+            "stddev_ms": 0.23,
+            "samples_ms": [
+              20.11,
+              20.41,
+              19.96
             ]
           },
           "cargo": {
-            "p50_ms": 799.79,
-            "p95_ms": 848.54,
-            "min_ms": 724.52,
-            "max_ms": 853.96,
-            "stddev_ms": 65.01,
+            "p50_ms": 537.06,
+            "p95_ms": 544.91,
+            "min_ms": 525.1,
+            "max_ms": 545.78,
+            "stddev_ms": 10.38,
             "samples_ms": [
-              724.52,
-              799.79,
-              853.96
+              545.78,
+              525.1,
+              537.06
             ]
           },
           "ninja": {
-            "p50_ms": 352.38,
-            "p95_ms": 360.45,
-            "min_ms": 346.67,
-            "max_ms": 361.35,
-            "stddev_ms": 7.4,
+            "p50_ms": 358.71,
+            "p95_ms": 372.48,
+            "min_ms": 332.16,
+            "max_ms": 374.0,
+            "stddev_ms": 21.17,
             "samples_ms": [
-              346.67,
-              352.38,
-              361.35
+              374.0,
+              358.71,
+              332.16
             ]
           },
           "make": {
-            "p50_ms": 346.3,
-            "p95_ms": 350.26,
-            "min_ms": 343.42,
-            "max_ms": 350.7,
-            "stddev_ms": 3.67,
+            "p50_ms": 328.37,
+            "p95_ms": 333.91,
+            "min_ms": 324.86,
+            "max_ms": 334.53,
+            "stddev_ms": 4.89,
             "samples_ms": [
-              350.7,
-              346.3,
-              343.42
+              328.37,
+              334.53,
+              324.86
             ]
           },
           "buck2": {
-            "p50_ms": 800.65,
-            "p95_ms": 823.84,
-            "min_ms": 799.93,
-            "max_ms": 826.41,
-            "stddev_ms": 15.08,
+            "p50_ms": 390.0,
+            "p95_ms": 411.0,
+            "min_ms": 383.92,
+            "max_ms": 413.33,
+            "stddev_ms": 15.52,
             "samples_ms": [
-              800.65,
-              799.93,
-              826.41
+              390.0,
+              413.33,
+              383.92
             ]
           },
           "bazel": {
-            "p50_ms": 98.8,
-            "p95_ms": 323.38,
-            "min_ms": 87.58,
-            "max_ms": 348.33,
-            "stddev_ms": 147.41,
+            "p50_ms": 101.14,
+            "p95_ms": 108.57,
+            "min_ms": 98.55,
+            "max_ms": 109.39,
+            "stddev_ms": 5.66,
             "samples_ms": [
-              348.33,
-              87.58,
-              98.8
+              101.14,
+              109.39,
+              98.55
             ]
           },
           "nix": {
-            "p50_ms": 149.71,
-            "p95_ms": 167.77,
-            "min_ms": 136.67,
-            "max_ms": 169.77,
-            "stddev_ms": 16.67,
+            "p50_ms": 150.5,
+            "p95_ms": 170.58,
+            "min_ms": 124.76,
+            "max_ms": 172.81,
+            "stddev_ms": 24.04,
             "samples_ms": [
-              169.77,
-              149.71,
-              136.67
+              172.81,
+              150.5,
+              124.76
             ]
           }
         },
         "rdeps_query": {
-          "mantle (daemon)": {
-            "p50_ms": 2.59,
-            "p95_ms": 4.4,
-            "min_ms": 2.55,
-            "max_ms": 4.6,
-            "stddev_ms": 1.17,
+          "mantle (daemon rpc)": {
+            "p50_ms": 2.53,
+            "p95_ms": 4.26,
+            "min_ms": 2.44,
+            "max_ms": 4.45,
+            "stddev_ms": 1.14,
             "samples_ms": [
-              4.6,
-              2.55,
-              2.59
+              4.45,
+              2.53,
+              2.44
             ]
           },
           "mantle (cli)": {
-            "p50_ms": 6.53,
-            "p95_ms": 7.91,
-            "min_ms": 6.23,
-            "max_ms": 8.07,
-            "stddev_ms": 0.98,
+            "p50_ms": 6.34,
+            "p95_ms": 6.9,
+            "min_ms": 6.14,
+            "max_ms": 6.96,
+            "stddev_ms": 0.42,
             "samples_ms": [
-              8.07,
-              6.53,
-              6.23
+              6.96,
+              6.34,
+              6.14
             ]
           },
           "cargo (metadata)": {
-            "p50_ms": 36.14,
-            "p95_ms": 38.01,
-            "min_ms": 34.04,
-            "max_ms": 38.22,
-            "stddev_ms": 2.09,
+            "p50_ms": 37.63,
+            "p95_ms": 39.72,
+            "min_ms": 36.33,
+            "max_ms": 39.95,
+            "stddev_ms": 1.83,
             "samples_ms": [
-              36.14,
-              38.22,
-              34.04
+              36.33,
+              39.95,
+              37.63
             ]
           },
           "buck2": {
-            "p50_ms": 15.03,
-            "p95_ms": 28.87,
-            "min_ms": 13.18,
-            "max_ms": 30.4,
-            "stddev_ms": 9.46,
+            "p50_ms": 14.04,
+            "p95_ms": 22.22,
+            "min_ms": 12.57,
+            "max_ms": 23.13,
+            "stddev_ms": 5.72,
             "samples_ms": [
-              30.4,
-              15.03,
-              13.18
+              23.13,
+              12.57,
+              14.04
             ]
           },
           "bazel": {
-            "p50_ms": 50.3,
-            "p95_ms": 1167.18,
-            "min_ms": 46.81,
-            "max_ms": 1291.28,
-            "stddev_ms": 717.49,
+            "p50_ms": 57.83,
+            "p95_ms": 1296.31,
+            "min_ms": 53.42,
+            "max_ms": 1433.92,
+            "stddev_ms": 795.76,
             "samples_ms": [
-              1291.28,
-              50.3,
-              46.81
+              1433.92,
+              57.83,
+              53.42
             ]
           },
           "nix (referrers)": {
-            "p50_ms": 22.11,
-            "p95_ms": 55.11,
-            "min_ms": 20.78,
-            "max_ms": 58.78,
-            "stddev_ms": 21.56,
+            "p50_ms": 24.7,
+            "p95_ms": 76.68,
+            "min_ms": 21.44,
+            "max_ms": 82.45,
+            "stddev_ms": 34.32,
             "samples_ms": [
-              58.78,
-              20.78,
-              22.11
+              82.45,
+              24.7,
+              21.44
             ]
           },
           "iets (eval-jobs)": {
-            "p50_ms": 28.94,
-            "p95_ms": 33.23,
-            "min_ms": 26.58,
-            "max_ms": 33.7,
-            "stddev_ms": 3.63,
+            "p50_ms": 33.47,
+            "p95_ms": 56.75,
+            "min_ms": 21.85,
+            "max_ms": 59.34,
+            "stddev_ms": 19.19,
             "samples_ms": [
-              28.94,
-              33.7,
-              26.58
+              33.47,
+              59.34,
+              21.85
             ]
           }
         },
         "cached_test_rerun": {
-          "mantle": {
-            "p50_ms": 5.86,
-            "p95_ms": 6.54,
-            "min_ms": 5.43,
-            "max_ms": 6.61,
-            "stddev_ms": 0.6,
+          "mantle (cli)": {
+            "p50_ms": 5.74,
+            "p95_ms": 5.74,
+            "min_ms": 4.98,
+            "max_ms": 5.75,
+            "stddev_ms": 0.44,
             "samples_ms": [
-              5.43,
-              6.61,
-              5.86
+              5.74,
+              5.75,
+              4.98
             ]
           },
           "cargo": {
-            "p50_ms": 2976.95,
-            "p95_ms": 3193.75,
-            "min_ms": 2873.78,
-            "max_ms": 3217.84,
-            "stddev_ms": 176.56,
+            "p50_ms": 3270.68,
+            "p95_ms": 3273.77,
+            "min_ms": 3130.98,
+            "max_ms": 3274.12,
+            "stddev_ms": 81.67,
             "samples_ms": [
-              3217.84,
-              2976.95,
-              2873.78
+              3270.68,
+              3130.98,
+              3274.12
             ]
           },
           "bazel": {
-            "p50_ms": 63.81,
-            "p95_ms": 78.95,
-            "min_ms": 61.39,
-            "max_ms": 80.63,
-            "stddev_ms": 10.48,
+            "p50_ms": 74.05,
+            "p95_ms": 84.34,
+            "min_ms": 64.76,
+            "max_ms": 85.48,
+            "stddev_ms": 10.38,
             "samples_ms": [
-              80.63,
-              61.39,
-              63.81
+              85.48,
+              74.05,
+              64.76
             ]
           },
           "nix": {
-            "p50_ms": 67.14,
-            "p95_ms": 68.59,
-            "min_ms": 50.07,
-            "max_ms": 68.75,
-            "stddev_ms": 10.35,
+            "p50_ms": 79.02,
+            "p95_ms": 92.38,
+            "min_ms": 69.78,
+            "max_ms": 93.87,
+            "stddev_ms": 12.15,
             "samples_ms": [
-              67.14,
-              68.75,
-              50.07
+              93.87,
+              79.02,
+              69.78
             ]
           }
         }
       },
       "resources": {
-        "mantle": {
-          "peak_rss_mib": 147.41,
-          "total_cpu_ms": 28306.25,
-          "daemon_vmhwm_mib": 147.41,
-          "daemon_cpu_ms": 28260.0
+        "mantle (daemon rpc)": {
+          "peak_rss_mib": 159.72,
+          "total_cpu_ms": 30410.0,
+          "daemon_vmhwm_mib": 159.72,
+          "daemon_cpu_ms": 30410.0
+        },
+        "mantle (cli)": {
+          "peak_rss_mib": 54.76,
+          "total_cpu_ms": 132.11
         },
         "cargo": {
-          "peak_rss_mib": 89.68,
-          "total_cpu_ms": 146649.58
+          "peak_rss_mib": 88.5,
+          "total_cpu_ms": 126648.62
         },
         "ninja": {
-          "peak_rss_mib": 80.04,
-          "total_cpu_ms": 99430.32
+          "peak_rss_mib": 79.94,
+          "total_cpu_ms": 95241.63
         },
         "make": {
-          "peak_rss_mib": 80.59,
-          "total_cpu_ms": 100185.64
+          "peak_rss_mib": 80.07,
+          "total_cpu_ms": 89920.09
         },
         "buck2": {
-          "peak_rss_mib": 204.13,
-          "total_cpu_ms": 17152.45,
-          "daemon_vmhwm_mib": 204.13,
-          "daemon_cpu_ms": 15330.0
+          "peak_rss_mib": 153.2,
+          "total_cpu_ms": 7899.07,
+          "daemon_vmhwm_mib": 153.2,
+          "daemon_cpu_ms": 6920.0
         },
         "bazel": {
-          "peak_rss_mib": 1447.26,
-          "total_cpu_ms": 143675.05,
-          "daemon_vmhwm_mib": 1447.26,
-          "daemon_cpu_ms": 142640.0
+          "peak_rss_mib": 1367.35,
+          "total_cpu_ms": 89819.27,
+          "daemon_vmhwm_mib": 1367.35,
+          "daemon_cpu_ms": 88750.0
         },
         "nix": {
-          "peak_rss_mib": 80.19,
-          "total_cpu_ms": 50914.12
+          "peak_rss_mib": 79.26,
+          "total_cpu_ms": 55419.01
         },
         "iets (eval-jobs)": {
-          "peak_rss_mib": 54.96,
-          "total_cpu_ms": 296.67
+          "peak_rss_mib": 54.76,
+          "total_cpu_ms": 374.4
         }
       },
       "verified_binaries": {
-        "mantle": {
+        "mantle (daemon rpc)": {
+          "cold": {
+            "app_0": 1208706226240915413,
+            "app_1": 9597422277328692862,
+            "app_2": 15289567641806736327,
+            "app_3": 2163680605897744592,
+            "app_4": 6270498283719089784
+          },
+          "root_private_edit_all_changed": true,
+          "leaf_app0_changed": true,
+          "branch_a_all_restored": true
+        },
+        "mantle (cli)": {
           "cold": {
             "app_0": 1208706226240915413,
             "app_1": 9597422277328692862,
@@ -799,6 +875,7 @@
         }
       },
       "notes": {
+        "buck2_bazel_rules": "Buck2 & Bazel run clean single-stage Starlark `rustc --emit=link` (direct argv, default parallel codegen, no shell wrapper or `ar rcs` handicap \u2014 fastest for `rustc 1.97.1` without Buck2 Prelude's custom linker pipeline); Bazel has `--disk_cache` enabled for local CAS branch-switch parity (wiped before each cold_build repeat).",
         "mantle_cold": "crates=250 compiled_rmeta=245",
         "mantle_early_cutoff": "compiled=1/250 skipped=244"
       }

@@ -1940,6 +1940,14 @@ pub(crate) enum Command {
         /// Destination file path for the verified download
         #[arg(long, short = 'o')]
         out: PathBuf,
+
+        /// Optional byte range `<offset>:<len>` to fetch via native 16 KiB Bao-tree QUIC range streaming
+        #[arg(long)]
+        range: Option<String>,
+
+        /// Number of fetch repetitions (reuses a single warm Iroh endpoint when `--range` is set; minimum 1)
+        #[arg(long, default_value_t = 1)]
+        repeats: usize,
     },
 
     /// ELF64 Shrinkwrap, `storeld` symbol indexing, and O(1) provenance stamping
@@ -6537,7 +6545,12 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Mount { action } => run_ux_mount_command(ctx, action),
         Command::Serve { action } => run_ux_serve_command(ctx, action),
         Command::Share { path } => run_ux_share_command(ctx, path),
-        Command::Pull { ticket, out } => run_ux_pull_command(ctx, ticket, out),
+        Command::Pull {
+            ticket,
+            out,
+            range,
+            repeats,
+        } => run_ux_pull_command(ctx, ticket, out, range.as_deref(), *repeats),
         Command::Elf { action } => run_ux_elf_command(ctx, action),
         Command::Completions { shell } => run_ux_completions_command(shell),
         Command::InternalComplete { kind, prefix, limit } => run_ux_internal_complete_command(kind, prefix, *limit),
@@ -7075,28 +7088,271 @@ fn run_ux_share_command(ctx: &RunContext, path: &Path) -> Result<(), RunError> {
     })
 }
 
-fn run_ux_pull_command(ctx: &RunContext, ticket: &str, out: &Path) -> Result<(), RunError> {
+fn parse_pull_byte_range(spec: &str) -> Result<(u64, usize), RunError> {
+    let Some((offset_str, len_str)) = spec.split_once(':') else {
+        return Err(RunError::Internal(format!(
+            "invalid --range '{spec}': expected <offset>:<len> (e.g. 182538240:4096)"
+        )));
+    };
+    if len_str.contains(':') {
+        return Err(RunError::Internal(format!(
+            "invalid --range '{spec}': expected <offset>:<len>"
+        )));
+    }
+    let offset = offset_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|err| RunError::Internal(format!("invalid --range offset '{offset_str}': {err}")))?;
+    let len = len_str
+        .trim()
+        .parse::<usize>()
+        .map_err(|err| RunError::Internal(format!("invalid --range len '{len_str}': {err}")))?;
+    if len == 0 {
+        return Err(RunError::Internal(
+            "invalid --range: length must be greater than 0".to_string(),
+        ));
+    }
+    Ok((offset, len))
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() & 1 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+}
+
+fn write_pull_bytes_atomic(out: &Path, data: &[u8]) -> Result<(), RunError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PULL_RANGE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|err| RunError::Internal(format!("failed to create directory {}: {err}", parent.display())))?;
+
+    let file_name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mantle-pull-range");
+    let pid = std::process::id();
+
+    let (temp_path, mut temp_file) = loop {
+        let nonce = PULL_RANGE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.mantle-pull-range.{pid}.{nonce}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(RunError::Internal(format!(
+                    "failed to create temp file {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    };
+
+    if let Err(err) = temp_file.write_all(data).and_then(|()| temp_file.sync_all()) {
+        drop(temp_file);
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(RunError::Internal(format!(
+            "failed to write temp file {}: {err}",
+            temp_path.display()
+        )));
+    }
+    drop(temp_file);
+
+    if let Err(err) = std::fs::rename(&temp_path, out) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(RunError::Internal(format!(
+            "failed to rename {} to {}: {err}",
+            temp_path.display(),
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
+fn run_ux_pull_command(
+    ctx: &RunContext,
+    ticket: &str,
+    out: &Path,
+    range: Option<&str>,
+    repeats: usize,
+) -> Result<(), RunError> {
+    if repeats == 0 {
+        return Err(RunError::Internal("--repeats must be >= 1".to_string()));
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;
 
-    let report = rt
-        .block_on(mantle_iroh_mesh::pull_blob_ticket_to_file(ticket, out))
-        .map_err(|err| RunError::Internal(err.to_string()))?;
+    if let Some(range_spec) = range {
+        use sha2::Digest as _;
+
+        let (offset, len) = parse_pull_byte_range(range_spec)?;
+        let parsed_ticket = mantle_iroh_mesh::bao_range_stream::parse_raw_blob_ticket(ticket)
+            .map_err(|err| RunError::Internal(err.to_string()))?;
+
+        let (endpoint_bind_ms, samples_ms, last_res) = rt.block_on(async {
+            let bind_started = std::time::Instant::now();
+            let endpoint = mantle_iroh_mesh::bao_range_stream::bind_range_client_endpoint(true, false)
+                .await
+                .map_err(|err| RunError::Internal(err.to_string()))?;
+            let endpoint_bind_ms = bind_started.elapsed().as_secs_f64() * 1000.0;
+
+            let mut samples_ms = Vec::with_capacity(repeats);
+            let mut last_res = None;
+            for _ in 0..repeats {
+                let sample_started = std::time::Instant::now();
+                let res = mantle_iroh_mesh::bao_range_stream::fetch_bao_verified_byte_range_with_endpoint(
+                    &endpoint,
+                    &parsed_ticket,
+                    offset,
+                    len,
+                )
+                .await;
+                let elapsed_ms = sample_started.elapsed().as_secs_f64() * 1000.0;
+                match res {
+                    Ok(fetched) => {
+                        samples_ms.push(elapsed_ms);
+                        last_res = Some(fetched);
+                    }
+                    Err(err) => {
+                        endpoint.close().await;
+                        return Err(RunError::Internal(err.to_string()));
+                    }
+                }
+            }
+            endpoint.close().await;
+
+            let last_res = last_res.ok_or_else(|| RunError::Internal("no range fetch samples recorded".to_string()))?;
+            Ok::<_, RunError>((endpoint_bind_ms, samples_ms, last_res))
+        })?;
+
+        write_pull_bytes_atomic(out, &last_res.bytes)?;
+
+        let cold_fetch_ms = samples_ms[0];
+        let warm_samples_ms = if samples_ms.len() > 1 {
+            samples_ms[1..].to_vec()
+        } else {
+            vec![cold_fetch_ms]
+        };
+        let warm_p50_ms = median_f64(&warm_samples_ms);
+        let wire_bytes = last_res.bao_verified_bytes_transferred;
+        let blake3_hex = blake3::hash(&last_res.bytes).to_hex().to_string();
+        let sha256_hex = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&last_res.bytes));
+
+        if ctx.json {
+            let payload = serde_json::json!({
+                "ticket": ticket,
+                "out": out,
+                "offset": offset,
+                "len": last_res.bytes.len(),
+                "wire_bytes": wire_bytes,
+                "verified": true,
+                "endpoint_bind_ms": endpoint_bind_ms,
+                "cold_fetch_ms": cold_fetch_ms,
+                "warm_samples_ms": warm_samples_ms,
+                "warm_p50_ms": warm_p50_ms,
+                "blake3": blake3_hex,
+                "sha256": sha256_hex,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!(
+                "pulled range {}:{} -> {} ({} bytes verified, {} wire bytes, bind={:.2}ms, cold={:.2}ms, warm_p50={:.2}ms, blake3:{})",
+                offset,
+                last_res.bytes.len(),
+                out.display(),
+                last_res.bytes.len(),
+                wire_bytes,
+                endpoint_bind_ms,
+                cold_fetch_ms,
+                warm_p50_ms,
+                blake3_hex
+            );
+        }
+        return Ok(());
+    }
+
+    if repeats == 1 {
+        let report = rt
+            .block_on(mantle_iroh_mesh::pull_blob_ticket_to_file(ticket, out))
+            .map_err(|err| RunError::Internal(err.to_string()))?;
+
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|err| RunError::Internal(err.to_string()))?
+            );
+        } else {
+            println!(
+                "pulled {} ({} bytes, blake3:{}) from {}",
+                report.out_path.display(),
+                report.bytes,
+                report.hash_hex,
+                report.endpoint_id
+            );
+        }
+        return Ok(());
+    }
+
+    let mut samples_ms = Vec::with_capacity(repeats);
+    let mut last_report = None;
+    for _ in 0..repeats {
+        let started = std::time::Instant::now();
+        let report = rt
+            .block_on(mantle_iroh_mesh::pull_blob_ticket_to_file(ticket, out))
+            .map_err(|err| RunError::Internal(err.to_string()))?;
+        samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        last_report = Some(report);
+    }
+    let report = last_report.ok_or_else(|| RunError::Internal("no pull samples recorded".to_string()))?;
 
     if ctx.json {
+        let payload = serde_json::json!({
+            "hash_hex": report.hash_hex,
+            "bytes": report.bytes,
+            "endpoint_id": report.endpoint_id,
+            "out_path": report.out_path,
+            "samples_ms": samples_ms,
+        });
         println!(
             "{}",
-            serde_json::to_string_pretty(&report)
+            serde_json::to_string_pretty(&payload)
                 .map_err(|err| RunError::Internal(err.to_string()))?
         );
     } else {
         println!(
-            "pulled {} ({} bytes, blake3:{}) from {}",
+            "pulled {} ({} bytes, blake3:{}, {} repeats, p50={:.2}ms) from {}",
             report.out_path.display(),
             report.bytes,
             report.hash_hex,
+            repeats,
+            median_f64(&samples_ms),
             report.endpoint_id
         );
     }
@@ -7404,6 +7660,9 @@ fn run_ux_daemon_client_command(
             serde_json::to_string_pretty(&resp)
                 .map_err(|err| RunError::Internal(format!("serializing mantled response: {err}")))?
         );
+        if let crate::mantled_daemon::MantledResponse::Error { message } = resp {
+            return Err(RunError::Internal(message));
+        }
     } else {
         match resp {
             crate::mantled_daemon::MantledResponse::Pong {
@@ -7444,6 +7703,9 @@ fn run_ux_daemon_client_command(
             }
             crate::mantled_daemon::MantledResponse::ShutdownAck => {
                 println!("mantled stopped cleanly");
+            }
+            crate::mantled_daemon::MantledResponse::Error { message } => {
+                return Err(RunError::Internal(message));
             }
             other => {
                 println!(
@@ -19368,6 +19630,20 @@ mod eval_cache_cli_tests {
         );
         assert!(parse_eval_args(&["mantle", "share", "./artifact.tar"]).is_ok());
         assert!(parse_eval_args(&["mantle", "pull", "blobdemo", "--out", "/tmp/out.tar"]).is_ok());
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "pull",
+                "blobdemo",
+                "-o",
+                "/tmp/out",
+                "--range",
+                "0:4096",
+                "--repeats",
+                "3",
+            ])
+            .is_ok()
+        );
         assert!(parse_eval_args(&["mantle", "elf", "shrinkwrap", "/bin/sh", "--storeld"]).is_ok());
         assert!(parse_eval_args(&["mantle", "completions", "fish"]).is_ok());
         assert!(parse_eval_args(&["mantle", "_complete", "subcommands", "se"]).is_ok());

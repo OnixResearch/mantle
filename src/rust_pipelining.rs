@@ -721,10 +721,103 @@ fn scan_to_brace_or_semicolon(tokens: &[RustToken], mut i: usize) -> usize {
     tokens.len().saturating_sub(1)
 }
 
+/// Builtin outer attributes that cannot inject arbitrary items or rewrite
+/// downstream-visible signatures via proc-macro expansion.
+const SAFE_BUILTIN_OUTER_ATTRS: &[&str] = &[
+    "inline",
+    "cold",
+    "must_use",
+    "allow",
+    "warn",
+    "deny",
+    "forbid",
+    "doc",
+    "deprecated",
+    "cfg",
+    "repr",
+    "derive",
+    "track_caller",
+    "test",
+    "should_panic",
+    "ignore",
+    "no_mangle",
+    "export_name",
+    "link_name",
+    "link_section",
+    "used",
+    "non_exhaustive",
+    "automatically_derived",
+    "diagnostic",
+];
+
+#[derive(Default)]
+struct SemanticExtractState {
+    fallback_full_crate: bool,
+    rpit_sensitive: bool,
+    include_private_types: bool,
+}
+
+fn is_safe_builtin_outer_attr(tokens: &[RustToken], start: usize, end: usize) -> bool {
+    // Expect `#[ <ident> ... ]` or `#[ unsafe ( <ident> ... ) ]`.
+    if start + 2 >= end {
+        return false;
+    }
+    let name_idx = if start + 4 < end
+        && is_ident(tokens.get(start + 2), "unsafe")
+        && is_punct(tokens.get(start + 3), '(')
+    {
+        start + 4
+    } else {
+        start + 2
+    };
+    let Some(RustToken::Ident(name)) = tokens.get(name_idx) else {
+        return false;
+    };
+    // Reject multi-segment paths (e.g. `my_crate::attr`) except `diagnostic::...`.
+    if is_punct(tokens.get(name_idx + 1), ':') && name != "diagnostic" {
+        return false;
+    }
+    SAFE_BUILTIN_OUTER_ATTRS.contains(&name.as_str())
+}
+
+fn file_requires_full_crate_fallback(tokens: &[RustToken]) -> bool {
+    let len = tokens.len();
+    for i in 0..len {
+        // File-inclusion macros anywhere in the crate (including inside fn bodies).
+        if (is_ident(tokens.get(i), "include")
+            || is_ident(tokens.get(i), "include_str")
+            || is_ident(tokens.get(i), "include_bytes"))
+            && is_punct(tokens.get(i + 1), '!')
+        {
+            return true;
+        }
+        // `#[macro_use]`, `#![macro_use]`, `#[proc_macro*]`.
+        if is_punct(tokens.get(i), '#') {
+            let name_idx = if is_punct(tokens.get(i + 1), '!') && is_punct(tokens.get(i + 2), '[') {
+                Some(i + 3)
+            } else if is_punct(tokens.get(i + 1), '[') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(idx) = name_idx
+                && (is_ident(tokens.get(idx), "macro_use")
+                    || is_ident(tokens.get(idx), "proc_macro")
+                    || is_ident(tokens.get(idx), "proc_macro_derive")
+                    || is_ident(tokens.get(idx), "proc_macro_attribute"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_semantic_items(
     tokens: &[RustToken],
     in_trait_impl: bool,
     enclosing_is_generic: bool,
+    state: &mut SemanticExtractState,
     out: &mut Vec<RustToken>,
 ) {
     let len = tokens.len();
@@ -757,6 +850,13 @@ fn extract_semantic_items(
         }
         if i >= len {
             break;
+        }
+
+        // Non-builtin outer attributes (e.g. proc-macro attributes) can rewrite
+        // items arbitrarily; fall back conservatively to full-crate hashing.
+        if attrs.iter().any(|&(s, e)| !is_safe_builtin_outer_attr(tokens, s, e)) {
+            state.fallback_full_crate = true;
+            return;
         }
 
         let item_start = i;
@@ -827,7 +927,10 @@ fn extract_semantic_items(
         if saw_extern && is_punct(tokens.get(i), '{') {
             let close = find_matching_delim(tokens, i, '{', '}');
             let mut inner_out = Vec::new();
-            extract_semantic_items(&tokens[i + 1..close], false, false, &mut inner_out);
+            extract_semantic_items(&tokens[i + 1..close], false, false, state, &mut inner_out);
+            if state.fallback_full_crate {
+                return;
+            }
             if is_pub || !inner_out.is_empty() {
                 push_attrs(out, tokens, &attrs);
                 out.extend_from_slice(&tokens[item_start..i]);
@@ -842,8 +945,10 @@ fn extract_semantic_items(
         // Dispatch on item keyword.
         if is_ident(tokens.get(i), "fn") {
             let sig_end = scan_to_brace_or_semicolon(tokens, i + 1);
-            // Detect generic parameters `<T>` / `<const N: usize>` or `impl Trait` in arg list.
+            // Detect generic parameters `<T>` / `<const N: usize>`, `impl Trait` in arg list,
+            // and Return-Position `impl Trait` (RPIT: `impl` after `->`).
             let mut fn_is_generic = false;
+            let mut has_rpit = false;
             let mut scan = i + 2;
             if is_punct(tokens.get(scan), '<') {
                 let (has_gen, close_ang) = generic_list_has_type_or_const_params(tokens, scan);
@@ -852,17 +957,41 @@ fn extract_semantic_items(
             }
             if is_punct(tokens.get(scan), '(') {
                 let close_paren = find_matching_delim(tokens, scan, '(', ')');
-                if tokens[scan..=close_paren].iter().any(|t| matches!(t, RustToken::Ident(s) if s == "impl")) {
+                if tokens[scan..=close_paren]
+                    .iter()
+                    .any(|t| matches!(t, RustToken::Ident(s) if s == "impl"))
+                {
                     fn_is_generic = true;
+                }
+                let mut r = close_paren + 1;
+                let mut saw_arrow = false;
+                while r < sig_end {
+                    if !saw_arrow
+                        && is_punct(tokens.get(r), '-')
+                        && is_punct(tokens.get(r + 1), '>')
+                    {
+                        saw_arrow = true;
+                        r += 2;
+                        continue;
+                    }
+                    if saw_arrow && is_ident(tokens.get(r), "impl") {
+                        has_rpit = true;
+                        break;
+                    }
+                    r += 1;
                 }
             }
 
             let keep = is_pub || exported_sym || in_trait_impl;
+            if keep && (has_rpit || is_async) {
+                state.rpit_sensitive = true;
+            }
             if is_punct(tokens.get(sig_end), '{') {
                 let body_close = find_matching_delim(tokens, sig_end, '{', '}');
                 if keep {
                     push_attrs(out, tokens, &attrs);
-                    let hash_body = is_const || is_async || fn_is_generic || enclosing_is_generic || inlineable;
+                    let hash_body =
+                        is_const || is_async || has_rpit || fn_is_generic || enclosing_is_generic || inlineable;
                     if hash_body {
                         out.extend_from_slice(&tokens[item_start..=body_close]);
                     } else {
@@ -891,7 +1020,11 @@ fn extract_semantic_items(
             } else {
                 delim
             };
-            if is_pub {
+            // Always hash ALL fields (both `pub` and private) of `pub struct`/`enum`/`union`
+            // because private fields determine `size_of`, alignment, `Drop`, `Send`, `Sync`, `Unpin`.
+            // When the crate is RPIT-sensitive, also hash all private `struct`/`enum`/`union`
+            // definitions because hidden RPIT return types can leak their auto-traits.
+            if is_pub || state.include_private_types {
                 push_attrs(out, tokens, &attrs);
                 out.extend_from_slice(&tokens[item_start..=end]);
             }
@@ -949,7 +1082,10 @@ fn extract_semantic_items(
             if is_punct(tokens.get(delim), '{') {
                 let close = find_matching_delim(tokens, delim, '{', '}');
                 let mut inner_out = Vec::new();
-                extract_semantic_items(&tokens[delim + 1..close], false, false, &mut inner_out);
+                extract_semantic_items(&tokens[delim + 1..close], false, false, state, &mut inner_out);
+                if state.fallback_full_crate {
+                    return;
+                }
                 if is_pub {
                     push_attrs(out, tokens, &attrs);
                     out.extend_from_slice(&tokens[item_start..delim]);
@@ -1011,8 +1147,12 @@ fn extract_semantic_items(
                 &tokens[brace + 1..close],
                 is_trait_impl,
                 enclosing_is_generic || impl_is_generic,
+                state,
                 &mut body_out,
             );
+            if state.fallback_full_crate {
+                return;
+            }
             if is_trait_impl || !body_out.is_empty() {
                 push_attrs(out, tokens, &attrs);
                 out.extend_from_slice(&tokens[item_start..brace]);
@@ -1064,37 +1204,12 @@ fn extract_semantic_items(
             continue;
         }
 
-        // Fallback: top-level macro invocation (e.g. `foo::bar!(...);` or `foo! { ... }`).
-        // Soundness: macros may expand to public items or trait impls, so hash full tokens.
-        let mut j = i;
-        while j < len {
-            match tokens[j] {
-                RustToken::Punct('{') => {
-                    j = find_matching_delim(tokens, j, '{', '}');
-                    break;
-                }
-                RustToken::Punct('(') => {
-                    j = find_matching_delim(tokens, j, '(', ')');
-                    if is_punct(tokens.get(j + 1), ';') {
-                        j += 1;
-                    }
-                    break;
-                }
-                RustToken::Punct('[') => {
-                    j = find_matching_delim(tokens, j, '[', ']');
-                    if is_punct(tokens.get(j + 1), ';') {
-                        j += 1;
-                    }
-                    break;
-                }
-                RustToken::Punct(';') => break,
-                _ => j += 1,
-            }
-        }
-        let end = j.min(len - 1);
-        push_attrs(out, tokens, &attrs);
-        out.extend_from_slice(&tokens[item_start..=end]);
-        i = end + 1;
+        // Fallback: top-level/module-item macro invocation (e.g. `foo::bar!(...);` or `foo! { ... }`)
+        // or unrecognized item construct outside `macro_rules!`.
+        // Soundness: macros may expand to arbitrary `pub` items, trait impls, or private types,
+        // so fall back conservatively to hashing the full normalized token stream of the crate.
+        state.fallback_full_crate = true;
+        return;
     }
 }
 
@@ -1128,10 +1243,15 @@ fn feed_rust_tokens(hasher: &mut blake3::Hasher, tokens: &[RustToken]) {
 /// downstream-visible semantic public API across all `.rs` files under its root.
 ///
 /// Strips all comments and non-semantic whitespace, skips private items and the
-/// bodies of non-generic, non-`const`, non-`async`, non-`#[inline]` `pub fn`s,
-/// while hashing full normalized token bodies for `const fn`/`const`/`static`,
-/// generic functions/impls, `#[inline]`/`#[inline(always)]` functions, `trait`s,
-/// `#[macro_export]` macros, and top-level macro invocations.
+/// bodies of non-generic, non-`const`, non-`async`, non-RPIT, non-`#[inline]`
+/// `pub fn`s, while hashing full normalized token bodies for `const fn`/`const`/`static`,
+/// generic functions/impls, `async fn` and Return-Position `impl Trait` (RPIT) functions
+/// (plus all private `struct`/`enum`/`union` definitions in RPIT-sensitive crates),
+/// `#[inline]`/`#[inline(always)]` functions, `pub struct`/`enum`/`union` (all fields),
+/// and `trait`s. Falls back conservatively to hashing the full comment/whitespace-normalized
+/// token stream of the entire crate on `include*!`, `#[macro_use]`/`#[proc_macro*]`,
+/// non-builtin outer attributes, or any top-level/module-item macro invocation outside
+/// `macro_rules!`.
 pub fn rust_semantic_api_hash(spec: &PipelinedCrateSpec) -> Result<String, RunError> {
     let root_file = crate_root_file(spec);
     let root_dir = root_file
@@ -1150,16 +1270,66 @@ pub fn rust_semantic_api_hash(spec: &PipelinedCrateSpec) -> Result<String, RunEr
         feed(&mut hasher, flag.as_bytes());
     }
 
+    let mut lexed_files: Vec<(String, Vec<RustToken>)> = Vec::with_capacity(files.len());
+    let mut force_full_crate = false;
     for file in &files {
         let text = fs::read_to_string(file).map_err(|e| internal(format!("read {}: {e}", file.display())))?;
         let tokens = lex_rust_source(&text);
-        let mut semantic = Vec::new();
-        extract_semantic_items(&tokens, false, false, &mut semantic);
-        if !semantic.is_empty() {
-            let rel = file.strip_prefix(root_dir).unwrap_or(file);
-            feed(&mut hasher, rel.to_string_lossy().as_bytes());
-            feed_rust_tokens(&mut hasher, &semantic);
+        if file_requires_full_crate_fallback(&tokens) {
+            force_full_crate = true;
         }
+        let rel = file.strip_prefix(root_dir).unwrap_or(file).to_string_lossy().into_owned();
+        lexed_files.push((rel, tokens));
+    }
+
+    if !force_full_crate {
+        let mut state = SemanticExtractState::default();
+        let mut extracted: Vec<(&str, Vec<RustToken>)> = Vec::with_capacity(lexed_files.len());
+        for (rel, tokens) in &lexed_files {
+            let mut semantic = Vec::new();
+            extract_semantic_items(tokens, false, false, &mut state, &mut semantic);
+            if state.fallback_full_crate {
+                force_full_crate = true;
+                break;
+            }
+            if !semantic.is_empty() {
+                extracted.push((rel.as_str(), semantic));
+            }
+        }
+
+        if !force_full_crate {
+            if state.rpit_sensitive {
+                feed(&mut hasher, b"mode:semantic-rpit");
+                let mut rpit_state = SemanticExtractState {
+                    fallback_full_crate: false,
+                    rpit_sensitive: true,
+                    include_private_types: true,
+                };
+                for (rel, tokens) in &lexed_files {
+                    let mut semantic = Vec::new();
+                    extract_semantic_items(tokens, false, false, &mut rpit_state, &mut semantic);
+                    if !semantic.is_empty() {
+                        feed(&mut hasher, rel.as_bytes());
+                        feed_rust_tokens(&mut hasher, &semantic);
+                    }
+                }
+            } else {
+                feed(&mut hasher, b"mode:semantic");
+                for (rel, semantic) in extracted {
+                    feed(&mut hasher, rel.as_bytes());
+                    feed_rust_tokens(&mut hasher, &semantic);
+                }
+            }
+            return Ok(blake3_tag(&hasher));
+        }
+    }
+
+    // Conservative full-crate fallback: hash the full comment/whitespace-normalized
+    // token stream of every `.rs` file in the crate.
+    feed(&mut hasher, b"mode:full-tokens");
+    for (rel, tokens) in &lexed_files {
+        feed(&mut hasher, rel.as_bytes());
+        feed_rust_tokens(&mut hasher, tokens);
     }
 
     Ok(blake3_tag(&hasher))
@@ -3783,5 +3953,207 @@ pub fn compute(x: u64) -> u64 {
         assert!(run4.status.success());
         // 0 + 110 + 20 + 60 = 190
         assert_eq!(String::from_utf8_lossy(&run4.stdout).trim(), "190");
+    }
+
+    #[test]
+    fn rpit_impl_trait_body_change_invalidates_downstream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lib_spec = spec(root, "rpit_lib", &[]);
+
+        // 1) Direct RPIT body change: Send (`u32`) -> !Send (`Rc<u32>`).
+        write(
+            &root.join("rpit_lib/lib.rs"),
+            "pub fn make() -> impl Clone {\n    1u32\n}\n",
+        );
+        let h1 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("rpit_lib/lib.rs"),
+            "pub fn make() -> impl Clone {\n    std::rc::Rc::new(1u32)\n}\n",
+        );
+        let h2 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(
+            h1, h2,
+            "changing the body of a `pub fn -> impl Trait` MUST change rust_semantic_api_hash"
+        );
+
+        // 2) RPIT-sensitive crate: changing a private struct definition MUST also invalidate.
+        write(
+            &root.join("rpit_lib/lib.rs"),
+            concat!(
+                "#[derive(Clone)]\n",
+                "struct Hidden(u32);\n",
+                "pub fn make() -> impl Clone { Hidden(1) }\n",
+            ),
+        );
+        let h3 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("rpit_lib/lib.rs"),
+            concat!(
+                "#[derive(Clone)]\n",
+                "struct Hidden(std::rc::Rc<u32>);\n",
+                "pub fn make() -> impl Clone { Hidden(std::rc::Rc::new(1)) }\n",
+            ),
+        );
+        let h4 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(h3, h4);
+
+        // Even if `make`'s body is identical text, changing private `struct Hidden` alone invalidates!
+        write(
+            &root.join("rpit_lib/lib.rs"),
+            concat!(
+                "#[derive(Clone)]\n",
+                "struct Hidden { val: u32 }\n",
+                "impl Hidden { fn new() -> Self { Self { val: 1 } } }\n",
+                "pub fn make() -> impl Clone { Hidden::new() }\n",
+            ),
+        );
+        let h5 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("rpit_lib/lib.rs"),
+            concat!(
+                "#[derive(Clone)]\n",
+                "struct Hidden { val: std::rc::Rc<u32> }\n",
+                "impl Hidden { fn new() -> Self { Self { val: std::rc::Rc::new(1) } } }\n",
+                "pub fn make() -> impl Clone { Hidden::new() }\n",
+            ),
+        );
+        let h6 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(
+            h5, h6,
+            "private struct field change in an RPIT-sensitive crate MUST change rust_semantic_api_hash"
+        );
+    }
+
+    #[test]
+    fn pub_struct_private_field_change_invalidates_downstream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lib_spec = spec(root, "layout_lib", &[]);
+
+        write(
+            &root.join("layout_lib/lib.rs"),
+            "pub struct S {\n    x: u32,\n}\n",
+        );
+        let h1 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("layout_lib/lib.rs"),
+            "pub struct S {\n    x: u64,\n}\n",
+        );
+        let h2 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(
+            h1, h2,
+            "changing a private field type on a `pub struct` MUST change rust_semantic_api_hash"
+        );
+
+        // Also verify tuple struct private field and `pub union` private field.
+        write(&root.join("layout_lib/lib.rs"), "pub struct T(u32);\n");
+        let t1 = rust_semantic_api_hash(&lib_spec).unwrap();
+        write(&root.join("layout_lib/lib.rs"), "pub struct T(u64);\n");
+        let t2 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn include_or_item_macro_falls_back_conservatively_to_full_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lib_spec = spec(root, "macro_lib", &[]);
+
+        // 1) `include!(...)` triggers conservative full-crate normalized token hash.
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "include!(\"generated.rs\");\n",
+                "fn priv_helper() -> u32 { 1 }\n",
+                "pub fn api() -> u32 { priv_helper() }\n",
+            ),
+        );
+        let inc1 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "include!(\"generated.rs\");\n",
+                "fn priv_helper() -> u32 { 2 }\n",
+                "pub fn api() -> u32 { priv_helper() }\n",
+            ),
+        );
+        let inc2 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(
+            inc1, inc2,
+            "crate with `include!()` must conservatively fall back so private edits change the hash"
+        );
+
+        // 2) Top-level item macro invocation outside `macro_rules!` triggers conservative fallback.
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "define_items!(alpha);\n",
+                "fn priv_helper() -> u32 { 10 }\n",
+                "pub fn api() -> u32 { priv_helper() }\n",
+            ),
+        );
+        let mac1 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "define_items!(alpha);\n",
+                "fn priv_helper() -> u32 { 20 }\n",
+                "pub fn api() -> u32 { priv_helper() }\n",
+            ),
+        );
+        let mac2 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(
+            mac1, mac2,
+            "crate with top-level item macro invocation must fall back so private edits change the hash"
+        );
+
+        // Comments/blank lines still do not perturb the normalized full-token hash.
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "// header comment\n\n",
+                "define_items!(alpha);\n",
+                "/* block comment */\n",
+                "fn priv_helper() -> u32 { 20 }\n",
+                "pub fn api() -> u32 { priv_helper() }\n",
+            ),
+        );
+        let mac2_commented = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_eq!(
+            mac2, mac2_commented,
+            "conservative full-crate fallback must remain comment/whitespace-normalized"
+        );
+
+        // 3) Non-builtin outer attribute (e.g. proc-macro attribute) triggers conservative fallback.
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "#[my_proc_macro::generate]\n",
+                "pub struct S;\n",
+                "fn priv_helper() -> u32 { 1 }\n",
+            ),
+        );
+        let attr1 = rust_semantic_api_hash(&lib_spec).unwrap();
+
+        write(
+            &root.join("macro_lib/lib.rs"),
+            concat!(
+                "#[my_proc_macro::generate]\n",
+                "pub struct S;\n",
+                "fn priv_helper() -> u32 { 2 }\n",
+            ),
+        );
+        let attr2 = rust_semantic_api_hash(&lib_spec).unwrap();
+        assert_ne!(
+            attr1, attr2,
+            "crate with non-builtin outer attribute must fall back so private edits change the hash"
+        );
     }
 }

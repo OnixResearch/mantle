@@ -278,6 +278,7 @@ def start_mantle_share(
     file_path: Path,
     cwd: Path,
     env: Dict[str, str],
+    timeout_s: float = 60.0,
 ) -> Tuple[subprocess.Popen, str, str]:
     """Start `mantle share --json <file>` and return (proc, ticket, blake3_hash_hex)."""
     proc = subprocess.Popen(
@@ -291,7 +292,7 @@ def start_mantle_share(
     ticket = ""
     hash_hex = ""
     buf: List[str] = []
-    deadline = time.monotonic() + 20.0
+    deadline = time.monotonic() + timeout_s
     assert proc.stdout is not None
     while time.monotonic() < deadline:
         line = proc.stdout.readline()
@@ -460,18 +461,29 @@ def run_benchmark_1_remote_cache_pull(
     return res
 
 
+def mantle_pull_supports_range(mantle_bin: str, cwd: Path, env: Dict[str, str]) -> bool:
+    """Return True if the installed `mantle pull` CLI supports `--range` + `--repeats`."""
+    _, _, _, rc, stdout, stderr = run_cmd_measured(
+        [mantle_bin, "pull", "--help"], cwd, env, check=False
+    )
+    help_text = stdout + "\n" + stderr
+    return rc == 0 and "--range" in help_text
+
+
 # =============================================================================
-# BENCHMARK 2: Large-Closure TTFB — Bao Range-Verified Streaming vs Full Download
+# BENCHMARK 2: Large-Closure TTFB — Real Mantle Iroh QUIC Bao Range vs Full Download
 # =============================================================================
 
 def run_benchmark_2_bao_streaming_ttfb(
     tmp: Path,
+    mantle_bin: str,
     closure_mb: int,
     repeats: int,
+    env: Dict[str, str],
 ) -> Dict[str, Any]:
     print(
         f"[fleet-gauntlet] Benchmark 2: {closure_mb} MiB Large-Closure TTFB "
-        "(Bao 16 KiB Range-Verified Streaming vs Full Closure Download + Unpack)...",
+        "(Real Mantle Iroh QUIC Bao 16 KiB Range vs Full Closure Download + Unpack)...",
         file=sys.stderr,
     )
     closure_bytes = closure_mb * 1024 * 1024
@@ -488,7 +500,7 @@ def run_benchmark_2_bao_streaming_ttfb(
 
     blob_sha256 = write_deterministic_file(blob_path, closure_bytes, b"mantle-llvm-256m-closure")
 
-    # Precompute the 16 KiB Bao chunk group digest (outboard tree leaf) and exact target 4 KiB bytes
+    # Precompute the 16 KiB Bao chunk group digest (for fallback) and exact target 4 KiB bytes
     with blob_path.open("rb") as f:
         f.seek(target_group_offset)
         group_bytes = f.read(BAO_CHUNK_GROUP_BYTES)
@@ -496,30 +508,111 @@ def run_benchmark_2_bao_streaming_ttfb(
     expected_group_digest = hashlib.blake2b(group_bytes, digest_size=32).hexdigest()
     expected_target_sha256 = hashlib.sha256(target_bytes).hexdigest()
 
-    srv, _, base_url = start_range_http_server(http_root)
-    bao_range_samples: List[Sample] = []
+    use_real_iroh_range = mantle_pull_supports_range(mantle_bin, tmp, env)
+    warm_stats: Optional[Dict[str, Any]] = None
+    cold_stats: Optional[Dict[str, Any]] = None
+    bao_fallback_samples: List[Sample] = []
     full_download_samples: List[Sample] = []
-    try:
-        # 2a. Bao Range-Verified Streaming (16 KiB HTTP Range + cryptographic chunk verification)
-        range_end = target_group_offset + BAO_CHUNK_GROUP_BYTES - 1
-        for _ in range(repeats):
-            t0 = time.perf_counter()
-            req = urllib.request.Request(
-                f"{base_url}/{blob_path.name}",
-                headers={"Range": f"bytes={target_group_offset}-{range_end}"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                assert resp.status == 206, f"Expected HTTP 206 Partial Content, got {resp.status}"
-                chunk = resp.read()
-            # Verify chunk group digest (Bao-style Merkle leaf verification) before exposing bytes
-            got_group_digest = hashlib.blake2b(chunk, digest_size=32).hexdigest()
-            assert got_group_digest == expected_group_digest, "Bao chunk group verification failed"
-            sliced = chunk[target_offset_in_group : target_offset_in_group + target_size]
-            assert hashlib.sha256(sliced).hexdigest() == expected_target_sha256
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            bao_range_samples.append(Sample(wall_ms, 0.0, self_vmhwm_mib(), len(chunk)))
+    range_blake3 = ""
+    mode = "real_mantle_iroh_quic_bao_range" if use_real_iroh_range else "http_range_fallback"
+    note = ""
 
-        # 2b. Traditional Full Closure Download + Verify + Extract 4 KiB Target File
+    # 2a. Real Mantle Iroh QUIC Bao 16 KiB Range (`mantle share` -> `mantle pull --range <offset>:4096 --repeats N --json`)
+    if use_real_iroh_range:
+        share_proc, ticket, share_blake3 = start_mantle_share(
+            mantle_bin, blob_path, tmp, env, timeout_s=90.0
+        )
+        range_out = tmp / "iroh_bao_range_target.bin"
+        try:
+            if range_out.exists():
+                range_out.unlink()
+            total_repeats = repeats + 1  # 1 cold fetch + `repeats` warm fetches on persistent endpoint
+            _, cpu_ms, rss_mib, _, stdout, _ = run_cmd_measured(
+                [
+                    mantle_bin,
+                    "pull",
+                    ticket,
+                    "--out",
+                    str(range_out),
+                    "--range",
+                    f"{target_abs_offset}:{target_size}",
+                    "--repeats",
+                    str(total_repeats),
+                    "--json",
+                ],
+                tmp,
+                env,
+                check=True,
+            )
+            info = json.loads(stdout)
+            assert info.get("verified") is True, f"mantle pull --range was not verified: {info}"
+            assert range_out.is_file() and range_out.stat().st_size == target_size, (
+                f"Expected {target_size} bytes at {range_out}, got "
+                f"{range_out.stat().st_size if range_out.is_file() else 'missing'}"
+            )
+            got_sha = sha256_file(range_out)
+            assert got_sha == expected_target_sha256, (
+                f"mantle pull --range SHA-256 mismatch: {got_sha} != {expected_target_sha256}"
+            )
+            if info.get("sha256"):
+                assert info["sha256"] == expected_target_sha256, (
+                    f"mantle pull --range JSON sha256 mismatch: {info['sha256']} != {expected_target_sha256}"
+                )
+            range_blake3 = str(info.get("blake3") or share_blake3 or "")
+            wire_bytes = int(info.get("wire_bytes", BAO_CHUNK_GROUP_BYTES))
+            endpoint_bind_ms = float(info.get("endpoint_bind_ms", 0.0))
+            cold_fetch_ms = float(info.get("cold_fetch_ms", 0.0))
+            cold_total_ms = endpoint_bind_ms + cold_fetch_ms
+            warm_ms_vals = [float(x) for x in info.get("warm_samples_ms", [])]
+            if not warm_ms_vals and "warm_p50_ms" in info:
+                warm_ms_vals = [float(info["warm_p50_ms"])]
+            per_iter_cpu = cpu_ms / max(1, total_repeats)
+            warm_stats = summarize_samples(
+                [Sample(w, per_iter_cpu, rss_mib, wire_bytes) for w in warm_ms_vals],
+                target_size,
+            )
+            if "warm_p50_ms" in info:
+                warm_stats["reported_warm_p50_ms"] = round(float(info["warm_p50_ms"]), 2)
+            cold_stats = summarize_samples(
+                [Sample(cold_total_ms, per_iter_cpu, rss_mib, wire_bytes)],
+                target_size,
+            )
+            cold_stats["endpoint_bind_ms"] = round(endpoint_bind_ms, 2)
+            cold_stats["cold_fetch_ms"] = round(cold_fetch_ms, 2)
+            range_out.unlink(missing_ok=True)
+        finally:
+            share_proc.terminate()
+            try:
+                share_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                share_proc.kill()
+
+    # 2b. HTTP raw baseline (+ fallback HTTP Range if installed mantle lacks `--range`)
+    srv, _, base_url = start_range_http_server(http_root)
+    try:
+        if not use_real_iroh_range:
+            note = (
+                "Installed `mantle pull` does not yet expose `--range`; fell back to HTTP 206 Range + "
+                "16 KiB chunk digest verification."
+            )
+            range_end = target_group_offset + BAO_CHUNK_GROUP_BYTES - 1
+            for _ in range(repeats):
+                t0 = time.perf_counter()
+                req = urllib.request.Request(
+                    f"{base_url}/{blob_path.name}",
+                    headers={"Range": f"bytes={target_group_offset}-{range_end}"},
+                )
+                with urllib.request.urlopen(req) as resp:
+                    assert resp.status == 206, f"Expected HTTP 206 Partial Content, got {resp.status}"
+                    chunk = resp.read()
+                got_group_digest = hashlib.blake2b(chunk, digest_size=32).hexdigest()
+                assert got_group_digest == expected_group_digest, "Bao chunk group verification failed"
+                sliced = chunk[target_offset_in_group : target_offset_in_group + target_size]
+                assert hashlib.sha256(sliced).hexdigest() == expected_target_sha256
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                bao_fallback_samples.append(Sample(wall_ms, 0.0, self_vmhwm_mib(), len(chunk)))
+
+        # Full Closure Download + Verify + Extract 4 KiB Target File (HTTP raw baseline)
         for i in range(repeats):
             dst = tmp / f"full_closure_{i}.bin"
             t0 = time.perf_counter()
@@ -545,23 +638,45 @@ def run_benchmark_2_bao_streaming_ttfb(
         srv.shutdown()
         srv.server_close()
 
-    bao_stats = summarize_samples(bao_range_samples, target_size)
     full_stats = summarize_samples(full_download_samples, closure_bytes)
-    ttfb_speedup = (full_stats["p50_ms"] / bao_stats["p50_ms"]) if bao_stats["p50_ms"] > 0 else 1.0
-    wire_reduction = (full_stats["wire_bytes"] / bao_stats["wire_bytes"]) if bao_stats["wire_bytes"] > 0 else 1.0
+    primary_bao_stats = (
+        warm_stats if warm_stats is not None else summarize_samples(bao_fallback_samples, target_size)
+    )
+    ttfb_speedup = (
+        (full_stats["p50_ms"] / primary_bao_stats["p50_ms"])
+        if primary_bao_stats["p50_ms"] > 0
+        else 1.0
+    )
+    wire_reduction = (
+        (full_stats["wire_bytes"] / primary_bao_stats["wire_bytes"])
+        if primary_bao_stats["wire_bytes"] > 0
+        else 1.0
+    )
 
-    return {
+    out_b2: Dict[str, Any] = {
+        "mode": mode,
         "closure_mib": closure_mb,
         "closure_bytes": closure_bytes,
         "target_file_bytes": target_size,
         "target_offset_bytes": target_abs_offset,
         "target_sha256": expected_target_sha256,
-        "bao_range_verified_streaming": bao_stats,
+        "bao_range_verified_streaming": primary_bao_stats,
         "full_closure_download_unpack": full_stats,
         "ttfb_speedup_x": round(ttfb_speedup, 2),
         "wire_reduction_x": round(wire_reduction, 1),
         "verified": True,
     }
+    if warm_stats is not None and cold_stats is not None:
+        out_b2["mantle_iroh_bao_range_warm"] = warm_stats
+        out_b2["mantle_iroh_bao_range_cold"] = cold_stats
+        out_b2["blake3"] = range_blake3
+        out_b2["cold_ttfb_speedup_x"] = round(
+            (full_stats["p50_ms"] / cold_stats["p50_ms"]) if cold_stats["p50_ms"] > 0 else 1.0,
+            2,
+        )
+    if note:
+        out_b2["note"] = note
+    return out_b2
 
 
 # =============================================================================
@@ -790,22 +905,54 @@ def render_markdown(results: Dict[str, Any]) -> str:
         f"## 2. Large-Closure Time-To-First-Byte ({b2['closure_mib']} MiB Closure, 4 KiB Target at Offset {b2['target_offset_bytes']:,})"
     )
     lines.append("")
+    lines.append(f"- **Mode**: `{b2.get('mode', 'unknown')}`")
+    lines.append("")
     lines.append("| Strategy | p50 TTFB (ms) | p95 (ms) | min (ms) | max (ms) | Wire Bytes | Peak RSS (MiB) |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
-    for label, key in [
-        ("Bao 16 KiB Range-Verified Streaming", "bao_range_verified_streaming"),
-        ("Full Closure Download + Verify + Unpack", "full_closure_download_unpack"),
-    ]:
+    if b2.get("mode") == "real_mantle_iroh_quic_bao_range":
+        b2_rows = [
+            (
+                "Mantle Iroh QUIC Bao 16 KiB Range (warm persistent endpoint)",
+                "mantle_iroh_bao_range_warm",
+            ),
+            (
+                "Mantle Iroh QUIC Bao 16 KiB Range (cold one-shot CLI incl. endpoint bind)",
+                "mantle_iroh_bao_range_cold",
+            ),
+            (
+                f"Full {b2['closure_mib']} MiB Closure Download + Verify + Unpack (HTTP raw baseline)",
+                "full_closure_download_unpack",
+            ),
+        ]
+    else:
+        b2_rows = [
+            ("Bao 16 KiB Range-Verified Streaming (HTTP Range fallback)", "bao_range_verified_streaming"),
+            (
+                f"Full {b2['closure_mib']} MiB Closure Download + Verify + Unpack (HTTP raw baseline)",
+                "full_closure_download_unpack",
+            ),
+        ]
+    for label, key in b2_rows:
         st = b2[key]
         lines.append(
             f"| {label} | {st['p50_ms']:.2f} | {st['p95_ms']:.2f} | {st['min_ms']:.2f} | "
             f"{st['max_ms']:.2f} | {st['wire_bytes']:,} | {st['peak_rss_mib']:.1f} |"
         )
     lines.append("")
+    extra_b2 = ""
+    if "mantle_iroh_bao_range_cold" in b2:
+        cs = b2["mantle_iroh_bao_range_cold"]
+        extra_b2 = (
+            f" | **Cold Speedup**: **{b2.get('cold_ttfb_speedup_x', 1.0):.2f}x** "
+            f"(`endpoint_bind_ms={cs.get('endpoint_bind_ms', 0.0):.2f}`, `cold_fetch_ms={cs.get('cold_fetch_ms', 0.0):.2f}`)"
+        )
+    b3_hash = f" | `blake3={b2['blake3'][:16]}...`" if b2.get("blake3") else ""
     lines.append(
-        f"- **TTFB Speedup**: **{b2['ttfb_speedup_x']:.2f}x** | **Wire Reduction**: **{b2['wire_reduction_x']:.1f}x** | "
-        f"`target_sha256={b2['target_sha256'][:16]}...`"
+        f"- **TTFB Speedup (warm)**: **{b2['ttfb_speedup_x']:.2f}x**{extra_b2} | **Wire Reduction**: **{b2['wire_reduction_x']:.1f}x** | "
+        f"`target_sha256={b2['target_sha256'][:16]}...`{b3_hash}"
     )
+    if b2.get("note"):
+        lines.append(f"- **Note**: {b2['note']}")
     lines.append("")
 
     # Benchmark 3
@@ -864,7 +1011,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="mantle-fleet-gauntlet-") as tmp_str:
         tmp = Path(tmp_str)
         b1 = run_benchmark_1_remote_cache_pull(tmp, args.mantle_bin, args.repeats, env)
-        b2 = run_benchmark_2_bao_streaming_ttfb(tmp, args.closure_mb, args.repeats)
+        b2 = run_benchmark_2_bao_streaming_ttfb(tmp, args.mantle_bin, args.closure_mb, args.repeats, env)
         b3 = run_benchmark_3_cross_host_fleet(tmp, args.mantle_bin, args.peer_host, args.repeats, env)
 
     results: Dict[str, Any] = {

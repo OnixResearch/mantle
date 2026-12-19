@@ -12,87 +12,126 @@
     "closure_bytes": 67143680,
     "closure_mib": 64.03,
     "file_count": 16,
-    "sha256": "7812da85f1e30aff9171c93e7bdd8edf29357350bf26d8ca5190dd3462787001",
-    "blake3": "d1adfb54baabc12690bd1a754d6b381783afa04ac632aca26889ba1294a4a5b6",
+    "sha256": "f18ce6158adc3b926b60694df6f8f84feee47d03f8f34889630de14ebb406679",
+    "blake3": "091cb02312a57502ffdf47052537f6a8a23d60056276ee85c3f4a3683b030007",
     "mantle_iroh_quic_pull": {
-      "p50_ms": 1158.53,
-      "p95_ms": 1170.52,
-      "min_ms": 1153.02,
-      "max_ms": 1171.85,
-      "stddev_ms": 9.68,
-      "throughput_mib_s": 55.27,
+      "p50_ms": 1140.91,
+      "p95_ms": 1156.23,
+      "min_ms": 1136.39,
+      "max_ms": 1157.94,
+      "stddev_ms": 11.36,
+      "throughput_mib_s": 56.12,
       "wire_bytes": 67143680,
       "payload_bytes": 67143680,
-      "peak_rss_mib": 99.34,
-      "cpu_ms": 226.72,
+      "peak_rss_mib": 97.77,
+      "cpu_ms": 205.02,
       "samples_ms": [
-        1153.02,
-        1158.53,
-        1171.85
+        1140.91,
+        1136.39,
+        1157.94
       ]
     },
     "http_raw_cache_pull": {
-      "p50_ms": 59.12,
-      "p95_ms": 72.03,
-      "min_ms": 55.6,
-      "max_ms": 73.46,
-      "stddev_ms": 9.46,
-      "throughput_mib_s": 1083.01,
+      "p50_ms": 59.48,
+      "p95_ms": 69.11,
+      "min_ms": 52.68,
+      "max_ms": 70.18,
+      "stddev_ms": 8.82,
+      "throughput_mib_s": 1076.6,
       "wire_bytes": 67143680,
       "payload_bytes": 67143680,
-      "peak_rss_mib": 28.21,
+      "peak_rss_mib": 28.41,
       "cpu_ms": 0.0,
       "samples_ms": [
-        73.46,
-        55.6,
-        59.12
+        70.18,
+        59.48,
+        52.68
       ]
     },
     "verified": true
   },
   "benchmark_2_bao_streaming_ttfb": {
+    "mode": "real_mantle_iroh_quic_bao_range",
     "closure_mib": 256,
     "closure_bytes": 268435456,
     "target_file_bytes": 4096,
     "target_offset_bytes": 182538240,
     "target_sha256": "973cb4d4e2c28777e08d3d424b570767ff3e769970320d7afa6e91d82b0ed19d",
     "bao_range_verified_streaming": {
-      "p50_ms": 1.23,
-      "p95_ms": 1.52,
-      "min_ms": 0.73,
-      "max_ms": 1.55,
-      "stddev_ms": 0.41,
-      "throughput_mib_s": 12.75,
-      "wire_bytes": 16384,
+      "p50_ms": 0.8,
+      "p95_ms": 1.72,
+      "min_ms": 0.74,
+      "max_ms": 1.82,
+      "stddev_ms": 0.61,
+      "throughput_mib_s": 6.09,
+      "wire_bytes": 5128,
       "payload_bytes": 4096,
-      "peak_rss_mib": 29.62,
-      "cpu_ms": 0.0,
+      "peak_rss_mib": 29.85,
+      "cpu_ms": 8.6,
       "samples_ms": [
-        1.55,
-        1.23,
-        0.73
-      ]
+        1.82,
+        0.8,
+        0.74
+      ],
+      "reported_warm_p50_ms": 0.8
     },
     "full_closure_download_unpack": {
-      "p50_ms": 175.46,
-      "p95_ms": 217.37,
-      "min_ms": 174.06,
-      "max_ms": 222.03,
-      "stddev_ms": 27.3,
-      "throughput_mib_s": 1459.06,
+      "p50_ms": 186.61,
+      "p95_ms": 188.22,
+      "min_ms": 173.3,
+      "max_ms": 188.4,
+      "stddev_ms": 8.25,
+      "throughput_mib_s": 1371.81,
       "wire_bytes": 268435456,
       "payload_bytes": 268435456,
-      "peak_rss_mib": 29.62,
+      "peak_rss_mib": 29.08,
       "cpu_ms": 0.0,
       "samples_ms": [
-        222.03,
-        175.46,
-        174.06
+        186.61,
+        188.4,
+        173.3
       ]
     },
-    "ttfb_speedup_x": 142.65,
-    "wire_reduction_x": 16384.0,
-    "verified": true
+    "ttfb_speedup_x": 233.26,
+    "wire_reduction_x": 52347.0,
+    "verified": true,
+    "mantle_iroh_bao_range_warm": {
+      "p50_ms": 0.8,
+      "p95_ms": 1.72,
+      "min_ms": 0.74,
+      "max_ms": 1.82,
+      "stddev_ms": 0.61,
+      "throughput_mib_s": 6.09,
+      "wire_bytes": 5128,
+      "payload_bytes": 4096,
+      "peak_rss_mib": 29.85,
+      "cpu_ms": 8.6,
+      "samples_ms": [
+        1.82,
+        0.8,
+        0.74
+      ],
+      "reported_warm_p50_ms": 0.8
+    },
+    "mantle_iroh_bao_range_cold": {
+      "p50_ms": 4.83,
+      "p95_ms": 4.83,
+      "min_ms": 4.83,
+      "max_ms": 4.83,
+      "stddev_ms": 0.0,
+      "throughput_mib_s": 1.01,
+      "wire_bytes": 5128,
+      "payload_bytes": 4096,
+      "peak_rss_mib": 29.85,
+      "cpu_ms": 8.6,
+      "samples_ms": [
+        4.83
+      ],
+      "endpoint_bind_ms": 2.33,
+      "cold_fetch_ms": 2.5
+    },
+    "blake3": "bc8e2fb72b07c8f73b069d48156342d8ff9ab0fb8eb89f33e24a79dd903d9531",
+    "cold_ttfb_speedup_x": 38.64
   },
   "benchmark_3_cross_host_fleet": {
     "local_host": "aspen3",
@@ -104,54 +143,54 @@
     "notes": [],
     "peer_hostname": "aspen2",
     "cross_host_ssh_rtt": {
-      "p50_ms": 9.17,
-      "p95_ms": 9.63,
-      "min_ms": 8.38,
-      "max_ms": 9.68,
-      "stddev_ms": 0.66,
+      "p50_ms": 24.55,
+      "p95_ms": 25.43,
+      "min_ms": 21.44,
+      "max_ms": 25.53,
+      "stddev_ms": 2.14,
       "throughput_mib_s": 0.0,
       "wire_bytes": 0,
       "payload_bytes": 0,
-      "peak_rss_mib": 29.62,
-      "cpu_ms": 2.61,
+      "peak_rss_mib": 29.08,
+      "cpu_ms": 3.31,
       "samples_ms": [
-        9.68,
-        9.17,
-        8.38
+        25.53,
+        24.55,
+        21.44
       ]
     },
     "cross_host_32m_stream": {
-      "p50_ms": 308.21,
-      "p95_ms": 308.65,
-      "min_ms": 308.19,
-      "max_ms": 308.7,
-      "stddev_ms": 0.29,
-      "throughput_mib_s": 103.83,
+      "p50_ms": 545.71,
+      "p95_ms": 756.47,
+      "min_ms": 504.4,
+      "max_ms": 779.89,
+      "stddev_ms": 148.57,
+      "throughput_mib_s": 58.64,
       "wire_bytes": 33554432,
       "payload_bytes": 33554432,
-      "peak_rss_mib": 29.63,
+      "peak_rss_mib": 29.08,
       "cpu_ms": 0.0,
       "samples_ms": [
-        308.21,
-        308.7,
-        308.19
+        779.89,
+        504.4,
+        545.71
       ]
     },
     "cross_host_iroh_mesh_pull": {
-      "p50_ms": 1362.71,
-      "p95_ms": 1376.04,
-      "min_ms": 1359.54,
-      "max_ms": 1377.52,
-      "stddev_ms": 9.6,
-      "throughput_mib_s": 23.48,
+      "p50_ms": 1954.12,
+      "p95_ms": 1959.37,
+      "min_ms": 1691.15,
+      "max_ms": 1959.96,
+      "stddev_ms": 153.54,
+      "throughput_mib_s": 16.38,
       "wire_bytes": 33554432,
       "payload_bytes": 33554432,
-      "peak_rss_mib": 29.63,
-      "cpu_ms": 4.53,
+      "peak_rss_mib": 29.08,
+      "cpu_ms": 3.54,
       "samples_ms": [
-        1359.54,
-        1362.71,
-        1377.52
+        1959.96,
+        1954.12,
+        1691.15
       ]
     }
   }
