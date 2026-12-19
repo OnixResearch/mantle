@@ -498,9 +498,10 @@ fn compute_input_key(spec: &PipelinedCrateSpec, sources: &SourceSet, dep_hashes:
     blake3_tag(&hasher)
 }
 
-/// Runs `rustc --emit=metadata` for every crate in topological order, skipping
-/// crates whose inputs (own sources + dependency interface hashes) are
-/// unchanged since the previous run recorded in `out_dir` / `prev_rmeta_hashes`.
+/// Runs `rustc --emit=metadata` for every crate in topological waves (executing
+/// independent ready crates concurrently across CPU cores), skipping crates
+/// whose inputs (own sources + dependency interface hashes) are unchanged since
+/// the previous run recorded in `out_dir` / `prev_rmeta_hashes`.
 pub fn execute_pipelined_rust_with_early_cutoff(
     crates: &[PipelinedCrateSpec],
     out_dir: &Path,
@@ -510,65 +511,120 @@ pub fn execute_pipelined_rust_with_early_cutoff(
     let order = topo_order(crates)?;
     fs::create_dir_all(out_dir).map_err(|e| internal(format!("create {}: {e}", out_dir.display())))?;
 
+    // Partition topological order into parallel waves by DAG depth so all
+    // independent ready crates compile concurrently.
+    let mut level_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    for &i in &order {
+        let spec = &crates[i];
+        let level = spec
+            .deps
+            .iter()
+            .filter_map(|d| level_by_name.get(d.as_str()).copied())
+            .max()
+            .map_or(0, |m| m + 1);
+        level_by_name.insert(spec.crate_name.as_str(), level);
+        if waves.len() <= level {
+            waves.resize_with(level + 1, Vec::new);
+        }
+        waves[level].push(i);
+    }
+
+    enum CrateOutcome {
+        Reused {
+            name: String,
+            interface: String,
+            upstream_touched: bool,
+        },
+        Compiled {
+            name: String,
+            interface: String,
+        },
+    }
+
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut upstream_recompiled: BTreeSet<String> = BTreeSet::new();
     let mut compiled_crates = Vec::new();
     let mut skipped_cutoff = 0usize;
     let mut skipped_unchanged = 0usize;
 
-    for &i in &order {
-        let spec = &crates[i];
-        let name = spec.crate_name.as_str();
-        let sources = hash_sources(spec)?;
-        let dep_hashes: BTreeMap<&str, &str> =
-            spec.deps.iter().filter_map(|d| hashes.get(d).map(|h| (d.as_str(), h.as_str()))).collect();
-        let key = compute_input_key(spec, &sources, &dep_hashes);
-        let out = rmeta_path(out_dir, name);
-        let side = sidecar_path(out_dir, name);
-
-        let reusable = read_sidecar(&side).filter(|s| {
-            s.input_key == key
-                && out.is_file()
-                && raw_hash(&out).is_ok_and(|h| h == s.rmeta_raw_blake3)
-                && prev_rmeta_hashes.get(name) == Some(&s.rmeta_interface_blake3)
-        });
-        let upstream_touched = spec.deps.iter().any(|d| upstream_recompiled.contains(d));
-
-        if let Some(sidecar) = reusable {
-            hashes.insert(name.to_string(), sidecar.rmeta_interface_blake3);
-            if upstream_touched {
-                skipped_cutoff += 1;
-                upstream_recompiled.insert(name.to_string());
-            } else {
-                skipped_unchanged += 1;
-            }
-            continue;
-        }
-
-        let argv = base_argv(spec, out_dir, &format!("--emit=metadata={}", out.display()), false);
-        let output = Command::new(&argv[0])
-            .env("RUSTC_BOOTSTRAP", "1")
-            .arg("-Zsrc-hash-algorithm=sha256")
-            .args(&argv[1..])
-            .output()
-            .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
-        if !output.status.success() {
-            return Err(RunError::Build(format!(
-                "rustc --emit=metadata failed for `{name}`: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let interface = interface_hash(&out, &sources)?;
-        let sidecar = RmetaSidecar {
-            input_key: key,
-            rmeta_raw_blake3: raw_hash(&out)?,
-            rmeta_interface_blake3: interface.clone(),
+    for wave in waves {
+        let hashes_ref = &hashes;
+        let upstream_ref = &upstream_recompiled;
+        let wave_results: Vec<Result<CrateOutcome, RunError>> = if wave.len() <= 1 {
+            wave.iter()
+                .map(|&i| {
+                    execute_one_rmeta_crate(&crates[i], out_dir, prev_rmeta_hashes, hashes_ref, upstream_ref)
+                        .map(|(interface, compiled, upstream_touched)| {
+                            let name = crates[i].crate_name.clone();
+                            if compiled {
+                                CrateOutcome::Compiled { name, interface }
+                            } else {
+                                CrateOutcome::Reused {
+                                    name,
+                                    interface,
+                                    upstream_touched,
+                                }
+                            }
+                        })
+                })
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|&i| {
+                        let spec = &crates[i];
+                        scope.spawn(move || {
+                            execute_one_rmeta_crate(spec, out_dir, prev_rmeta_hashes, hashes_ref, upstream_ref).map(
+                                |(interface, compiled, upstream_touched)| {
+                                    let name = spec.crate_name.clone();
+                                    if compiled {
+                                        CrateOutcome::Compiled { name, interface }
+                                    } else {
+                                        CrateOutcome::Reused {
+                                            name,
+                                            interface,
+                                            upstream_touched,
+                                        }
+                                    }
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| internal("parallel rustc worker thread panicked"))?
+                    })
+                    .collect()
+            })
         };
-        let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode sidecar: {e}")))?;
-        write_atomic(&side, &json)?;
-        hashes.insert(name.to_string(), interface);
-        compiled_crates.push(name.to_string());
-        upstream_recompiled.insert(name.to_string());
+
+        for res in wave_results {
+            match res? {
+                CrateOutcome::Reused {
+                    name,
+                    interface,
+                    upstream_touched,
+                } => {
+                    hashes.insert(name.clone(), interface);
+                    if upstream_touched {
+                        skipped_cutoff += 1;
+                        upstream_recompiled.insert(name);
+                    } else {
+                        skipped_unchanged += 1;
+                    }
+                }
+                CrateOutcome::Compiled { name, interface } => {
+                    hashes.insert(name.clone(), interface);
+                    compiled_crates.push(name.clone());
+                    upstream_recompiled.insert(name);
+                }
+            }
+        }
     }
 
     Ok(RmetaEarlyCutoffReport {
@@ -579,6 +635,57 @@ pub fn execute_pipelined_rust_with_early_cutoff(
         rmeta_hashes: hashes,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+fn execute_one_rmeta_crate(
+    spec: &PipelinedCrateSpec,
+    out_dir: &Path,
+    prev_rmeta_hashes: &BTreeMap<String, String>,
+    hashes: &BTreeMap<String, String>,
+    upstream_recompiled: &BTreeSet<String>,
+) -> Result<(String, bool, bool), RunError> {
+    let name = spec.crate_name.as_str();
+    let sources = hash_sources(spec)?;
+    let dep_hashes: BTreeMap<&str, &str> =
+        spec.deps.iter().filter_map(|d| hashes.get(d).map(|h| (d.as_str(), h.as_str()))).collect();
+    let key = compute_input_key(spec, &sources, &dep_hashes);
+    let out = rmeta_path(out_dir, name);
+    let side = sidecar_path(out_dir, name);
+
+    let reusable = read_sidecar(&side).filter(|s| {
+        s.input_key == key
+            && out.is_file()
+            && raw_hash(&out).is_ok_and(|h| h == s.rmeta_raw_blake3)
+            && prev_rmeta_hashes.get(name) == Some(&s.rmeta_interface_blake3)
+    });
+    let upstream_touched = spec.deps.iter().any(|d| upstream_recompiled.contains(d));
+
+    if let Some(sidecar) = reusable {
+        return Ok((sidecar.rmeta_interface_blake3, false, upstream_touched));
+    }
+
+    let argv = base_argv(spec, out_dir, &format!("--emit=metadata={}", out.display()), false);
+    let output = Command::new(&argv[0])
+        .env("RUSTC_BOOTSTRAP", "1")
+        .arg("-Zsrc-hash-algorithm=sha256")
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| internal(format!("spawn {}: {e}", argv[0])))?;
+    if !output.status.success() {
+        return Err(RunError::Build(format!(
+            "rustc --emit=metadata failed for `{name}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let interface = interface_hash(&out, &sources)?;
+    let sidecar = RmetaSidecar {
+        input_key: key,
+        rmeta_raw_blake3: raw_hash(&out)?,
+        rmeta_interface_blake3: interface.clone(),
+    };
+    let json = serde_json::to_vec(&sidecar).map_err(|e| internal(format!("encode sidecar: {e}")))?;
+    write_atomic(&side, &json)?;
+    Ok((interface, true, upstream_touched))
 }
 
 // ---------------------------------------------------------------------------

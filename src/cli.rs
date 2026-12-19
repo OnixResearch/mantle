@@ -6798,7 +6798,7 @@ fn run_ux_serve_command(ctx: &RunContext, action: &ServeAction) -> Result<(), Ru
         } => store_cmd::cmd_store(
             StoreAction::ServeGrpc {
                 bind: *bind,
-                host_store: Some(PathBuf::from("/nix/store")),
+                host_store: Some(ctx.store.clone()),
                 substituters: Vec::new(),
                 trusted_public_keys: Vec::new(),
                 trusted: true,
