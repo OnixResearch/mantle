@@ -4527,6 +4527,11 @@ pub enum StoreAction {
         #[arg(long)]
         export: bool,
 
+        /// Verify every staged executable binary is a pure-static ELF64 binary (rejecting
+        /// `PT_INTERP`, `DT_NEEDED`, `DT_RPATH`, and `DT_RUNPATH`) before mutating the store
+        #[arg(long = "assert-static-elf64")]
+        assert_static_elf64: bool,
+
         /// Local file or directory to ingest
         path: PathBuf,
     },
@@ -4543,6 +4548,21 @@ pub enum StoreAction {
         /// Path to Mantle CA-store Fleet Security TCB directory containing `fleet-tcb-pins.json`
         #[arg(long = "ca-dir")]
         ca_dir: PathBuf,
+
+        /// Atomically emit a canonical `onixos.rising-tide-evidence.v1` JSON receipt on
+        /// verification pass
+        #[arg(long = "emit-rising-tide-receipt")]
+        emit_rising_tide_receipt: Option<PathBuf>,
+
+        /// Optional `provenance_class` value recorded in the emitted Rising-Tide receipt (defaults
+        /// to `fresh_physical_host`)
+        #[arg(long = "provenance-class")]
+        provenance_class: Option<String>,
+
+        /// Optional `host` value recorded in the emitted Rising-Tide receipt (defaults to the
+        /// local hostname)
+        #[arg(long = "host")]
+        host: Option<String>,
     },
     /// Verify a zero-Nix ChaosControl Mantle guest-image manifest
     /// (`chaoscontrol.mantle-guest-image.v1`), live-hash every pinned guest artifact on disk, and
@@ -4556,6 +4576,21 @@ pub enum StoreAction {
         /// `/mantle/store/...` manifest paths during local or mock verification
         #[arg(long = "store-root")]
         store_root: Option<PathBuf>,
+
+        /// Atomically emit a canonical `onixos.rising-tide-evidence.v1` JSON receipt on
+        /// verification pass
+        #[arg(long = "emit-rising-tide-receipt")]
+        emit_rising_tide_receipt: Option<PathBuf>,
+
+        /// Optional `provenance_class` value recorded in the emitted Rising-Tide receipt (defaults
+        /// to `fresh_physical_host`)
+        #[arg(long = "provenance-class")]
+        provenance_class: Option<String>,
+
+        /// Optional `host` value recorded in the emitted Rising-Tide receipt (defaults to the
+        /// local hostname)
+        #[arg(long = "host")]
+        host: Option<String>,
     },
     /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
     PublishUserStore {
@@ -14174,6 +14209,7 @@ fn dispatch_compat_store_passthrough(
             StoreAction::AddPath {
                 name,
                 export: false,
+                assert_static_elf64: false,
                 path,
             }
         }
@@ -19545,16 +19581,24 @@ mod eval_cache_cli_tests {
             "source-tree",
             "/tmp/src",
             "--export",
+            "--assert-static-elf64",
             "--json",
         ])
         .expect("store add-path must parse");
         assert!(add_path.json);
         match add_path.command {
             Command::Store {
-                action: StoreAction::AddPath { name, export, path },
+                action:
+                    StoreAction::AddPath {
+                        name,
+                        export,
+                        assert_static_elf64,
+                        path,
+                    },
             } => {
                 assert_eq!(name.as_deref(), Some("source-tree"));
                 assert!(export);
+                assert!(assert_static_elf64);
                 assert_eq!(path, PathBuf::from("/tmp/src"));
             }
             other => panic!("expected StoreAction::AddPath, got {other:?}"),
@@ -19582,14 +19626,36 @@ mod eval_cache_cli_tests {
             other => panic!("expected StoreAction::Adopt, got {other:?}"),
         }
 
-        let verify_tcb = parse_eval_args(&["mantle", "store", "verify-tcb", "--ca-dir", "/tmp/fleet-tcb", "--json"])
-            .expect("store verify-tcb must parse");
+        let verify_tcb = parse_eval_args(&[
+            "mantle",
+            "store",
+            "verify-tcb",
+            "--ca-dir",
+            "/tmp/fleet-tcb",
+            "--emit-rising-tide-receipt",
+            "/tmp/tcb-receipt.json",
+            "--provenance-class",
+            "fresh_physical_host",
+            "--host",
+            "leviathan",
+            "--json",
+        ])
+        .expect("store verify-tcb must parse");
         assert!(verify_tcb.json);
         match verify_tcb.command {
             Command::Store {
-                action: StoreAction::VerifyTcb { ca_dir },
+                action:
+                    StoreAction::VerifyTcb {
+                        ca_dir,
+                        emit_rising_tide_receipt,
+                        provenance_class,
+                        host,
+                    },
             } => {
                 assert_eq!(ca_dir, PathBuf::from("/tmp/fleet-tcb"));
+                assert_eq!(emit_rising_tide_receipt, Some(PathBuf::from("/tmp/tcb-receipt.json")));
+                assert_eq!(provenance_class.as_deref(), Some("fresh_physical_host"));
+                assert_eq!(host.as_deref(), Some("leviathan"));
             }
             other => panic!("expected StoreAction::VerifyTcb, got {other:?}"),
         }
@@ -19600,16 +19666,28 @@ mod eval_cache_cli_tests {
             "verify-guest-image",
             "--manifest",
             "/tmp/guest-manifest.json",
+            "--emit-rising-tide-receipt",
+            "/tmp/guest-receipt.json",
             "--json",
         ])
         .expect("store verify-guest-image must parse");
         assert!(verify_guest.json);
         match verify_guest.command {
             Command::Store {
-                action: StoreAction::VerifyGuestImage { manifest, store_root },
+                action:
+                    StoreAction::VerifyGuestImage {
+                        manifest,
+                        store_root,
+                        emit_rising_tide_receipt,
+                        provenance_class,
+                        host,
+                    },
             } => {
                 assert_eq!(manifest, PathBuf::from("/tmp/guest-manifest.json"));
                 assert!(store_root.is_none());
+                assert_eq!(emit_rising_tide_receipt, Some(PathBuf::from("/tmp/guest-receipt.json")));
+                assert!(provenance_class.is_none());
+                assert!(host.is_none());
             }
             other => panic!("expected StoreAction::VerifyGuestImage, got {other:?}"),
         }

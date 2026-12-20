@@ -190,12 +190,42 @@ pub fn cmd_store(
     {
         return cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json_output);
     }
-    if let crate::StoreAction::VerifyTcb { ca_dir } = action {
-        return cmd_store_verify_tcb_sync(&ca_dir, is_json_output);
+    if let crate::StoreAction::VerifyTcb {
+        ca_dir,
+        emit_rising_tide_receipt,
+        provenance_class,
+        host,
+    } = action
+    {
+        return cmd_store_verify_tcb_sync(
+            &ca_dir,
+            VerifyReceiptEmitRequest {
+                path: emit_rising_tide_receipt.as_deref(),
+                provenance_class: provenance_class.as_deref(),
+                host: host.as_deref(),
+            },
+            is_json_output,
+        );
     }
-    if let crate::StoreAction::VerifyGuestImage { manifest, store_root } = action {
+    if let crate::StoreAction::VerifyGuestImage {
+        manifest,
+        store_root,
+        emit_rising_tide_receipt,
+        provenance_class,
+        host,
+    } = action
+    {
         let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), output_dir);
-        return cmd_store_verify_guest_image_sync(&manifest, effective_store_root, is_json_output);
+        return cmd_store_verify_guest_image_sync(
+            &manifest,
+            effective_store_root,
+            VerifyReceiptEmitRequest {
+                path: emit_rising_tide_receipt.as_deref(),
+                provenance_class: provenance_class.as_deref(),
+                host: host.as_deref(),
+            },
+            is_json_output,
+        );
     }
     let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
@@ -575,14 +605,45 @@ async fn cmd_store_mutation_or_transfer(
         crate::StoreAction::ElfReadProvenance { elf_path } => {
             cmd_store_elf_read_provenance_action(context, &elf_path)
         }
-        crate::StoreAction::AddPath { name, export, path } => {
-            cmd_store_add_path_action(context, name.as_deref(), export, &path).await
-        }
+        crate::StoreAction::AddPath {
+            name,
+            export,
+            assert_static_elf64,
+            path,
+        } => cmd_store_add_path_action(context, name.as_deref(), export, assert_static_elf64, &path).await,
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
-        crate::StoreAction::VerifyTcb { ca_dir } => cmd_store_verify_tcb_sync(&ca_dir, context.is_json_output),
-        crate::StoreAction::VerifyGuestImage { manifest, store_root } => {
+        crate::StoreAction::VerifyTcb {
+            ca_dir,
+            emit_rising_tide_receipt,
+            provenance_class,
+            host,
+        } => cmd_store_verify_tcb_sync(
+            &ca_dir,
+            VerifyReceiptEmitRequest {
+                path: emit_rising_tide_receipt.as_deref(),
+                provenance_class: provenance_class.as_deref(),
+                host: host.as_deref(),
+            },
+            context.is_json_output,
+        ),
+        crate::StoreAction::VerifyGuestImage {
+            manifest,
+            store_root,
+            emit_rising_tide_receipt,
+            provenance_class,
+            host,
+        } => {
             let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), context.output_dir);
-            cmd_store_verify_guest_image_sync(&manifest, effective_store_root, context.is_json_output)
+            cmd_store_verify_guest_image_sync(
+                &manifest,
+                effective_store_root,
+                VerifyReceiptEmitRequest {
+                    path: emit_rising_tide_receipt.as_deref(),
+                    provenance_class: provenance_class.as_deref(),
+                    host: host.as_deref(),
+                },
+                context.is_json_output,
+            )
         }
         crate::StoreAction::PublishUserStore {
             paths,
@@ -4941,12 +5002,17 @@ async fn cmd_store_add_path_action(
     context: StoreCommandContext<'_>,
     explicit_name: Option<&str>,
     export: bool,
+    assert_static_elf64: bool,
     source_path: &Path,
 ) -> Result<(), RunError> {
     crunch_store::validate_source_path_no_traversal(source_path)
         .map_err(|error| RunError::Build(format!("{error}")))?;
     let resolved_name = resolve_add_path_name(explicit_name, source_path)?;
     crunch_store::validate_nix_store_name(&resolved_name).map_err(|error| RunError::Build(format!("{error}")))?;
+    if assert_static_elf64 {
+        let _report = crunch_store::verify_static_elf64_staged_path(source_path)
+            .map_err(|error| RunError::Build(format!("store add-path --assert-static-elf64 failed: {error}")))?;
+    }
 
     let guard = store_mutation_guard(context, "store-add-path")?;
     let store = open_store_under_guard(context, &guard).await?;
@@ -4954,6 +5020,7 @@ async fn cmd_store_add_path_action(
         source_path,
         name: &resolved_name,
         export,
+        assert_static_elf64,
         signing_key: None,
     })
     .await
@@ -5020,9 +5087,32 @@ async fn cmd_store_adopt_action(context: StoreCommandContext<'_>, paths: &[Strin
     Ok(())
 }
 
-fn cmd_store_verify_tcb_sync(ca_dir: &Path, is_json_output: bool) -> Result<(), RunError> {
+struct VerifyReceiptEmitRequest<'a> {
+    path: Option<&'a Path>,
+    provenance_class: Option<&'a str>,
+    host: Option<&'a str>,
+}
+
+fn cmd_store_verify_tcb_sync(
+    ca_dir: &Path,
+    receipt_req: VerifyReceiptEmitRequest<'_>,
+    is_json_output: bool,
+) -> Result<(), RunError> {
     let report = crunch_store::verify_fleet_tcb_ca_dir(ca_dir)
         .map_err(|error| RunError::Build(format!("store verify-tcb failed: {error}")))?;
+
+    if let Some(receipt_path) = receipt_req.path {
+        let receipt = crunch_store::build_rising_tide_receipt_for_tcb(
+            &report,
+            &crunch_store::RisingTideReceiptParams {
+                provenance_class: receipt_req.provenance_class,
+                host: receipt_req.host,
+            },
+        )
+        .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-tcb: {error}")))?;
+        crunch_store::write_rising_tide_receipt_atomic(receipt_path, &receipt)
+            .map_err(|error| RunError::Build(format!("writing Rising-Tide receipt for verify-tcb: {error}")))?;
+    }
 
     if is_json_output {
         let json = serde_json::to_string_pretty(&report)
@@ -5061,10 +5151,24 @@ fn resolve_guest_image_store_root<'a>(explicit: Option<&'a Path>, output_dir: &'
 fn cmd_store_verify_guest_image_sync(
     manifest_path: &Path,
     store_root: Option<&Path>,
+    receipt_req: VerifyReceiptEmitRequest<'_>,
     is_json_output: bool,
 ) -> Result<(), RunError> {
     let report = crunch_store::verify_guest_image_manifest(manifest_path, store_root)
         .map_err(|error| RunError::Build(format!("store verify-guest-image failed: {error}")))?;
+
+    if let Some(receipt_path) = receipt_req.path {
+        let receipt = crunch_store::build_rising_tide_receipt_for_guest_image(
+            &report,
+            &crunch_store::RisingTideReceiptParams {
+                provenance_class: receipt_req.provenance_class,
+                host: receipt_req.host,
+            },
+        )
+        .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-guest-image: {error}")))?;
+        crunch_store::write_rising_tide_receipt_atomic(receipt_path, &receipt)
+            .map_err(|error| RunError::Build(format!("writing Rising-Tide receipt for verify-guest-image: {error}")))?;
+    }
 
     if is_json_output {
         let json = serde_json::to_string_pretty(&report)

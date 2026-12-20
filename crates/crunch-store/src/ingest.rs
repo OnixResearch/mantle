@@ -54,6 +54,7 @@ use crate::Error;
 use crate::StoreHandle;
 use crate::export::export_castore_to_disk;
 use crate::nix_grpc_server::dir_is_writable;
+use crate::static_elf_gate::verify_static_elf64_staged_path;
 
 /// Maximum byte length of a Nix store path name (`<hash>-<name>`).
 pub const MAX_NIX_STORE_NAME_BYTES: usize = 211;
@@ -110,6 +111,7 @@ pub struct AddPathRequest<'a> {
     pub source_path: &'a Path,
     pub name: &'a str,
     pub export: bool,
+    pub assert_static_elf64: bool,
     pub signing_key: Option<&'a SigningKey<ed25519_dalek::SigningKey>>,
 }
 
@@ -412,6 +414,9 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     validate_source_path_no_traversal(request.source_path)?;
     validate_ingest_root_metadata(request.source_path, "add-path")?;
     validate_fleet_seal_ingest_gate(request.source_path, true)?;
+    if request.assert_static_elf64 {
+        let _report = verify_static_elf64_staged_path(request.source_path)?;
+    }
 
     let blob_service = handle.blob_service();
     let directory_service = handle.directory_service();
@@ -1693,6 +1698,7 @@ mod tests {
             source_path: &file_path,
             name: "greeting.txt",
             export: true,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -1710,6 +1716,7 @@ mod tests {
             source_path: &file_path,
             name: "greeting.txt",
             export: true,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -1736,6 +1743,7 @@ mod tests {
             source_path: &tree_dir,
             name: "sample-tree-1.0",
             export: true,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -1781,6 +1789,7 @@ mod tests {
             source_path: &real_file,
             name: "../escape",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -1791,6 +1800,7 @@ mod tests {
             source_path: &temp.path().join("sub/../real.txt"),
             name: "real.txt",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -1805,6 +1815,7 @@ mod tests {
                 source_path: &symlink_path,
                 name: "root-link",
                 export: false,
+                assert_static_elf64: false,
                 signing_key: None,
             })
             .await
@@ -1967,6 +1978,7 @@ mod tests {
             source_path: &file_path,
             name: "greeting.txt",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -1992,6 +2004,7 @@ mod tests {
             source_path: &file_path,
             name: "greeting.txt",
             export: true,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2110,6 +2123,7 @@ mod tests {
             source_path: &tcb_dir,
             name: "noble-fleet-tcb-v3",
             export: true,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2152,6 +2166,7 @@ mod tests {
             source_path: &tampered_dir,
             name: "tampered-tcb",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2171,6 +2186,7 @@ mod tests {
             source_path: &unpkg_dir,
             name: "unpkg-dir",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2181,6 +2197,7 @@ mod tests {
             source_path: &unpkg_path,
             name: "dev-artifact.unpkg",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2195,6 +2212,7 @@ mod tests {
             source_path: &disguised_dir,
             name: "disguised-unpkg",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2214,6 +2232,7 @@ mod tests {
                 source_path: &legacy_dir,
                 name: &format!("legacy-{label}"),
                 export: false,
+                assert_static_elf64: false,
                 signing_key: None,
             })
             .await
@@ -2240,6 +2259,7 @@ mod tests {
             source_path: &non_fat_dir,
             name: "non-fat-v3",
             export: false,
+            assert_static_elf64: false,
             signing_key: None,
         })
         .await
@@ -2256,6 +2276,7 @@ mod tests {
                 source_path: &escape_dir,
                 name: "symlink-escape-tcb",
                 export: false,
+                assert_static_elf64: false,
                 signing_key: None,
             })
             .await

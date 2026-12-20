@@ -302,7 +302,29 @@ mod tests {
             paths: vec![String::from("/mantle/store/aaaaaaaa")],
         };
         assert_eq!(admit_store_action(&pull), StoreCommandAdmission::NotAdministered);
-        let _ = PathBuf::new();
+        for action in [
+            StoreAction::AddPath {
+                name: Some(String::from("onixos-rescue")),
+                export: true,
+                assert_static_elf64: true,
+                path: PathBuf::from("/tmp/rescue"),
+            },
+            StoreAction::VerifyTcb {
+                ca_dir: PathBuf::from("/tmp/tcb"),
+                emit_rising_tide_receipt: Some(PathBuf::from("/tmp/tcb-receipt.json")),
+                provenance_class: Some(String::from("fresh_physical_host")),
+                host: Some(String::from("leviathan")),
+            },
+            StoreAction::VerifyGuestImage {
+                manifest: PathBuf::from("/tmp/guest.json"),
+                store_root: None,
+                emit_rising_tide_receipt: Some(PathBuf::from("/tmp/guest-receipt.json")),
+                provenance_class: None,
+                host: None,
+            },
+        ] {
+            assert_eq!(admit_store_action(&action), StoreCommandAdmission::NotAdministered);
+        }
     }
 }
 

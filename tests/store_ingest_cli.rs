@@ -595,3 +595,304 @@ fn cli_store_verify_guest_image_live_hashes_artifacts_and_fails_closed_on_1byte_
         .expect("run tampered tcb verify-guest-image");
     assert!(!tcb_fail.status.success(), "1-byte fleet_tcb_ca_dir tamper must exit non-zero");
 }
+
+fn build_cli_elf64_fixture(e_type: u16, phdrs: &[(u32, u64, u64)], tail_payload: &[u8]) -> Vec<u8> {
+    const EHDR_LEN: usize = 64;
+    const PHDR_LEN: usize = 56;
+    let ph_table_len = phdrs.len() * PHDR_LEN;
+    let mut buf = vec![0u8; EHDR_LEN + ph_table_len + tail_payload.len()];
+
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&(EHDR_LEN as u64).to_le_bytes());
+    buf[52..54].copy_from_slice(&(EHDR_LEN as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(PHDR_LEN as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+    for (idx, &(p_type, p_offset, p_filesz)) in phdrs.iter().enumerate() {
+        let base = EHDR_LEN + idx * PHDR_LEN;
+        buf[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
+        buf[base + 8..base + 16].copy_from_slice(&p_offset.to_le_bytes());
+        buf[base + 32..base + 40].copy_from_slice(&p_filesz.to_le_bytes());
+    }
+
+    buf[EHDR_LEN + ph_table_len..].copy_from_slice(tail_payload);
+    buf
+}
+
+fn encode_cli_dyn_entries(entries: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 16);
+    for &(tag, val) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn cli_store_add_path_assert_static_elf64_passes_clean_and_rejects_dynamic_with_zero_store_mutation() {
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_RPATH: u64 = 15;
+    const DT_RUNPATH: u64 = 29;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Clean static non-PIE ELF64 inside `<staged>/bin/onixos-rescue` -> PASS and ingest.
+    let clean_elf = build_cli_elf64_fixture(ET_EXEC, &[(PT_LOAD, 120, 4)], b"CODE");
+    let clean_staged = temp.path().join("clean-rescue-pkg");
+    fs::create_dir_all(clean_staged.join("bin")).expect("mkdir clean bin");
+    fs::write(clean_staged.join("bin/onixos-rescue"), &clean_elf).expect("write clean elf");
+
+    let ok_state = temp.path().join("ok-state");
+    let ok_store = temp.path().join("ok-store");
+    let pass_out = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&ok_store)
+        .arg("--state-dir")
+        .arg(&ok_state)
+        .args([
+            "store",
+            "add-path",
+            "--name",
+            "onixos-rescue-static",
+            "--export",
+            "--assert-static-elf64",
+            "--json",
+        ])
+        .arg(&clean_staged)
+        .output()
+        .expect("run add-path --assert-static-elf64 pass");
+    assert!(
+        pass_out.status.success(),
+        "clean static ELF64 add-path must succeed: stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_json: Value = serde_json::from_slice(&pass_out.stdout).expect("valid JSON");
+    assert!(pass_json["store_path"].as_str().is_some_and(|p| p.ends_with("-onixos-rescue-static")));
+
+    // 2. Single clean static ELF64 file -> PASS.
+    let single_bin = temp.path().join("single-rescue");
+    fs::write(&single_bin, &clean_elf).expect("write single clean elf");
+    let single_out = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&ok_store)
+        .arg("--state-dir")
+        .arg(&ok_state)
+        .args(["store", "add-path", "--name", "single-rescue", "--assert-static-elf64"])
+        .arg(&single_bin)
+        .output()
+        .expect("run single-file add-path --assert-static-elf64");
+    assert!(
+        single_out.status.success(),
+        "single-file static ELF64 must succeed: stderr={}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+
+    // 3. Failing cases: PT_INTERP, static-pie DT_RUNPATH, DT_RPATH, DT_NEEDED -> FAIL CLOSED with ZERO
+    //    mutation to fresh state_dir and store_dir!
+    let interp_payload = b"/nix/store/00000000000000000000000000000000-glibc/lib/ld-linux-x86-64.so.2\0";
+    let interp_elf = build_cli_elf64_fixture(ET_DYN, &[(PT_INTERP, 120, interp_payload.len() as u64)], interp_payload);
+    let runpath_dyn = encode_cli_dyn_entries(&[(DT_RUNPATH, 16), (DT_NULL, 0)]);
+    let runpath_elf = build_cli_elf64_fixture(ET_DYN, &[(PT_DYNAMIC, 120, runpath_dyn.len() as u64)], &runpath_dyn);
+    let rpath_dyn = encode_cli_dyn_entries(&[(DT_RPATH, 16), (DT_NULL, 0)]);
+    let rpath_elf = build_cli_elf64_fixture(ET_EXEC, &[(PT_DYNAMIC, 120, rpath_dyn.len() as u64)], &rpath_dyn);
+    let needed_dyn = encode_cli_dyn_entries(&[(DT_NEEDED, 16), (DT_NULL, 0)]);
+    let needed_elf = build_cli_elf64_fixture(ET_DYN, &[(PT_DYNAMIC, 120, needed_dyn.len() as u64)], &needed_dyn);
+
+    for (case_name, elf_bytes, expected_token) in [
+        ("pt-interp", interp_elf.as_slice(), "PT_INTERP (3)"),
+        ("dt-runpath", runpath_elf.as_slice(), "DT_RUNPATH (29)"),
+        ("dt-rpath", rpath_elf.as_slice(), "DT_RPATH (15)"),
+        ("dt-needed", needed_elf.as_slice(), "DT_NEEDED (1)"),
+    ] {
+        let bad_staged = temp.path().join(format!("bad-{case_name}"));
+        fs::create_dir_all(bad_staged.join("bin")).expect("mkdir bad bin");
+        fs::write(bad_staged.join("bin/rescue"), elf_bytes).expect("write bad elf");
+
+        let fresh_state = temp.path().join(format!("state-{case_name}"));
+        let fresh_store = temp.path().join(format!("store-{case_name}"));
+        let fail_out = mantle_cmd_hermetic_path()
+            .args(["--nix-compat", "--store"])
+            .arg(&fresh_store)
+            .arg("--state-dir")
+            .arg(&fresh_state)
+            .args([
+                "store",
+                "add-path",
+                "--name",
+                case_name,
+                "--export",
+                "--assert-static-elf64",
+            ])
+            .arg(&bad_staged)
+            .output()
+            .expect("run failing add-path --assert-static-elf64");
+        assert!(!fail_out.status.success(), "{case_name} must fail closed");
+        let stderr = String::from_utf8_lossy(&fail_out.stderr);
+        assert!(stderr.contains(expected_token), "{case_name} stderr should mention {expected_token}, got: {stderr}");
+        assert!(!fresh_state.exists(), "{case_name} rejection must leave ZERO state_dir mutation");
+        assert!(!fresh_store.exists(), "{case_name} rejection must leave ZERO store_dir mutation");
+    }
+}
+
+#[test]
+fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_closed() {
+    use crunch_store::MANTLE_GUEST_IMAGE_MANIFEST_SCHEMA_V1;
+    use crunch_store::MantleGuestImageManifest;
+    use crunch_store::compute_guest_image_closure_digest;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mock_store = temp.path().join("mock-store");
+
+    let kernel_rel = "0000000000000000000000000000000a-linux-6.12/bzImage";
+    let initrd_rel = "0000000000000000000000000000000b-initrd/initrd.zst";
+    let guest_rel = "0000000000000000000000000000000c-molten-guest-node/bin/molten-guest-node";
+    let tcb_rel = "0000000000000000000000000000000e-noble-fleet-tcb";
+
+    let kernel_bytes = b"RT-GUEST-KERNEL-V1";
+    let initrd_bytes = b"RT-GUEST-INITRD-V1";
+    let guest_bytes = b"\x7fELF-rt-guest-bin-v1";
+    for (rel, data) in [
+        (kernel_rel, kernel_bytes.as_slice()),
+        (initrd_rel, initrd_bytes.as_slice()),
+        (guest_rel, guest_bytes.as_slice()),
+    ] {
+        let full = mock_store.join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(&full, data).expect("write artifact");
+    }
+    let tcb_dir = mock_store.join(tcb_rel);
+    seed_four_bundle_tcb_cli_dir(&tcb_dir);
+
+    let mut manifest = MantleGuestImageManifest {
+        schema: MANTLE_GUEST_IMAGE_MANIFEST_SCHEMA_V1.to_string(),
+        profile: "chaoscontrol-three-guest-raft-v1".to_string(),
+        target_arch: "x86_64-linux".to_string(),
+        nix_free: true,
+        kernel_path: format!("/mantle/store/{kernel_rel}"),
+        kernel_blake3: blake3::hash(kernel_bytes).to_hex().to_string(),
+        initrd_path: format!("/mantle/store/{initrd_rel}"),
+        initrd_blake3: blake3::hash(initrd_bytes).to_hex().to_string(),
+        guest_bin_path: format!("/mantle/store/{guest_rel}"),
+        guest_bin_blake3: blake3::hash(guest_bytes).to_hex().to_string(),
+        rescue_bin_path: None,
+        rescue_bin_blake3: None,
+        fleet_tcb_ca_dir: Some(format!("/mantle/store/{tcb_rel}")),
+        closure_digest_blake3: String::new(),
+        non_claims: vec!["Does not attest live KVM host firmware.".to_string()],
+    };
+    manifest.closure_digest_blake3 = compute_guest_image_closure_digest(&manifest);
+    let manifest_path = temp.path().join("guest-manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).expect("serialize manifest"))
+        .expect("write manifest");
+
+    // 1. `verify-guest-image --emit-rising-tide-receipt` writes canonical receipt on PASS.
+    let guest_receipt_path = temp.path().join("receipts/guest-evidence.json");
+    let guest_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--store-root")
+        .arg(&mock_store)
+        .arg("--emit-rising-tide-receipt")
+        .arg(&guest_receipt_path)
+        .args(["--provenance-class", "fresh_physical_host", "--host", "leviathan-01"])
+        .output()
+        .expect("run verify-guest-image with receipt");
+    assert!(
+        guest_out.status.success(),
+        "verify-guest-image --emit-rising-tide-receipt failed: stderr={}",
+        String::from_utf8_lossy(&guest_out.stderr)
+    );
+    let guest_receipt: Value = serde_json::from_slice(&fs::read(&guest_receipt_path).expect("read guest receipt"))
+        .expect("valid receipt JSON");
+    assert_eq!(guest_receipt["schema"], "onixos.rising-tide-evidence.v1");
+    assert_eq!(guest_receipt["repo"], "Mantle");
+    assert_eq!(guest_receipt["provenance_class"], "fresh_physical_host");
+    assert_eq!(guest_receipt["status"], "verified");
+    assert_eq!(guest_receipt["subject_digest_blake3"], manifest.closure_digest_blake3);
+    assert_eq!(guest_receipt["host"], "leviathan-01");
+    assert_eq!(guest_receipt["arch"], std::env::consts::ARCH);
+    let non_claims = guest_receipt["non_claims"].as_array().expect("non_claims array");
+    assert!(!non_claims.is_empty());
+    assert!(
+        non_claims
+            .iter()
+            .any(|v| v == "store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum")
+    );
+
+    // 2. `verify-tcb --emit-rising-tide-receipt` writes canonical receipt on PASS (default provenance &
+    //    host).
+    let tcb_receipt_path = temp.path().join("receipts/tcb-evidence.json");
+    let tcb_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&tcb_dir)
+        .arg("--emit-rising-tide-receipt")
+        .arg(&tcb_receipt_path)
+        .output()
+        .expect("run verify-tcb with receipt");
+    assert!(
+        tcb_out.status.success(),
+        "verify-tcb --emit-rising-tide-receipt failed: stderr={}",
+        String::from_utf8_lossy(&tcb_out.stderr)
+    );
+    let tcb_receipt: Value = serde_json::from_slice(&fs::read(&tcb_receipt_path).expect("read tcb receipt"))
+        .expect("valid tcb receipt JSON");
+    assert_eq!(tcb_receipt["schema"], "onixos.rising-tide-evidence.v1");
+    assert_eq!(tcb_receipt["repo"], "Mantle");
+    assert_eq!(tcb_receipt["provenance_class"], "fresh_physical_host");
+    assert_eq!(tcb_receipt["status"], "verified");
+    assert!(tcb_receipt["subject_digest_blake3"].as_str().is_some_and(|hex| hex.len() == 64));
+    assert!(tcb_receipt["host"].as_str().is_some_and(|host| !host.is_empty()));
+    assert_eq!(tcb_receipt["arch"], std::env::consts::ARCH);
+    assert_eq!(
+        tcb_receipt["non_claims"],
+        serde_json::json!(["store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum"])
+    );
+
+    // 3. On verification failure (1-byte tamper), NEITHER command writes a receipt file!
+    let kernel_disk = mock_store.join(kernel_rel);
+    let mut tampered = kernel_bytes.to_vec();
+    tampered[0] ^= 0x01;
+    fs::write(&kernel_disk, &tampered).expect("tamper kernel");
+
+    let fail_guest_receipt = temp.path().join("receipts/must-not-exist-guest.json");
+    let guest_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--store-root")
+        .arg(&mock_store)
+        .arg("--emit-rising-tide-receipt")
+        .arg(&fail_guest_receipt)
+        .output()
+        .expect("run failing verify-guest-image with receipt");
+    assert!(!guest_fail.status.success(), "tampered verify-guest-image must exit non-zero");
+    assert!(!fail_guest_receipt.exists(), "receipt must NOT be written when verify-guest-image fails");
+
+    let bundle_path = tcb_dir.join("fleet-crypto-tcb.npkg");
+    let mut bad_bundle = fs::read(&bundle_path).expect("read bundle");
+    let last = bad_bundle.len() - 1;
+    bad_bundle[last] ^= 0x01;
+    fs::write(&bundle_path, &bad_bundle).expect("tamper bundle");
+
+    let fail_tcb_receipt = temp.path().join("receipts/must-not-exist-tcb.json");
+    let tcb_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&tcb_dir)
+        .arg("--emit-rising-tide-receipt")
+        .arg(&fail_tcb_receipt)
+        .output()
+        .expect("run failing verify-tcb with receipt");
+    assert!(!tcb_fail.status.success(), "tampered verify-tcb must exit non-zero");
+    assert!(!fail_tcb_receipt.exists(), "receipt must NOT be written when verify-tcb fails");
+}
