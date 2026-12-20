@@ -2551,6 +2551,7 @@ dependencies = [
  "casita",
  "crunch-action-result-core",
  "crunch-attestation",
+ "crunch-attestation-core",
  "crunch-composition-core",
  "crunch-delta",
  "crunch-gc-core",

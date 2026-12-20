@@ -16,6 +16,7 @@ async-trait = "0.1"
 casita = { git = "https://github.com/cachix/casita", rev = "90404fcb1cfb3d83f2233715448dfefe913f5fd1", default-features = false, features = ["native", "experimental"] }
 crunch-action-result-core = { path = "../crunch-action-result-core" }
 crunch-attestation = { path = "../crunch-attestation" }
+crunch-attestation-core = { path = "../crunch-attestation-core" }
 crunch-composition-core = { path = "../crunch-composition-core" }
 crunch-gc-core = { path = "../crunch-gc-core" }
 crunch-nar = { path = "../crunch-nar" }

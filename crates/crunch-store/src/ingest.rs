@@ -4,11 +4,13 @@
 //! Computes canonical Nix NAR digests (SHA-256, BLAKE3, size) and exact Nix-compatible
 //! fixed-output content-addressed store paths without invoking any `nix` binary.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::io::Write;
 use std::path::Component;
 use std::path::Path;
@@ -17,6 +19,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use crunch_attestation_core::fleet_seal_gate::NPKG_MAX_FILE_BYTES;
+use crunch_attestation_core::fleet_seal_gate::NpkgV3EnvelopeSummary;
+use crunch_attestation_core::fleet_seal_gate::SEAL_BLAKE3_LEN;
+use crunch_attestation_core::fleet_seal_gate::SealRejectReason;
+use crunch_attestation_core::fleet_seal_gate::classify_generation_seal_symlink;
+use crunch_attestation_core::fleet_seal_gate::ct_eq_32;
+use crunch_attestation_core::fleet_seal_gate::verify_npkg_v3_ca_envelope;
 use data_encoding::HEXLOWER;
 use digest::Digest;
 use nix_compat::narinfo::SigningKey;
@@ -27,6 +36,7 @@ use nix_compat::store_path::DIGEST_SIZE;
 use nix_compat::store_path::ENCODED_DIGEST_SIZE;
 use nix_compat::store_path::StorePath;
 use nix_compat::store_path::compress_hash;
+use serde::Deserialize;
 use serde::Serialize;
 use snix_castore::Node;
 use snix_castore::blobservice::BlobService;
@@ -61,7 +71,25 @@ pub const MAX_ADOPT_SCAN_BYTES: u64 = 17_179_869_184;
 pub const MAX_ADOPT_REFERENCES: usize = 16_384;
 /// Maximum store directory entries indexed during adoption reference scanning.
 pub const MAX_STORE_INDEX_ENTRIES: usize = 500_000;
+/// Canonical filename of the Fleet Security TCB pin manifest.
+pub const FLEET_TCB_PINS_FILENAME: &str = "fleet-tcb-pins.json";
+/// Canonical `schema` tag required in `fleet-tcb-pins.json`.
+pub const FLEET_TCB_MANIFEST_SCHEMA: &str = "noble-fleet-tcb-npkg-v3-manifest/v1";
+/// Machine-readable JSON report schema emitted by `mantle store verify-tcb --json`.
+pub const VERIFY_TCB_REPORT_SCHEMA: &str = "mantle.store.verify-tcb.v1";
+/// The 4 canonical Fleet Security TCB `.npkg` v3 bundle filenames.
+pub const REQUIRED_FLEET_TCB_BUNDLES: [&str; 4] = [
+    "fleet-crypto-tcb.npkg",
+    "fleet-gatekeeper-compositor-tcb.npkg",
+    "fleet-storage-sqlite-tcb.npkg",
+    "fleet-decision-antilockout-tcb.npkg",
+];
+/// Dual-architecture ISA requirement for Fleet Security TCB bundles.
+pub const REQUIRED_FLEET_TCB_ISAS: [&str; 2] = ["x86_64", "aarch64"];
+/// Maximum permitted size of `fleet-tcb-pins.json` in bytes (1 MiB).
+pub const MAX_FLEET_TCB_MANIFEST_BYTES: usize = 1024 * 1024;
 
+const DEV_CI_LMS_PUBKEY_BLAKE3_HEX: &str = "68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8";
 const SCAN_READ_BUFFER_BYTES: usize = 65_536;
 const MAX_STAGING_CLEANUP_NODES: u32 = 200_000;
 const SHA256_DIGEST_BYTES: usize = 32;
@@ -129,6 +157,39 @@ pub struct AdoptReport {
     pub adopted: u64,
     pub skipped: u64,
     pub paths: Vec<AdoptPathEntry>,
+}
+
+/// Verified structural and cryptographic summary of one Fleet Security TCB `.npkg` v3 bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VerifiedTcbBundleReport {
+    pub bundle_id: String,
+    pub filename: String,
+    pub blake3: String,
+    pub spec_id: String,
+    pub artifact_blake3: String,
+    pub proof_table_blake3: String,
+    pub version: u32,
+    pub flags: u32,
+    pub verification_depth: u32,
+    pub total_file_len: u64,
+    pub proof_table_off: u64,
+    pub proof_table_len: u64,
+    pub proof_entry_count: u32,
+    pub dual_isa_kernels: u64,
+    pub isas: Vec<String>,
+}
+
+/// Structured fail-closed summary returned by `verify_fleet_tcb_ca_dir` (`mantle store
+/// verify-tcb`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VerifyTcbReport {
+    pub schema: String,
+    pub status: String,
+    pub ca_dir: String,
+    pub manifest_schema: String,
+    pub bundle_count: usize,
+    pub total_dual_isa_kernels: u64,
+    pub bundles: Vec<VerifiedTcbBundleReport>,
 }
 
 struct PersistAddedPath<'a> {
@@ -350,6 +411,7 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     validate_nix_store_name(request.name)?;
     validate_source_path_no_traversal(request.source_path)?;
     validate_ingest_root_metadata(request.source_path, "add-path")?;
+    validate_fleet_seal_ingest_gate(request.source_path, true)?;
 
     let blob_service = handle.blob_service();
     let directory_service = handle.directory_service();
@@ -459,6 +521,7 @@ async fn adopt_single_store_path(
 ) -> Result<AdoptPathEntry, Error> {
     let store_dir = handle.store_dir();
     let (store_path, canonical_path) = validate_adopt_path(raw_path, store_dir, canonical_store_root)?;
+    validate_fleet_seal_ingest_gate(&canonical_path, false)?;
     let logical_path = store_path.to_absolute_path_with_prefix(store_dir);
 
     if let Some(existing) =
@@ -1023,6 +1086,559 @@ const fn is_nixbase32_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'a'..=b'z') && !matches!(byte, b'e' | b'o' | b't' | b'u')
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManifestScope {
+    FullFourBundleTcb,
+    IngestDirectory,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFleetTcbManifest {
+    schema: String,
+    #[serde(default, alias = "isas", alias = "architectures")]
+    required_isas: Vec<String>,
+    #[serde(default)]
+    lms_pubkey_blake3: Option<String>,
+    bundles: Vec<RawFleetTcbBundlePin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFleetTcbBundlePin {
+    #[serde(default, alias = "id", alias = "name")]
+    bundle_id: Option<String>,
+    #[serde(alias = "file", alias = "path", alias = "bundle")]
+    filename: String,
+    #[serde(alias = "npkg_blake3", alias = "artifact_blake3")]
+    blake3: String,
+    #[serde(default, alias = "required_isas", alias = "architectures")]
+    isas: Vec<String>,
+    #[serde(default, alias = "kernel_count", alias = "kernels")]
+    dual_isa_kernels: Option<u64>,
+    #[serde(default)]
+    spec_id: Option<String>,
+    #[serde(default)]
+    lms_pubkey_blake3: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FleetTcbBundlePin {
+    bundle_id: String,
+    filename: String,
+    blake3_hex: String,
+    blake3_bytes: [u8; SEAL_BLAKE3_LEN],
+    isas: Vec<String>,
+    dual_isa_kernels: Option<u64>,
+    spec_id_bytes: Option<[u8; SEAL_BLAKE3_LEN]>,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedFleetTcbManifest {
+    schema: String,
+    bundles: Vec<FleetTcbBundlePin>,
+}
+
+#[derive(Default)]
+struct FleetSealTreeScan {
+    manifests: Vec<PathBuf>,
+    npkg_files: Vec<PathBuf>,
+    symlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Fail-closed verification of a Mantle CA-store Fleet Security TCB directory
+/// (`<ca-dir>/fleet-tcb-pins.json` + all 4 canonical fat `.npkg` v3 bundles) via
+/// `crunch_attestation_core::fleet_seal_gate::verify_npkg_v3_ca_envelope`.
+pub fn verify_fleet_tcb_ca_dir(ca_dir: &Path) -> Result<VerifyTcbReport, Error> {
+    validate_source_path_no_traversal(ca_dir)?;
+    let dir_meta = fs::symlink_metadata(ca_dir)
+        .map_err(|error| Error::Store(format!("inspecting TCB CA-store directory '{}': {error}", ca_dir.display())))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(Error::Store(format!("TCB CA-store path '{}' must be a real directory", ca_dir.display())));
+    }
+
+    let scan = scan_fleet_seal_tree(ca_dir)?;
+    validate_scanned_symlinks(&scan.symlinks, true, true)?;
+
+    let manifest_path = ca_dir.join(FLEET_TCB_PINS_FILENAME);
+    let manifest_limit =
+        u64::try_from(MAX_FLEET_TCB_MANIFEST_BYTES).map_err(|_| Error::Store("manifest size bound overflow".into()))?;
+    let manifest_bytes = read_regular_bounded_file(&manifest_path, manifest_limit, FLEET_TCB_PINS_FILENAME)?;
+    let manifest = parse_fleet_tcb_manifest(&manifest_bytes, ManifestScope::FullFourBundleTcb)?;
+
+    let expected_paths: BTreeSet<PathBuf> = manifest.bundles.iter().map(|pin| ca_dir.join(&pin.filename)).collect();
+    for observed_npkg in &scan.npkg_files {
+        if !expected_paths.contains(observed_npkg) {
+            return Err(Error::Store(format!(
+                "unexpected non-canonical .npkg file '{}' in Fleet Security TCB CA directory '{}'",
+                observed_npkg.display(),
+                ca_dir.display()
+            )));
+        }
+    }
+
+    let mut verified_bundles = Vec::with_capacity(manifest.bundles.len());
+    let mut total_dual_isa_kernels: u64 = 0;
+
+    for pin in &manifest.bundles {
+        let bundle_path = ca_dir.join(&pin.filename);
+        let (summary, dual_isa_kernels) = verify_pinned_npkg_file(&bundle_path, pin, true)?;
+        total_dual_isa_kernels = total_dual_isa_kernels.saturating_add(dual_isa_kernels);
+        verified_bundles.push(VerifiedTcbBundleReport {
+            bundle_id: pin.bundle_id.clone(),
+            filename: pin.filename.clone(),
+            blake3: HEXLOWER.encode(&summary.envelope_blake3),
+            spec_id: HEXLOWER.encode(&summary.spec_id),
+            artifact_blake3: HEXLOWER.encode(&summary.artifact_blake3),
+            proof_table_blake3: HEXLOWER.encode(&summary.proof_table_blake3),
+            version: summary.version,
+            flags: summary.flags,
+            verification_depth: summary.verification_depth,
+            total_file_len: summary.total_file_len,
+            proof_table_off: summary.proof_table_off,
+            proof_table_len: summary.proof_table_len,
+            proof_entry_count: summary.proof_entry_count,
+            dual_isa_kernels,
+            isas: pin.isas.clone(),
+        });
+    }
+
+    assert_eq!(verified_bundles.len(), REQUIRED_FLEET_TCB_BUNDLES.len());
+    Ok(VerifyTcbReport {
+        schema: VERIFY_TCB_REPORT_SCHEMA.to_string(),
+        status: "verified".to_string(),
+        ca_dir: ca_dir.display().to_string(),
+        manifest_schema: manifest.schema,
+        bundle_count: verified_bundles.len(),
+        total_dual_isa_kernels,
+        bundles: verified_bundles,
+    })
+}
+
+fn validate_fleet_seal_ingest_gate(root: &Path, enforce_absolute_symlinks: bool) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(root)
+        .map_err(|error| Error::Store(format!("fleet seal gate cannot inspect '{}': {error}", root.display())))?;
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        return validate_single_file_fleet_seal(root);
+    }
+    if !file_type.is_dir() {
+        return Ok(());
+    }
+
+    let scan = scan_fleet_seal_tree(root)?;
+    let is_fleet_tcb_tree = !scan.manifests.is_empty() || !scan.npkg_files.is_empty();
+    validate_scanned_symlinks(&scan.symlinks, is_fleet_tcb_tree, enforce_absolute_symlinks)?;
+
+    if !is_fleet_tcb_tree {
+        return Ok(());
+    }
+
+    let manifest_limit =
+        u64::try_from(MAX_FLEET_TCB_MANIFEST_BYTES).map_err(|_| Error::Store("manifest size bound overflow".into()))?;
+    let mut verified_npkg_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for manifest_path in &scan.manifests {
+        let manifest_dir = manifest_path.parent().ok_or_else(|| {
+            Error::Store(format!("fleet TCB manifest '{}' has no parent directory", manifest_path.display()))
+        })?;
+        let manifest_bytes = read_regular_bounded_file(manifest_path, manifest_limit, FLEET_TCB_PINS_FILENAME)?;
+        let manifest = parse_fleet_tcb_manifest(&manifest_bytes, ManifestScope::IngestDirectory)?;
+        for pin in &manifest.bundles {
+            let bundle_path = manifest_dir.join(&pin.filename);
+            let _ = verify_pinned_npkg_file(&bundle_path, pin, false)?;
+            verified_npkg_paths.insert(bundle_path);
+        }
+    }
+
+    for npkg_path in &scan.npkg_files {
+        if verified_npkg_paths.contains(npkg_path) {
+            continue;
+        }
+        let _ = verify_unpinned_npkg_file(npkg_path)?;
+    }
+
+    Ok(())
+}
+
+fn validate_single_file_fleet_seal(path: &Path) -> Result<(), Error> {
+    if has_extension_ci(path, "unpkg") {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': {}",
+            path.display(),
+            SealRejectReason::UnpkgContainerForbidden
+        )));
+    }
+    if has_extension_ci(path, "npkg") {
+        let _ = verify_unpinned_npkg_file(path)?;
+        return Ok(());
+    }
+    if path.file_name() == Some(OsStr::new(FLEET_TCB_PINS_FILENAME)) {
+        let manifest_limit = u64::try_from(MAX_FLEET_TCB_MANIFEST_BYTES)
+            .map_err(|_| Error::Store("manifest size bound overflow".into()))?;
+        let manifest_bytes = read_regular_bounded_file(path, manifest_limit, FLEET_TCB_PINS_FILENAME)?;
+        let _ = parse_fleet_tcb_manifest(&manifest_bytes, ManifestScope::IngestDirectory)?;
+    }
+    Ok(())
+}
+
+fn scan_fleet_seal_tree(root: &Path) -> Result<FleetSealTreeScan, Error> {
+    let mut scan = FleetSealTreeScan::default();
+    let mut stack = vec![(root.to_path_buf(), 0_u32)];
+    let mut visited: u32 = 0;
+
+    while let Some((dir, depth)) = stack.pop() {
+        visited = visited.saturating_add(1);
+        if visited > MAX_ADOPT_SCAN_NODES || depth > MAX_ADOPT_SCAN_DEPTH {
+            return Err(Error::Store(format!("fleet seal scan exceeded node/depth bound under '{}'", root.display())));
+        }
+        let read_dir = fs::read_dir(&dir).map_err(|error| {
+            Error::Store(format!("reading directory '{}' for fleet seal gate: {error}", dir.display()))
+        })?;
+        let mut child_entries = Vec::new();
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|error| {
+                Error::Store(format!("iterating directory '{}' for fleet seal gate: {error}", dir.display()))
+            })?;
+            child_entries.push(entry);
+        }
+        child_entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in child_entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_ADOPT_SCAN_NODES {
+                return Err(Error::Store(format!("fleet seal scan exceeded node bound under '{}'", root.display())));
+            }
+            let path = entry.path();
+            if has_extension_ci(&path, "unpkg") {
+                return Err(Error::Store(format!(
+                    "fleet seal gate rejected '{}': {}",
+                    path.display(),
+                    SealRejectReason::UnpkgContainerForbidden
+                )));
+            }
+            let file_type = entry.file_type().map_err(|error| {
+                Error::Store(format!("inspecting '{}' for fleet seal gate: {error}", path.display()))
+            })?;
+            if file_type.is_symlink() {
+                if path.file_name() == Some(OsStr::new(FLEET_TCB_PINS_FILENAME)) || has_extension_ci(&path, "npkg") {
+                    return Err(Error::Store(format!(
+                        "fleet seal gate rejected symlink at protected TCB artifact path '{}'",
+                        path.display()
+                    )));
+                }
+                let target = fs::read_link(&path).map_err(|error| {
+                    Error::Store(format!("reading symlink target '{}' for fleet seal gate: {error}", path.display()))
+                })?;
+                scan.symlinks.push((path, target));
+            } else if file_type.is_dir() {
+                stack.push((path, depth.saturating_add(1)));
+            } else if file_type.is_file() {
+                if path.file_name() == Some(OsStr::new(FLEET_TCB_PINS_FILENAME)) {
+                    scan.manifests.push(path);
+                } else if has_extension_ci(&path, "npkg") {
+                    scan.npkg_files.push(path);
+                }
+            }
+        }
+    }
+
+    Ok(scan)
+}
+
+fn validate_scanned_symlinks(
+    symlinks: &[(PathBuf, PathBuf)],
+    require_all: bool,
+    enforce_absolute: bool,
+) -> Result<(), Error> {
+    for (link_path, target) in symlinks {
+        let should_check = require_all || (enforce_absolute && target.is_absolute());
+        if !should_check {
+            continue;
+        }
+        let target_str = target.to_str().ok_or_else(|| {
+            Error::Store(format!("fleet seal gate rejected non-UTF-8 symlink target at '{}'", link_path.display()))
+        })?;
+        classify_generation_seal_symlink(target_str.as_bytes()).map_err(|reason| {
+            Error::Store(format!(
+                "fleet seal symlink hygiene rejected '{}' -> '{}': {reason}",
+                link_path.display(),
+                target_str
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn parse_fleet_tcb_manifest(bytes: &[u8], scope: ManifestScope) -> Result<ParsedFleetTcbManifest, Error> {
+    if bytes.len() > MAX_FLEET_TCB_MANIFEST_BYTES {
+        return Err(Error::Store(format!(
+            "{FLEET_TCB_PINS_FILENAME} size {} exceeds bound {MAX_FLEET_TCB_MANIFEST_BYTES}",
+            bytes.len()
+        )));
+    }
+    let raw: RawFleetTcbManifest = serde_json::from_slice(bytes)
+        .map_err(|error| Error::Store(format!("parsing {FLEET_TCB_PINS_FILENAME}: {error}")))?;
+    if raw.schema != FLEET_TCB_MANIFEST_SCHEMA {
+        return Err(Error::Store(format!(
+            "invalid {FLEET_TCB_PINS_FILENAME} schema '{}': expected '{FLEET_TCB_MANIFEST_SCHEMA}'",
+            raw.schema
+        )));
+    }
+    validate_optional_lms_pubkey("lms_pubkey_blake3", raw.lms_pubkey_blake3.as_deref())?;
+    if raw.bundles.is_empty() {
+        return Err(Error::Store(format!("{FLEET_TCB_PINS_FILENAME} must declare at least one .npkg v3 bundle")));
+    }
+    if raw.bundles.len() > MAX_ADOPT_PATHS {
+        return Err(Error::Store(format!(
+            "{FLEET_TCB_PINS_FILENAME} bundle count {} exceeds limit {MAX_ADOPT_PATHS}",
+            raw.bundles.len()
+        )));
+    }
+
+    let top_isas = if raw.required_isas.is_empty() {
+        Vec::new()
+    } else if scope == ManifestScope::FullFourBundleTcb {
+        check_dual_isas("manifest", &raw.required_isas)?
+    } else {
+        raw.required_isas.clone()
+    };
+
+    let mut by_filename: BTreeMap<String, FleetTcbBundlePin> = BTreeMap::new();
+    for entry in raw.bundles {
+        let filename = validate_manifest_bundle_filename(&entry.filename)?;
+        if scope == ManifestScope::FullFourBundleTcb && !REQUIRED_FLEET_TCB_BUNDLES.contains(&filename.as_str()) {
+            return Err(Error::Store(format!(
+                "{FLEET_TCB_PINS_FILENAME} contains unexpected non-canonical bundle '{filename}'"
+            )));
+        }
+        if by_filename.contains_key(&filename) {
+            return Err(Error::Store(format!("{FLEET_TCB_PINS_FILENAME} declares duplicate bundle '{filename}'")));
+        }
+
+        let blake3_bytes = parse_blake3_hex_32(&format!("bundles[{filename}].blake3"), &entry.blake3)?;
+        validate_optional_lms_pubkey(
+            &format!("bundles[{filename}].lms_pubkey_blake3"),
+            entry.lms_pubkey_blake3.as_deref(),
+        )?;
+        let spec_id_bytes = match entry.spec_id.as_deref() {
+            Some(spec_hex) => Some(parse_blake3_hex_32(&format!("bundles[{filename}].spec_id"), spec_hex)?),
+            None => None,
+        };
+        let effective_isas = if scope == ManifestScope::FullFourBundleTcb {
+            if entry.isas.is_empty() {
+                check_dual_isas(&filename, &top_isas)?
+            } else {
+                check_dual_isas(&filename, &entry.isas)?
+            }
+        } else if entry.isas.is_empty() {
+            top_isas.clone()
+        } else {
+            entry.isas
+        };
+        let default_id = filename.strip_suffix(".npkg").unwrap_or(&filename).to_string();
+        let bundle_id = entry.bundle_id.filter(|id| !id.trim().is_empty()).unwrap_or(default_id);
+
+        by_filename.insert(filename.clone(), FleetTcbBundlePin {
+            bundle_id,
+            filename,
+            blake3_hex: entry.blake3,
+            blake3_bytes,
+            isas: effective_isas,
+            dual_isa_kernels: entry.dual_isa_kernels,
+            spec_id_bytes,
+        });
+    }
+
+    let ordered_bundles = match scope {
+        ManifestScope::FullFourBundleTcb => {
+            let mut ordered = Vec::with_capacity(REQUIRED_FLEET_TCB_BUNDLES.len());
+            for req_file in REQUIRED_FLEET_TCB_BUNDLES {
+                let Some(pin) = by_filename.remove(req_file) else {
+                    return Err(Error::Store(format!(
+                        "{FLEET_TCB_PINS_FILENAME} missing required Fleet Security TCB bundle '{req_file}'"
+                    )));
+                };
+                ordered.push(pin);
+            }
+            ordered
+        }
+        ManifestScope::IngestDirectory => by_filename.into_values().collect(),
+    };
+
+    Ok(ParsedFleetTcbManifest {
+        schema: raw.schema,
+        bundles: ordered_bundles,
+    })
+}
+
+fn verify_pinned_npkg_file(
+    bundle_path: &Path,
+    pin: &FleetTcbBundlePin,
+    require_even_dual_isa: bool,
+) -> Result<(NpkgV3EnvelopeSummary, u64), Error> {
+    let bytes = read_regular_bounded_file(bundle_path, NPKG_MAX_FILE_BYTES, &pin.filename)?;
+    let summary = verify_npkg_v3_ca_envelope(&bytes, &pin.blake3_bytes).map_err(|reason| {
+        Error::Store(format!(
+            "fleet seal gate rejected pinned bundle '{}' ({}): {reason} (expected blake3={})",
+            pin.filename,
+            bundle_path.display(),
+            pin.blake3_hex
+        ))
+    })?;
+    if let Some(expected_spec_id) = &pin.spec_id_bytes
+        && !ct_eq_32(&summary.spec_id, expected_spec_id)
+    {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': header spec_id mismatch against {FLEET_TCB_PINS_FILENAME}",
+            pin.filename
+        )));
+    }
+    if (require_even_dual_isa || pin.dual_isa_kernels.is_some()) && !summary.proof_entry_count.is_multiple_of(2) {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': dual-ISA NPTB proof_entry_count {} is odd",
+            pin.filename, summary.proof_entry_count
+        )));
+    }
+    let dual_isa_kernels = match pin.dual_isa_kernels {
+        Some(declared) => {
+            if declared == 0 || declared.checked_mul(2) != Some(u64::from(summary.proof_entry_count)) {
+                return Err(Error::Store(format!(
+                    "fleet seal gate rejected '{}': declared dual_isa_kernels {declared} disagrees with {} NPTB proof entries",
+                    pin.filename, summary.proof_entry_count
+                )));
+            }
+            declared
+        }
+        None => u64::from(summary.proof_entry_count / 2),
+    };
+    Ok((summary, dual_isa_kernels))
+}
+
+fn verify_unpinned_npkg_file(bundle_path: &Path) -> Result<NpkgV3EnvelopeSummary, Error> {
+    let label = bundle_path.file_name().and_then(OsStr::to_str).unwrap_or(".npkg");
+    let bytes = read_regular_bounded_file(bundle_path, NPKG_MAX_FILE_BYTES, label)?;
+    let self_blake3 = *blake3::hash(&bytes).as_bytes();
+    verify_npkg_v3_ca_envelope(&bytes, &self_blake3)
+        .map_err(|reason| Error::Store(format!("fleet seal gate rejected '{}': {reason}", bundle_path.display())))
+}
+
+fn read_regular_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, Error> {
+    assert!(max_bytes > 0, "file read bound must be positive");
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| Error::Store(format!("inspecting {label} at '{}': {error}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(Error::Store(format!("{label} at '{}' must be a regular non-symlink file", path.display())));
+    }
+    if meta.len() > max_bytes {
+        return Err(Error::Store(format!(
+            "{label} at '{}' size {} exceeds maximum bound {max_bytes} bytes",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let file = fs::File::open(path)
+        .map_err(|error| Error::Store(format!("opening {label} at '{}': {error}", path.display())))?;
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|error| Error::Store(format!("reading {label} at '{}': {error}", path.display())))?;
+    let actual_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    if actual_len > max_bytes {
+        return Err(Error::Store(format!(
+            "{label} at '{}' exceeded maximum bound {max_bytes} bytes during read",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn parse_blake3_hex_32(field: &str, value: &str) -> Result<[u8; SEAL_BLAKE3_LEN], Error> {
+    let valid_chars =
+        value.len() == SEAL_BLAKE3_LEN * 2 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid_chars {
+        return Err(Error::Store(format!(
+            "invalid BLAKE3 hex digest in '{field}': expected 64 lowercase hex characters"
+        )));
+    }
+    let decoded = HEXLOWER
+        .decode(value.as_bytes())
+        .map_err(|error| Error::Store(format!("decoding BLAKE3 hex digest in '{field}': {error}")))?;
+    let digest: [u8; SEAL_BLAKE3_LEN] =
+        decoded.try_into().map_err(|_| Error::Store(format!("invalid BLAKE3 byte length in '{field}'")))?;
+    if digest == [0u8; SEAL_BLAKE3_LEN] {
+        return Err(Error::Store(format!("all-zero BLAKE3 digest is forbidden in '{field}'")));
+    }
+    Ok(digest)
+}
+
+fn validate_optional_lms_pubkey(field: &str, value: Option<&str>) -> Result<(), Error> {
+    let Some(hex) = value else {
+        return Ok(());
+    };
+    let parsed = parse_blake3_hex_32(field, hex)?;
+    let forbidden = parse_blake3_hex_32("DEV_CI_LMS_PUBKEY_BLAKE3_HEX", DEV_CI_LMS_PUBKEY_BLAKE3_HEX)?;
+    if ct_eq_32(&parsed, &forbidden) {
+        return Err(Error::Store(format!(
+            "{FLEET_TCB_PINS_FILENAME} '{field}' references forbidden CI dev LMS public key"
+        )));
+    }
+    Ok(())
+}
+
+fn check_dual_isas(bundle_label: &str, isas: &[String]) -> Result<Vec<String>, Error> {
+    let set: BTreeSet<&str> = isas.iter().map(String::as_str).collect();
+    for req in REQUIRED_FLEET_TCB_ISAS {
+        if !set.contains(req) {
+            return Err(Error::Store(format!(
+                "{FLEET_TCB_PINS_FILENAME} '{bundle_label}' missing required dual-ISA target '{req}'"
+            )));
+        }
+    }
+    let mut ordered = Vec::with_capacity(set.len());
+    for req in REQUIRED_FLEET_TCB_ISAS {
+        ordered.push(req.to_string());
+    }
+    for isa in set {
+        if !REQUIRED_FLEET_TCB_ISAS.contains(&isa) {
+            ordered.push(isa.to_string());
+        }
+    }
+    Ok(ordered)
+}
+
+fn validate_manifest_bundle_filename(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(Error::Store(format!(
+            "invalid bundle filename '{raw}' in {FLEET_TCB_PINS_FILENAME}: path traversal is forbidden"
+        )));
+    }
+    let as_path = Path::new(trimmed);
+    if has_extension_ci(as_path, "unpkg") {
+        return Err(Error::Store(format!(
+            "{FLEET_TCB_PINS_FILENAME} rejected '{trimmed}': {}",
+            SealRejectReason::UnpkgContainerForbidden
+        )));
+    }
+    if !trimmed.ends_with(".npkg") || as_path.file_name() != Some(OsStr::new(trimmed)) {
+        return Err(Error::Store(format!(
+            "invalid bundle filename '{trimmed}' in {FLEET_TCB_PINS_FILENAME}: expected single '<name>.npkg' basename"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn has_extension_ci(path: &Path, expected_ext: &str) -> bool {
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext))
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
@@ -1381,5 +1997,270 @@ mod tests {
         .await
         .expect_err("tampered existing export must fail closed");
         assert!(err.to_string().contains("differs from expected NAR content"));
+    }
+
+    fn build_valid_fat_npkg_v3_fixture(proof_entry_count: u32, seed: u8) -> (Vec<u8>, [u8; 32]) {
+        use crunch_attestation_core::fleet_seal_gate::FLAG_ELF_EXEC;
+        use crunch_attestation_core::fleet_seal_gate::FLAG_FAT_MULTI_ISA;
+        use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_EXEC_TEXT;
+        use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_PROOF_TABLE;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V3;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_ENTRY_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_TABLE_HEADER_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_TABLE_MAGIC;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_V3_DEPTH_SPEC_VERIFIED;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_V3_HEADER_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_VERSION_V3;
+        use crunch_attestation_core::fleet_seal_gate::compute_npkg_v3_ext_header_blake3;
+
+        let pt_off = NPKG_V3_HEADER_BYTES;
+        let pt_len = usize::try_from(NPKG_PROOF_TABLE_HEADER_BYTES).unwrap()
+            + usize::try_from(proof_entry_count).unwrap() * usize::try_from(NPKG_PROOF_ENTRY_BYTES).unwrap()
+            + 64;
+        let payload_len = 64;
+        let total_len = pt_off + pt_len + payload_len;
+        let mut buf = vec![0u8; total_len];
+
+        buf[0..8].copy_from_slice(&NPKG_MAGIC_V3);
+        buf[8..12].copy_from_slice(&NPKG_VERSION_V3.to_le_bytes());
+        let flags = FLAG_HAS_EXEC_TEXT | FLAG_ELF_EXEC | FLAG_FAT_MULTI_ISA | FLAG_HAS_PROOF_TABLE;
+        buf[12..16].copy_from_slice(&flags.to_le_bytes());
+        buf[16..48].copy_from_slice(&[seed.wrapping_add(1); 32]);
+        buf[112..144].copy_from_slice(&[seed.wrapping_add(2); 32]);
+        buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+        // Extension header [512..576)
+        buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
+        buf[520..528].copy_from_slice(&(pt_len as u64).to_le_bytes());
+        buf[528..532].copy_from_slice(&proof_entry_count.to_le_bytes());
+        buf[532..536].copy_from_slice(&NPKG_PROOF_ENTRY_BYTES.to_le_bytes());
+        buf[536..540].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+
+        // NPTB proof table
+        buf[pt_off..pt_off + 8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
+        buf[pt_off + 8..pt_off + 12].copy_from_slice(&proof_entry_count.to_le_bytes());
+
+        // Distinct payload tail bytes
+        for byte in &mut buf[pt_off + pt_len..] {
+            *byte = seed;
+        }
+
+        let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + pt_len]).as_bytes();
+        buf[544..576].copy_from_slice(&pt_b3);
+        let ext_hdr: [u8; 64] = buf[512..576].try_into().unwrap();
+        let ext_b3 = compute_npkg_v3_ext_header_blake3(&ext_hdr);
+        buf[448..480].copy_from_slice(&ext_b3);
+        let hdr_b3 = *blake3::hash(&buf[0..480]).as_bytes();
+        buf[480..512].copy_from_slice(&hdr_b3);
+
+        let digest = *blake3::hash(&buf).as_bytes();
+        (buf, digest)
+    }
+
+    fn seed_valid_four_bundle_tcb_dir(dir: &Path) {
+        fs::create_dir_all(dir).expect("mkdir tcb dir");
+        let specs: [(&str, &str, u32, u8); 4] = [
+            ("fleet-crypto-tcb", "fleet-crypto-tcb.npkg", 20, 0x10),
+            ("fleet-gatekeeper-compositor-tcb", "fleet-gatekeeper-compositor-tcb.npkg", 5, 0x20),
+            ("fleet-storage-sqlite-tcb", "fleet-storage-sqlite-tcb.npkg", 3, 0x30),
+            ("fleet-decision-antilockout-tcb", "fleet-decision-antilockout-tcb.npkg", 4, 0x40),
+        ];
+        let mut bundles = Vec::with_capacity(4);
+        for (bundle_id, filename, kernels, seed) in specs {
+            let (bytes, digest) = build_valid_fat_npkg_v3_fixture(kernels * 2, seed);
+            fs::write(dir.join(filename), &bytes).expect("write tcb npkg");
+            bundles.push(serde_json::json!({
+                "bundle_id": bundle_id,
+                "filename": filename,
+                "blake3": HEXLOWER.encode(&digest),
+                "isas": ["x86_64", "aarch64"],
+                "dual_isa_kernels": kernels,
+            }));
+        }
+        let manifest = serde_json::json!({
+            "schema": FLEET_TCB_MANIFEST_SCHEMA,
+            "required_isas": ["x86_64", "aarch64"],
+            "bundles": bundles,
+        });
+        fs::write(dir.join(FLEET_TCB_PINS_FILENAME), serde_json::to_vec_pretty(&manifest).unwrap())
+            .expect("write fleet-tcb-pins.json");
+    }
+
+    #[tokio::test]
+    async fn add_path_admits_valid_fat_npkg_v3_and_fleet_tcb_pins_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("nix-store");
+        let store = open_test_store(temp.path(), "/nix/store", output_dir.clone()).await;
+
+        let tcb_dir = temp.path().join("noble-fleet-tcb-v3");
+        seed_valid_four_bundle_tcb_dir(&tcb_dir);
+
+        // Allowed generation-seal symlinks (/dev/null mask and /nix/store/<non-empty>) must pass.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/null", tcb_dir.join("masked-unit")).expect("create /dev/null mask");
+            std::os::unix::fs::symlink(
+                "/nix/store/00000000000000000000000000000001-tcb-ref",
+                tcb_dir.join("store-ref"),
+            )
+            .expect("create /nix/store symlink");
+        }
+
+        let res = add_path_to_store(&store, &AddPathRequest {
+            source_path: &tcb_dir,
+            name: "noble-fleet-tcb-v3",
+            export: true,
+            signing_key: None,
+        })
+        .await
+        .expect("valid fat .npkg v3 + fleet-tcb-pins.json directory must be admitted");
+        assert!(res.store_path.starts_with("/nix/store/"));
+        assert!(res.store_path.ends_with("-noble-fleet-tcb-v3"));
+        assert!(res.exported);
+
+        let report = verify_fleet_tcb_ca_dir(&tcb_dir).expect("verify_fleet_tcb_ca_dir must pass");
+        assert_eq!(report.schema, VERIFY_TCB_REPORT_SCHEMA);
+        assert_eq!(report.status, "verified");
+        assert_eq!(report.bundle_count, 4);
+        assert_eq!(report.total_dual_isa_kernels, 32);
+    }
+
+    #[tokio::test]
+    async fn add_path_fails_closed_on_tampered_npkg_v3_unpkg_and_legacy_v1_v2() {
+        use crunch_attestation_core::fleet_seal_gate::FLAG_ELF_EXEC;
+        use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_EXEC_TEXT;
+        use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_PROOF_TABLE;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V1;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V2;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_V3_HEADER_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::UNPKG_MAGIC;
+        use crunch_attestation_core::fleet_seal_gate::compute_npkg_v3_ext_header_blake3;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = open_test_store(temp.path(), "/nix/store", temp.path().join("store")).await;
+
+        // 1. 1-byte tampered `.npkg` v3 inside a `fleet-tcb-pins.json` directory -> FAIL CLOSED.
+        let tampered_dir = temp.path().join("tampered-tcb");
+        seed_valid_four_bundle_tcb_dir(&tampered_dir);
+        let tampered_file = tampered_dir.join("fleet-decision-antilockout-tcb.npkg");
+        let mut tampered_bytes = fs::read(&tampered_file).expect("read bundle");
+        let last_idx = tampered_bytes.len() - 1;
+        tampered_bytes[last_idx] ^= 0x01;
+        fs::write(&tampered_file, &tampered_bytes).expect("write 1-byte tampered bundle");
+
+        let tamper_err = add_path_to_store(&store, &AddPathRequest {
+            source_path: &tampered_dir,
+            name: "tampered-tcb",
+            export: false,
+            signing_key: None,
+        })
+        .await
+        .expect_err("1-byte tampered .npkg v3 must fail closed");
+        assert!(tamper_err.to_string().contains("BLAKE3 digest mismatch"), "unexpected tamper error: {tamper_err}");
+        assert!(verify_fleet_tcb_ca_dir(&tampered_dir).is_err());
+
+        // 2. `.unpkg` file inside a directory AND standalone `.unpkg` file -> FAIL CLOSED.
+        let unpkg_dir = temp.path().join("unpkg-dir");
+        fs::create_dir_all(&unpkg_dir).expect("mkdir unpkg");
+        let mut unpkg_bytes = vec![0u8; NPKG_V3_HEADER_BYTES + 64];
+        unpkg_bytes[0..8].copy_from_slice(&UNPKG_MAGIC);
+        let unpkg_path = unpkg_dir.join("dev-artifact.unpkg");
+        fs::write(&unpkg_path, &unpkg_bytes).expect("write .unpkg");
+
+        let unpkg_dir_err = add_path_to_store(&store, &AddPathRequest {
+            source_path: &unpkg_dir,
+            name: "unpkg-dir",
+            export: false,
+            signing_key: None,
+        })
+        .await
+        .expect_err(".unpkg directory must fail closed");
+        assert!(unpkg_dir_err.to_string().contains(".unpkg"), "unexpected unpkg dir error: {unpkg_dir_err}");
+
+        let unpkg_file_err = add_path_to_store(&store, &AddPathRequest {
+            source_path: &unpkg_path,
+            name: "dev-artifact.unpkg",
+            export: false,
+            signing_key: None,
+        })
+        .await
+        .expect_err("standalone .unpkg file must fail closed");
+        assert!(unpkg_file_err.to_string().contains(".unpkg"), "unexpected unpkg file error: {unpkg_file_err}");
+
+        // Disguised `.unpkg` magic renamed to `.npkg` -> FAIL CLOSED.
+        let disguised_dir = temp.path().join("disguised-unpkg");
+        fs::create_dir_all(&disguised_dir).expect("mkdir disguised");
+        fs::write(disguised_dir.join("sneaky.npkg"), &unpkg_bytes).expect("write disguised unpkg");
+        let disguised_err = add_path_to_store(&store, &AddPathRequest {
+            source_path: &disguised_dir,
+            name: "disguised-unpkg",
+            export: false,
+            signing_key: None,
+        })
+        .await
+        .expect_err("UNPK magic renamed to .npkg must fail closed");
+        assert!(disguised_err.to_string().contains(".unpkg"), "unexpected disguised error: {disguised_err}");
+
+        // 3. Legacy v1 and v2 `.npkg` containers -> FAIL CLOSED.
+        for (label, magic, version) in [("v1", NPKG_MAGIC_V1, 1u32), ("v2", NPKG_MAGIC_V2, 2u32)] {
+            let legacy_dir = temp.path().join(format!("legacy-{label}"));
+            fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+            let mut legacy_bytes = vec![0u8; NPKG_V3_HEADER_BYTES + 64];
+            legacy_bytes[0..8].copy_from_slice(&magic);
+            legacy_bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            fs::write(legacy_dir.join(format!("legacy-{label}.npkg")), &legacy_bytes).expect("write legacy npkg");
+
+            let legacy_err = add_path_to_store(&store, &AddPathRequest {
+                source_path: &legacy_dir,
+                name: &format!("legacy-{label}"),
+                export: false,
+                signing_key: None,
+            })
+            .await
+            .expect_err("legacy v1/v2 .npkg must fail closed");
+            assert!(
+                legacy_err.to_string().contains(&format!("legacy .npkg v{version}")),
+                "unexpected legacy error: {legacy_err}"
+            );
+        }
+
+        // 4. Non-fat `.npkg` v3 (missing FLAG_FAT_MULTI_ISA) -> FAIL CLOSED.
+        let non_fat_dir = temp.path().join("non-fat-v3");
+        fs::create_dir_all(&non_fat_dir).expect("mkdir non-fat");
+        let (mut non_fat, _) = build_valid_fat_npkg_v3_fixture(2, 0x77);
+        let flags_no_fat = FLAG_HAS_EXEC_TEXT | FLAG_ELF_EXEC | FLAG_HAS_PROOF_TABLE;
+        non_fat[12..16].copy_from_slice(&flags_no_fat.to_le_bytes());
+        let ext_hdr: [u8; 64] = non_fat[512..576].try_into().unwrap();
+        let ext_b3 = compute_npkg_v3_ext_header_blake3(&ext_hdr);
+        non_fat[448..480].copy_from_slice(&ext_b3);
+        let hdr_b3 = *blake3::hash(&non_fat[0..480]).as_bytes();
+        non_fat[480..512].copy_from_slice(&hdr_b3);
+        fs::write(non_fat_dir.join("single-isa.npkg"), &non_fat).expect("write non-fat npkg");
+        let non_fat_err = add_path_to_store(&store, &AddPathRequest {
+            source_path: &non_fat_dir,
+            name: "non-fat-v3",
+            export: false,
+            signing_key: None,
+        })
+        .await
+        .expect_err("non-fat .npkg v3 must fail closed");
+        assert!(non_fat_err.to_string().contains("FLAG_FAT_MULTI_ISA"), "unexpected non-fat error: {non_fat_err}");
+
+        // 5. Symlink escape inside a Fleet TCB directory -> FAIL CLOSED.
+        #[cfg(unix)]
+        {
+            let escape_dir = temp.path().join("symlink-escape-tcb");
+            seed_valid_four_bundle_tcb_dir(&escape_dir);
+            std::os::unix::fs::symlink("/etc/passwd", escape_dir.join("bad-link")).expect("create escape symlink");
+            let sym_err = add_path_to_store(&store, &AddPathRequest {
+                source_path: &escape_dir,
+                name: "symlink-escape-tcb",
+                export: false,
+                signing_key: None,
+            })
+            .await
+            .expect_err("symlink escape in Fleet TCB directory must fail closed");
+            assert!(sym_err.to_string().contains("symlink"), "unexpected symlink error: {sym_err}");
+        }
     }
 }

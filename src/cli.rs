@@ -4537,6 +4537,13 @@ pub enum StoreAction {
         #[arg(required = true, num_args = 1..)]
         paths: Vec<String>,
     },
+    /// Verify a Mantle CA-store Fleet Security TCB directory (`fleet-tcb-pins.json` + all 4 fat
+    /// `.npkg` v3 bundles) fail-closed
+    VerifyTcb {
+        /// Path to Mantle CA-store Fleet Security TCB directory containing `fleet-tcb-pins.json`
+        #[arg(long = "ca-dir")]
+        ca_dir: PathBuf,
+    },
     /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
     PublishUserStore {
         /// Target directory for `nix-cache-info`, `.narinfo`, `nar/*.nar.zst`, and `.ls`
@@ -6052,6 +6059,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::ElfReadProvenance { .. } => "store.elf-read-provenance",
         StoreAction::AddPath { .. } => "store.add-path",
         StoreAction::Adopt { .. } => "store.adopt",
+        StoreAction::VerifyTcb { .. } => "store.verify-tcb",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
@@ -19558,6 +19566,18 @@ mod eval_cache_cli_tests {
                 ]);
             }
             other => panic!("expected StoreAction::Adopt, got {other:?}"),
+        }
+
+        let verify_tcb = parse_eval_args(&["mantle", "store", "verify-tcb", "--ca-dir", "/tmp/fleet-tcb", "--json"])
+            .expect("store verify-tcb must parse");
+        assert!(verify_tcb.json);
+        match verify_tcb.command {
+            Command::Store {
+                action: StoreAction::VerifyTcb { ca_dir },
+            } => {
+                assert_eq!(ca_dir, PathBuf::from("/tmp/fleet-tcb"));
+            }
+            other => panic!("expected StoreAction::VerifyTcb, got {other:?}"),
         }
     }
 

@@ -117,6 +117,7 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::ElfReadProvenance { .. }
         | StoreAction::AddPath { .. }
         | StoreAction::Adopt { .. }
+        | StoreAction::VerifyTcb { .. }
         | StoreAction::PublishUserStore { .. }
         | StoreAction::Archive { .. }
         | StoreAction::Composition { .. }

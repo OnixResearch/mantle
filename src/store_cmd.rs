@@ -73,6 +73,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::ElfReadProvenance { .. }
         | Action::AddPath { .. }
         | Action::Adopt { .. }
+        | Action::VerifyTcb { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
@@ -187,6 +188,9 @@ pub fn cmd_store(
     } = action
     {
         return cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json_output);
+    }
+    if let crate::StoreAction::VerifyTcb { ca_dir } = action {
+        return cmd_store_verify_tcb_sync(&ca_dir, is_json_output);
     }
     let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
@@ -570,6 +574,7 @@ async fn cmd_store_mutation_or_transfer(
             cmd_store_add_path_action(context, name.as_deref(), export, &path).await
         }
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
+        crate::StoreAction::VerifyTcb { ca_dir } => cmd_store_verify_tcb_sync(&ca_dir, context.is_json_output),
         crate::StoreAction::PublishUserStore {
             paths,
             cache_dir,
@@ -5001,6 +5006,34 @@ async fn cmd_store_adopt_action(context: StoreCommandContext<'_>, paths: &[Strin
                     println!("skipped {} (already present)", entry.store_path);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_store_verify_tcb_sync(ca_dir: &Path, is_json_output: bool) -> Result<(), RunError> {
+    let report = crunch_store::verify_fleet_tcb_ca_dir(ca_dir)
+        .map_err(|error| RunError::Build(format!("store verify-tcb failed: {error}")))?;
+
+    if is_json_output {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|error| RunError::Internal(format!("serializing store verify-tcb JSON: {error}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "PASS: verified {} Fleet Security TCB .npkg v3 bundles ({} dual-ISA kernels) in {}",
+            report.bundle_count, report.total_dual_isa_kernels, report.ca_dir
+        );
+        for bundle in &report.bundles {
+            println!(
+                "  - {} (v{}, {} B, {} proof entries, {} dual-ISA kernels, blake3={})",
+                bundle.filename,
+                bundle.version,
+                bundle.total_file_len,
+                bundle.proof_entry_count,
+                bundle.dual_isa_kernels,
+                bundle.blake3
+            );
         }
     }
     Ok(())

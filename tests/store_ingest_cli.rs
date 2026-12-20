@@ -298,3 +298,152 @@ fn assert_adopt_fails(prefix: &str, store_dir: &Path, state_dir: &Path, candidat
         .expect("run failing adopt");
     assert!(!out.status.success(), "adopt of unsafe path '{candidate}' must fail");
 }
+
+fn build_valid_npkg_v3_cli_fixture(proof_entry_count: u32, seed: u8) -> (Vec<u8>, String) {
+    const NPKG_V3_HEADER_BYTES: usize = 576;
+    const NPTB_HEADER_BYTES: usize = 16;
+    const NPTB_ENTRY_BYTES: usize = 256;
+    const EXT_HDR_DOMAIN: &str = "noble-npkg-v3-ext-hdr/v1";
+
+    let pt_off = NPKG_V3_HEADER_BYTES;
+    let pt_len = NPTB_HEADER_BYTES + (proof_entry_count as usize) * NPTB_ENTRY_BYTES + 64;
+    let total_len = pt_off + pt_len + 64;
+    let mut buf = vec![0u8; total_len];
+
+    buf[0..8].copy_from_slice(b"NPKG\x03\x00\x00\x00");
+    buf[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let flags: u32 = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6);
+    buf[12..16].copy_from_slice(&flags.to_le_bytes());
+    buf[16..48].copy_from_slice(&[seed.wrapping_add(1); 32]);
+    buf[112..144].copy_from_slice(&[seed.wrapping_add(2); 32]);
+    buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+    buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
+    buf[520..528].copy_from_slice(&(pt_len as u64).to_le_bytes());
+    buf[528..532].copy_from_slice(&proof_entry_count.to_le_bytes());
+    buf[532..536].copy_from_slice(&(NPTB_ENTRY_BYTES as u32).to_le_bytes());
+    buf[536..540].copy_from_slice(&3u32.to_le_bytes());
+
+    buf[pt_off..pt_off + 8].copy_from_slice(b"NPTB\x01\x00\x00\x00");
+    buf[pt_off + 8..pt_off + 12].copy_from_slice(&proof_entry_count.to_le_bytes());
+    for byte in &mut buf[pt_off + pt_len..] {
+        *byte = seed;
+    }
+
+    let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + pt_len]).as_bytes();
+    buf[544..576].copy_from_slice(&pt_b3);
+
+    let mut ext_hasher = blake3::Hasher::new();
+    ext_hasher.update(EXT_HDR_DOMAIN.as_bytes());
+    ext_hasher.update(&[0u8]);
+    ext_hasher.update(&buf[512..576]);
+    buf[448..480].copy_from_slice(ext_hasher.finalize().as_bytes());
+
+    let hdr_b3 = *blake3::hash(&buf[0..480]).as_bytes();
+    buf[480..512].copy_from_slice(&hdr_b3);
+
+    let digest_hex = blake3::hash(&buf).to_hex().to_string();
+    (buf, digest_hex)
+}
+
+fn seed_four_bundle_tcb_cli_dir(dir: &Path) {
+    fs::create_dir_all(dir).expect("mkdir tcb dir");
+    let specs: [(&str, &str, u32, u8); 4] = [
+        ("fleet-crypto-tcb", "fleet-crypto-tcb.npkg", 20, 0x10),
+        ("fleet-gatekeeper-compositor-tcb", "fleet-gatekeeper-compositor-tcb.npkg", 5, 0x20),
+        ("fleet-storage-sqlite-tcb", "fleet-storage-sqlite-tcb.npkg", 3, 0x30),
+        ("fleet-decision-antilockout-tcb", "fleet-decision-antilockout-tcb.npkg", 4, 0x40),
+    ];
+    let mut bundles = Vec::with_capacity(4);
+    for (bundle_id, filename, kernels, seed) in specs {
+        let (bytes, digest_hex) = build_valid_npkg_v3_cli_fixture(kernels * 2, seed);
+        fs::write(dir.join(filename), &bytes).expect("write tcb bundle");
+        bundles.push(serde_json::json!({
+            "bundle_id": bundle_id,
+            "filename": filename,
+            "blake3": digest_hex,
+            "isas": ["x86_64", "aarch64"],
+            "dual_isa_kernels": kernels,
+        }));
+    }
+    let manifest = serde_json::json!({
+        "schema": "noble-fleet-tcb-npkg-v3-manifest/v1",
+        "required_isas": ["x86_64", "aarch64"],
+        "bundles": bundles,
+    });
+    fs::write(dir.join("fleet-tcb-pins.json"), serde_json::to_vec_pretty(&manifest).unwrap())
+        .expect("write fleet-tcb-pins.json");
+}
+
+#[test]
+fn cli_store_verify_tcb_and_add_path_enforce_fleet_seal_gate() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ca_dir = temp.path().join("noble-fleet-tcb");
+    seed_four_bundle_tcb_cli_dir(&ca_dir);
+
+    // 1. `mantle store verify-tcb --ca-dir <PATH> --json` succeeds on valid 4-bundle TCB dir.
+    let json_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&ca_dir)
+        .arg("--json")
+        .output()
+        .expect("run mantle store verify-tcb --json");
+    assert!(
+        json_out.status.success(),
+        "verify-tcb --json failed: stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&json_out.stdout).expect("valid verify-tcb JSON");
+    assert_eq!(report["schema"], "mantle.store.verify-tcb.v1");
+    assert_eq!(report["status"], "verified");
+    assert_eq!(report["bundle_count"], 4);
+    assert_eq!(report["total_dual_isa_kernels"], 32);
+
+    // 2. Human-readable mode succeeds with PASS summary.
+    let human_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&ca_dir)
+        .output()
+        .expect("run mantle store verify-tcb human");
+    assert!(human_out.status.success());
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_stdout.contains("PASS: verified 4 Fleet Security TCB .npkg v3 bundles"));
+
+    // 3. 1-byte tamper causes both `verify-tcb` and `add-path` to fail closed.
+    let target = ca_dir.join("fleet-decision-antilockout-tcb.npkg");
+    let mut tampered = fs::read(&target).expect("read target bundle");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    fs::write(&target, &tampered).expect("write tampered bundle");
+
+    let verify_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&ca_dir)
+        .output()
+        .expect("run tampered verify-tcb");
+    assert!(!verify_fail.status.success(), "tampered verify-tcb must exit non-zero");
+
+    let state_dir = temp.path().join("state");
+    let store_dir = temp.path().join("physical-store");
+    let add_fail = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&store_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["store", "add-path", "--name", "tampered-tcb"])
+        .arg(&ca_dir)
+        .output()
+        .expect("run tampered add-path");
+    assert!(!add_fail.status.success(), "tampered add-path must exit non-zero");
+
+    // 4. `.unpkg` inside CA dir fails closed.
+    let unpkg_ca = temp.path().join("unpkg-tcb");
+    seed_four_bundle_tcb_cli_dir(&unpkg_ca);
+    fs::write(unpkg_ca.join("rogue.unpkg"), b"UNPK\x01\x00\x00\x00").expect("write rogue .unpkg");
+    let unpkg_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&unpkg_ca)
+        .output()
+        .expect("run unpkg verify-tcb");
+    assert!(!unpkg_fail.status.success(), ".unpkg in ca-dir must fail closed");
+}
