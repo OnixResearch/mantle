@@ -5,6 +5,7 @@
 //! fixed-output content-addressed store paths without invoking any `nix` binary.
 
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -58,6 +59,8 @@ pub const MAX_ADOPT_SCAN_DEPTH: u32 = 128;
 pub const MAX_ADOPT_SCAN_BYTES: u64 = 17_179_869_184;
 /// Maximum distinct store references recorded for one adopted path.
 pub const MAX_ADOPT_REFERENCES: usize = 16_384;
+/// Maximum store directory entries indexed during adoption reference scanning.
+pub const MAX_STORE_INDEX_ENTRIES: usize = 500_000;
 
 const SCAN_READ_BUFFER_BYTES: usize = 65_536;
 const MAX_STAGING_CLEANUP_NODES: u32 = 200_000;
@@ -154,8 +157,16 @@ struct MaterializeRequest<'a> {
     output_dir: &'a Path,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum StoreHashIndexEntry {
+    Unique(StorePath<String>),
+    Ambiguous,
+}
+
+type StoreHashIndex = HashMap<[u8; ENCODED_DIGEST_SIZE], StoreHashIndexEntry>;
+
 struct RefScanContext<'a> {
-    prefix: &'a str,
+    store_index: &'a StoreHashIndex,
     blob_service: &'a Arc<dyn BlobService>,
     directory_service: &'a Arc<dyn DirectoryService>,
 }
@@ -418,8 +429,10 @@ pub async fn adopt_store_paths(
     let mut entries = Vec::with_capacity(raw_paths.len());
     let mut adopted: u64 = 0;
     let mut skipped: u64 = 0;
+    let mut cached_index: Option<StoreHashIndex> = None;
     for raw_path in raw_paths {
-        let entry = adopt_single_store_path(handle, raw_path, &canonical_store_root, signing_key).await?;
+        let entry =
+            adopt_single_store_path(handle, raw_path, &canonical_store_root, &mut cached_index, signing_key).await?;
         match entry.status {
             AdoptPathStatus::Adopted => adopted = adopted.saturating_add(1),
             AdoptPathStatus::Skipped => skipped = skipped.saturating_add(1),
@@ -441,6 +454,7 @@ async fn adopt_single_store_path(
     handle: &StoreHandle,
     raw_path: &str,
     canonical_store_root: &Path,
+    cached_index: &mut Option<StoreHashIndex>,
     signing_key: Option<&SigningKey<ed25519_dalek::SigningKey>>,
 ) -> Result<AdoptPathEntry, Error> {
     let store_dir = handle.store_dir();
@@ -473,13 +487,18 @@ async fn adopt_single_store_path(
         });
     }
 
+    let store_index = match cached_index {
+        Some(index) => index,
+        None => cached_index.insert(index_store_entries(canonical_store_root)?),
+    };
+
     let blob_service = handle.blob_service();
     let directory_service = handle.directory_service();
     let node = ingest_path::<_, _, _, &[u8]>(blob_service.clone(), directory_service.clone(), &canonical_path, None)
         .await
         .map_err(|error| Error::Store(format!("ingesting adopted path '{logical_path}': {error}")))?;
     let summary = calculate_nar_digests(&node, blob_service.clone(), directory_service.clone()).await?;
-    let references = scan_node_store_references(&node, store_dir, &blob_service, &directory_service).await?;
+    let references = scan_node_store_references(&node, store_index, &blob_service, &directory_service).await?;
     let reference_strings = references
         .iter()
         .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
@@ -750,16 +769,95 @@ fn make_tree_writable_bounded(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn index_store_entries(canonical_store_root: &Path) -> Result<StoreHashIndex, Error> {
+    assert!(canonical_store_root.is_absolute(), "canonical store root must be absolute");
+    let read_dir = fs::read_dir(canonical_store_root).map_err(|error| {
+        Error::Store(format!(
+            "reading store directory '{}' for reference index: {error}",
+            canonical_store_root.display()
+        ))
+    })?;
+    let mut index = StoreHashIndex::new();
+    let mut scanned: usize = 0;
+    for entry_result in read_dir {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_STORE_INDEX_ENTRIES {
+            return Err(Error::Store(format!(
+                "store directory '{}' exceeds reference index limit {MAX_STORE_INDEX_ENTRIES}",
+                canonical_store_root.display()
+            )));
+        }
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(store_path) = StorePath::<String>::from_bytes(name_str.as_bytes()) else {
+            continue;
+        };
+        if validate_nix_store_name(store_path.name()).is_err() {
+            continue;
+        }
+        let Ok(hash_key): Result<[u8; ENCODED_DIGEST_SIZE], _> = name_str.as_bytes()[..ENCODED_DIGEST_SIZE].try_into()
+        else {
+            continue;
+        };
+        insert_store_hash_entry(&mut index, hash_key, store_path);
+    }
+    assert!(index.len() <= MAX_STORE_INDEX_ENTRIES);
+    Ok(index)
+}
+
+fn insert_store_hash_entry(
+    index: &mut StoreHashIndex,
+    hash_key: [u8; ENCODED_DIGEST_SIZE],
+    candidate: StorePath<String>,
+) {
+    match index.get_mut(&hash_key) {
+        None => {
+            index.insert(hash_key, StoreHashIndexEntry::Unique(candidate));
+        }
+        Some(existing_slot) => match existing_slot {
+            StoreHashIndexEntry::Ambiguous => {}
+            StoreHashIndexEntry::Unique(existing) => {
+                if is_nix_companion_name(existing.name(), candidate.name()) {
+                    // Keep the real store path over its `.lock`/`.chroot` companion.
+                } else if is_nix_companion_name(candidate.name(), existing.name()) {
+                    *existing = candidate;
+                } else {
+                    *existing_slot = StoreHashIndexEntry::Ambiguous;
+                }
+            }
+        },
+    }
+}
+
+fn is_nix_companion_name(base_name: &str, companion_name: &str) -> bool {
+    let Some(suffix) = companion_name.strip_prefix(base_name) else {
+        return false;
+    };
+    suffix == ".lock" || suffix == ".chroot"
+}
+
 async fn scan_node_store_references(
     root: &Node,
-    store_dir: &str,
+    store_index: &StoreHashIndex,
     blob_service: &Arc<dyn BlobService>,
     directory_service: &Arc<dyn DirectoryService>,
 ) -> Result<Vec<StorePath<String>>, Error> {
-    validate_store_prefix(store_dir)?;
-    let prefix = format!("{store_dir}/");
     let ctx = RefScanContext {
-        prefix: &prefix,
+        store_index,
         blob_service,
         directory_service,
     };
@@ -788,10 +886,10 @@ async fn scan_node_store_references(
                 }
             }
             Node::Symlink { target } => {
-                scan_bytes_for_store_paths(target.as_ref(), ctx.prefix, true, &mut state.found)?;
+                scan_bytes_for_store_hashes(target.as_ref(), ctx.store_index, &mut state.found)?;
             }
             Node::File { digest, .. } => {
-                scan_blob_for_store_paths(&digest, &ctx, &mut state).await?;
+                scan_blob_for_store_hashes(&digest, &ctx, &mut state).await?;
             }
         }
     }
@@ -806,13 +904,15 @@ async fn scan_node_store_references(
     Ok(parsed)
 }
 
-async fn scan_blob_for_store_paths(
+async fn scan_blob_for_store_hashes(
     digest: &snix_castore::B3Digest,
     ctx: &RefScanContext<'_>,
     state: &mut RefScanState,
 ) -> Result<(), Error> {
-    assert!(!ctx.prefix.is_empty(), "reference scan prefix must not be empty");
     assert!(state.total_bytes <= MAX_ADOPT_SCAN_BYTES, "scan byte total within bound");
+    if ctx.store_index.is_empty() {
+        return Ok(());
+    }
 
     let mut reader = ctx
         .blob_service
@@ -821,14 +921,9 @@ async fn scan_blob_for_store_paths(
         .map_err(|error| Error::BlobService(format!("opening blob for reference scan: {error}")))?
         .ok_or_else(|| Error::BlobService("missing blob during reference scan".to_string()))?;
 
-    let max_match_bytes = ctx
-        .prefix
-        .len()
-        .saturating_add(ENCODED_DIGEST_SIZE)
-        .saturating_add(1)
-        .saturating_add(MAX_NIX_STORE_NAME_BYTES);
+    let overlap_bytes = ENCODED_DIGEST_SIZE.saturating_sub(1);
     let mut buffer = vec![0_u8; SCAN_READ_BUFFER_BYTES];
-    let mut window = Vec::with_capacity(SCAN_READ_BUFFER_BYTES.saturating_add(max_match_bytes));
+    let mut window = Vec::with_capacity(SCAN_READ_BUFFER_BYTES.saturating_add(overlap_bytes));
 
     let max_reads = MAX_ADOPT_SCAN_BYTES.saturating_sub(state.total_bytes).saturating_add(1);
     for _ in 0..max_reads {
@@ -837,7 +932,6 @@ async fn scan_blob_for_store_paths(
             .await
             .map_err(|error| Error::BlobService(format!("reading blob for reference scan: {error}")))?;
         if read_count == 0 {
-            scan_bytes_for_store_paths(&window, ctx.prefix, true, &mut state.found)?;
             return Ok(());
         }
         let chunk_bytes =
@@ -847,8 +941,8 @@ async fn scan_blob_for_store_paths(
             return Err(Error::Store("adopt reference scan exceeded scanned-byte bound".to_string()));
         }
         window.extend_from_slice(&buffer[..read_count]);
-        scan_bytes_for_store_paths(&window, ctx.prefix, false, &mut state.found)?;
-        let keep_start = window.len().saturating_sub(max_match_bytes);
+        scan_bytes_for_store_hashes(&window, ctx.store_index, &mut state.found)?;
+        let keep_start = window.len().saturating_sub(overlap_bytes);
         let keep_len = window.len().saturating_sub(keep_start);
         window.copy_within(keep_start.., 0);
         window.truncate(keep_len);
@@ -856,52 +950,44 @@ async fn scan_blob_for_store_paths(
     Err(Error::Store("adopt reference scan exceeded read bound".to_string()))
 }
 
-fn scan_bytes_for_store_paths(
+fn scan_bytes_for_store_hashes(
     haystack: &[u8],
-    prefix: &str,
-    allow_end_of_slice: bool,
+    store_index: &StoreHashIndex,
     out: &mut BTreeSet<String>,
 ) -> Result<(), Error> {
-    let prefix_bytes = prefix.as_bytes();
-    let min_match_len = prefix_bytes.len().saturating_add(ENCODED_DIGEST_SIZE).saturating_add(2);
-    if prefix_bytes.is_empty() || haystack.len() < min_match_len {
+    if store_index.is_empty() || haystack.len() < ENCODED_DIGEST_SIZE {
         return Ok(());
     }
-    let mut index: usize = 0;
-    while index.saturating_add(min_match_len) <= haystack.len() {
-        let prefix_end = index.saturating_add(prefix_bytes.len());
-        if &haystack[index..prefix_end] != prefix_bytes {
-            index = index.saturating_add(1);
+    let mut run_len: usize = 0;
+    for (pos, &byte) in haystack.iter().enumerate() {
+        if !is_nixbase32_byte(byte) {
+            run_len = 0;
             continue;
         }
-        let hash_start = prefix_end;
-        let hash_end = hash_start.saturating_add(ENCODED_DIGEST_SIZE);
-        let is_valid_hash = haystack[hash_start..hash_end].iter().copied().all(is_nixbase32_byte);
-        if !is_valid_hash || haystack[hash_end] != b'-' {
-            index = index.saturating_add(1);
+        run_len = run_len.saturating_add(1);
+        if run_len < ENCODED_DIGEST_SIZE {
             continue;
         }
-        let name_start = hash_end.saturating_add(1);
-        let name_limit = haystack.len().min(name_start.saturating_add(MAX_NIX_STORE_NAME_BYTES));
-        let mut name_end = name_start;
-        while name_end < name_limit && is_valid_nix_name_byte(haystack[name_end]) {
-            name_end = name_end.saturating_add(1);
-        }
-        let hit_buffer_end = name_end == haystack.len();
-        if hit_buffer_end && !allow_end_of_slice {
-            break;
-        }
-        if name_end > name_start
-            && let Ok(base) = std::str::from_utf8(&haystack[hash_start..name_end])
-            && let Ok(parsed) = StorePath::<String>::from_bytes(base.as_bytes())
-            && validate_nix_store_name(parsed.name()).is_ok()
-        {
-            if !out.contains(base) && out.len() >= MAX_ADOPT_REFERENCES {
-                return Err(Error::Store(format!("adopted path references exceed limit {MAX_ADOPT_REFERENCES}")));
+        let start = pos.saturating_add(1).saturating_sub(ENCODED_DIGEST_SIZE);
+        let candidate: [u8; ENCODED_DIGEST_SIZE] = haystack[start..=pos]
+            .try_into()
+            .map_err(|_| Error::Store("internal nixbase32 slice length mismatch".to_string()))?;
+        let Some(entry) = store_index.get(&candidate) else {
+            continue;
+        };
+        match entry {
+            StoreHashIndexEntry::Unique(store_path) => {
+                let key = store_path.to_string();
+                if !out.contains(&key) && out.len() >= MAX_ADOPT_REFERENCES {
+                    return Err(Error::Store(format!("adopted path references exceed limit {MAX_ADOPT_REFERENCES}")));
+                }
+                out.insert(key);
             }
-            out.insert(base.to_string());
+            StoreHashIndexEntry::Ambiguous => {
+                let hash_str = std::str::from_utf8(&candidate).unwrap_or("<non-utf8>");
+                return Err(Error::Store(format!("ambiguous store entries under store prefix for hash '{hash_str}'")));
+            }
         }
-        index = name_end;
     }
     Ok(())
 }
@@ -1179,19 +1265,76 @@ mod tests {
     }
 
     #[test]
-    fn reference_scanner_handles_chunk_boundaries_without_truncation() {
-        let prefix = "/nix/store/";
-        let target = "00000000000000000000000000000009-boundary-pkg-1.2.3";
-        let full = format!("prefix-{prefix}{target}/lib/libx.so");
-        let mut out = BTreeSet::new();
-        // Truncated slice ending mid-name must NOT emit a partial match when allow_end_of_slice = false.
-        let cut = full.len() - "/lib/libx.so".len() - 4;
-        scan_bytes_for_store_paths(&full.as_bytes()[..cut], prefix, false, &mut out).expect("scan partial");
-        assert!(out.is_empty(), "non-final buffer must not emit truncated store path names");
+    fn hash_reference_scanner_handles_packed_literals_hash_only_and_drops_nonexistent() {
+        let mut index = StoreHashIndex::new();
+        let libdep = StorePath::<String>::from_bytes(b"0000000000000000000000000000000a-libdep").unwrap();
+        let onlyhash = StorePath::<String>::from_bytes(b"0000000000000000000000000000000c-onlyhash").unwrap();
+        let libdep_lock = StorePath::<String>::from_bytes(b"0000000000000000000000000000000a-libdep.lock").unwrap();
+        insert_store_hash_entry(&mut index, *b"0000000000000000000000000000000a", libdep);
+        insert_store_hash_entry(&mut index, *b"0000000000000000000000000000000a", libdep_lock);
+        insert_store_hash_entry(&mut index, *b"0000000000000000000000000000000c", onlyhash);
 
-        // Full slice emits exact target.
-        scan_bytes_for_store_paths(full.as_bytes(), prefix, true, &mut out).expect("scan full");
-        assert_eq!(out.into_iter().collect::<Vec<_>>(), vec![target.to_string()]);
+        let payload = concat!(
+            "packed-rodata:/nix/store/0000000000000000000000000000000a-libdepzRustPackedLiteral",
+            " and hash-only 0000000000000000000000000000000c",
+            " and nonexistent 0000000000000000000000000000000f-ghost",
+            " and no-delim:abc0000000000000000000000000000000cXYZ"
+        );
+        let mut out = BTreeSet::new();
+        scan_bytes_for_store_hashes(payload.as_bytes(), &index, &mut out).expect("scan hashes");
+        assert_eq!(out.into_iter().collect::<Vec<_>>(), vec![
+            "0000000000000000000000000000000a-libdep".to_string(),
+            "0000000000000000000000000000000c-onlyhash".to_string(),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn adopt_resolves_packed_literal_hash_only_self_ref_chunk_split_and_drops_missing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_store_dir = temp.path().join("store");
+        fs::create_dir_all(&fake_store_dir).expect("create fake store");
+        let store_prefix = fake_store_dir.to_str().expect("utf8 store prefix").to_string();
+        let store = open_test_store(temp.path(), &store_prefix, fake_store_dir.clone()).await;
+
+        let dep_hash = "0000000000000000000000000000000a";
+        let only_hash = "0000000000000000000000000000000c";
+        let split_hash = "0000000000000000000000000000000d";
+        let app_hash = "0000000000000000000000000000000b";
+        let ghost_hash = "0000000000000000000000000000000f";
+
+        let dep_base = format!("{dep_hash}-libdep");
+        let only_base = format!("{only_hash}-onlyhash");
+        let split_base = format!("{split_hash}-chunksplit");
+        let app_base = format!("{app_hash}-myapp");
+
+        fs::write(fake_store_dir.join(&dep_base), b"libdep").expect("write libdep");
+        // Companion Nix `.lock` file must NOT clobber or make `libdep` ambiguous.
+        fs::write(fake_store_dir.join(format!("{dep_base}.lock")), b"").expect("write lock");
+        fs::write(fake_store_dir.join(&only_base), b"onlyhash").expect("write onlyhash");
+        fs::write(fake_store_dir.join(&split_base), b"chunksplit").expect("write chunksplit");
+
+        let app_dir = fake_store_dir.join(&app_base);
+        fs::create_dir_all(&app_dir).expect("mkdir app");
+        let packed_data = format!(
+            "{store_prefix}/{dep_base}zRustPackedLiteral and hash-only {only_hash} and self {app_hash} and missing {ghost_hash}-ghost"
+        );
+        fs::write(app_dir.join("data"), packed_data.as_bytes()).expect("write packed data");
+
+        // Place `split_hash` straddling the 64 KiB read buffer boundary (16 bytes + 16 bytes).
+        let mut big = vec![b'X'; SCAN_READ_BUFFER_BYTES - 16];
+        big.extend_from_slice(split_hash.as_bytes());
+        big.extend_from_slice(b"trailing");
+        fs::write(app_dir.join("big.bin"), &big).expect("write big.bin");
+
+        let report =
+            adopt_store_paths(&store, &[format!("{store_prefix}/{app_base}")], None).await.expect("adopt myapp");
+        assert_eq!(report.adopted, 1);
+        assert_eq!(report.paths[0].references, vec![
+            format!("{store_prefix}/{dep_base}"),
+            format!("{store_prefix}/{app_base}"),
+            format!("{store_prefix}/{only_base}"),
+            format!("{store_prefix}/{split_base}"),
+        ]);
     }
 
     #[tokio::test]

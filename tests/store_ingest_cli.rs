@@ -129,21 +129,32 @@ fn cli_store_add_path_matches_nix_parity_for_file_and_tree_with_empty_path() {
     assert!(tree_store_path.starts_with("/nix/store/"));
     assert!(tree_store_path.ends_with("-pkg-tree-0.1"));
 
-    // Verify exact parity with live `nix` binary if installed on host.
-    if let Ok(nix_out) = StdCommand::new("nix")
+    // Verify exact parity with live `nix` binary if installed on host (or fail loudly when
+    // `MANTLE_REQUIRE_NIX_PARITY=1` is set).
+    let require_nix_parity = std::env::var_os("MANTLE_REQUIRE_NIX_PARITY").is_some();
+    match StdCommand::new("nix")
         .args(["store", "add-path", "--dry-run", "--name", "pkg-tree-0.1"])
         .arg(&tree)
         .output()
-        && nix_out.status.success()
     {
-        let expected = String::from_utf8_lossy(&nix_out.stdout).trim().to_string();
-        assert_eq!(tree_store_path, expected, "tree store path must match `nix store add-path` byte-for-byte");
+        Ok(nix_out) if nix_out.status.success() => {
+            let expected = String::from_utf8_lossy(&nix_out.stdout).trim().to_string();
+            assert_eq!(tree_store_path, expected, "tree store path must match `nix store add-path` byte-for-byte");
+        }
+        other if require_nix_parity => {
+            panic!("MANTLE_REQUIRE_NIX_PARITY set but `nix store add-path --dry-run` failed: {other:?}");
+        }
+        _ => {}
     }
-    if let Ok(nix_hash) = StdCommand::new("nix").args(["hash", "path", "--type", "sha256", "--sri"]).arg(&tree).output()
-        && nix_hash.status.success()
-    {
-        let expected_sri = String::from_utf8_lossy(&nix_hash.stdout).trim().to_string();
-        assert_eq!(tree_json["nar_hash"], expected_sri, "tree NAR SRI hash must match `nix hash path`");
+    match StdCommand::new("nix").args(["hash", "path", "--type", "sha256", "--sri"]).arg(&tree).output() {
+        Ok(nix_hash) if nix_hash.status.success() => {
+            let expected_sri = String::from_utf8_lossy(&nix_hash.stdout).trim().to_string();
+            assert_eq!(tree_json["nar_hash"], expected_sri, "tree NAR SRI hash must match `nix hash path`");
+        }
+        other if require_nix_parity => {
+            panic!("MANTLE_REQUIRE_NIX_PARITY set but `nix hash path` failed: {other:?}");
+        }
+        _ => {}
     }
 }
 
@@ -206,16 +217,25 @@ fn cli_store_adopt_ingests_scans_references_skips_idempotently_and_rejects_unsaf
     let prefix = fake_store.to_str().expect("utf8 prefix").to_string();
 
     let dep_base = "0000000000000000000000000000000a-libdep";
+    let onlyhash_base = "0000000000000000000000000000000c-onlyhash";
     let app_base = "0000000000000000000000000000000b-myapp";
     fs::write(fake_store.join(dep_base), b"libdep-bytes").expect("write dep");
+    fs::write(fake_store.join(onlyhash_base), b"onlyhash-bytes").expect("write onlyhash");
     fs::create_dir_all(fake_store.join(app_base).join("bin")).expect("mkdir app");
-    fs::write(fake_store.join(app_base).join("bin/myapp"), format!("#!{prefix}/{dep_base}/bin/sh\necho ok\n"))
-        .expect("write app");
+    // Exercise packed .rodata literal, hash-only reference, and non-existent hash rejection.
+    fs::write(
+        fake_store.join(app_base).join("bin/myapp"),
+        format!(
+            "{prefix}/{dep_base}zRustPackedLiteral and hash-only 0000000000000000000000000000000c and missing 0000000000000000000000000000000f-ghost\n"
+        ),
+    )
+    .expect("write app");
 
     let dep_full = format!("{prefix}/{dep_base}");
+    let onlyhash_full = format!("{prefix}/{onlyhash_base}");
     let app_full = format!("{prefix}/{app_base}");
 
-    // First adopt ingests both paths and detects the reference.
+    // First adopt ingests both paths and resolves real references from store index.
     let first = mantle_cmd_hermetic_path()
         .args(["--store-prefix", &prefix, "--store"])
         .arg(&fake_store)
@@ -230,7 +250,7 @@ fn cli_store_adopt_ingests_scans_references_skips_idempotently_and_rejects_unsaf
     assert_eq!(first_json["skipped"], 0);
     assert_eq!(first_json["paths"][0]["status"], "adopted");
     assert_eq!(first_json["paths"][1]["status"], "adopted");
-    assert_eq!(first_json["paths"][1]["references"], serde_json::json!([dep_full]));
+    assert_eq!(first_json["paths"][1]["references"], serde_json::json!([dep_full, onlyhash_full]));
     assert!(first_json["paths"][1]["blake3"].as_str().is_some_and(|hex| hex.len() == 64));
 
     // Second adopt skips already-present paths idempotently.
@@ -261,7 +281,7 @@ fn cli_store_adopt_ingests_scans_references_skips_idempotently_and_rejects_unsaf
     // Reject root symlink inside store prefix.
     #[cfg(unix)]
     {
-        let sym_base = "0000000000000000000000000000000c-symlink-escape";
+        let sym_base = "0000000000000000000000000000000d-symlink-escape";
         std::os::unix::fs::symlink(&outside, fake_store.join(sym_base)).expect("create root symlink");
         assert_adopt_fails(&prefix, &fake_store, &state_dir, &format!("{prefix}/{sym_base}"));
     }
