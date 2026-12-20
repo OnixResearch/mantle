@@ -1705,6 +1705,7 @@ mod stagex_tinycc27;
     tigerstyle::unbounded_loop
 )]
 mod stagex_transition;
+pub mod stale_fuse_reaper;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(
@@ -1847,21 +1848,21 @@ pub mod cpp_abi_pipeline;
 pub mod debug_sandbox;
 pub mod elf_abi_cutoff;
 pub mod elf_shrinkwrap;
+pub mod fleet_action_gossip;
+pub mod graph_query_ide;
+pub mod hybrid_exec;
 pub mod macho_pe_abi_cutoff;
+pub mod mantle_ux;
+pub mod mantled_daemon;
 pub mod mantlepkgs_abi_hotswap;
 pub mod mantlepkgs_catalog_index;
 pub mod mantlepkgs_microarch;
 pub mod mantlepkgs_supply_chain;
-pub mod polyglot_dag;
-pub mod fleet_action_gossip;
-pub mod graph_query_ide;
-pub mod hybrid_exec;
-pub mod mantle_ux;
-pub mod mantled_daemon;
 pub mod nix_grpc_builder;
 pub mod nix_index_db;
 #[cfg(target_os = "linux")]
 pub mod omnibin_fuse;
+pub mod polyglot_dag;
 pub mod rust_pipelining;
 pub mod sandbox_profile_hash;
 pub mod ux_diagnostics;

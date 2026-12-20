@@ -54,6 +54,8 @@ use crate::Error;
 use crate::StoreHandle;
 use crate::export::export_castore_to_disk;
 use crate::nix_grpc_server::dir_is_writable;
+use crate::static_elf_gate::Elf64TargetArch;
+use crate::static_elf_gate::verify_elf_arch_staged_path;
 use crate::static_elf_gate::verify_static_elf64_staged_path;
 
 /// Maximum byte length of a Nix store path name (`<hash>-<name>`).
@@ -112,6 +114,7 @@ pub struct AddPathRequest<'a> {
     pub name: &'a str,
     pub export: bool,
     pub assert_static_elf64: bool,
+    pub verify_elf_arch: Option<Elf64TargetArch>,
     pub signing_key: Option<&'a SigningKey<ed25519_dalek::SigningKey>>,
 }
 
@@ -416,6 +419,9 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     validate_fleet_seal_ingest_gate(request.source_path, true)?;
     if request.assert_static_elf64 {
         let _report = verify_static_elf64_staged_path(request.source_path)?;
+    }
+    if let Some(expected_arch) = request.verify_elf_arch {
+        let _report = verify_elf_arch_staged_path(request.source_path, expected_arch)?;
     }
 
     let blob_service = handle.blob_service();
@@ -1699,6 +1705,7 @@ mod tests {
             name: "greeting.txt",
             export: true,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -1717,6 +1724,7 @@ mod tests {
             name: "greeting.txt",
             export: true,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -1744,6 +1752,7 @@ mod tests {
             name: "sample-tree-1.0",
             export: true,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -1790,6 +1799,7 @@ mod tests {
             name: "../escape",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -1801,6 +1811,7 @@ mod tests {
             name: "real.txt",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -1816,6 +1827,7 @@ mod tests {
                 name: "root-link",
                 export: false,
                 assert_static_elf64: false,
+                verify_elf_arch: None,
                 signing_key: None,
             })
             .await
@@ -1979,6 +1991,7 @@ mod tests {
             name: "greeting.txt",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2005,6 +2018,7 @@ mod tests {
             name: "greeting.txt",
             export: true,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2124,6 +2138,7 @@ mod tests {
             name: "noble-fleet-tcb-v3",
             export: true,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2167,6 +2182,7 @@ mod tests {
             name: "tampered-tcb",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2187,6 +2203,7 @@ mod tests {
             name: "unpkg-dir",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2198,6 +2215,7 @@ mod tests {
             name: "dev-artifact.unpkg",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2213,6 +2231,7 @@ mod tests {
             name: "disguised-unpkg",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2233,6 +2252,7 @@ mod tests {
                 name: &format!("legacy-{label}"),
                 export: false,
                 assert_static_elf64: false,
+                verify_elf_arch: None,
                 signing_key: None,
             })
             .await
@@ -2260,6 +2280,7 @@ mod tests {
             name: "non-fat-v3",
             export: false,
             assert_static_elf64: false,
+            verify_elf_arch: None,
             signing_key: None,
         })
         .await
@@ -2277,6 +2298,7 @@ mod tests {
                 name: "symlink-escape-tcb",
                 export: false,
                 assert_static_elf64: false,
+                verify_elf_arch: None,
                 signing_key: None,
             })
             .await

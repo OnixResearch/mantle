@@ -606,15 +606,25 @@ async fn cmd_store_mutation_or_transfer(
             payload,
             payload_file,
         } => cmd_store_elf_stamp_provenance_action(context, &elf_path, payload.as_deref(), payload_file.as_deref()),
-        crate::StoreAction::ElfReadProvenance { elf_path } => {
-            cmd_store_elf_read_provenance_action(context, &elf_path)
-        }
+        crate::StoreAction::ElfReadProvenance { elf_path } => cmd_store_elf_read_provenance_action(context, &elf_path),
         crate::StoreAction::AddPath {
             name,
             export,
             assert_static_elf64,
+            verify_elf_arch,
+            stamp_provenance,
             path,
-        } => cmd_store_add_path_action(context, name.as_deref(), export, assert_static_elf64, &path).await,
+        } => {
+            cmd_store_add_path_action(context, StoreAddPathOptions {
+                explicit_name: name.as_deref(),
+                export,
+                assert_static_elf64,
+                verify_elf_arch,
+                stamp_provenance,
+                source_path: &path,
+            })
+            .await
+        }
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
         crate::StoreAction::VerifyTcb {
             ca_dir,
@@ -966,9 +976,9 @@ fn parse_serve_compression(raw: &str) -> Result<crunch_store::nix_cache_server::
     match raw.trim().to_ascii_lowercase().as_str() {
         "none" => Ok(crunch_store::nix_cache_server::ServeCompression::None),
         "zstd" | "zst" => Ok(crunch_store::nix_cache_server::ServeCompression::Zstd { level: 3 }),
-        other => Err(RunError::Internal(format!(
-            "unsupported serve compression '{other}'; expected one of: zstd, none"
-        ))),
+        other => {
+            Err(RunError::Internal(format!("unsupported serve compression '{other}'; expected one of: zstd, none")))
+        }
     }
 }
 
@@ -1327,15 +1337,9 @@ async fn cmd_store_serve_grpc_action(
 ) -> Result<(), RunError> {
     if action.emit_systemd_user {
         let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
-        let host_store = action
-            .host_store
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(context.store_dir));
-        let (socket_unit, service_unit) = crate::nix_grpc_builder::render_grpc_systemd_user_units(
-            &mantle_bin,
-            &action.bind.to_string(),
-            &host_store,
-        );
+        let host_store = action.host_store.clone().unwrap_or_else(|| PathBuf::from(context.store_dir));
+        let (socket_unit, service_unit) =
+            crate::nix_grpc_builder::render_grpc_systemd_user_units(&mantle_bin, &action.bind.to_string(), &host_store);
         if context.is_json_output {
             let payload = serde_json::json!({
                 "socket_unit_name": crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
@@ -1388,14 +1392,9 @@ async fn cmd_store_serve_grpc_action(
     let adopted_listener = crate::nix_grpc_builder::take_systemd_activation_listener()
         .map_err(|e| RunError::Build(format!("adopting systemd socket-activated listener: {e}")))?;
     if let Some(listener) = adopted_listener {
-        let handle = crate::nix_grpc_builder::start_nix_grpc_server_on_listener(
-            store,
-            config,
-            listener,
-            Some(hook),
-        )
-        .await
-        .map_err(|e| RunError::Build(format!("starting socket-activated Nix remote gRPC server: {e}")))?;
+        let handle = crate::nix_grpc_builder::start_nix_grpc_server_on_listener(store, config, listener, Some(hook))
+            .await
+            .map_err(|e| RunError::Build(format!("starting socket-activated Nix remote gRPC server: {e}")))?;
         eprintln!(
             "serving Nix remote gRPC store on {} (systemd socket-activated, StoreDir={}, trusted={})",
             handle.grpc_url(),
@@ -1493,10 +1492,7 @@ async fn cmd_store_lazy_hydrate_action(
     action: StoreLazyHydrateAction,
 ) -> Result<(), RunError> {
     let effective_store_dir = if context.store_dir == "/mantle/store"
-        && action
-            .store_paths
-            .iter()
-            .all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
+        && action.store_paths.iter().all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
     {
         "/nix/store".to_string()
     } else {
@@ -1577,10 +1573,7 @@ async fn cmd_store_lazy_mount_action(
     action: StoreLazyMountAction,
 ) -> Result<(), RunError> {
     let effective_store_dir = if context.store_dir == "/mantle/store"
-        && action
-            .store_paths
-            .iter()
-            .all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
+        && action.store_paths.iter().all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
     {
         "/nix/store".to_string()
     } else {
@@ -1616,9 +1609,8 @@ async fn cmd_store_lazy_mount_action(
     } else {
         None
     };
-    std::fs::create_dir_all(&action.mountpoint).map_err(|e| {
-        RunError::Build(format!("creating lazy FUSE mountpoint {}: {e}", action.mountpoint.display()))
-    })?;
+    std::fs::create_dir_all(&action.mountpoint)
+        .map_err(|e| RunError::Build(format!("creating lazy FUSE mountpoint {}: {e}", action.mountpoint.display())))?;
     let handle = crunch_store::lazy_fuse::mount_lazy_fuse_store(
         std::sync::Arc::clone(&backend),
         &action.mountpoint,
@@ -1659,9 +1651,7 @@ async fn cmd_store_lazy_mount_action(
     }
 
     wait_for_shutdown_signal().await;
-    handle
-        .unmount()
-        .map_err(|e| RunError::Build(format!("unmounting lazy FUSE 3 store: {e}")))?;
+    handle.unmount().map_err(|e| RunError::Build(format!("unmounting lazy FUSE 3 store: {e}")))?;
     Ok(())
 }
 
@@ -1827,18 +1817,15 @@ fn cmd_store_elf_stamp_provenance_action(
 ) -> Result<(), RunError> {
     let bytes = match (payload, payload_file) {
         (Some(inline), None) => inline.as_bytes().to_vec(),
-        (None, Some(path)) => std::fs::read(path).map_err(|err| {
-            RunError::Internal(format!("reading provenance payload file {}: {err}", path.display()))
-        })?,
+        (None, Some(path)) => std::fs::read(path)
+            .map_err(|err| RunError::Internal(format!("reading provenance payload file {}: {err}", path.display())))?,
         (None, None) => {
             return Err(RunError::Build(
                 "elf-stamp-provenance requires either --payload <STRING> or --payload-file <PATH>".to_string(),
             ));
         }
         (Some(_), Some(_)) => {
-            return Err(RunError::Build(
-                "--payload and --payload-file are mutually exclusive".to_string(),
-            ));
+            return Err(RunError::Build("--payload and --payload-file are mutually exclusive".to_string()));
         }
     };
     let report = crate::elf_shrinkwrap::stamp_elf_provenance_constant_memory(elf_path, &bytes)?;
@@ -1860,10 +1847,7 @@ fn cmd_store_elf_stamp_provenance_action(
     Ok(())
 }
 
-fn cmd_store_elf_read_provenance_action(
-    context: StoreCommandContext<'_>,
-    elf_path: &Path,
-) -> Result<(), RunError> {
+fn cmd_store_elf_read_provenance_action(context: StoreCommandContext<'_>, elf_path: &Path) -> Result<(), RunError> {
     let maybe_bytes = crate::elf_shrinkwrap::read_elf_provenance_constant_memory(elf_path)?;
     if context.is_json_output {
         let payload = match &maybe_bytes {
@@ -1889,7 +1873,11 @@ fn cmd_store_elf_read_provenance_action(
                 Ok(text) => println!("{text}"),
                 Err(err) => println!("<{} raw binary bytes>", err.into_bytes().len()),
             },
-            None => println!("no {} section found in {}", crate::elf_shrinkwrap::PROVENANCE_NOTE_SECTION, elf_path.display()),
+            None => println!(
+                "no {} section found in {}",
+                crate::elf_shrinkwrap::PROVENANCE_NOTE_SECTION,
+                elf_path.display()
+            ),
         }
     }
     Ok(())
@@ -1914,11 +1902,7 @@ fn cmd_store_publish_user_store_sync(
             .map_err(|err| RunError::Internal(format!("serializing publish-user-store report: {err}")))?;
         println!("{json}");
     } else {
-        println!(
-            "published {published} user-store path(s) from {} to {}",
-            user_store.display(),
-            cache_dir.display(),
-        );
+        println!("published {published} user-store path(s) from {} to {}", user_store.display(), cache_dir.display(),);
     }
     Ok(())
 }
@@ -5006,29 +4990,50 @@ async fn collect_matching_pathinfos(
     Ok(results)
 }
 
-async fn cmd_store_add_path_action(
-    context: StoreCommandContext<'_>,
-    explicit_name: Option<&str>,
+struct StoreAddPathOptions<'a> {
+    explicit_name: Option<&'a str>,
     export: bool,
     assert_static_elf64: bool,
-    source_path: &Path,
+    verify_elf_arch: Option<crunch_store::Elf64TargetArch>,
+    stamp_provenance: bool,
+    source_path: &'a Path,
+}
+
+const ADD_PATH_PROVENANCE_SANDBOX_PROFILE: &str = "mantle-store-add-path-ingest-v1";
+const ADD_PATH_HASH_BUFFER_BYTES: usize = 65_536;
+
+async fn cmd_store_add_path_action(
+    context: StoreCommandContext<'_>,
+    options: StoreAddPathOptions<'_>,
 ) -> Result<(), RunError> {
-    crunch_store::validate_source_path_no_traversal(source_path)
+    crunch_store::validate_source_path_no_traversal(options.source_path)
         .map_err(|error| RunError::Build(format!("{error}")))?;
-    let resolved_name = resolve_add_path_name(explicit_name, source_path)?;
+    let resolved_name = resolve_add_path_name(options.explicit_name, options.source_path)?;
     crunch_store::validate_nix_store_name(&resolved_name).map_err(|error| RunError::Build(format!("{error}")))?;
-    if assert_static_elf64 {
-        let _report = crunch_store::verify_static_elf64_staged_path(source_path)
+    if options.assert_static_elf64 {
+        let _report = crunch_store::verify_static_elf64_staged_path(options.source_path)
             .map_err(|error| RunError::Build(format!("store add-path --assert-static-elf64 failed: {error}")))?;
     }
+    if let Some(expected_arch) = options.verify_elf_arch {
+        let _report = crunch_store::verify_elf_arch_staged_path(options.source_path, expected_arch)
+            .map_err(|error| RunError::Build(format!("store add-path --verify-elf-arch failed: {error}")))?;
+    }
+
+    let staged_copy = if options.stamp_provenance {
+        Some(stage_and_stamp_provenance_copy(options.source_path, &resolved_name, context.state_dir)?)
+    } else {
+        None
+    };
+    let ingest_source_path = staged_copy.as_ref().map_or(options.source_path, |(_, path)| path.as_path());
 
     let guard = store_mutation_guard(context, "store-add-path")?;
     let store = open_store_under_guard(context, &guard).await?;
     let result = crunch_store::add_path_to_store(&store, &crunch_store::AddPathRequest {
-        source_path,
+        source_path: ingest_source_path,
         name: &resolved_name,
-        export,
-        assert_static_elf64,
+        export: options.export,
+        assert_static_elf64: options.assert_static_elf64,
+        verify_elf_arch: options.verify_elf_arch,
         signing_key: None,
     })
     .await
@@ -5044,19 +5049,308 @@ async fn cmd_store_add_path_action(
     Ok(())
 }
 
+fn stage_and_stamp_provenance_copy(
+    source_path: &Path,
+    resolved_name: &str,
+    state_dir: &Path,
+) -> Result<(tempfile::TempDir, PathBuf), RunError> {
+    let meta = std::fs::symlink_metadata(source_path).map_err(|error| {
+        RunError::Build(format!(
+            "store add-path --stamp-provenance cannot inspect '{}': {error}",
+            source_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(RunError::Build(format!(
+            "store add-path --stamp-provenance rejected root symlink '{}'",
+            source_path.display()
+        )));
+    }
+    let temp_dir = tempfile::Builder::new()
+        .prefix("mantle-add-path-stamp-")
+        .tempdir()
+        .map_err(|error| RunError::Internal(format!("creating staging copy for --stamp-provenance: {error}")))?;
+    let staged_root = temp_dir.path().join("staged");
+
+    if meta.file_type().is_file() {
+        copy_file_preserving_mode(source_path, &staged_root)?;
+    } else if meta.file_type().is_dir() {
+        copy_dir_tree_contained(source_path, &staged_root)?;
+    } else {
+        return Err(RunError::Build(format!(
+            "store add-path --stamp-provenance requires a regular file or directory: '{}'",
+            source_path.display()
+        )));
+    }
+
+    let keypair = crate::signing_key::load_or_generate_signing_keypair(None, state_dir, false)?;
+    let built_at_unix_s =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let stamped_count = stamp_staged_elf64_binaries(&staged_root, resolved_name, &keypair, built_at_unix_s)?;
+    if stamped_count == 0 {
+        return Err(RunError::Build(format!(
+            "store add-path --stamp-provenance found zero ELF64 binaries to stamp in '{}'",
+            source_path.display()
+        )));
+    }
+    Ok((temp_dir, staged_root))
+}
+
+fn copy_file_preserving_mode(src: &Path, dst: &Path) -> Result<(), RunError> {
+    std::fs::copy(src, dst).map_err(|error| {
+        RunError::Build(format!("staging copy '{}' -> '{}': {error}", src.display(), dst.display()))
+    })?;
+    let perms = std::fs::metadata(src)
+        .map_err(|error| RunError::Build(format!("reading mode of '{}': {error}", src.display())))?
+        .permissions();
+    std::fs::set_permissions(dst, perms)
+        .map_err(|error| RunError::Build(format!("setting mode on '{}': {error}", dst.display())))?;
+    Ok(())
+}
+
+fn copy_dir_tree_contained(src_root: &Path, dst_root: &Path) -> Result<(), RunError> {
+    let canonical_root = std::fs::canonicalize(src_root).map_err(|error| {
+        RunError::Build(format!("canonicalizing '{}' for --stamp-provenance: {error}", src_root.display()))
+    })?;
+    std::fs::create_dir_all(dst_root)
+        .map_err(|error| RunError::Internal(format!("creating staging dir '{}': {error}", dst_root.display())))?;
+
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src_root.to_path_buf(), dst_root.to_path_buf(), 0)];
+    let mut visited: usize = 0;
+    while let Some((src_dir, dst_dir, depth)) = stack.pop() {
+        if depth > crunch_store::MAX_ELF64_WALK_DEPTH {
+            return Err(RunError::Build(format!(
+                "store add-path --stamp-provenance exceeded directory depth limit {}",
+                crunch_store::MAX_ELF64_WALK_DEPTH
+            )));
+        }
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&src_dir)
+            .map_err(|error| RunError::Build(format!("reading '{}': {error}", src_dir.display())))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| RunError::Build(format!("reading entry in '{}': {error}", src_dir.display())))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+
+        for src_entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > crunch_store::MAX_ELF64_WALK_ENTRIES {
+                return Err(RunError::Build(format!(
+                    "store add-path --stamp-provenance exceeded entry limit {}",
+                    crunch_store::MAX_ELF64_WALK_ENTRIES
+                )));
+            }
+            let Some(file_name) = src_entry.file_name() else {
+                continue;
+            };
+            let dst_entry = dst_dir.join(file_name);
+            let meta = std::fs::symlink_metadata(&src_entry)
+                .map_err(|error| RunError::Build(format!("inspecting '{}': {error}", src_entry.display())))?;
+            if meta.file_type().is_symlink() {
+                crunch_store::validate_symlink_stays_within_root(&src_entry, src_root, &canonical_root)
+                    .map_err(|error| RunError::Build(format!("store add-path --stamp-provenance failed: {error}")))?;
+                let target = std::fs::read_link(&src_entry)
+                    .map_err(|error| RunError::Build(format!("reading symlink '{}': {error}", src_entry.display())))?;
+                recreate_symlink(&target, &dst_entry)?;
+            } else if meta.file_type().is_dir() {
+                std::fs::create_dir_all(&dst_entry)
+                    .map_err(|error| RunError::Internal(format!("creating '{}': {error}", dst_entry.display())))?;
+                stack.push((src_entry, dst_entry, depth.saturating_add(1)));
+            } else if meta.file_type().is_file() {
+                copy_file_preserving_mode(&src_entry, &dst_entry)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn recreate_symlink(target: &Path, dst_entry: &Path) -> Result<(), RunError> {
+    std::os::unix::fs::symlink(target, dst_entry)
+        .map_err(|error| RunError::Internal(format!("staging symlink '{}': {error}", dst_entry.display())))
+}
+
+#[cfg(not(unix))]
+fn recreate_symlink(_target: &Path, dst_entry: &Path) -> Result<(), RunError> {
+    Err(RunError::Build(format!(
+        "staging symlinks for --stamp-provenance is unsupported on this platform: '{}'",
+        dst_entry.display()
+    )))
+}
+
+fn stamp_staged_elf64_binaries(
+    staged_root: &Path,
+    resolved_name: &str,
+    keypair: &crunch_build::KeyPair,
+    built_at_unix_s: u64,
+) -> Result<u32, RunError> {
+    let meta = std::fs::symlink_metadata(staged_root)
+        .map_err(|error| RunError::Internal(format!("inspecting staged root '{}': {error}", staged_root.display())))?;
+    if meta.file_type().is_file() {
+        if file_is_elf64_le(staged_root)? {
+            stamp_single_staged_elf64(staged_root, resolved_name, resolved_name, keypair, built_at_unix_s)?;
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+
+    let mut stamped_count: u32 = 0;
+    let mut stack: Vec<PathBuf> = vec![staged_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|error| RunError::Internal(format!("reading staged dir '{}': {error}", dir.display())))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| RunError::Internal(format!("reading staged entry in '{}': {error}", dir.display())))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            let entry_meta = std::fs::symlink_metadata(&entry)
+                .map_err(|error| RunError::Internal(format!("inspecting staged '{}': {error}", entry.display())))?;
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            if entry_meta.file_type().is_dir() {
+                stack.push(entry);
+            } else if entry_meta.file_type().is_file() && file_is_elf64_le(&entry)? {
+                let rel = entry
+                    .strip_prefix(staged_root)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| entry.display().to_string());
+                let output_name = format!("{resolved_name}/{rel}");
+                stamp_single_staged_elf64(&entry, resolved_name, &output_name, keypair, built_at_unix_s)?;
+                stamped_count = stamped_count.saturating_add(1);
+            }
+        }
+    }
+    Ok(stamped_count)
+}
+
+fn file_is_elf64_le(path: &Path) -> Result<bool, RunError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| RunError::Internal(format!("opening '{}' for ELF64 check: {error}", path.display())))?;
+    let mut header = [0u8; 6];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let read_len = file
+            .read(&mut header[filled..])
+            .map_err(|error| RunError::Internal(format!("reading '{}': {error}", path.display())))?;
+        if read_len == 0 {
+            return Ok(false);
+        }
+        filled += read_len;
+    }
+    Ok(header[0..4] == crunch_store::ELF64_MAGIC
+        && header[4] == crunch_store::ELFCLASS64
+        && header[5] == crunch_store::ELFDATA2LSB)
+}
+
+fn hash_file_blake3_streaming(path: &Path) -> Result<String, RunError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| RunError::Internal(format!("opening '{}' for BLAKE3: {error}", path.display())))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; ADD_PATH_HASH_BUFFER_BYTES];
+    loop {
+        let read_len = file
+            .read(&mut buf)
+            .map_err(|error| RunError::Internal(format!("reading '{}' for BLAKE3: {error}", path.display())))?;
+        if read_len == 0 {
+            break;
+        }
+        hasher.update(&buf[..read_len]);
+    }
+    Ok(format!("blake3:{}", hasher.finalize().to_hex()))
+}
+
+#[cfg(unix)]
+fn owner_writable_permissions(original: &std::fs::Permissions) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut perms = original.clone();
+    perms.set_mode(original.mode() | 0o200);
+    perms
+}
+
+#[cfg(not(unix))]
+fn owner_writable_permissions(original: &std::fs::Permissions) -> std::fs::Permissions {
+    let mut perms = original.clone();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    perms
+}
+
+fn stamp_single_staged_elf64(
+    staged_elf: &Path,
+    resolved_name: &str,
+    output_name: &str,
+    keypair: &crunch_build::KeyPair,
+    built_at_unix_s: u64,
+) -> Result<(), RunError> {
+    let original_perms = std::fs::metadata(staged_elf)
+        .map_err(|error| RunError::Internal(format!("stat '{}': {error}", staged_elf.display())))?
+        .permissions();
+    let writable_perms = owner_writable_permissions(&original_perms);
+    std::fs::set_permissions(staged_elf, writable_perms)
+        .map_err(|error| RunError::Internal(format!("making staged '{}' writable: {error}", staged_elf.display())))?;
+
+    let source_blake3 = hash_file_blake3_streaming(staged_elf)?;
+    let mut action_hasher = blake3::Hasher::new();
+    action_hasher.update(b"mantle.store-add-path.v1\0");
+    action_hasher.update(resolved_name.as_bytes());
+    action_hasher.update(b"\0");
+    action_hasher.update(output_name.as_bytes());
+    action_hasher.update(b"\0");
+    action_hasher.update(source_blake3.as_bytes());
+    let action_digest = format!("blake3:{}", action_hasher.finalize().to_hex());
+
+    let claims = crate::binary_provenance_verify::MantleProvenanceClaims {
+        schema: crate::binary_provenance_verify::SLSA_PROVENANCE_SCHEMA_V1.to_string(),
+        action_digest,
+        sandbox_profile_hash: ADD_PATH_PROVENANCE_SANDBOX_PROFILE.to_string(),
+        source_blake3: source_blake3.clone(),
+        output_name: output_name.to_string(),
+        builder_endpoint_id: format!("mantle-store-add-path:{}", keypair.verifying_key.name()),
+        built_at_unix_s,
+    };
+    let signed = crate::binary_provenance_verify::sign_provenance_claims_with_narinfo_keypair(&claims, keypair)?;
+    crate::binary_provenance_verify::stamp_signed_provenance_on_elf(staged_elf, &signed)?;
+
+    let pubkey_hex = data_encoding::HEXLOWER.encode(&keypair.verifying_key.public_key_bytes());
+    let verify_report = crate::binary_provenance_verify::verify_elf_provenance_offline(
+        staged_elf,
+        &crate::binary_provenance_verify::BinaryVerifyPolicy {
+            trusted_pubkeys_hex: vec![pubkey_hex],
+            min_quorum: 1,
+            expected_sandbox_hash: Some(ADD_PATH_PROVENANCE_SANDBOX_PROFILE.to_string()),
+            expected_source_blake3: Some(source_blake3),
+        },
+    )?;
+    if !verify_report.verified {
+        return Err(RunError::Build(format!(
+            "store add-path --stamp-provenance failed post-stamp verification on '{}': {}",
+            staged_elf.display(),
+            verify_report.failure_reasons.join("; ")
+        )));
+    }
+
+    std::fs::set_permissions(staged_elf, original_perms)
+        .map_err(|error| RunError::Internal(format!("restoring mode on '{}': {error}", staged_elf.display())))?;
+    Ok(())
+}
+
 fn resolve_add_path_name(explicit_name: Option<&str>, source_path: &Path) -> Result<String, RunError> {
     if let Some(name) = explicit_name {
         return Ok(name.to_string());
     }
-    let derived = source_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            RunError::Build(format!(
-                "store add-path requires --name when '{}' has no UTF-8 basename",
-                source_path.display()
-            ))
-        })?;
+    let derived = source_path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+        RunError::Build(format!(
+            "store add-path requires --name when '{}' has no UTF-8 basename",
+            source_path.display()
+        ))
+    })?;
     assert!(!derived.is_empty(), "derived basename must not be empty");
     Ok(derived.to_string())
 }
@@ -5111,12 +5405,13 @@ fn cmd_store_verify_tcb_sync(
         .map_err(|error| RunError::Build(format!("store verify-tcb failed: {error}")))?;
 
     if let Some(receipt_path) = receipt_req.path {
-        let receipt = crunch_store::build_rising_tide_receipt_for_tcb(&report, &crunch_store::RisingTideReceiptParams {
-            provenance_class: receipt_req.provenance_class,
-            host: receipt_req.host,
-            repo_rev: receipt_req.repo_rev,
-        })
-        .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-tcb: {error}")))?;
+        let receipt =
+            crunch_store::build_rising_tide_receipt_for_tcb(&report, &crunch_store::RisingTideReceiptParams {
+                provenance_class: receipt_req.provenance_class,
+                host: receipt_req.host,
+                repo_rev: receipt_req.repo_rev,
+            })
+            .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-tcb: {error}")))?;
         crunch_store::write_rising_tide_receipt_atomic(receipt_path, &receipt)
             .map_err(|error| RunError::Build(format!("writing Rising-Tide receipt for verify-tcb: {error}")))?;
     }
@@ -5165,15 +5460,15 @@ fn cmd_store_verify_guest_image_sync(
         .map_err(|error| RunError::Build(format!("store verify-guest-image failed: {error}")))?;
 
     if let Some(receipt_path) = receipt_req.path {
-        let receipt = crunch_store::build_rising_tide_receipt_for_guest_image(
-            &report,
-            &crunch_store::RisingTideReceiptParams {
+        let receipt =
+            crunch_store::build_rising_tide_receipt_for_guest_image(&report, &crunch_store::RisingTideReceiptParams {
                 provenance_class: receipt_req.provenance_class,
                 host: receipt_req.host,
                 repo_rev: receipt_req.repo_rev,
-            },
-        )
-        .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-guest-image: {error}")))?;
+            })
+            .map_err(|error| {
+                RunError::Build(format!("building Rising-Tide receipt for verify-guest-image: {error}"))
+            })?;
         crunch_store::write_rising_tide_receipt_atomic(receipt_path, &receipt)
             .map_err(|error| RunError::Build(format!("writing Rising-Tide receipt for verify-guest-image: {error}")))?;
     }

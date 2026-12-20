@@ -307,6 +307,8 @@ mod tests {
                 name: Some(String::from("onixos-rescue")),
                 export: true,
                 assert_static_elf64: true,
+                verify_elf_arch: Some(crunch_store::Elf64TargetArch::X86_64),
+                stamp_provenance: false,
                 path: PathBuf::from("/tmp/rescue"),
             },
             StoreAction::VerifyTcb {

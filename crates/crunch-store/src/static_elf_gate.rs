@@ -17,6 +17,7 @@ use std::io::Cursor;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -27,12 +28,18 @@ use crate::ingest::validate_source_path_no_traversal;
 
 /// Standard 4-byte ELF magic prefix (`\x7fELF`).
 pub const ELF64_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+/// `EI_CLASS` value for 32-bit ELF (`ELFCLASS32`).
+pub const ELFCLASS32: u8 = 1;
 /// `EI_CLASS` value for 64-bit ELF (`ELFCLASS64`).
 pub const ELFCLASS64: u8 = 2;
 /// `EI_DATA` value for little-endian ELF (`ELFDATA2LSB`).
 pub const ELFDATA2LSB: u8 = 1;
 /// `EI_VERSION` value for current ELF version (`EV_CURRENT`).
 pub const EV_CURRENT: u8 = 1;
+/// `e_machine` value for AMD x86-64 (`EM_X86_64`).
+pub const EM_X86_64: u16 = 62;
+/// `e_machine` value for ARM 64-bit / AArch64 (`EM_AARCH64`).
+pub const EM_AARCH64: u16 = 183;
 /// `e_type` value for executable file (`ET_EXEC`).
 pub const ET_EXEC: u16 = 2;
 /// `e_type` value for shared object / PIE executable (`ET_DYN`).
@@ -674,6 +681,378 @@ fn read_u64_le(buf: &[u8], offset: usize, label: &str) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+const MAX_SYMLINK_ESCAPE_HOPS: u32 = 16;
+
+/// Target ELF64 little-endian ISA enforced by `--verify-elf-arch`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Elf64TargetArch {
+    X86_64,
+    Aarch64,
+}
+
+impl Elf64TargetArch {
+    /// Parse a CLI or policy architecture identifier (`x86_64` or `aarch64`).
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        match raw {
+            "x86_64" => Ok(Self::X86_64),
+            "aarch64" => Ok(Self::Aarch64),
+            other => {
+                Err(Error::Store(format!("unsupported ELF architecture '{other}' (expected 'x86_64' or 'aarch64')")))
+            }
+        }
+    }
+
+    /// Expected `e_machine` constant (`EM_X86_64 = 62` or `EM_AARCH64 = 183`).
+    pub const fn expected_e_machine(self) -> u16 {
+        match self {
+            Self::X86_64 => EM_X86_64,
+            Self::Aarch64 => EM_AARCH64,
+        }
+    }
+
+    /// Canonical lowercase label (`x86_64` or `aarch64`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
+/// Verified ELF64 architecture metadata for one inspected ELF file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Elf64ArchFileReport {
+    pub path: String,
+    pub machine: u16,
+    pub elf_class: u8,
+    pub elf_data: u8,
+    pub file_bytes: u64,
+}
+
+/// Verified ELF64 architecture gate summary for a staged file or directory tree.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Elf64ArchStagedReport {
+    pub root: String,
+    pub expected_arch: Elf64TargetArch,
+    pub verified_elf_files: Vec<Elf64ArchFileReport>,
+}
+
+/// Verify an in-memory ELF buffer satisfies `ELFCLASS64`, `ELFDATA2LSB`, and `expected` ISA.
+pub fn verify_elf_arch_bytes(
+    bytes: &[u8],
+    expected: Elf64TargetArch,
+    label: &str,
+) -> Result<Elf64ArchFileReport, Error> {
+    assert!(!label.is_empty(), "ELF arch verifier label must not be empty");
+    let file_len = u64::try_from(bytes.len())
+        .map_err(|_| Error::Store(format!("ELF arch gate rejected '{label}': buffer length exceeds u64")))?;
+    let mut cursor = Cursor::new(bytes);
+    verify_elf_arch_reader(&mut cursor, file_len, expected, label)
+}
+
+/// Verify one regular non-symlink ELF file on disk satisfies `ELFCLASS64`, `ELFDATA2LSB`,
+/// and `expected` ISA (`EM_X86_64` or `EM_AARCH64`).
+pub fn verify_elf_arch_file(path: &Path, expected: Elf64TargetArch) -> Result<Elf64ArchFileReport, Error> {
+    validate_source_path_no_traversal(path)?;
+    let label = path.display().to_string();
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| Error::Store(format!("ELF arch gate cannot inspect '{label}': {error}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::Store(format!("ELF arch gate rejected '{label}': expected regular file, found symlink")));
+    }
+    if !meta.file_type().is_file() {
+        return Err(Error::Store(format!("ELF arch gate rejected '{label}': expected regular file")));
+    }
+    let mut file =
+        fs::File::open(path).map_err(|error| Error::Store(format!("ELF arch gate cannot open '{label}': {error}")))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| Error::Store(format!("ELF arch gate cannot stat opened '{label}': {error}")))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(Error::Store(format!("ELF arch gate rejected '{label}': opened target is not a regular file")));
+    }
+    let file_len = opened_meta.len();
+    if file_len > MAX_STATIC_ELF64_FILE_BYTES {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected '{label}': file size {file_len} exceeds bound {MAX_STATIC_ELF64_FILE_BYTES} bytes"
+        )));
+    }
+    verify_elf_arch_reader(&mut file, file_len, expected, &label)
+}
+
+/// Scan every regular ELF file in `root` (single file or directory tree), verifying
+/// `EI_CLASS == ELFCLASS64`, `EI_DATA == ELFDATA2LSB`, and `e_machine == expected`
+/// while rejecting any symlink that escapes `root`.
+pub fn verify_elf_arch_staged_path(root: &Path, expected: Elf64TargetArch) -> Result<Elf64ArchStagedReport, Error> {
+    validate_source_path_no_traversal(root)?;
+    let root_label = root.display().to_string();
+    let meta = fs::symlink_metadata(root)
+        .map_err(|error| Error::Store(format!("ELF arch gate cannot inspect staged path '{root_label}': {error}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected staged path '{root_label}': root symlinks are forbidden"
+        )));
+    }
+    if meta.file_type().is_file() {
+        let mut verified_elf_files = Vec::new();
+        if file_starts_with_elf_magic(root)? {
+            verified_elf_files.push(verify_elf_arch_file(root, expected)?);
+        }
+        return Ok(Elf64ArchStagedReport {
+            root: root_label,
+            expected_arch: expected,
+            verified_elf_files,
+        });
+    }
+    if !meta.file_type().is_dir() {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected staged path '{root_label}': expected regular file or directory"
+        )));
+    }
+
+    let canonical_root = fs::canonicalize(root).map_err(|error| {
+        Error::Store(format!("ELF arch gate cannot canonicalize staged root '{root_label}': {error}"))
+    })?;
+    let mut verified_elf_files = Vec::new();
+    let mut visited_entries: usize = 0;
+    walk_elf_arch_dir(root, &canonical_root, expected, &mut visited_entries, &mut verified_elf_files)?;
+
+    assert!(visited_entries <= MAX_ELF64_WALK_ENTRIES, "ELF arch walk must remain bounded");
+    Ok(Elf64ArchStagedReport {
+        root: root_label,
+        expected_arch: expected,
+        verified_elf_files,
+    })
+}
+
+fn walk_elf_arch_dir(
+    root: &Path,
+    canonical_root: &Path,
+    expected: Elf64TargetArch,
+    visited_entries: &mut usize,
+    verified_elf_files: &mut Vec<Elf64ArchFileReport>,
+) -> Result<(), Error> {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir_path, depth)) = stack.pop() {
+        if depth > MAX_ELF64_WALK_DEPTH {
+            return Err(Error::Store(format!(
+                "ELF arch gate rejected '{}': directory depth exceeds limit {MAX_ELF64_WALK_DEPTH}",
+                dir_path.display()
+            )));
+        }
+        let entries = sorted_dir_entries(&dir_path)?;
+        let mut child_dirs = Vec::new();
+        for entry_path in entries {
+            bump_walk_entries(visited_entries, root)?;
+            let meta = fs::symlink_metadata(&entry_path).map_err(|error| {
+                Error::Store(format!("ELF arch gate cannot inspect '{}': {error}", entry_path.display()))
+            })?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                validate_symlink_stays_within_root(&entry_path, root, canonical_root)?;
+                continue;
+            }
+            if file_type.is_dir() {
+                child_dirs.push(entry_path);
+            } else if file_type.is_file() && file_starts_with_elf_magic(&entry_path)? {
+                verified_elf_files.push(verify_elf_arch_file(&entry_path, expected)?);
+            }
+        }
+        for child_dir in child_dirs.into_iter().rev() {
+            stack.push((child_dir, depth.saturating_add(1)));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a symlink inside `root` cannot resolve outside `root` / `canonical_root`.
+pub fn validate_symlink_stays_within_root(
+    symlink_path: &Path,
+    root: &Path,
+    canonical_root: &Path,
+) -> Result<(), Error> {
+    let mut current_link = symlink_path.to_path_buf();
+    for hop in 0..MAX_SYMLINK_ESCAPE_HOPS {
+        let target = fs::read_link(&current_link).map_err(|error| {
+            Error::Store(format!("ELF arch gate cannot read symlink '{}': {error}", current_link.display()))
+        })?;
+        if target.is_absolute() {
+            return Err(Error::Store(format!(
+                "ELF arch gate rejected '{}': absolute symlink target '{}' escapes staged root '{}'",
+                symlink_path.display(),
+                target.display(),
+                root.display()
+            )));
+        }
+        let Some(parent) = current_link.parent() else {
+            return Err(Error::Store(format!(
+                "ELF arch gate rejected '{}': symlink has no parent directory",
+                symlink_path.display()
+            )));
+        };
+        let resolved_rel = resolve_relative_within_root(parent, &target, root, symlink_path)?;
+        let candidate = root.join(&resolved_rel);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if hop + 1 >= MAX_SYMLINK_ESCAPE_HOPS {
+                    return Err(Error::Store(format!(
+                        "ELF arch gate rejected '{}': symlink chain exceeds hop limit {MAX_SYMLINK_ESCAPE_HOPS}",
+                        symlink_path.display()
+                    )));
+                }
+                current_link = candidate;
+            }
+            Ok(_) => {
+                let canonical_target = fs::canonicalize(&candidate).map_err(|error| {
+                    Error::Store(format!(
+                        "ELF arch gate cannot canonicalize symlink target '{}': {error}",
+                        candidate.display()
+                    ))
+                })?;
+                if !canonical_target.starts_with(canonical_root) {
+                    return Err(Error::Store(format!(
+                        "ELF arch gate rejected '{}': symlink resolves to '{}' outside staged root '{}'",
+                        symlink_path.display(),
+                        canonical_target.display(),
+                        canonical_root.display()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(Error::Store(format!(
+                    "ELF arch gate cannot inspect symlink target '{}': {error}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(Error::Store(format!(
+        "ELF arch gate rejected '{}': symlink chain exceeded hop limit",
+        symlink_path.display()
+    )))
+}
+
+fn resolve_relative_within_root(
+    parent: &Path,
+    target: &Path,
+    root: &Path,
+    symlink_path: &Path,
+) -> Result<PathBuf, Error> {
+    let rel_parent = parent.strip_prefix(root).map_err(|_| {
+        Error::Store(format!(
+            "ELF arch gate rejected '{}': symlink parent '{}' is outside staged root '{}'",
+            symlink_path.display(),
+            parent.display(),
+            root.display()
+        ))
+    })?;
+    let mut segments: Vec<std::ffi::OsString> = rel_parent
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => segments.push(part.to_os_string()),
+            Component::ParentDir => {
+                if segments.pop().is_none() {
+                    return Err(Error::Store(format!(
+                        "ELF arch gate rejected '{}': relative symlink '{}' escapes staged root '{}'",
+                        symlink_path.display(),
+                        target.display(),
+                        root.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::Store(format!(
+                    "ELF arch gate rejected '{}': absolute symlink target '{}' escapes staged root '{}'",
+                    symlink_path.display(),
+                    target.display(),
+                    root.display()
+                )));
+            }
+        }
+    }
+    let mut out = PathBuf::new();
+    for segment in segments {
+        out.push(segment);
+    }
+    Ok(out)
+}
+
+fn verify_elf_arch_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    expected: Elf64TargetArch,
+    label: &str,
+) -> Result<Elf64ArchFileReport, Error> {
+    let ehdr_len_u64 = u64::try_from(ELF64_EHDR_BYTES)
+        .map_err(|_| Error::Store("internal ELF64 header size conversion overflow".to_string()))?;
+    if file_len < ehdr_len_u64 {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected '{label}': truncated ELF64 header ({file_len} bytes < {ELF64_EHDR_BYTES})"
+        )));
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| Error::Store(format!("ELF arch gate failed seeking '{label}': {error}")))?;
+    let mut ehdr = [0u8; ELF64_EHDR_BYTES];
+    reader.read_exact(&mut ehdr).map_err(|error| {
+        Error::Store(format!("ELF arch gate failed reading 64-byte ELF header of '{label}': {error}"))
+    })?;
+    if ehdr[0..4] != ELF64_MAGIC {
+        return Err(Error::Store(format!("ELF arch gate rejected '{label}': missing ELF magic (\\x7fELF)")));
+    }
+    let elf_class = ehdr[4];
+    if elf_class != ELFCLASS64 {
+        let class_note = if elf_class == ELFCLASS32 {
+            "ELFCLASS32 (32-bit)"
+        } else {
+            "non-ELF64"
+        };
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected '{label}': EI_CLASS={elf_class} ({class_note}), expected ELFCLASS64 ({ELFCLASS64}) for {}",
+            expected.as_str()
+        )));
+    }
+    let elf_data = ehdr[5];
+    if elf_data != ELFDATA2LSB {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected '{label}': EI_DATA={elf_data}, expected little-endian ELFDATA2LSB ({ELFDATA2LSB})"
+        )));
+    }
+    if ehdr[6] != EV_CURRENT {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected '{label}': EI_VERSION={}, expected EV_CURRENT ({EV_CURRENT})",
+            ehdr[6]
+        )));
+    }
+    let machine = read_u16_le(&ehdr, 18, label)?;
+    let expected_machine = expected.expected_e_machine();
+    if machine != expected_machine {
+        return Err(Error::Store(format!(
+            "ELF arch gate rejected '{label}': e_machine={machine} does not match expected {} (e_machine={expected_machine})",
+            expected.as_str()
+        )));
+    }
+    assert_eq!(elf_class, ELFCLASS64);
+    assert_eq!(machine, expected_machine);
+    Ok(Elf64ArchFileReport {
+        path: label.to_string(),
+        machine,
+        elf_class,
+        elf_data,
+        file_bytes: file_len,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,5 +1363,105 @@ mod tests {
             assert!(sym_err.to_string().contains("symlinks are forbidden"), "unexpected error: {sym_err}");
             fs::remove_file(&link).expect("remove symlink");
         }
+    }
+
+    fn build_elf_header_fixture(elf_class: u8, elf_data: u8, e_type: u16, e_machine: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; ELF64_EHDR_BYTES];
+        buf[0..4].copy_from_slice(&ELF64_MAGIC);
+        buf[4] = elf_class;
+        buf[5] = elf_data;
+        buf[6] = EV_CURRENT;
+        buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn elf_arch_gate_accepts_valid_x86_64_and_aarch64_and_rejects_elf32_and_wrong_isa() {
+        let x86_64_so = build_elf_header_fixture(ELFCLASS64, ELFDATA2LSB, ET_DYN, EM_X86_64);
+        let aarch64_so = build_elf_header_fixture(ELFCLASS64, ELFDATA2LSB, ET_DYN, EM_AARCH64);
+        let elf32_libstdcxx = build_elf_header_fixture(ELFCLASS32, ELFDATA2LSB, ET_DYN, 3); // EM_386
+        let big_endian_elf = build_elf_header_fixture(ELFCLASS64, 2, ET_DYN, EM_X86_64);
+
+        let x86_ok = verify_elf_arch_bytes(&x86_64_so, Elf64TargetArch::X86_64, "libstdc++.so.6")
+            .expect("valid x86_64 ELF64 must pass");
+        assert_eq!(x86_ok.machine, EM_X86_64);
+        assert_eq!(x86_ok.elf_class, ELFCLASS64);
+
+        let arm_ok = verify_elf_arch_bytes(&aarch64_so, Elf64TargetArch::Aarch64, "libstdc++.so.6")
+            .expect("valid aarch64 ELF64 must pass");
+        assert_eq!(arm_ok.machine, EM_AARCH64);
+
+        let elf32_err = verify_elf_arch_bytes(&elf32_libstdcxx, Elf64TargetArch::X86_64, "lib/libstdc++.so.6")
+            .expect_err("ELFCLASS32 libstdc++.so.6 must be rejected");
+        assert!(elf32_err.to_string().contains("ELFCLASS32"), "unexpected error: {elf32_err}");
+
+        let wrong_arm_err = verify_elf_arch_bytes(&aarch64_so, Elf64TargetArch::X86_64, "bin/tern")
+            .expect_err("aarch64 binary must fail under x86_64");
+        assert!(wrong_arm_err.to_string().contains("e_machine=183"), "unexpected error: {wrong_arm_err}");
+
+        let wrong_x86_err = verify_elf_arch_bytes(&x86_64_so, Elf64TargetArch::Aarch64, "bin/tern")
+            .expect_err("x86_64 binary must fail under aarch64");
+        assert!(wrong_x86_err.to_string().contains("e_machine=62"), "unexpected error: {wrong_x86_err}");
+
+        let endian_err = verify_elf_arch_bytes(&big_endian_elf, Elf64TargetArch::X86_64, "bin/be")
+            .expect_err("big-endian ELF must fail");
+        assert!(endian_err.to_string().contains("ELFDATA2LSB"), "unexpected error: {endian_err}");
+
+        assert_eq!(Elf64TargetArch::parse("x86_64").unwrap(), Elf64TargetArch::X86_64);
+        assert_eq!(Elf64TargetArch::parse("aarch64").unwrap(), Elf64TargetArch::Aarch64);
+        assert!(Elf64TargetArch::parse("i686").is_err());
+    }
+
+    #[test]
+    fn elf_arch_staged_walk_allows_internal_symlinks_and_rejects_escaping_symlinks_and_32bit_libs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staged = temp.path().join("tern-pkg");
+        let outside = temp.path().join("outside-secret");
+        fs::create_dir_all(staged.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(staged.join("lib")).expect("mkdir lib");
+        fs::write(&outside, b"secret").expect("write outside");
+
+        let x86_bin = build_elf_header_fixture(ELFCLASS64, ELFDATA2LSB, ET_EXEC, EM_X86_64);
+        let x86_lib = build_elf_header_fixture(ELFCLASS64, ELFDATA2LSB, ET_DYN, EM_X86_64);
+        fs::write(staged.join("bin/tern"), &x86_bin).expect("write bin");
+        fs::write(staged.join("lib/libstdc++.so.6.0.33"), &x86_lib).expect("write lib");
+        fs::write(staged.join("README.txt"), b"hello\n").expect("write readme");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("libstdc++.so.6.0.33", staged.join("lib/libstdc++.so.6"))
+                .expect("create internal soname symlink");
+        }
+
+        let report = verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64)
+            .expect("valid x86_64 tree with internal symlink must pass");
+        assert_eq!(report.verified_elf_files.len(), 2);
+
+        // Relative symlink escaping staged root must fail closed.
+        #[cfg(unix)]
+        {
+            let escape_link = staged.join("lib/escape.so");
+            std::os::unix::fs::symlink("../../outside-secret", &escape_link).expect("create escape symlink");
+            let escape_err = verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64)
+                .expect_err("escaping relative symlink must be rejected");
+            assert!(escape_err.to_string().contains("escapes staged root"), "unexpected error: {escape_err}");
+            fs::remove_file(&escape_link).expect("remove escape symlink");
+
+            // Absolute symlink escaping staged root must fail closed.
+            let abs_link = staged.join("lib/abs.so");
+            std::os::unix::fs::symlink(&outside, &abs_link).expect("create absolute symlink");
+            let abs_err = verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64)
+                .expect_err("absolute symlink must be rejected");
+            assert!(abs_err.to_string().contains("escapes staged root"), "unexpected error: {abs_err}");
+            fs::remove_file(&abs_link).expect("remove abs symlink");
+        }
+
+        // Sneaking in a 32-bit ELF library fails closed before store admission.
+        let elf32_so = build_elf_header_fixture(ELFCLASS32, ELFDATA2LSB, ET_DYN, 3);
+        fs::write(staged.join("lib/libstdc++.so.6.0.33"), &elf32_so).expect("write 32-bit lib");
+        let elf32_err =
+            verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64).expect_err("32-bit libstdc++.so.6 must fail");
+        assert!(elf32_err.to_string().contains("ELFCLASS32"), "unexpected error: {elf32_err}");
     }
 }

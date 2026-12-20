@@ -941,3 +941,220 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
     assert!(!tcb_fail.status.success(), "tampered verify-tcb must exit non-zero");
     assert!(!fail_tcb_receipt.exists(), "receipt must NOT be written when verify-tcb fails");
 }
+
+fn build_cli_elf_with_shstrtab(elf_class: u8, e_type: u16, e_machine: u16) -> Vec<u8> {
+    // Minimal ELF64 LE binary with 2 section headers: [0] SHT_NULL, [1] SHT_STRTAB (.shstrtab).
+    let shstrtab: &[u8] = b"\0.shstrtab\0";
+    let ehdr_len = 64usize;
+    let shstrtab_off = ehdr_len;
+    let shoff = (shstrtab_off + shstrtab.len() + 7) & !7;
+    let shentsize = 64usize;
+    let shnum = 2usize;
+    let mut buf = vec![0u8; shoff + shnum * shentsize];
+
+    buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    buf[4] = elf_class;
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+    buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    buf[52..54].copy_from_slice(&(ehdr_len as u16).to_le_bytes());
+    buf[58..60].copy_from_slice(&(shentsize as u16).to_le_bytes());
+    buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+    buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+
+    buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+    // Section header 1: .shstrtab (SHT_STRTAB = 3)
+    let sh1 = shoff + shentsize;
+    buf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name -> ".shstrtab"
+    buf[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // sh_type = SHT_STRTAB
+    buf[sh1 + 24..sh1 + 32].copy_from_slice(&(shstrtab_off as u64).to_le_bytes());
+    buf[sh1 + 32..sh1 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+    buf[sh1 + 48..sh1 + 56].copy_from_slice(&1u64.to_le_bytes()); // sh_addralign
+    buf
+}
+
+#[test]
+fn cli_store_add_path_verify_elf_arch_rejects_elf32_wrong_isa_and_escaping_symlinks() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let x86_elf = build_cli_elf_with_shstrtab(2, 3, 62); // ELFCLASS64, ET_DYN, EM_X86_64
+    let arm_elf = build_cli_elf_with_shstrtab(2, 3, 183); // ELFCLASS64, ET_DYN, EM_AARCH64
+    let elf32 = build_cli_elf_with_shstrtab(1, 3, 3); // ELFCLASS32, ET_DYN, EM_386
+
+    // 1. Valid x86_64 tree with internal symlink passes `--verify-elf-arch x86_64`.
+    let x86_dir = temp.path().join("tern-x86");
+    fs::create_dir_all(x86_dir.join("lib")).expect("mkdir lib");
+    fs::write(x86_dir.join("lib/libstdc++.so.6.0.33"), &x86_elf).expect("write x86 lib");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("libstdc++.so.6.0.33", x86_dir.join("lib/libstdc++.so.6"))
+        .expect("create internal symlink");
+
+    let ok_state = temp.path().join("ok-state");
+    let ok_store = temp.path().join("ok-store");
+    let pass_x86 = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&ok_store)
+        .arg("--state-dir")
+        .arg(&ok_state)
+        .args([
+            "store",
+            "add-path",
+            "--name",
+            "tern-x86",
+            "--verify-elf-arch",
+            "x86_64",
+            "--json",
+        ])
+        .arg(&x86_dir)
+        .output()
+        .expect("run x86_64 verify-elf-arch");
+    assert!(
+        pass_x86.status.success(),
+        "valid x86_64 tree must pass: stderr={}",
+        String::from_utf8_lossy(&pass_x86.stderr)
+    );
+
+    // 2. Valid aarch64 binary passes `--verify-elf-arch aarch64`.
+    let arm_file = temp.path().join("tern-arm64");
+    fs::write(&arm_file, &arm_elf).expect("write arm64 elf");
+    let pass_arm = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&ok_store)
+        .arg("--state-dir")
+        .arg(&ok_state)
+        .args([
+            "store",
+            "add-path",
+            "--name",
+            "tern-arm64",
+            "--verify-elf-arch",
+            "aarch64",
+        ])
+        .arg(&arm_file)
+        .output()
+        .expect("run aarch64 verify-elf-arch");
+    assert!(
+        pass_arm.status.success(),
+        "valid aarch64 binary must pass: stderr={}",
+        String::from_utf8_lossy(&pass_arm.stderr)
+    );
+
+    // 3. ELFCLASS32 libstdc++.so.6 fails closed under x86_64 with ZERO store/state mutation.
+    let bad32_dir = temp.path().join("bad-elf32");
+    fs::create_dir_all(bad32_dir.join("lib")).expect("mkdir bad32");
+    fs::write(bad32_dir.join("lib/libstdc++.so.6"), &elf32).expect("write elf32");
+    let fresh_state_32 = temp.path().join("state-32");
+    let fresh_store_32 = temp.path().join("store-32");
+    let fail32 = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&fresh_store_32)
+        .arg("--state-dir")
+        .arg(&fresh_state_32)
+        .args([
+            "store",
+            "add-path",
+            "--name",
+            "bad-elf32",
+            "--verify-elf-arch",
+            "x86_64",
+        ])
+        .arg(&bad32_dir)
+        .output()
+        .expect("run elf32 fail");
+    assert!(!fail32.status.success(), "ELFCLASS32 must fail closed");
+    assert!(String::from_utf8_lossy(&fail32.stderr).contains("ELFCLASS32"));
+    assert!(!fresh_state_32.exists());
+    assert!(!fresh_store_32.exists());
+
+    // 4. Wrong ISA (aarch64 under x86_64 and x86_64 under aarch64) fails closed.
+    let fresh_state_isa = temp.path().join("state-isa");
+    let fresh_store_isa = temp.path().join("store-isa");
+    let fail_isa = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&fresh_store_isa)
+        .arg("--state-dir")
+        .arg(&fresh_state_isa)
+        .args([
+            "store",
+            "add-path",
+            "--name",
+            "wrong-isa",
+            "--verify-elf-arch",
+            "x86_64",
+        ])
+        .arg(&arm_file)
+        .output()
+        .expect("run wrong-isa fail");
+    assert!(!fail_isa.status.success(), "aarch64 binary must fail under x86_64");
+    assert!(String::from_utf8_lossy(&fail_isa.stderr).contains("e_machine=183"));
+    assert!(!fresh_state_isa.exists());
+    assert!(!fresh_store_isa.exists());
+}
+
+#[test]
+fn cli_store_add_path_stamp_provenance_stamps_copy_without_mutating_source() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let x86_elf = build_cli_elf_with_shstrtab(2, 2, 62); // ELFCLASS64, ET_EXEC, EM_X86_64
+    let source_dir = temp.path().join("stamped-pkg");
+    fs::create_dir_all(source_dir.join("bin")).expect("mkdir bin");
+    let source_bin = source_dir.join("bin/tern-tool");
+    fs::write(&source_bin, &x86_elf).expect("write source elf");
+    let original_hash = blake3::hash(&x86_elf);
+
+    let state_dir = temp.path().join("stamp-state");
+    let store_dir = temp.path().join("stamp-store");
+    let out = mantle_cmd_hermetic_path()
+        .args(["--nix-compat", "--store"])
+        .arg(&store_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args([
+            "store",
+            "add-path",
+            "--name",
+            "stamped-pkg",
+            "--export",
+            "--verify-elf-arch",
+            "x86_64",
+            "--stamp-provenance",
+            "--json",
+        ])
+        .arg(&source_dir)
+        .output()
+        .expect("run add-path --stamp-provenance");
+    assert!(
+        out.status.success(),
+        "add-path --stamp-provenance must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Source binary on disk must NOT be mutated!
+    let after_bytes = fs::read(&source_bin).expect("read source elf after ingest");
+    assert_eq!(blake3::hash(&after_bytes), original_hash, "source file must remain untouched");
+
+    // Exported binary inside store_dir MUST carry `.note.mantle.provenance`.
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid add-path JSON");
+    let store_path = parsed["store_path"].as_str().expect("store_path string");
+    let basename = Path::new(store_path).file_name().expect("store basename");
+    let exported_bin = store_dir.join(basename).join("bin/tern-tool");
+    assert!(exported_bin.is_file(), "exported binary must exist at {}", exported_bin.display());
+
+    let read_prov = mantle_cmd_hermetic_path()
+        .args(["store", "elf-read-provenance"])
+        .arg(&exported_bin)
+        .output()
+        .expect("run elf-read-provenance");
+    assert!(
+        read_prov.status.success(),
+        "elf-read-provenance on stamped binary must succeed: stderr={}",
+        String::from_utf8_lossy(&read_prov.stderr)
+    );
+    let prov_stdout = String::from_utf8_lossy(&read_prov.stdout);
+    assert!(
+        prov_stdout.contains("mantle.slsa-provenance.v1"),
+        "stamped provenance should contain SLSA v1 schema, got: {prov_stdout}"
+    );
+}

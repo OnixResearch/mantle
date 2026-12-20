@@ -601,6 +601,41 @@ fn doctor_json_failure_reports_missing_prerequisite() {
 }
 
 #[test]
+fn doctor_repair_json_emits_structured_stale_fuse_repair_diagnostics() {
+    let root = TempDir::new().unwrap();
+    let tool_dir = root.path().join("tools");
+    let store_dir = root.path().join("store");
+    let state_dir = root.path().join("state");
+    fs::create_dir_all(&tool_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    for name in ["bwrap", "fusermount3", "busybox"] {
+        write_executable(&tool_dir, name, fake_ok_script());
+    }
+
+    crunch()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("doctor")
+        .arg("--repair")
+        .env("PATH", &tool_dir)
+        .env("SNIX_BUILD_SANDBOX_SHELL", tool_dir.join("busybox"))
+        .current_dir(root.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"schema\": \"crunch-doctor-report-v1\""))
+        .stdout(predicate::str::contains("\"stale_fuse_repair\""))
+        .stdout(predicate::str::contains("\"mantle-stale-fuse-repair-v1\""))
+        .stdout(predicate::str::contains("\"reaped_mounts\": []"))
+        .stdout(predicate::str::contains("\"failed_unmounts\": []"))
+        .stdout(predicate::str::contains("\"non_claims\""))
+        .stdout(predicate::str::contains("\"ok\": true"));
+}
+
+#[test]
 fn build_plan_reports_build_for_uncached_root() {
     let root = TempDir::new().unwrap();
     let tool_dir = root.path().join("tools");

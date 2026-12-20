@@ -169,6 +169,41 @@ pub fn action_ref_for_bound_roots(
     Ok(format!("{ACTION_REF_PREFIX}{}", hasher.finalize().to_hex()))
 }
 
+/// Hermeticity modes whose sandbox/network guarantees satisfy `requested`.
+///
+/// The lattice is strictly monotone (`Strict` > `Practical` > `Impure`):
+/// - `Strict` admits ONLY `Strict`.
+/// - `Practical` admits `Practical` and strictly stronger `Strict`.
+/// - `Impure` admits `Impure`, `Practical`, and `Strict`.
+///
+/// Weaker modes are NEVER admitted for a stricter caller.
+pub fn admissible_hermeticity_modes(requested: HermeticityMode) -> &'static [HermeticityMode] {
+    match requested {
+        HermeticityMode::Strict => &[HermeticityMode::Strict],
+        HermeticityMode::Practical => &[HermeticityMode::Practical, HermeticityMode::Strict],
+        HermeticityMode::Impure => &[
+            HermeticityMode::Impure,
+            HermeticityMode::Practical,
+            HermeticityMode::Strict,
+        ],
+    }
+}
+
+pub fn policy_refs_for_admissible_modes(
+    derivation: &Derivation,
+    store_dir: &str,
+    requested_mode: HermeticityMode,
+) -> Result<Vec<ActionPolicyRefs>, String> {
+    let modes = admissible_hermeticity_modes(requested_mode);
+    assert!(!modes.is_empty(), "admissible hermeticity modes must not be empty");
+    let mut refs = Vec::with_capacity(modes.len());
+    for &mode in modes {
+        refs.push(policy_refs_for_derivation(derivation, store_dir, mode)?);
+    }
+    assert_eq!(refs.len(), modes.len(), "each admissible mode must yield one policy ref bundle");
+    Ok(refs)
+}
+
 pub fn policy_refs_for_derivation(
     derivation: &Derivation,
     store_dir: &str,
@@ -333,6 +368,40 @@ pub fn candidate_admission_facts(
     )
 }
 
+fn expected_record_input_for_admissible_mode(
+    action_ref: &str,
+    derivation: &Derivation,
+    outputs: &BTreeMap<String, PathInfo>,
+    store_dir: &str,
+    requested_mode: HermeticityMode,
+    signed: &SignedActionResultRecord,
+) -> Option<ActionResultRecordInput> {
+    let modes = admissible_hermeticity_modes(requested_mode);
+    debug_assert!(!modes.is_empty(), "admissible hermeticity modes must not be empty");
+    let mut fallback: Option<ActionResultRecordInput> = None;
+    for &mode in modes {
+        let Ok(candidate_input) = record_input_for_outputs(
+            action_ref.to_owned(),
+            derivation,
+            outputs,
+            store_dir,
+            mode,
+            signed.record.producer_identity.clone(),
+        ) else {
+            continue;
+        };
+        if candidate_input.sandbox_policy_ref == signed.record.sandbox_policy_ref
+            && candidate_input.network_policy_ref == signed.record.network_policy_ref
+        {
+            return Some(candidate_input);
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate_input);
+        }
+    }
+    fallback
+}
+
 #[expect(
     tigerstyle::too_many_parameters,
     reason = "explicit signed action identity is required for bound roots"
@@ -350,15 +419,7 @@ pub fn candidate_admission_facts_with_action_ref(
 ) -> CandidateAdmissionFacts {
     let verified_record_signers = verify_record_signatures(signed, trusted_keys);
     let expected = outputs.and_then(|outputs| {
-        record_input_for_outputs(
-            action_ref.to_owned(),
-            derivation,
-            outputs,
-            store_dir,
-            hermeticity_mode,
-            signed.record.producer_identity.clone(),
-        )
-        .ok()
+        expected_record_input_for_admissible_mode(action_ref, derivation, outputs, store_dir, hermeticity_mode, signed)
     });
     let is_path_info_signatures_verified = outputs
         .map(|outputs| all_path_info_signatures_verified(outputs, store_dir, trusted_keys))
@@ -402,26 +463,44 @@ pub fn trust_policy_for_action(
     policy_refs: &ActionPolicyRefs,
     trusted_keys: &[VerifyingKey],
 ) -> ActionResultTrustPolicy {
+    trust_policy_for_admissible_actions(std::slice::from_ref(policy_refs), trusted_keys)
+}
+
+pub fn trust_policy_for_admissible_actions(
+    policy_refs: &[ActionPolicyRefs],
+    trusted_keys: &[VerifyingKey],
+) -> ActionResultTrustPolicy {
+    assert!(!policy_refs.is_empty(), "trust policy requires at least one admissible ActionPolicyRefs");
     let mut signer_names = trusted_keys.iter().map(|key| key.name().to_string()).collect::<Vec<_>>();
     signer_names.sort();
     signer_names.dedup();
     if signer_names.is_empty() {
         signer_names.push(NO_TRUSTED_SIGNER_SENTINEL.to_string());
     }
+    let mut allowed_sandbox_policy_refs: Vec<String> =
+        policy_refs.iter().map(|refs| refs.sandbox_policy_ref.clone()).collect();
+    allowed_sandbox_policy_refs.sort();
+    allowed_sandbox_policy_refs.dedup();
+    let mut allowed_network_policy_refs: Vec<String> =
+        policy_refs.iter().map(|refs| refs.network_policy_ref.clone()).collect();
+    allowed_network_policy_refs.sort();
+    allowed_network_policy_refs.dedup();
     let trust_policy = ActionResultTrustPolicy {
         schema: ACTION_RESULT_POLICY_SCHEMA.to_string(),
         policy_id: ACTION_RESULT_TRUST_POLICY_ID.to_string(),
         trusted_producers: signer_names.clone(),
         trusted_record_signers: signer_names,
         allowed_source_classes: crunch_store::action_result_runtime_policy().sources.allowed_classes.clone(),
-        allowed_sandbox_policy_refs: vec![policy_refs.sandbox_policy_ref.clone()],
-        allowed_network_policy_refs: vec![policy_refs.network_policy_ref.clone()],
+        allowed_sandbox_policy_refs,
+        allowed_network_policy_refs,
         required_non_claims: runtime_non_claims(),
         require_record_signature: true,
         require_path_info_signature: true,
     };
     debug_assert!(trust_policy.require_record_signature);
     debug_assert!(trust_policy.require_path_info_signature);
+    debug_assert!(!trust_policy.allowed_sandbox_policy_refs.is_empty());
+    debug_assert!(!trust_policy.allowed_network_policy_refs.is_empty());
     trust_policy
 }
 
@@ -606,11 +685,11 @@ pub async fn admit_signed_derivation_outputs(
         return Ok(None);
     }
     let policy_refs =
-        policy_refs_for_derivation(derivation, verified.store_dir, mode).map_err(|_| Failure::UntrustedResult)?;
+        policy_refs_for_admissible_modes(derivation, verified.store_dir, mode).map_err(|_| Failure::UntrustedResult)?;
     let request = StrongReuseRequest {
         action_ref,
         output_names: derivation.outputs.keys().cloned().collect(),
-        policy: trust_policy_for_action(&policy_refs, verified.trusted_keys),
+        policy: trust_policy_for_admissible_actions(&policy_refs, verified.trusted_keys),
     };
     let mut candidates = Vec::with_capacity(candidate_count);
     let mut probes = BTreeMap::new();
@@ -1427,5 +1506,190 @@ mod tests {
         assert_eq!(policy.required_non_claims, runtime_non_claims());
         assert!(policy.require_record_signature);
         assert!(policy.require_path_info_signature);
+    }
+
+    #[test]
+    fn stricter_locally_signed_record_is_admitted_across_weaker_modes_while_weaker_or_mixed_fail_closed() {
+        let derivation = derivation();
+        let outputs = BTreeMap::from([("out".to_string(), path_info())]);
+        let keypair = keypair();
+        let trusted = std::slice::from_ref(&keypair.verifying_key);
+        let action_ref = action_ref_for_derivation(&derivation, "/mantle/store");
+
+        let strict_signed =
+            signed_record_for_outputs(&derivation, &outputs, "/mantle/store", HermeticityMode::Strict, &keypair)
+                .unwrap();
+        let practical_signed =
+            signed_record_for_outputs(&derivation, &outputs, "/mantle/store", HermeticityMode::Practical, &keypair)
+                .unwrap();
+        let impure_signed =
+            signed_record_for_outputs(&derivation, &outputs, "/mantle/store", HermeticityMode::Impure, &keypair)
+                .unwrap();
+
+        // 1. Strict record is admitted under Strict, Practical, and Impure.
+        for caller_mode in [
+            HermeticityMode::Strict,
+            HermeticityMode::Practical,
+            HermeticityMode::Impure,
+        ] {
+            let policy_refs = policy_refs_for_admissible_modes(&derivation, "/mantle/store", caller_mode).unwrap();
+            let facts = candidate_admission_facts(
+                "local".to_string(),
+                SOURCE_CLASS_LOCAL.to_string(),
+                &strict_signed,
+                &derivation,
+                Some(&outputs),
+                "/mantle/store",
+                caller_mode,
+                trusted,
+            );
+            let plan = plan_strong_reuse(
+                StrongReuseRequest {
+                    action_ref: action_ref.clone(),
+                    output_names: vec!["out".to_string()],
+                    policy: trust_policy_for_admissible_actions(&policy_refs, trusted),
+                },
+                vec![DiscoveredActionResultCandidate {
+                    signed_record: strict_signed.clone(),
+                    facts,
+                }],
+            )
+            .unwrap();
+            assert_eq!(
+                plan.selected_result_ref.as_deref(),
+                Some(strict_signed.record.result_ref.as_str()),
+                "strict record must be admitted under {caller_mode:?}"
+            );
+            assert!(plan.candidate_decisions[0].admitted);
+            assert!(plan.candidate_decisions[0].diagnostics.is_empty());
+        }
+
+        // 2. Practical record is strictly rejected under Strict (no security weakening!).
+        let strict_refs =
+            policy_refs_for_admissible_modes(&derivation, "/mantle/store", HermeticityMode::Strict).unwrap();
+        let practical_under_strict_facts = candidate_admission_facts(
+            "local".to_string(),
+            SOURCE_CLASS_LOCAL.to_string(),
+            &practical_signed,
+            &derivation,
+            Some(&outputs),
+            "/mantle/store",
+            HermeticityMode::Strict,
+            trusted,
+        );
+        let strict_plan = plan_strong_reuse(
+            StrongReuseRequest {
+                action_ref: action_ref.clone(),
+                output_names: vec!["out".to_string()],
+                policy: trust_policy_for_admissible_actions(&strict_refs, trusted),
+            },
+            vec![DiscoveredActionResultCandidate {
+                signed_record: practical_signed.clone(),
+                facts: practical_under_strict_facts,
+            }],
+        )
+        .unwrap();
+        assert!(strict_plan.selected_result_ref.is_none());
+        let strict_diag = &strict_plan.candidate_decisions[0].diagnostics;
+        assert!(strict_diag.contains(&"action-result-sandbox-policy-rejected".to_string()));
+        assert!(strict_diag.contains(&"action-result-sandbox-policy-untrusted".to_string()));
+        assert!(strict_diag.contains(&"action-result-network-policy-rejected".to_string()));
+        assert!(strict_diag.contains(&"action-result-network-policy-untrusted".to_string()));
+        assert!(strict_diag.contains(&"action-result-receipt-linkage-invalid".to_string()));
+
+        // 3. Impure record is strictly rejected under Practical.
+        let practical_refs =
+            policy_refs_for_admissible_modes(&derivation, "/mantle/store", HermeticityMode::Practical).unwrap();
+        let impure_under_practical_facts = candidate_admission_facts(
+            "local".to_string(),
+            SOURCE_CLASS_LOCAL.to_string(),
+            &impure_signed,
+            &derivation,
+            Some(&outputs),
+            "/mantle/store",
+            HermeticityMode::Practical,
+            trusted,
+        );
+        let practical_plan = plan_strong_reuse(
+            StrongReuseRequest {
+                action_ref: action_ref.clone(),
+                output_names: vec!["out".to_string()],
+                policy: trust_policy_for_admissible_actions(&practical_refs, trusted),
+            },
+            vec![DiscoveredActionResultCandidate {
+                signed_record: impure_signed,
+                facts: impure_under_practical_facts,
+            }],
+        )
+        .unwrap();
+        assert!(practical_plan.selected_result_ref.is_none());
+        assert!(!practical_plan.candidate_decisions[0].admitted);
+
+        // 4. Cross-mode mix-and-match (Strict sandbox + Practical network) is strictly rejected under
+        //    Practical.
+        let mut mixed_input = record_input_for_outputs(
+            action_ref.clone(),
+            &derivation,
+            &outputs,
+            "/mantle/store",
+            HermeticityMode::Practical,
+            keypair.verifying_key.name().to_string(),
+        )
+        .unwrap();
+        mixed_input.sandbox_policy_ref = strict_signed.record.sandbox_policy_ref.clone();
+        let mixed_record = canonical_action_result(mixed_input).unwrap();
+        let mixed_sig = keypair.signing_key.sign(mixed_record.result_ref.as_bytes()).to_owned();
+        let mixed_signed = SignedActionResultRecord {
+            record: mixed_record,
+            record_signatures: vec![DetachedRecordSignature {
+                key_name: keypair.verifying_key.name().to_string(),
+                signature: mixed_sig.to_string(),
+            }],
+        };
+        let mixed_facts = candidate_admission_facts(
+            "local".to_string(),
+            SOURCE_CLASS_LOCAL.to_string(),
+            &mixed_signed,
+            &derivation,
+            Some(&outputs),
+            "/mantle/store",
+            HermeticityMode::Practical,
+            trusted,
+        );
+        let mixed_plan = plan_strong_reuse(
+            StrongReuseRequest {
+                action_ref,
+                output_names: vec!["out".to_string()],
+                policy: trust_policy_for_admissible_actions(&practical_refs, trusted),
+            },
+            vec![DiscoveredActionResultCandidate {
+                signed_record: mixed_signed,
+                facts: mixed_facts,
+            }],
+        )
+        .unwrap();
+        assert!(mixed_plan.selected_result_ref.is_none());
+        assert!(!mixed_plan.candidate_decisions[0].admitted);
+        assert!(
+            mixed_plan.candidate_decisions[0]
+                .diagnostics
+                .contains(&"action-result-sandbox-policy-rejected".to_string())
+        );
+
+        // 5. Untrusted signer on a Strict record is STILL strictly rejected under Practical.
+        let untrusted = other_keypair();
+        let untrusted_facts = candidate_admission_facts(
+            "local".to_string(),
+            SOURCE_CLASS_LOCAL.to_string(),
+            &strict_signed,
+            &derivation,
+            Some(&outputs),
+            "/mantle/store",
+            HermeticityMode::Practical,
+            std::slice::from_ref(&untrusted.verifying_key),
+        );
+        assert!(untrusted_facts.verified_record_signers.is_empty());
+        assert!(!untrusted_facts.producer_policy_admitted);
+        assert!(!untrusted_facts.path_info_signatures_verified);
     }
 }

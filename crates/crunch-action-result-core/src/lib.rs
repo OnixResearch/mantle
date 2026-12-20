@@ -1065,4 +1065,52 @@ mod tests {
         missing.admitted = false;
         assert_eq!(admitted_output_digest(&missing), Ok(None));
     }
+
+    #[test]
+    fn trust_policy_admits_strict_and_practical_allowed_policy_refs_and_rejects_untrusted() {
+        let strict_sandbox = typed_ref(SANDBOX_POLICY_REF_PREFIX, "sandbox-strict");
+        let strict_network = typed_ref(NETWORK_POLICY_REF_PREFIX, "network-strict");
+        let untrusted_sandbox = typed_ref(SANDBOX_POLICY_REF_PREFIX, "sandbox-impure");
+        let untrusted_network = typed_ref(NETWORK_POLICY_REF_PREFIX, "network-impure");
+
+        let mut req = request();
+        req.policy.allowed_sandbox_policy_refs.push(strict_sandbox.clone());
+        req.policy.allowed_network_policy_refs.push(strict_network.clone());
+
+        let mut strict_input = record_input("strict");
+        strict_input.sandbox_policy_ref = strict_sandbox;
+        strict_input.network_policy_ref = strict_network;
+        let strict_rec = canonical_action_result(strict_input).unwrap();
+        let strict_candidate = DiscoveredActionResultCandidate {
+            signed_record: SignedActionResultRecord {
+                record: strict_rec.clone(),
+                record_signatures: vec![DetachedRecordSignature {
+                    key_name: "builder-1".to_string(),
+                    signature: "sig-strict".to_string(),
+                }],
+            },
+            facts: admitted_facts(),
+        };
+
+        let mut impure_input = record_input("impure");
+        impure_input.sandbox_policy_ref = untrusted_sandbox;
+        impure_input.network_policy_ref = untrusted_network;
+        let impure_rec = canonical_action_result(impure_input).unwrap();
+        let impure_candidate = DiscoveredActionResultCandidate {
+            signed_record: SignedActionResultRecord {
+                record: impure_rec,
+                record_signatures: vec![DetachedRecordSignature {
+                    key_name: "builder-1".to_string(),
+                    signature: "sig-impure".to_string(),
+                }],
+            },
+            facts: admitted_facts(),
+        };
+
+        let plan = plan_strong_reuse(req, vec![strict_candidate, impure_candidate]).unwrap();
+        assert_eq!(plan.selected_result_ref.as_deref(), Some(strict_rec.result_ref.as_str()));
+        let rejected = plan.candidate_decisions.iter().find(|d| !d.admitted).expect("impure candidate rejected");
+        assert!(rejected.diagnostics.contains(&"action-result-sandbox-policy-untrusted".to_string()));
+        assert!(rejected.diagnostics.contains(&"action-result-network-policy-untrusted".to_string()));
+    }
 }

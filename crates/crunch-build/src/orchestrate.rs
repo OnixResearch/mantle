@@ -50,12 +50,12 @@ use crate::action_result::action_ref_for_bound_roots;
 use crate::action_result::action_ref_for_derivation;
 use crate::action_result::candidate_admission_facts_with_action_ref;
 use crate::action_result::discovery_runtime_report;
-use crate::action_result::policy_refs_for_derivation;
+use crate::action_result::policy_refs_for_admissible_modes;
 use crate::action_result::publication_runtime_report;
 #[cfg(test)]
 use crate::action_result::signed_record_for_outputs;
 use crate::action_result::signed_record_for_outputs_with_action_ref;
-use crate::action_result::trust_policy_for_action;
+use crate::action_result::trust_policy_for_admissible_actions;
 use crate::build_request::bind_plan_output_request;
 use crate::build_request::collect_input_paths;
 use crate::build_request::derivation_to_build_request;
@@ -145,15 +145,12 @@ fn source_closure_disposition(is_current_session_output: bool) -> SourceClosureD
 }
 
 fn has_traversal_component(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(component, std::path::Component::ParentDir | std::path::Component::CurDir)
-    })
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir | std::path::Component::CurDir))
 }
 
 fn normalized_store_root_str(store_root: &Path) -> Result<&str, Error> {
-    let raw = store_root
-        .to_str()
-        .ok_or_else(|| Error::Store("host store root must be valid UTF-8".to_string()))?;
+    let raw = store_root.to_str().ok_or_else(|| Error::Store("host store root must be valid UTF-8".to_string()))?;
     let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() || !store_root.is_absolute() || has_traversal_component(store_root) {
         return Err(Error::Store(format!(
@@ -172,10 +169,7 @@ fn normalized_store_root_str(store_root: &Path) -> Result<&str, Error> {
 pub(crate) fn validate_contained_host_store_path(store_root: &Path, candidate: &Path) -> Result<PathBuf, Error> {
     let trimmed_root = normalized_store_root_str(store_root)?;
     if !candidate.is_absolute() || has_traversal_component(candidate) {
-        return Err(Error::Store(format!(
-            "host store path traversal rejected: {}",
-            candidate.display()
-        )));
+        return Err(Error::Store(format!("host store path traversal rejected: {}", candidate.display())));
     }
     let clean_root = Path::new(trimmed_root);
     if candidate.parent() != Some(clean_root) {
@@ -193,9 +187,8 @@ pub(crate) fn validate_contained_host_store_path(store_root: &Path, candidate: &
         })?;
 
     if std::fs::symlink_metadata(candidate).is_ok() {
-        let canonical_root = std::fs::canonicalize(clean_root).map_err(|error| {
-            Error::Store(format!("canonicalizing host store root {trimmed_root}: {error}"))
-        })?;
+        let canonical_root = std::fs::canonicalize(clean_root)
+            .map_err(|error| Error::Store(format!("canonicalizing host store root {trimmed_root}: {error}")))?;
         let canonical_candidate = std::fs::canonicalize(candidate).map_err(|error| {
             Error::Store(format!(
                 "canonicalizing host store entry {} failed (dangling or inaccessible): {error}",
@@ -1216,12 +1209,12 @@ where BServ: BuildService + 'static
         let action = parent.resolved_derivation.as_deref().unwrap_or(parent.derivation.as_ref());
         let parent_action_ref = recorded_action_ref_for_parent(parent, self.store.store_dir())?;
         let collection = self.collect_shared_action_candidates(action, &parent_action_ref).await?;
-        let policy_refs =
-            policy_refs_for_derivation(action, self.store.store_dir(), self.hermeticity_mode).map_err(Error::Store)?;
+        let policy_refs = policy_refs_for_admissible_modes(action, self.store.store_dir(), self.hermeticity_mode)
+            .map_err(Error::Store)?;
         let request = StrongReuseRequest {
             action_ref: collection.action_ref.clone(),
             output_names: action.outputs.keys().cloned().collect(),
-            policy: trust_policy_for_action(&policy_refs, &self.trusted_keys),
+            policy: trust_policy_for_admissible_actions(&policy_refs, &self.trusted_keys),
         };
         let candidates = collection.candidates;
         let plan = plan_strong_reuse(request, candidates.clone())
@@ -2438,12 +2431,12 @@ where BServ: BuildService + 'static
             is_root,
         } = lookup;
         let collection = self.collect_shared_action_candidates(derivation, action_ref).await?;
-        let policy_refs = policy_refs_for_derivation(derivation, self.store.store_dir(), self.hermeticity_mode)
+        let policy_refs = policy_refs_for_admissible_modes(derivation, self.store.store_dir(), self.hermeticity_mode)
             .map_err(Error::Store)?;
         let request = StrongReuseRequest {
             action_ref: collection.action_ref.clone(),
             output_names: derivation.outputs.keys().cloned().collect(),
-            policy: trust_policy_for_action(&policy_refs, &self.trusted_keys),
+            policy: trust_policy_for_admissible_actions(&policy_refs, &self.trusted_keys),
         };
         let plan = plan_strong_reuse(request, collection.candidates)
             .map_err(|error| Error::CacheVerification(error.code().to_string()))?;
@@ -8899,8 +8892,8 @@ mod tests {
         // 1. Only present in host store_prefix -> resolves from host store_prefix.
         assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), host_entry);
 
-        // 2. Also present in --base-store -> --base-store wins over host store_prefix,
-        //    even when host store fallback is forbidden.
+        // 2. Also present in --base-store -> --base-store wins over host store_prefix, even when host store
+        //    fallback is forbidden.
         std::fs::write(&base_entry, b"from-base-store").unwrap();
         assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), base_entry);
         builder.set_forbid_host_store_fallback(true);

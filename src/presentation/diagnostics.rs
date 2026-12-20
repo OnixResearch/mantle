@@ -78,6 +78,7 @@ mod tests {
                 summary: String::from("store directory is present"),
                 detail: None,
             }],
+            stale_fuse_repair: None,
         }
     }
 

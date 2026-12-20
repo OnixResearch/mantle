@@ -169,7 +169,12 @@ pub(crate) struct Args {
     /// Logical store path prefix for derivation hashes. All output
     /// paths and ATerm hashes are computed against this prefix.
     /// Default: /mantle/store. Auto-enabled for nixpkgs#/flake targets.
-    #[arg(long, global = true, default_value = "/mantle/store", help_heading = "Advanced Options")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "/mantle/store",
+        help_heading = "Advanced Options"
+    )]
     pub(crate) store_prefix: String,
 
     /// Shorthand for --store-prefix=/nix/store (auto-enabled for nixpkgs#/flake targets).
@@ -422,7 +427,8 @@ pub(crate) enum RustCacheAction {
         #[arg(long)]
         no_canonical_elf: bool,
 
-        /// Minimum number of agreeing P2P cache peers for quorum-verified promotion (`0` = disabled).
+        /// Minimum number of agreeing P2P cache peers for quorum-verified promotion (`0` =
+        /// disabled).
         #[arg(long, default_value_t = 1)]
         quorum_peers: usize,
     },
@@ -437,7 +443,8 @@ pub(crate) enum RustCacheAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum CompatCommand {
-    /// Zero-Nix drop-in `devenv` compatibility shim (`direnvrc`, `version`, `info`, `print-dev-env`, `shell`, `tasks`, `up`, `processes`)
+    /// Zero-Nix drop-in `devenv` compatibility shim (`direnvrc`, `version`, `info`,
+    /// `print-dev-env`, `shell`, `tasks`, `up`, `processes`)
     #[command(disable_help_flag = true)]
     Devenv {
         /// Arguments passed verbatim to the zero-Nix `devenv` compat handler
@@ -445,7 +452,8 @@ pub(crate) enum CompatCommand {
         args: Vec<OsString>,
     },
 
-    /// Zero-Nix drop-in `nix` compatibility shim (`develop`, `print-dev-env`, `shell`, `run`, `--version`)
+    /// Zero-Nix drop-in `nix` compatibility shim (`develop`, `print-dev-env`, `shell`, `run`,
+    /// `--version`)
     #[command(disable_help_flag = true)]
     Nix {
         /// Arguments passed verbatim to the zero-Nix `nix` compat translator
@@ -453,7 +461,8 @@ pub(crate) enum CompatCommand {
         args: Vec<OsString>,
     },
 
-    /// Zero-Nix drop-in `nix-shell` compatibility shim (`-p`, `--run`, `--command`, `--pure`, `--version`)
+    /// Zero-Nix drop-in `nix-shell` compatibility shim (`-p`, `--run`, `--command`, `--pure`,
+    /// `--version`)
     #[command(name = "nix-shell", disable_help_flag = true)]
     NixShell {
         /// Arguments passed verbatim to the zero-Nix `nix-shell` compat translator
@@ -461,7 +470,8 @@ pub(crate) enum CompatCommand {
         args: Vec<OsString>,
     },
 
-    /// Zero-Nix drop-in `nix-store` compatibility shim (`--query`, `--dump`, `--restore`, `--add`, `--realise`, `--version`)
+    /// Zero-Nix drop-in `nix-store` compatibility shim (`--query`, `--dump`, `--restore`, `--add`,
+    /// `--realise`, `--version`)
     #[command(name = "nix-store", disable_help_flag = true)]
     NixStore {
         /// Arguments passed verbatim to the zero-Nix `nix-store` compat handler
@@ -469,7 +479,8 @@ pub(crate) enum CompatCommand {
         args: Vec<OsString>,
     },
 
-    /// Zero-Nix drop-in `nix-prefetch-url` compatibility shim (`--type`, `--unpack`, `--print-path`, `--name`)
+    /// Zero-Nix drop-in `nix-prefetch-url` compatibility shim (`--type`, `--unpack`,
+    /// `--print-path`, `--name`)
     #[command(name = "nix-prefetch-url", disable_help_flag = true)]
     NixPrefetchUrl {
         /// Arguments passed verbatim to the zero-Nix `nix-prefetch-url` compat handler
@@ -477,7 +488,8 @@ pub(crate) enum CompatCommand {
         args: Vec<OsString>,
     },
 
-    /// Atomically install guarded `devenv`, `nix`, `nix-shell`, `nix-store`, and `nix-prefetch-url` POSIX shims into a bin directory
+    /// Atomically install guarded `devenv`, `nix`, `nix-shell`, `nix-store`, and `nix-prefetch-url`
+    /// POSIX shims into a bin directory
     Install {
         /// Target bin directory (default: `$HOME/.local/bin`)
         #[arg(long)]
@@ -491,7 +503,8 @@ pub(crate) enum CompatCommand {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum NixpkgsIndexCommand {
-    /// Synchronize the persistent local nixpkgs index from OnixOS/structured catalogs and live Hydra
+    /// Synchronize the persistent local nixpkgs index from OnixOS/structured catalogs and live
+    /// Hydra
     Sync {
         /// Target system triple (default: current host system, e.g. `x86_64-linux`)
         #[arg(long)]
@@ -516,7 +529,8 @@ pub(crate) enum NixpkgsIndexCommand {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum NixIndexCommand {
-    /// Locate nixpkgs attribute(s) providing an executable binary name (sub-5ms offline binary search)
+    /// Locate nixpkgs attribute(s) providing an executable binary name (sub-5ms offline binary
+    /// search)
     Locate {
         /// Target system triple (default: current host system, e.g. `x86_64-linux`)
         #[arg(long)]
@@ -532,7 +546,8 @@ pub(crate) enum NixIndexCommand {
 
     /// Build a local canonical nix-index database by scanning store directories and catalogs
     Build {
-        /// Store directory to scan for `*/bin/*` executables (repeatable; defaults to `/nix/store` and user-store)
+        /// Store directory to scan for `*/bin/*` executables (repeatable; defaults to `/nix/store`
+        /// and user-store)
         #[arg(long = "store-dir")]
         store_dir: Vec<PathBuf>,
 
@@ -564,7 +579,8 @@ pub(crate) enum NixIndexCommand {
         system: Option<String>,
     },
 
-    /// Emit a `command-not-found` shell hook (`bash`, `zsh`, or `fish`) backed by `mantle nix-index locate`
+    /// Emit a `command-not-found` shell hook (`bash`, `zsh`, or `fish`) backed by `mantle nix-index
+    /// locate`
     Hook {
         /// Target shell (`bash`, `zsh`, or `fish`)
         #[arg(value_name = "SHELL")]
@@ -574,7 +590,8 @@ pub(crate) enum NixIndexCommand {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum DirenvCommand {
-    /// Fast-path content-addressed shell environment export (sub-5ms warm cache hit, zero `.direnv/` clutter)
+    /// Fast-path content-addressed shell environment export (sub-5ms warm cache hit, zero
+    /// `.direnv/` clutter)
     Export {
         /// Target shell export format (`sh`, `bash`, `zsh`, `fish`, `nu`, `json`)
         #[arg(long, default_value = "sh")]
@@ -601,7 +618,8 @@ pub(crate) enum DirenvCommand {
         extra_args: Vec<String>,
     },
 
-    /// Emit a direct zero-direnv native shell auto-activation hook (`nu`, `zsh`, `fish`, `bash`, `sh`)
+    /// Emit a direct zero-direnv native shell auto-activation hook (`nu`, `zsh`, `fish`, `bash`,
+    /// `sh`)
     Hook {
         /// Target shell (`nu`, `zsh`, `fish`, `bash`, `sh`)
         #[arg(value_name = "SHELL")]
@@ -653,7 +671,8 @@ pub(crate) enum Command {
         #[arg(long)]
         fix: bool,
 
-        /// Automatically rewrite FOD hash mismatches in the .ncl source and retry the build (up to 3 passes)
+        /// Automatically rewrite FOD hash mismatches in the .ncl source and retry the build (up to
+        /// 3 passes)
         #[arg(long)]
         fix_hashes: bool,
 
@@ -841,7 +860,7 @@ pub(crate) enum Command {
         action: WasmComponentAction,
     },
 
-    /// Run no-mutate operator preflight checks for a workflow profile
+    /// Run operator preflight checks for a workflow profile (no-mutate unless `--repair` is passed)
     Doctor {
         /// Workflow profile to check
         #[arg(long, value_enum, default_value = "build")]
@@ -849,6 +868,9 @@ pub(crate) enum Command {
         /// Query the live daemon's non-evidence readiness channel on stderr.
         #[arg(long)]
         readiness_socket: Option<PathBuf>,
+        /// Safely reap orphaned `snix-castore` FUSE mounts under `<state-dir>/build-work`
+        #[arg(long)]
+        repair: bool,
     },
 
     /// Internal command-graph export for the checked operator catalog.
@@ -1535,7 +1557,8 @@ pub(crate) enum Command {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
 
-        /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep jq`)
+        /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep
+        /// jq`)
         #[arg(short = 'p', long = "packages", value_name = "PKG", num_args = 1..)]
         packages: Vec<String>,
 
@@ -1559,7 +1582,8 @@ pub(crate) enum Command {
         #[arg(long)]
         trust_unsigned: bool,
 
-        /// Execute a command inside the shell environment and exit (captures trailing args verbatim, like `nix develop -c`)
+        /// Execute a command inside the shell environment and exit (captures trailing args
+        /// verbatim, like `nix develop -c`)
         #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
         command: Vec<OsString>,
 
@@ -1583,11 +1607,13 @@ pub(crate) enum Command {
         #[arg(short = 'i', long = "ignore-environment")]
         ignore_environment: bool,
 
-        /// Keep specific environment variable(s) when using `-i`/`--ignore-environment` (repeatable, like `nix develop -k`)
+        /// Keep specific environment variable(s) when using `-i`/`--ignore-environment`
+        /// (repeatable, like `nix develop -k`)
         #[arg(short = 'k', long = "keep", value_name = "VAR")]
         keep_env: Vec<String>,
 
-        /// Print shell environment exports instead of spawning a shell (`sh`, `nu`, or `json`; like `nix print-dev-env`)
+        /// Print shell environment exports instead of spawning a shell (`sh`, `nu`, or `json`; like
+        /// `nix print-dev-env`)
         #[arg(long = "print-env", value_name = "FORMAT")]
         print_env: Option<String>,
 
@@ -1595,11 +1621,13 @@ pub(crate) enum Command {
         #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
         direnv_hook: bool,
 
-        /// Atomically install the Mantle direnv stdlib hook (default: `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
+        /// Atomically install the Mantle direnv stdlib hook (default:
+        /// `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
         #[arg(long = "direnv-install", value_name = "PATH", num_args = 0..=1, require_equals = false)]
         direnv_install: Option<Option<PathBuf>>,
 
-        /// Pin the active devShell closure as a retained GC root symlink (like `nix develop --profile`)
+        /// Pin the active devShell closure as a retained GC root symlink (like `nix develop
+        /// --profile`)
         #[arg(long = "profile", value_name = "PATH")]
         profile: Option<PathBuf>,
 
@@ -1611,15 +1639,18 @@ pub(crate) enum Command {
         #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv", "from_devenv", "auto"])]
         from_nix_dev_env: Option<PathBuf>,
 
-        /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle devShell
+        /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle
+        /// devShell
         #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_devenv", "auto"])]
         from_foreign_drv: Option<PathBuf>,
 
-        /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv print-dev-env` file (JSON or shell script)
+        /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv
+        /// print-dev-env` file (JSON or shell script)
         #[arg(long = "from-devenv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "auto"])]
         from_devenv: Option<PathBuf>,
 
-        /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`, `crunch.ncl`, then `.devenv/profile`
+        /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`,
+        /// `crunch.ncl`, then `.devenv/profile`
         #[arg(long = "auto", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "from_devenv"])]
         auto: bool,
 
@@ -1627,7 +1658,8 @@ pub(crate) enum Command {
         #[arg(long = "write-flake-lock", value_name = "DIR")]
         write_flake_lock: Option<PathBuf>,
 
-        /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake devShell and exit
+        /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake
+        /// devShell and exit
         #[arg(long = "emit-crunch-ncl")]
         emit_crunch_ncl: bool,
     },
@@ -1638,7 +1670,8 @@ pub(crate) enum Command {
         /// Shell name or .#name selector (default: default.shell or only shell)
         name: Option<String>,
 
-        /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep jq`)
+        /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep
+        /// jq`)
         #[arg(short = 'p', long = "packages", value_name = "PKG", num_args = 1..)]
         packages: Vec<String>,
 
@@ -1662,7 +1695,8 @@ pub(crate) enum Command {
         #[arg(long)]
         trust_unsigned: bool,
 
-        /// Execute a command inside the shell environment and exit (captures trailing args verbatim, like `nix develop -c`)
+        /// Execute a command inside the shell environment and exit (captures trailing args
+        /// verbatim, like `nix develop -c`)
         #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
         command: Vec<OsString>,
 
@@ -1698,7 +1732,8 @@ pub(crate) enum Command {
         #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
         direnv_hook: bool,
 
-        /// Atomically install the Mantle direnv stdlib hook (default: `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
+        /// Atomically install the Mantle direnv stdlib hook (default:
+        /// `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
         #[arg(long = "direnv-install", value_name = "PATH", num_args = 0..=1, require_equals = false)]
         direnv_install: Option<Option<PathBuf>>,
 
@@ -1714,15 +1749,18 @@ pub(crate) enum Command {
         #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv", "from_devenv", "auto"])]
         from_nix_dev_env: Option<PathBuf>,
 
-        /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle devShell
+        /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle
+        /// devShell
         #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_devenv", "auto"])]
         from_foreign_drv: Option<PathBuf>,
 
-        /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv print-dev-env` file (JSON or shell script)
+        /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv
+        /// print-dev-env` file (JSON or shell script)
         #[arg(long = "from-devenv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "auto"])]
         from_devenv: Option<PathBuf>,
 
-        /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`, `crunch.ncl`, then `.devenv/profile`
+        /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`,
+        /// `crunch.ncl`, then `.devenv/profile`
         #[arg(long = "auto", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "from_devenv"])]
         auto: bool,
 
@@ -1730,7 +1768,8 @@ pub(crate) enum Command {
         #[arg(long = "write-flake-lock", value_name = "DIR")]
         write_flake_lock: Option<PathBuf>,
 
-        /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake devShell and exit
+        /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake
+        /// devShell and exit
         #[arg(long = "emit-crunch-ncl")]
         emit_crunch_ncl: bool,
     },
@@ -1776,7 +1815,8 @@ pub(crate) enum Command {
         command: CompatCommand,
     },
 
-    /// Sub-5ms native direnv export cache and direct zero-direnv shell hooks (`nu`, `zsh`, `fish`, `bash`, `sh`)
+    /// Sub-5ms native direnv export cache and direct zero-direnv shell hooks (`nu`, `zsh`, `fish`,
+    /// `bash`, `sh`)
     #[command(hide = true)]
     Direnv {
         #[command(subcommand)]
@@ -1797,7 +1837,8 @@ pub(crate) enum Command {
         command: NixIndexCommand,
     },
 
-    /// Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix `crunch.ncl`
+    /// Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix
+    /// `crunch.ncl`
     #[command(name = "migrate-flake", hide = true)]
     MigrateFlake {
         /// Output Nickel file path (default: `crunch.ncl` in the current directory)
@@ -1813,7 +1854,8 @@ pub(crate) enum Command {
         force: bool,
     },
 
-    /// Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves e.g. `rg` -> `ripgrep`)
+    /// Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves
+    /// e.g. `rg` -> `ripgrep`)
     #[command(alias = "x")]
     Try {
         /// Package attributes or binary names (e.g. `rg`, `jq`, `nixpkgs#ripgrep`)
@@ -1861,7 +1903,8 @@ pub(crate) enum Command {
         file: Option<PathBuf>,
     },
 
-    /// One-command environment setup and verification (shims, shell hooks, nix-index, systemd user units)
+    /// One-command environment setup and verification (shims, shell hooks, nix-index, systemd user
+    /// units)
     Setup {
         /// Apply changes (default is read-only `--check`)
         #[arg(long)]
@@ -1892,7 +1935,8 @@ pub(crate) enum Command {
         rebuild_index: bool,
     },
 
-    /// One-screen live dashboard of store usage, mounts, daemons, zero-Nix mode, and project context
+    /// One-screen live dashboard of store usage, mounts, daemons, zero-Nix mode, and project
+    /// context
     Status,
 
     /// Render a colorized closure size tree (self, closure, unique, shared bytes) for a store path
@@ -1905,7 +1949,8 @@ pub(crate) enum Command {
         depth: usize,
     },
 
-    /// Show an `nvd`-style closure diff (added, removed, changed, net delta bytes) between two store paths
+    /// Show an `nvd`-style closure diff (added, removed, changed, net delta bytes) between two
+    /// store paths
     Diff {
         /// Baseline store path
         before: PathBuf,
@@ -1941,11 +1986,13 @@ pub(crate) enum Command {
         #[arg(long, short = 'o')]
         out: PathBuf,
 
-        /// Optional byte range `<offset>:<len>` to fetch via native 16 KiB Bao-tree QUIC range streaming
+        /// Optional byte range `<offset>:<len>` to fetch via native 16 KiB Bao-tree QUIC range
+        /// streaming
         #[arg(long)]
         range: Option<String>,
 
-        /// Number of fetch repetitions (reuses a single warm Iroh endpoint when `--range` is set; minimum 1)
+        /// Number of fetch repetitions (reuses a single warm Iroh endpoint when `--range` is set;
+        /// minimum 1)
         #[arg(long, default_value_t = 1)]
         repeats: usize,
     },
@@ -1956,13 +2003,15 @@ pub(crate) enum Command {
         action: ElfAction,
     },
 
-    /// Language-agnostic polyglot action DAG execution with pluggable early cutoff (Go, Zig, TypeScript, Python, Native ABI, Codegen)
+    /// Language-agnostic polyglot action DAG execution with pluggable early cutoff (Go, Zig,
+    /// TypeScript, Python, Native ABI, Codegen)
     Dag {
         #[command(subcommand)]
         action: DagAction,
     },
 
-    /// High-speed BLAKE3 (AVX-512 + Rayon + mmap + Bao + Merkle + Chunked CAS) benchmarks and utilities
+    /// High-speed BLAKE3 (AVX-512 + Rayon + mmap + Bao + Merkle + Chunked CAS) benchmarks and
+    /// utilities
     Blake3 {
         #[command(subcommand)]
         action: Blake3Action,
@@ -1989,7 +2038,8 @@ pub(crate) enum Command {
         limit: usize,
     },
 
-    /// Query the build target graph (`//...`, `deps()`, `rdeps()`, `somepath()`, `allpaths()`, `kind()`, `+`/`-`/`^`)
+    /// Query the build target graph (`//...`, `deps()`, `rdeps()`, `somepath()`, `allpaths()`,
+    /// `kind()`, `+`/`-`/`^`)
     Query {
         /// Query DSL expression (e.g. `rdeps(//..., //crates/crunch-store:crunch-store)`)
         expr: String,
@@ -2013,7 +2063,8 @@ pub(crate) enum Command {
         action: IdeAction,
     },
 
-    /// Content-addressed, auto-sharded, flake-retrying test runner with deterministic replay bundles
+    /// Content-addressed, auto-sharded, flake-retrying test runner with deterministic replay
+    /// bundles
     #[command(name = "test-cached")]
     TestCached {
         /// Logical test name (defaults to executable basename)
@@ -2041,7 +2092,8 @@ pub(crate) enum Command {
         command: Vec<String>,
     },
 
-    /// Offline SLSA-4 binary provenance verification + universal ELF64/Mach-O/PE64/Wasm binary inspector
+    /// Offline SLSA-4 binary provenance verification + universal ELF64/Mach-O/PE64/Wasm binary
+    /// inspector
     Verify {
         /// Path to the binary to inspect and verify offline
         binary: PathBuf,
@@ -2063,27 +2115,33 @@ pub(crate) enum Command {
         expected_source_blake3: Option<String>,
     },
 
-    /// Instant time-travel sandbox debugger for `mantle.flake-replay.v1` bundles and `mantle.debug-snapshot.v1` snapshots
+    /// Instant time-travel sandbox debugger for `mantle.flake-replay.v1` bundles and
+    /// `mantle.debug-snapshot.v1` snapshots
     Debug {
         /// Path to a `mantle.flake-replay.v1` or `mantle.debug-snapshot.v1` JSON file
         bundle: PathBuf,
 
-        /// Working directory to stage `repro.sh` and reconstructed inputs (defaults to a fresh temp dir)
+        /// Working directory to stage `repro.sh` and reconstructed inputs (defaults to a fresh temp
+        /// dir)
         #[arg(long = "work-dir")]
         work_dir: Option<PathBuf>,
 
-        /// Execute the recorded command (or override after `--`) inside the reconstructed environment instead of only staging
+        /// Execute the recorded command (or override after `--`) inside the reconstructed
+        /// environment instead of only staging
         #[arg(long)]
         run: bool,
 
-        /// Optional override command to execute inside the reconstructed debug environment (after `--`)
+        /// Optional override command to execute inside the reconstructed debug environment (after
+        /// `--`)
         #[arg(last = true)]
         command: Vec<String>,
     },
 
-    /// Inspect OS-agnostic host platform profile, Linux remote-offload routing, service manifests, and crate portability audits
+    /// Inspect OS-agnostic host platform profile, Linux remote-offload routing, service manifests,
+    /// and crate portability audits
     Platform {
-        /// Audit a Rust crate `src/` directory for un-gated OS-specific imports (`std::os::unix`, `libc::`, `/proc/`, `/dev/fuse`)
+        /// Audit a Rust crate `src/` directory for un-gated OS-specific imports (`std::os::unix`,
+        /// `libc::`, `/proc/`, `/dev/fuse`)
         #[arg(long = "audit-crate")]
         audit_crate: Option<PathBuf>,
 
@@ -2092,7 +2150,8 @@ pub(crate) enum Command {
         service_manifest: Option<String>,
     },
 
-    /// Talk to the persistent `mantled` incremental DICE + `.rmeta` pipelining daemon (`status`, `build`, `query`, `stop`)
+    /// Talk to the persistent `mantled` incremental DICE + `.rmeta` pipelining daemon (`status`,
+    /// `build`, `query`, `stop`)
     Daemon {
         /// Explicit `mantled` Unix-domain socket path (defaults to `<state-dir>/mantled.sock`)
         #[arg(long)]
@@ -2110,7 +2169,8 @@ pub(crate) enum Command {
 pub(crate) enum DaemonAction {
     /// Ping `mantled` and print its live epoch, watched dirs, fleet peers, and Ed25519 signing key
     Status,
-    /// Build a Cargo workspace via `mantled` with true 2-stage `.rmeta` + `.rlib` pipelining and optional SLSA-4 stamping
+    /// Build a Cargo workspace via `mantled` with true 2-stage `.rmeta` + `.rlib` pipelining and
+    /// optional SLSA-4 stamping
     Build {
         /// Cargo workspace root directory (default: current directory)
         #[arg(long)]
@@ -2138,7 +2198,8 @@ pub(crate) enum DaemonAction {
     },
     /// Gracefully shut down `mantled` and flush its cross-restart snapshot
     Stop,
-    /// Build a C/C++ shared-library + binary manifest through warm `mantled` (auto-PCH + ELF ABI cutoff + sub-ms inotify no-op)
+    /// Build a C/C++ shared-library + binary manifest through warm `mantled` (auto-PCH + ELF ABI
+    /// cutoff + sub-ms inotify no-op)
     #[command(name = "cpp-build")]
     CppBuild {
         /// Path to JSON manifest (`{ "libs": [...], "bins": [...] }`)
@@ -2148,7 +2209,8 @@ pub(crate) enum DaemonAction {
         #[arg(long = "out-dir")]
         out_dir: PathBuf,
     },
-    /// Build a real Cargo workspace end-to-end through warm `mantled` (`build.rs`, `proc-macro`, `crates.io`, features, `.cas/`)
+    /// Build a real Cargo workspace end-to-end through warm `mantled` (`build.rs`, `proc-macro`,
+    /// `crates.io`, features, `.cas/`)
     #[command(name = "cargo-build")]
     CargoBuild {
         /// Cargo workspace root directory (default: current directory)
@@ -2162,7 +2224,8 @@ pub(crate) enum DaemonAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum DagAction {
-    /// Execute a language-agnostic polyglot action DAG manifest with pluggable early cutoff & `.cas/`
+    /// Execute a language-agnostic polyglot action DAG manifest with pluggable early cutoff &
+    /// `.cas/`
     Build {
         /// Path to JSON `PolyglotDagManifest`
         #[arg(long)]
@@ -2202,14 +2265,16 @@ pub(crate) enum IdeAction {
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
     },
-    /// Lower a real `Cargo.lock` + workspace + local registry/vendor tree into a lock-free dependency graph (with proc-macro & build.rs detection)
+    /// Lower a real `Cargo.lock` + workspace + local registry/vendor tree into a lock-free
+    /// dependency graph (with proc-macro & build.rs detection)
     #[command(name = "cargo-graph")]
     CargoGraph {
         /// Cargo workspace root directory (default: current directory)
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
-    /// Build a real Cargo workspace end-to-end (build.rs, proc-macro, crates.io registry, features, and local .cas/)
+    /// Build a real Cargo workspace end-to-end (build.rs, proc-macro, crates.io registry, features,
+    /// and local .cas/)
     #[command(name = "cargo-build")]
     CargoBuild {
         /// Cargo workspace root directory (default: current directory)
@@ -2223,7 +2288,8 @@ pub(crate) enum IdeAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum MountAction {
-    /// Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration, on-demand NAR fetch)
+    /// Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration,
+    /// on-demand NAR fetch)
     Store {
         #[arg(long)]
         mountpoint: PathBuf,
@@ -2266,7 +2332,8 @@ pub(crate) enum MountAction {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
-    /// Mount a 16 KiB Bao chunk-range-streaming FUSE 3 tree (never downloads untouched pages of huge artifacts)
+    /// Mount a 16 KiB Bao chunk-range-streaming FUSE 3 tree (never downloads untouched pages of
+    /// huge artifacts)
     #[command(name = "bao-range")]
     BaoRange {
         /// Path to a `mantle.bao-range-mount.v1` JSON manifest
@@ -2331,7 +2398,8 @@ pub(crate) enum ServeAction {
         #[arg(long = "secret-key")]
         secret_key: Option<PathBuf>,
     },
-    /// Start the unified `mantled` incremental DICE + Linux `inotify` + `.rmeta` Cargo pipelining daemon
+    /// Start the unified `mantled` incremental DICE + Linux `inotify` + `.rmeta` Cargo pipelining
+    /// daemon
     Daemon {
         /// Unix-domain socket path for `mantled` JSON RPC
         #[arg(long)]
@@ -2361,20 +2429,15 @@ pub(crate) enum ElfAction {
         payload_file: Option<PathBuf>,
     },
     /// Read `.note.mantle.provenance` from an ELF64 binary in O(1) constant memory
-    Read {
-        elf_path: PathBuf,
-    },
+    Read { elf_path: PathBuf },
     /// Extract canonical ELF64 `.dynsym` exported ABI surface & `mantle.elf-abi.v1` BLAKE3 digest
-    Abi {
-        elf_path: PathBuf,
-    },
-    /// Compare exported ELF64 `.dynsym` ABIs between two shared libraries for zero-rebuild early cutoff
+    Abi { elf_path: PathBuf },
+    /// Compare exported ELF64 `.dynsym` ABIs between two shared libraries for zero-rebuild early
+    /// cutoff
     #[command(name = "abi-diff")]
-    AbiDiff {
-        old_elf: PathBuf,
-        new_elf: PathBuf,
-    },
-    /// Build a C/C++ shared-library + binary manifest with ELF `.dynsym` ABI early cutoff & local CAS
+    AbiDiff { old_elf: PathBuf, new_elf: PathBuf },
+    /// Build a C/C++ shared-library + binary manifest with ELF `.dynsym` ABI early cutoff & local
+    /// CAS
     #[command(name = "cpp-build")]
     CppBuild {
         /// Path to JSON manifest (`{ "libs": [...], "bins": [...] }`)
@@ -4106,6 +4169,10 @@ pub enum ReceiptBundleAction {
     },
 }
 
+fn parse_verify_elf_arch(raw: &str) -> Result<crunch_store::Elf64TargetArch, String> {
+    crunch_store::Elf64TargetArch::parse(raw).map_err(|error| error.to_string())
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum StoreAction {
     /// List all known store paths
@@ -4232,7 +4299,8 @@ pub enum StoreAction {
         #[arg(long)]
         bearer_token: Option<String>,
 
-        /// Optional path to a Nix-format ed25519 signing keypair file to sign narinfos before upload
+        /// Optional path to a Nix-format ed25519 signing keypair file to sign narinfos before
+        /// upload
         #[arg(long)]
         signing_key: Option<std::path::PathBuf>,
 
@@ -4247,7 +4315,8 @@ pub enum StoreAction {
         /// Store paths to push (full or fragment)
         paths: Vec<String>,
     },
-    /// Pull (import) store paths from one or more binary cache directories, HTTP(S) caches, or S3/R2 buckets
+    /// Pull (import) store paths from one or more binary cache directories, HTTP(S) caches, or
+    /// S3/R2 buckets
     Pull {
         /// Source binary cache directory or URL (`http://`, `https://`, `s3://`, `file://`); repeatable for priority-ordered multi-substituter cascades
         #[arg(long, required = true)]
@@ -4257,7 +4326,8 @@ pub enum StoreAction {
         #[arg(long)]
         all: bool,
 
-        /// Recursively import one or more complete signed runtime closures (supports cross-cache resolution across multiple `--from` caches)
+        /// Recursively import one or more complete signed runtime closures (supports cross-cache
+        /// resolution across multiple `--from` caches)
         #[arg(long, conflicts_with = "all")]
         closure: bool,
 
@@ -4302,7 +4372,8 @@ pub enum StoreAction {
         #[arg(long)]
         signing_key: Option<PathBuf>,
 
-        /// Enable authenticated `PUT` upload endpoints (`/nar/...`, `/<hash>.narinfo`, `/realisations/<id>.doi`)
+        /// Enable authenticated `PUT` upload endpoints (`/nar/...`, `/<hash>.narinfo`,
+        /// `/realisations/<id>.doi`)
         #[arg(long)]
         allow_upload: bool,
 
@@ -4332,7 +4403,8 @@ pub enum StoreAction {
         #[arg(long = "substituter")]
         substituters: Vec<String>,
 
-        /// Trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification (repeatable)
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification
+        /// (repeatable)
         #[arg(long = "trusted-public-key")]
         trusted_public_keys: Vec<String>,
 
@@ -4344,7 +4416,8 @@ pub enum StoreAction {
         #[arg(long)]
         build_logs_dir: Option<PathBuf>,
 
-        /// Print socket-activated `systemd --user` unit files (`mantle-grpc-store.socket` + `.service`) and exit
+        /// Print socket-activated `systemd --user` unit files (`mantle-grpc-store.socket` +
+        /// `.service`) and exit
         #[arg(long)]
         emit_systemd_user: bool,
 
@@ -4378,7 +4451,8 @@ pub enum StoreAction {
         #[arg(long = "substituter")]
         substituters: Vec<String>,
 
-        /// Trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification (repeatable)
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for substituter verification
+        /// (repeatable)
         #[arg(long = "trusted-public-key")]
         trusted_public_keys: Vec<String>,
 
@@ -4406,13 +4480,15 @@ pub enum StoreAction {
         #[arg(long, default_value_t = 120)]
         peer_timeout_secs: u64,
     },
-    /// Hydrate transitive closure metadata (`.narinfo` + `.ls` only, zero `.nar` downloads) for lazy store mounting
+    /// Hydrate transitive closure metadata (`.narinfo` + `.ls` only, zero `.nar` downloads) for
+    /// lazy store mounting
     LazyHydrate {
         /// Binary cache substituter URLs (repeatable; defaults to `https://cache.nixos.org`)
         #[arg(long = "substituter")]
         substituters: Vec<String>,
 
-        /// Trusted Ed25519 public keys (`<name>:<base64>`) for `.narinfo` signature verification (repeatable)
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for `.narinfo` signature verification
+        /// (repeatable)
         #[arg(long = "trusted-public-key")]
         trusted_public_keys: Vec<String>,
 
@@ -4424,7 +4500,8 @@ pub enum StoreAction {
         #[arg(required = true)]
         store_paths: Vec<String>,
     },
-    /// Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration, on-demand NAR materialization)
+    /// Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration,
+    /// on-demand NAR materialization)
     LazyMount {
         /// Mountpoint directory for the live lazy FUSE store
         #[arg(long)]
@@ -4434,7 +4511,8 @@ pub enum StoreAction {
         #[arg(long = "substituter")]
         substituters: Vec<String>,
 
-        /// Trusted Ed25519 public keys (`<name>:<base64>`) for `.narinfo` signature verification (repeatable)
+        /// Trusted Ed25519 public keys (`<name>:<base64>`) for `.narinfo` signature verification
+        /// (repeatable)
         #[arg(long = "trusted-public-key")]
         trusted_public_keys: Vec<String>,
 
@@ -4450,7 +4528,8 @@ pub enum StoreAction {
         #[arg(required = true)]
         store_paths: Vec<String>,
     },
-    /// Mount a read-only `omnibin` FUSE 3 `$PATH` directory exposing all indexed nixpkgs binaries with zero disk usage until executed
+    /// Mount a read-only `omnibin` FUSE 3 `$PATH` directory exposing all indexed nixpkgs binaries
+    /// with zero disk usage until executed
     OmnibinMount {
         /// Mountpoint directory for the virtual `bin/` FUSE 3 directory
         #[arg(long)]
@@ -4460,7 +4539,8 @@ pub enum StoreAction {
         #[arg(long)]
         index: Option<PathBuf>,
 
-        /// Path to the `mantle` executable invoked for unmaterialized binaries (defaults to current executable)
+        /// Path to the `mantle` executable invoked for unmaterialized binaries (defaults to current
+        /// executable)
         #[arg(long = "mantle-bin")]
         mantle_bin: Option<PathBuf>,
 
@@ -4472,7 +4552,8 @@ pub enum StoreAction {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
-    /// Compute the canonical BLAKE3 sandbox-as-input profile digest (`mantle.sandbox-profile.v1`) for this host/process
+    /// Compute the canonical BLAKE3 sandbox-as-input profile digest (`mantle.sandbox-profile.v1`)
+    /// for this host/process
     SandboxHash {
         /// Sandbox isolation mode label recorded in the digest
         #[arg(long = "sandbox-mode", default_value = "namespace")]
@@ -4486,7 +4567,8 @@ pub enum StoreAction {
         #[arg(long = "mount")]
         mounted_host_paths: Vec<PathBuf>,
     },
-    /// Inspect an ELF64 binary for Shrinkwrap `DT_NEEDED` resolution and optional `storeld` symbol offset indexing
+    /// Inspect an ELF64 binary for Shrinkwrap `DT_NEEDED` resolution and optional `storeld` symbol
+    /// offset indexing
     ElfShrinkwrap {
         /// Path to the ELF64 binary to inspect
         elf_path: PathBuf,
@@ -4495,7 +4577,8 @@ pub enum StoreAction {
         #[arg(long = "store-prefix", default_value = "/nix/store")]
         store_prefix: String,
 
-        /// Also compute the pre-resolved `storeld` symbol offset table across immutable `DT_NEEDED` libraries
+        /// Also compute the pre-resolved `storeld` symbol offset table across immutable `DT_NEEDED`
+        /// libraries
         #[arg(long)]
         storeld: bool,
     },
@@ -4508,7 +4591,8 @@ pub enum StoreAction {
         #[arg(long, conflicts_with = "payload_file")]
         payload: Option<String>,
 
-        /// Path to a file whose raw bytes will be stamped as provenance (mutually exclusive with `--payload`)
+        /// Path to a file whose raw bytes will be stamped as provenance (mutually exclusive with
+        /// `--payload`)
         #[arg(long = "payload-file", conflicts_with = "payload")]
         payload_file: Option<PathBuf>,
     },
@@ -4531,6 +4615,17 @@ pub enum StoreAction {
         /// `PT_INTERP`, `DT_NEEDED`, `DT_RPATH`, and `DT_RUNPATH`) before mutating the store
         #[arg(long = "assert-static-elf64")]
         assert_static_elf64: bool,
+
+        /// Verify every ELF file in the staged path is little-endian ELF64 matching the target
+        /// architecture (`x86_64` or `aarch64`), rejecting `ELFCLASS32` and wrong-ISA binaries
+        /// fail-closed before store admission
+        #[arg(long = "verify-elf-arch", value_name = "ARCH", value_parser = parse_verify_elf_arch)]
+        verify_elf_arch: Option<crunch_store::Elf64TargetArch>,
+
+        /// Stamp `.note.mantle.provenance` into staged ELF64 binaries using Mantle's O(1)
+        /// constant-memory engine inside a temporary staging copy (never mutating source files)
+        #[arg(long = "stamp-provenance")]
+        stamp_provenance: bool,
 
         /// Local file or directory to ingest
         path: PathBuf,
@@ -5446,37 +5541,37 @@ fn enforce_portable_command_admission(
     if matches!(
         command,
         Command::Catalog(_)
-        | Command::EvalDaemon(_)
-        | Command::Compat { .. }
-        | Command::Direnv { .. }
-        | Command::NixpkgsIndex { .. }
-        | Command::NixIndex { .. }
-        | Command::MigrateFlake { .. }
-        | Command::Try { .. }
-        | Command::Search { .. }
-        | Command::Add { .. }
-        | Command::Rm { .. }
-        | Command::Setup { .. }
-        | Command::Status
-        | Command::Tree { .. }
-        | Command::Diff { .. }
-        | Command::Mount { .. }
-        | Command::Serve { .. }
-        | Command::Share { .. }
-        | Command::Pull { .. }
-        | Command::Elf { .. }
-        | Command::Dag { .. }
-        | Command::Blake3 { .. }
-        | Command::Completions { .. }
-        | Command::InternalComplete { .. }
-        | Command::Query { .. }
-        | Command::Ide { .. }
-        | Command::TestCached { .. }
-        | Command::Verify { .. }
-        | Command::Debug { .. }
-        | Command::Platform { .. }
-        | Command::Daemon { .. }
-        | Command::Plumbing
+            | Command::EvalDaemon(_)
+            | Command::Compat { .. }
+            | Command::Direnv { .. }
+            | Command::NixpkgsIndex { .. }
+            | Command::NixIndex { .. }
+            | Command::MigrateFlake { .. }
+            | Command::Try { .. }
+            | Command::Search { .. }
+            | Command::Add { .. }
+            | Command::Rm { .. }
+            | Command::Setup { .. }
+            | Command::Status
+            | Command::Tree { .. }
+            | Command::Diff { .. }
+            | Command::Mount { .. }
+            | Command::Serve { .. }
+            | Command::Share { .. }
+            | Command::Pull { .. }
+            | Command::Elf { .. }
+            | Command::Dag { .. }
+            | Command::Blake3 { .. }
+            | Command::Completions { .. }
+            | Command::InternalComplete { .. }
+            | Command::Query { .. }
+            | Command::Ide { .. }
+            | Command::TestCached { .. }
+            | Command::Verify { .. }
+            | Command::Debug { .. }
+            | Command::Platform { .. }
+            | Command::Daemon { .. }
+            | Command::Plumbing
     ) {
         return Ok(());
     }
@@ -6475,7 +6570,8 @@ fn dispatch_graph_or_adapter_command(args: &Args, ctx: &RunContext) -> Result<()
         Command::Doctor {
             profile,
             readiness_socket,
-        } => run_doctor_command(ctx, *profile, readiness_socket.as_deref()),
+            repair,
+        } => run_doctor_command(ctx, *profile, readiness_socket.as_deref(), *repair),
         Command::OperatorContract { mode } => run_operator_contract(*mode),
         Command::Graph {
             root,
@@ -6665,13 +6761,9 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         }
         Command::Try { packages, command } => run_ux_try_command(ctx, packages, command),
         Command::Search { query, limit } => run_ux_search_command(ctx, query, *limit),
-        Command::Add { packages, file, init } => run_ux_manifest_pkg_command(
-            ctx,
-            crate::ux_packages::ManifestPkgOp::Add,
-            packages,
-            file.as_deref(),
-            *init,
-        ),
+        Command::Add { packages, file, init } => {
+            run_ux_manifest_pkg_command(ctx, crate::ux_packages::ManifestPkgOp::Add, packages, file.as_deref(), *init)
+        }
         Command::Rm { packages, file } => run_ux_manifest_pkg_command(
             ctx,
             crate::ux_packages::ManifestPkgOp::Remove,
@@ -6716,8 +6808,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
                 if ctx.json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&report)
-                            .map_err(|err| RunError::Internal(err.to_string()))?
+                        serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
                     );
                 } else {
                     println!(
@@ -6733,17 +6824,12 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             }
         },
         Command::Blake3 { action } => match action {
-            Blake3Action::Bench {
-                size_mb,
-                repeats,
-                json,
-            } => {
+            Blake3Action::Bench { size_mb, repeats, json } => {
                 let report = crate::blake3_fast::run_all_blake3_benchmarks(*size_mb, *repeats)?;
                 if ctx.json || *json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&report)
-                            .map_err(|err| RunError::Internal(err.to_string()))?
+                        serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
                     );
                 } else {
                     println!(
@@ -6821,7 +6907,10 @@ fn current_nix_system_string() -> String {
 fn run_ux_try_command(ctx: &RunContext, packages: &[String], command: &[String]) -> Result<(), RunError> {
     let system = current_nix_system_string();
     let index_path = crate::nix_index_db::default_nix_index_path(&system);
-    let store_dirs = vec![PathBuf::from("/nix/store"), crate::nixpkgs_adhoc::default_user_store_dir()];
+    let store_dirs = vec![
+        PathBuf::from("/nix/store"),
+        crate::nixpkgs_adhoc::default_user_store_dir(),
+    ];
     let resolved_attrs: Vec<String> = packages
         .iter()
         .map(|spec| {
@@ -6870,17 +6959,17 @@ fn run_ux_search_command(ctx: &RunContext, query: &str, limit: usize) -> Result<
     use std::io::IsTerminal as _;
     let system = current_nix_system_string();
     let index_path = crate::nix_index_db::default_nix_index_path(&system);
-    let store_dirs = vec![PathBuf::from("/nix/store"), crate::nixpkgs_adhoc::default_user_store_dir()];
+    let store_dirs = vec![
+        PathBuf::from("/nix/store"),
+        crate::nixpkgs_adhoc::default_user_store_dir(),
+    ];
     let hits = crate::ux_packages::search_packages(query, index_path.as_deref(), &store_dirs, limit)?;
     if ctx.json {
         let json = serde_json::to_string_pretty(&hits)
             .map_err(|err| RunError::Internal(format!("serializing search hits: {err}")))?;
         println!("{json}");
     } else {
-        println!(
-            "{}",
-            crate::ux_packages::render_search_results(&hits, query, std::io::stdout().is_terminal())
-        );
+        println!("{}", crate::ux_packages::render_search_results(&hits, query, std::io::stdout().is_terminal()));
     }
     Ok(())
 }
@@ -6892,8 +6981,8 @@ fn run_ux_manifest_pkg_command(
     file: Option<&Path>,
     create_if_missing: bool,
 ) -> Result<(), RunError> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
+    let cwd =
+        std::env::current_dir().map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
     let manifest_path = match file {
         Some(path) => path.to_path_buf(),
         None => crate::ux_packages::discover_project_manifest(&cwd).unwrap_or_else(|| cwd.join("mantle.ncl")),
@@ -6945,10 +7034,7 @@ fn run_ux_setup_command(
             .map_err(|err| RunError::Internal(format!("serializing setup report: {err}")))?;
         println!("{json}");
     } else {
-        println!(
-            "{}",
-            crate::ux_setup_status::render_setup_report(&report, std::io::stdout().is_terminal())
-        );
+        println!("{}", crate::ux_setup_status::render_setup_report(&report, std::io::stdout().is_terminal()));
     }
     Ok(())
 }
@@ -6962,10 +7048,7 @@ fn run_ux_status_command(ctx: &RunContext) -> Result<(), RunError> {
             .map_err(|err| RunError::Internal(format!("serializing status report: {err}")))?;
         println!("{json}");
     } else {
-        println!(
-            "{}",
-            crate::ux_setup_status::render_status_dashboard(&report, std::io::stdout().is_terminal())
-        );
+        println!("{}", crate::ux_setup_status::render_status_dashboard(&report, std::io::stdout().is_terminal()));
     }
     Ok(())
 }
@@ -6978,10 +7061,7 @@ fn run_ux_tree_command(ctx: &RunContext, path: &Path, depth: usize) -> Result<()
             .map_err(|err| RunError::Internal(format!("serializing closure tree: {err}")))?;
         println!("{json}");
     } else {
-        println!(
-            "{}",
-            crate::ux_packages::render_closure_tree(&report, std::io::stdout().is_terminal())
-        );
+        println!("{}", crate::ux_packages::render_closure_tree(&report, std::io::stdout().is_terminal()));
     }
     Ok(())
 }
@@ -6994,10 +7074,7 @@ fn run_ux_diff_command(ctx: &RunContext, before: &Path, after: &Path) -> Result<
             .map_err(|err| RunError::Internal(format!("serializing closure diff: {err}")))?;
         println!("{json}");
     } else {
-        println!(
-            "{}",
-            crate::ux_packages::render_closure_diff(&report, std::io::stdout().is_terminal())
-        );
+        println!("{}", crate::ux_packages::render_closure_diff(&report, std::io::stdout().is_terminal()));
     }
     Ok(())
 }
@@ -7154,7 +7231,8 @@ fn run_ux_serve_command(ctx: &RunContext, action: &ServeAction) -> Result<(), Ru
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::SignalKind;
+        use tokio::signal::unix::signal;
         match signal(SignalKind::terminate()) {
             Ok(mut sigterm) => {
                 tokio::select! {
@@ -7184,19 +7262,14 @@ fn run_ux_serve_mesh(
 
     let (policy, fleet_source) = if fleet_config.is_file() {
         let raw = std::fs::read_to_string(fleet_config).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read fleet config {}: {err}",
-                fleet_config.display()
-            ))
+            RunError::Internal(format!("failed to read fleet config {}: {err}", fleet_config.display()))
         })?;
         let policy = mantle_iroh_mesh::store_mesh::StoreMeshPeerPolicy::from_fleet_json(&raw)
             .map_err(|err| RunError::Internal(err.to_string()))?;
         (policy, fleet_config.display().to_string())
     } else {
-        let policy = mantle_iroh_mesh::store_mesh::StoreMeshPeerPolicy::from_endpoint_ids([
-            secret_key.public(),
-        ])
-        .map_err(|err| RunError::Internal(err.to_string()))?;
+        let policy = mantle_iroh_mesh::store_mesh::StoreMeshPeerPolicy::from_endpoint_ids([secret_key.public()])
+            .map_err(|err| RunError::Internal(err.to_string()))?;
         (policy, "self-only (fleet config absent)".to_string())
     };
 
@@ -7211,21 +7284,17 @@ fn run_ux_serve_mesh(
         .map_err(|err| RunError::Internal(format!("failed to start tokio runtime: {err}")))?;
 
     rt.block_on(async move {
-        let node =
-            mantle_iroh_mesh::UnifiedMeshNode::bind_with_secret_key(secret_key, config, policy)
-                .await
-                .map_err(|err| RunError::Internal(err.to_string()))?;
+        let node = mantle_iroh_mesh::UnifiedMeshNode::bind_with_secret_key(secret_key, config, policy)
+            .await
+            .map_err(|err| RunError::Internal(err.to_string()))?;
 
         let endpoint_id = node.endpoint_id().to_string();
         let allowed_peers = node.policy().allowed_peers().len();
         let alpns = [
-            std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_BLOBS_ALPN)
-                .unwrap_or("/onix/store-blobs/1"),
-            std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_LOOKUP_ALPN)
-                .unwrap_or("/onix/store-lookup/1"),
+            std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_BLOBS_ALPN).unwrap_or("/onix/store-blobs/1"),
+            std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_LOOKUP_ALPN).unwrap_or("/onix/store-lookup/1"),
             mantle_iroh_mesh::store_mesh::STORE_HAVE_SCHEMA,
-            std::str::from_utf8(mantle_iroh_mesh::eval_cache_mesh::EVAL_CACHE_ALPN)
-                .unwrap_or("/onix/eval-cache/1"),
+            std::str::from_utf8(mantle_iroh_mesh::eval_cache_mesh::EVAL_CACHE_ALPN).unwrap_or("/onix/eval-cache/1"),
         ];
 
         if ctx.json {
@@ -7236,11 +7305,7 @@ fn run_ux_serve_mesh(
                 "fleet_config": fleet_source,
                 "alpns": alpns,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
             println!("mantle serve mesh listening");
             println!("  endpoint_id:   {endpoint_id}");
@@ -7274,11 +7339,7 @@ fn run_ux_share_command(ctx: &RunContext, path: &Path) -> Result<(), RunError> {
                 "endpoint_id": handle.endpoint_id,
                 "path": path,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
             println!("{}", handle.ticket);
             eprintln!(
@@ -7302,9 +7363,7 @@ fn parse_pull_byte_range(spec: &str) -> Result<(u64, usize), RunError> {
         )));
     };
     if len_str.contains(':') {
-        return Err(RunError::Internal(format!(
-            "invalid --range '{spec}': expected <offset>:<len>"
-        )));
+        return Err(RunError::Internal(format!("invalid --range '{spec}': expected <offset>:<len>")));
     }
     let offset = offset_str
         .trim()
@@ -7315,9 +7374,7 @@ fn parse_pull_byte_range(spec: &str) -> Result<(u64, usize), RunError> {
         .parse::<usize>()
         .map_err(|err| RunError::Internal(format!("invalid --range len '{len_str}': {err}")))?;
     if len == 0 {
-        return Err(RunError::Internal(
-            "invalid --range: length must be greater than 0".to_string(),
-        ));
+        return Err(RunError::Internal("invalid --range: length must be greater than 0".to_string()));
     }
     Ok((offset, len))
 }
@@ -7338,38 +7395,26 @@ fn median_f64(values: &[f64]) -> f64 {
 
 fn write_pull_bytes_atomic(out: &Path, data: &[u8]) -> Result<(), RunError> {
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
 
     static PULL_RANGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|err| RunError::Internal(format!("failed to create directory {}: {err}", parent.display())))?;
 
-    let file_name = out
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mantle-pull-range");
+    let file_name = out.file_name().and_then(|n| n.to_str()).unwrap_or("mantle-pull-range");
     let pid = std::process::id();
 
     let (temp_path, mut temp_file) = loop {
         let nonce = PULL_RANGE_NONCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.mantle-pull-range.{pid}.{nonce}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(RunError::Internal(format!(
-                    "failed to create temp file {}: {err}",
-                    candidate.display()
-                )));
+                return Err(RunError::Internal(format!("failed to create temp file {}: {err}", candidate.display())));
             }
         }
     };
@@ -7377,10 +7422,7 @@ fn write_pull_bytes_atomic(out: &Path, data: &[u8]) -> Result<(), RunError> {
     if let Err(err) = temp_file.write_all(data).and_then(|()| temp_file.sync_all()) {
         drop(temp_file);
         let _ = std::fs::remove_file(&temp_path);
-        return Err(RunError::Internal(format!(
-            "failed to write temp file {}: {err}",
-            temp_path.display()
-        )));
+        return Err(RunError::Internal(format!("failed to write temp file {}: {err}", temp_path.display())));
     }
     drop(temp_file);
 
@@ -7482,11 +7524,7 @@ fn run_ux_pull_command(
                 "blake3": blake3_hex,
                 "sha256": sha256_hex,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
             println!(
                 "pulled range {}:{} -> {} ({} bytes verified, {} wire bytes, bind={:.2}ms, cold={:.2}ms, warm_p50={:.2}ms, blake3:{})",
@@ -7510,11 +7548,7 @@ fn run_ux_pull_command(
             .map_err(|err| RunError::Internal(err.to_string()))?;
 
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report)
-                    .map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
             println!(
                 "pulled {} ({} bytes, blake3:{}) from {}",
@@ -7557,11 +7591,7 @@ fn run_ux_pull_command(
             "out_path": report.out_path,
             "samples_ms": samples_ms,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload)
-                .map_err(|err| RunError::Internal(err.to_string()))?
-        );
+        println!("{}", serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?);
     } else {
         println!(
             "pulled {} ({} bytes, blake3:{}, {} repeats, p50={:.2}ms) from {}",
@@ -7604,8 +7634,7 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&surface)
-                        .map_err(|err| RunError::Internal(err.to_string()))?
+                    serde_json::to_string_pretty(&surface).map_err(|err| RunError::Internal(err.to_string()))?
                 );
             } else {
                 println!(
@@ -7622,11 +7651,7 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
         ElfAction::AbiDiff { old_elf, new_elf } => {
             let diff = crate::macho_pe_abi_cutoff::diff_native_abi(old_elf, new_elf)?;
             if ctx.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&diff)
-                        .map_err(|err| RunError::Internal(err.to_string()))?
-                );
+                println!("{}", serde_json::to_string_pretty(&diff).map_err(|err| RunError::Internal(err.to_string()))?);
             } else {
                 println!(
                     "format={} abi_identical={} can_skip_downstream_rebuild={} raw_bytes_changed={} added={} removed={} changed={}",
@@ -7646,8 +7671,7 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&report)
-                        .map_err(|err| RunError::Internal(err.to_string()))?
+                    serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
                 );
             } else {
                 println!(
@@ -7827,9 +7851,7 @@ fn run_ux_daemon_client_command(
     socket: Option<&Path>,
     action: &DaemonAction,
 ) -> Result<(), RunError> {
-    let socket_path = socket
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| ctx.resolved_state_dir.join("mantled.sock"));
+    let socket_path = socket.map(Path::to_path_buf).unwrap_or_else(|| ctx.resolved_state_dir.join("mantled.sock"));
     let req = match action {
         DaemonAction::Status => crate::mantled_daemon::MantledRequest::Ping,
         DaemonAction::Stop => crate::mantled_daemon::MantledRequest::Shutdown,
@@ -7864,12 +7886,10 @@ fn run_ux_daemon_client_command(
                 stamp_provenance: *stamp_provenance,
             }
         }
-        DaemonAction::CppBuild { manifest, out_dir } => {
-            crate::mantled_daemon::MantledRequest::BuildCppAbi {
-                manifest: manifest.clone(),
-                out_dir: out_dir.clone(),
-            }
-        }
+        DaemonAction::CppBuild { manifest, out_dir } => crate::mantled_daemon::MantledRequest::BuildCppAbi {
+            manifest: manifest.clone(),
+            out_dir: out_dir.clone(),
+        },
         DaemonAction::CargoBuild { workspace, out_dir } => {
             let root = match workspace {
                 Some(dir) => dir.clone(),
@@ -7944,8 +7964,7 @@ fn run_ux_daemon_client_command(
             other => {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&other)
-                        .map_err(|err| RunError::Internal(err.to_string()))?
+                    serde_json::to_string_pretty(&other).map_err(|err| RunError::Internal(err.to_string()))?
                 );
             }
         }
@@ -7962,28 +7981,18 @@ fn run_ux_test_cached_command(
     retries: u32,
     command: &[String],
 ) -> Result<(), RunError> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
+    let cwd =
+        std::env::current_dir().map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
     let exe_str = command
         .first()
         .ok_or_else(|| RunError::Build("test-cached requires a test command after `--`".to_string()))?;
     let test_name = name
         .map(ToString::to_string)
-        .unwrap_or_else(|| {
-            Path::new(exe_str)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("test")
-                .to_string()
-        });
+        .unwrap_or_else(|| Path::new(exe_str).file_name().and_then(|n| n.to_str()).unwrap_or("test").to_string());
     let bin_bytes = std::fs::read(exe_str).unwrap_or_else(|_| command.join("\0").into_bytes());
     let test_binary_blake3 = format!("blake3:{}", blake3::hash(&bin_bytes).to_hex());
-    let sandbox_profile = crate::sandbox_profile_hash::detect_current_sandbox_profile(
-        &ctx.store_prefix,
-        "host",
-        "inherited",
-        &[],
-    );
+    let sandbox_profile =
+        crate::sandbox_profile_hash::detect_current_sandbox_profile(&ctx.store_prefix, "host", "inherited", &[]);
     let sandbox_profile_hash = crate::sandbox_profile_hash::compute_sandbox_profile_hash(&sandbox_profile);
     let cas_cmd = crate::cas_test_runner::CasTestCommand {
         test_name,
@@ -7993,9 +8002,7 @@ fn run_ux_test_cached_command(
         env: std::collections::BTreeMap::new(),
     };
     let config = crate::cas_test_runner::CasTestRunConfig {
-        cache_dir: cache_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| ctx.resolved_state_dir.join("cas-test-cache")),
+        cache_dir: cache_dir.map(Path::to_path_buf).unwrap_or_else(|| ctx.resolved_state_dir.join("cas-test-cache")),
         shards: shards.max(1),
         max_flake_retries: retries,
         sandbox_profile_hash,
@@ -8013,12 +8020,7 @@ fn run_ux_test_cached_command(
     } else {
         println!(
             "test-cached: passed={}/{} cache_hits={} executed={} flaky_recovered={} ({} ms)",
-            report.passed,
-            report.total,
-            report.cache_hits,
-            report.executed,
-            report.flaky_recovered,
-            report.elapsed_ms,
+            report.passed, report.total, report.cache_hits, report.executed, report.flaky_recovered, report.elapsed_ms,
         );
         for bundle in &report.replay_bundles {
             println!("  replay bundle: {}", bundle.display());
@@ -8048,9 +8050,8 @@ fn run_ux_mount_virtual_command(
         .map_err(|err| RunError::Internal(format!("reading virtual manifest {}: {err}", manifest_path.display())))?;
     let manifest: crate::zero_mat_fuse::VirtualOutputManifest = serde_json::from_slice(&raw)
         .map_err(|err| RunError::Internal(format!("parsing virtual manifest {}: {err}", manifest_path.display())))?;
-    let effective_cache = cache_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| ctx.resolved_state_dir.join("zero-mat-cache"));
+    let effective_cache =
+        cache_dir.map(Path::to_path_buf).unwrap_or_else(|| ctx.resolved_state_dir.join("zero-mat-cache"));
     let fetcher = std::sync::Arc::new(crate::zero_mat_fuse::IrohTicketBaoFetcher::new(effective_cache)?);
     std::fs::create_dir_all(mountpoint)
         .map_err(|err| RunError::Build(format!("creating virtual mountpoint {}: {err}", mountpoint.display())))?;
@@ -8173,9 +8174,7 @@ fn run_ux_mount_bao_range_command(
 fn run_ux_serve_daemon(ctx: &RunContext, socket: Option<&Path>, emit_systemd_user: bool) -> Result<(), RunError> {
     use std::io::Write as _;
 
-    let socket_path = socket
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| ctx.resolved_state_dir.join("mantled.sock"));
+    let socket_path = socket.map(Path::to_path_buf).unwrap_or_else(|| ctx.resolved_state_dir.join("mantled.sock"));
     if emit_systemd_user {
         let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
         print!("{}", crate::mantled_daemon::render_mantled_systemd_unit(&mantle_bin, &socket_path));
@@ -8236,9 +8235,7 @@ fn run_ux_verify_command(
         let mut f = std::fs::File::open(binary)
             .map_err(|err| RunError::Internal(format!("opening {}: {err}", binary.display())))?;
         let mut buf = vec![0u8; 4096];
-        let n = f
-            .read(&mut buf)
-            .map_err(|err| RunError::Internal(format!("reading {}: {err}", binary.display())))?;
+        let n = f.read(&mut buf).map_err(|err| RunError::Internal(format!("reading {}: {err}", binary.display())))?;
         buf.truncate(n);
         buf
     };
@@ -8325,11 +8322,7 @@ fn run_ux_debug_command(
         let outcome =
             crate::debug_sandbox::run_debug_sandbox_probe(&spec, &target_dir, &ctx.store_prefix, override_cmd)?;
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&outcome)
-                    .map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&outcome).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
             print!(
                 "{}",
@@ -8346,15 +8339,9 @@ fn run_ux_debug_command(
     } else {
         let plan = crate::debug_sandbox::prepare_debug_sandbox_session(&spec, &target_dir, &ctx.store_prefix)?;
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&plan).map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&plan).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
-            print!(
-                "{}",
-                crate::debug_sandbox::render_debug_session_plan(&plan, std::io::stdout().is_terminal())
-            );
+            print!("{}", crate::debug_sandbox::render_debug_session_plan(&plan, std::io::stdout().is_terminal()));
         }
     }
     Ok(())
@@ -8380,22 +8367,15 @@ fn run_ux_platform_command(
         let mantle_bin = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "mantle".to_string());
-        print!(
-            "{}",
-            mantle_platform::render_service_manifest(kind, "mantled", &mantle_bin, &["serve", "daemon"])
-        );
+        print!("{}", mantle_platform::render_service_manifest(kind, "mantled", &mantle_bin, &["serve", "daemon"]));
         return Ok(());
     }
 
     if let Some(src_dir) = audit_crate {
-        let report = mantle_platform::audit_crate_source_tree(src_dir)
-            .map_err(|err| RunError::Internal(err.to_string()))?;
+        let report =
+            mantle_platform::audit_crate_source_tree(src_dir).map_err(|err| RunError::Internal(err.to_string()))?;
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report)
-                    .map_err(|err| RunError::Internal(err.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?);
         } else {
             println!(
                 "portability audit {}: passed={} files_scanned={} violations={}",
@@ -9034,13 +9014,22 @@ fn run_doctor_command(
     ctx: &RunContext,
     profile: DoctorProfile,
     readiness_socket: Option<&Path>,
+    repair: bool,
 ) -> Result<(), RunError> {
-    let doctor_result = operator_diagnostics::collect_doctor_report(operator_diagnostics::DoctorRequest {
+    let stale_fuse_repair =
+        repair.then(|| crate::stale_fuse_reaper::reap_stale_sandbox_mounts(&ctx.resolved_state_dir));
+    let mut doctor_result = operator_diagnostics::collect_doctor_report(operator_diagnostics::DoctorRequest {
         profile,
         store_dir: &ctx.store,
         state_dir: &ctx.resolved_state_dir,
     })
     .map_err(|error| RunError::Internal(format!("{}: {}", error.code, error.detail)))?;
+    if let Some(repair_report) = stale_fuse_repair {
+        if !repair_report.failed_unmounts.is_empty() {
+            doctor_result.ok = false;
+        }
+        doctor_result.stale_fuse_repair = Some(repair_report);
+    }
     let readiness = readiness_socket.map(remote_build::operation::query_readiness).transpose()?;
     let rendered_readiness = readiness
         .map(|report| serde_json::to_string(&report))
@@ -9718,9 +9707,7 @@ fn prepare_remote_build_selection_for_command(
         selection.resource_requirements = requirements;
     }
     if remote_selection.is_some() && (input.fix || input.fix_hashes) {
-        return Err(RunError::Internal(
-            "remote build dispatch does not support --fix or --fix-hashes yet".to_string(),
-        ));
+        return Err(RunError::Internal("remote build dispatch does not support --fix or --fix-hashes yet".to_string()));
     }
     debug_assert!(remote_selection.is_none() || (!input.fix && !input.fix_hashes));
     Ok((remote_plan_facts, remote_selection))
@@ -9875,6 +9862,7 @@ fn run_file_build_plan(
         signing_key_path: prepared.signing_key,
         trusted_public_keys: prepared.parsed_trusted.as_deref(),
         trust_unsigned: prepared.trust_unsigned,
+        hermeticity_mode: prepared.hermeticity_mode,
         remote_builder: prepared.remote_plan_facts.as_ref(),
         remote_placement: prepared.remote_selection.as_ref(),
         source_preflight,
@@ -9987,9 +9975,7 @@ fn run_project_build_target(prepared: &PreparedBuildCommand<'_>) -> Result<(), R
     debug_assert!(prepared.ctx.store_prefix.starts_with('/'));
     debug_assert!(!matches!(prepared.target, project_build::BuildTarget::File(_)));
     if prepared.p2p_offload == p2p_pool_offload::P2pOffloadMode::Always && !prepared.plan {
-        return Err(RunError::Build(
-            "--p2p-offload=always requires an explicit .ncl file target".to_string(),
-        ));
+        return Err(RunError::Build("--p2p-offload=always requires an explicit .ncl file target".to_string()));
     }
     let cwd = current_dir_or_error()?;
     let resolved = build_application::resolve_project_target(&prepared.target, &cwd, prepared.import_path_args)?;
@@ -13558,10 +13544,8 @@ fn run_develop_from_command(ctx: &RunContext, command: &Command) -> Result<(), R
 }
 
 fn try_fast_direnv_export_main() -> Option<ExitCode> {
-    let raw_args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.into_string().ok())
-        .collect::<Option<Vec<_>>>()?;
+    let raw_args: Vec<String> =
+        std::env::args_os().skip(1).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>()?;
 
     let mut idx = 0usize;
     let mut nix_compat = false;
@@ -13619,7 +13603,13 @@ fn try_fast_direnv_export_main() -> Option<ExitCode> {
         } else if tok == "--nix-compat" {
             nix_compat = true;
             idx += 1;
-        } else if tok == "--verbose" || tok == "-v" || tok == "--json" || tok == "--store" || tok == "--store-prefix" || tok == "--state-dir" {
+        } else if tok == "--verbose"
+            || tok == "-v"
+            || tok == "--json"
+            || tok == "--store"
+            || tok == "--store-prefix"
+            || tok == "--state-dir"
+        {
             return None;
         } else {
             extra_args.push(raw_args[idx].clone());
@@ -13633,12 +13623,7 @@ fn try_fast_direnv_export_main() -> Option<ExitCode> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    let effective_selector = selector.clone().or_else(|| {
-        extra_args
-            .first()
-            .filter(|s| !s.starts_with('-'))
-            .cloned()
-    });
+    let effective_selector = selector.clone().or_else(|| extra_args.first().filter(|s| !s.starts_with('-')).cloned());
 
     let mut cache_extra_args = extra_args;
     if let Some(lock_path) = from_flake_lock {
@@ -13651,14 +13636,8 @@ fn try_fast_direnv_export_main() -> Option<ExitCode> {
         cache_extra_args.push("--nix-compat".to_string());
     }
 
-    let hit = direnv_fast::try_direnv_cache_hit(
-        &cwd,
-        fmt,
-        effective_selector.as_deref(),
-        &cache_extra_args,
-        &cfg,
-    )
-    .ok()??;
+    let hit =
+        direnv_fast::try_direnv_cache_hit(&cwd, fmt, effective_selector.as_deref(), &cache_extra_args, &cfg).ok()??;
     print!("{}", hit.output);
     Some(ExitCode::from(0))
 }
@@ -13700,16 +13679,11 @@ fn run_direnv_command(args: &Args, command: &DirenvCommand) -> Result<(), RunErr
                 cache_extra_args.push("--nix-compat".to_string());
             }
 
-            let result = direnv_fast::direnv_export_cached(
-                &cwd,
-                fmt,
-                effective_selector,
-                &cache_extra_args,
-                &cfg,
-                || {
+            let result =
+                direnv_fast::direnv_export_cached(&cwd, fmt, effective_selector, &cache_extra_args, &cfg, || {
                     let ctx = build_run_context(args)?;
-                    let sidecar = shell_cmd::compute_bridged_or_project_sidecar_for_direnv(
-                        &shell_cmd::DirenvResolveRequest {
+                    let sidecar =
+                        shell_cmd::compute_bridged_or_project_sidecar_for_direnv(&shell_cmd::DirenvResolveRequest {
                             project_dir: &cwd,
                             selector: effective_selector,
                             from_flake_lock: from_flake_lock.as_deref(),
@@ -13720,12 +13694,10 @@ fn run_direnv_command(args: &Args, command: &DirenvCommand) -> Result<(), RunErr
                             backend: ctx.store_backend,
                             is_verbose: ctx.verbose,
                             source_admission: ctx.store_source_admission().as_ref(),
-                        },
-                    )?;
+                        })?;
                     let host_env = shell_cmd::snapshot_host_env_fast();
                     direnv_fast::render_sidecar_for_shell(&sidecar, &host_env, fmt)
-                },
-            )?;
+                })?;
             print!("{}", result.output);
             Ok(())
         }
@@ -13944,11 +13916,7 @@ fn normalize_nix_compat_flake_ref(raw: Option<&str>) -> Option<String> {
     }
     if let Some((_, frag)) = trimmed.split_once('#') {
         let leaf = frag.rsplit('.').next().unwrap_or(frag).trim();
-        if leaf.is_empty() {
-            None
-        } else {
-            Some(leaf.to_string())
-        }
+        if leaf.is_empty() { None } else { Some(leaf.to_string()) }
     } else {
         Some(trimmed.to_string())
     }
@@ -14144,11 +14112,7 @@ fn dispatch_compat_store_passthrough(
                     }
                 }
             }
-            StoreAction::Sign {
-                path,
-                all,
-                signing_key,
-            }
+            StoreAction::Sign { path, all, signing_key }
         }
         "gc" => {
             let mut execute = false;
@@ -14220,6 +14184,8 @@ fn dispatch_compat_store_passthrough(
                 name,
                 export: false,
                 assert_static_elf64: false,
+                verify_elf_arch: None,
+                stamp_provenance: false,
                 path,
             }
         }
@@ -14340,12 +14306,10 @@ fn dispatch_compat_build_drv(
     for raw_drv in drv_paths {
         let drv_file = Path::new(raw_drv);
         if !drv_file.is_file() {
-            return Err(RunError::Internal(format!(
-                "derivation file '{raw_drv}' does not exist on disk"
-            )));
+            return Err(RunError::Internal(format!("derivation file '{raw_drv}' does not exist on disk")));
         }
-        let bytes = fs::read(drv_file)
-            .map_err(|err| RunError::Internal(format!("reading derivation '{raw_drv}': {err}")))?;
+        let bytes =
+            fs::read(drv_file).map_err(|err| RunError::Internal(format!("reading derivation '{raw_drv}': {err}")))?;
         let parsed = nix_compat::derivation::Derivation::from_aterm_bytes(&bytes)
             .map_err(|err| RunError::Eval(format!("parsing ATerm derivation '{raw_drv}': {err:?}")))?;
         for output in parsed.outputs.values() {
@@ -14356,10 +14320,7 @@ fn dispatch_compat_build_drv(
         let logical_drv = if raw_drv.starts_with(effective_store_prefix) {
             raw_drv.clone()
         } else {
-            let fname = drv_file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("target.drv");
+            let fname = drv_file.file_name().and_then(|n| n.to_str()).unwrap_or("target.drv");
             format!("{}/{fname}", effective_store_prefix.trim_end_matches('/'))
         };
         drv_mappings.push(format!("{logical_drv}={}", drv_file.display()));
@@ -14385,9 +14346,7 @@ fn dispatch_compat_build_drv(
             if direct.exists() {
                 return true;
             }
-            direct
-                .file_name()
-                .is_some_and(|name| user_store.join(name).exists())
+            direct.file_name().is_some_and(|name| user_store.join(name).exists())
         });
         if all_materialized {
             for (i, out) in all_outputs.iter().enumerate() {
@@ -14419,8 +14378,9 @@ fn dispatch_compat_build_drv(
         .and_then(|m| m.split_once('=').map(|(logical, _)| logical.to_string()))
         .ok_or_else(|| RunError::Internal("no valid .drv targets provided to `nix build`".to_string()))?;
     let staging_dir = ctx.resolved_state_dir.join("compat-build-drv");
-    fs::create_dir_all(&staging_dir)
-        .map_err(|err| RunError::Internal(format!("creating compat build staging dir '{}': {err}", staging_dir.display())))?;
+    fs::create_dir_all(&staging_dir).map_err(|err| {
+        RunError::Internal(format!("creating compat build staging dir '{}': {err}", staging_dir.display()))
+    })?;
     let system = shell_cmd::current_host_system();
     foreign_import_cmd::cmd_foreign_import(
         ForeignImportAction::ProduceAterm {
@@ -14510,13 +14470,7 @@ fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Re
         compat_shims::NixCompatDispatch::BuildDrv {
             drv_paths,
             args: build_args,
-        } => dispatch_compat_build_drv(
-            ctx,
-            effective_store_prefix,
-            source_admission.as_ref(),
-            &drv_paths,
-            &build_args,
-        ),
+        } => dispatch_compat_build_drv(ctx, effective_store_prefix, source_admission.as_ref(), &drv_paths, &build_args),
         compat_shims::NixCompatDispatch::ClassicNixStore { args: store_args } => {
             exit_if_nonzero(compat_shims::cmd_compat_nix_store_cli(&store_args)?)
         }
@@ -15334,6 +15288,7 @@ fn build_plan_from_expr(request: InlineBuildPlanRequest<'_>) -> Result<(), RunEr
         signing_key_path: request.prepared.signing_key,
         trusted_public_keys: request.prepared.parsed_trusted.as_deref(),
         trust_unsigned: request.prepared.trust_unsigned,
+        hermeticity_mode: request.prepared.hermeticity_mode,
         remote_builder: request.prepared.remote_plan_facts.as_ref(),
         remote_placement: request.prepared.remote_selection.as_ref(),
         source_preflight: request.source_preflight,
@@ -15799,6 +15754,7 @@ mod tests {
             command: Command::Doctor {
                 profile: DoctorProfile::Build,
                 readiness_socket: None,
+                repair: false,
             },
         }
     }
@@ -18761,8 +18717,8 @@ mod eval_cache_cli_tests {
                 other => panic!("expected Shell or Develop, got {other:?}"),
             }
 
-            let install_default = parse_eval_args(&["mantle", subcmd, "--direnv-install"])
-                .expect("bare --direnv-install must parse");
+            let install_default =
+                parse_eval_args(&["mantle", subcmd, "--direnv-install"]).expect("bare --direnv-install must parse");
             match install_default.command {
                 Command::Shell { direnv_install, .. } | Command::Develop { direnv_install, .. } => {
                     assert_eq!(direnv_install, Some(None));
@@ -18791,23 +18747,18 @@ mod eval_cache_cli_tests {
                 .expect("-c with trailing hyphenated args must parse");
             match cmd_args.command {
                 Command::Shell { command, .. } | Command::Develop { command, .. } => {
-                    assert_eq!(
-                        command,
-                        vec![
-                            OsString::from("/bin/sh"),
-                            OsString::from("-c"),
-                            OsString::from("echo hi"),
-                            OsString::from("--flag"),
-                        ]
-                    );
+                    assert_eq!(command, vec![
+                        OsString::from("/bin/sh"),
+                        OsString::from("-c"),
+                        OsString::from("echo hi"),
+                        OsString::from("--flag"),
+                    ]);
                 }
                 other => panic!("expected Shell or Develop, got {other:?}"),
             }
 
             // Mutual exclusion between --from-devenv and other --from-* flags.
-            assert!(
-                parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-flake-lock", "a.json"]).is_err()
-            );
+            assert!(parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-flake-lock", "a.json"]).is_err());
             assert!(
                 parse_eval_args(&["mantle", subcmd, "--from-devenv", ".", "--from-nix-dev-env", "a.json"]).is_err()
             );
@@ -18826,8 +18777,8 @@ mod eval_cache_cli_tests {
                 other => panic!("expected Shell or Develop, got {other:?}"),
             }
 
-            let adhoc_long = parse_eval_args(&["mantle", subcmd, "--packages", "nixpkgs#jq", "fd"])
-                .expect("--packages must parse");
+            let adhoc_long =
+                parse_eval_args(&["mantle", subcmd, "--packages", "nixpkgs#jq", "fd"]).expect("--packages must parse");
             match adhoc_long.command {
                 Command::Shell { packages, .. } | Command::Develop { packages, .. } => {
                     assert_eq!(packages, vec!["nixpkgs#jq".to_string(), "fd".to_string()]);
@@ -18861,8 +18812,8 @@ mod eval_cache_cli_tests {
 
     #[test]
     fn compat_subcommands_parse_verbatim_including_help_and_version() {
-        let devenv_help = parse_eval_args(&["mantle", "compat", "devenv", "--help"])
-            .expect("compat devenv --help must pass through");
+        let devenv_help =
+            parse_eval_args(&["mantle", "compat", "devenv", "--help"]).expect("compat devenv --help must pass through");
         match devenv_help.command {
             Command::Compat {
                 command: CompatCommand::Devenv { args },
@@ -18888,8 +18839,8 @@ mod eval_cache_cli_tests {
             other => panic!("expected CompatCommand::Devenv, got {other:?}"),
         }
 
-        let nix_ver = parse_eval_args(&["mantle", "compat", "nix", "--version"])
-            .expect("compat nix --version must pass through");
+        let nix_ver =
+            parse_eval_args(&["mantle", "compat", "nix", "--version"]).expect("compat nix --version must pass through");
         match nix_ver.command {
             Command::Compat {
                 command: CompatCommand::Nix { args },
@@ -18906,22 +18857,29 @@ mod eval_cache_cli_tests {
             other => panic!("expected CompatCommand::Nix, got {other:?}"),
         }
 
-        let nix_shell = parse_eval_args(&["mantle", "compat", "nix-shell", "-p", "ripgrep", "jq", "--pure", "--run", "rg --version"])
-            .expect("compat nix-shell -p must parse");
+        let nix_shell = parse_eval_args(&[
+            "mantle",
+            "compat",
+            "nix-shell",
+            "-p",
+            "ripgrep",
+            "jq",
+            "--pure",
+            "--run",
+            "rg --version",
+        ])
+        .expect("compat nix-shell -p must parse");
         match nix_shell.command {
             Command::Compat {
                 command: CompatCommand::NixShell { args },
-            } => assert_eq!(
-                args,
-                vec![
-                    OsString::from("-p"),
-                    OsString::from("ripgrep"),
-                    OsString::from("jq"),
-                    OsString::from("--pure"),
-                    OsString::from("--run"),
-                    OsString::from("rg --version"),
-                ]
-            ),
+            } => assert_eq!(args, vec![
+                OsString::from("-p"),
+                OsString::from("ripgrep"),
+                OsString::from("jq"),
+                OsString::from("--pure"),
+                OsString::from("--run"),
+                OsString::from("rg --version"),
+            ]),
             other => panic!("expected CompatCommand::NixShell, got {other:?}"),
         }
 
@@ -19011,16 +18969,8 @@ mod eval_cache_cli_tests {
             other => panic!("expected DirenvCommand::Export, got {other:?}"),
         }
 
-        let devenv_export = parse_eval_args(&[
-            "mantle",
-            "direnv",
-            "export",
-            "--format",
-            "sh",
-            "--from-devenv",
-            ".",
-        ])
-        .expect("direnv export --from-devenv . must parse");
+        let devenv_export = parse_eval_args(&["mantle", "direnv", "export", "--format", "sh", "--from-devenv", "."])
+            .expect("direnv export --from-devenv . must parse");
         match devenv_export.command {
             Command::Direnv {
                 command: DirenvCommand::Export { from_devenv, .. },
@@ -19041,8 +18991,8 @@ mod eval_cache_cli_tests {
 
     #[test]
     fn store_serve_grpc_subcommand_parses_defaults_and_flags() {
-        let default_grpc = parse_eval_args(&["mantle", "store", "serve-grpc"])
-            .expect("store serve-grpc defaults must parse");
+        let default_grpc =
+            parse_eval_args(&["mantle", "store", "serve-grpc"]).expect("store serve-grpc defaults must parse");
         match default_grpc.command {
             Command::Store {
                 action:
@@ -19124,28 +19074,21 @@ mod eval_cache_cli_tests {
             } => {
                 assert_eq!(bind, "0.0.0.0:50052".parse::<SocketAddr>().unwrap());
                 assert_eq!(host_store, Some(PathBuf::from("/nix/store")));
-                assert_eq!(
-                    substituters,
-                    vec![
-                        "https://cache.nixos.org".to_string(),
-                        "http://127.0.0.1:5000".to_string(),
-                    ]
-                );
-                assert_eq!(
-                    trusted_public_keys,
-                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
-                );
+                assert_eq!(substituters, vec![
+                    "https://cache.nixos.org".to_string(),
+                    "http://127.0.0.1:5000".to_string(),
+                ]);
+                assert_eq!(trusted_public_keys, vec![
+                    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()
+                ]);
                 assert!(trusted);
                 assert_eq!(build_logs_dir, Some(PathBuf::from("/var/log/nix/drvs")));
                 assert!(emit_systemd_user);
                 assert_eq!(quorum_threshold, 2);
-                assert_eq!(
-                    quorum_peers,
-                    vec![
-                        "grpc://10.0.0.2:50051".to_string(),
-                        "grpc://10.0.0.3:50051".to_string(),
-                    ]
-                );
+                assert_eq!(quorum_peers, vec![
+                    "grpc://10.0.0.2:50051".to_string(),
+                    "grpc://10.0.0.3:50051".to_string(),
+                ]);
                 assert_eq!(offload_mode, MeshOffloadModeArg::Auto);
                 assert_eq!(peer_timeout_secs, 45);
             }
@@ -19167,14 +19110,11 @@ mod eval_cache_cli_tests {
         match nix_store_query.command {
             Command::Compat {
                 command: CompatCommand::NixStore { args },
-            } => assert_eq!(
-                args,
-                vec![
-                    OsString::from("--query"),
-                    OsString::from("--requisites"),
-                    OsString::from("/nix/store/00000000000000000000000000000000-hello"),
-                ]
-            ),
+            } => assert_eq!(args, vec![
+                OsString::from("--query"),
+                OsString::from("--requisites"),
+                OsString::from("/nix/store/00000000000000000000000000000000-hello"),
+            ]),
             other => panic!("expected CompatCommand::NixStore, got {other:?}"),
         }
 
@@ -19201,16 +19141,13 @@ mod eval_cache_cli_tests {
         match prefetch.command {
             Command::Compat {
                 command: CompatCommand::NixPrefetchUrl { args },
-            } => assert_eq!(
-                args,
-                vec![
-                    OsString::from("--type"),
-                    OsString::from("sha256"),
-                    OsString::from("--unpack"),
-                    OsString::from("--print-path"),
-                    OsString::from("https://example.invalid/archive.tar.gz"),
-                ]
-            ),
+            } => assert_eq!(args, vec![
+                OsString::from("--type"),
+                OsString::from("sha256"),
+                OsString::from("--unpack"),
+                OsString::from("--print-path"),
+                OsString::from("https://example.invalid/archive.tar.gz"),
+            ]),
             other => panic!("expected CompatCommand::NixPrefetchUrl, got {other:?}"),
         }
 
@@ -19226,8 +19163,8 @@ mod eval_cache_cli_tests {
 
     #[test]
     fn nixpkgs_index_sync_parses_catalogs_and_attrs() {
-        let minimal = parse_eval_args(&["mantle", "nixpkgs-index", "sync"])
-            .expect("nixpkgs-index sync defaults must parse");
+        let minimal =
+            parse_eval_args(&["mantle", "nixpkgs-index", "sync"]).expect("nixpkgs-index sync defaults must parse");
         match minimal.command {
             Command::NixpkgsIndex {
                 command:
@@ -19278,19 +19215,13 @@ mod eval_cache_cli_tests {
                     },
             } => {
                 assert_eq!(system.as_deref(), Some("x86_64-linux"));
-                assert_eq!(
-                    catalogs,
-                    vec![
-                        PathBuf::from("/etc/onixos/packages.json"),
-                        PathBuf::from("/tmp/extra-catalog.json"),
-                    ]
-                );
+                assert_eq!(catalogs, vec![
+                    PathBuf::from("/etc/onixos/packages.json"),
+                    PathBuf::from("/tmp/extra-catalog.json"),
+                ]);
                 assert_eq!(output, Some(PathBuf::from("/tmp/index.json")));
                 assert!(offline);
-                assert_eq!(
-                    attrs,
-                    vec!["ripgrep".to_string(), "fastfetch".to_string(), "cowsay".to_string()]
-                );
+                assert_eq!(attrs, vec!["ripgrep".to_string(), "fastfetch".to_string(), "cowsay".to_string()]);
             }
             other => panic!("expected NixpkgsIndexCommand::Sync, got {other:?}"),
         }
@@ -19374,10 +19305,9 @@ mod eval_cache_cli_tests {
                 assert_eq!(socket, Some(PathBuf::from("/run/user/1000/mantle-nix-daemon.sock")));
                 assert_eq!(host_store, Some(PathBuf::from("/nix/store")));
                 assert_eq!(substituters, vec!["https://cache.nixos.org".to_string()]);
-                assert_eq!(
-                    trusted_public_keys,
-                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
-                );
+                assert_eq!(trusted_public_keys, vec![
+                    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()
+                ]);
                 assert!(trusted);
                 assert_eq!(build_logs_dir, Some(PathBuf::from("/tmp/nix-logs")));
                 assert_eq!(quorum_threshold, 2);
@@ -19430,16 +19360,12 @@ mod eval_cache_cli_tests {
             } => {
                 assert_eq!(mountpoint, PathBuf::from("/tmp/lazy-nix-store"));
                 assert_eq!(substituters, vec!["https://cache.nixos.org".to_string()]);
-                assert_eq!(
-                    trusted_public_keys,
-                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
-                );
+                assert_eq!(trusted_public_keys, vec![
+                    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()
+                ]);
                 assert_eq!(threads, 8);
                 assert!(prefetch_background);
-                assert_eq!(
-                    store_paths,
-                    vec!["/nix/store/00000000000000000000000000000000-hello".to_string()]
-                );
+                assert_eq!(store_paths, vec!["/nix/store/00000000000000000000000000000000-hello".to_string()]);
             }
             other => panic!("expected StoreAction::LazyMount, got {other:?}"),
         }
@@ -19473,13 +19399,10 @@ mod eval_cache_cli_tests {
                     },
             } => {
                 assert_eq!(format, "fish");
-                assert_eq!(
-                    peers,
-                    vec![
-                        "http://100.64.0.10:7780".to_string(),
-                        "http://100.64.0.11:7780".to_string(),
-                    ]
-                );
+                assert_eq!(peers, vec![
+                    "http://100.64.0.10:7780".to_string(),
+                    "http://100.64.0.11:7780".to_string(),
+                ]);
                 assert!(no_early_cutoff);
                 assert!(no_canonical_elf);
                 assert_eq!(quorum_peers, 2);
@@ -19537,18 +19460,14 @@ mod eval_cache_cli_tests {
                     },
             } => {
                 assert_eq!(substituters, vec!["https://cache.nixos.org".to_string()]);
-                assert_eq!(
-                    trusted_public_keys,
-                    vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()]
-                );
+                assert_eq!(trusted_public_keys, vec![
+                    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_string()
+                ]);
                 assert_eq!(mount_plan, Some(PathBuf::from("/tmp/lazy-store")));
-                assert_eq!(
-                    store_paths,
-                    vec![
-                        "/nix/store/00000000000000000000000000000000-hello".to_string(),
-                        "/nix/store/11111111111111111111111111111111-world".to_string(),
-                    ]
-                );
+                assert_eq!(store_paths, vec![
+                    "/nix/store/00000000000000000000000000000000-hello".to_string(),
+                    "/nix/store/11111111111111111111111111111111-world".to_string(),
+                ]);
             }
             other => panic!("expected StoreAction::LazyHydrate, got {other:?}"),
         }
@@ -19592,6 +19511,9 @@ mod eval_cache_cli_tests {
             "/tmp/src",
             "--export",
             "--assert-static-elf64",
+            "--verify-elf-arch",
+            "x86_64",
+            "--stamp-provenance",
             "--json",
         ])
         .expect("store add-path must parse");
@@ -19603,12 +19525,16 @@ mod eval_cache_cli_tests {
                         name,
                         export,
                         assert_static_elf64,
+                        verify_elf_arch,
+                        stamp_provenance,
                         path,
                     },
             } => {
                 assert_eq!(name.as_deref(), Some("source-tree"));
                 assert!(export);
                 assert!(assert_static_elf64);
+                assert_eq!(verify_elf_arch, Some(crunch_store::Elf64TargetArch::X86_64));
+                assert!(stamp_provenance);
                 assert_eq!(path, PathBuf::from("/tmp/src"));
             }
             other => panic!("expected StoreAction::AddPath, got {other:?}"),
@@ -19779,8 +19705,7 @@ mod eval_cache_cli_tests {
         }
 
         for shell in ["bash", "zsh", "fish"] {
-            let hook = parse_eval_args(&["mantle", "nix-index", "hook", shell])
-                .expect("nix-index hook must parse");
+            let hook = parse_eval_args(&["mantle", "nix-index", "hook", shell]).expect("nix-index hook must parse");
             match hook.command {
                 Command::NixIndex {
                     command: NixIndexCommand::Hook { shell: parsed_shell },
@@ -19792,8 +19717,7 @@ mod eval_cache_cli_tests {
 
     #[test]
     fn migrate_flake_and_build_fix_hashes_parse_cleanly() {
-        let migrate_default = parse_eval_args(&["mantle", "migrate-flake"])
-            .expect("migrate-flake defaults must parse");
+        let migrate_default = parse_eval_args(&["mantle", "migrate-flake"]).expect("migrate-flake defaults must parse");
         match migrate_default.command {
             Command::MigrateFlake { output, name, force } => {
                 assert_eq!(output, None);
@@ -19822,14 +19746,11 @@ mod eval_cache_cli_tests {
             other => panic!("expected Command::MigrateFlake, got {other:?}"),
         }
 
-        let build_fix = parse_eval_args(&["mantle", "build", "pkg.ncl", "--fix-hashes"])
-            .expect("build --fix-hashes must parse");
+        let build_fix =
+            parse_eval_args(&["mantle", "build", "pkg.ncl", "--fix-hashes"]).expect("build --fix-hashes must parse");
         match build_fix.command {
             Command::Build {
-                file,
-                fix,
-                fix_hashes,
-                ..
+                file, fix, fix_hashes, ..
             } => {
                 assert_eq!(file, Some(PathBuf::from("pkg.ncl")));
                 assert!(!fix);
@@ -20047,10 +19968,40 @@ mod eval_cache_cli_tests {
         assert!(parse_eval_args(&["mantle", "elf", "shrinkwrap", "/bin/sh", "--storeld"]).is_ok());
         assert!(parse_eval_args(&["mantle", "completions", "fish"]).is_ok());
         assert!(parse_eval_args(&["mantle", "_complete", "subcommands", "se"]).is_ok());
-        assert!(parse_eval_args(&["mantle", "query", "rdeps(//..., //crates/crunch-store:crunch-store)", "--dot"]).is_ok());
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "query",
+                "rdeps(//..., //crates/crunch-store:crunch-store)",
+                "--dot"
+            ])
+            .is_ok()
+        );
         assert!(parse_eval_args(&["mantle", "ide", "rust-project", "--out", "/tmp/rust-project.json"]).is_ok());
-        assert!(parse_eval_args(&["mantle", "mount", "virtual", "--manifest", "/tmp/m.json", "--mountpoint", "/tmp/v"]).is_ok());
-        assert!(parse_eval_args(&["mantle", "mount", "bao-range", "--manifest", "/tmp/b.json", "--mountpoint", "/tmp/r"]).is_ok());
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "mount",
+                "virtual",
+                "--manifest",
+                "/tmp/m.json",
+                "--mountpoint",
+                "/tmp/v"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "mount",
+                "bao-range",
+                "--manifest",
+                "/tmp/b.json",
+                "--mountpoint",
+                "/tmp/r"
+            ])
+            .is_ok()
+        );
         assert!(parse_eval_args(&["mantle", "serve", "daemon", "--emit-systemd-user"]).is_ok());
         assert!(parse_eval_args(&["mantle", "elf", "abi", "/bin/sh"]).is_ok());
         assert!(parse_eval_args(&["mantle", "elf", "abi-diff", "/lib/a.so", "/lib/b.so"]).is_ok());

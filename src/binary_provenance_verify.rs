@@ -3,16 +3,21 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 use data_encoding::HEXLOWER;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use ed25519_dalek::Signature;
+use ed25519_dalek::Signer;
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::VerifyingKey;
+use serde::Deserialize;
+use serde::Serialize;
 
-use crate::elf_shrinkwrap::{
-    ElfStampReport, PROVENANCE_NOTE_SECTION, read_elf_provenance_constant_memory,
-    stamp_elf_provenance_constant_memory,
-};
+use crate::elf_shrinkwrap::ElfStampReport;
+use crate::elf_shrinkwrap::PROVENANCE_NOTE_SECTION;
+use crate::elf_shrinkwrap::read_elf_provenance_constant_memory;
+use crate::elf_shrinkwrap::stamp_elf_provenance_constant_memory;
 use crate::errors::RunError;
 
 /// Schema identifier for [`MantleProvenanceClaims`] records.
@@ -71,9 +76,8 @@ pub struct BinaryVerifyReport {
 
 /// Computes the canonical `blake3:<64-hex>` digest of `claims`.
 pub fn compute_claims_blake3(claims: &MantleProvenanceClaims) -> Result<String, RunError> {
-    let canonical_json = serde_json::to_vec(claims).map_err(|err| {
-        RunError::Internal(format!("failed to serialize provenance claims canonically: {err}"))
-    })?;
+    let canonical_json = serde_json::to_vec(claims)
+        .map_err(|err| RunError::Internal(format!("failed to serialize provenance claims canonically: {err}")))?;
     Ok(format!("blake3:{}", blake3::hash(&canonical_json).to_hex()))
 }
 
@@ -127,15 +131,46 @@ pub fn sign_provenance_claims(
     })
 }
 
+/// Signs [`MantleProvenanceClaims`] using a Mantle [`crunch_build::KeyPair`]
+/// (`nix_compat::narinfo::SigningKey` + `VerifyingKey`) without exposing raw secret bytes.
+pub fn sign_provenance_claims_with_narinfo_keypair(
+    claims: &MantleProvenanceClaims,
+    keypair: &crunch_build::KeyPair,
+) -> Result<SignedBinaryProvenance, RunError> {
+    if claims.schema != SLSA_PROVENANCE_SCHEMA_V1 {
+        return Err(RunError::Internal(format!(
+            "unsupported provenance schema `{}` (expected `{SLSA_PROVENANCE_SCHEMA_V1}`)",
+            claims.schema
+        )));
+    }
+    let signer_id = keypair.verifying_key.name();
+    if signer_id.trim().is_empty() {
+        return Err(RunError::Internal("signing keypair name must not be empty".to_string()));
+    }
+    let claims_blake3 = compute_claims_blake3(claims)?;
+    let signing_msg = domain_signing_message(&claims_blake3);
+    let signature_ref = keypair.signing_key.sign(&signing_msg);
+    let pubkey_bytes = keypair.verifying_key.public_key_bytes();
+    let quorum_signatures = vec![QuorumSignatureEntry {
+        signer_id: signer_id.to_string(),
+        pubkey_hex: HEXLOWER.encode(&pubkey_bytes),
+        signature_hex: HEXLOWER.encode(signature_ref.bytes()),
+    }];
+    Ok(SignedBinaryProvenance {
+        claims: claims.clone(),
+        claims_blake3,
+        quorum_signatures,
+    })
+}
+
 /// Stamps a [`SignedBinaryProvenance`] JSON envelope into an ELF64 binary's
 /// `.note.mantle.provenance` section in O(1) memory relative to binary size.
 pub fn stamp_signed_provenance_on_elf(
     elf_path: &Path,
     provenance: &SignedBinaryProvenance,
 ) -> Result<ElfStampReport, RunError> {
-    let payload = serde_json::to_vec(provenance).map_err(|err| {
-        RunError::Internal(format!("failed to encode signed provenance JSON: {err}"))
-    })?;
+    let payload = serde_json::to_vec(provenance)
+        .map_err(|err| RunError::Internal(format!("failed to encode signed provenance JSON: {err}")))?;
     stamp_elf_provenance_constant_memory(elf_path, &payload)
 }
 
@@ -229,10 +264,7 @@ pub fn verify_elf_provenance_offline(
     for entry in &provenance.quorum_signatures {
         let pubkey_norm = entry.pubkey_hex.trim().to_ascii_lowercase();
         if !trusted_keys.contains(&pubkey_norm) {
-            rejected_signatures.push(format!(
-                "{}: untrusted public key `{pubkey_norm}`",
-                entry.signer_id
-            ));
+            rejected_signatures.push(format!("{}: untrusted public key `{pubkey_norm}`", entry.signer_id));
             continue;
         }
         if seen_trusted_pubkeys.contains(&pubkey_norm) {
@@ -260,10 +292,7 @@ pub fn verify_elf_provenance_offline(
         };
 
         if let Err(err) = verifying_key.verify_strict(&signing_msg, &signature) {
-            rejected_signatures.push(format!(
-                "{}: Ed25519 signature verification failed ({err})",
-                entry.signer_id
-            ));
+            rejected_signatures.push(format!("{}: Ed25519 signature verification failed ({err})", entry.signer_id));
             continue;
         }
 
@@ -310,11 +339,7 @@ pub fn render_binary_verify_report(report: &BinaryVerifyReport, color: bool) -> 
         let _ = writeln!(out, "  {dim}schema:{reset}          {}", claims.schema);
         let _ = writeln!(out, "  {dim}output:{reset}          {}", claims.output_name);
         let _ = writeln!(out, "  {dim}action_digest:{reset}   {}", claims.action_digest);
-        let _ = writeln!(
-            out,
-            "  {dim}sandbox_profile:{reset} {}",
-            claims.sandbox_profile_hash
-        );
+        let _ = writeln!(out, "  {dim}sandbox_profile:{reset} {}", claims.sandbox_profile_hash);
         let _ = writeln!(out, "  {dim}source_blake3:{reset}   {}", claims.source_blake3);
         let _ = writeln!(
             out,
@@ -345,23 +370,15 @@ pub fn render_binary_verify_report(report: &BinaryVerifyReport, color: bool) -> 
 }
 
 fn decode_verifying_key(pubkey_hex: &str) -> Result<VerifyingKey, String> {
-    let bytes = HEXLOWER
-        .decode(pubkey_hex.as_bytes())
-        .map_err(|err| format!("invalid hex pubkey: {err}"))?;
-    let array: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "pubkey must be exactly 32 bytes".to_string())?;
+    let bytes = HEXLOWER.decode(pubkey_hex.as_bytes()).map_err(|err| format!("invalid hex pubkey: {err}"))?;
+    let array: [u8; 32] = bytes.try_into().map_err(|_| "pubkey must be exactly 32 bytes".to_string())?;
     VerifyingKey::from_bytes(&array).map_err(|err| format!("invalid Ed25519 pubkey: {err}"))
 }
 
 fn decode_signature(sig_hex: &str) -> Result<Signature, String> {
     let normalized = sig_hex.trim().to_ascii_lowercase();
-    let bytes = HEXLOWER
-        .decode(normalized.as_bytes())
-        .map_err(|err| format!("invalid hex signature: {err}"))?;
-    let array: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| "signature must be exactly 64 bytes".to_string())?;
+    let bytes = HEXLOWER.decode(normalized.as_bytes()).map_err(|err| format!("invalid hex signature: {err}"))?;
+    let array: [u8; 64] = bytes.try_into().map_err(|_| "signature must be exactly 64 bytes".to_string())?;
     Ok(Signature::from_bytes(&array))
 }
 
@@ -410,13 +427,9 @@ mod tests {
     fn sample_claims() -> MantleProvenanceClaims {
         MantleProvenanceClaims {
             schema: SLSA_PROVENANCE_SCHEMA_V1.to_string(),
-            action_digest: "blake3:1111111111111111111111111111111111111111111111111111111111111111"
-                .to_string(),
-            sandbox_profile_hash:
-                "blake3:2222222222222222222222222222222222222222222222222222222222222222"
-                    .to_string(),
-            source_blake3: "blake3:3333333333333333333333333333333333333333333333333333333333333333"
-                .to_string(),
+            action_digest: "blake3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            sandbox_profile_hash: "blake3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+            source_blake3: "blake3:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
             output_name: "bin/jq".to_string(),
             builder_endpoint_id: "builder-node-alpha".to_string(),
             built_at_unix_s: 1_760_000_000,
@@ -440,8 +453,7 @@ mod tests {
 
         let signed = sign_provenance_claims(&claims, &[("builder-a", &key_a), ("builder-b", &key_b)])
             .expect("sign provenance claims");
-        let stamp_report =
-            stamp_signed_provenance_on_elf(&dst_jq, &signed).expect("stamp ELF provenance");
+        let stamp_report = stamp_signed_provenance_on_elf(&dst_jq, &signed).expect("stamp ELF provenance");
         assert_eq!(stamp_report.section_name, PROVENANCE_NOTE_SECTION);
         assert!(stamp_report.file_size_after > stamp_report.file_size_before);
 
@@ -452,8 +464,7 @@ mod tests {
             expected_source_blake3: Some(claims.source_blake3.clone()),
         };
 
-        let report =
-            verify_elf_provenance_offline(&dst_jq, &policy).expect("verify stamped binary");
+        let report = verify_elf_provenance_offline(&dst_jq, &policy).expect("verify stamped binary");
         assert!(report.verified, "expected verified report: {report:?}");
         assert_eq!(report.valid_trusted_signers, vec!["builder-a", "builder-b"]);
         assert!(report.rejected_signatures.is_empty());
@@ -467,10 +478,7 @@ mod tests {
         assert!(rendered_color.contains("\x1b[32;1mVERIFIED\x1b[0m"));
 
         // Verify the stamped ELF64 binary STILL executes cleanly!
-        let output = Command::new(&dst_jq)
-            .arg("--version")
-            .output()
-            .expect("execute stamped jq");
+        let output = Command::new(&dst_jq).arg("--version").output().expect("execute stamped jq");
         assert!(
             output.status.success(),
             "stamped binary failed to execute: status={:?}, stderr={}",
@@ -491,9 +499,8 @@ mod tests {
         let claims = sample_claims();
 
         // Same key signs twice under two different signer_ids to attempt a sybil quorum!
-        let signed =
-            sign_provenance_claims(&claims, &[("builder-a-1", &key_a), ("builder-a-2", &key_a)])
-                .expect("sign sybil provenance");
+        let signed = sign_provenance_claims(&claims, &[("builder-a-1", &key_a), ("builder-a-2", &key_a)])
+            .expect("sign sybil provenance");
         stamp_signed_provenance_on_elf(&dst_jq, &signed).expect("stamp ELF");
 
         let policy = BinaryVerifyPolicy {
@@ -508,12 +515,7 @@ mod tests {
         assert_eq!(report.valid_trusted_signers, vec!["builder-a-1"]);
         assert_eq!(report.rejected_signatures.len(), 1);
         assert!(report.rejected_signatures[0].contains("sybil rejected"));
-        assert!(
-            report
-                .failure_reasons
-                .iter()
-                .any(|r| r.contains("quorum not met"))
-        );
+        assert!(report.failure_reasons.iter().any(|r| r.contains("quorum not met")));
     }
 
     #[test]
@@ -528,8 +530,7 @@ mod tests {
         // 1. Tampered claims after signing -> fails closed.
         let tampered_elf = tmp.path().join("jq-tampered");
         copy_executable(&src_jq, &tampered_elf);
-        let mut tampered =
-            sign_provenance_claims(&claims, &[("trusted-1", &key_trusted)]).expect("sign");
+        let mut tampered = sign_provenance_claims(&claims, &[("trusted-1", &key_trusted)]).expect("sign");
         tampered.claims.output_name = "bin/evil".to_string();
         stamp_signed_provenance_on_elf(&tampered_elf, &tampered).expect("stamp tampered");
 
@@ -539,40 +540,26 @@ mod tests {
             expected_sandbox_hash: None,
             expected_source_blake3: None,
         };
-        let report_tampered =
-            verify_elf_provenance_offline(&tampered_elf, &policy).expect("verify tampered");
+        let report_tampered = verify_elf_provenance_offline(&tampered_elf, &policy).expect("verify tampered");
         assert!(!report_tampered.verified);
-        assert!(
-            report_tampered
-                .failure_reasons
-                .iter()
-                .any(|r| r.contains("claims_blake3 mismatch"))
-        );
+        assert!(report_tampered.failure_reasons.iter().any(|r| r.contains("claims_blake3 mismatch")));
         assert!(report_tampered.valid_trusted_signers.is_empty());
 
         // 2. Untrusted key -> fails closed.
         let rogue_elf = tmp.path().join("jq-rogue");
         copy_executable(&src_jq, &rogue_elf);
-        let rogue_signed =
-            sign_provenance_claims(&claims, &[("rogue-builder", &key_rogue)]).expect("sign rogue");
+        let rogue_signed = sign_provenance_claims(&claims, &[("rogue-builder", &key_rogue)]).expect("sign rogue");
         stamp_signed_provenance_on_elf(&rogue_elf, &rogue_signed).expect("stamp rogue");
 
-        let report_rogue =
-            verify_elf_provenance_offline(&rogue_elf, &policy).expect("verify rogue");
+        let report_rogue = verify_elf_provenance_offline(&rogue_elf, &policy).expect("verify rogue");
         assert!(!report_rogue.verified);
         assert!(report_rogue.valid_trusted_signers.is_empty());
-        assert!(
-            report_rogue
-                .rejected_signatures
-                .iter()
-                .any(|r| r.contains("untrusted public key"))
-        );
+        assert!(report_rogue.rejected_signatures.iter().any(|r| r.contains("untrusted public key")));
 
         // 3. Valid signature, wrong expected_sandbox_hash -> fails closed.
         let good_elf = tmp.path().join("jq-good");
         copy_executable(&src_jq, &good_elf);
-        let good_signed =
-            sign_provenance_claims(&claims, &[("trusted-1", &key_trusted)]).expect("sign good");
+        let good_signed = sign_provenance_claims(&claims, &[("trusted-1", &key_trusted)]).expect("sign good");
         stamp_signed_provenance_on_elf(&good_elf, &good_signed).expect("stamp good");
 
         let strict_policy = BinaryVerifyPolicy {
@@ -581,15 +568,9 @@ mod tests {
             expected_sandbox_hash: Some("blake3:deadbeef".to_string()),
             expected_source_blake3: None,
         };
-        let report_wrong_sb =
-            verify_elf_provenance_offline(&good_elf, &strict_policy).expect("verify wrong sb");
+        let report_wrong_sb = verify_elf_provenance_offline(&good_elf, &strict_policy).expect("verify wrong sb");
         assert!(!report_wrong_sb.verified);
-        assert!(
-            report_wrong_sb
-                .failure_reasons
-                .iter()
-                .any(|r| r.contains("sandbox_profile_hash mismatch"))
-        );
+        assert!(report_wrong_sb.failure_reasons.iter().any(|r| r.contains("sandbox_profile_hash mismatch")));
 
         let rendered_fail = render_binary_verify_report(&report_wrong_sb, false);
         assert!(rendered_fail.contains("[FAILED]"));
@@ -598,15 +579,9 @@ mod tests {
         // 4. Unstamped ELF -> fails closed cleanly.
         let unstamped_elf = tmp.path().join("jq-unstamped");
         copy_executable(&src_jq, &unstamped_elf);
-        let report_unstamped =
-            verify_elf_provenance_offline(&unstamped_elf, &policy).expect("verify unstamped");
+        let report_unstamped = verify_elf_provenance_offline(&unstamped_elf, &policy).expect("verify unstamped");
         assert!(!report_unstamped.verified);
         assert!(report_unstamped.claims.is_none());
-        assert!(
-            report_unstamped
-                .failure_reasons
-                .iter()
-                .any(|r| r.contains("missing .note.mantle.provenance"))
-        );
+        assert!(report_unstamped.failure_reasons.iter().any(|r| r.contains("missing .note.mantle.provenance")));
     }
 }

@@ -12,8 +12,8 @@ use crunch_build::HermeticityMode;
 use crunch_build::action_result::action_ref_for_derivation;
 use crunch_build::action_result::candidate_admission_facts;
 use crunch_build::action_result::discovery_runtime_report;
-use crunch_build::action_result::policy_refs_for_derivation;
-use crunch_build::action_result::trust_policy_for_action;
+use crunch_build::action_result::policy_refs_for_admissible_modes;
+use crunch_build::action_result::trust_policy_for_admissible_actions;
 use crunch_build::signing;
 use crunch_glue::ConversionCache;
 use crunch_glue::CrunchDerivation;
@@ -179,6 +179,7 @@ pub struct BuildPlanConfig<'a> {
     pub signing_key_path: Option<&'a Path>,
     pub trusted_public_keys: Option<&'a [VerifyingKey]>,
     pub trust_unsigned: bool,
+    pub hermeticity_mode: HermeticityMode,
     pub remote_builder: Option<&'a crate::realization_routing::RemoteBuilderPlanFacts>,
     pub(crate) remote_placement: Option<&'a crate::RemoteBuildSelection>,
     pub source_preflight: Option<&'a crate::source_bundle::SourceOfflinePreflightReport>,
@@ -246,7 +247,8 @@ async fn build_plan_report(config: &BuildPlanConfig<'_>) -> Result<BuildPlanRepo
         config.substituter_urls,
         config.source_admission,
     )
-    .await?;
+    .await?
+    .with_hermeticity_mode(config.hermeticity_mode);
     let trust = PlanTrust::load(
         config.signing_key_path,
         config.trusted_public_keys,
@@ -622,6 +624,7 @@ fn action_result_plan_disposition(plan: &crunch_action_result_core::StrongReuseP
 
 struct PlanStore {
     store_dir: String,
+    hermeticity_mode: HermeticityMode,
     output_lookup: crunch_store::OutputLookup,
     build_service_store: crunch_store::BuildServiceStore,
     action_results: crunch_store::ActionResultPort,
@@ -664,11 +667,17 @@ impl PlanStore {
         let parts = store.into_pipeline_store_parts();
         Ok(Self {
             store_dir: store_dir.to_string(),
+            hermeticity_mode: HermeticityMode::Practical,
             output_lookup: parts.output_lookup,
             build_service_store: parts.build_service_store,
             action_results: parts.action_results,
             _ephemeral_state: ephemeral_state,
         })
+    }
+
+    fn with_hermeticity_mode(mut self, hermeticity_mode: HermeticityMode) -> Self {
+        self.hermeticity_mode = hermeticity_mode;
+        self
     }
 
     async fn route_layer_evidence(
@@ -759,20 +768,20 @@ impl PlanStore {
                     &root.derivation,
                     outputs.as_ref(),
                     &self.store_dir,
-                    HermeticityMode::Practical,
+                    self.hermeticity_mode,
                     &trust.trusted_keys,
                 );
                 sources.entry(result_ref).or_insert((lookup.source_id.clone(), lookup.source_class.clone()));
                 candidates.push(DiscoveredActionResultCandidate { signed_record, facts });
             }
         }
-        let policy_refs = policy_refs_for_derivation(&root.derivation, &self.store_dir, HermeticityMode::Practical)
+        let policy_refs = policy_refs_for_admissible_modes(&root.derivation, &self.store_dir, self.hermeticity_mode)
             .map_err(RunError::Build)?;
         let plan = plan_strong_reuse(
             StrongReuseRequest {
                 action_ref: action_ref.clone(),
                 output_names: root.derivation.outputs.keys().cloned().collect(),
-                policy: trust_policy_for_action(&policy_refs, &trust.trusted_keys),
+                policy: trust_policy_for_admissible_actions(&policy_refs, &trust.trusted_keys),
             },
             candidates,
         )

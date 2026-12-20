@@ -112,6 +112,7 @@ fn doctor_and_build_reports_serialize_to_registered_positive_fixtures() {
             summary: "bwrap visible".to_string(),
             detail: None,
         }],
+        stale_fuse_repair: None,
     };
     assert_fixture("doctor-report-valid.json", &doctor);
 

@@ -226,6 +226,8 @@ pub struct PreflightReport {
     pub profile: DoctorProfile,
     pub ok: bool,
     pub checks: Vec<PreflightCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_fuse_repair: Option<crate::stale_fuse_reaper::StaleMountRepairReport>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -330,6 +332,7 @@ pub(crate) fn collect_doctor_report_with_env(
         profile: request.profile,
         ok: is_ok,
         checks,
+        stale_fuse_repair: None,
     })
 }
 
@@ -398,6 +401,21 @@ impl PreflightReport {
             out.push_str(&format!("- [{marker}] {}: {}\n", check.id, check.summary));
             if let Some(detail) = &check.detail {
                 out.push_str(&format!("  {detail}\n"));
+            }
+        }
+        if let Some(repair) = &self.stale_fuse_repair {
+            out.push_str(&format!(
+                "stale-fuse-repair: discovered={} reaped={} active_skipped={} failed={}\n",
+                repair.discovered_mounts.len(),
+                repair.reaped_mounts.len(),
+                repair.active_mounts_skipped.len(),
+                repair.failed_unmounts.len(),
+            ));
+            for mount in &repair.reaped_mounts {
+                out.push_str(&format!("  reaped: {mount}\n"));
+            }
+            for failed in &repair.failed_unmounts {
+                out.push_str(&format!("  failed: {} ({})\n", failed.mount_path, failed.reason));
             }
         }
         out
@@ -624,23 +642,39 @@ fn check_work_root(state_dir: &Path) -> PreflightCheck {
     assert!(!state_dir.as_os_str().is_empty(), "state_dir must not be empty for work-root probe");
     let work_root = crunch_pipeline::build_work_root_path(state_dir, "sandbox-local");
     let anchor = nearest_existing_ancestor(&work_root).unwrap_or_else(|| state_dir.to_path_buf());
-    match free_space_bytes(&anchor) {
-        Ok(free_bytes) => ok_check(
+    let free_bytes = match free_space_bytes(&anchor) {
+        Ok(free_bytes) => free_bytes,
+        Err(detail) => {
+            return failed_check(
+                "work-root",
+                format!("sandbox work root {} free space is unobserved", work_root.display()),
+                Some(detail),
+            );
+        }
+    };
+    if let Ok(orphaned) = crate::stale_fuse_reaper::discover_orphaned_sandbox_mounts(state_dir)
+        && !orphaned.is_empty()
+    {
+        return failed_check(
             "work-root",
             format!(
-                "sandbox work root {} ({} free at {})",
+                "sandbox work root {} has {} orphaned snix-castore FUSE mount(s)",
                 work_root.display(),
-                format_bytes(free_bytes),
-                anchor.display()
+                orphaned.len()
             ),
-            None,
-        ),
-        Err(detail) => failed_check(
-            "work-root",
-            format!("sandbox work root {} free space is unobserved", work_root.display()),
-            Some(detail),
-        ),
+            Some("run `mantle doctor --repair` to safely unmount orphaned snix-castore FUSE mounts".to_string()),
+        );
     }
+    ok_check(
+        "work-root",
+        format!(
+            "sandbox work root {} ({} free at {})",
+            work_root.display(),
+            format_bytes(free_bytes),
+            anchor.display()
+        ),
+        None,
+    )
 }
 
 fn free_space_bytes(path: &Path) -> Result<u64, String> {
@@ -962,11 +996,40 @@ mod tests {
             profile: DoctorProfile::SelfBuild,
             ok: false,
             checks: vec![failed_check("bwrap", "missing".to_string(), None)],
+            stale_fuse_repair: None,
         };
 
         let rendered = report.render_human();
         assert!(rendered.contains("doctor profile: self-build"));
         assert!(rendered.contains("status: failed (1 prerequisite failed)"));
+    }
+
+    #[test]
+    fn repair_report_serializes_structured_json_when_present() {
+        let repair = crate::stale_fuse_reaper::StaleMountRepairReport {
+            schema: crate::stale_fuse_reaper::STALE_FUSE_REPAIR_SCHEMA,
+            state_dir: "/var/lib/mantle/state".to_string(),
+            discovered_mounts: vec!["/var/lib/mantle/state/build-work/sandbox-local/job1/host_inputs_dir".to_string()],
+            active_mounts_skipped: Vec::new(),
+            reaped_mounts: vec!["/var/lib/mantle/state/build-work/sandbox-local/job1/host_inputs_dir".to_string()],
+            failed_unmounts: Vec::new(),
+            non_claims: vec!["no-mounts-outside-state-build-work-inspected-or-unmounted".to_string()],
+        };
+        let report = PreflightReport {
+            schema: "crunch-doctor-report-v1",
+            command: "doctor",
+            profile: DoctorProfile::Build,
+            ok: true,
+            checks: vec![ok_check("work-root", "ok".to_string(), None)],
+            stale_fuse_repair: Some(repair),
+        };
+        let json = report.render_json().expect("render doctor json");
+        assert!(json.contains("\"stale_fuse_repair\""));
+        assert!(json.contains("\"mantle-stale-fuse-repair-v1\""));
+        assert!(json.contains("\"reaped_mounts\""));
+        assert!(json.contains("\"non_claims\""));
+        let human = report.render_human();
+        assert!(human.contains("stale-fuse-repair: discovered=1 reaped=1 active_skipped=0 failed=0"));
     }
 
     #[test]
