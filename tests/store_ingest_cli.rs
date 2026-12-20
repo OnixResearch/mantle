@@ -301,36 +301,231 @@ fn assert_adopt_fails(prefix: &str, store_dir: &Path, state_dir: &Path, candidat
 
 fn build_valid_npkg_v3_cli_fixture(proof_entry_count: u32, seed: u8) -> (Vec<u8>, String) {
     const NPKG_V3_HEADER_BYTES: usize = 576;
+    const NPKG_PAGE_SIZE: usize = 4096;
+    const NPKG_SYMTAB_ENTRY_BYTES: usize = 128;
     const NPTB_HEADER_BYTES: usize = 16;
     const NPTB_ENTRY_BYTES: usize = 256;
+    const NFAT_HEADER_BYTES: usize = 16;
+    const NFAT_RECORD_BYTES: usize = 64;
+    const NLD1_HEADER_PREFIX_BYTES: usize = 64;
+    const NLD1_HEADER_BYTES: usize = 96;
     const EXT_HDR_DOMAIN: &str = "noble-npkg-v3-ext-hdr/v1";
+    const NLD1_PAYLOAD_DOMAIN: &str = "noble-lean-delta-export/v1";
 
-    let pt_off = NPKG_V3_HEADER_BYTES;
-    let pt_len = NPTB_HEADER_BYTES + (proof_entry_count as usize) * NPTB_ENTRY_BYTES + 64;
-    let total_len = pt_off + pt_len + 64;
-    let mut buf = vec![0u8; total_len];
+    fn align_up(v: usize, align: usize) -> usize {
+        let rem = v % align;
+        if rem == 0 { v } else { v + (align - rem) }
+    }
 
+    fn write_nul_padded(dst: &mut [u8], text: &str) {
+        dst.fill(0);
+        let bytes = text.as_bytes();
+        assert!(bytes.len() < dst.len());
+        dst[..bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn build_elf64_dyn(e_machine: u16, code: &[u8]) -> Vec<u8> {
+        let text_off = 0x1000usize;
+        let mut elf = vec![0u8; text_off + code.len()];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let code_len = u64::try_from(code.len()).unwrap();
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&code_len.to_le_bytes());
+        elf[104..112].copy_from_slice(&code_len.to_le_bytes());
+        elf[112..120].copy_from_slice(&(NPKG_PAGE_SIZE as u64).to_le_bytes());
+        elf[120..124].copy_from_slice(&0x6474_e551u32.to_le_bytes());
+        elf[124..128].copy_from_slice(&6u32.to_le_bytes());
+        elf[text_off..text_off + code.len()].copy_from_slice(code);
+        elf
+    }
+
+    fn build_nld1(seed: u8, tag: u32) -> Vec<u8> {
+        let payload = [0x91u8.wrapping_add(seed), (tag & 0xFF) as u8, 1, 2, 3, 4, 5, 6];
+        let mut blob = vec![0u8; NLD1_HEADER_BYTES + payload.len()];
+        blob[0..4].copy_from_slice(b"NLD1");
+        blob[4..6].copy_from_slice(&1u16.to_le_bytes());
+        blob[8..40].copy_from_slice(&[seed.wrapping_add(0x33); 32]);
+        blob[40..44].copy_from_slice(&1u32.to_le_bytes());
+        blob[44..48].copy_from_slice(&1u32.to_le_bytes());
+        blob[48..52].copy_from_slice(&1u32.to_le_bytes());
+        blob[52..56].copy_from_slice(&1u32.to_le_bytes());
+        blob[60..64].copy_from_slice(&1u32.to_le_bytes());
+        blob[NLD1_HEADER_BYTES..].copy_from_slice(&payload);
+        let mut h = blake3::Hasher::new();
+        h.update(NLD1_PAYLOAD_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(&blob[0..NLD1_HEADER_PREFIX_BYTES]);
+        h.update(&payload);
+        blob[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
+        blob
+    }
+
+    assert!(proof_entry_count >= 2 && proof_entry_count.is_multiple_of(2));
+    let kernels = proof_entry_count / 2;
+    let spec_id = [seed.wrapping_add(1); 32];
+    let contract_id = [seed.wrapping_add(2); 32];
+    let abi_id = [seed.wrapping_add(3); 32];
+    let metadata = format!("{{\"schema\":\"fleet-tcb-npkg-v3/v1\",\"seed\":{seed}}}");
+    let metadata_bytes = metadata.as_bytes();
+
+    struct CliSymFixture {
+        name: String,
+        isa_str: &'static str,
+        wire_id: u32,
+        off: u32,
+        sz: u32,
+        nld1: Vec<u8>,
+    }
+    let mut exec_text = Vec::new();
+    let mut x86_concat = Vec::new();
+    let mut a64_concat = Vec::new();
+    let mut syms: Vec<CliSymFixture> = Vec::with_capacity(proof_entry_count as usize);
+
+    for i in 0..kernels {
+        let code = [0xB8u8, seed.wrapping_add(i as u8), 0x00, 0x00, 0x00, 0xC3];
+        let off = u32::try_from(exec_text.len()).unwrap();
+        exec_text.extend_from_slice(&code);
+        x86_concat.extend_from_slice(&code);
+        syms.push(CliSymFixture {
+            name: format!("cli_k{i}"),
+            isa_str: "x86_64-avx2",
+            wire_id: 2,
+            off,
+            sz: code.len() as u32,
+            nld1: build_nld1(seed, i * 2),
+        });
+    }
+    let aligned = align_up(exec_text.len(), 4);
+    exec_text.resize(aligned, 0);
+    for i in 0..kernels {
+        let code = [0x00u8, seed.wrapping_add(i as u8), 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6];
+        let off = u32::try_from(exec_text.len()).unwrap();
+        exec_text.extend_from_slice(&code);
+        a64_concat.extend_from_slice(&code);
+        syms.push(CliSymFixture {
+            name: format!("cli_k{i}"),
+            isa_str: "aarch64-neon",
+            wire_id: 4,
+            off,
+            sz: code.len() as u32,
+            nld1: build_nld1(seed.wrapping_add(1), i * 2 + 1),
+        });
+    }
+
+    let x86_elf = build_elf64_dyn(62, &x86_concat);
+    let a64_elf = build_elf64_dyn(183, &a64_concat);
+    let mut payload = vec![0u8; NFAT_HEADER_BYTES + 2 * NFAT_RECORD_BYTES];
+    payload[0..8].copy_from_slice(b"NFAT\x01\x00\x00\x00");
+    payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+    for (idx, (wire_id, elf)) in [(2u32, x86_elf.as_slice()), (4u32, a64_elf.as_slice())].into_iter().enumerate() {
+        let off = align_up(payload.len(), 8);
+        payload.resize(off, 0);
+        payload.extend_from_slice(elf);
+        let rec = NFAT_HEADER_BYTES + idx * NFAT_RECORD_BYTES;
+        payload[rec..rec + 4].copy_from_slice(&wire_id.to_le_bytes());
+        payload[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        payload[rec + 16..rec + 24].copy_from_slice(&(elf.len() as u64).to_le_bytes());
+        payload[rec + 32..rec + 64].copy_from_slice(blake3::hash(elf).as_bytes());
+    }
+
+    let mut symtab = vec![0u8; syms.len() * NPKG_SYMTAB_ENTRY_BYTES];
+    for (idx, sym) in syms.iter().enumerate() {
+        let base = idx * NPKG_SYMTAB_ENTRY_BYTES;
+        write_nul_padded(&mut symtab[base..base + 64], &sym.name);
+        symtab[base + 64..base + 68].copy_from_slice(&sym.off.to_le_bytes());
+        symtab[base + 68..base + 72].copy_from_slice(&sym.sz.to_le_bytes());
+        symtab[base + 72..base + 76].copy_from_slice(&64u32.to_le_bytes());
+        write_nul_padded(&mut symtab[base + 80..base + 128], sym.isa_str);
+    }
+
+    let mut proof_table = vec![0u8; NPTB_HEADER_BYTES + syms.len() * NPTB_ENTRY_BYTES];
+    proof_table[0..8].copy_from_slice(b"NPTB\x01\x00\x00\x00");
+    proof_table[8..12].copy_from_slice(&proof_entry_count.to_le_bytes());
+    for (idx, sym) in syms.iter().enumerate() {
+        let nld1_off = align_up(proof_table.len(), 8);
+        proof_table.resize(nld1_off, 0);
+        proof_table.extend_from_slice(&sym.nld1);
+        let e = NPTB_HEADER_BYTES + idx * NPTB_ENTRY_BYTES;
+        let sym_rx = &exec_text[(sym.off as usize)..(sym.off as usize) + (sym.sz as usize)];
+        proof_table[e..e + 32].copy_from_slice(&spec_id);
+        proof_table[e + 32..e + 64].copy_from_slice(&contract_id);
+        proof_table[e + 64..e + 96].copy_from_slice(&abi_id);
+        proof_table[e + 96..e + 128].copy_from_slice(blake3::hash(sym_rx).as_bytes());
+        proof_table[e + 128..e + 160].copy_from_slice(blake3::hash(&sym.nld1).as_bytes());
+        proof_table[e + 160..e + 168].copy_from_slice(&(nld1_off as u64).to_le_bytes());
+        proof_table[e + 168..e + 176].copy_from_slice(&(sym.nld1.len() as u64).to_le_bytes());
+        proof_table[e + 176..e + 180].copy_from_slice(&64u32.to_le_bytes());
+        proof_table[e + 180..e + 184].copy_from_slice(&sym.wire_id.to_le_bytes());
+        proof_table[e + 184..e + 188].copy_from_slice(&3u32.to_le_bytes());
+        write_nul_padded(&mut proof_table[e + 192..e + 256], &format!("Noble.Fleet.{}.refines", sym.name));
+    }
+
+    let mut buf = vec![0u8; NPKG_V3_HEADER_BYTES];
+    let pt_off = buf.len();
+    buf.extend_from_slice(&proof_table);
+    let symtab_off = align_up(buf.len(), 8);
+    buf.resize(symtab_off, 0);
+    buf.extend_from_slice(&symtab);
+    let metadata_off = align_up(buf.len(), 8);
+    buf.resize(metadata_off, 0);
+    buf.extend_from_slice(metadata_bytes);
+    let exec_text_off = align_up(buf.len(), NPKG_PAGE_SIZE);
+    buf.resize(exec_text_off, 0);
+    buf.extend_from_slice(&exec_text);
+    let payload_off = align_up(buf.len(), NPKG_PAGE_SIZE);
+    buf.resize(payload_off, 0);
+    buf.extend_from_slice(&payload);
+    let total_len = buf.len();
+
+    let empty_b3 = *blake3::hash(&[]).as_bytes();
+    let payload_b3 = *blake3::hash(&payload).as_bytes();
     buf[0..8].copy_from_slice(b"NPKG\x03\x00\x00\x00");
     buf[8..12].copy_from_slice(&3u32.to_le_bytes());
-    let flags: u32 = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6);
+    let flags: u32 = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 6);
     buf[12..16].copy_from_slice(&flags.to_le_bytes());
-    buf[16..48].copy_from_slice(&[seed.wrapping_add(1); 32]);
-    buf[112..144].copy_from_slice(&[seed.wrapping_add(2); 32]);
+    buf[16..48].copy_from_slice(&spec_id);
+    buf[48..80].copy_from_slice(&contract_id);
+    buf[80..112].copy_from_slice(&abi_id);
+    buf[112..144].copy_from_slice(&payload_b3);
+    buf[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+    buf[152..156].copy_from_slice(&proof_entry_count.to_le_bytes());
+    buf[156..160].copy_from_slice(&(NPKG_SYMTAB_ENTRY_BYTES as u32).to_le_bytes());
+    buf[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+    buf[168..176].copy_from_slice(&(metadata_bytes.len() as u64).to_le_bytes());
+    buf[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+    buf[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    buf[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+    buf[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
     buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+    buf[256..288].copy_from_slice(blake3::hash(&symtab).as_bytes());
+    buf[288..320].copy_from_slice(blake3::hash(metadata_bytes).as_bytes());
+    buf[320..352].copy_from_slice(&payload_b3);
+    buf[352..384].copy_from_slice(blake3::hash(&exec_text).as_bytes());
+    buf[384..416].copy_from_slice(&empty_b3);
+    buf[416..448].copy_from_slice(&empty_b3);
 
     buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
-    buf[520..528].copy_from_slice(&(pt_len as u64).to_le_bytes());
+    buf[520..528].copy_from_slice(&(proof_table.len() as u64).to_le_bytes());
     buf[528..532].copy_from_slice(&proof_entry_count.to_le_bytes());
     buf[532..536].copy_from_slice(&(NPTB_ENTRY_BYTES as u32).to_le_bytes());
     buf[536..540].copy_from_slice(&3u32.to_le_bytes());
 
-    buf[pt_off..pt_off + 8].copy_from_slice(b"NPTB\x01\x00\x00\x00");
-    buf[pt_off + 8..pt_off + 12].copy_from_slice(&proof_entry_count.to_le_bytes());
-    for byte in &mut buf[pt_off + pt_len..] {
-        *byte = seed;
-    }
-
-    let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + pt_len]).as_bytes();
+    let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + proof_table.len()]).as_bytes();
     buf[544..576].copy_from_slice(&pt_b3);
 
     let mut ext_hasher = blake3::Hasher::new();
@@ -396,8 +591,44 @@ fn cli_store_verify_tcb_and_add_path_enforce_fleet_seal_gate() {
     let report: Value = serde_json::from_slice(&json_out.stdout).expect("valid verify-tcb JSON");
     assert_eq!(report["schema"], "mantle.store.verify-tcb.v1");
     assert_eq!(report["status"], "verified");
+    assert_eq!(report["manifest_root_pinned"], false);
+    assert_eq!(report["nld1_cic_replayed"], false);
+    assert_eq!(report["lms_signature_verified"], false);
+    assert!(
+        report["non_claims"].as_array().is_some_and(|arr| arr.len() >= 3),
+        "verify-tcb JSON must include explicit honest non_claims: {report}"
+    );
     assert_eq!(report["bundle_count"], 4);
     assert_eq!(report["total_dual_isa_kernels"], 32);
+
+    // 1b. `--expected-manifest-blake3 <MATCH>` succeeds with `manifest_root_pinned: true`,
+    //     while a mismatched digest exits non-zero fail-closed.
+    let manifest_b3 = report["manifest_blake3"].as_str().expect("manifest_blake3 hex").to_string();
+    assert_eq!(manifest_b3.len(), 64);
+    let pinned_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&ca_dir)
+        .args(["--expected-manifest-blake3", &manifest_b3, "--json"])
+        .output()
+        .expect("run pinned verify-tcb");
+    assert!(
+        pinned_out.status.success(),
+        "pinned verify-tcb failed: stderr={}",
+        String::from_utf8_lossy(&pinned_out.stderr)
+    );
+    let pinned_report: Value = serde_json::from_slice(&pinned_out.stdout).expect("valid pinned JSON");
+    assert_eq!(pinned_report["manifest_root_pinned"], true);
+    assert_eq!(pinned_report["nld1_cic_replayed"], false);
+    assert_eq!(pinned_report["lms_signature_verified"], false);
+
+    let wrong_b3 = "ff".repeat(32);
+    let bad_pin_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-tcb", "--ca-dir"])
+        .arg(&ca_dir)
+        .args(["--expected-manifest-blake3", &wrong_b3])
+        .output()
+        .expect("run mismatched manifest-blake3 verify-tcb");
+    assert!(!bad_pin_out.status.success(), "--expected-manifest-blake3 mismatch must fail closed");
 
     // 2. Human-readable mode succeeds with PASS summary.
     let human_out = mantle_cmd_hermetic_path()
@@ -876,9 +1107,20 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
     assert_eq!(tcb_receipt["host_arch"], std::env::consts::ARCH);
     assert_eq!(tcb_receipt["verify_kvm"], false);
     assert_eq!(tcb_receipt["live_npkg_exec"], false);
-    assert_eq!(
-        tcb_receipt["non_claims"],
-        serde_json::json!(["store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum"])
+    let tcb_non_claims = tcb_receipt["non_claims"].as_array().expect("tcb non_claims array");
+    assert!(
+        tcb_non_claims
+            .iter()
+            .any(|v| v == "store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum"),
+        "missing default store verification non_claim: {tcb_non_claims:?}"
+    );
+    assert!(
+        tcb_non_claims.iter().any(|v| v.as_str().is_some_and(|s| s.contains("NLD1 Lean 4.35 CIC"))),
+        "missing explicit no-CIC-replay non_claim: {tcb_non_claims:?}"
+    );
+    assert!(
+        tcb_non_claims.iter().any(|v| v.as_str().is_some_and(|s| s.contains("LMS/HSS"))),
+        "missing explicit no-LMS-signature non_claim: {tcb_non_claims:?}"
     );
 
     // 2b. Disallowed provenance classes (e.g. deterministic_chaoscontrol_vm, cross_host_live)

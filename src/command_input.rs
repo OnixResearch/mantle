@@ -313,6 +313,7 @@ mod tests {
             },
             StoreAction::VerifyTcb {
                 ca_dir: PathBuf::from("/tmp/tcb"),
+                expected_manifest_blake3: None,
                 emit_rising_tide_receipt: Some(PathBuf::from("/tmp/tcb-receipt.json")),
                 provenance_class: Some(String::from("fresh_physical_host")),
                 host: Some(String::from("leviathan")),

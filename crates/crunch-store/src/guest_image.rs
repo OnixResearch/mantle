@@ -356,63 +356,14 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result
 mod tests {
     use crunch_attestation_core::chaos_guest_manifest::MANTLE_GUEST_IMAGE_MANIFEST_SCHEMA_V1;
     use crunch_attestation_core::chaos_guest_manifest::compute_guest_image_closure_digest;
-    use crunch_attestation_core::fleet_seal_gate::FLAG_ELF_EXEC;
-    use crunch_attestation_core::fleet_seal_gate::FLAG_FAT_MULTI_ISA;
-    use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_EXEC_TEXT;
-    use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_PROOF_TABLE;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V3;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_ENTRY_BYTES;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_TABLE_HEADER_BYTES;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_TABLE_MAGIC;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_V3_DEPTH_SPEC_VERIFIED;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_V3_HEADER_BYTES;
-    use crunch_attestation_core::fleet_seal_gate::NPKG_VERSION_V3;
-    use crunch_attestation_core::fleet_seal_gate::compute_npkg_v3_ext_header_blake3;
 
     use super::*;
     use crate::ingest::FLEET_TCB_MANIFEST_SCHEMA;
     use crate::ingest::FLEET_TCB_PINS_FILENAME;
 
     fn build_valid_npkg_v3_fixture(proof_entry_count: u32, seed: u8) -> (Vec<u8>, String) {
-        let pt_off = NPKG_V3_HEADER_BYTES;
-        let pt_len = (NPKG_PROOF_TABLE_HEADER_BYTES as usize)
-            + (proof_entry_count as usize) * (NPKG_PROOF_ENTRY_BYTES as usize)
-            + 64;
-        let total_len = pt_off + pt_len + 64;
-        let mut buf = vec![0u8; total_len];
-
-        buf[0..8].copy_from_slice(&NPKG_MAGIC_V3);
-        buf[8..12].copy_from_slice(&NPKG_VERSION_V3.to_le_bytes());
-        let flags = FLAG_HAS_EXEC_TEXT | FLAG_ELF_EXEC | FLAG_FAT_MULTI_ISA | FLAG_HAS_PROOF_TABLE;
-        buf[12..16].copy_from_slice(&flags.to_le_bytes());
-        buf[16..48].copy_from_slice(&[seed.wrapping_add(1); 32]);
-        buf[112..144].copy_from_slice(&[seed.wrapping_add(2); 32]);
-        buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
-
-        buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
-        buf[520..528].copy_from_slice(&(pt_len as u64).to_le_bytes());
-        buf[528..532].copy_from_slice(&proof_entry_count.to_le_bytes());
-        buf[532..536].copy_from_slice(&NPKG_PROOF_ENTRY_BYTES.to_le_bytes());
-        buf[536..540].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
-
-        buf[pt_off..pt_off + 8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
-        buf[pt_off + 8..pt_off + 12].copy_from_slice(&proof_entry_count.to_le_bytes());
-        for byte in &mut buf[pt_off + pt_len..] {
-            *byte = seed;
-        }
-
-        let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + pt_len]).as_bytes();
-        buf[544..576].copy_from_slice(&pt_b3);
-
-        let ext_slice: [u8; 64] = buf[512..576].try_into().expect("64-byte ext header");
-        let ext_b3 = compute_npkg_v3_ext_header_blake3(&ext_slice);
-        buf[448..480].copy_from_slice(&ext_b3);
-
-        let hdr_b3 = *blake3::hash(&buf[0..480]).as_bytes();
-        buf[480..512].copy_from_slice(&hdr_b3);
-
-        let digest_hex = blake3::hash(&buf).to_hex().to_string();
-        (buf, digest_hex)
+        let (buf, digest) = crate::ingest::tests::build_valid_fat_npkg_v3_fixture(proof_entry_count, seed);
+        (buf, HEXLOWER.encode(&digest))
     }
 
     fn seed_fleet_tcb_dir(dir: &Path) {

@@ -19,11 +19,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use crunch_attestation_core::fleet_seal_gate::FleetCaImplCertInputs;
 use crunch_attestation_core::fleet_seal_gate::NPKG_MAX_FILE_BYTES;
 use crunch_attestation_core::fleet_seal_gate::NpkgV3EnvelopeSummary;
 use crunch_attestation_core::fleet_seal_gate::SEAL_BLAKE3_LEN;
 use crunch_attestation_core::fleet_seal_gate::SealRejectReason;
 use crunch_attestation_core::fleet_seal_gate::classify_generation_seal_symlink;
+use crunch_attestation_core::fleet_seal_gate::compute_fleet_ca_impl_cert_v1;
+use crunch_attestation_core::fleet_seal_gate::compute_fleet_tcb_impl_cert_v1;
 use crunch_attestation_core::fleet_seal_gate::ct_eq_32;
 use crunch_attestation_core::fleet_seal_gate::verify_npkg_v3_ca_envelope;
 use data_encoding::HEXLOWER;
@@ -192,9 +195,14 @@ pub struct VerifyTcbReport {
     pub status: String,
     pub ca_dir: String,
     pub manifest_schema: String,
+    pub manifest_blake3: String,
+    pub manifest_root_pinned: bool,
+    pub nld1_cic_replayed: bool,
+    pub lms_signature_verified: bool,
     pub bundle_count: usize,
     pub total_dual_isa_kernels: u64,
     pub bundles: Vec<VerifiedTcbBundleReport>,
+    pub non_claims: Vec<String>,
 }
 
 struct PersistAddedPath<'a> {
@@ -1128,6 +1136,12 @@ struct RawFleetTcbBundlePin {
     #[serde(default)]
     spec_id: Option<String>,
     #[serde(default)]
+    contract_id: Option<String>,
+    #[serde(default)]
+    abi_id: Option<String>,
+    #[serde(default)]
+    impl_cert: Option<String>,
+    #[serde(default)]
     lms_pubkey_blake3: Option<String>,
 }
 
@@ -1140,6 +1154,10 @@ struct FleetTcbBundlePin {
     isas: Vec<String>,
     dual_isa_kernels: Option<u64>,
     spec_id_bytes: Option<[u8; SEAL_BLAKE3_LEN]>,
+    contract_id_bytes: Option<[u8; SEAL_BLAKE3_LEN]>,
+    abi_id_bytes: Option<[u8; SEAL_BLAKE3_LEN]>,
+    impl_cert_bytes: Option<[u8; SEAL_BLAKE3_LEN]>,
+    lms_pubkey_blake3_bytes: Option<[u8; SEAL_BLAKE3_LEN]>,
 }
 
 #[derive(Clone, Debug)]
@@ -1155,10 +1173,23 @@ struct FleetSealTreeScan {
     symlinks: Vec<(PathBuf, PathBuf)>,
 }
 
+const VERIFY_TCB_NON_CLAIM_NO_CIC_REPLAY: &str = "Does not replay embedded NLD1 Lean 4.35 CIC proofs through NoStdLeanKernel; run noble-verify-core or noble-embed before mapping exec_text RX.";
+const VERIFY_TCB_NON_CLAIM_NO_LMS_SIG: &str = "Does not verify SP 800-208 LMS/HSS cryptographic publisher signatures; validates non-dev pubkey digest hygiene only.";
+const VERIFY_TCB_NON_CLAIM_UNPINNED_MANIFEST: &str = "fleet-tcb-pins.json manifest root was not pinned out-of-band (--expected-manifest-blake3 not supplied); bundles were verified only against the on-disk manifest.";
+
 /// Fail-closed verification of a Mantle CA-store Fleet Security TCB directory
 /// (`<ca-dir>/fleet-tcb-pins.json` + all 4 canonical fat `.npkg` v3 bundles) via
 /// `crunch_attestation_core::fleet_seal_gate::verify_npkg_v3_ca_envelope`.
 pub fn verify_fleet_tcb_ca_dir(ca_dir: &Path) -> Result<VerifyTcbReport, Error> {
+    verify_fleet_tcb_ca_dir_with_expected_manifest_blake3(ca_dir, None)
+}
+
+/// Fail-closed verification of a Mantle CA-store Fleet Security TCB directory with optional
+/// out-of-band BLAKE3 pinning of `fleet-tcb-pins.json` (`--expected-manifest-blake3`).
+pub fn verify_fleet_tcb_ca_dir_with_expected_manifest_blake3(
+    ca_dir: &Path,
+    expected_manifest_blake3: Option<&str>,
+) -> Result<VerifyTcbReport, Error> {
     validate_source_path_no_traversal(ca_dir)?;
     let dir_meta = fs::symlink_metadata(ca_dir)
         .map_err(|error| Error::Store(format!("inspecting TCB CA-store directory '{}': {error}", ca_dir.display())))?;
@@ -1173,6 +1204,21 @@ pub fn verify_fleet_tcb_ca_dir(ca_dir: &Path) -> Result<VerifyTcbReport, Error> 
     let manifest_limit =
         u64::try_from(MAX_FLEET_TCB_MANIFEST_BYTES).map_err(|_| Error::Store("manifest size bound overflow".into()))?;
     let manifest_bytes = read_regular_bounded_file(&manifest_path, manifest_limit, FLEET_TCB_PINS_FILENAME)?;
+    let manifest_blake3_actual = *blake3::hash(&manifest_bytes).as_bytes();
+    let manifest_blake3_hex = HEXLOWER.encode(&manifest_blake3_actual);
+    let manifest_root_pinned = match expected_manifest_blake3 {
+        Some(expected_hex) => {
+            let expected_bytes = parse_blake3_hex_32("--expected-manifest-blake3", expected_hex)?;
+            if !ct_eq_32(&manifest_blake3_actual, &expected_bytes) {
+                return Err(Error::Store(format!(
+                    "{FLEET_TCB_PINS_FILENAME} BLAKE3 mismatch: expected {expected_hex}, actual {manifest_blake3_hex}"
+                )));
+            }
+            true
+        }
+        None => false,
+    };
+
     let manifest = parse_fleet_tcb_manifest(&manifest_bytes, ManifestScope::FullFourBundleTcb)?;
 
     let expected_paths: BTreeSet<PathBuf> = manifest.bundles.iter().map(|pin| ca_dir.join(&pin.filename)).collect();
@@ -1213,14 +1259,26 @@ pub fn verify_fleet_tcb_ca_dir(ca_dir: &Path) -> Result<VerifyTcbReport, Error> 
     }
 
     assert_eq!(verified_bundles.len(), REQUIRED_FLEET_TCB_BUNDLES.len());
+    let mut non_claims = vec![
+        VERIFY_TCB_NON_CLAIM_NO_CIC_REPLAY.to_string(),
+        VERIFY_TCB_NON_CLAIM_NO_LMS_SIG.to_string(),
+    ];
+    if !manifest_root_pinned {
+        non_claims.push(VERIFY_TCB_NON_CLAIM_UNPINNED_MANIFEST.to_string());
+    }
     Ok(VerifyTcbReport {
         schema: VERIFY_TCB_REPORT_SCHEMA.to_string(),
         status: "verified".to_string(),
         ca_dir: ca_dir.display().to_string(),
         manifest_schema: manifest.schema,
+        manifest_blake3: manifest_blake3_hex,
+        manifest_root_pinned,
+        nld1_cic_replayed: false,
+        lms_signature_verified: false,
         bundle_count: verified_bundles.len(),
         total_dual_isa_kernels,
         bundles: verified_bundles,
+        non_claims,
     })
 }
 
@@ -1394,7 +1452,8 @@ fn parse_fleet_tcb_manifest(bytes: &[u8], scope: ManifestScope) -> Result<Parsed
             raw.schema
         )));
     }
-    validate_optional_lms_pubkey("lms_pubkey_blake3", raw.lms_pubkey_blake3.as_deref())?;
+    let manifest_lms_pubkey_bytes =
+        validate_optional_lms_pubkey("lms_pubkey_blake3", raw.lms_pubkey_blake3.as_deref())?;
     if raw.bundles.is_empty() {
         return Err(Error::Store(format!("{FLEET_TCB_PINS_FILENAME} must declare at least one .npkg v3 bundle")));
     }
@@ -1426,12 +1485,24 @@ fn parse_fleet_tcb_manifest(bytes: &[u8], scope: ManifestScope) -> Result<Parsed
         }
 
         let blake3_bytes = parse_blake3_hex_32(&format!("bundles[{filename}].blake3"), &entry.blake3)?;
-        validate_optional_lms_pubkey(
+        let bundle_lms_pubkey_bytes = validate_optional_lms_pubkey(
             &format!("bundles[{filename}].lms_pubkey_blake3"),
             entry.lms_pubkey_blake3.as_deref(),
         )?;
         let spec_id_bytes = match entry.spec_id.as_deref() {
             Some(spec_hex) => Some(parse_blake3_hex_32(&format!("bundles[{filename}].spec_id"), spec_hex)?),
+            None => None,
+        };
+        let contract_id_bytes = match entry.contract_id.as_deref() {
+            Some(contract_hex) => Some(parse_blake3_hex_32(&format!("bundles[{filename}].contract_id"), contract_hex)?),
+            None => None,
+        };
+        let abi_id_bytes = match entry.abi_id.as_deref() {
+            Some(abi_hex) => Some(parse_blake3_hex_32(&format!("bundles[{filename}].abi_id"), abi_hex)?),
+            None => None,
+        };
+        let impl_cert_bytes = match entry.impl_cert.as_deref() {
+            Some(cert_hex) => Some(parse_blake3_hex_32(&format!("bundles[{filename}].impl_cert"), cert_hex)?),
             None => None,
         };
         let effective_isas = if scope == ManifestScope::FullFourBundleTcb {
@@ -1456,6 +1527,10 @@ fn parse_fleet_tcb_manifest(bytes: &[u8], scope: ManifestScope) -> Result<Parsed
             isas: effective_isas,
             dual_isa_kernels: entry.dual_isa_kernels,
             spec_id_bytes,
+            contract_id_bytes,
+            abi_id_bytes,
+            impl_cert_bytes,
+            lms_pubkey_blake3_bytes: bundle_lms_pubkey_bytes.or(manifest_lms_pubkey_bytes),
         });
     }
 
@@ -1500,6 +1575,60 @@ fn verify_pinned_npkg_file(
     {
         return Err(Error::Store(format!(
             "fleet seal gate rejected '{}': header spec_id mismatch against {FLEET_TCB_PINS_FILENAME}",
+            pin.filename
+        )));
+    }
+    if let Some(expected_contract_id) = &pin.contract_id_bytes
+        && !ct_eq_32(&summary.contract_id, expected_contract_id)
+    {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': header contract_id mismatch against {FLEET_TCB_PINS_FILENAME}",
+            pin.filename
+        )));
+    }
+    if let Some(expected_abi_id) = &pin.abi_id_bytes
+        && !ct_eq_32(&summary.abi_id, expected_abi_id)
+    {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': header abi_id mismatch against {FLEET_TCB_PINS_FILENAME}",
+            pin.filename
+        )));
+    }
+    if let Some(expected_impl_cert) = &pin.impl_cert_bytes {
+        let pack_impl_cert = compute_fleet_tcb_impl_cert_v1(
+            &summary.spec_id,
+            &summary.contract_id,
+            &summary.abi_id,
+            &summary.artifact_blake3,
+            &summary.exec_text_blake3,
+            &summary.proof_table_blake3,
+        );
+        let ca_impl_cert = pin.lms_pubkey_blake3_bytes.as_ref().map(|lms_pk_b3| {
+            compute_fleet_ca_impl_cert_v1(&FleetCaImplCertInputs {
+                spec_id: &summary.spec_id,
+                contract_id: &summary.contract_id,
+                abi_id: &summary.abi_id,
+                envelope_blake3: &summary.envelope_blake3,
+                exec_text_blake3: &summary.exec_text_blake3,
+                proof_table_blake3: &summary.proof_table_blake3,
+                lms_pubkey_blake3: lms_pk_b3,
+                required_isas: &pin.isas,
+            })
+        });
+        let matches_pack = ct_eq_32(expected_impl_cert, &pack_impl_cert);
+        let matches_ca = ca_impl_cert.as_ref().is_some_and(|cert| ct_eq_32(expected_impl_cert, cert));
+        if !matches_pack && !matches_ca {
+            return Err(Error::Store(format!(
+                "fleet seal gate rejected '{}': pin impl_cert mismatch against computed container impl_cert",
+                pin.filename
+            )));
+        }
+    }
+    if (require_even_dual_isa || pin.dual_isa_kernels.is_some())
+        && (!summary.has_x86_64_slice || !summary.has_aarch64_slice)
+    {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': fat .npkg v3 NFAT slices missing required dual-ISA x86_64/aarch64 pair",
             pin.filename
         )));
     }
@@ -1583,9 +1712,9 @@ fn parse_blake3_hex_32(field: &str, value: &str) -> Result<[u8; SEAL_BLAKE3_LEN]
     Ok(digest)
 }
 
-fn validate_optional_lms_pubkey(field: &str, value: Option<&str>) -> Result<(), Error> {
+fn validate_optional_lms_pubkey(field: &str, value: Option<&str>) -> Result<Option<[u8; SEAL_BLAKE3_LEN]>, Error> {
     let Some(hex) = value else {
-        return Ok(());
+        return Ok(None);
     };
     let parsed = parse_blake3_hex_32(field, hex)?;
     let forbidden = parse_blake3_hex_32("DEV_CI_LMS_PUBKEY_BLAKE3_HEX", DEV_CI_LMS_PUBKEY_BLAKE3_HEX)?;
@@ -1594,7 +1723,7 @@ fn validate_optional_lms_pubkey(field: &str, value: Option<&str>) -> Result<(), 
             "{FLEET_TCB_PINS_FILENAME} '{field}' references forbidden CI dev LMS public key"
         )));
     }
-    Ok(())
+    Ok(Some(parsed))
 }
 
 fn check_dual_isas(bundle_label: &str, isas: &[String]) -> Result<Vec<String>, Error> {
@@ -1651,7 +1780,7 @@ fn has_extension_ci(path: &Path, expected_ext: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::process::Command;
 
     use super::*;
@@ -2026,53 +2155,257 @@ mod tests {
         assert!(err.to_string().contains("differs from expected NAR content"));
     }
 
-    fn build_valid_fat_npkg_v3_fixture(proof_entry_count: u32, seed: u8) -> (Vec<u8>, [u8; 32]) {
-        use crunch_attestation_core::fleet_seal_gate::FLAG_ELF_EXEC;
+    pub(crate) fn build_valid_fat_npkg_v3_fixture(proof_entry_count: u32, seed: u8) -> (Vec<u8>, [u8; 32]) {
+        use crunch_attestation_core::fleet_seal_gate::FLAG_ELF_DYN;
         use crunch_attestation_core::fleet_seal_gate::FLAG_FAT_MULTI_ISA;
         use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_EXEC_TEXT;
         use crunch_attestation_core::fleet_seal_gate::FLAG_HAS_PROOF_TABLE;
+        use crunch_attestation_core::fleet_seal_gate::NFAT_HEADER_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NFAT_MAGIC;
+        use crunch_attestation_core::fleet_seal_gate::NFAT_RECORD_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NFAT_SLICE_ALIGN_8;
+        use crunch_attestation_core::fleet_seal_gate::NLD1_HEADER_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NLD1_HEADER_PREFIX_BYTES;
+        use crunch_attestation_core::fleet_seal_gate::NLD1_MAGIC;
+        use crunch_attestation_core::fleet_seal_gate::NLD1_VERSION;
         use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V3;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_PAGE_SIZE;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_ALIGN_8;
         use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_ENTRY_BYTES;
         use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_TABLE_HEADER_BYTES;
         use crunch_attestation_core::fleet_seal_gate::NPKG_PROOF_TABLE_MAGIC;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_SYM_NAME_MAX;
+        use crunch_attestation_core::fleet_seal_gate::NPKG_SYMTAB_ENTRY_BYTES;
         use crunch_attestation_core::fleet_seal_gate::NPKG_V3_DEPTH_SPEC_VERIFIED;
         use crunch_attestation_core::fleet_seal_gate::NPKG_V3_HEADER_BYTES;
         use crunch_attestation_core::fleet_seal_gate::NPKG_VERSION_V3;
+        use crunch_attestation_core::fleet_seal_gate::compute_nld1_payload_blake3;
         use crunch_attestation_core::fleet_seal_gate::compute_npkg_v3_ext_header_blake3;
 
-        let pt_off = NPKG_V3_HEADER_BYTES;
-        let pt_len = usize::try_from(NPKG_PROOF_TABLE_HEADER_BYTES).unwrap()
-            + usize::try_from(proof_entry_count).unwrap() * usize::try_from(NPKG_PROOF_ENTRY_BYTES).unwrap()
-            + 64;
-        let payload_len = 64;
-        let total_len = pt_off + pt_len + payload_len;
-        let mut buf = vec![0u8; total_len];
+        fn align_up(v: usize, align: usize) -> usize {
+            let rem = v % align;
+            if rem == 0 { v } else { v + (align - rem) }
+        }
 
+        fn write_nul_padded(dst: &mut [u8], text: &str) {
+            dst.fill(0);
+            let bytes = text.as_bytes();
+            assert!(bytes.len() < dst.len());
+            dst[..bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn build_elf64_dyn(e_machine: u16, code: &[u8]) -> Vec<u8> {
+            let text_off = 0x1000usize;
+            let mut elf = vec![0u8; text_off + code.len()];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2;
+            elf[5] = 1;
+            elf[6] = 1;
+            elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+            elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+            elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+            elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+            let code_len = u64::try_from(code.len()).unwrap();
+            // PHDR 0: PT_LOAD (PF_R | PF_X = 5)
+            elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+            elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+            elf[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[96..104].copy_from_slice(&code_len.to_le_bytes());
+            elf[104..112].copy_from_slice(&code_len.to_le_bytes());
+            elf[112..120].copy_from_slice(&NPKG_PAGE_SIZE.to_le_bytes());
+            // PHDR 1: PT_GNU_STACK (PF_R | PF_W = 6)
+            elf[120..124].copy_from_slice(&0x6474_e551u32.to_le_bytes());
+            elf[124..128].copy_from_slice(&6u32.to_le_bytes());
+            elf[text_off..text_off + code.len()].copy_from_slice(code);
+            elf
+        }
+
+        fn build_nld1(seed: u8, tag: u32) -> Vec<u8> {
+            let payload = [
+                0x91u8.wrapping_add(seed),
+                (tag & 0xFF) as u8,
+                0x01,
+                0x02,
+                0x03,
+                0x04,
+                0x05,
+                0x06,
+            ];
+            let mut blob = vec![0u8; NLD1_HEADER_BYTES + payload.len()];
+            blob[0..4].copy_from_slice(&NLD1_MAGIC);
+            blob[4..6].copy_from_slice(&NLD1_VERSION.to_le_bytes());
+            blob[8..40].copy_from_slice(&[seed.wrapping_add(0x33); 32]);
+            blob[40..44].copy_from_slice(&1u32.to_le_bytes());
+            blob[44..48].copy_from_slice(&1u32.to_le_bytes());
+            blob[48..52].copy_from_slice(&1u32.to_le_bytes());
+            blob[52..56].copy_from_slice(&1u32.to_le_bytes());
+            blob[60..64].copy_from_slice(&1u32.to_le_bytes());
+            blob[NLD1_HEADER_BYTES..].copy_from_slice(&payload);
+            let prefix: [u8; NLD1_HEADER_PREFIX_BYTES] = blob[0..NLD1_HEADER_PREFIX_BYTES].try_into().unwrap();
+            let p_b3 = compute_nld1_payload_blake3(&prefix, &payload);
+            blob[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(&p_b3);
+            blob
+        }
+
+        assert!(proof_entry_count >= 2 && proof_entry_count.is_multiple_of(2));
+        let kernels = proof_entry_count / 2;
+        let spec_id = [seed.wrapping_add(1); 32];
+        let contract_id = [seed.wrapping_add(2); 32];
+        let abi_id = [seed.wrapping_add(3); 32];
+        let metadata = format!("{{\"schema\":\"fleet-tcb-npkg-v3/v1\",\"seed\":{seed}}}");
+        let metadata_bytes = metadata.as_bytes();
+
+        struct SymFixture {
+            name: String,
+            isa_str: &'static str,
+            wire_id: u32,
+            off: u32,
+            sz: u32,
+            nld1: Vec<u8>,
+        }
+        let mut exec_text = Vec::new();
+        let mut x86_concat = Vec::new();
+        let mut a64_concat = Vec::new();
+        let mut syms: Vec<SymFixture> = Vec::with_capacity(proof_entry_count as usize);
+
+        for i in 0..kernels {
+            let code = [0xB8u8, seed.wrapping_add(i as u8), 0x00, 0x00, 0x00, 0xC3];
+            let off = u32::try_from(exec_text.len()).unwrap();
+            exec_text.extend_from_slice(&code);
+            x86_concat.extend_from_slice(&code);
+            syms.push(SymFixture {
+                name: format!("tcb_k{i}"),
+                isa_str: "x86_64-avx2",
+                wire_id: 2,
+                off,
+                sz: code.len() as u32,
+                nld1: build_nld1(seed, i * 2),
+            });
+        }
+        let aligned = align_up(exec_text.len(), 4);
+        exec_text.resize(aligned, 0);
+        for i in 0..kernels {
+            let code = [0x00u8, seed.wrapping_add(i as u8), 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6];
+            let off = u32::try_from(exec_text.len()).unwrap();
+            exec_text.extend_from_slice(&code);
+            a64_concat.extend_from_slice(&code);
+            syms.push(SymFixture {
+                name: format!("tcb_k{i}"),
+                isa_str: "aarch64-neon",
+                wire_id: 4,
+                off,
+                sz: code.len() as u32,
+                nld1: build_nld1(seed.wrapping_add(1), i * 2 + 1),
+            });
+        }
+
+        let x86_elf = build_elf64_dyn(62, &x86_concat);
+        let a64_elf = build_elf64_dyn(183, &a64_concat);
+        let nfat_dir_end = NFAT_HEADER_BYTES + 2 * NFAT_RECORD_BYTES;
+        let mut payload = vec![0u8; nfat_dir_end];
+        payload[0..8].copy_from_slice(&NFAT_MAGIC);
+        payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+        for (idx, (wire_id, elf)) in [(2u32, x86_elf.as_slice()), (4u32, a64_elf.as_slice())].into_iter().enumerate() {
+            let off = align_up(payload.len(), NFAT_SLICE_ALIGN_8 as usize);
+            payload.resize(off, 0);
+            payload.extend_from_slice(elf);
+            let rec = NFAT_HEADER_BYTES + idx * NFAT_RECORD_BYTES;
+            payload[rec..rec + 4].copy_from_slice(&wire_id.to_le_bytes());
+            payload[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+            payload[rec + 16..rec + 24].copy_from_slice(&(elf.len() as u64).to_le_bytes());
+            payload[rec + 32..rec + 64].copy_from_slice(blake3::hash(elf).as_bytes());
+        }
+
+        let mut symtab = vec![0u8; syms.len() * (NPKG_SYMTAB_ENTRY_BYTES as usize)];
+        for (idx, sym) in syms.iter().enumerate() {
+            let base = idx * (NPKG_SYMTAB_ENTRY_BYTES as usize);
+            write_nul_padded(&mut symtab[base..base + NPKG_SYM_NAME_MAX], &sym.name);
+            symtab[base + 64..base + 68].copy_from_slice(&sym.off.to_le_bytes());
+            symtab[base + 68..base + 72].copy_from_slice(&sym.sz.to_le_bytes());
+            symtab[base + 72..base + 76].copy_from_slice(&64u32.to_le_bytes());
+            write_nul_padded(&mut symtab[base + 80..base + 128], sym.isa_str);
+        }
+
+        let pt_dir_end = (NPKG_PROOF_TABLE_HEADER_BYTES as usize) + syms.len() * (NPKG_PROOF_ENTRY_BYTES as usize);
+        let mut proof_table = vec![0u8; pt_dir_end];
+        proof_table[0..8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
+        proof_table[8..12].copy_from_slice(&proof_entry_count.to_le_bytes());
+        for (idx, sym) in syms.iter().enumerate() {
+            let nld1_off = align_up(proof_table.len(), NPKG_PROOF_ALIGN_8 as usize);
+            proof_table.resize(nld1_off, 0);
+            proof_table.extend_from_slice(&sym.nld1);
+            let e = (NPKG_PROOF_TABLE_HEADER_BYTES as usize) + idx * (NPKG_PROOF_ENTRY_BYTES as usize);
+            let sym_rx = &exec_text[(sym.off as usize)..(sym.off as usize) + (sym.sz as usize)];
+            proof_table[e..e + 32].copy_from_slice(&spec_id);
+            proof_table[e + 32..e + 64].copy_from_slice(&contract_id);
+            proof_table[e + 64..e + 96].copy_from_slice(&abi_id);
+            proof_table[e + 96..e + 128].copy_from_slice(blake3::hash(sym_rx).as_bytes());
+            proof_table[e + 128..e + 160].copy_from_slice(blake3::hash(&sym.nld1).as_bytes());
+            proof_table[e + 160..e + 168].copy_from_slice(&(nld1_off as u64).to_le_bytes());
+            proof_table[e + 168..e + 176].copy_from_slice(&(sym.nld1.len() as u64).to_le_bytes());
+            proof_table[e + 176..e + 180].copy_from_slice(&64u32.to_le_bytes());
+            proof_table[e + 180..e + 184].copy_from_slice(&sym.wire_id.to_le_bytes());
+            proof_table[e + 184..e + 188].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+            write_nul_padded(&mut proof_table[e + 192..e + 256], &format!("Noble.Fleet.{}.refines", sym.name));
+        }
+
+        let mut buf = vec![0u8; NPKG_V3_HEADER_BYTES];
+        let pt_off = buf.len();
+        buf.extend_from_slice(&proof_table);
+        let symtab_off = align_up(buf.len(), 8);
+        buf.resize(symtab_off, 0);
+        buf.extend_from_slice(&symtab);
+        let metadata_off = align_up(buf.len(), 8);
+        buf.resize(metadata_off, 0);
+        buf.extend_from_slice(metadata_bytes);
+        let exec_text_off = align_up(buf.len(), NPKG_PAGE_SIZE as usize);
+        buf.resize(exec_text_off, 0);
+        buf.extend_from_slice(&exec_text);
+        let payload_off = align_up(buf.len(), NPKG_PAGE_SIZE as usize);
+        buf.resize(payload_off, 0);
+        buf.extend_from_slice(&payload);
+        let total_len = buf.len();
+
+        let empty_b3 = *blake3::hash(&[]).as_bytes();
+        let payload_b3 = *blake3::hash(&payload).as_bytes();
         buf[0..8].copy_from_slice(&NPKG_MAGIC_V3);
         buf[8..12].copy_from_slice(&NPKG_VERSION_V3.to_le_bytes());
-        let flags = FLAG_HAS_EXEC_TEXT | FLAG_ELF_EXEC | FLAG_FAT_MULTI_ISA | FLAG_HAS_PROOF_TABLE;
+        let flags = FLAG_HAS_EXEC_TEXT | FLAG_ELF_DYN | FLAG_FAT_MULTI_ISA | FLAG_HAS_PROOF_TABLE;
         buf[12..16].copy_from_slice(&flags.to_le_bytes());
-        buf[16..48].copy_from_slice(&[seed.wrapping_add(1); 32]);
-        buf[112..144].copy_from_slice(&[seed.wrapping_add(2); 32]);
+        buf[16..48].copy_from_slice(&spec_id);
+        buf[48..80].copy_from_slice(&contract_id);
+        buf[80..112].copy_from_slice(&abi_id);
+        buf[112..144].copy_from_slice(&payload_b3);
+        buf[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+        buf[152..156].copy_from_slice(&proof_entry_count.to_le_bytes());
+        buf[156..160].copy_from_slice(&NPKG_SYMTAB_ENTRY_BYTES.to_le_bytes());
+        buf[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+        buf[168..176].copy_from_slice(&(metadata_bytes.len() as u64).to_le_bytes());
+        buf[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        buf[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+        buf[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
         buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[256..288].copy_from_slice(blake3::hash(&symtab).as_bytes());
+        buf[288..320].copy_from_slice(blake3::hash(metadata_bytes).as_bytes());
+        buf[320..352].copy_from_slice(&payload_b3);
+        buf[352..384].copy_from_slice(blake3::hash(&exec_text).as_bytes());
+        buf[384..416].copy_from_slice(&empty_b3);
+        buf[416..448].copy_from_slice(&empty_b3);
 
-        // Extension header [512..576)
         buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
-        buf[520..528].copy_from_slice(&(pt_len as u64).to_le_bytes());
+        buf[520..528].copy_from_slice(&(proof_table.len() as u64).to_le_bytes());
         buf[528..532].copy_from_slice(&proof_entry_count.to_le_bytes());
         buf[532..536].copy_from_slice(&NPKG_PROOF_ENTRY_BYTES.to_le_bytes());
         buf[536..540].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
 
-        // NPTB proof table
-        buf[pt_off..pt_off + 8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
-        buf[pt_off + 8..pt_off + 12].copy_from_slice(&proof_entry_count.to_le_bytes());
-
-        // Distinct payload tail bytes
-        for byte in &mut buf[pt_off + pt_len..] {
-            *byte = seed;
-        }
-
-        let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + pt_len]).as_bytes();
+        let pt_b3 = *blake3::hash(&buf[pt_off..pt_off + proof_table.len()]).as_bytes();
         buf[544..576].copy_from_slice(&pt_b3);
         let ext_hdr: [u8; 64] = buf[512..576].try_into().unwrap();
         let ext_b3 = compute_npkg_v3_ext_header_blake3(&ext_hdr);
@@ -2150,8 +2483,107 @@ mod tests {
         let report = verify_fleet_tcb_ca_dir(&tcb_dir).expect("verify_fleet_tcb_ca_dir must pass");
         assert_eq!(report.schema, VERIFY_TCB_REPORT_SCHEMA);
         assert_eq!(report.status, "verified");
+        assert!(!report.manifest_root_pinned);
+        assert!(!report.nld1_cic_replayed);
+        assert!(!report.lms_signature_verified);
+        assert_eq!(report.non_claims.len(), 3);
         assert_eq!(report.bundle_count, 4);
         assert_eq!(report.total_dual_isa_kernels, 32);
+
+        // Pinning the manifest root via expected_manifest_blake3 sets manifest_root_pinned = true.
+        let pinned_report =
+            verify_fleet_tcb_ca_dir_with_expected_manifest_blake3(&tcb_dir, Some(&report.manifest_blake3))
+                .expect("pinned manifest root must pass");
+        assert!(pinned_report.manifest_root_pinned);
+        assert!(!pinned_report.nld1_cic_replayed);
+        assert!(!pinned_report.lms_signature_verified);
+        assert_eq!(pinned_report.non_claims.len(), 2);
+
+        // Mismatched expected_manifest_blake3 fails closed.
+        let wrong_manifest_b3 = "ff".repeat(32);
+        let mismatch_err = verify_fleet_tcb_ca_dir_with_expected_manifest_blake3(&tcb_dir, Some(&wrong_manifest_b3))
+            .expect_err("manifest BLAKE3 mismatch must fail closed");
+        assert!(mismatch_err.to_string().contains("BLAKE3 mismatch"), "unexpected error: {mismatch_err}");
+    }
+
+    #[test]
+    fn verify_tcb_enforces_impl_cert_and_rejects_dev_lms_key_and_dot_store_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ca_dir = temp.path().join("impl-cert-tcb");
+        fs::create_dir_all(&ca_dir).expect("mkdir");
+
+        let prod_lms_b3 = HEXLOWER.encode(blake3::hash(b"onix-fleet-prod-hss-root-v1").as_bytes());
+        let specs: [(&str, &str, u32, u8); 4] = [
+            ("fleet-crypto-tcb", "fleet-crypto-tcb.npkg", 2, 0x11),
+            ("fleet-gatekeeper-compositor-tcb", "fleet-gatekeeper-compositor-tcb.npkg", 2, 0x22),
+            ("fleet-storage-sqlite-tcb", "fleet-storage-sqlite-tcb.npkg", 2, 0x33),
+            ("fleet-decision-antilockout-tcb", "fleet-decision-antilockout-tcb.npkg", 2, 0x44),
+        ];
+        let mut bundles = Vec::with_capacity(4);
+        for (bundle_id, filename, kernels, seed) in specs {
+            let (bytes, digest) = build_valid_fat_npkg_v3_fixture(kernels * 2, seed);
+            let summary = verify_npkg_v3_ca_envelope(&bytes, &digest).expect("valid fixture");
+            let impl_cert = compute_fleet_tcb_impl_cert_v1(
+                &summary.spec_id,
+                &summary.contract_id,
+                &summary.abi_id,
+                &summary.artifact_blake3,
+                &summary.exec_text_blake3,
+                &summary.proof_table_blake3,
+            );
+            fs::write(ca_dir.join(filename), &bytes).expect("write npkg");
+            bundles.push(serde_json::json!({
+                "bundle_id": bundle_id,
+                "filename": filename,
+                "blake3": HEXLOWER.encode(&digest),
+                "spec_id": HEXLOWER.encode(&summary.spec_id),
+                "contract_id": HEXLOWER.encode(&summary.contract_id),
+                "abi_id": HEXLOWER.encode(&summary.abi_id),
+                "impl_cert": HEXLOWER.encode(&impl_cert),
+                "lms_pubkey_blake3": prod_lms_b3,
+                "isas": ["x86_64", "aarch64"],
+                "dual_isa_kernels": kernels,
+            }));
+        }
+        let manifest = serde_json::json!({
+            "schema": FLEET_TCB_MANIFEST_SCHEMA,
+            "required_isas": ["x86_64", "aarch64"],
+            "lms_pubkey_blake3": prod_lms_b3,
+            "bundles": bundles,
+        });
+        fs::write(ca_dir.join(FLEET_TCB_PINS_FILENAME), serde_json::to_vec_pretty(&manifest).unwrap())
+            .expect("write manifest");
+
+        verify_fleet_tcb_ca_dir(&ca_dir).expect("valid impl_cert and prod lms key must pass");
+
+        // Tamper pin.impl_cert -> FAIL CLOSED.
+        let mut bad_cert_manifest = manifest.clone();
+        bad_cert_manifest["bundles"][0]["impl_cert"] = serde_json::json!("aa".repeat(32));
+        fs::write(ca_dir.join(FLEET_TCB_PINS_FILENAME), serde_json::to_vec_pretty(&bad_cert_manifest).unwrap())
+            .expect("write bad impl_cert manifest");
+        let err = verify_fleet_tcb_ca_dir(&ca_dir).expect_err("tampered impl_cert must fail closed");
+        assert!(err.to_string().contains("impl_cert mismatch"), "unexpected error: {err}");
+
+        // Forbidden dev-CI LMS pubkey -> FAIL CLOSED.
+        let mut dev_key_manifest = manifest.clone();
+        dev_key_manifest["lms_pubkey_blake3"] = serde_json::json!(DEV_CI_LMS_PUBKEY_BLAKE3_HEX);
+        fs::write(ca_dir.join(FLEET_TCB_PINS_FILENAME), serde_json::to_vec_pretty(&dev_key_manifest).unwrap())
+            .expect("write dev key manifest");
+        let dev_err = verify_fleet_tcb_ca_dir(&ca_dir).expect_err("dev CI LMS pubkey must fail closed");
+        assert!(dev_err.to_string().contains("forbidden CI dev LMS public key"), "unexpected error: {dev_err}");
+
+        // Restore valid manifest, then test `/nix/store/.` and `/nix/store//` symlinks fail closed.
+        fs::write(ca_dir.join(FLEET_TCB_PINS_FILENAME), serde_json::to_vec_pretty(&manifest).unwrap())
+            .expect("restore manifest");
+        #[cfg(unix)]
+        for bad_target in ["/nix/store/.", "/nix/store//", "/nix/store/./foo"] {
+            let link = ca_dir.join("bad-store-link");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(bad_target, &link).expect("create symlink");
+            let sym_err = verify_fleet_tcb_ca_dir(&ca_dir).expect_err("bad store symlink must fail closed");
+            assert!(sym_err.to_string().contains("symlink"), "unexpected error for {bad_target}: {sym_err}");
+            fs::remove_file(&link).expect("cleanup symlink");
+        }
     }
 
     #[tokio::test]

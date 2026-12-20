@@ -29,6 +29,7 @@ use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -306,17 +307,39 @@ pub fn run_wrapper_from_environment() -> Result<i32, Error> {
     let Some(policy_path) = std::env::var_os(WRAPPER_POLICY_ENV).map(PathBuf::from) else {
         return run_direct_compiler(&compiler, &arguments);
     };
-    let policy = load_json_file::<WrapperDaemonPolicy>(&policy_path, MAX_POLICY_BYTES, "wrapper-policy")?;
+    let policy = load_policy_json_file::<WrapperDaemonPolicy>(&policy_path, MAX_POLICY_BYTES, "wrapper-policy")?;
     validate_wrapper_policy(&policy).map_err(|error| Error::Policy(String::from(error.code())))?;
-    let arguments = os_strings_to_strings(&arguments)?;
-    if crunch_rust_cache_core::wrapper::classify_argument_bypass(&arguments).is_some() {
-        return run_direct_compiler_strings(&compiler, &arguments);
+    run_wrapper_with_loaded_policy(&policy, &compiler, &arguments)
+}
+
+fn run_wrapper_with_loaded_policy(
+    policy: &WrapperDaemonPolicy,
+    compiler: &OsString,
+    raw_arguments: &[OsString],
+) -> Result<i32, Error> {
+    let arguments = match os_strings_to_strings(raw_arguments) {
+        Ok(arguments) => arguments,
+        Err(error) => return finish_client_failure_os(policy, compiler, raw_arguments, error),
+    };
+    if arguments.len() > crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARGUMENTS {
+        return finish_client_failure_os(
+            policy,
+            compiler,
+            raw_arguments,
+            Error::Bound("rustc-wrapper-argument-count-invalid".to_string()),
+        );
     }
-    let request = build_client_request(&policy, &compiler, arguments)?;
-    let response = request_daemon(&policy, &request);
+    if crunch_rust_cache_core::wrapper::classify_argument_bypass(&arguments).is_some() {
+        return run_direct_compiler(compiler, raw_arguments);
+    }
+    let request = match build_client_request(policy, compiler, arguments) {
+        Ok(request) => request,
+        Err(error) => return finish_client_failure_os(policy, compiler, raw_arguments, error),
+    };
+    let response = request_daemon(policy, &request);
     match response {
-        Ok(response) => finish_client_response(&policy, &compiler, &request, response),
-        Err(error) => finish_client_failure(&policy, &compiler, &request.input.arguments, error),
+        Ok(response) => finish_client_response(policy, compiler, &request, response),
+        Err(error) => finish_client_failure(policy, compiler, &request.input.arguments, error),
     }
 }
 
@@ -370,7 +393,7 @@ fn run_daemon_observed(
 }
 
 fn open_daemon_context(options: &DaemonOptions) -> Result<DaemonContext, Error> {
-    let policy = load_json_file::<WrapperDaemonPolicy>(&options.policy_path, MAX_POLICY_BYTES, "daemon-policy")?;
+    let policy = load_policy_json_file::<WrapperDaemonPolicy>(&options.policy_path, MAX_POLICY_BYTES, "daemon-policy")?;
     validate_wrapper_policy(&policy).map_err(|error| Error::Policy(String::from(error.code())))?;
     assert!(!policy.policy_id.is_empty());
     assert!(policy.max_concurrency > 0);
@@ -2710,6 +2733,20 @@ fn finish_client_failure(
     Ok(EXIT_PROTOCOL_FAILURE)
 }
 
+fn finish_client_failure_os(
+    policy: &WrapperDaemonPolicy,
+    compiler: &OsString,
+    arguments: &[OsString],
+    error: Error,
+) -> Result<i32, Error> {
+    if policy.failure_mode == WrapperFailureMode::FailOpen {
+        eprintln!("mantle-rustc-wrapper:bypass:{error}");
+        return run_direct_compiler(compiler, arguments);
+    }
+    eprintln!("mantle-rustc-wrapper:rejected:{error}");
+    Ok(EXIT_PROTOCOL_FAILURE)
+}
+
 fn run_direct_compiler(compiler: &OsString, arguments: &[OsString]) -> Result<i32, Error> {
     let status = Command::new(compiler).args(arguments).status().map_err(|source| Error::Io {
         context: "execute-direct-compiler".to_string(),
@@ -2763,6 +2800,73 @@ fn load_json_file<T: DeserializeOwned>(path: &Path, limit: u64, context: &str) -
         context: format!("decode-{context}"),
         source,
     })
+}
+
+/// Load a wrapper/daemon policy JSON file while preserving strict `O_NOFOLLOW` protection against
+/// untrusted symlinks.
+///
+/// On NixOS, `environment.etc` installs `/etc/kiln/mantle-rust-cache-policy.json` as a root-owned
+/// symlink chain (`/etc/... -> /etc/static/... -> /nix/store/<hash>-...`). When the primary
+/// `O_NOFOLLOW` open returns `ELOOP`, this helper ONLY resolves the symlink if the symlink itself
+/// is root-owned (`uid == 0`) AND its canonicalized target is a valid regular file strictly inside
+/// `/nix/store/<entry>` (re-opened with `O_NOFOLLOW | O_CLOEXEC`). All user-owned symlinks and
+/// non-`/nix/store/` symlink targets still fail closed with the original `ELOOP` error.
+fn load_policy_json_file<T: DeserializeOwned>(path: &Path, limit: u64, context: &str) -> Result<T, Error> {
+    let bytes = read_policy_file_bounded(path, limit, context)?;
+    serde_json::from_slice(&bytes).map_err(|source| Error::Json {
+        context: format!("decode-{context}"),
+        source,
+    })
+}
+
+fn read_policy_file_bounded(path: &Path, limit: u64, context: &str) -> Result<Vec<u8>, Error> {
+    match read_file_bounded(path, limit, context) {
+        Ok(bytes) => Ok(bytes),
+        Err(Error::Io {
+            context: io_context,
+            source,
+        }) if source.raw_os_error() == Some(libc::ELOOP) => {
+            let link_meta = fs::symlink_metadata(path).map_err(|_| Error::Io {
+                context: io_context.clone(),
+                source: std::io::Error::from_raw_os_error(libc::ELOOP),
+            })?;
+            if !link_meta.file_type().is_symlink() {
+                return Err(Error::Io {
+                    context: io_context,
+                    source,
+                });
+            }
+            let canonical = fs::canonicalize(path).map_err(|_| Error::Io {
+                context: io_context.clone(),
+                source: std::io::Error::from_raw_os_error(libc::ELOOP),
+            })?;
+            if !is_allowed_nixos_store_policy_target(&canonical, link_meta.uid()) {
+                return Err(Error::Io {
+                    context: io_context,
+                    source,
+                });
+            }
+            read_file_bounded(&canonical, limit, context)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn is_allowed_nixos_store_policy_target(canonical: &Path, symlink_uid: u32) -> bool {
+    if symlink_uid != 0 {
+        return false;
+    }
+    let Some(text) = canonical.to_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7F) || bytes.windows(2).any(|w| w == b"..") {
+        return false;
+    }
+    bytes
+        .strip_prefix(b"/nix/store/")
+        .and_then(|rest| rest.first().copied())
+        .is_some_and(|first| first != b'/' && first != b'.')
 }
 
 fn read_file_bounded(path: &Path, limit: u64, context: &str) -> Result<Vec<u8>, Error> {
@@ -6833,5 +6937,147 @@ mod tests {
         let partial_stderr = String::from_utf8_lossy(&partial.stderr);
         assert!(partial_stderr.contains(line1));
         assert!(!partial_stderr.contains(line2));
+    }
+
+    #[test]
+    fn fail_open_falls_back_to_direct_rustc_on_output_count_invalid_while_fail_closed_exits_70() {
+        let root = Builder::new().prefix("mantle-rustc-wrapper-fail-open-").tempdir().unwrap();
+        let src = root.path().join("hello.rs");
+        fs::write(&src, "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+        let rustc_path = find_test_executable("rustc");
+        let bwrap_path = root.path().join("fake-bwrap");
+        fs::write(&bwrap_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bwrap_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let bwrap_b3 = hash_file_bounded(&bwrap_path, MAX_POLICY_BYTES).unwrap();
+
+        let mut base_policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "fail-open-dogfood-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::LocalReadWrite,
+            failure_mode: WrapperFailureMode::FailOpen,
+            socket_path: root.path().join("missing-daemon.sock").to_string_lossy().into_owned(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots: vec![root.path().to_string_lossy().into_owned()],
+            writable_roots: vec![root.path().to_string_lossy().into_owned()],
+            allowed_environment: vec!["PATH".to_string()],
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 30_000,
+                stdout_bytes: 65_536,
+                stderr_bytes: 65_536,
+                artifact_bytes: 16 * 1024 * 1024,
+            },
+            max_request_bytes: 1_048_576,
+            max_response_bytes: 1_048_576,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.to_string_lossy().into_owned(),
+            sandbox_program_blake3: bwrap_b3,
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: true,
+            local_writes_enabled: true,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+        };
+        validate_wrapper_policy(&base_policy).unwrap();
+
+        let out_open = root.path().join("out-open");
+        let out_closed = root.path().join("out-closed");
+        fs::create_dir_all(&out_open).unwrap();
+        fs::create_dir_all(&out_closed).unwrap();
+
+        let make_args = |out_dir: &Path| -> Vec<OsString> {
+            vec![
+                OsString::from("--crate-name"),
+                OsString::from("fail_open_probe"),
+                OsString::from("--crate-type"),
+                OsString::from("lib"),
+                OsString::from("--emit=dep-info,metadata,link"),
+                OsString::from("--out-dir"),
+                out_dir.as_os_str().to_os_string(),
+                src.as_os_str().to_os_string(),
+            ]
+        };
+
+        let compiler_os = rustc_path.into_os_string();
+        let open_args = make_args(&out_open);
+        let open_strings = os_strings_to_strings(&open_args).unwrap();
+
+        // Confirm this Cargo-style invocation without a manifest triggers
+        // `rustc-wrapper-output-count-invalid` inside `build_client_request`.
+        let req_err = build_client_request(&base_policy, &compiler_os, open_strings)
+            .expect_err("manifestless cargo invocation must trigger rustc-wrapper-output-count-invalid");
+        assert_eq!(req_err.to_string(), "rustc-wrapper-output-count-invalid");
+
+        // Under FailOpen, wrapper MUST fall open cleanly to direct rustc (exit 0) and emit outputs.
+        let open_status = run_wrapper_with_loaded_policy(&base_policy, &compiler_os, &open_args)
+            .expect("FailOpen must not abort with protocol error");
+        assert_eq!(open_status, 0, "FailOpen must execute direct rustc and exit 0");
+        assert!(out_open.join("libfail_open_probe.rlib").is_file(), "direct rustc must emit rlib");
+
+        // Under FailClosed, the exact same invocation MUST exit 70 without running rustc.
+        base_policy.failure_mode = WrapperFailureMode::FailClosed;
+        validate_wrapper_policy(&base_policy).unwrap();
+        let closed_args = make_args(&out_closed);
+        let closed_status = run_wrapper_with_loaded_policy(&base_policy, &compiler_os, &closed_args)
+            .expect("FailClosed returns exit status 70");
+        assert_eq!(closed_status, EXIT_PROTOCOL_FAILURE);
+        assert!(!out_closed.join("libfail_open_probe.rlib").exists(), "FailClosed must never execute direct rustc");
+    }
+
+    #[test]
+    fn policy_symlink_loader_rejects_untrusted_symlinks_and_allows_only_root_nix_store_targets() {
+        let root = Builder::new().prefix("mantle-rustc-wrapper-policy-sym-").tempdir().unwrap();
+        let target = root.path().join("real-policy.json");
+        let link = root.path().join("link-policy.json");
+        fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Non-root symlink to a non-/nix/store file MUST fail closed (O_NOFOLLOW preserved).
+        let err = read_policy_file_bounded(&link, MAX_POLICY_BYTES, "wrapper-policy")
+            .expect_err("untrusted policy symlink must be rejected");
+        assert!(err.to_string().contains("open-wrapper-policy"), "unexpected error: {err}");
+
+        // Pure predicate checks for NixOS root-owned /nix/store/ policy symlinks.
+        assert!(is_allowed_nixos_store_policy_target(
+            Path::new("/nix/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json"),
+            0,
+        ));
+        assert!(!is_allowed_nixos_store_policy_target(
+            Path::new("/nix/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json"),
+            1000,
+        ));
+        for rejected in [
+            "/nix/store/",
+            "/nix/store/.",
+            "/nix/store//",
+            "/nix/store/./foo",
+            "/nix/store/abc/../etc/passwd",
+            "/tmp/policy.json",
+            "/etc/shadow",
+        ] {
+            assert!(
+                !is_allowed_nixos_store_policy_target(Path::new(rejected), 0),
+                "policy target {rejected:?} must be rejected",
+            );
+        }
     }
 }

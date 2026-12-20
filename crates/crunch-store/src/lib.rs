@@ -244,6 +244,7 @@ pub use ingest::derive_nix_fixed_nar_store_path;
 pub use ingest::validate_nix_store_name;
 pub use ingest::validate_source_path_no_traversal;
 pub use ingest::verify_fleet_tcb_ca_dir;
+pub use ingest::verify_fleet_tcb_ca_dir_with_expected_manifest_blake3;
 pub use metadata_cache::AdmissionSummary;
 pub use metadata_cache::AdvisoryMetadataCache;
 pub use metadata_cache::DEFAULT_METADATA_TTL_SECS;

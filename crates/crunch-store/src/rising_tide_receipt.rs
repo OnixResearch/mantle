@@ -128,7 +128,14 @@ pub fn build_rising_tide_receipt_for_tcb(
         return Err(Error::Store("refusing to emit Rising-Tide receipt for empty TCB bundle set".to_string()));
     }
     let subject_digest_blake3 = compute_verify_tcb_subject_digest(report);
-    build_verified_receipt(subject_digest_blake3, vec![DEFAULT_STORE_VERIFICATION_NON_CLAIM.to_string()], params)
+    let mut non_claims = vec![DEFAULT_STORE_VERIFICATION_NON_CLAIM.to_string()];
+    for claim in &report.non_claims {
+        let trimmed = claim.trim();
+        if !trimmed.is_empty() && !non_claims.iter().any(|existing| existing == trimmed) {
+            non_claims.push(trimmed.to_string());
+        }
+    }
+    build_verified_receipt(subject_digest_blake3, non_claims, params)
 }
 
 /// Build a canonical `onixos.rising-tide-evidence.v1` receipt from a passing `verify-guest-image`
@@ -562,6 +569,10 @@ mod tests {
             status: "verified".to_string(),
             ca_dir: "/mantle/store/sample-tcb".to_string(),
             manifest_schema: "noble-fleet-tcb-npkg-v3-manifest/v1".to_string(),
+            manifest_blake3: "aa".repeat(32),
+            manifest_root_pinned: true,
+            nld1_cic_replayed: false,
+            lms_signature_verified: false,
             bundle_count: 1,
             total_dual_isa_kernels: 4,
             bundles: vec![VerifiedTcbBundleReport {
@@ -581,6 +592,10 @@ mod tests {
                 dual_isa_kernels: 4,
                 isas: vec!["x86_64".to_string(), "aarch64".to_string()],
             }],
+            non_claims: vec![
+                "Does not replay embedded NLD1 Lean 4.35 CIC proofs through NoStdLeanKernel.".to_string(),
+                "Does not verify SP 800-208 LMS/HSS cryptographic publisher signatures.".to_string(),
+            ],
         }
     }
 
@@ -614,7 +629,11 @@ mod tests {
         assert_eq!(receipt_a.host_arch, std::env::consts::ARCH);
         assert!(!receipt_a.verify_kvm);
         assert!(!receipt_a.live_npkg_exec);
-        assert_eq!(receipt_a.non_claims, vec![DEFAULT_STORE_VERIFICATION_NON_CLAIM.to_string()]);
+        assert_eq!(receipt_a.non_claims, vec![
+            DEFAULT_STORE_VERIFICATION_NON_CLAIM.to_string(),
+            "Does not replay embedded NLD1 Lean 4.35 CIC proofs through NoStdLeanKernel.".to_string(),
+            "Does not verify SP 800-208 LMS/HSS cryptographic publisher signatures.".to_string(),
+        ]);
         assert!(is_canonical_blake3_hex(&receipt_a.subject_digest_blake3));
         assert!(is_canonical_blake3_hex(&receipt_a.executing_bin_blake3));
 

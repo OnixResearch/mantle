@@ -4644,6 +4644,10 @@ pub enum StoreAction {
         #[arg(long = "ca-dir")]
         ca_dir: PathBuf,
 
+        /// Optional out-of-band 64-char lowercase hex BLAKE3 digest pinning `fleet-tcb-pins.json`
+        #[arg(long = "expected-manifest-blake3")]
+        expected_manifest_blake3: Option<String>,
+
         /// Atomically emit a canonical `onixos.rising-tide-evidence.v1` JSON receipt on
         /// verification pass
         #[arg(long = "emit-rising-tide-receipt")]
@@ -19568,6 +19572,8 @@ mod eval_cache_cli_tests {
             "verify-tcb",
             "--ca-dir",
             "/tmp/fleet-tcb",
+            "--expected-manifest-blake3",
+            "1111111111111111111111111111111111111111111111111111111111111111",
             "--emit-rising-tide-receipt",
             "/tmp/tcb-receipt.json",
             "--provenance-class",
@@ -19585,6 +19591,7 @@ mod eval_cache_cli_tests {
                 action:
                     StoreAction::VerifyTcb {
                         ca_dir,
+                        expected_manifest_blake3,
                         emit_rising_tide_receipt,
                         provenance_class,
                         host,
@@ -19592,6 +19599,10 @@ mod eval_cache_cli_tests {
                     },
             } => {
                 assert_eq!(ca_dir, PathBuf::from("/tmp/fleet-tcb"));
+                assert_eq!(
+                    expected_manifest_blake3.as_deref(),
+                    Some("1111111111111111111111111111111111111111111111111111111111111111")
+                );
                 assert_eq!(emit_rising_tide_receipt, Some(PathBuf::from("/tmp/tcb-receipt.json")));
                 assert_eq!(provenance_class.as_deref(), Some("fresh_physical_host"));
                 assert_eq!(host.as_deref(), Some("leviathan"));

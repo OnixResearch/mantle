@@ -192,6 +192,7 @@ pub fn cmd_store(
     }
     if let crate::StoreAction::VerifyTcb {
         ca_dir,
+        expected_manifest_blake3,
         emit_rising_tide_receipt,
         provenance_class,
         host,
@@ -200,6 +201,7 @@ pub fn cmd_store(
     {
         return cmd_store_verify_tcb_sync(
             &ca_dir,
+            expected_manifest_blake3.as_deref(),
             VerifyReceiptEmitRequest {
                 path: emit_rising_tide_receipt.as_deref(),
                 provenance_class: provenance_class.as_deref(),
@@ -628,12 +630,14 @@ async fn cmd_store_mutation_or_transfer(
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
         crate::StoreAction::VerifyTcb {
             ca_dir,
+            expected_manifest_blake3,
             emit_rising_tide_receipt,
             provenance_class,
             host,
             repo_rev,
         } => cmd_store_verify_tcb_sync(
             &ca_dir,
+            expected_manifest_blake3.as_deref(),
             VerifyReceiptEmitRequest {
                 path: emit_rising_tide_receipt.as_deref(),
                 provenance_class: provenance_class.as_deref(),
@@ -5403,10 +5407,11 @@ struct VerifyReceiptEmitRequest<'a> {
 
 fn cmd_store_verify_tcb_sync(
     ca_dir: &Path,
+    expected_manifest_blake3: Option<&str>,
     receipt_req: VerifyReceiptEmitRequest<'_>,
     is_json_output: bool,
 ) -> Result<(), RunError> {
-    let report = crunch_store::verify_fleet_tcb_ca_dir(ca_dir)
+    let report = crunch_store::verify_fleet_tcb_ca_dir_with_expected_manifest_blake3(ca_dir, expected_manifest_blake3)
         .map_err(|error| RunError::Build(format!("store verify-tcb failed: {error}")))?;
 
     if let Some(receipt_path) = receipt_req.path {
