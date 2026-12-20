@@ -225,32 +225,65 @@ fn resolve_store_disk_path(
     store_root: Option<&Path>,
     canonical_root: Option<&Path>,
 ) -> Result<PathBuf, Error> {
-    let Some((_prefix, rel)) = strip_allowed_store_prefix(logical_path) else {
+    let Some((prefix, rel)) = strip_allowed_store_prefix(logical_path) else {
         return Err(Error::Store(format!(
             "guest-image {role} path '{logical_path}' does not have an allowed store prefix"
         )));
     };
-    let disk_path = match store_root {
-        Some(root) => root.join(rel),
-        None => PathBuf::from(logical_path),
+    let (base_dir, canon_base) = match (store_root, canonical_root) {
+        (Some(root), Some(canon_root)) => (root.to_path_buf(), canon_root.to_path_buf()),
+        (Some(root), None) => {
+            let canon = fs::canonicalize(root).map_err(|error| {
+                Error::Store(format!("canonicalizing guest-image store root '{}': {error}", root.display()))
+            })?;
+            (root.to_path_buf(), canon)
+        }
+        (None, _) => {
+            let prefix_dir = Path::new(prefix.trim_end_matches('/'));
+            let canon = fs::canonicalize(prefix_dir).map_err(|error| {
+                Error::Store(format!(
+                    "canonicalizing host store prefix '{}' for guest-image {role} '{logical_path}': {error}",
+                    prefix_dir.display()
+                ))
+            })?;
+            (prefix_dir.to_path_buf(), canon)
+        }
     };
-    validate_source_path_no_traversal(&disk_path)?;
-    if let Some(canon_root) = canonical_root {
-        let canon_target = fs::canonicalize(&disk_path).map_err(|error| {
+
+    // Walk every component along `rel` and fail closed on any symlink (intermediate directory or
+    // leaf) before canonicalizing or opening the target.
+    let mut walked = base_dir;
+    for segment in rel.split('/') {
+        walked.push(segment);
+        let seg_meta = fs::symlink_metadata(&walked).map_err(|error| {
             Error::Store(format!(
-                "canonicalizing guest-image {role} '{logical_path}' under store root '{}': {error}",
-                canon_root.display()
+                "inspecting guest-image {role} component '{}' for '{logical_path}': {error}",
+                walked.display()
             ))
         })?;
-        if !canon_target.starts_with(canon_root) {
+        if seg_meta.file_type().is_symlink() {
             return Err(Error::Store(format!(
-                "guest-image {role} '{logical_path}' resolved to '{}' outside store root '{}'",
-                canon_target.display(),
-                canon_root.display()
+                "guest-image {role} path '{logical_path}' traverses forbidden symlink component '{}'",
+                walked.display()
             )));
         }
     }
-    Ok(disk_path)
+
+    validate_source_path_no_traversal(&walked)?;
+    let canon_target = fs::canonicalize(&walked).map_err(|error| {
+        Error::Store(format!(
+            "canonicalizing guest-image {role} '{logical_path}' under store root '{}': {error}",
+            canon_base.display()
+        ))
+    })?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(Error::Store(format!(
+            "guest-image {role} '{logical_path}' resolved to '{}' outside store root '{}'",
+            canon_target.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(walked)
 }
 
 fn hash_regular_file_blake3_bounded(
@@ -543,6 +576,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // 1. Leaf symlink pointing outside store root must fail closed.
             let outside = temp.path().join("outside-initrd");
             let initrd_disk = mock_store.join("0000000000000000000000000000000b-initrd/initrd.zst");
             let orig = fs::read(&initrd_disk).expect("read initrd");
@@ -553,9 +587,39 @@ mod tests {
             let err = verify_guest_image_manifest(&manifest_path, Some(&mock_store))
                 .expect_err("symlinked component must fail closed");
             assert!(
-                format!("{err}").contains("outside store root") || format!("{err}").contains("regular non-symlink"),
+                format!("{err}").contains("traverses forbidden symlink component")
+                    || format!("{err}").contains("outside store root"),
                 "unexpected err: {err}"
             );
+
+            // Restore leaf file, then replace intermediate `bin/` directory with a symlink
+            // escaping outside the store root.
+            fs::remove_file(&initrd_disk).expect("remove initrd symlink");
+            fs::write(&initrd_disk, &orig).expect("restore initrd");
+
+            let guest_bin_dir = mock_store.join("0000000000000000000000000000000c-molten-guest-node/bin");
+            let guest_bin_file = guest_bin_dir.join("molten-guest-node");
+            let orig_guest = fs::read(&guest_bin_file).expect("read guest_bin");
+            let outside_bin_dir = temp.path().join("outside-bin-dir");
+            fs::create_dir_all(&outside_bin_dir).expect("mkdir outside bin dir");
+            fs::write(outside_bin_dir.join("molten-guest-node"), &orig_guest).expect("write outside guest_bin");
+            fs::remove_dir_all(&guest_bin_dir).expect("remove original bin dir");
+            std::os::unix::fs::symlink(&outside_bin_dir, &guest_bin_dir).expect("symlink intermediate dir");
+
+            let err = verify_guest_image_manifest(&manifest_path, Some(&mock_store))
+                .expect_err("intermediate directory symlink escaping store root must fail closed");
+            assert!(format!("{err}").contains("traverses forbidden symlink component"), "unexpected err: {err}");
+
+            // Also verify an intermediate directory symlink staying INSIDE store root is rejected.
+            fs::remove_file(&guest_bin_dir).expect("remove outside dir symlink");
+            let inside_alt_dir = mock_store.join("0000000000000000000000000000000c-molten-guest-node/alt-bin");
+            fs::create_dir_all(&inside_alt_dir).expect("mkdir inside alt dir");
+            fs::write(inside_alt_dir.join("molten-guest-node"), &orig_guest).expect("write inside alt guest_bin");
+            std::os::unix::fs::symlink(&inside_alt_dir, &guest_bin_dir).expect("symlink inside intermediate dir");
+
+            let err = verify_guest_image_manifest(&manifest_path, Some(&mock_store))
+                .expect_err("intermediate directory symlink inside store root must fail closed");
+            assert!(format!("{err}").contains("traverses forbidden symlink component"), "unexpected err: {err}");
         }
     }
 }

@@ -101,8 +101,8 @@ pub struct MantleGuestImageManifest {
     /// `fleet_seal_gate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_tcb_ca_dir: Option<String>,
-    /// Canonical BLAKE3 digest binding all component digests, `profile`, `target_arch`, and
-    /// `nix_free`.
+    /// Canonical BLAKE3 digest binding all component digests, `profile`, `target_arch`, `nix_free`,
+    /// and optional `fleet_tcb_ca_dir`.
     pub closure_digest_blake3: String,
     /// Explicit non-empty list of scope boundaries / non-claims (Rising Tide Mandate).
     pub non_claims: Vec<String>,
@@ -227,14 +227,14 @@ impl fmt::Display for GuestImageManifestError {
 impl core::error::Error for GuestImageManifestError {}
 
 /// Strip an allowed logical store prefix (`/nix/store/` or `/mantle/store/`) from `path`,
-/// returning `(prefix, non_empty_remainder)`.
+/// returning `(prefix, non_empty_remainder)` iff every `/`-separated segment in the remainder is
+/// non-empty and neither `.` nor `..`.
 #[must_use]
 pub fn strip_allowed_store_prefix(path: &str) -> Option<(&'static str, &str)> {
     for prefix in ALLOWED_GUEST_IMAGE_STORE_PREFIXES {
         if let Some(rest) = path.strip_prefix(prefix)
             && !rest.is_empty()
-            && !rest.starts_with('/')
-            && rest != "."
+            && rest.split('/').all(|segment| !segment.is_empty() && segment != "." && segment != "..")
         {
             return Some((prefix, rest));
         }
@@ -243,8 +243,8 @@ pub fn strip_allowed_store_prefix(path: &str) -> Option<(&'static str, &str)> {
 }
 
 /// Compute the canonical 32-byte BLAKE3 closure digest binding `schema`, `profile`, `target_arch`,
-/// `nix_free`, `kernel_blake3`, `initrd_blake3`, `guest_bin_blake3`, and optional
-/// `rescue_bin_blake3`.
+/// `nix_free`, `kernel_blake3`, `initrd_blake3`, `guest_bin_blake3`, optional `rescue_bin_blake3`,
+/// and optional `fleet_tcb_ca_dir`.
 #[must_use]
 pub fn compute_guest_image_closure_digest_bytes(
     manifest: &MantleGuestImageManifest,
@@ -263,6 +263,15 @@ pub fn compute_guest_image_closure_digest_bytes(
         Some(rescue_blake3) => {
             hasher.update(&[1u8]);
             update_len_prefixed_str(&mut hasher, rescue_blake3);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    match manifest.fleet_tcb_ca_dir.as_deref() {
+        Some(ca_dir) => {
+            hasher.update(&[1u8]);
+            update_len_prefixed_str(&mut hasher, ca_dir);
         }
         None => {
             hasher.update(&[0u8]);
@@ -608,6 +617,12 @@ mod tests {
             "/mantle/store/",
             "mantle/store/a",
             "/nix/store//a",
+            "/mantle/store/.",
+            "/mantle/store/./a",
+            "/mantle/store/a/./b",
+            "/mantle/store/a/.",
+            "/nix/store/a//b",
+            "/mantle/store/a/",
         ] {
             let mut m = valid_manifest();
             m.kernel_path = bad_prefix.to_string();
@@ -692,6 +707,22 @@ mod tests {
         drifted.guest_bin_blake3 = digest_for(b"tampered-guest-bin");
         assert!(matches!(
             validate_mantle_guest_image_manifest(&drifted),
+            Err(GuestImageManifestError::ClosureDigestMismatch { .. })
+        ));
+
+        // Stripping or retargeting `fleet_tcb_ca_dir` invalidates `closure_digest_blake3` fail-closed.
+        let mut stripped_tcb = valid_manifest();
+        stripped_tcb.fleet_tcb_ca_dir = None;
+        assert!(matches!(
+            validate_mantle_guest_image_manifest(&stripped_tcb),
+            Err(GuestImageManifestError::ClosureDigestMismatch { .. })
+        ));
+
+        let mut retargeted_tcb = valid_manifest();
+        retargeted_tcb.fleet_tcb_ca_dir =
+            Some("/mantle/store/0000000000000000000000000000000f-other-fleet-tcb".to_string());
+        assert!(matches!(
+            validate_mantle_guest_image_manifest(&retargeted_tcb),
             Err(GuestImageManifestError::ClosureDigestMismatch { .. })
         ));
     }
