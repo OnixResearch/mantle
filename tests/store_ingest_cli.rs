@@ -806,7 +806,14 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
         .arg(&mock_store)
         .arg("--emit-rising-tide-receipt")
         .arg(&guest_receipt_path)
-        .args(["--provenance-class", "fresh_physical_host", "--host", "leviathan-01"])
+        .args([
+            "--provenance-class",
+            "fresh_physical_host",
+            "--host",
+            "leviathan-01",
+            "--repo-rev",
+            "a5acc317f",
+        ])
         .output()
         .expect("run verify-guest-image with receipt");
     assert!(
@@ -818,11 +825,20 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
         .expect("valid receipt JSON");
     assert_eq!(guest_receipt["schema"], "onixos.rising-tide-evidence.v1");
     assert_eq!(guest_receipt["repo"], "Mantle");
+    assert_eq!(guest_receipt["repo_rev"], "a5acc317f");
     assert_eq!(guest_receipt["provenance_class"], "fresh_physical_host");
     assert_eq!(guest_receipt["status"], "verified");
     assert_eq!(guest_receipt["subject_digest_blake3"], manifest.closure_digest_blake3);
+    assert!(
+        guest_receipt["executing_bin_blake3"]
+            .as_str()
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    );
     assert_eq!(guest_receipt["host"], "leviathan-01");
     assert_eq!(guest_receipt["arch"], std::env::consts::ARCH);
+    assert_eq!(guest_receipt["host_arch"], std::env::consts::ARCH);
+    assert_eq!(guest_receipt["verify_kvm"], false);
+    assert_eq!(guest_receipt["live_npkg_exec"], false);
     let non_claims = guest_receipt["non_claims"].as_array().expect("non_claims array");
     assert!(!non_claims.is_empty());
     assert!(
@@ -831,8 +847,8 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
             .any(|v| v == "store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum")
     );
 
-    // 2. `verify-tcb --emit-rising-tide-receipt` writes canonical receipt on PASS (default provenance &
-    //    host).
+    // 2. `verify-tcb --emit-rising-tide-receipt` writes canonical receipt on PASS (default provenance,
+    //    host, and repo_rev).
     let tcb_receipt_path = temp.path().join("receipts/tcb-evidence.json");
     let tcb_out = mantle_cmd_hermetic_path()
         .args(["store", "verify-tcb", "--ca-dir"])
@@ -850,15 +866,44 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
         .expect("valid tcb receipt JSON");
     assert_eq!(tcb_receipt["schema"], "onixos.rising-tide-evidence.v1");
     assert_eq!(tcb_receipt["repo"], "Mantle");
+    assert!(tcb_receipt["repo_rev"].as_str().is_some_and(|rev| !rev.is_empty()));
     assert_eq!(tcb_receipt["provenance_class"], "fresh_physical_host");
     assert_eq!(tcb_receipt["status"], "verified");
     assert!(tcb_receipt["subject_digest_blake3"].as_str().is_some_and(|hex| hex.len() == 64));
+    assert!(tcb_receipt["executing_bin_blake3"].as_str().is_some_and(|hex| hex.len() == 64));
     assert!(tcb_receipt["host"].as_str().is_some_and(|host| !host.is_empty()));
     assert_eq!(tcb_receipt["arch"], std::env::consts::ARCH);
+    assert_eq!(tcb_receipt["host_arch"], std::env::consts::ARCH);
+    assert_eq!(tcb_receipt["verify_kvm"], false);
+    assert_eq!(tcb_receipt["live_npkg_exec"], false);
     assert_eq!(
         tcb_receipt["non_claims"],
         serde_json::json!(["store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum"])
     );
+
+    // 2b. Disallowed provenance classes (e.g. deterministic_chaoscontrol_vm, cross_host_live)
+    //     fail closed without writing a receipt.
+    for rejected_class in ["deterministic_chaoscontrol_vm", "cross_host_live", "synthetic_fake"] {
+        let disallowed_path = temp.path().join(format!("receipts/rejected-{rejected_class}.json"));
+        let disallowed_out = mantle_cmd_hermetic_path()
+            .args(["store", "verify-guest-image", "--manifest"])
+            .arg(&manifest_path)
+            .arg("--store-root")
+            .arg(&mock_store)
+            .arg("--emit-rising-tide-receipt")
+            .arg(&disallowed_path)
+            .args(["--provenance-class", rejected_class])
+            .output()
+            .expect("run verify-guest-image with disallowed provenance class");
+        assert!(
+            !disallowed_out.status.success(),
+            "disallowed provenance_class '{rejected_class}' must exit non-zero"
+        );
+        assert!(
+            !disallowed_path.exists(),
+            "receipt must NOT be written for disallowed provenance_class '{rejected_class}'"
+        );
+    }
 
     // 3. On verification failure (1-byte tamper), NEITHER command writes a receipt file!
     let kernel_disk = mock_store.join(kernel_rel);

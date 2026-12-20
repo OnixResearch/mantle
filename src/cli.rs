@@ -4563,6 +4563,11 @@ pub enum StoreAction {
         /// local hostname)
         #[arg(long = "host")]
         host: Option<String>,
+
+        /// Optional `repo_rev` value recorded in the emitted Rising-Tide receipt (defaults to the
+        /// embedded Mantle build revision or package version)
+        #[arg(long = "repo-rev")]
+        repo_rev: Option<String>,
     },
     /// Verify a zero-Nix ChaosControl Mantle guest-image manifest
     /// (`chaoscontrol.mantle-guest-image.v1`), live-hash every pinned guest artifact on disk, and
@@ -4591,6 +4596,11 @@ pub enum StoreAction {
         /// local hostname)
         #[arg(long = "host")]
         host: Option<String>,
+
+        /// Optional `repo_rev` value recorded in the emitted Rising-Tide receipt (defaults to the
+        /// embedded Mantle build revision or package version)
+        #[arg(long = "repo-rev")]
+        repo_rev: Option<String>,
     },
     /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
     PublishUserStore {
@@ -19638,6 +19648,8 @@ mod eval_cache_cli_tests {
             "fresh_physical_host",
             "--host",
             "leviathan",
+            "--repo-rev",
+            "a5acc317f",
             "--json",
         ])
         .expect("store verify-tcb must parse");
@@ -19650,12 +19662,14 @@ mod eval_cache_cli_tests {
                         emit_rising_tide_receipt,
                         provenance_class,
                         host,
+                        repo_rev,
                     },
             } => {
                 assert_eq!(ca_dir, PathBuf::from("/tmp/fleet-tcb"));
                 assert_eq!(emit_rising_tide_receipt, Some(PathBuf::from("/tmp/tcb-receipt.json")));
                 assert_eq!(provenance_class.as_deref(), Some("fresh_physical_host"));
                 assert_eq!(host.as_deref(), Some("leviathan"));
+                assert_eq!(repo_rev.as_deref(), Some("a5acc317f"));
             }
             other => panic!("expected StoreAction::VerifyTcb, got {other:?}"),
         }
@@ -19681,6 +19695,7 @@ mod eval_cache_cli_tests {
                         emit_rising_tide_receipt,
                         provenance_class,
                         host,
+                        repo_rev,
                     },
             } => {
                 assert_eq!(manifest, PathBuf::from("/tmp/guest-manifest.json"));
@@ -19688,6 +19703,7 @@ mod eval_cache_cli_tests {
                 assert_eq!(emit_rising_tide_receipt, Some(PathBuf::from("/tmp/guest-receipt.json")));
                 assert!(provenance_class.is_none());
                 assert!(host.is_none());
+                assert!(repo_rev.is_none());
             }
             other => panic!("expected StoreAction::VerifyGuestImage, got {other:?}"),
         }

@@ -314,6 +314,7 @@ mod tests {
                 emit_rising_tide_receipt: Some(PathBuf::from("/tmp/tcb-receipt.json")),
                 provenance_class: Some(String::from("fresh_physical_host")),
                 host: Some(String::from("leviathan")),
+                repo_rev: Some(String::from("a5acc317f")),
             },
             StoreAction::VerifyGuestImage {
                 manifest: PathBuf::from("/tmp/guest.json"),
@@ -321,6 +322,7 @@ mod tests {
                 emit_rising_tide_receipt: Some(PathBuf::from("/tmp/guest-receipt.json")),
                 provenance_class: None,
                 host: None,
+                repo_rev: None,
             },
         ] {
             assert_eq!(admit_store_action(&action), StoreCommandAdmission::NotAdministered);

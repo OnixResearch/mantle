@@ -395,6 +395,7 @@ pub use retention::StoreRetentionRuntimePolicy;
 pub use retention::core_retention_policy;
 pub use retention::store_retention_policy_blake3;
 pub use retention::store_retention_runtime_policy;
+pub use rising_tide_receipt::ALLOWED_STORE_PROVENANCE_CLASSES;
 pub use rising_tide_receipt::DEFAULT_RISING_TIDE_PROVENANCE_CLASS;
 pub use rising_tide_receipt::DEFAULT_STORE_VERIFICATION_NON_CLAIM;
 pub use rising_tide_receipt::RISING_TIDE_EVIDENCE_SCHEMA_V1;

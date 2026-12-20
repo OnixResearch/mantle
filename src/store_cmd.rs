@@ -195,6 +195,7 @@ pub fn cmd_store(
         emit_rising_tide_receipt,
         provenance_class,
         host,
+        repo_rev,
     } = action
     {
         return cmd_store_verify_tcb_sync(
@@ -203,6 +204,7 @@ pub fn cmd_store(
                 path: emit_rising_tide_receipt.as_deref(),
                 provenance_class: provenance_class.as_deref(),
                 host: host.as_deref(),
+                repo_rev: repo_rev.as_deref(),
             },
             is_json_output,
         );
@@ -213,6 +215,7 @@ pub fn cmd_store(
         emit_rising_tide_receipt,
         provenance_class,
         host,
+        repo_rev,
     } = action
     {
         let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), output_dir);
@@ -223,6 +226,7 @@ pub fn cmd_store(
                 path: emit_rising_tide_receipt.as_deref(),
                 provenance_class: provenance_class.as_deref(),
                 host: host.as_deref(),
+                repo_rev: repo_rev.as_deref(),
             },
             is_json_output,
         );
@@ -617,12 +621,14 @@ async fn cmd_store_mutation_or_transfer(
             emit_rising_tide_receipt,
             provenance_class,
             host,
+            repo_rev,
         } => cmd_store_verify_tcb_sync(
             &ca_dir,
             VerifyReceiptEmitRequest {
                 path: emit_rising_tide_receipt.as_deref(),
                 provenance_class: provenance_class.as_deref(),
                 host: host.as_deref(),
+                repo_rev: repo_rev.as_deref(),
             },
             context.is_json_output,
         ),
@@ -632,6 +638,7 @@ async fn cmd_store_mutation_or_transfer(
             emit_rising_tide_receipt,
             provenance_class,
             host,
+            repo_rev,
         } => {
             let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), context.output_dir);
             cmd_store_verify_guest_image_sync(
@@ -641,6 +648,7 @@ async fn cmd_store_mutation_or_transfer(
                     path: emit_rising_tide_receipt.as_deref(),
                     provenance_class: provenance_class.as_deref(),
                     host: host.as_deref(),
+                    repo_rev: repo_rev.as_deref(),
                 },
                 context.is_json_output,
             )
@@ -5091,6 +5099,7 @@ struct VerifyReceiptEmitRequest<'a> {
     path: Option<&'a Path>,
     provenance_class: Option<&'a str>,
     host: Option<&'a str>,
+    repo_rev: Option<&'a str>,
 }
 
 fn cmd_store_verify_tcb_sync(
@@ -5102,13 +5111,11 @@ fn cmd_store_verify_tcb_sync(
         .map_err(|error| RunError::Build(format!("store verify-tcb failed: {error}")))?;
 
     if let Some(receipt_path) = receipt_req.path {
-        let receipt = crunch_store::build_rising_tide_receipt_for_tcb(
-            &report,
-            &crunch_store::RisingTideReceiptParams {
-                provenance_class: receipt_req.provenance_class,
-                host: receipt_req.host,
-            },
-        )
+        let receipt = crunch_store::build_rising_tide_receipt_for_tcb(&report, &crunch_store::RisingTideReceiptParams {
+            provenance_class: receipt_req.provenance_class,
+            host: receipt_req.host,
+            repo_rev: receipt_req.repo_rev,
+        })
         .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-tcb: {error}")))?;
         crunch_store::write_rising_tide_receipt_atomic(receipt_path, &receipt)
             .map_err(|error| RunError::Build(format!("writing Rising-Tide receipt for verify-tcb: {error}")))?;
@@ -5163,6 +5170,7 @@ fn cmd_store_verify_guest_image_sync(
             &crunch_store::RisingTideReceiptParams {
                 provenance_class: receipt_req.provenance_class,
                 host: receipt_req.host,
+                repo_rev: receipt_req.repo_rev,
             },
         )
         .map_err(|error| RunError::Build(format!("building Rising-Tide receipt for verify-guest-image: {error}")))?;

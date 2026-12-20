@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -25,14 +26,25 @@ pub const RISING_TIDE_EVIDENCE_SCHEMA_V1: &str = "onixos.rising-tide-evidence.v1
 pub const RISING_TIDE_REPO_MANTLE: &str = "Mantle";
 /// Default provenance class recorded when `--provenance-class` is omitted.
 pub const DEFAULT_RISING_TIDE_PROVENANCE_CLASS: &str = "fresh_physical_host";
+/// Closed allowlist of honest single-host provenance classes permitted for local store
+/// verification receipts. Higher-claim classes such as `deterministic_chaoscontrol_vm` and
+/// `cross_host_live` are explicitly rejected fail-closed.
+pub const ALLOWED_STORE_PROVENANCE_CLASSES: [&str; 4] = [
+    "fresh_physical_host",
+    "hermetic_local_vm",
+    "loopback_unit",
+    "cassette_replay",
+];
 /// Mandatory baseline non-claim attached to every store verification receipt.
 pub const DEFAULT_STORE_VERIFICATION_NON_CLAIM: &str =
     "store-verification-receipt-does-not-prove-chaoscontrol-vm-or-cross-host-quorum";
 
 const FLEET_TCB_CLOSURE_DIGEST_DOMAIN: &str = "onixos.rising-tide.fleet-tcb-closure.v1";
-const MAX_PROVENANCE_CLASS_BYTES: usize = 128;
+const MAX_REPO_REV_BYTES: usize = 128;
 const MAX_HOST_BYTES: usize = 255;
 const MAX_HOSTNAME_FILE_BYTES: u64 = 1_024;
+const MAX_EXECUTING_BIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const EXECUTING_BIN_HASH_BUFFER_BYTES: usize = 65_536;
 const VERIFIED_STATUS: &str = "verified";
 
 /// Optional operator overrides for Rising-Tide receipt metadata.
@@ -40,18 +52,25 @@ const VERIFIED_STATUS: &str = "verified";
 pub struct RisingTideReceiptParams<'a> {
     pub provenance_class: Option<&'a str>,
     pub host: Option<&'a str>,
+    pub repo_rev: Option<&'a str>,
 }
 
-/// Canonical `onixos.rising-tide-evidence.v1` verification receipt.
+/// Canonical `onixos.rising-tide-evidence.v1` verification receipt compatible with
+/// `onix conformance --fleet-capability-report --receipts-dir`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RisingTideEvidenceReceipt {
     pub schema: String,
     pub repo: String,
+    pub repo_rev: String,
     pub provenance_class: String,
     pub status: String,
     pub subject_digest_blake3: String,
+    pub executing_bin_blake3: String,
     pub host: String,
     pub arch: String,
+    pub host_arch: String,
+    pub verify_kvm: bool,
+    pub live_npkg_exec: bool,
     pub non_claims: Vec<String>,
 }
 
@@ -135,33 +154,24 @@ pub fn build_rising_tide_receipt_for_guest_image(
 }
 
 /// Atomically publish a canonical `onixos.rising-tide-evidence.v1` JSON receipt using a
-/// same-directory temporary file, `sync_all`, and atomic rename (`persist`).
+/// same-directory temporary file, `sync_all`, and atomic rename (`persist`), rejecting any
+/// symlinked ancestor directory or non-regular target file fail-closed.
 pub fn write_rising_tide_receipt_atomic(path: &Path, receipt: &RisingTideEvidenceReceipt) -> Result<(), Error> {
     validate_source_path_no_traversal(path)?;
     validate_receipt_invariants(receipt)?;
-
-    if let Ok(existing_meta) = fs::symlink_metadata(path) {
-        if existing_meta.file_type().is_symlink() {
-            return Err(Error::Store(format!(
-                "refusing to write Rising-Tide receipt through symlink '{}'",
-                path.display()
-            )));
-        }
-        if existing_meta.file_type().is_dir() {
-            return Err(Error::Store(format!(
-                "refusing to write Rising-Tide receipt onto directory '{}'",
-                path.display()
-            )));
-        }
-    }
 
     let parent_dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
+    verify_parent_ancestors_no_symlinks(parent_dir)?;
+    verify_receipt_target_slot(path)?;
+
     fs::create_dir_all(parent_dir).map_err(|error| {
         Error::Store(format!("creating parent directory '{}' for Rising-Tide receipt: {error}", parent_dir.display()))
     })?;
+    verify_parent_ancestors_no_symlinks(parent_dir)?;
+    verify_existing_parent_dir(parent_dir)?;
 
     let mut json_bytes = serde_json::to_vec_pretty(receipt)
         .map_err(|error| Error::Store(format!("serializing Rising-Tide receipt JSON: {error}")))?;
@@ -186,6 +196,9 @@ pub fn write_rising_tide_receipt_atomic(path: &Path, receipt: &RisingTideEvidenc
     temp.as_file().sync_all().map_err(|error| {
         Error::Store(format!("syncing staging Rising-Tide receipt for '{}': {error}", path.display()))
     })?;
+
+    verify_parent_ancestors_no_symlinks(parent_dir)?;
+    verify_receipt_target_slot(path)?;
     temp.persist(path).map_err(|error| {
         Error::Store(format!("atomically renaming Rising-Tide receipt to '{}': {}", path.display(), error.error))
     })?;
@@ -199,16 +212,24 @@ fn build_verified_receipt(
     non_claims: Vec<String>,
     params: &RisingTideReceiptParams<'_>,
 ) -> Result<RisingTideEvidenceReceipt, Error> {
+    let repo_rev = resolve_repo_rev(params.repo_rev)?;
     let provenance_class = resolve_provenance_class(params.provenance_class)?;
     let host = resolve_host(params.host)?;
+    let executing_bin_blake3 = hash_current_executable_blake3()?;
+    let arch = std::env::consts::ARCH.to_string();
     let receipt = RisingTideEvidenceReceipt {
         schema: RISING_TIDE_EVIDENCE_SCHEMA_V1.to_string(),
         repo: RISING_TIDE_REPO_MANTLE.to_string(),
+        repo_rev,
         provenance_class,
         status: VERIFIED_STATUS.to_string(),
         subject_digest_blake3,
+        executing_bin_blake3,
         host,
-        arch: std::env::consts::ARCH.to_string(),
+        arch: arch.clone(),
+        host_arch: arch,
+        verify_kvm: false,
+        live_npkg_exec: false,
         non_claims,
     };
     validate_receipt_invariants(&receipt)?;
@@ -228,6 +249,7 @@ fn validate_receipt_invariants(receipt: &RisingTideEvidenceReceipt) -> Result<()
             receipt.repo
         )));
     }
+    validate_repo_rev(&receipt.repo_rev)?;
     if receipt.status != VERIFIED_STATUS {
         return Err(Error::Store(format!(
             "refusing to publish Rising-Tide receipt with non-verified status '{}'",
@@ -240,15 +262,135 @@ fn validate_receipt_invariants(receipt: &RisingTideEvidenceReceipt) -> Result<()
             receipt.subject_digest_blake3
         )));
     }
+    if !is_canonical_blake3_hex(&receipt.executing_bin_blake3) {
+        return Err(Error::Store(format!(
+            "Rising-Tide receipt executing_bin_blake3 '{}' must be canonical 64-char lowercase hex",
+            receipt.executing_bin_blake3
+        )));
+    }
     validate_provenance_class(&receipt.provenance_class)?;
     validate_host(&receipt.host)?;
-    if receipt.arch.trim().is_empty() {
-        return Err(Error::Store("Rising-Tide receipt arch must be non-empty".to_string()));
+    if receipt.arch.trim().is_empty() || receipt.host_arch != receipt.arch {
+        return Err(Error::Store(format!(
+            "Rising-Tide receipt arch '{}' and host_arch '{}' must be non-empty and identical",
+            receipt.arch, receipt.host_arch
+        )));
+    }
+    if receipt.verify_kvm {
+        return Err(Error::Store("Rising-Tide store verification receipt must record verify_kvm=false".to_string()));
+    }
+    if receipt.live_npkg_exec {
+        return Err(Error::Store(
+            "Rising-Tide store verification receipt must record live_npkg_exec=false".to_string(),
+        ));
     }
     if receipt.non_claims.is_empty() || receipt.non_claims.iter().any(|claim| claim.trim().is_empty()) {
         return Err(Error::Store("Rising-Tide receipt non_claims must be non-empty".to_string()));
     }
     Ok(())
+}
+
+fn verify_parent_ancestors_no_symlinks(parent_dir: &Path) -> Result<(), Error> {
+    let mut prefix = PathBuf::new();
+    for component in parent_dir.components() {
+        prefix.push(component.as_os_str());
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::Store(format!(
+                        "refusing to write Rising-Tide receipt through symlinked parent directory '{}'",
+                        prefix.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(Error::Store(format!(
+                        "Rising-Tide receipt parent path component '{}' is not a directory",
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(error) => {
+                return Err(Error::Store(format!(
+                    "inspecting Rising-Tide receipt parent directory component '{}': {error}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_existing_parent_dir(parent_dir: &Path) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(parent_dir).map_err(|error| {
+        Error::Store(format!("inspecting Rising-Tide receipt parent directory '{}': {error}", parent_dir.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::Store(format!(
+            "refusing to write Rising-Tide receipt into symlinked parent directory '{}'",
+            parent_dir.display()
+        )));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(Error::Store(format!(
+            "Rising-Tide receipt parent '{}' must be a real directory",
+            parent_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_receipt_target_slot(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::Store(format!(
+                    "refusing to write Rising-Tide receipt through symlink '{}'",
+                    path.display()
+                )));
+            }
+            if meta.file_type().is_dir() {
+                return Err(Error::Store(format!(
+                    "refusing to write Rising-Tide receipt onto directory '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(Error::Store(format!(
+                    "refusing to write Rising-Tide receipt onto non-regular file '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Store(format!("inspecting Rising-Tide receipt target '{}': {error}", path.display()))),
+    }
+}
+
+fn resolve_repo_rev(explicit: Option<&str>) -> Result<String, Error> {
+    match explicit {
+        Some(raw) => validate_repo_rev(raw),
+        None => {
+            let compiled = option_env!("MANTLE_GIT_REV").unwrap_or(env!("CARGO_PKG_VERSION"));
+            validate_repo_rev(compiled)
+        }
+    }
+}
+
+fn validate_repo_rev(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_REPO_REV_BYTES {
+        return Err(Error::Store(format!("Rising-Tide repo_rev must be 1..={MAX_REPO_REV_BYTES} bytes")));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Store(format!(
+            "Rising-Tide repo_rev '{trimmed}' contains whitespace or non-ASCII characters"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn resolve_provenance_class(explicit: Option<&str>) -> Result<String, Error> {
@@ -260,15 +402,76 @@ fn resolve_provenance_class(explicit: Option<&str>) -> Result<String, Error> {
 
 fn validate_provenance_class(raw: &str) -> Result<String, Error> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_PROVENANCE_CLASS_BYTES {
+    if !ALLOWED_STORE_PROVENANCE_CLASSES.contains(&trimmed) {
         return Err(Error::Store(format!(
-            "Rising-Tide provenance_class must be 1..={MAX_PROVENANCE_CLASS_BYTES} bytes"
+            "Rising-Tide provenance_class '{trimmed}' is not permitted for local store verification (allowed: {})",
+            ALLOWED_STORE_PROVENANCE_CLASSES.join(", ")
         )));
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
-        return Err(Error::Store(format!("Rising-Tide provenance_class '{trimmed}' contains invalid characters")));
-    }
     Ok(trimmed.to_string())
+}
+
+fn hash_current_executable_blake3() -> Result<String, Error> {
+    let exe_path = std::env::current_exe()
+        .map_err(|error| Error::Store(format!("resolving executing binary path for Rising-Tide receipt: {error}")))?;
+    let canonical_exe = fs::canonicalize(&exe_path).map_err(|error| {
+        Error::Store(format!(
+            "canonicalizing executing binary '{}' for Rising-Tide receipt: {error}",
+            exe_path.display()
+        ))
+    })?;
+    let meta = fs::symlink_metadata(&canonical_exe).map_err(|error| {
+        Error::Store(format!(
+            "inspecting executing binary '{}' for Rising-Tide receipt: {error}",
+            canonical_exe.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(Error::Store(format!(
+            "executing binary '{}' is not a regular non-symlink file",
+            canonical_exe.display()
+        )));
+    }
+    if meta.len() > MAX_EXECUTING_BIN_BYTES {
+        return Err(Error::Store(format!(
+            "executing binary '{}' size {} exceeds bound {MAX_EXECUTING_BIN_BYTES} bytes",
+            canonical_exe.display(),
+            meta.len()
+        )));
+    }
+    let mut file = fs::File::open(&canonical_exe).map_err(|error| {
+        Error::Store(format!("opening executing binary '{}' for Rising-Tide receipt: {error}", canonical_exe.display()))
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; EXECUTING_BIN_HASH_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let read_len = file.read(&mut buf).map_err(|error| {
+            Error::Store(format!(
+                "reading executing binary '{}' for Rising-Tide receipt: {error}",
+                canonical_exe.display()
+            ))
+        })?;
+        if read_len == 0 {
+            break;
+        }
+        let chunk_len =
+            u64::try_from(read_len).map_err(|_| Error::Store("executing binary read chunk exceeds u64".to_string()))?;
+        total_bytes = total_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| Error::Store("executing binary byte counter overflowed u64".to_string()))?;
+        if total_bytes > MAX_EXECUTING_BIN_BYTES {
+            return Err(Error::Store(format!(
+                "executing binary '{}' grew past bound {MAX_EXECUTING_BIN_BYTES} bytes while hashing",
+                canonical_exe.display()
+            )));
+        }
+        hasher.update(&buf[..read_len]);
+    }
+    if total_bytes == 0 {
+        return Err(Error::Store(format!("executing binary '{}' is empty (0 bytes)", canonical_exe.display())));
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn resolve_host(explicit: Option<&str>) -> Result<String, Error> {
@@ -382,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn tcb_receipt_builds_deterministically_and_writes_atomically() {
+    fn tcb_receipt_builds_deterministically_with_onixos_fields_and_writes_atomically() {
         let report_a = sample_tcb_report();
         let mut report_b = sample_tcb_report();
         report_b.ca_dir = "/tmp/other-location".to_string();
@@ -390,23 +593,40 @@ mod tests {
         let receipt_a = build_rising_tide_receipt_for_tcb(&report_a, &RisingTideReceiptParams {
             provenance_class: None,
             host: Some("britton-desktop"),
+            repo_rev: Some("a5acc317f"),
         })
         .expect("build receipt a");
         let receipt_b = build_rising_tide_receipt_for_tcb(&report_b, &RisingTideReceiptParams {
             provenance_class: None,
             host: Some("britton-desktop"),
+            repo_rev: Some("a5acc317f"),
         })
         .expect("build receipt b");
 
         assert_eq!(receipt_a, receipt_b, "subject digest must be location-independent");
         assert_eq!(receipt_a.schema, RISING_TIDE_EVIDENCE_SCHEMA_V1);
         assert_eq!(receipt_a.repo, RISING_TIDE_REPO_MANTLE);
+        assert_eq!(receipt_a.repo_rev, "a5acc317f");
         assert_eq!(receipt_a.provenance_class, DEFAULT_RISING_TIDE_PROVENANCE_CLASS);
         assert_eq!(receipt_a.status, "verified");
         assert_eq!(receipt_a.host, "britton-desktop");
         assert_eq!(receipt_a.arch, std::env::consts::ARCH);
+        assert_eq!(receipt_a.host_arch, std::env::consts::ARCH);
+        assert!(!receipt_a.verify_kvm);
+        assert!(!receipt_a.live_npkg_exec);
         assert_eq!(receipt_a.non_claims, vec![DEFAULT_STORE_VERIFICATION_NON_CLAIM.to_string()]);
         assert!(is_canonical_blake3_hex(&receipt_a.subject_digest_blake3));
+        assert!(is_canonical_blake3_hex(&receipt_a.executing_bin_blake3));
+
+        // Default repo_rev falls back to non-empty ASCII package/git rev.
+        let default_rev_receipt = build_rising_tide_receipt_for_tcb(&report_a, &RisingTideReceiptParams {
+            provenance_class: Some("loopback_unit"),
+            host: Some("britton-desktop"),
+            repo_rev: None,
+        })
+        .expect("default repo_rev receipt");
+        assert!(!default_rev_receipt.repo_rev.is_empty());
+        assert_eq!(default_rev_receipt.provenance_class, "loopback_unit");
 
         let temp = tempfile::tempdir().expect("tempdir");
         let receipt_path = temp.path().join("nested/receipt.json");
@@ -425,32 +645,120 @@ mod tests {
     }
 
     #[test]
-    fn receipt_rejects_non_verified_status_invalid_provenance_and_traversal() {
+    fn receipt_enforces_closed_provenance_allowlist_and_rejects_disallowed_classes() {
         let mut bad_report = sample_tcb_report();
         bad_report.status = "failed".to_string();
         assert!(build_rising_tide_receipt_for_tcb(&bad_report, &RisingTideReceiptParams::default()).is_err());
 
         let ok_report = sample_tcb_report();
+        for allowed in ALLOWED_STORE_PROVENANCE_CLASSES {
+            let receipt = build_rising_tide_receipt_for_tcb(&ok_report, &RisingTideReceiptParams {
+                provenance_class: Some(allowed),
+                host: Some("host-1"),
+                repo_rev: None,
+            })
+            .expect("allowed provenance class must pass");
+            assert_eq!(receipt.provenance_class, allowed);
+        }
+
+        for rejected in [
+            "deterministic_chaoscontrol_vm",
+            "cross_host_live",
+            "synthetic_fake",
+            "ci_ephemeral",
+            "bad class with spaces",
+            "",
+        ] {
+            let err = build_rising_tide_receipt_for_tcb(&ok_report, &RisingTideReceiptParams {
+                provenance_class: Some(rejected),
+                host: Some("host-1"),
+                repo_rev: None,
+            })
+            .expect_err("disallowed provenance class must fail closed");
+            assert!(
+                err.to_string().contains("not permitted for local store verification"),
+                "unexpected error for '{rejected}': {err}"
+            );
+        }
+
         assert!(
             build_rising_tide_receipt_for_tcb(&ok_report, &RisingTideReceiptParams {
-                provenance_class: Some("bad class with spaces"),
-                host: Some("host-1"),
+                provenance_class: Some("hermetic_local_vm"),
+                host: Some("bad host"),
+                repo_rev: None,
             })
             .is_err()
         );
         assert!(
             build_rising_tide_receipt_for_tcb(&ok_report, &RisingTideReceiptParams {
-                provenance_class: Some("ci_ephemeral"),
-                host: Some("bad host"),
+                provenance_class: Some("hermetic_local_vm"),
+                host: Some("host-1"),
+                repo_rev: Some("bad rev with space"),
             })
             .is_err()
         );
 
         let receipt = build_rising_tide_receipt_for_tcb(&ok_report, &RisingTideReceiptParams {
-            provenance_class: Some("ci_ephemeral"),
+            provenance_class: Some("hermetic_local_vm"),
             host: Some("host-1"),
+            repo_rev: None,
         })
         .expect("valid receipt");
         assert!(write_rising_tide_receipt_atomic(Path::new("/tmp/../escape.json"), &receipt).is_err());
+    }
+
+    #[test]
+    fn receipt_atomic_writer_rejects_symlink_target_and_symlink_parent_directory() {
+        let ok_report = sample_tcb_report();
+        let receipt = build_rising_tide_receipt_for_tcb(&ok_report, &RisingTideReceiptParams {
+            provenance_class: Some("loopback_unit"),
+            host: Some("host-1"),
+            repo_rev: None,
+        })
+        .expect("valid receipt");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_dir = temp.path().join("real-dir");
+        fs::create_dir_all(&real_dir).expect("mkdir real_dir");
+
+        // Writing onto a directory must fail closed.
+        let dir_err = write_rising_tide_receipt_atomic(&real_dir, &receipt).expect_err("directory target must fail");
+        assert!(dir_err.to_string().contains("onto directory"), "unexpected error: {dir_err}");
+
+        #[cfg(unix)]
+        {
+            // 1. Symlink target must fail closed without touching the target file.
+            let victim = real_dir.join("victim.json");
+            fs::write(&victim, b"preserve-me").expect("write victim");
+            let sym_target = temp.path().join("receipt-link.json");
+            std::os::unix::fs::symlink(&victim, &sym_target).expect("create symlink target");
+            let sym_target_err =
+                write_rising_tide_receipt_atomic(&sym_target, &receipt).expect_err("symlink target must fail closed");
+            assert!(
+                sym_target_err.to_string().contains("through symlink"),
+                "unexpected symlink target error: {sym_target_err}"
+            );
+            assert_eq!(fs::read(&victim).expect("read victim"), b"preserve-me");
+
+            // 2. Symlink parent directory (direct parent and ancestor) must fail closed.
+            let sym_parent = temp.path().join("sym-parent");
+            std::os::unix::fs::symlink(&real_dir, &sym_parent).expect("create symlink parent");
+            let via_sym_parent = sym_parent.join("receipt.json");
+            let sym_parent_err = write_rising_tide_receipt_atomic(&via_sym_parent, &receipt)
+                .expect_err("symlink parent directory must fail closed");
+            assert!(
+                sym_parent_err.to_string().contains("symlinked parent directory"),
+                "unexpected symlink parent error: {sym_parent_err}"
+            );
+
+            let via_sym_ancestor = sym_parent.join("sub/nested/receipt.json");
+            let sym_ancestor_err = write_rising_tide_receipt_atomic(&via_sym_ancestor, &receipt)
+                .expect_err("symlink ancestor directory must fail closed");
+            assert!(
+                sym_ancestor_err.to_string().contains("symlinked parent directory"),
+                "unexpected symlink ancestor error: {sym_ancestor_err}"
+            );
+            assert!(!real_dir.join("sub").exists(), "must not create dirs through symlinked ancestor");
+        }
     }
 }
