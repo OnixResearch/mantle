@@ -447,3 +447,151 @@ fn cli_store_verify_tcb_and_add_path_enforce_fleet_seal_gate() {
         .expect("run unpkg verify-tcb");
     assert!(!unpkg_fail.status.success(), ".unpkg in ca-dir must fail closed");
 }
+
+#[test]
+fn cli_store_verify_guest_image_live_hashes_artifacts_and_fails_closed_on_1byte_tamper() {
+    use crunch_store::MANTLE_GUEST_IMAGE_MANIFEST_SCHEMA_V1;
+    use crunch_store::MantleGuestImageManifest;
+    use crunch_store::compute_guest_image_closure_digest;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mock_store = temp.path().join("mock-store");
+
+    let kernel_rel = "0000000000000000000000000000000a-linux-6.12/bzImage";
+    let initrd_rel = "0000000000000000000000000000000b-initrd/initrd.zst";
+    let guest_rel = "0000000000000000000000000000000c-molten-guest-node/bin/molten-guest-node";
+    let rescue_rel = "0000000000000000000000000000000d-onixos-rescue/bin/onixos-rescue";
+    let tcb_rel = "0000000000000000000000000000000e-noble-fleet-tcb";
+
+    let kernel_bytes = b"CLI-MANTLE-GUEST-KERNEL-BYTES-V1";
+    let initrd_bytes = b"CLI-MANTLE-GUEST-INITRD-BYTES-V1";
+    let guest_bytes = b"\x7fELF-cli-molten-guest-node-v1";
+    let rescue_bytes = b"\x7fELF-cli-onixos-rescue-musl-v1";
+
+    for (rel, data) in [
+        (kernel_rel, kernel_bytes.as_slice()),
+        (initrd_rel, initrd_bytes.as_slice()),
+        (guest_rel, guest_bytes.as_slice()),
+        (rescue_rel, rescue_bytes.as_slice()),
+    ] {
+        let full = mock_store.join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(&full, data).expect("write artifact");
+    }
+    seed_four_bundle_tcb_cli_dir(&mock_store.join(tcb_rel));
+
+    let expected_non_claims = vec![
+        "Does not attest live KVM host firmware outside pinned guest store artifacts.".to_string(),
+        "Does not replace ChaosControl deterministic seed campaign replay logs.".to_string(),
+    ];
+    let mut manifest = MantleGuestImageManifest {
+        schema: MANTLE_GUEST_IMAGE_MANIFEST_SCHEMA_V1.to_string(),
+        profile: "chaoscontrol-three-guest-raft-v1".to_string(),
+        target_arch: "x86_64-linux".to_string(),
+        nix_free: true,
+        kernel_path: format!("/mantle/store/{kernel_rel}"),
+        kernel_blake3: blake3::hash(kernel_bytes).to_hex().to_string(),
+        initrd_path: format!("/mantle/store/{initrd_rel}"),
+        initrd_blake3: blake3::hash(initrd_bytes).to_hex().to_string(),
+        guest_bin_path: format!("/nix/store/{guest_rel}"),
+        guest_bin_blake3: blake3::hash(guest_bytes).to_hex().to_string(),
+        rescue_bin_path: Some(format!("/mantle/store/{rescue_rel}")),
+        rescue_bin_blake3: Some(blake3::hash(rescue_bytes).to_hex().to_string()),
+        fleet_tcb_ca_dir: Some(format!("/mantle/store/{tcb_rel}")),
+        closure_digest_blake3: String::new(),
+        non_claims: expected_non_claims.clone(),
+    };
+    manifest.closure_digest_blake3 = compute_guest_image_closure_digest(&manifest);
+
+    let manifest_path = temp.path().join("guest-manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).expect("serialize manifest"))
+        .expect("write manifest");
+
+    // 1. JSON mode with --store-root passes with exact schema, digests, fleet_tcb, and non_claims.
+    let json_out = mantle_cmd_hermetic_path()
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--store-root")
+        .arg(&mock_store)
+        .arg("--json")
+        .output()
+        .expect("run mantle store verify-guest-image --json");
+    assert!(
+        json_out.status.success(),
+        "verify-guest-image --json failed: stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&json_out.stdout).expect("valid verify-guest-image JSON");
+    assert_eq!(report["schema"], "mantle.store.verify-guest-image.v1");
+    assert_eq!(report["status"], "verified");
+    assert_eq!(report["nix_free"], true);
+    assert_eq!(report["kernel_blake3"], manifest.kernel_blake3);
+    assert_eq!(report["initrd_blake3"], manifest.initrd_blake3);
+    assert_eq!(report["guest_bin_blake3"], manifest.guest_bin_blake3);
+    assert_eq!(report["rescue_bin_blake3"], manifest.rescue_bin_blake3.as_deref().unwrap());
+    assert_eq!(report["closure_digest_blake3"], manifest.closure_digest_blake3);
+    assert_eq!(report["fleet_tcb"]["status"], "verified");
+    assert_eq!(report["fleet_tcb"]["bundle_count"], 4);
+    assert_eq!(report["non_claims"], serde_json::json!(expected_non_claims));
+
+    // 2. Human mode via global `--store <mock_store>` passes with PASS summary.
+    let human_out = mantle_cmd_hermetic_path()
+        .arg("--store")
+        .arg(&mock_store)
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .output()
+        .expect("run mantle store verify-guest-image human");
+    assert!(
+        human_out.status.success(),
+        "verify-guest-image human failed: stderr={}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&human_out.stdout).contains("PASS: verified zero-Nix guest image"));
+
+    // 3. Flip 1 byte in kernel on disk -> fail closed!
+    let kernel_disk = mock_store.join(kernel_rel);
+    let mut tampered_kernel = kernel_bytes.to_vec();
+    tampered_kernel[0] ^= 0x01;
+    fs::write(&kernel_disk, &tampered_kernel).expect("tamper kernel");
+    let kernel_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--store-root")
+        .arg(&mock_store)
+        .output()
+        .expect("run tampered kernel verify-guest-image");
+    assert!(!kernel_fail.status.success(), "1-byte kernel tamper must exit non-zero");
+    fs::write(&kernel_disk, kernel_bytes).expect("restore kernel");
+
+    // 4. Flip 1 byte in guest binary on disk -> fail closed!
+    let guest_disk = mock_store.join(guest_rel);
+    let mut tampered_guest = guest_bytes.to_vec();
+    let last = tampered_guest.len() - 1;
+    tampered_guest[last] ^= 0x01;
+    fs::write(&guest_disk, &tampered_guest).expect("tamper guest_bin");
+    let guest_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--store-root")
+        .arg(&mock_store)
+        .output()
+        .expect("run tampered guest_bin verify-guest-image");
+    assert!(!guest_fail.status.success(), "1-byte guest_bin tamper must exit non-zero");
+    fs::write(&guest_disk, guest_bytes).expect("restore guest_bin");
+
+    // 5. Flip 1 byte in a Fleet TCB bundle -> fail closed!
+    let tcb_bundle = mock_store.join(tcb_rel).join("fleet-decision-antilockout-tcb.npkg");
+    let mut tampered_tcb = fs::read(&tcb_bundle).expect("read tcb bundle");
+    let tcb_last = tampered_tcb.len() - 1;
+    tampered_tcb[tcb_last] ^= 0x01;
+    fs::write(&tcb_bundle, &tampered_tcb).expect("tamper tcb bundle");
+    let tcb_fail = mantle_cmd_hermetic_path()
+        .args(["store", "verify-guest-image", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--store-root")
+        .arg(&mock_store)
+        .output()
+        .expect("run tampered tcb verify-guest-image");
+    assert!(!tcb_fail.status.success(), "1-byte fleet_tcb_ca_dir tamper must exit non-zero");
+}

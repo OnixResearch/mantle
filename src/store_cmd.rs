@@ -74,6 +74,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::AddPath { .. }
         | Action::Adopt { .. }
         | Action::VerifyTcb { .. }
+        | Action::VerifyGuestImage { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
         Action::Composition { action } => match action {
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
@@ -191,6 +192,10 @@ pub fn cmd_store(
     }
     if let crate::StoreAction::VerifyTcb { ca_dir } = action {
         return cmd_store_verify_tcb_sync(&ca_dir, is_json_output);
+    }
+    if let crate::StoreAction::VerifyGuestImage { manifest, store_root } = action {
+        let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), output_dir);
+        return cmd_store_verify_guest_image_sync(&manifest, effective_store_root, is_json_output);
     }
     let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
@@ -575,6 +580,10 @@ async fn cmd_store_mutation_or_transfer(
         }
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
         crate::StoreAction::VerifyTcb { ca_dir } => cmd_store_verify_tcb_sync(&ca_dir, context.is_json_output),
+        crate::StoreAction::VerifyGuestImage { manifest, store_root } => {
+            let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), context.output_dir);
+            cmd_store_verify_guest_image_sync(&manifest, effective_store_root, context.is_json_output)
+        }
         crate::StoreAction::PublishUserStore {
             paths,
             cache_dir,
@@ -5035,6 +5044,50 @@ fn cmd_store_verify_tcb_sync(ca_dir: &Path, is_json_output: bool) -> Result<(), 
                 bundle.blake3
             );
         }
+    }
+    Ok(())
+}
+
+fn resolve_guest_image_store_root<'a>(explicit: Option<&'a Path>, output_dir: &'a Path) -> Option<&'a Path> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if output_dir != Path::new("/nix/store") && output_dir != Path::new("/mantle/store") {
+        return Some(output_dir);
+    }
+    None
+}
+
+fn cmd_store_verify_guest_image_sync(
+    manifest_path: &Path,
+    store_root: Option<&Path>,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    let report = crunch_store::verify_guest_image_manifest(manifest_path, store_root)
+        .map_err(|error| RunError::Build(format!("store verify-guest-image failed: {error}")))?;
+
+    if is_json_output {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|error| RunError::Internal(format!("serializing store verify-guest-image JSON: {error}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "PASS: verified zero-Nix guest image {} ({}, {}, closure_digest_blake3={})",
+            report.manifest_path, report.profile, report.target_arch, report.closure_digest_blake3
+        );
+        for component in &report.components {
+            println!(
+                "  - {} {} ({} B, blake3={})",
+                component.role, component.store_path, component.bytes, component.blake3
+            );
+        }
+        if let Some(tcb) = &report.fleet_tcb {
+            println!(
+                "  - fleet_tcb: verified {} .npkg v3 bundles ({} dual-ISA kernels) in {}",
+                tcb.bundle_count, tcb.total_dual_isa_kernels, tcb.ca_dir
+            );
+        }
+        println!("  - non_claims: {}", report.non_claims.len());
     }
     Ok(())
 }

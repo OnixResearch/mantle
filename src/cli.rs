@@ -4544,6 +4544,19 @@ pub enum StoreAction {
         #[arg(long = "ca-dir")]
         ca_dir: PathBuf,
     },
+    /// Verify a zero-Nix ChaosControl Mantle guest-image manifest
+    /// (`chaoscontrol.mantle-guest-image.v1`), live-hash every pinned guest artifact on disk, and
+    /// verify any referenced Fleet TCB CA dir fail-closed
+    VerifyGuestImage {
+        /// Path to the `chaoscontrol.mantle-guest-image.v1` JSON manifest
+        #[arg(long = "manifest")]
+        manifest: PathBuf,
+
+        /// Optional physical store root directory used to resolve `/nix/store/...` and
+        /// `/mantle/store/...` manifest paths during local or mock verification
+        #[arg(long = "store-root")]
+        store_root: Option<PathBuf>,
+    },
     /// Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
     PublishUserStore {
         /// Target directory for `nix-cache-info`, `.narinfo`, `nar/*.nar.zst`, and `.ls`
@@ -6060,6 +6073,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::AddPath { .. } => "store.add-path",
         StoreAction::Adopt { .. } => "store.adopt",
         StoreAction::VerifyTcb { .. } => "store.verify-tcb",
+        StoreAction::VerifyGuestImage { .. } => "store.verify-guest-image",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
         StoreAction::Archive { action } => store_archive_command_label(action),
         StoreAction::Composition { action } => store_composition_command_label(action),
@@ -19578,6 +19592,26 @@ mod eval_cache_cli_tests {
                 assert_eq!(ca_dir, PathBuf::from("/tmp/fleet-tcb"));
             }
             other => panic!("expected StoreAction::VerifyTcb, got {other:?}"),
+        }
+
+        let verify_guest = parse_eval_args(&[
+            "mantle",
+            "store",
+            "verify-guest-image",
+            "--manifest",
+            "/tmp/guest-manifest.json",
+            "--json",
+        ])
+        .expect("store verify-guest-image must parse");
+        assert!(verify_guest.json);
+        match verify_guest.command {
+            Command::Store {
+                action: StoreAction::VerifyGuestImage { manifest, store_root },
+            } => {
+                assert_eq!(manifest, PathBuf::from("/tmp/guest-manifest.json"));
+                assert!(store_root.is_none());
+            }
+            other => panic!("expected StoreAction::VerifyGuestImage, got {other:?}"),
         }
     }
 
