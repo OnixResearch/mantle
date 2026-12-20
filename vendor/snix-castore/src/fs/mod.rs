@@ -85,6 +85,13 @@ use crate::path::PathComponent;
 /// allocation", aka reserve Directory.size inodes for each directory node we
 /// explore.
 /// Tests for this live in the snix-store crate.
+struct RootDirHandle<E> {
+    stream: BoxStream<'static, (usize, Result<(PathComponent, Node), E>)>,
+    /// Entry already popped from `stream` when the previous `readdir`/`readdirplus`
+    /// call filled the FUSE reply buffer (`add_entry` returned `Ok(0)`).
+    pending: Option<(usize, PathComponent, Node)>,
+}
+
 pub struct SnixStoreFs<BS, DS, RN: RootNodes> {
     blob_service: BS,
     directory_service: DS,
@@ -101,11 +108,9 @@ pub struct SnixStoreFs<BS, DS, RN: RootNodes> {
     // allocation.
     /// This holds all opendir handles (for the root inode), keyed by the handle
     /// returned from the opendir call.
-    /// For each handle, we store an enumerated Result<(PathComponent, Node), crate::Error>.
-    /// The index is needed as we need to send offset information.
-    #[allow(clippy::type_complexity)]
-    dir_handles:
-        RwLock<HashMap<u64, (Span, Arc<Mutex<BoxStream<'static, (usize, Result<(PathComponent, Node), RN::Error>)>>>)>>,
+    /// For each handle, we store an enumerated stream plus a 1-entry pushback slot
+    /// so entries that hit a full FUSE reply buffer are re-emitted on the next page.
+    dir_handles: RwLock<HashMap<u64, (Span, Arc<Mutex<RootDirHandle<RN::Error>>>)>>,
 
     next_dir_handle: AtomicU64,
 
@@ -480,7 +485,9 @@ where
             // for the discussion on alternatives.
             let dh = self.next_dir_handle.fetch_add(1, Ordering::SeqCst);
 
-            self.dir_handles.write().insert(dh, (Span::current(), Arc::new(Mutex::new(stream))));
+            self.dir_handles
+                .write()
+                .insert(dh, (Span::current(), Arc::new(Mutex::new(RootDirHandle { stream, pending: None }))));
 
             return Ok((Some(dh), OpenOptions::NONSEEKABLE));
         }
@@ -513,20 +520,27 @@ where
                 return Err(io::Error::from_raw_os_error(libc::EPERM)); // same error code as ipfs/kubo
             }
 
-            // get the stream from [self.dir_handles]
+            // get the handle state from [self.dir_handles]
             let dir_handles = self.dir_handles.read();
-            let (_span, stream) = dir_handles.get(&handle).ok_or_else(|| {
+            let (_span, state_lock) = dir_handles.get(&handle).ok_or_else(|| {
                 warn!("dir handle {} unknown", handle);
                 io::Error::from_raw_os_error(libc::EIO)
             })?;
 
-            let mut stream = stream.lock().map_err(|_| io::Error::other("mutex poisoned"))?;
+            let mut state = state_lock.lock().map_err(|_| io::Error::other("mutex poisoned"))?;
 
-            while let Some((i, n)) = self.tokio_handle.block_on(async { stream.next().await }) {
-                let (name, node) = n.map_err(|e| {
-                    warn!("failed to retrieve root node: {}", e);
-                    io::Error::from_raw_os_error(libc::EIO)
-                })?;
+            loop {
+                let (i, name, node) = if let Some(pending) = state.pending.take() {
+                    pending
+                } else if let Some((i, n)) = self.tokio_handle.block_on(async { state.stream.next().await }) {
+                    let (name, node) = n.map_err(|e| {
+                        warn!("failed to retrieve root node: {}", e);
+                        io::Error::from_raw_os_error(libc::EIO)
+                    })?;
+                    (i, name, node)
+                } else {
+                    break;
+                };
 
                 // obtain the inode, or allocate a new one.
                 let ino = self.get_inode_for_root_name(&name).unwrap_or_else(|| {
@@ -539,12 +553,14 @@ where
 
                 let written = add_entry(fuse_backend_rs::api::filesystem::DirEntry {
                     ino,
-                    offset: offset + (i as u64) + 1,
+                    offset: (i as u64) + 1,
                     type_: node_to_fuse_type(&node),
                     name: name.as_ref(),
                 })?;
                 // If the buffer is full, add_entry will return `Ok(0)`.
+                // Stash this entry so the next readdir call emits it instead of dropping it.
                 if written == 0 {
+                    state.pending = Some((i, name, node));
                     break;
                 }
             }
@@ -589,20 +605,27 @@ where
                 return Err(io::Error::from_raw_os_error(libc::EPERM)); // same error code as ipfs/kubo
             }
 
-            // get the stream from [self.dir_handles]
+            // get the handle state from [self.dir_handles]
             let dir_handles = self.dir_handles.read();
-            let (_span, stream) = dir_handles.get(&handle).ok_or_else(|| {
+            let (_span, state_lock) = dir_handles.get(&handle).ok_or_else(|| {
                 warn!("dir handle {} unknown", handle);
                 io::Error::from_raw_os_error(libc::EIO)
             })?;
 
-            let mut stream = stream.lock().map_err(|_| io::Error::other("mutex poisoned"))?;
+            let mut state = state_lock.lock().map_err(|_| io::Error::other("mutex poisoned"))?;
 
-            while let Some((i, n)) = self.tokio_handle.block_on(async { stream.next().await }) {
-                let (name, node) = n.map_err(|e| {
-                    warn!("failed to retrieve root node: {}", e);
-                    io::Error::from_raw_os_error(libc::EPERM)
-                })?;
+            loop {
+                let (i, name, node) = if let Some(pending) = state.pending.take() {
+                    pending
+                } else if let Some((i, n)) = self.tokio_handle.block_on(async { state.stream.next().await }) {
+                    let (name, node) = n.map_err(|e| {
+                        warn!("failed to retrieve root node: {}", e);
+                        io::Error::from_raw_os_error(libc::EPERM)
+                    })?;
+                    (i, name, node)
+                } else {
+                    break;
+                };
 
                 let inode_data = InodeData::from_node(&node);
 
@@ -618,14 +641,16 @@ where
                 let written = add_entry(
                     fuse_backend_rs::api::filesystem::DirEntry {
                         ino,
-                        offset: offset + (i as u64) + 1,
+                        offset: (i as u64) + 1,
                         type_: node_to_fuse_type(&node),
                         name: name.as_ref(),
                     },
                     attr_to_fuse_entry(self.inode_data_to_attr(&inode_data, ino)),
                 )?;
                 // If the buffer is full, add_entry will return `Ok(0)`.
+                // Stash this entry so the next readdirplus call emits it instead of dropping it.
                 if written == 0 {
+                    state.pending = Some((i, name, node));
                     break;
                 }
             }
@@ -948,5 +973,97 @@ mod tests {
             assert_ne!(attr.nlink, 0);
             assert_eq!(attr.nlink, VALID_NLINK);
         }
+    }
+
+    #[test]
+    fn root_readdir_and_readdirplus_preserve_all_entries_across_buffer_boundaries() {
+        use std::collections::BTreeMap;
+
+        use fuse_backend_rs::api::filesystem::Context;
+        use fuse_backend_rs::api::filesystem::FileSystem;
+
+        use super::FSSettings;
+        use super::ROOT_ID;
+        use super::SnixStoreFs;
+        use crate::blobservice::MemoryBlobService;
+        use crate::path::PathComponent;
+        use crate::utils::gen_test_directory_service;
+
+        struct MapRootNodes(BTreeMap<PathComponent, Node>);
+        impl AsRef<BTreeMap<PathComponent, Node>> for MapRootNodes {
+            fn as_ref(&self) -> &BTreeMap<PathComponent, Node> {
+                &self.0
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let expected: Vec<String> = (0..25).map(|i| format!("entry-{i:02}-onixos-files")).collect();
+        let mut root_map = BTreeMap::new();
+        for name in &expected {
+            root_map.insert(PathComponent::try_from(name.as_str()).unwrap(), Node::Directory {
+                digest: *DUMMY_DIGEST,
+                size: 1,
+            });
+        }
+
+        let fs = SnixStoreFs::new(
+            MemoryBlobService::default(),
+            gen_test_directory_service(),
+            MapRootNodes(root_map),
+            FSSettings {
+                list_root: true,
+                ..Default::default()
+            },
+            rt.handle().clone(),
+        );
+        let ctx = Context::default();
+
+        // 1. Paginated `readdir` where the reply buffer fills every 3 entries.
+        let (handle, _) = fs.opendir(&ctx, ROOT_ID, 0).unwrap();
+        let handle = handle.expect("root opendir must return a handle");
+        let mut seen_readdir = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let mut page = Vec::new();
+            fs.readdir(&ctx, ROOT_ID, handle, 4096, offset, &mut |entry| {
+                if page.len() >= 3 {
+                    return Ok(0);
+                }
+                page.push((String::from_utf8(entry.name.to_vec()).unwrap(), entry.offset));
+                Ok(entry.name.len())
+            })
+            .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            offset = page.last().unwrap().1;
+            seen_readdir.extend(page.into_iter().map(|(n, _)| n));
+        }
+        fs.releasedir(&ctx, ROOT_ID, 0, handle).unwrap();
+        assert_eq!(seen_readdir, expected, "readdir must not drop entries on buffer-full boundaries");
+
+        // 2. Paginated `readdirplus` where the reply buffer fills every 3 entries.
+        let (handle, _) = fs.opendir(&ctx, ROOT_ID, 0).unwrap();
+        let handle = handle.expect("root opendir must return a handle");
+        let mut seen_readdirplus = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let mut page = Vec::new();
+            fs.readdirplus(&ctx, ROOT_ID, handle, 4096, offset, &mut |entry, _attr| {
+                if page.len() >= 3 {
+                    return Ok(0);
+                }
+                page.push((String::from_utf8(entry.name.to_vec()).unwrap(), entry.offset));
+                Ok(entry.name.len())
+            })
+            .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            offset = page.last().unwrap().1;
+            seen_readdirplus.extend(page.into_iter().map(|(n, _)| n));
+        }
+        fs.releasedir(&ctx, ROOT_ID, 0, handle).unwrap();
+        assert_eq!(seen_readdirplus, expected, "readdirplus must not drop entries on buffer-full boundaries");
     }
 }
