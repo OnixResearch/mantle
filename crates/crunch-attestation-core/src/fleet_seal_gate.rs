@@ -1409,12 +1409,7 @@ fn validate_symtab_and_exec_text(
         if start < cursor {
             return Err(SealRejectReason::SymtabInvalid);
         }
-        let gap_isa = match prev_isa {
-            None => isa,
-            Some(prev) if prev == isa => isa,
-            // Cross-ISA boundary: only zero bytes are universally inert.
-            Some(_) => IsaProfile::Wasm32,
-        };
+        let gap_isa = prev_isa.unwrap_or(isa);
         verify_exec_text_gap_padding(&exec_text_slice[cursor..start], cursor, gap_isa)?;
         cursor = end;
         prev_isa = Some(isa);
@@ -1688,7 +1683,8 @@ fn validate_elf64_slice_and_extract_pf_x(
             let p_memsz = read_u64_le(elf, base + 40).map_err(|_| SealRejectReason::Elf64SliceInvalid)?;
             let p_align = read_u64_le(elf, base + 48).map_err(|_| SealRejectReason::Elf64SliceInvalid)?;
 
-            if p_filesz > p_memsz {
+            let is_exec = (p_flags & PF_X) != 0;
+            if p_filesz > p_memsz || (is_exec && (p_filesz != p_memsz || p_filesz == 0)) {
                 return Err(SealRejectReason::Elf64SliceInvalid);
             }
             let file_end = p_offset.checked_add(p_filesz).ok_or(SealRejectReason::Elf64SliceInvalid)?;
@@ -1702,7 +1698,6 @@ fn validate_elf64_slice_and_extract_pf_x(
             if (p_offset % NPKG_PAGE_SIZE) != (p_vaddr % NPKG_PAGE_SIZE) {
                 return Err(SealRejectReason::Elf64SliceInvalid);
             }
-            let is_exec = (p_flags & PF_X) != 0;
             if is_exec && e_entry != 0 {
                 let exec_file_end = p_vaddr.checked_add(p_filesz).ok_or(SealRejectReason::Elf64SliceInvalid)?;
                 if e_entry >= p_vaddr && e_entry < exec_file_end {
@@ -1743,7 +1738,7 @@ fn validate_elf64_slice_and_extract_pf_x(
         }
     }
 
-    if pf_x_seg_count == 0 || pf_x_bytes.is_empty() {
+    if pf_x_seg_count != 1 || pf_x_bytes.is_empty() {
         return Err(SealRejectReason::Elf64SliceInvalid);
     }
     if e_entry != 0 && !entry_in_pf_x {
@@ -1770,15 +1765,23 @@ fn verify_exec_text_matches_elf_pf_x(
         return Ok(());
     }
 
-    // Also allow exact match against the contiguous exec_text range [first_start..last_end) for
-    // this ISA when no other ISA's symbols interleave it (gaps were already verified inert-only).
-    if let (Some(&(first_start, _)), Some(&(_, last_end))) = (isa_sym_spans.first(), isa_sym_spans.last()) {
-        let interleaved = all_symbols.iter().any(|sym| {
-            sym.isa != isa && sym.exec_offset < last_end && (sym.exec_offset + sym.size_bytes) > first_start
-        });
-        if !interleaved
-            && let Some(contiguous) = exec_text_slice.get(first_start..last_end)
+    // Also allow exact binding to `exec_text_slice[first_start..end]` where
+    // `end = first_start + elf_pf_x_bytes.len()`, `end >= last_end`, and NO other ISA's symbols
+    // overlap `[first_start..end)` (supports `noble-pack fat-pack-v3` slices with trailing inert
+    // alignment padding; every gap byte in `exec_text` was already verified inert-only by
+    // `validate_symtab_and_exec_text`, and we re-verify `[last_end..end)` for `isa`).
+    if let (Some(&(first_start, _)), Some(&(_, last_end))) = (isa_sym_spans.first(), isa_sym_spans.last())
+        && let Some(end) = first_start.checked_add(elf_pf_x_bytes.len())
+        && end >= last_end
+        && end <= exec_text_slice.len()
+    {
+        let overlaps_other_isa = all_symbols
+            .iter()
+            .any(|sym| sym.isa != isa && sym.exec_offset < end && (sym.exec_offset + sym.size_bytes) > first_start);
+        if !overlaps_other_isa
+            && let Some(contiguous) = exec_text_slice.get(first_start..end)
             && elf_pf_x_bytes == contiguous
+            && verify_exec_text_gap_padding(&exec_text_slice[last_end..end], last_end, isa).is_ok()
         {
             return Ok(());
         }
@@ -2898,5 +2901,231 @@ mod tests {
             let outer_b3 = *blake3::hash(&buf).as_bytes();
             assert_eq!(verify_npkg_v3_ca_envelope(&buf, &outer_b3), Err(SealRejectReason::SymtabInvalid));
         }
+    }
+
+    #[test]
+    fn npkg_v3_ca_envelope_rejects_elf64_pf_x_memsz_gt_filesz_and_multiple_pf_x_segments() {
+        // 1. PT_LOAD(PF_X) with p_memsz > p_filesz maps unverified executable zero pages and MUST be
+        //    rejected with Elf64SliceInvalid.
+        {
+            let (mut buf, _) = build_valid_fat_npkg_v3(2);
+            let payload_off = usize::try_from(u64::from_le_bytes(buf[176..184].try_into().unwrap())).unwrap();
+            let payload_len = usize::try_from(u64::from_le_bytes(buf[184..192].try_into().unwrap())).unwrap();
+            let rec0 = payload_off + NFAT_HEADER_BYTES;
+            let s0_off = usize::try_from(u64::from_le_bytes(buf[rec0 + 8..rec0 + 16].try_into().unwrap())).unwrap();
+            let s0_len = usize::try_from(u64::from_le_bytes(buf[rec0 + 16..rec0 + 24].try_into().unwrap())).unwrap();
+            let p0 = payload_off + s0_off + 64;
+            let filesz = u64::from_le_bytes(buf[p0 + 32..p0 + 40].try_into().unwrap());
+            let inflated_memsz = filesz + NPKG_PAGE_SIZE;
+            buf[p0 + 40..p0 + 48].copy_from_slice(&inflated_memsz.to_le_bytes());
+
+            let s0_b3 = *blake3::hash(&buf[payload_off + s0_off..payload_off + s0_off + s0_len]).as_bytes();
+            buf[rec0 + 32..rec0 + 64].copy_from_slice(&s0_b3);
+            let p_b3 = *blake3::hash(&buf[payload_off..payload_off + payload_len]).as_bytes();
+            buf[112..144].copy_from_slice(&p_b3);
+            buf[320..352].copy_from_slice(&p_b3);
+            seal_npkg_v3_header_hashes(&mut buf);
+            let outer_b3 = *blake3::hash(&buf).as_bytes();
+            assert_eq!(verify_npkg_v3_ca_envelope(&buf, &outer_b3), Err(SealRejectReason::Elf64SliceInvalid));
+        }
+
+        // 2. Multiple PT_LOAD(PF_X) segments MUST be rejected with Elf64SliceInvalid.
+        {
+            let (mut buf, _) = build_valid_fat_npkg_v3(2);
+            let payload_off = usize::try_from(u64::from_le_bytes(buf[176..184].try_into().unwrap())).unwrap();
+            let payload_len = usize::try_from(u64::from_le_bytes(buf[184..192].try_into().unwrap())).unwrap();
+            let rec0 = payload_off + NFAT_HEADER_BYTES;
+            let s0_off = usize::try_from(u64::from_le_bytes(buf[rec0 + 8..rec0 + 16].try_into().unwrap())).unwrap();
+            let s0_len = usize::try_from(u64::from_le_bytes(buf[rec0 + 16..rec0 + 24].try_into().unwrap())).unwrap();
+            let p0 = payload_off + s0_off + 64;
+            let p1 = payload_off + s0_off + 120;
+            let filesz = u64::from_le_bytes(buf[p0 + 32..p0 + 40].try_into().unwrap());
+            // Split the single PF_X segment into two non-overlapping PT_LOAD(PF_X) segments.
+            buf[p0 + 32..p0 + 40].copy_from_slice(&3u64.to_le_bytes());
+            buf[p0 + 40..p0 + 48].copy_from_slice(&3u64.to_le_bytes());
+            buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            buf[p1 + 4..p1 + 8].copy_from_slice(&(4u32 | PF_X).to_le_bytes());
+            buf[p1 + 8..p1 + 16].copy_from_slice(&0x1003u64.to_le_bytes());
+            buf[p1 + 16..p1 + 24].copy_from_slice(&0x2003u64.to_le_bytes());
+            buf[p1 + 24..p1 + 32].copy_from_slice(&0x2003u64.to_le_bytes());
+            let rem = filesz - 3;
+            buf[p1 + 32..p1 + 40].copy_from_slice(&rem.to_le_bytes());
+            buf[p1 + 40..p1 + 48].copy_from_slice(&rem.to_le_bytes());
+            buf[p1 + 48..p1 + 56].copy_from_slice(&NPKG_PAGE_SIZE.to_le_bytes());
+
+            let s0_b3 = *blake3::hash(&buf[payload_off + s0_off..payload_off + s0_off + s0_len]).as_bytes();
+            buf[rec0 + 32..rec0 + 64].copy_from_slice(&s0_b3);
+            let p_b3 = *blake3::hash(&buf[payload_off..payload_off + payload_len]).as_bytes();
+            buf[112..144].copy_from_slice(&p_b3);
+            buf[320..352].copy_from_slice(&p_b3);
+            seal_npkg_v3_header_hashes(&mut buf);
+            let outer_b3 = *blake3::hash(&buf).as_bytes();
+            assert_eq!(verify_npkg_v3_ca_envelope(&buf, &outer_b3), Err(SealRejectReason::Elf64SliceInvalid));
+        }
+    }
+
+    fn build_fat_npkg_v3_with_trailing_pf_x_padding(x86_trailing: &[u8], a64_trailing: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let spec_id = [0xA5u8; 32];
+        let contract_id = [0xC1u8; 32];
+        let abi_id = [0xABu8; 32];
+        let metadata = b"{\"schema\":\"fleet-tcb-npkg-v3/v1\",\"trailing_padding\":true}";
+
+        let x86_code = [0xB8u8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        let mut x86_pf_x = Vec::from(x86_code);
+        x86_pf_x.extend_from_slice(x86_trailing);
+
+        let a64_code = [0x00u8, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6];
+        let mut a64_pf_x = Vec::from(a64_code);
+        a64_pf_x.extend_from_slice(a64_trailing);
+
+        // Mirror `noble-pack fat-pack-v3`: copy full PF_X slice (including trailing alignment
+        // padding) into `exec_text` and align the next ISA slice to 4 bytes with zero fill.
+        let mut exec_text = x86_pf_x.clone();
+        let a64_off = align_up(exec_text.len(), 4);
+        exec_text.resize(a64_off, 0);
+        exec_text.extend_from_slice(&a64_pf_x);
+
+        let x86_elf = build_wx_elf64_carrier(ET_DYN, EM_X86_64, &x86_pf_x);
+        let a64_elf = build_wx_elf64_carrier(ET_DYN, EM_AARCH64, &a64_pf_x);
+        let payload = build_nfat_payload(&[
+            (IsaProfile::X86_64Avx2, x86_elf.as_slice()),
+            (IsaProfile::Aarch64Neon, a64_elf.as_slice()),
+        ]);
+
+        let syms = [
+            (
+                "kernel_0",
+                IsaProfile::X86_64Avx2,
+                "x86_64-avx2",
+                0u32,
+                u32::try_from(x86_code.len()).unwrap(),
+                build_valid_nld1_blob(0x10, 0),
+            ),
+            (
+                "kernel_0",
+                IsaProfile::Aarch64Neon,
+                "aarch64-neon",
+                u32::try_from(a64_off).unwrap(),
+                u32::try_from(a64_code.len()).unwrap(),
+                build_valid_nld1_blob(0x20, 0),
+            ),
+        ];
+
+        let mut symtab = vec![0u8; syms.len() * (NPKG_SYMTAB_ENTRY_BYTES as usize)];
+        for (idx, (name, _, isa_str, off, sz, _)) in syms.iter().enumerate() {
+            let base = idx * (NPKG_SYMTAB_ENTRY_BYTES as usize);
+            write_nul_padded(&mut symtab[base..base + NPKG_SYM_NAME_MAX], name);
+            symtab[base + 64..base + 68].copy_from_slice(&off.to_le_bytes());
+            symtab[base + 68..base + 72].copy_from_slice(&sz.to_le_bytes());
+            symtab[base + 72..base + 76].copy_from_slice(&64u32.to_le_bytes());
+            write_nul_padded(&mut symtab[base + 80..base + 128], isa_str);
+        }
+
+        let entry_count = u32::try_from(syms.len()).unwrap();
+        let pt_dir_end = (NPKG_PROOF_TABLE_HEADER_BYTES as usize) + syms.len() * (NPKG_PROOF_ENTRY_BYTES as usize);
+        let mut proof_table = vec![0u8; pt_dir_end];
+        proof_table[0..8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
+        proof_table[8..12].copy_from_slice(&entry_count.to_le_bytes());
+        for (idx, (name, isa, _, off, sz, nld1)) in syms.iter().enumerate() {
+            let nld1_off = align_up(proof_table.len(), NPKG_PROOF_ALIGN_8 as usize);
+            proof_table.resize(nld1_off, 0);
+            proof_table.extend_from_slice(nld1);
+            let e = (NPKG_PROOF_TABLE_HEADER_BYTES as usize) + idx * (NPKG_PROOF_ENTRY_BYTES as usize);
+            let sym_rx = &exec_text[(*off as usize)..(*off as usize) + (*sz as usize)];
+            let sym_rx_b3 = *blake3::hash(sym_rx).as_bytes();
+            let nld1_b3 = *blake3::hash(nld1).as_bytes();
+            proof_table[e..e + 32].copy_from_slice(&spec_id);
+            proof_table[e + 32..e + 64].copy_from_slice(&contract_id);
+            proof_table[e + 64..e + 96].copy_from_slice(&abi_id);
+            proof_table[e + 96..e + 128].copy_from_slice(&sym_rx_b3);
+            proof_table[e + 128..e + 160].copy_from_slice(&nld1_b3);
+            proof_table[e + 160..e + 168].copy_from_slice(&(nld1_off as u64).to_le_bytes());
+            proof_table[e + 168..e + 176].copy_from_slice(&(nld1.len() as u64).to_le_bytes());
+            proof_table[e + 176..e + 180].copy_from_slice(&64u32.to_le_bytes());
+            proof_table[e + 180..e + 184].copy_from_slice(&isa.wire_id().to_le_bytes());
+            proof_table[e + 184..e + 188].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+            let target_root = alloc::format!("Noble.Fleet.{name}.refines");
+            write_nul_padded(&mut proof_table[e + 192..e + 256], &target_root);
+        }
+
+        let mut buf = vec![0u8; NPKG_V3_HEADER_BYTES];
+        let pt_off = buf.len();
+        buf.extend_from_slice(&proof_table);
+        let symtab_off = align_up(buf.len(), 8);
+        buf.resize(symtab_off, 0);
+        buf.extend_from_slice(&symtab);
+        let metadata_off = align_up(buf.len(), 8);
+        buf.resize(metadata_off, 0);
+        buf.extend_from_slice(metadata);
+        let exec_text_off = align_up(buf.len(), NPKG_PAGE_SIZE as usize);
+        buf.resize(exec_text_off, 0);
+        buf.extend_from_slice(&exec_text);
+        let payload_off = align_up(buf.len(), NPKG_PAGE_SIZE as usize);
+        buf.resize(payload_off, 0);
+        buf.extend_from_slice(&payload);
+        let total_len = buf.len();
+
+        let empty_b3 = *blake3::hash(&[]).as_bytes();
+        let symtab_b3 = *blake3::hash(&symtab).as_bytes();
+        let metadata_b3 = *blake3::hash(metadata).as_bytes();
+        let payload_b3 = *blake3::hash(&payload).as_bytes();
+        let exec_text_b3 = *blake3::hash(&exec_text).as_bytes();
+
+        buf[0..8].copy_from_slice(&NPKG_MAGIC_V3);
+        buf[8..12].copy_from_slice(&NPKG_VERSION_V3.to_le_bytes());
+        let flags = FLAG_HAS_EXEC_TEXT | FLAG_ELF_DYN | FLAG_FAT_MULTI_ISA | FLAG_HAS_PROOF_TABLE;
+        buf[12..16].copy_from_slice(&flags.to_le_bytes());
+        buf[16..48].copy_from_slice(&spec_id);
+        buf[48..80].copy_from_slice(&contract_id);
+        buf[80..112].copy_from_slice(&abi_id);
+        buf[112..144].copy_from_slice(&payload_b3);
+        buf[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+        buf[152..156].copy_from_slice(&entry_count.to_le_bytes());
+        buf[156..160].copy_from_slice(&NPKG_SYMTAB_ENTRY_BYTES.to_le_bytes());
+        buf[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+        buf[168..176].copy_from_slice(&(metadata.len() as u64).to_le_bytes());
+        buf[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        buf[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+        buf[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+        buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[256..288].copy_from_slice(&symtab_b3);
+        buf[288..320].copy_from_slice(&metadata_b3);
+        buf[320..352].copy_from_slice(&payload_b3);
+        buf[352..384].copy_from_slice(&exec_text_b3);
+        buf[384..416].copy_from_slice(&empty_b3);
+        buf[416..448].copy_from_slice(&empty_b3);
+
+        buf[512..520].copy_from_slice(&(pt_off as u64).to_le_bytes());
+        buf[520..528].copy_from_slice(&(proof_table.len() as u64).to_le_bytes());
+        buf[528..532].copy_from_slice(&entry_count.to_le_bytes());
+        buf[532..536].copy_from_slice(&NPKG_PROOF_ENTRY_BYTES.to_le_bytes());
+        buf[536..540].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+
+        seal_npkg_v3_header_hashes(&mut buf);
+        let digest = *blake3::hash(&buf).as_bytes();
+        (buf, digest)
+    }
+
+    #[test]
+    fn npkg_v3_ca_envelope_accepts_trailing_inert_pf_x_alignment_padding_and_rejects_non_inert_trailing_bytes() {
+        // Positive: noble-pack fat-pack-v3 slices with trailing inert alignment padding in both
+        // x86_64 (0x90/0xCC/0x00) and aarch64 (AARCH64_NOP_LE + 0x00000000) MUST be accepted.
+        let (valid_padded, valid_b3) = build_fat_npkg_v3_with_trailing_pf_x_padding(&[0x90, 0xCC, 0x00, 0x00], &[
+            0x1f, 0x20, 0x03, 0xd5, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let summary = verify_npkg_v3_ca_envelope(&valid_padded, &valid_b3)
+            .expect("valid fat-pack-v3 with trailing inert alignment padding must be accepted");
+        assert!(summary.has_x86_64_slice);
+        assert!(summary.has_aarch64_slice);
+        assert_eq!(summary.proof_entry_count, 2);
+
+        // Negative 1: trailing non-inert x86_64 instruction (0xEB = JMP rel8) MUST be rejected.
+        let (bad_x86, bad_x86_b3) = build_fat_npkg_v3_with_trailing_pf_x_padding(&[0xEB, 0xFE], &[]);
+        assert_eq!(verify_npkg_v3_ca_envelope(&bad_x86, &bad_x86_b3), Err(SealRejectReason::SymtabInvalid));
+
+        // Negative 2: trailing non-inert aarch64 instruction (ret) MUST be rejected.
+        let (bad_a64, bad_a64_b3) = build_fat_npkg_v3_with_trailing_pf_x_padding(&[], &[0xC0, 0x03, 0x5F, 0xD6]);
+        assert_eq!(verify_npkg_v3_ca_envelope(&bad_a64, &bad_a64_b3), Err(SealRejectReason::SymtabInvalid));
     }
 }

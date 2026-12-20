@@ -19,7 +19,9 @@ pub mod waits;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::ffi::CString;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::fs::OpenOptions;
@@ -27,9 +29,10 @@ use std::io::Read;
 use std::io::Write;
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -469,10 +472,17 @@ fn cache_policies(policy: &WrapperDaemonPolicy) -> Result<(LocalCachePolicy, Sha
 /// daemon policy. A missing slot policy keeps slot admission disabled.
 fn open_slot_authority(options: &DaemonOptions) -> Result<Option<Arc<slots::SlotAuthority>>, Error> {
     let slot_policy_path = options.policy_path.with_file_name("compile-slot-policy.json");
-    if !slot_policy_path.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(&slot_policy_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Io {
+                context: "stat-compile-slot-policy".to_string(),
+                source,
+            });
+        }
     }
-    let policy = load_json_file::<crunch_rust_cache_core::slots::SlotPolicy>(
+    let policy = load_policy_json_file::<crunch_rust_cache_core::slots::SlotPolicy>(
         &slot_policy_path,
         MAX_POLICY_BYTES,
         "compile-slot-policy",
@@ -2802,15 +2812,32 @@ fn load_json_file<T: DeserializeOwned>(path: &Path, limit: u64, context: &str) -
     })
 }
 
+/// Maximum number of symlink hops allowed when traversing a NixOS `environment.etc` policy chain.
+const MAX_POLICY_SYMLINK_HOPS: u32 = 16;
+/// Maximum number of path components allowed during trusted policy traversal.
+const MAX_POLICY_PATH_COMPONENTS: usize = 64;
+/// Hard upper bound on total traversal steps across all symlink hops.
+const MAX_POLICY_TRAVERSAL_STEPS: usize = 256;
+/// Maximum symlink target length accepted from `readlinkat`.
+const MAX_POLICY_SYMLINK_TARGET_BYTES: usize = 4096;
+
 /// Load a wrapper/daemon policy JSON file while preserving strict `O_NOFOLLOW` protection against
 /// untrusted symlinks.
 ///
-/// On NixOS, `environment.etc` installs `/etc/kiln/mantle-rust-cache-policy.json` as a root-owned
-/// symlink chain (`/etc/... -> /etc/static/... -> /nix/store/<hash>-...`). When the primary
-/// `O_NOFOLLOW` open returns `ELOOP`, this helper ONLY resolves the symlink if the symlink itself
-/// is root-owned (`uid == 0`) AND its canonicalized target is a valid regular file strictly inside
-/// `/nix/store/<entry>` (re-opened with `O_NOFOLLOW | O_CLOEXEC`). All user-owned symlinks and
-/// non-`/nix/store/` symlink targets still fail closed with the original `ELOOP` error.
+/// On NixOS, `environment.etc` installs `/etc/kiln/mantle-rust-cache-policy.json` (and sibling
+/// `compile-slot-policy.json`) as a root-owned symlink chain
+/// (`/etc/... -> /etc/static/... -> /nix/store/<hash>-...`). When the primary `O_NOFOLLOW` open
+/// returns `ELOOP`, this helper walks the absolute path step-by-step from `/` via
+/// `openat(O_NOFOLLOW | O_CLOEXEC)` + `fstat`/`fstatat(AT_SYMLINK_NOFOLLOW)`/`readlinkat`,
+/// requiring:
+/// - every ancestor directory is owned by `uid == 0`, not world-writable, and not group-writable
+///   (except `/nix/store` itself when the sticky bit `0o1000` is set),
+/// - every symlink hop (up to 16 hops) is owned by `uid == 0`,
+/// - the final opened regular file fd resides strictly inside `/nix/store/<entry>` with `uid == 0`
+///   and `(mode & 0o022) == 0`.
+///
+/// Relative paths, user-owned symlink parents, mid-chain user-owned symlinks, writable ancestors,
+/// and non-`/nix/store/` targets all fail closed with `ELOOP`.
 fn load_policy_json_file<T: DeserializeOwned>(path: &Path, limit: u64, context: &str) -> Result<T, Error> {
     let bytes = read_policy_file_bounded(path, limit, context)?;
     serde_json::from_slice(&bytes).map_err(|source| Error::Json {
@@ -2826,30 +2853,265 @@ fn read_policy_file_bounded(path: &Path, limit: u64, context: &str) -> Result<Ve
             context: io_context,
             source,
         }) if source.raw_os_error() == Some(libc::ELOOP) => {
-            let link_meta = fs::symlink_metadata(path).map_err(|_| Error::Io {
-                context: io_context.clone(),
-                source: std::io::Error::from_raw_os_error(libc::ELOOP),
-            })?;
-            if !link_meta.file_type().is_symlink() {
-                return Err(Error::Io {
-                    context: io_context,
-                    source,
-                });
-            }
-            let canonical = fs::canonicalize(path).map_err(|_| Error::Io {
-                context: io_context.clone(),
-                source: std::io::Error::from_raw_os_error(libc::ELOOP),
-            })?;
-            if !is_allowed_nixos_store_policy_target(&canonical, link_meta.uid()) {
-                return Err(Error::Io {
-                    context: io_context,
-                    source,
-                });
-            }
-            read_file_bounded(&canonical, limit, context)
+            let file = open_trusted_nixos_store_policy_file(path, &io_context)?;
+            read_opened_file_bounded(file, limit, context)
         }
         Err(other) => Err(other),
     }
+}
+
+fn policy_eloop_error(io_context: &str) -> Error {
+    Error::Io {
+        context: io_context.to_string(),
+        source: std::io::Error::from_raw_os_error(libc::ELOOP),
+    }
+}
+
+fn open_trusted_nixos_store_policy_file(path: &Path, io_context: &str) -> Result<fs::File, Error> {
+    let mut pending = parse_initial_absolute_components(path).ok_or_else(|| policy_eloop_error(io_context))?;
+    let mut dir_fd = open_verified_root_dir().ok_or_else(|| policy_eloop_error(io_context))?;
+    let mut resolved_components: Vec<OsString> = Vec::new();
+    let mut symlink_hops = 0_u32;
+
+    for _step in 0..MAX_POLICY_TRAVERSAL_STEPS {
+        let Some(component) = pending.pop_front() else {
+            return Err(policy_eloop_error(io_context));
+        };
+        let c_name = CString::new(component.as_bytes()).map_err(|_| policy_eloop_error(io_context))?;
+        let st = fstatat_nofollow(&dir_fd, &c_name).ok_or_else(|| policy_eloop_error(io_context))?;
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => {
+                if st.st_uid != 0 {
+                    return Err(policy_eloop_error(io_context));
+                }
+                symlink_hops = symlink_hops.checked_add(1).ok_or_else(|| policy_eloop_error(io_context))?;
+                if symlink_hops > MAX_POLICY_SYMLINK_HOPS {
+                    return Err(policy_eloop_error(io_context));
+                }
+                let target = readlinkat_bounded(&dir_fd, &c_name).ok_or_else(|| policy_eloop_error(io_context))?;
+                pending = resolve_symlink_target_components(&resolved_components, &target, &pending)
+                    .ok_or_else(|| policy_eloop_error(io_context))?;
+                // Restart traversal from verified `/` so every ancestor of the symlink target is
+                // re-verified with `openat(O_NOFOLLOW | O_DIRECTORY)` + `fstat`.
+                dir_fd = open_verified_root_dir().ok_or_else(|| policy_eloop_error(io_context))?;
+                resolved_components.clear();
+            }
+            libc::S_IFDIR => {
+                if pending.is_empty() {
+                    return Err(policy_eloop_error(io_context));
+                }
+                let child_fd = openat_nofollow(
+                    &dir_fd,
+                    &c_name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+                .ok_or_else(|| policy_eloop_error(io_context))?;
+                let child_st = fstat_fd(&child_fd).ok_or_else(|| policy_eloop_error(io_context))?;
+                if (child_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return Err(policy_eloop_error(io_context));
+                }
+                let next_path = build_absolute_path(&resolved_components, &component);
+                if !is_trusted_policy_ancestor_dir(&next_path, child_st.st_uid, child_st.st_mode) {
+                    return Err(policy_eloop_error(io_context));
+                }
+                dir_fd = child_fd;
+                resolved_components.push(component);
+            }
+            libc::S_IFREG => {
+                if !pending.is_empty() {
+                    return Err(policy_eloop_error(io_context));
+                }
+                let final_path = build_absolute_path(&resolved_components, &component);
+                let file_fd = openat_nofollow(&dir_fd, &c_name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .ok_or_else(|| policy_eloop_error(io_context))?;
+                let file_st = fstat_fd(&file_fd).ok_or_else(|| policy_eloop_error(io_context))?;
+                if !is_trusted_policy_regular_file(&final_path, file_st.st_uid, file_st.st_mode) {
+                    return Err(policy_eloop_error(io_context));
+                }
+                return Ok(fs::File::from(file_fd));
+            }
+            _ => return Err(policy_eloop_error(io_context)),
+        }
+    }
+
+    Err(policy_eloop_error(io_context))
+}
+
+fn open_verified_root_dir() -> Option<OwnedFd> {
+    // SAFETY: `c"/"` is a valid static NUL-terminated path and flags open a read-only directory fd.
+    let raw = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened owned file descriptor returned by `libc::open`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(&fd)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return None;
+    }
+    if !is_trusted_policy_ancestor_dir(Path::new("/"), st.st_uid, st.st_mode) {
+        return None;
+    }
+    Some(fd)
+}
+
+fn openat_nofollow(dir_fd: &OwnedFd, c_name: &CString, flags: libc::c_int) -> Option<OwnedFd> {
+    // SAFETY: `dir_fd` is a valid open directory descriptor and `c_name` is NUL-terminated.
+    let raw = unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened owned file descriptor returned by `libc::openat`.
+    Some(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn fstat_fd(fd: &OwnedFd) -> Option<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` is a valid open file descriptor and `stat` is writable storage for `libc::stat`.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `libc::fstat` succeeded and initialized `stat`.
+    Some(unsafe { stat.assume_init() })
+}
+
+fn fstatat_nofollow(dir_fd: &OwnedFd, c_name: &CString) -> Option<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir_fd` is a valid open directory fd, `c_name` is NUL-terminated, and `stat` is valid.
+    let rc =
+        unsafe { libc::fstatat(dir_fd.as_raw_fd(), c_name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `libc::fstatat` succeeded and initialized `stat`.
+    Some(unsafe { stat.assume_init() })
+}
+
+fn readlinkat_bounded(dir_fd: &OwnedFd, c_name: &CString) -> Option<OsString> {
+    let mut buf = [0_u8; MAX_POLICY_SYMLINK_TARGET_BYTES];
+    // SAFETY: `dir_fd` is a valid open directory fd, `c_name` is NUL-terminated, and `buf` is valid.
+    let n = unsafe {
+        libc::readlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>(), buf.len())
+    };
+    if n <= 0 {
+        return None;
+    }
+    let len = usize::try_from(n).ok()?;
+    if len >= buf.len() {
+        return None;
+    }
+    let bytes = &buf[..len];
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    Some(OsStr::from_bytes(bytes).to_os_string())
+}
+
+fn parse_initial_absolute_components(path: &Path) -> Option<VecDeque<OsString>> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    let mut out = VecDeque::new();
+    for component in components {
+        match component {
+            Component::Normal(segment) => {
+                let bytes = segment.as_bytes();
+                if bytes.is_empty() || bytes.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'/') {
+                    return None;
+                }
+                out.push_back(segment.to_os_string());
+                if out.len() > MAX_POLICY_PATH_COMPONENTS {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn resolve_symlink_target_components(
+    resolved_parent: &[OsString],
+    target: &OsStr,
+    remaining_pending: &VecDeque<OsString>,
+) -> Option<VecDeque<OsString>> {
+    let target_bytes = target.as_bytes();
+    if target_bytes.is_empty() || target_bytes.iter().any(|&b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let mut next: Vec<OsString> = if target_bytes.first() == Some(&b'/') {
+        Vec::new()
+    } else {
+        resolved_parent.to_vec()
+    };
+    let mut saw_root = false;
+    for component in Path::new(target).components() {
+        match component {
+            Component::RootDir if !saw_root && next.is_empty() => {
+                saw_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                next.pop()?;
+            }
+            Component::Normal(segment) => {
+                let seg_bytes = segment.as_bytes();
+                if seg_bytes.is_empty() || seg_bytes.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'/') {
+                    return None;
+                }
+                next.push(segment.to_os_string());
+            }
+            _ => return None,
+        }
+        if next.len() > MAX_POLICY_PATH_COMPONENTS {
+            return None;
+        }
+    }
+    for tail in remaining_pending {
+        next.push(tail.clone());
+        if next.len() > MAX_POLICY_PATH_COMPONENTS {
+            return None;
+        }
+    }
+    if next.is_empty() {
+        return None;
+    }
+    Some(VecDeque::from(next))
+}
+
+fn build_absolute_path(resolved: &[OsString], next: &OsString) -> PathBuf {
+    let mut path = PathBuf::from("/");
+    for part in resolved {
+        path.push(part);
+    }
+    path.push(next);
+    path
+}
+
+fn is_trusted_policy_ancestor_dir(path: &Path, uid: u32, mode: u32) -> bool {
+    if uid != 0 || (mode & 0o002) != 0 {
+        return false;
+    }
+    if (mode & 0o020) == 0 {
+        return true;
+    }
+    // NixOS mounts `/nix/store` as `0o1775 root:nixbld` (group-writable with sticky bit).
+    path == Path::new("/nix/store") && (mode & 0o1000) != 0
+}
+
+fn is_trusted_policy_regular_file(path: &Path, uid: u32, mode: u32) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFREG
+        && uid == 0
+        && (mode & 0o022) == 0
+        && is_allowed_nixos_store_policy_target(path, 0)
 }
 
 fn is_allowed_nixos_store_policy_target(canonical: &Path, symlink_uid: u32) -> bool {
@@ -2870,12 +3132,16 @@ fn is_allowed_nixos_store_policy_target(canonical: &Path, symlink_uid: u32) -> b
 }
 
 fn read_file_bounded(path: &Path, limit: u64, context: &str) -> Result<Vec<u8>, Error> {
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).map_err(
         |source| Error::Io {
             context: format!("open-{context}"),
             source,
         },
     )?;
+    read_opened_file_bounded(file, limit, context)
+}
+
+fn read_opened_file_bounded(mut file: fs::File, limit: u64, context: &str) -> Result<Vec<u8>, Error> {
     let metadata = file.metadata().map_err(|source| Error::Io {
         context: format!("stat-{context}"),
         source,
@@ -7051,20 +7317,117 @@ mod tests {
         fs::write(&target, b"{}").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        // Non-root symlink to a non-/nix/store file MUST fail closed (O_NOFOLLOW preserved).
+        // 1. Direct non-root symlink MUST fail closed with ELOOP.
         let err = read_policy_file_bounded(&link, MAX_POLICY_BYTES, "wrapper-policy")
             .expect_err("untrusted policy symlink must be rejected");
         assert!(err.to_string().contains("open-wrapper-policy"), "unexpected error: {err}");
 
-        // Pure predicate checks for NixOS root-owned /nix/store/ policy symlinks.
-        assert!(is_allowed_nixos_store_policy_target(
-            Path::new("/nix/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json"),
-            0,
-        ));
-        assert!(!is_allowed_nixos_store_policy_target(
-            Path::new("/nix/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json"),
-            1000,
-        ));
+        // 2. User-owned symlink parent pointing into a directory (Attack 1: parent swap TOCTOU) MUST fail
+        //    closed even if the final component is a symlink.
+        let real_dir = root.path().join("real-dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let inner_target = real_dir.join("policy-target.json");
+        let inner_link = real_dir.join("policy.json");
+        fs::write(&inner_target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&inner_target, &inner_link).unwrap();
+        let parent_link = root.path().join("evil-parent");
+        std::os::unix::fs::symlink(&real_dir, &parent_link).unwrap();
+        let via_parent_link = parent_link.join("policy.json");
+        let parent_err = read_policy_file_bounded(&via_parent_link, MAX_POLICY_BYTES, "wrapper-policy")
+            .expect_err("user-owned symlink parent must be rejected");
+        assert!(parent_err.to_string().contains("open-wrapper-policy"), "unexpected error: {parent_err}");
+
+        // Also test user-owned symlink parent pointing directly at `/etc/kiln` when present on host.
+        if Path::new("/etc/kiln/mantle-rust-cache-policy.json").symlink_metadata().is_ok() {
+            let etc_evil_parent = root.path().join("evil-etc-kiln");
+            std::os::unix::fs::symlink("/etc/kiln", &etc_evil_parent).unwrap();
+            let err = read_policy_file_bounded(
+                &etc_evil_parent.join("mantle-rust-cache-policy.json"),
+                MAX_POLICY_BYTES,
+                "wrapper-policy",
+            )
+            .expect_err("user-owned symlink parent to /etc/kiln must be rejected");
+            assert!(err.to_string().contains("open-wrapper-policy"), "unexpected error: {err}");
+        }
+
+        // 3. Mid-chain user-owned symlink (link1 -> mid_dir_link -> real_dir/policy.json) MUST fail closed.
+        let mid_dir_link = root.path().join("mid-dir-link");
+        std::os::unix::fs::symlink(&real_dir, &mid_dir_link).unwrap();
+        let outer_link = root.path().join("outer-chain.json");
+        std::os::unix::fs::symlink(mid_dir_link.join("policy.json"), &outer_link).unwrap();
+        let chain_err = read_policy_file_bounded(&outer_link, MAX_POLICY_BYTES, "wrapper-policy")
+            .expect_err("mid-chain user-owned symlink must be rejected");
+        assert!(chain_err.to_string().contains("open-wrapper-policy"), "unexpected error: {chain_err}");
+
+        // 4. Relative policy path on ELOOP fallback MUST fail closed.
+        let rel_direct_err = open_trusted_nixos_store_policy_file(Path::new("relative-policy.json"), "open-policy")
+            .expect_err("relative policy path must be rejected on ELOOP fallback");
+        assert!(rel_direct_err.to_string().contains("open-policy"), "unexpected error: {rel_direct_err}");
+
+        // Construct a real relative path reaching `link` from cwd without mutating process cwd.
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel_to_link = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, Component::Normal(_)) {
+                rel_to_link.push("..");
+            }
+        }
+        for component in link.components() {
+            if let Component::Normal(seg) = component {
+                rel_to_link.push(seg);
+            }
+        }
+        assert!(!rel_to_link.is_absolute());
+        let rel_err = read_policy_file_bounded(&rel_to_link, MAX_POLICY_BYTES, "wrapper-policy")
+            .expect_err("relative symlink policy path must fail closed");
+        assert!(rel_err.to_string().contains("open-wrapper-policy"), "unexpected error: {rel_err}");
+
+        // 5. Pure predicate checks for ancestor directory trust, final regular file trust, and symlink
+        //    target resolution.
+        assert!(is_trusted_policy_ancestor_dir(Path::new("/"), 0, 0o755));
+        assert!(is_trusted_policy_ancestor_dir(Path::new("/etc"), 0, 0o755));
+        assert!(is_trusted_policy_ancestor_dir(Path::new("/nix/store"), 0, 0o1775));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/nix/store"), 0, 0o0775));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/nix/store"), 0, 0o1777));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/etc"), 0, 0o775));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/tmp"), 0, 0o1777));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/etc"), 1000, 0o755));
+
+        let valid_store_file =
+            Path::new("/nix/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json");
+        assert!(is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFREG | 0o444));
+        assert!(!is_trusted_policy_regular_file(valid_store_file, 1000, libc::S_IFREG | 0o444));
+        assert!(!is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFREG | 0o664));
+        assert!(!is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFREG | 0o646));
+        assert!(!is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFLNK | 0o444));
+        assert!(!is_trusted_policy_regular_file(Path::new("/etc/policy.json"), 0, libc::S_IFREG | 0o444));
+
+        // Relative symlink target resolution & `..` escape rejection.
+        let parent_etc_kiln = vec![OsString::from("etc"), OsString::from("kiln")];
+        let resolved_rel = resolve_symlink_target_components(
+            &parent_etc_kiln,
+            OsStr::new("../static/kiln/mantle-rust-cache-policy.json"),
+            &VecDeque::new(),
+        )
+        .expect("relative symlink within /etc must resolve");
+        assert_eq!(
+            resolved_rel,
+            VecDeque::from(vec![
+                OsString::from("etc"),
+                OsString::from("static"),
+                OsString::from("kiln"),
+                OsString::from("mantle-rust-cache-policy.json"),
+            ]),
+        );
+        assert!(
+            resolve_symlink_target_components(&parent_etc_kiln, OsStr::new("../../../etc/shadow"), &VecDeque::new(),)
+                .is_none(),
+            "relative symlink escaping past / must be rejected",
+        );
+
+        // Pure predicate checks for NixOS root-owned /nix/store/ policy targets.
+        assert!(is_allowed_nixos_store_policy_target(valid_store_file, 0));
+        assert!(!is_allowed_nixos_store_policy_target(valid_store_file, 1000));
         for rejected in [
             "/nix/store/",
             "/nix/store/.",
