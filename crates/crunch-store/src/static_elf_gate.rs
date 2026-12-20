@@ -12,6 +12,8 @@
 //!   carrying stale `DT_RUNPATH` entries), while reporting `has_pt_dynamic`.
 //! - Symlink-safe bounded filesystem walk with zero `unsafe` and zero `std::os::unix`.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::io::Read;
@@ -866,125 +868,175 @@ fn walk_elf_arch_dir(
     Ok(())
 }
 
+const MAX_SYMLINK_RESOLUTION_STEPS: u32 = 4_096;
+
+enum PendingPathStep {
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
 /// Validate that a symlink inside `root` cannot resolve outside `root` / `canonical_root`.
+///
+/// Resolves component-by-component from `root`, expanding every intermediate symlink component
+/// before applying any subsequent `..` (matching POSIX path resolution semantics). Fails closed
+/// if any `..` pops above `root`, if any expanded symlink target is absolute, if the symlink hop
+/// or step budget is exceeded, or if `fs::canonicalize` resolves outside `canonical_root`.
 pub fn validate_symlink_stays_within_root(
     symlink_path: &Path,
     root: &Path,
     canonical_root: &Path,
 ) -> Result<(), Error> {
-    let mut current_link = symlink_path.to_path_buf();
-    for hop in 0..MAX_SYMLINK_ESCAPE_HOPS {
-        let target = fs::read_link(&current_link).map_err(|error| {
-            Error::Store(format!("ELF arch gate cannot read symlink '{}': {error}", current_link.display()))
-        })?;
-        if target.is_absolute() {
-            return Err(Error::Store(format!(
-                "ELF arch gate rejected '{}': absolute symlink target '{}' escapes staged root '{}'",
-                symlink_path.display(),
-                target.display(),
-                root.display()
-            )));
-        }
-        let Some(parent) = current_link.parent() else {
-            return Err(Error::Store(format!(
-                "ELF arch gate rejected '{}': symlink has no parent directory",
-                symlink_path.display()
-            )));
-        };
-        let resolved_rel = resolve_relative_within_root(parent, &target, root, symlink_path)?;
-        let candidate = root.join(&resolved_rel);
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if hop + 1 >= MAX_SYMLINK_ESCAPE_HOPS {
-                    return Err(Error::Store(format!(
-                        "ELF arch gate rejected '{}': symlink chain exceeds hop limit {MAX_SYMLINK_ESCAPE_HOPS}",
-                        symlink_path.display()
-                    )));
-                }
-                current_link = candidate;
-            }
-            Ok(_) => {
-                let canonical_target = fs::canonicalize(&candidate).map_err(|error| {
-                    Error::Store(format!(
-                        "ELF arch gate cannot canonicalize symlink target '{}': {error}",
-                        candidate.display()
-                    ))
-                })?;
-                if !canonical_target.starts_with(canonical_root) {
-                    return Err(Error::Store(format!(
-                        "ELF arch gate rejected '{}': symlink resolves to '{}' outside staged root '{}'",
-                        symlink_path.display(),
-                        canonical_target.display(),
-                        canonical_root.display()
-                    )));
-                }
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                return Err(Error::Store(format!(
-                    "ELF arch gate cannot inspect symlink target '{}': {error}",
-                    candidate.display()
-                )));
-            }
-        }
-    }
-    Err(Error::Store(format!(
-        "ELF arch gate rejected '{}': symlink chain exceeded hop limit",
-        symlink_path.display()
-    )))
-}
-
-fn resolve_relative_within_root(
-    parent: &Path,
-    target: &Path,
-    root: &Path,
-    symlink_path: &Path,
-) -> Result<PathBuf, Error> {
-    let rel_parent = parent.strip_prefix(root).map_err(|_| {
+    let rel_start = symlink_path.strip_prefix(root).map_err(|_| {
         Error::Store(format!(
-            "ELF arch gate rejected '{}': symlink parent '{}' is outside staged root '{}'",
+            "ELF arch gate rejected '{}': symlink is outside staged root '{}'",
             symlink_path.display(),
-            parent.display(),
             root.display()
         ))
     })?;
-    let mut segments: Vec<std::ffi::OsString> = rel_parent
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part.to_os_string()),
-            _ => None,
-        })
-        .collect();
-    for component in target.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(part) => segments.push(part.to_os_string()),
-            Component::ParentDir => {
-                if segments.pop().is_none() {
+
+    let mut pending: VecDeque<PendingPathStep> = VecDeque::new();
+    push_relative_steps_back(rel_start, symlink_path, root, &mut pending)?;
+    assert!(!pending.is_empty(), "validated symlink path must contain at least one relative component");
+
+    let mut resolved: Vec<OsString> = Vec::new();
+    let mut hops: u32 = 0;
+    let mut steps: u32 = 0;
+
+    while let Some(step) = pending.pop_front() {
+        steps = steps.saturating_add(1);
+        if steps > MAX_SYMLINK_RESOLUTION_STEPS {
+            return Err(Error::Store(format!(
+                "ELF arch gate rejected '{}': symlink resolution exceeded step limit {MAX_SYMLINK_RESOLUTION_STEPS}",
+                symlink_path.display()
+            )));
+        }
+        match step {
+            PendingPathStep::CurDir => {}
+            PendingPathStep::ParentDir => {
+                if resolved.pop().is_none() {
                     return Err(Error::Store(format!(
-                        "ELF arch gate rejected '{}': relative symlink '{}' escapes staged root '{}'",
+                        "ELF arch gate rejected '{}': symlink resolution with '..' escapes staged root '{}'",
                         symlink_path.display(),
-                        target.display(),
                         root.display()
                     )));
                 }
             }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::Store(format!(
-                    "ELF arch gate rejected '{}': absolute symlink target '{}' escapes staged root '{}'",
-                    symlink_path.display(),
-                    target.display(),
-                    root.display()
-                )));
+            PendingPathStep::Normal(segment) => {
+                resolved.push(segment);
+                let candidate = join_segments_under_root(root, &resolved);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops = hops.saturating_add(1);
+                        if hops > MAX_SYMLINK_ESCAPE_HOPS {
+                            return Err(Error::Store(format!(
+                                "ELF arch gate rejected '{}': symlink chain exceeds hop limit {MAX_SYMLINK_ESCAPE_HOPS}",
+                                symlink_path.display()
+                            )));
+                        }
+                        let target = fs::read_link(&candidate).map_err(|error| {
+                            Error::Store(format!(
+                                "ELF arch gate cannot read symlink '{}': {error}",
+                                candidate.display()
+                            ))
+                        })?;
+                        if target.is_absolute() {
+                            return Err(Error::Store(format!(
+                                "ELF arch gate rejected '{}': absolute symlink target '{}' escapes staged root '{}'",
+                                symlink_path.display(),
+                                target.display(),
+                                root.display()
+                            )));
+                        }
+                        // Pop the symlink component itself so `resolved` points to its parent dir,
+                        // then prepend its target components BEFORE any remaining steps (including `..`).
+                        let _ = resolved.pop();
+                        prepend_relative_steps(&target, symlink_path, root, &mut pending)?;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Error::Store(format!(
+                            "ELF arch gate cannot inspect symlink target '{}': {error}",
+                            candidate.display()
+                        )));
+                    }
+                }
             }
         }
     }
-    let mut out = PathBuf::new();
-    for segment in segments {
-        out.push(segment);
+
+    // Defense-in-depth: if the OS can canonicalize either `symlink_path` or the resolved target,
+    // both MUST stay strictly inside `canonical_root`.
+    let final_candidate = join_segments_under_root(root, &resolved);
+    for check_path in [symlink_path, final_candidate.as_path()] {
+        if let Ok(canonical_target) = fs::canonicalize(check_path)
+            && !canonical_target.starts_with(canonical_root)
+        {
+            return Err(Error::Store(format!(
+                "ELF arch gate rejected '{}': symlink resolves to '{}' outside staged root '{}'",
+                symlink_path.display(),
+                canonical_target.display(),
+                canonical_root.display()
+            )));
+        }
     }
-    Ok(out)
+    Ok(())
+}
+
+fn push_relative_steps_back(
+    path: &Path,
+    symlink_path: &Path,
+    root: &Path,
+    pending: &mut VecDeque<PendingPathStep>,
+) -> Result<(), Error> {
+    for component in path.components() {
+        pending.push_back(convert_relative_component(component, path, symlink_path, root)?);
+    }
+    Ok(())
+}
+
+fn prepend_relative_steps(
+    target: &Path,
+    symlink_path: &Path,
+    root: &Path,
+    pending: &mut VecDeque<PendingPathStep>,
+) -> Result<(), Error> {
+    let mut target_steps = Vec::new();
+    for component in target.components() {
+        target_steps.push(convert_relative_component(component, target, symlink_path, root)?);
+    }
+    for step in target_steps.into_iter().rev() {
+        pending.push_front(step);
+    }
+    Ok(())
+}
+
+fn convert_relative_component(
+    component: Component<'_>,
+    source_path: &Path,
+    symlink_path: &Path,
+    root: &Path,
+) -> Result<PendingPathStep, Error> {
+    match component {
+        Component::CurDir => Ok(PendingPathStep::CurDir),
+        Component::ParentDir => Ok(PendingPathStep::ParentDir),
+        Component::Normal(part) => Ok(PendingPathStep::Normal(part.to_os_string())),
+        Component::RootDir | Component::Prefix(_) => Err(Error::Store(format!(
+            "ELF arch gate rejected '{}': absolute symlink target '{}' escapes staged root '{}'",
+            symlink_path.display(),
+            source_path.display(),
+            root.display()
+        ))),
+    }
+}
+
+fn join_segments_under_root(root: &Path, segments: &[OsString]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for segment in segments {
+        path.push(segment);
+    }
+    path
 }
 
 fn verify_elf_arch_reader<R: Read + Seek>(
@@ -1463,5 +1515,51 @@ mod tests {
         let elf32_err =
             verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64).expect_err("32-bit libstdc++.so.6 must fail");
         assert!(elf32_err.to_string().contains("ELFCLASS32"), "unexpected error: {elf32_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elf_arch_gate_rejects_intermediate_symlink_parent_traversal_and_allows_internal_chains() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staged = temp.path().join("pkg");
+        let outside = temp.path().join("outside-secret");
+        fs::create_dir_all(staged.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(staged.join("lib")).expect("mkdir lib");
+        fs::write(&outside, b"top-secret").expect("write outside");
+
+        let x86_lib = build_elf_header_fixture(ELFCLASS64, ELFDATA2LSB, ET_DYN, EM_X86_64);
+        fs::write(staged.join("lib/libfoo.so.1.0"), &x86_lib).expect("write real lib");
+
+        // 1. Legitimate internal multi-hop chain: libfoo.so -> libfoo.so.1 -> libfoo.so.1.0.
+        std::os::unix::fs::symlink("libfoo.so.1.0", staged.join("lib/libfoo.so.1")).expect("link 1");
+        std::os::unix::fs::symlink("libfoo.so.1", staged.join("lib/libfoo.so")).expect("link 2");
+        let ok = verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64)
+            .expect("legitimate internal multi-hop symlink chain must pass");
+        assert_eq!(ok.verified_elf_files.len(), 1);
+
+        // 2. Intermediate symlink + `..` escape: sub/up -> .., sub/esc -> up/../outside-secret.
+        std::os::unix::fs::symlink("..", staged.join("sub/up")).expect("create sub/up -> ..");
+        let esc_secret = staged.join("sub/esc");
+        std::os::unix::fs::symlink("up/../outside-secret", &esc_secret).expect("create escape symlink");
+        let secret_err = verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64)
+            .expect_err("intermediate symlink + '..' escaping to outside-secret must fail closed");
+        assert!(secret_err.to_string().contains("escapes staged root"), "unexpected error: {secret_err}");
+        fs::remove_file(&esc_secret).expect("remove esc");
+
+        // 3. Intermediate symlink + `..` landing on parent of root: sub/esc -> up/..
+        std::os::unix::fs::symlink("up/..", &esc_secret).expect("create up/.. escape symlink");
+        let parent_err = verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64)
+            .expect_err("intermediate symlink + '..' landing outside root must fail closed");
+        assert!(parent_err.to_string().contains("escapes staged root"), "unexpected error: {parent_err}");
+        fs::remove_file(&esc_secret).expect("remove esc");
+
+        // 4. Symlink loop must fail closed via hop budget.
+        let loop_a = staged.join("lib/loop_a");
+        let loop_b = staged.join("lib/loop_b");
+        std::os::unix::fs::symlink("loop_b", &loop_a).expect("loop a");
+        std::os::unix::fs::symlink("loop_a", &loop_b).expect("loop b");
+        let loop_err =
+            verify_elf_arch_staged_path(&staged, Elf64TargetArch::X86_64).expect_err("symlink loop must fail closed");
+        assert!(loop_err.to_string().contains("hop limit"), "unexpected error: {loop_err}");
     }
 }

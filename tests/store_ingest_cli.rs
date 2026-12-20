@@ -1157,4 +1157,28 @@ fn cli_store_add_path_stamp_provenance_stamps_copy_without_mutating_source() {
         prov_stdout.contains("mantle.slsa-provenance.v1"),
         "stamped provenance should contain SLSA v1 schema, got: {prov_stdout}"
     );
+
+    // Special file (Unix socket) inside staged dir must fail closed under `--stamp-provenance`.
+    #[cfg(unix)]
+    {
+        let sock_dir = temp.path().join("sock-pkg");
+        fs::create_dir_all(sock_dir.join("bin")).expect("mkdir sock bin");
+        fs::write(sock_dir.join("bin/tern-tool"), &x86_elf).expect("write sock elf");
+        let _listener = std::os::unix::net::UnixListener::bind(sock_dir.join("ctrl.sock")).expect("bind unix socket");
+        let sock_state = temp.path().join("sock-state");
+        let sock_store = temp.path().join("sock-store");
+        let sock_fail = mantle_cmd_hermetic_path()
+            .args(["--nix-compat", "--store"])
+            .arg(&sock_store)
+            .arg("--state-dir")
+            .arg(&sock_state)
+            .args(["store", "add-path", "--name", "sock-pkg", "--stamp-provenance"])
+            .arg(&sock_dir)
+            .output()
+            .expect("run stamp-provenance with special file");
+        assert!(!sock_fail.status.success(), "special file must fail closed under --stamp-provenance");
+        assert!(String::from_utf8_lossy(&sock_fail.stderr).contains("unsupported special file"));
+        assert!(!sock_state.exists());
+        assert!(!sock_store.exists());
+    }
 }

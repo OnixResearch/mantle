@@ -5159,6 +5159,11 @@ fn copy_dir_tree_contained(src_root: &Path, dst_root: &Path) -> Result<(), RunEr
                 stack.push((src_entry, dst_entry, depth.saturating_add(1)));
             } else if meta.file_type().is_file() {
                 copy_file_preserving_mode(&src_entry, &dst_entry)?;
+            } else {
+                return Err(RunError::Build(format!(
+                    "store add-path --stamp-provenance rejected unsupported special file '{}'",
+                    src_entry.display()
+                )));
             }
         }
     }

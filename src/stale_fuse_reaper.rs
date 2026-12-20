@@ -134,12 +134,13 @@ pub fn discover_sandbox_mounts(state_dir: &Path) -> Result<Vec<PathBuf>, String>
 /// `<state_dir>/build-work` without mutating host state.
 pub fn discover_orphaned_sandbox_mounts(state_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let discovered = discover_sandbox_mounts(state_dir)?;
+    let allowed_roots = candidate_state_roots(state_dir);
     let mut orphaned = Vec::with_capacity(discovered.len());
     for mount_path in discovered {
         let Some(sandbox_dir) = mount_path.parent() else {
             continue;
         };
-        if !sandbox_dir_has_live_owner(sandbox_dir) {
+        if !sandbox_dir_has_live_owner_under_roots(sandbox_dir, &allowed_roots) {
             orphaned.push(mount_path);
         }
     }
@@ -196,7 +197,7 @@ pub fn reap_stale_sandbox_mounts(state_dir: &Path) -> StaleMountRepairReport {
             });
             continue;
         };
-        if sandbox_dir_has_live_owner(sandbox_dir) {
+        if sandbox_dir_has_live_owner_under_roots(sandbox_dir, &allowed_roots) {
             report.active_mounts_skipped.push(mount_label);
             continue;
         }
@@ -431,20 +432,53 @@ const fn libc_enotconn_code() -> i32 {
     107
 }
 
-/// Detect whether `sandbox_dir` currently has a live owner process.
+/// Build all logical and canonical path aliases for `sandbox_dir` across `allowed_roots`
+/// so live processes launched via a symlinked `--state-dir` match `/proc/<pid>` entries
+/// even when `/proc/self/mountinfo` reports the canonicalized mount path.
+pub(crate) fn sandbox_dir_aliases(sandbox_dir: &Path, allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut aliases = Vec::with_capacity(allowed_roots.len().saturating_add(2));
+    aliases.push(sandbox_dir.to_path_buf());
+
+    let mut matched_rel: Option<PathBuf> = None;
+    for root in allowed_roots {
+        if let Ok(rel) = sandbox_dir.strip_prefix(root) {
+            matched_rel = Some(rel.to_path_buf());
+            break;
+        }
+    }
+    if let Some(rel) = matched_rel {
+        for root in allowed_roots {
+            let alias = root.join(&rel);
+            if !aliases.contains(&alias) {
+                aliases.push(alias);
+            }
+        }
+    }
+    if let Ok(canonical) = fs::canonicalize(sandbox_dir)
+        && !aliases.contains(&canonical)
+    {
+        aliases.push(canonical);
+    }
+    assert!(!aliases.is_empty(), "sandbox_dir_aliases must include at least sandbox_dir");
+    aliases
+}
+
+/// Detect whether `sandbox_dir` currently has a live owner process across all logical and
+/// canonical `allowed_roots` aliases.
 ///
 /// Pure-Rust, `#![forbid(unsafe_code)]` best-effort check:
 /// 1. Checks `*.pid` / `*.lock` files inside `sandbox_dir` for a live numeric PID.
 /// 2. Scans `/proc/<pid>` (bounded) for any other live process whose `cwd`, `cmdline`, or open file
-///    descriptors reference `sandbox_dir`.
-pub(crate) fn sandbox_dir_has_live_owner(sandbox_dir: &Path) -> bool {
+///    descriptors reference any alias of `sandbox_dir`.
+pub(crate) fn sandbox_dir_has_live_owner_under_roots(sandbox_dir: &Path, allowed_roots: &[PathBuf]) -> bool {
     if !sandbox_dir.is_absolute() {
         return true;
     }
     if sandbox_dir_has_live_pid_lock(sandbox_dir) {
         return true;
     }
-    proc_table_references_path(sandbox_dir)
+    let aliases = sandbox_dir_aliases(sandbox_dir, allowed_roots);
+    proc_table_references_any_path(&aliases)
 }
 
 fn sandbox_dir_has_live_pid_lock(sandbox_dir: &Path) -> bool {
@@ -495,11 +529,11 @@ fn pid_is_alive(pid: u32) -> bool {
     PathBuf::from(format!("/proc/{pid}")).is_dir()
 }
 
-fn proc_table_references_path(target_dir: &Path) -> bool {
+fn proc_table_references_any_path(aliases: &[PathBuf]) -> bool {
     let Ok(proc_entries) = fs::read_dir("/proc") else {
         return false;
     };
-    let target_bytes = target_dir.to_string_lossy();
+    let alias_strs: Vec<String> = aliases.iter().map(|path| path.to_string_lossy().into_owned()).collect();
     let self_pid = std::process::id();
     let mut scanned_pids: u32 = 0;
 
@@ -519,22 +553,22 @@ fn proc_table_references_path(target_dir: &Path) -> bool {
             break;
         }
         let proc_dir = entry.path();
-        if pid_references_sandbox_dir(&proc_dir, target_dir, &target_bytes) {
+        if pid_references_any_sandbox_alias(&proc_dir, aliases, &alias_strs) {
             return true;
         }
     }
     false
 }
 
-fn pid_references_sandbox_dir(proc_dir: &Path, target_dir: &Path, target_str: &str) -> bool {
+fn pid_references_any_sandbox_alias(proc_dir: &Path, aliases: &[PathBuf], alias_strs: &[String]) -> bool {
     if let Ok(cwd) = fs::read_link(proc_dir.join("cwd"))
-        && cwd.starts_with(target_dir)
+        && aliases.iter().any(|alias| cwd.starts_with(alias))
     {
         return true;
     }
     if let Ok(cmdline) = fs::read(proc_dir.join("cmdline"))
         && cmdline.len() <= MAX_CMDLINE_BYTES
-        && cmdline_contains_path(&cmdline, target_str.as_bytes())
+        && cmdline_matches_any_alias(&cmdline, alias_strs)
     {
         return true;
     }
@@ -548,12 +582,16 @@ fn pid_references_sandbox_dir(proc_dir: &Path, target_dir: &Path, target_str: &s
             break;
         }
         if let Ok(fd_target) = fs::read_link(fd_entry.path())
-            && fd_target.starts_with(target_dir)
+            && aliases.iter().any(|alias| fd_target.starts_with(alias))
         {
             return true;
         }
     }
     false
+}
+
+fn cmdline_matches_any_alias(cmdline: &[u8], alias_strs: &[String]) -> bool {
+    alias_strs.iter().any(|alias| cmdline_contains_path(cmdline, alias.as_bytes()))
 }
 
 fn cmdline_contains_path(cmdline: &[u8], needle: &[u8]) -> bool {
@@ -722,5 +760,34 @@ mod tests {
 
         fs::write(dead_dir.join("sandbox.pid"), "4194300\n").expect("write unlikely dead pid");
         assert!(!sandbox_dir_has_live_pid_lock(&dead_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_dir_aliases_include_symlinked_state_dir_and_match_bwrap_cmdline() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let real_state = temp.path().join("real-state");
+        let symlink_state = temp.path().join("link-state");
+        let real_sandbox = real_state.join("build-work/sandbox-local/job-99");
+        fs::create_dir_all(&real_sandbox).expect("create real sandbox");
+        std::os::unix::fs::symlink(&real_state, &symlink_state).expect("symlink state dir");
+
+        let allowed_roots = candidate_state_roots(&symlink_state);
+        assert!(allowed_roots.contains(&symlink_state));
+        let canonical_state = fs::canonicalize(&real_state).expect("canonical state");
+        assert!(allowed_roots.contains(&canonical_state));
+
+        // Mountinfo reports the canonical path, while bwrap cmdline carries the logical symlink path.
+        let canonical_sandbox = canonical_state.join("build-work/sandbox-local/job-99");
+        let aliases = sandbox_dir_aliases(&canonical_sandbox, &allowed_roots);
+        let logical_sandbox = symlink_state.join("build-work/sandbox-local/job-99");
+        assert!(aliases.contains(&canonical_sandbox));
+        assert!(aliases.contains(&logical_sandbox));
+
+        let alias_strs: Vec<String> = aliases.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let fake_bwrap_cmdline =
+            format!("bwrap\0--ro-bind\0{}/host_inputs_dir\0/nix/store\0", logical_sandbox.display());
+        assert!(cmdline_matches_any_alias(fake_bwrap_cmdline.as_bytes(), &alias_strs));
+        assert!(!cmdline_matches_any_alias(b"bwrap\0--ro-bind\0/other/dir\0/nix/store\0", &alias_strs));
     }
 }
