@@ -520,16 +520,20 @@ pub fn synthesize_rustc_output_contracts(
         }]);
     }
 
-    let (base_dir, output_stem_override) = if let Some(out_dir) = &parsed.out_dir {
-        (resolve_path(&work_dir, out_dir)?, None)
+    if parsed.out_dir.is_none() && parsed.output_file.is_some() && crate_types.len() > 1 {
+        return Err(RustCacheError::new("rustc-argv-output-file-multiple-crate-types-unsupported"));
+    }
+
+    let (base_dir, output_stem_override, output_link_basename_override) = if let Some(out_dir) = &parsed.out_dir {
+        (resolve_path(&work_dir, out_dir)?, None, None)
     } else if let Some(out_file) = &parsed.output_file {
         let resolved = resolve_path(&work_dir, out_file)?;
         let parent = path_parent(&resolved)?;
         let basename = path_basename(&resolved)?;
         let stem = basename.rsplit_once('.').map_or(basename, |(s, _)| s).to_string();
-        (parent.to_string(), Some(stem))
+        (parent.to_string(), Some(stem), Some(basename.to_string()))
     } else {
-        (work_dir.clone(), None)
+        (work_dir.clone(), None, None)
     };
 
     let mut contracts = BTreeSet::new();
@@ -615,9 +619,20 @@ pub fn synthesize_rustc_output_contracts(
                 )?;
             }
             RustcEmitKind::Link => {
-                for &crate_type in &crate_types {
-                    let (filename, executable) = naming.link_filename(&crate_name, extra, crate_type);
-                    insert_dir_contract(&mut contracts, &base_dir, filename, max_bytes_per_output, executable)?;
+                if let Some(link_basename) = &output_link_basename_override {
+                    let (_, executable) = naming.link_filename(&crate_name, extra, crate_types[0]);
+                    insert_dir_contract(
+                        &mut contracts,
+                        &base_dir,
+                        link_basename.clone(),
+                        max_bytes_per_output,
+                        executable,
+                    )?;
+                } else {
+                    for &crate_type in &crate_types {
+                        let (filename, executable) = naming.link_filename(&crate_name, extra, crate_type);
+                        insert_dir_contract(&mut contracts, &base_dir, filename, max_bytes_per_output, executable)?;
+                    }
                 }
             }
         }
@@ -642,6 +657,9 @@ pub fn synthesize_cargo_output_contracts(
 
 /// Normalize ephemeral host staging directory paths in a `.d` dep-info payload
 /// into the canonical `/mantle-out/` prefix before cache publication.
+///
+/// Only matches prefixes at leading Makefile token boundaries so interior path
+/// components of user source files are never corrupted.
 #[must_use]
 pub fn canonicalize_dep_info_bytes(bytes: &[u8], host_stage_root: &str) -> Vec<u8> {
     let trimmed = host_stage_root.trim_end_matches('/');
@@ -650,11 +668,14 @@ pub fn canonicalize_dep_info_bytes(bytes: &[u8], host_stage_root: &str) -> Vec<u
     }
     let escaped_from = format!("{}/", escape_makefile_path(trimmed));
     let canonical_to = format!("{CANONICAL_SANDBOX_STAGE_ROOT}/");
-    replace_byte_pattern(bytes, escaped_from.as_bytes(), canonical_to.as_bytes())
+    replace_prefix_at_token_boundary(bytes, escaped_from.as_bytes(), canonical_to.as_bytes())
 }
 
 /// Relocalize canonical `/mantle-out/` prefixes in a `.d` dep-info payload to
 /// the host destination output directory `<real_out_dir>/` during commit/restore.
+///
+/// Only matches prefixes at leading Makefile token boundaries so a source path
+/// such as `/home/user/mantle-out/src/lib.rs` is never corrupted.
 #[must_use]
 pub fn relocalize_dep_info_bytes(bytes: &[u8], real_out_dir: &str) -> Vec<u8> {
     let trimmed = real_out_dir.trim_end_matches('/');
@@ -663,7 +684,14 @@ pub fn relocalize_dep_info_bytes(bytes: &[u8], real_out_dir: &str) -> Vec<u8> {
     }
     let canonical_from = format!("{CANONICAL_SANDBOX_STAGE_ROOT}/");
     let escaped_to = format!("{}/", escape_makefile_path(trimmed));
-    replace_byte_pattern(bytes, canonical_from.as_bytes(), escaped_to.as_bytes())
+    replace_prefix_at_token_boundary(bytes, canonical_from.as_bytes(), escaped_to.as_bytes())
+}
+
+/// Resolve and lexically normalize a path against `working_directory`,
+/// rejecting NUL bytes and any `..` traversal component fail-closed.
+pub fn resolve_normalized_path(working_directory: &str, raw: &str) -> Result<String, RustCacheError> {
+    let work_dir = normalize_absolute_path(working_directory)?;
+    resolve_path(&work_dir, raw)
 }
 
 fn escape_makefile_path(path: &str) -> String {
@@ -677,14 +705,36 @@ fn escape_makefile_path(path: &str) -> String {
     out
 }
 
-fn replace_byte_pattern(input: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+fn is_leading_token_boundary(input: &[u8], cursor: usize) -> bool {
+    if cursor == 0 {
+        return true;
+    }
+    match input[cursor - 1] {
+        b'\n' | b'\r' | b'\t' => true,
+        b' ' => {
+            let mut backslashes = 0usize;
+            let mut idx = cursor - 1;
+            while idx > 0 && input[idx - 1] == b'\\' {
+                backslashes += 1;
+                idx -= 1;
+            }
+            backslashes.is_multiple_of(2)
+        }
+        _ => false,
+    }
+}
+
+fn replace_prefix_at_token_boundary(input: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     if from.is_empty() || input.len() < from.len() {
         return input.to_vec();
     }
     let mut output = Vec::with_capacity(input.len());
     let mut cursor = 0usize;
     while cursor < input.len() {
-        if cursor + from.len() <= input.len() && &input[cursor..cursor + from.len()] == from {
+        if cursor + from.len() <= input.len()
+            && is_leading_token_boundary(input, cursor)
+            && &input[cursor..cursor + from.len()] == from
+        {
             output.extend_from_slice(to);
             cursor += from.len();
         } else {
@@ -926,22 +976,69 @@ mod tests {
         assert_eq!(single[0].staged_relative_path, "mybin");
         assert_eq!(single[0].destination_path, "/out/mybin");
         assert!(single[0].executable);
+
+        // Multi-emit with `-o /out/mybin --emit=dep-info,link` uses `mybin` for link and `mybin.d` for
+        // dep-info.
+        let dash_o_multi = strs(&[
+            "--crate-name=app",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "-o",
+            "/out/mybin",
+            "src/main.rs",
+        ]);
+        let multi = synthesize_cargo_output_contracts(&dash_o_multi, "/work", 1_048_576).unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].staged_relative_path, "mybin");
+        assert_eq!(multi[0].destination_path, "/out/mybin");
+        assert!(multi[0].executable);
+        assert_eq!(multi[1].staged_relative_path, "mybin.d");
+        assert_eq!(multi[1].destination_path, "/out/mybin.d");
+        assert!(!multi[1].executable);
+
+        // `-o` with multiple crate types fails closed.
+        let dash_o_multi_ct = strs(&[
+            "--crate-name=app",
+            "--crate-type=bin,lib",
+            "--emit=dep-info,link",
+            "-o",
+            "/out/mybin",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            synthesize_cargo_output_contracts(&dash_o_multi_ct, "/work", 1_048_576),
+            Err(RustCacheError::new("rustc-argv-output-file-multiple-crate-types-unsupported"))
+        );
     }
 
     #[test]
     fn canonicalizes_and_relocalizes_dep_info_paths_cleanly() {
-        let raw = b"/tmp/target/deps/.mantle-rustc-abc.stage/demo.d: /work/src/lib.rs\n\n/tmp/target/deps/.mantle-rustc-abc.stage/libdemo.rlib: /work/src/lib.rs\n";
+        let raw = concat!(
+            "/tmp/target/deps/.mantle-rustc-abc.stage/demo.d: ",
+            "/home/user/mantle-out/src/lib.rs /dir/with\\ /mantle-out/a.rs\n\n",
+            "/tmp/target/deps/.mantle-rustc-abc.stage/libdemo.rlib: ",
+            "/home/user/mantle-out/src/lib.rs\n",
+        )
+        .as_bytes();
         let canonical = canonicalize_dep_info_bytes(raw, "/tmp/target/deps/.mantle-rustc-abc.stage");
         let canonical_str = core::str::from_utf8(&canonical).unwrap();
-        assert!(canonical_str.contains("/mantle-out/demo.d: /work/src/lib.rs"));
-        assert!(canonical_str.contains("/mantle-out/libdemo.rlib: /work/src/lib.rs"));
+        assert!(canonical_str.contains("/mantle-out/demo.d: /home/user/mantle-out/src/lib.rs"));
+        assert!(canonical_str.contains("/mantle-out/libdemo.rlib: /home/user/mantle-out/src/lib.rs"));
         assert!(!canonical_str.contains(".stage"));
 
         let relocalized = relocalize_dep_info_bytes(&canonical, "/host/build/target/debug/deps");
         let reloc_str = core::str::from_utf8(&relocalized).unwrap();
-        assert!(reloc_str.contains("/host/build/target/debug/deps/demo.d: /work/src/lib.rs"));
-        assert!(reloc_str.contains("/host/build/target/debug/deps/libdemo.rlib: /work/src/lib.rs"));
-        assert!(!reloc_str.contains("/mantle-out/"));
+        assert!(
+            reloc_str.contains(
+                "/host/build/target/debug/deps/demo.d: /home/user/mantle-out/src/lib.rs /dir/with\\ /mantle-out/a.rs"
+            ),
+            "interior `/mantle-out/` or escaped-space paths must never be corrupted:\n{reloc_str}"
+        );
+        assert!(
+            reloc_str.contains("/host/build/target/debug/deps/libdemo.rlib: /home/user/mantle-out/src/lib.rs"),
+            "{reloc_str}"
+        );
+        assert!(!reloc_str.starts_with("/mantle-out/"));
     }
 
     #[test]

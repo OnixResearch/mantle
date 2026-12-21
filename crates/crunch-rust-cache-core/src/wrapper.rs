@@ -24,6 +24,7 @@ pub use crate::rustc_argv::RustcEmitSpec;
 pub use crate::rustc_argv::canonicalize_dep_info_bytes;
 pub use crate::rustc_argv::parse_rustc_invocation;
 pub use crate::rustc_argv::relocalize_dep_info_bytes;
+pub use crate::rustc_argv::resolve_normalized_path;
 pub use crate::rustc_argv::synthesize_cargo_output_contracts;
 pub use crate::rustc_argv::synthesize_rustc_output_contracts;
 use crate::validate_rust_action;
@@ -860,12 +861,12 @@ fn validate_manifest_action_bindings(input: &WrapperInvocationManifestInput) -> 
 }
 
 fn action_binding_fact_digest<'a>(action: &'a RustUnitAction, name: &str) -> Option<&'a str> {
-    action
-        .input
-        .build_script_facts
-        .iter()
-        .find(|fact| fact.name == name)
-        .map(|fact| fact.value_digest_blake3.as_str())
+    let mut matched = action.input.build_script_facts.iter().filter(|fact| fact.name == name);
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(first.value_digest_blake3.as_str())
 }
 
 fn declared_input_for_role<'a>(inputs: &'a [DeclaredInput], role: &str) -> Result<&'a DeclaredInput, RustCacheError> {
@@ -1642,6 +1643,19 @@ mod tests {
         unbound_action.action = action();
         assert_eq!(
             seal_wrapper_manifest(unbound_action),
+            Err(RustCacheError::new("rustc-wrapper-manifest-arguments-binding-invalid"))
+        );
+
+        // Duplicate binding fact name with two distinct digests MUST fail closed.
+        let mut dup_fact = base.input.clone();
+        let mut dup_action_input = dup_fact.action.input.clone();
+        dup_action_input.build_script_facts.push(RustBuildFact {
+            name: MANIFEST_ARGUMENTS_BINDING_FACT.to_string(),
+            value_digest_blake3: DIGEST_B.to_string(),
+        });
+        dup_fact.action = canonical_rust_action(dup_action_input).unwrap();
+        assert_eq!(
+            seal_wrapper_manifest(dup_fact),
             Err(RustCacheError::new("rustc-wrapper-manifest-arguments-binding-invalid"))
         );
     }

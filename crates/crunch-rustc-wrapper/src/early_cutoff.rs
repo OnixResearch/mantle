@@ -1388,6 +1388,7 @@ fn compute_abi_cutoff_action_digest_internal(
                 fact.name.as_str(),
                 crunch_rust_cache_core::wrapper::MANIFEST_ARGUMENTS_BINDING_FACT
                     | crunch_rust_cache_core::wrapper::MANIFEST_INPUTS_BINDING_FACT
+                    | crunch_rust_cache_core::wrapper::MANIFEST_OUTPUTS_BINDING_FACT
             )
         })
         .collect();

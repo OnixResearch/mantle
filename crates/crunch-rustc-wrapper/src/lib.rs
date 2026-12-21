@@ -106,6 +106,7 @@ use crunch_rust_cache_core::wrapper::classify_wrapper_request;
 use crunch_rust_cache_core::wrapper::environment_identity_blake3;
 use crunch_rust_cache_core::wrapper::parse_rustc_invocation;
 use crunch_rust_cache_core::wrapper::relocalize_dep_info_bytes;
+use crunch_rust_cache_core::wrapper::resolve_normalized_path;
 use crunch_rust_cache_core::wrapper::seal_wrapper_manifest;
 use crunch_rust_cache_core::wrapper::seal_wrapper_receipt;
 use crunch_rust_cache_core::wrapper::seal_wrapper_request;
@@ -705,44 +706,70 @@ fn extract_top_level_schema_prefix(prefix: &[u8]) -> Option<String> {
         return None;
     }
     index += 1;
-    let mut depth = 1usize;
-    while index < prefix.len() {
+    loop {
         index = skip_json_ws(prefix, index);
-        let &byte = prefix.get(index)?;
-        if depth == 1 && byte == b'"' {
-            let (key, next_idx) = parse_json_simple_string(prefix, index)?;
-            index = skip_json_ws(prefix, next_idx);
-            if prefix.get(index) != Some(&b':') {
-                return None;
-            }
-            index = skip_json_ws(prefix, index + 1);
-            if key == "schema" {
-                let (value, _) = parse_json_simple_string(prefix, index)?;
-                return Some(value);
-            }
-            continue;
+        match prefix.get(index)? {
+            b'}' => return None,
+            b'"' => {}
+            _ => return None,
         }
-        match byte {
-            b'"' => {
-                index = skip_json_string(prefix, index)?;
-            }
-            b'{' | b'[' => {
-                depth = depth.saturating_add(1);
-                index += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {
-                index += 1;
-            }
+        let (key, next_idx) = parse_json_simple_string(prefix, index)?;
+        index = skip_json_ws(prefix, next_idx);
+        if prefix.get(index) != Some(&b':') {
+            return None;
+        }
+        index = skip_json_ws(prefix, index + 1);
+        if key == "schema" {
+            let (value, _) = parse_json_simple_string(prefix, index)?;
+            return Some(value);
+        }
+        index = skip_json_value(prefix, index)?;
+        index = skip_json_ws(prefix, index);
+        match prefix.get(index)? {
+            b',' => index += 1,
+            b'}' => return None,
+            _ => return None,
         }
     }
-    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let &first = bytes.get(start)?;
+    match first {
+        b'"' => skip_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            let mut index = start + 1;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'"' => index = skip_json_string(bytes, index)?,
+                    b'{' | b'[' => {
+                        depth = depth.checked_add(1)?;
+                        index += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        index += 1;
+                        if depth == 0 {
+                            return Some(index);
+                        }
+                    }
+                    _ => index += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut index = start;
+            while let Some(&b) = bytes.get(index) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                index += 1;
+            }
+            if index > start { Some(index) } else { None }
+        }
+    }
 }
 
 fn skip_json_ws(bytes: &[u8], mut index: usize) -> usize {
@@ -1018,7 +1045,9 @@ fn admit_synthesized_cargo_request(
     let Some(raw_source) = &parsed.source_file else {
         return fail(WrapperBypassClass::InputMissing);
     };
-    let source_path = resolve_host_input_path(&request.input.working_directory, raw_source);
+    let Ok(source_path) = resolve_host_input_path(&request.input.working_directory, raw_source) else {
+        return fail(WrapperBypassClass::InputOutOfRoot);
+    };
     let Some(source_text) = source_path.to_str().map(str::to_string) else {
         return fail(WrapperBypassClass::InputUnclassified);
     };
@@ -1056,7 +1085,9 @@ fn admit_synthesized_cargo_request(
     let self_destinations: BTreeSet<&str> = expected_outputs.iter().map(|c| c.destination_path.as_str()).collect();
     let mut dependency_artifacts = Vec::new();
     for (idx, extern_arg) in parsed.extern_files.iter().enumerate() {
-        let resolved = resolve_host_input_path(&request.input.working_directory, &extern_arg.path);
+        let Ok(resolved) = resolve_host_input_path(&request.input.working_directory, &extern_arg.path) else {
+            return fail(WrapperBypassClass::InputOutOfRoot);
+        };
         let Some(ext_text) = resolved.to_str().map(str::to_string) else {
             return fail(WrapperBypassClass::InputUnclassified);
         };
@@ -1083,7 +1114,9 @@ fn admit_synthesized_cargo_request(
     }
     let mut search_idx = 0usize;
     for search_dir in &parsed.search_paths {
-        let resolved_dir = resolve_host_input_path(&request.input.working_directory, search_dir);
+        let Ok(resolved_dir) = resolve_host_input_path(&request.input.working_directory, search_dir) else {
+            return fail(WrapperBypassClass::InputOutOfRoot);
+        };
         let Some(dir_text) = resolved_dir.to_str() else {
             return fail(WrapperBypassClass::InputUnclassified);
         };
@@ -1192,13 +1225,10 @@ fn admit_synthesized_cargo_request(
     Ok(Ok(AdmittedManifest { manifest, stage_root }))
 }
 
-fn resolve_host_input_path(working_directory: &str, raw: &str) -> PathBuf {
-    let candidate = Path::new(raw);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        Path::new(working_directory).join(candidate)
-    }
+fn resolve_host_input_path(working_directory: &str, raw: &str) -> Result<PathBuf, Error> {
+    let normalized =
+        resolve_normalized_path(working_directory, raw).map_err(|error| Error::Policy(String::from(error.code())))?;
+    Ok(PathBuf::from(normalized))
 }
 
 fn execute_admitted_request(
@@ -1552,8 +1582,12 @@ fn start_compiler(
     } else {
         stage_root
     };
-    let arguments =
-        rewrite_output_arguments(&request.input.arguments, &manifest.input.output_contracts, compiler_stage_root);
+    let arguments = rewrite_output_arguments(
+        &request.input.arguments,
+        &manifest.input.output_contracts,
+        &request.input.working_directory,
+        compiler_stage_root,
+    );
     let arguments = match arguments {
         Ok(arguments) => arguments,
         Err(_error) => {
@@ -2330,6 +2364,7 @@ fn sandbox_command(
 fn rewrite_output_arguments(
     arguments: &[String],
     contracts: &[WrapperOutputContract],
+    working_directory: &str,
     stage_root: &Path,
 ) -> Result<Vec<String>, Error> {
     assert!(!arguments.is_empty());
@@ -2340,13 +2375,16 @@ fn rewrite_output_arguments(
     let common_parent_text = common_parent
         .to_str()
         .ok_or_else(|| Error::Policy("rustc-wrapper-output-parent-not-utf8".to_string()))?;
-    let common_parent_trimmed = common_parent_text.trim_end_matches('/');
+    let common_parent_normalized = resolve_normalized_path(working_directory, common_parent_text)
+        .map_err(|error| Error::Policy(String::from(error.code())))?;
     let mut staged_by_destination = BTreeMap::new();
     for contract in contracts {
+        let normalized_dest = resolve_normalized_path(working_directory, &contract.destination_path)
+            .map_err(|error| Error::Policy(String::from(error.code())))?;
         let staged = stage_root.join(&contract.staged_relative_path);
         let staged_text =
             staged.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-staged-output-not-utf8".to_string()))?;
-        staged_by_destination.insert(contract.destination_path.as_str(), staged_text.to_string());
+        staged_by_destination.insert(normalized_dest, staged_text.to_string());
     }
 
     let mut rewritten = Vec::with_capacity(arguments.len());
@@ -2373,70 +2411,70 @@ fn rewrite_output_arguments(
             index += 1;
             continue;
         }
-        // Rewrite `--out-dir <DIR>` ONLY when paired with `--out-dir`.
+        // Fail closed on missing or unmatched `--out-dir <DIR>` / `--out-dir=<DIR>`.
         if arg == "--out-dir" {
-            rewritten.push(arg.clone());
-            if let Some(next) = arguments.get(index + 1) {
-                if next.trim_end_matches('/') == common_parent_trimmed {
-                    rewritten.push(stage_text.to_string());
-                } else {
-                    rewritten.push(next.clone());
-                }
-                index += 2;
-            } else {
-                index += 1;
+            let next =
+                arguments.get(index + 1).ok_or_else(|| Error::Policy("rustc-wrapper-out-dir-missing".to_string()))?;
+            let resolved = resolve_normalized_path(working_directory, next)
+                .map_err(|error| Error::Policy(String::from(error.code())))?;
+            if resolved != common_parent_normalized {
+                return Err(Error::Policy("rustc-wrapper-out-dir-unmatched".to_string()));
             }
+            rewritten.push(arg.clone());
+            rewritten.push(stage_text.to_string());
+            index += 2;
             continue;
         }
         if let Some(out_dir_val) = arg.strip_prefix("--out-dir=") {
-            if out_dir_val.trim_end_matches('/') == common_parent_trimmed {
-                rewritten.push(format!("--out-dir={stage_text}"));
-            } else {
-                rewritten.push(arg.clone());
+            let resolved = resolve_normalized_path(working_directory, out_dir_val)
+                .map_err(|error| Error::Policy(String::from(error.code())))?;
+            if resolved != common_parent_normalized {
+                return Err(Error::Policy("rustc-wrapper-out-dir-unmatched".to_string()));
             }
+            rewritten.push(format!("--out-dir={stage_text}"));
             index += 1;
             continue;
         }
-        // Rewrite `-o <PATH>` and `-o<PATH>` ONLY when matching a declared output destination.
+        // Fail closed on missing or unmatched `-o <PATH>` / `-o<PATH>`.
         if arg == "-o" {
+            let next = arguments
+                .get(index + 1)
+                .ok_or_else(|| Error::Policy("rustc-wrapper-output-file-missing".to_string()))?;
+            let resolved = resolve_normalized_path(working_directory, next)
+                .map_err(|error| Error::Policy(String::from(error.code())))?;
+            let staged = staged_by_destination
+                .get(&resolved)
+                .ok_or_else(|| Error::Policy("rustc-wrapper-output-file-unmatched".to_string()))?;
             rewritten.push(arg.clone());
-            if let Some(next) = arguments.get(index + 1) {
-                if let Some(staged) = staged_by_destination.get(next.as_str()) {
-                    rewritten.push(staged.clone());
-                } else {
-                    rewritten.push(next.clone());
-                }
-                index += 2;
-            } else {
-                index += 1;
-            }
+            rewritten.push(staged.clone());
+            index += 2;
             continue;
         }
         if let Some(out_val) = arg.strip_prefix("-o")
             && !out_val.is_empty()
             && !arg.starts_with("--")
         {
-            if let Some(staged) = staged_by_destination.get(out_val) {
-                rewritten.push(format!("-o{staged}"));
-            } else {
-                rewritten.push(arg.clone());
-            }
+            let resolved = resolve_normalized_path(working_directory, out_val)
+                .map_err(|error| Error::Policy(String::from(error.code())))?;
+            let staged = staged_by_destination
+                .get(&resolved)
+                .ok_or_else(|| Error::Policy("rustc-wrapper-output-file-unmatched".to_string()))?;
+            rewritten.push(format!("-o{staged}"));
             index += 1;
             continue;
         }
-        // Rewrite `--emit <SPEC>` and `--emit=<SPEC>` explicit `kind=PATH` overrides.
+        // Fail closed on missing `--emit` value or any unmatched `--emit` explicit `kind=PATH`.
         if arg == "--emit" {
+            let next =
+                arguments.get(index + 1).ok_or_else(|| Error::Policy("rustc-wrapper-emit-missing".to_string()))?;
+            let rewritten_spec = rewrite_emit_spec_paths(next, working_directory, &staged_by_destination)?;
             rewritten.push(arg.clone());
-            if let Some(next) = arguments.get(index + 1) {
-                rewritten.push(rewrite_emit_spec_paths(next, &staged_by_destination));
-                index += 2;
-            } else {
-                index += 1;
-            }
+            rewritten.push(rewritten_spec);
+            index += 2;
             continue;
         }
         if let Some(emit_spec) = arg.strip_prefix("--emit=") {
-            let rewritten_spec = rewrite_emit_spec_paths(emit_spec, &staged_by_destination);
+            let rewritten_spec = rewrite_emit_spec_paths(emit_spec, working_directory, &staged_by_destination)?;
             rewritten.push(format!("--emit={rewritten_spec}"));
             index += 1;
             continue;
@@ -2457,17 +2495,29 @@ fn rewrite_output_arguments(
     Ok(rewritten)
 }
 
-fn rewrite_emit_spec_paths(spec: &str, staged_by_destination: &BTreeMap<&str, String>) -> String {
-    spec.split(',')
-        .map(|item| match item.split_once('=') {
-            Some((kind, path)) => match staged_by_destination.get(path) {
-                Some(staged) => format!("{kind}={staged}"),
-                None => item.to_string(),
-            },
-            None => item.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+fn rewrite_emit_spec_paths(
+    spec: &str,
+    working_directory: &str,
+    staged_by_destination: &BTreeMap<String, String>,
+) -> Result<String, Error> {
+    if spec.is_empty() {
+        return Err(Error::Policy("rustc-wrapper-emit-missing".to_string()));
+    }
+    let mut parts = Vec::new();
+    for item in spec.split(',') {
+        match item.split_once('=') {
+            Some((kind, raw_path)) => {
+                let resolved = resolve_normalized_path(working_directory, raw_path)
+                    .map_err(|error| Error::Policy(String::from(error.code())))?;
+                let staged = staged_by_destination
+                    .get(&resolved)
+                    .ok_or_else(|| Error::Policy("rustc-wrapper-emit-path-unmatched".to_string()))?;
+                parts.push(format!("{kind}={staged}"));
+            }
+            None => parts.push(item.to_string()),
+        }
+    }
+    Ok(parts.join(","))
 }
 
 /// Append deterministic, deduplicated, longest-prefix-first `--remap-path-prefix`
@@ -4957,7 +5007,8 @@ mod tests {
             max_bytes: 1_024,
             executable: false,
         }];
-        let rewritten = rewrite_output_arguments(&arguments, &contracts, &stage).unwrap();
+        let rewritten =
+            rewrite_output_arguments(&arguments, &contracts, root.path().to_str().unwrap(), &stage).unwrap();
         assert_eq!(rewritten[0], "-o");
         assert_eq!(rewritten[1], stage.join("out.o").display().to_string());
         assert_eq!(rewritten[2], "input.rs");
@@ -4973,8 +5024,13 @@ mod tests {
             max_bytes: 1_024,
             executable: false,
         }];
-        let error =
-            rewrite_output_arguments(&["input.rs".to_string()], &contracts, &root.path().join("stage")).unwrap_err();
+        let error = rewrite_output_arguments(
+            &["input.rs".to_string()],
+            &contracts,
+            root.path().to_str().unwrap(),
+            &root.path().join("stage"),
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::Policy(_)));
         assert!(error.to_string().contains("not-rewritten"));
     }
@@ -8425,8 +8481,9 @@ mod tests {
             deps_dir.to_string(),
             "/work/src/lib.rs".to_string(),
         ];
-        let rewritten = rewrite_output_arguments(&arguments, &contracts, Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
-            .expect("multi-emit output arguments must rewrite cleanly");
+        let rewritten =
+            rewrite_output_arguments(&arguments, &contracts, "/work", Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
+                .expect("multi-emit output arguments must rewrite cleanly");
         assert_eq!(rewritten[2], "-L");
         assert_eq!(rewritten[3], deps_dir, "bare `-L <deps_dir>` MUST NOT be rewritten");
         assert_eq!(rewritten[4], "-L");
@@ -8439,6 +8496,67 @@ mod tests {
         assert_eq!(rewritten[11], "--out-dir");
         assert_eq!(rewritten[12], CANONICAL_SANDBOX_STAGE_ROOT);
         assert_eq!(rewritten[13], "/work/src/lib.rs");
+
+        // Relative `--out-dir` and `--emit=dep-info=<rel>` normalize cleanly against working_directory.
+        let relative_args = vec![
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "--emit=dep-info=target/debug/deps/custom.d,metadata,link".to_string(),
+            "--out-dir".to_string(),
+            "target/debug/deps".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        let rel_rewritten =
+            rewrite_output_arguments(&relative_args, &contracts, "/work", Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
+                .expect("relative output flags must normalize and rewrite cleanly");
+        assert_eq!(rel_rewritten[2], "--emit=dep-info=/mantle-out/custom.d,metadata,link");
+        assert_eq!(rel_rewritten[4], CANONICAL_SANDBOX_STAGE_ROOT);
+
+        // Negative: unmatched `--emit=dep-info=/tmp/escape.d` MUST fail closed.
+        let escape_emit = vec![
+            "--out-dir".to_string(),
+            deps_dir.to_string(),
+            "--emit=dep-info=/tmp/escape.d,link".to_string(),
+            "/work/src/lib.rs".to_string(),
+        ];
+        let emit_err =
+            rewrite_output_arguments(&escape_emit, &contracts, "/work", Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
+                .unwrap_err();
+        assert!(
+            matches!(emit_err, Error::Policy(ref code) if code == "rustc-wrapper-emit-path-unmatched"),
+            "{emit_err:?}"
+        );
+
+        // Negative: unmatched `-o /tmp/escape` alongside valid `--out-dir` MUST fail closed.
+        let escape_o = vec![
+            "--out-dir".to_string(),
+            deps_dir.to_string(),
+            "-o".to_string(),
+            "/tmp/escape".to_string(),
+            "/work/src/lib.rs".to_string(),
+        ];
+        let o_err = rewrite_output_arguments(&escape_o, &contracts, "/work", Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
+            .unwrap_err();
+        assert!(
+            matches!(o_err, Error::Policy(ref code) if code == "rustc-wrapper-output-file-unmatched"),
+            "{o_err:?}"
+        );
+
+        // Negative: duplicate mismatched `--out-dir` MUST fail closed.
+        let dup_out_dir = vec![
+            "--out-dir".to_string(),
+            deps_dir.to_string(),
+            "--out-dir".to_string(),
+            "/tmp/other".to_string(),
+            "/work/src/lib.rs".to_string(),
+        ];
+        let dup_err =
+            rewrite_output_arguments(&dup_out_dir, &contracts, "/work", Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
+                .unwrap_err();
+        assert!(
+            matches!(dup_err, Error::Policy(ref code) if code == "rustc-wrapper-out-dir-unmatched"),
+            "{dup_err:?}"
+        );
     }
 
     #[test]
@@ -9084,5 +9202,193 @@ mod tests {
         assert_eq!(fs::read_to_string(&synth_d).unwrap(), synth_d_run1);
         assert_eq!(fs::read(&synth_rmeta).unwrap(), synth_rmeta_run1);
         assert_eq!(fs::read(&synth_rlib).unwrap(), synth_rlib_run1);
+    }
+
+    #[test]
+    fn top_level_schema_prefix_scanner_handles_preceding_fields_and_rejects_nested_or_late_schema() {
+        // 1. > 4 KiB frame with string, object, array, number, and bool fields BEFORE top-level "schema"
+        //    succeeds.
+        let mut payload = format!(
+            "{{\"request_ref\":\"mantle-rustc-request://blake3/{}\",\"nested\":{{\"schema\":\"wrong-nested\",\"k\":\"v\\\"x\"}},\"arr\":[\"a\",{{\"schema\":\"wrong-arr\"}}],\"num\":42,\"flag\":true,\"schema\":\"{WRAPPER_REQUEST_SCHEMA}\",\"pad\":\"",
+            "a".repeat(64),
+        )
+        .into_bytes();
+        payload.resize(8_192, b'p');
+        payload.extend_from_slice(b"\"}");
+        let mut wire = (payload.len() as u64).to_be_bytes().to_vec();
+        wire.extend_from_slice(&payload);
+        let mut cursor = std::io::Cursor::new(wire);
+        let (kind, bytes) = read_dispatched_frame(
+            &mut cursor,
+            crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            slots::SLOT_FRAME_BYTES,
+            cc::MAX_CC_FRAME_BYTES,
+        )
+        .expect("> 4 KiB frame with preceding string/object/array fields before top-level schema must succeed");
+        assert_eq!(kind, DispatchedSchema::Wrapper);
+        assert_eq!(bytes.len(), payload.len());
+
+        // 2. > 4 KiB frame with ONLY a nested `{"nested":{"schema":"..."}}` MUST fail closed.
+        let mut nested_only =
+            format!("{{\"nested\":{{\"schema\":\"{WRAPPER_REQUEST_SCHEMA}\"}},\"pad\":\"",).into_bytes();
+        nested_only.resize(8_192, b'q');
+        nested_only.extend_from_slice(b"\"}");
+        let mut nested_wire = (nested_only.len() as u64).to_be_bytes().to_vec();
+        nested_wire.extend_from_slice(&nested_only);
+        let mut nested_cursor = std::io::Cursor::new(nested_wire);
+        let nested_err = read_dispatched_frame(
+            &mut nested_cursor,
+            crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            slots::SLOT_FRAME_BYTES,
+            cc::MAX_CC_FRAME_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(nested_err, Error::Bound(ref code) if code == "rustc-wrapper-frame-schema-prefix-invalid"),
+            "{nested_err:?}"
+        );
+    }
+
+    #[test]
+    fn synthesized_cargo_mode_rejects_dotdot_traversal_in_source_extern_and_search_path() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+        const EXECUTABLE_LIMIT_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+        let root = tempfile::tempdir().unwrap();
+        let allowed_dir = root.path().join("allowed");
+        let work_dir = allowed_dir.join("work");
+        let out_dir = work_dir.join("deps");
+        let secret_dir = root.path().join("secret");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::write(secret_dir.join("foo.rs"), "pub fn secret() {}\n").unwrap();
+        fs::write(secret_dir.join("libsecret.rlib"), b"secret").unwrap();
+        let valid_src = work_dir.join("lib.rs");
+        fs::write(&valid_src, "pub fn ok() {}\n").unwrap();
+
+        let bwrap_path = find_test_executable(BWRAP_BASENAME);
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let rustc_path = fs::canonicalize(find_test_executable("rustc")).unwrap();
+        let rustc_text = rustc_path.to_str().unwrap().to_string();
+        let _rustc_digest = hash_file_bounded(&rustc_path, EXECUTABLE_LIMIT_BYTES).unwrap();
+
+        let allowed_text = allowed_dir.to_str().unwrap().to_string();
+        let mut readable_roots = vec!["/nix/store".to_string(), allowed_text.clone()];
+        readable_roots.sort();
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "synth-traversal-reject-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::LocalReadWrite,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![allowed_text],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 10_000,
+                stdout_bytes: 65_536,
+                stderr_bytes: 65_536,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.display().to_string(),
+            sandbox_program_blake3: bwrap_digest,
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: true,
+            local_writes_enabled: true,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+            replace_existing_outputs: true,
+            synthesize_cargo_contracts: true,
+            allow_cc_client_publish_multi_uid: false,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+        let work_text = work_dir.to_str().unwrap().to_string();
+        let out_text = out_dir.to_str().unwrap().to_string();
+
+        let traversal_cases = [
+            // 1. `..` traversal in source_file
+            vec![
+                "--crate-name".to_string(),
+                "trav_src".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                out_text.clone(),
+                "../../secret/foo.rs".to_string(),
+            ],
+            // 2. `..` traversal in `--extern`
+            vec![
+                "--crate-name".to_string(),
+                "trav_ext".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                out_text.clone(),
+                "--extern".to_string(),
+                format!("secret={work_text}/../../secret/libsecret.rlib"),
+                valid_src.display().to_string(),
+            ],
+            // 3. `..` traversal in `-L`
+            vec![
+                "--crate-name".to_string(),
+                "trav_search".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                out_text,
+                "-L".to_string(),
+                format!("{work_text}/../../secret"),
+                valid_src.display().to_string(),
+            ],
+        ];
+        for args in traversal_cases {
+            let outputs = synthesize_cargo_output_contracts(&args, &work_text, ARTIFACT_LIMIT_BYTES).unwrap();
+            let req = seal_wrapper_request(WrapperRequestInput {
+                manifest_path: None,
+                expected_manifest_ref: None,
+                real_compiler_path: rustc_text.clone(),
+                arguments: args.clone(),
+                admitted_environment: BTreeMap::new(),
+                working_directory: work_text.clone(),
+                output_contracts: outputs,
+            })
+            .unwrap();
+            let resp = handle_request(&context, &req).unwrap();
+            assert_eq!(resp.disposition, WrapperDisposition::Rejected, "args={args:?}, resp={resp:?}");
+            assert_eq!(resp.bypass_class, Some(WrapperBypassClass::InputOutOfRoot), "args={args:?}, resp={resp:?}");
+            assert!(!resp.artifact_commit_complete);
+        }
     }
 }
