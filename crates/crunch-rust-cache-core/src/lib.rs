@@ -22,6 +22,7 @@ pub mod fleet_peers;
 pub mod hyperstore_commit;
 pub mod quorum;
 pub mod repro_diff;
+pub mod rustc_argv;
 pub mod slots;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

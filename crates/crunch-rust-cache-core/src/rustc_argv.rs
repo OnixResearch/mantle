@@ -1,0 +1,956 @@
+#![forbid(unsafe_code)]
+//! Pure `#![no_std]` + `alloc` `rustc` argv parser, multi-output contract
+//! synthesizer, and `.d` dep-info relocalizer for real Cargo invocations.
+//!
+//! Performs zero filesystem, process, environment, clock, or network I/O.
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::error::RustCacheError;
+use crate::wrapper::MAX_WRAPPER_ARGUMENTS;
+use crate::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+use crate::wrapper::MAX_WRAPPER_OUTPUTS;
+use crate::wrapper::MAX_WRAPPER_PATH_BYTES;
+use crate::wrapper::WrapperArtifactKind;
+use crate::wrapper::WrapperOutputContract;
+
+/// Canonical mount point for the compiler output staging directory inside
+/// `bwrap` so cached `.d` dep-info files never embed ephemeral host stage paths.
+pub const CANONICAL_SANDBOX_STAGE_ROOT: &str = "/mantle-out";
+
+/// Supported `rustc --crate-type` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RustcCrateType {
+    Lib,
+    Rlib,
+    Dylib,
+    Cdylib,
+    Staticlib,
+    ProcMacro,
+    Bin,
+}
+
+impl RustcCrateType {
+    /// Parse a single `rustc --crate-type` token.
+    pub fn parse(token: &str) -> Result<Self, RustCacheError> {
+        match token {
+            "lib" => Ok(Self::Lib),
+            "rlib" => Ok(Self::Rlib),
+            "dylib" => Ok(Self::Dylib),
+            "cdylib" => Ok(Self::Cdylib),
+            "staticlib" => Ok(Self::Staticlib),
+            "proc-macro" => Ok(Self::ProcMacro),
+            "bin" => Ok(Self::Bin),
+            _ => Err(RustCacheError::new("rustc-argv-crate-type-unsupported")),
+        }
+    }
+
+    /// Stable CLI spelling for this crate type.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lib => "lib",
+            Self::Rlib => "rlib",
+            Self::Dylib => "dylib",
+            Self::Cdylib => "cdylib",
+            Self::Staticlib => "staticlib",
+            Self::ProcMacro => "proc-macro",
+            Self::Bin => "bin",
+        }
+    }
+}
+
+/// Supported `rustc --emit` output kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RustcEmitKind {
+    DepInfo,
+    Metadata,
+    Link,
+    Obj,
+    Asm,
+    LlvmIr,
+    LlvmBc,
+    Mir,
+}
+
+impl RustcEmitKind {
+    /// Parse a single `rustc --emit` kind token.
+    pub fn parse(token: &str) -> Result<Self, RustCacheError> {
+        match token {
+            "dep-info" => Ok(Self::DepInfo),
+            "metadata" => Ok(Self::Metadata),
+            "link" => Ok(Self::Link),
+            "obj" => Ok(Self::Obj),
+            "asm" => Ok(Self::Asm),
+            "llvm-ir" => Ok(Self::LlvmIr),
+            "llvm-bc" => Ok(Self::LlvmBc),
+            "mir" => Ok(Self::Mir),
+            _ => Err(RustCacheError::new("rustc-argv-emit-kind-unsupported")),
+        }
+    }
+}
+
+/// Single `--emit` item (either bare `<kind>` or explicit `<kind>=<path>`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RustcEmitSpec {
+    pub kind: RustcEmitKind,
+    pub explicit_path: Option<String>,
+}
+
+/// Parsed `--extern <name>=<path>` dependency entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ParsedExternArg {
+    pub crate_name: String,
+    pub path: String,
+}
+
+/// Pure parsed representation of a `rustc` CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedRustcInvocation {
+    pub crate_name: Option<String>,
+    pub crate_types: Vec<RustcCrateType>,
+    pub extra_filename: String,
+    pub out_dir: Option<String>,
+    pub output_file: Option<String>,
+    pub emits: Vec<RustcEmitSpec>,
+    pub target_triple: Option<String>,
+    pub source_file: Option<String>,
+    pub extern_files: Vec<ParsedExternArg>,
+    pub search_paths: Vec<String>,
+    pub sysroot: Option<String>,
+}
+
+/// Parse `rustc` CLI arguments into structured invocation metadata.
+pub fn parse_rustc_invocation(arguments: &[String]) -> Result<ParsedRustcInvocation, RustCacheError> {
+    if arguments.is_empty() || arguments.len() > MAX_WRAPPER_ARGUMENTS {
+        return Err(RustCacheError::new("rustc-argv-count-invalid"));
+    }
+    let mut state = ParseState::default();
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < arguments.len() {
+        let token = &arguments[index];
+        if token.contains('\0') {
+            return Err(RustCacheError::new("rustc-argv-nul-byte-rejected"));
+        }
+        if after_double_dash {
+            state.record_positional(token)?;
+            index += 1;
+            continue;
+        }
+        if token == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if let Some(consumed) = parse_flag_token(arguments, index, &mut state)? {
+            index += consumed;
+            continue;
+        }
+        if !token.starts_with('-') {
+            state.record_positional(token)?;
+        }
+        index += 1;
+    }
+
+    Ok(state.finish())
+}
+
+#[derive(Default)]
+struct ParseState {
+    crate_name: Option<String>,
+    crate_types: Vec<RustcCrateType>,
+    extra_filename: String,
+    out_dir: Option<String>,
+    output_file: Option<String>,
+    emits: Vec<RustcEmitSpec>,
+    target_triple: Option<String>,
+    source_file: Option<String>,
+    extern_files: Vec<ParsedExternArg>,
+    search_paths: Vec<String>,
+    sysroot: Option<String>,
+}
+
+impl ParseState {
+    fn record_positional(&mut self, token: &str) -> Result<(), RustCacheError> {
+        if self.source_file.is_some() {
+            return Err(RustCacheError::new("rustc-argv-multiple-sources-unsupported"));
+        }
+        self.source_file = Some(token.to_string());
+        Ok(())
+    }
+
+    fn record_crate_types(&mut self, spec: &str) -> Result<(), RustCacheError> {
+        if spec.is_empty() {
+            return Err(RustCacheError::new("rustc-argv-crate-type-unsupported"));
+        }
+        for part in spec.split(',') {
+            let crate_type = RustcCrateType::parse(part)?;
+            if !self.crate_types.contains(&crate_type) {
+                self.crate_types.push(crate_type);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_codegen(&mut self, opt: &str) {
+        if let Some(suffix) = opt.strip_prefix("extra-filename=") {
+            self.extra_filename = suffix.to_string();
+        }
+    }
+
+    fn record_emit(&mut self, spec: &str) -> Result<(), RustCacheError> {
+        if spec.is_empty() {
+            return Err(RustCacheError::new("rustc-argv-emit-kind-unsupported"));
+        }
+        for item in spec.split(',') {
+            let (kind_str, explicit_path) = match item.split_once('=') {
+                Some((k, p)) => {
+                    if p.is_empty() {
+                        return Err(RustCacheError::new("rustc-argv-emit-path-invalid"));
+                    }
+                    (k, Some(p.to_string()))
+                }
+                None => (item, None),
+            };
+            let kind = RustcEmitKind::parse(kind_str)?;
+            self.emits.push(RustcEmitSpec { kind, explicit_path });
+        }
+        Ok(())
+    }
+
+    fn record_extern(&mut self, spec: &str) {
+        if let Some((raw_name, path)) = spec.split_once('=')
+            && !path.is_empty()
+        {
+            let crate_name = raw_name.rsplit(':').next().unwrap_or(raw_name);
+            if !crate_name.is_empty() {
+                self.extern_files.push(ParsedExternArg {
+                    crate_name: crate_name.to_string(),
+                    path: path.to_string(),
+                });
+            }
+        }
+    }
+
+    fn record_search_path(&mut self, spec: &str) {
+        let raw_dir = match spec.split_once('=') {
+            Some(("dependency" | "crate" | "native" | "framework" | "all", dir)) => dir,
+            _ => spec,
+        };
+        if !raw_dir.is_empty() {
+            self.search_paths.push(raw_dir.to_string());
+        }
+    }
+
+    fn finish(mut self) -> ParsedRustcInvocation {
+        self.extern_files.sort();
+        self.extern_files.dedup();
+        self.search_paths.sort();
+        self.search_paths.dedup();
+        ParsedRustcInvocation {
+            crate_name: self.crate_name,
+            crate_types: self.crate_types,
+            extra_filename: self.extra_filename,
+            out_dir: self.out_dir,
+            output_file: self.output_file,
+            emits: self.emits,
+            target_triple: self.target_triple,
+            source_file: self.source_file,
+            extern_files: self.extern_files,
+            search_paths: self.search_paths,
+            sysroot: self.sysroot,
+        }
+    }
+}
+
+fn require_next_arg<'a>(arguments: &'a [String], index: usize, code: &str) -> Result<&'a str, RustCacheError> {
+    arguments.get(index + 1).map(String::as_str).ok_or_else(|| RustCacheError::new(code))
+}
+
+fn parse_flag_token(
+    arguments: &[String],
+    index: usize,
+    state: &mut ParseState,
+) -> Result<Option<usize>, RustCacheError> {
+    let token = arguments[index].as_str();
+    match token {
+        "--crate-name" => {
+            state.crate_name = Some(require_next_arg(arguments, index, "rustc-argv-crate-name-missing")?.to_string());
+            return Ok(Some(2));
+        }
+        "--crate-type" => {
+            state.record_crate_types(require_next_arg(arguments, index, "rustc-argv-crate-type-missing")?)?;
+            return Ok(Some(2));
+        }
+        "-C" | "--codegen" => {
+            state.record_codegen(require_next_arg(arguments, index, "rustc-argv-codegen-missing")?);
+            return Ok(Some(2));
+        }
+        "--out-dir" => {
+            state.out_dir = Some(require_next_arg(arguments, index, "rustc-argv-out-dir-missing")?.to_string());
+            return Ok(Some(2));
+        }
+        "-o" => {
+            state.output_file = Some(require_next_arg(arguments, index, "rustc-argv-output-file-missing")?.to_string());
+            return Ok(Some(2));
+        }
+        "--emit" => {
+            state.record_emit(require_next_arg(arguments, index, "rustc-argv-emit-missing")?)?;
+            return Ok(Some(2));
+        }
+        "--target" => {
+            state.target_triple = Some(require_next_arg(arguments, index, "rustc-argv-target-missing")?.to_string());
+            return Ok(Some(2));
+        }
+        "--extern" => {
+            state.record_extern(require_next_arg(arguments, index, "rustc-argv-extern-missing")?);
+            return Ok(Some(2));
+        }
+        "-L" => {
+            state.record_search_path(require_next_arg(arguments, index, "rustc-argv-search-path-missing")?);
+            return Ok(Some(2));
+        }
+        "--sysroot" => {
+            state.sysroot = Some(require_next_arg(arguments, index, "rustc-argv-sysroot-missing")?.to_string());
+            return Ok(Some(2));
+        }
+        "--edition"
+        | "--cfg"
+        | "--check-cfg"
+        | "--cap-lints"
+        | "--error-format"
+        | "--json"
+        | "--diagnostic-width"
+        | "--color"
+        | "--remap-path-prefix"
+        | "--print"
+        | "--explain"
+        | "--extern-html-root-url"
+        | "-A"
+        | "-W"
+        | "-D"
+        | "-F"
+        | "-Z"
+        | "-l" => {
+            let _ = require_next_arg(arguments, index, "rustc-argv-flag-value-missing")?;
+            return Ok(Some(2));
+        }
+        _ => {}
+    }
+
+    if let Some(value) = token.strip_prefix("--crate-name=") {
+        if value.is_empty() {
+            return Err(RustCacheError::new("rustc-argv-crate-name-missing"));
+        }
+        state.crate_name = Some(value.to_string());
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--crate-type=") {
+        state.record_crate_types(value)?;
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("-C")
+        && !value.is_empty()
+    {
+        state.record_codegen(value);
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--codegen=") {
+        state.record_codegen(value);
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--out-dir=") {
+        if value.is_empty() {
+            return Err(RustCacheError::new("rustc-argv-out-dir-missing"));
+        }
+        state.out_dir = Some(value.to_string());
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("-o")
+        && !value.is_empty()
+        && !token.starts_with("--")
+    {
+        state.output_file = Some(value.to_string());
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--emit=") {
+        state.record_emit(value)?;
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--target=") {
+        if value.is_empty() {
+            return Err(RustCacheError::new("rustc-argv-target-missing"));
+        }
+        state.target_triple = Some(value.to_string());
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--extern=") {
+        state.record_extern(value);
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("-L")
+        && !value.is_empty()
+        && !token.starts_with("--")
+    {
+        state.record_search_path(value);
+        return Ok(Some(1));
+    }
+    if let Some(value) = token.strip_prefix("--sysroot=") {
+        if value.is_empty() {
+            return Err(RustCacheError::new("rustc-argv-sysroot-missing"));
+        }
+        state.sysroot = Some(value.to_string());
+        return Ok(Some(1));
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetNaming {
+    Linux,
+    Darwin,
+    WindowsGnu,
+    WindowsMsvc,
+    Wasm,
+}
+
+impl TargetNaming {
+    fn from_triple(triple: Option<&str>) -> Self {
+        let Some(triple) = triple else {
+            return Self::Linux;
+        };
+        if triple.contains("-apple-") {
+            Self::Darwin
+        } else if triple.contains("-windows-msvc") {
+            Self::WindowsMsvc
+        } else if triple.contains("-windows-") {
+            Self::WindowsGnu
+        } else if triple.starts_with("wasm32-") || triple.starts_with("wasm64-") {
+            Self::Wasm
+        } else {
+            Self::Linux
+        }
+    }
+
+    fn link_filename(self, crate_name: &str, extra: &str, crate_type: RustcCrateType) -> (String, bool) {
+        match crate_type {
+            RustcCrateType::Lib | RustcCrateType::Rlib => (format!("lib{crate_name}{extra}.rlib"), false),
+            RustcCrateType::Staticlib => match self {
+                Self::WindowsMsvc => (format!("{crate_name}{extra}.lib"), false),
+                Self::Linux | Self::Darwin | Self::WindowsGnu | Self::Wasm => {
+                    (format!("lib{crate_name}{extra}.a"), false)
+                }
+            },
+            RustcCrateType::Dylib | RustcCrateType::Cdylib | RustcCrateType::ProcMacro => match self {
+                Self::Darwin => (format!("lib{crate_name}{extra}.dylib"), true),
+                Self::WindowsGnu | Self::WindowsMsvc => (format!("{crate_name}{extra}.dll"), true),
+                Self::Wasm => (format!("{crate_name}{extra}.wasm"), false),
+                Self::Linux => (format!("lib{crate_name}{extra}.so"), true),
+            },
+            RustcCrateType::Bin => match self {
+                Self::WindowsGnu | Self::WindowsMsvc => (format!("{crate_name}{extra}.exe"), true),
+                Self::Wasm => (format!("{crate_name}{extra}.wasm"), false),
+                Self::Linux | Self::Darwin => (format!("{crate_name}{extra}"), true),
+            },
+        }
+    }
+}
+
+/// Synthesize deterministic `WrapperOutputContract` entries (`1..=MAX_WRAPPER_OUTPUTS`)
+/// for a parsed `rustc` invocation.
+pub fn synthesize_rustc_output_contracts(
+    parsed: &ParsedRustcInvocation,
+    working_directory: &str,
+    max_bytes_per_output: u64,
+) -> Result<Vec<WrapperOutputContract>, RustCacheError> {
+    if max_bytes_per_output == 0 || max_bytes_per_output > MAX_WRAPPER_ARTIFACT_BYTES {
+        return Err(RustCacheError::new("rustc-argv-output-limit-invalid"));
+    }
+    let work_dir = normalize_absolute_path(working_directory)?;
+    let crate_name = resolve_crate_name(parsed)?;
+    let crate_types = if parsed.crate_types.is_empty() {
+        vec![RustcCrateType::Bin]
+    } else {
+        parsed.crate_types.clone()
+    };
+    let emits = if parsed.emits.is_empty() {
+        vec![RustcEmitSpec {
+            kind: RustcEmitKind::Link,
+            explicit_path: None,
+        }]
+    } else {
+        parsed.emits.clone()
+    };
+    let naming = TargetNaming::from_triple(parsed.target_triple.as_deref());
+    let extra = parsed.extra_filename.as_str();
+
+    let single_output_file = parsed.output_file.as_deref().filter(|_| {
+        parsed.out_dir.is_none()
+            && emits.len() == 1
+            && emits[0].explicit_path.is_none()
+            && (emits[0].kind != RustcEmitKind::Link || crate_types.len() == 1)
+    });
+
+    if let Some(explicit_output) = single_output_file {
+        let resolved = resolve_path(&work_dir, explicit_output)?;
+        let filename = path_basename(&resolved)?;
+        let executable = if emits[0].kind == RustcEmitKind::Link {
+            naming.link_filename(&crate_name, extra, crate_types[0]).1
+        } else {
+            false
+        };
+        return Ok(vec![WrapperOutputContract {
+            staged_relative_path: filename.to_string(),
+            destination_path: resolved,
+            kind: WrapperArtifactKind::File,
+            max_bytes: max_bytes_per_output,
+            executable,
+        }]);
+    }
+
+    let (base_dir, output_stem_override) = if let Some(out_dir) = &parsed.out_dir {
+        (resolve_path(&work_dir, out_dir)?, None)
+    } else if let Some(out_file) = &parsed.output_file {
+        let resolved = resolve_path(&work_dir, out_file)?;
+        let parent = path_parent(&resolved)?;
+        let basename = path_basename(&resolved)?;
+        let stem = basename.rsplit_once('.').map_or(basename, |(s, _)| s).to_string();
+        (parent.to_string(), Some(stem))
+    } else {
+        (work_dir.clone(), None)
+    };
+
+    let mut contracts = BTreeSet::new();
+    for emit in &emits {
+        if let Some(explicit_path) = &emit.explicit_path {
+            let resolved = resolve_path(&work_dir, explicit_path)?;
+            let filename = path_basename(&resolved)?;
+            let executable = emit.kind == RustcEmitKind::Link
+                && crate_types.iter().any(|ct| naming.link_filename(&crate_name, extra, *ct).1);
+            contracts.insert(WrapperOutputContract {
+                staged_relative_path: filename.to_string(),
+                destination_path: resolved,
+                kind: WrapperArtifactKind::File,
+                max_bytes: max_bytes_per_output,
+                executable,
+            });
+            continue;
+        }
+        let stem = output_stem_override.as_deref().unwrap_or(&crate_name);
+        let stem_extra = if output_stem_override.is_some() { "" } else { extra };
+        match emit.kind {
+            RustcEmitKind::DepInfo => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("{stem}{stem_extra}.d"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::Metadata => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("lib{crate_name}{extra}.rmeta"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::Obj => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("{stem}{stem_extra}.o"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::Asm => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("{stem}{stem_extra}.s"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::LlvmIr => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("{stem}{stem_extra}.ll"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::LlvmBc => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("{stem}{stem_extra}.bc"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::Mir => {
+                insert_dir_contract(
+                    &mut contracts,
+                    &base_dir,
+                    format!("{stem}{stem_extra}.mir"),
+                    max_bytes_per_output,
+                    false,
+                )?;
+            }
+            RustcEmitKind::Link => {
+                for &crate_type in &crate_types {
+                    let (filename, executable) = naming.link_filename(&crate_name, extra, crate_type);
+                    insert_dir_contract(&mut contracts, &base_dir, filename, max_bytes_per_output, executable)?;
+                }
+            }
+        }
+    }
+
+    if contracts.is_empty() || contracts.len() > MAX_WRAPPER_OUTPUTS {
+        return Err(RustCacheError::new("rustc-argv-output-count-invalid"));
+    }
+    Ok(contracts.into_iter().collect())
+}
+
+/// Convenience helper: parse `rustc` argv and synthesize deterministic
+/// `WrapperOutputContract` entries in one call.
+pub fn synthesize_cargo_output_contracts(
+    arguments: &[String],
+    working_directory: &str,
+    max_bytes_per_output: u64,
+) -> Result<Vec<WrapperOutputContract>, RustCacheError> {
+    let parsed = parse_rustc_invocation(arguments)?;
+    synthesize_rustc_output_contracts(&parsed, working_directory, max_bytes_per_output)
+}
+
+/// Normalize ephemeral host staging directory paths in a `.d` dep-info payload
+/// into the canonical `/mantle-out/` prefix before cache publication.
+#[must_use]
+pub fn canonicalize_dep_info_bytes(bytes: &[u8], host_stage_root: &str) -> Vec<u8> {
+    let trimmed = host_stage_root.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == CANONICAL_SANDBOX_STAGE_ROOT {
+        return bytes.to_vec();
+    }
+    let escaped_from = format!("{}/", escape_makefile_path(trimmed));
+    let canonical_to = format!("{CANONICAL_SANDBOX_STAGE_ROOT}/");
+    replace_byte_pattern(bytes, escaped_from.as_bytes(), canonical_to.as_bytes())
+}
+
+/// Relocalize canonical `/mantle-out/` prefixes in a `.d` dep-info payload to
+/// the host destination output directory `<real_out_dir>/` during commit/restore.
+#[must_use]
+pub fn relocalize_dep_info_bytes(bytes: &[u8], real_out_dir: &str) -> Vec<u8> {
+    let trimmed = real_out_dir.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == CANONICAL_SANDBOX_STAGE_ROOT {
+        return bytes.to_vec();
+    }
+    let canonical_from = format!("{CANONICAL_SANDBOX_STAGE_ROOT}/");
+    let escaped_to = format!("{}/", escape_makefile_path(trimmed));
+    replace_byte_pattern(bytes, canonical_from.as_bytes(), escaped_to.as_bytes())
+}
+
+fn escape_makefile_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch == ' ' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn replace_byte_pattern(input: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    if from.is_empty() || input.len() < from.len() {
+        return input.to_vec();
+    }
+    let mut output = Vec::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        if cursor + from.len() <= input.len() && &input[cursor..cursor + from.len()] == from {
+            output.extend_from_slice(to);
+            cursor += from.len();
+        } else {
+            output.push(input[cursor]);
+            cursor += 1;
+        }
+    }
+    output
+}
+
+fn insert_dir_contract(
+    contracts: &mut BTreeSet<WrapperOutputContract>,
+    base_dir: &str,
+    filename: String,
+    max_bytes: u64,
+    executable: bool,
+) -> Result<(), RustCacheError> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\0')
+        || matches!(filename.as_str(), "." | "..")
+    {
+        return Err(RustCacheError::new("rustc-argv-output-filename-invalid"));
+    }
+    let destination_path = if base_dir == "/" {
+        format!("/{filename}")
+    } else {
+        format!("{base_dir}/{filename}")
+    };
+    if destination_path.len() > MAX_WRAPPER_PATH_BYTES {
+        return Err(RustCacheError::new("rustc-argv-output-path-too-long"));
+    }
+    contracts.insert(WrapperOutputContract {
+        staged_relative_path: filename,
+        destination_path,
+        kind: WrapperArtifactKind::File,
+        max_bytes,
+        executable,
+    });
+    Ok(())
+}
+
+fn resolve_crate_name(parsed: &ParsedRustcInvocation) -> Result<String, RustCacheError> {
+    if let Some(name) = &parsed.crate_name {
+        validate_crate_name(name)?;
+        return Ok(name.clone());
+    }
+    let Some(source) = &parsed.source_file else {
+        return Err(RustCacheError::new("rustc-argv-crate-name-missing"));
+    };
+    let basename = source.rsplit('/').next().unwrap_or(source);
+    let stem = basename.strip_suffix(".rs").unwrap_or(basename);
+    let normalized = stem.replace('-', "_");
+    validate_crate_name(&normalized)?;
+    Ok(normalized)
+}
+
+fn validate_crate_name(name: &str) -> Result<(), RustCacheError> {
+    if name.is_empty() || name.contains('/') || name.contains('\0') || matches!(name, "." | "..") {
+        return Err(RustCacheError::new("rustc-argv-crate-name-invalid"));
+    }
+    Ok(())
+}
+
+fn normalize_absolute_path(path: &str) -> Result<String, RustCacheError> {
+    if !path.starts_with('/') || path.contains('\0') || path.len() > MAX_WRAPPER_PATH_BYTES {
+        return Err(RustCacheError::new("rustc-argv-path-invalid"));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/').skip(1) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(RustCacheError::new("rustc-argv-path-traversal-rejected"));
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Ok("/".to_string());
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn resolve_path(work_dir: &str, raw: &str) -> Result<String, RustCacheError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(RustCacheError::new("rustc-argv-path-invalid"));
+    }
+    if raw.starts_with('/') {
+        normalize_absolute_path(raw)
+    } else {
+        let joined = if work_dir == "/" {
+            format!("/{raw}")
+        } else {
+            format!("{work_dir}/{raw}")
+        };
+        normalize_absolute_path(&joined)
+    }
+}
+
+fn path_basename(path: &str) -> Result<&str, RustCacheError> {
+    let name = path.rsplit('/').next().unwrap_or("");
+    if name.is_empty() || matches!(name, "." | "..") {
+        return Err(RustCacheError::new("rustc-argv-path-basename-invalid"));
+    }
+    Ok(name)
+}
+
+fn path_parent(path: &str) -> Result<&str, RustCacheError> {
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return Err(RustCacheError::new("rustc-argv-path-parent-missing"));
+    };
+    if parent.is_empty() { Ok("/") } else { Ok(parent) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_cargo_multi_emit_lib_and_synthesizes_three_contracts() {
+        let args = strs(&[
+            "--crate-name",
+            "demo_lib",
+            "--edition=2024",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "extra-filename=-abc123",
+            "--out-dir",
+            "/work/target/debug/deps",
+            "-L",
+            "dependency=/work/target/debug/deps",
+            "--extern",
+            "foo=/work/target/debug/deps/libfoo-999.rlib",
+        ]);
+        let parsed = parse_rustc_invocation(&args).unwrap();
+        assert_eq!(parsed.crate_name.as_deref(), Some("demo_lib"));
+        assert_eq!(parsed.crate_types, vec![RustcCrateType::Lib]);
+        assert_eq!(parsed.extra_filename, "-abc123");
+        assert_eq!(parsed.out_dir.as_deref(), Some("/work/target/debug/deps"));
+        assert_eq!(parsed.source_file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(parsed.search_paths, vec!["/work/target/debug/deps".to_string()]);
+        assert_eq!(parsed.extern_files, vec![ParsedExternArg {
+            crate_name: "foo".to_string(),
+            path: "/work/target/debug/deps/libfoo-999.rlib".to_string(),
+        }]);
+
+        let contracts = synthesize_rustc_output_contracts(&parsed, "/work", 16_777_216).unwrap();
+        assert_eq!(contracts.len(), 3);
+        let rels: Vec<&str> = contracts.iter().map(|c| c.staged_relative_path.as_str()).collect();
+        assert_eq!(rels, vec![
+            "demo_lib-abc123.d",
+            "libdemo_lib-abc123.rlib",
+            "libdemo_lib-abc123.rmeta"
+        ]);
+        assert!(contracts.iter().all(|c| !c.executable));
+        assert!(contracts.iter().all(|c| c.destination_path.starts_with("/work/target/debug/deps/")));
+    }
+
+    #[test]
+    fn synthesizes_executable_flags_and_platform_suffixes_for_all_crate_types() {
+        let linux_args = strs(&[
+            "--crate-name=multi",
+            "--crate-type=rlib,dylib,cdylib,staticlib,proc-macro,bin",
+            "--emit=dep-info,metadata,link,obj,asm,llvm-ir,llvm-bc,mir",
+            "--out-dir=/out",
+            "src/lib.rs",
+        ]);
+        let linux = synthesize_cargo_output_contracts(&linux_args, "/work", 1_048_576).unwrap();
+        let names: Vec<(&str, bool)> = linux.iter().map(|c| (c.staged_relative_path.as_str(), c.executable)).collect();
+        assert_eq!(names, vec![
+            ("libmulti.a", false),
+            ("libmulti.rlib", false),
+            ("libmulti.rmeta", false),
+            ("libmulti.so", true),
+            ("multi", true),
+            ("multi.bc", false),
+            ("multi.d", false),
+            ("multi.ll", false),
+            ("multi.mir", false),
+            ("multi.o", false),
+            ("multi.s", false),
+        ]);
+
+        let darwin_args = strs(&[
+            "--crate-name=mac",
+            "--crate-type=cdylib",
+            "--target=aarch64-apple-darwin",
+            "--out-dir=/out",
+            "src/lib.rs",
+        ]);
+        let darwin = synthesize_cargo_output_contracts(&darwin_args, "/work", 1_048_576).unwrap();
+        assert_eq!(darwin[0].staged_relative_path, "libmac.dylib");
+        assert!(darwin[0].executable);
+
+        let win_args = strs(&[
+            "--crate-name=winapp",
+            "--crate-type=bin",
+            "--target=x86_64-pc-windows-msvc",
+            "--out-dir=/out",
+            "src/main.rs",
+        ]);
+        let win = synthesize_cargo_output_contracts(&win_args, "/work", 1_048_576).unwrap();
+        assert_eq!(win[0].staged_relative_path, "winapp.exe");
+        assert!(win[0].executable);
+    }
+
+    #[test]
+    fn supports_emit_explicit_path_override_and_dash_o() {
+        let args = strs(&[
+            "--crate-name=custom",
+            "--crate-type=lib",
+            "--emit=dep-info=/out/custom.d,metadata,link",
+            "--out-dir=/out",
+            "src/lib.rs",
+        ]);
+        let contracts = synthesize_cargo_output_contracts(&args, "/work", 1_048_576).unwrap();
+        let rels: Vec<&str> = contracts.iter().map(|c| c.staged_relative_path.as_str()).collect();
+        assert_eq!(rels, vec!["custom.d", "libcustom.rlib", "libcustom.rmeta"]);
+
+        let dash_o = strs(&[
+            "--crate-name=single",
+            "--crate-type=bin",
+            "-o",
+            "/out/mybin",
+            "src/main.rs",
+        ]);
+        let single = synthesize_cargo_output_contracts(&dash_o, "/work", 1_048_576).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].staged_relative_path, "mybin");
+        assert_eq!(single[0].destination_path, "/out/mybin");
+        assert!(single[0].executable);
+    }
+
+    #[test]
+    fn canonicalizes_and_relocalizes_dep_info_paths_cleanly() {
+        let raw = b"/tmp/target/deps/.mantle-rustc-abc.stage/demo.d: /work/src/lib.rs\n\n/tmp/target/deps/.mantle-rustc-abc.stage/libdemo.rlib: /work/src/lib.rs\n";
+        let canonical = canonicalize_dep_info_bytes(raw, "/tmp/target/deps/.mantle-rustc-abc.stage");
+        let canonical_str = core::str::from_utf8(&canonical).unwrap();
+        assert!(canonical_str.contains("/mantle-out/demo.d: /work/src/lib.rs"));
+        assert!(canonical_str.contains("/mantle-out/libdemo.rlib: /work/src/lib.rs"));
+        assert!(!canonical_str.contains(".stage"));
+
+        let relocalized = relocalize_dep_info_bytes(&canonical, "/host/build/target/debug/deps");
+        let reloc_str = core::str::from_utf8(&relocalized).unwrap();
+        assert!(reloc_str.contains("/host/build/target/debug/deps/demo.d: /work/src/lib.rs"));
+        assert!(reloc_str.contains("/host/build/target/debug/deps/libdemo.rlib: /work/src/lib.rs"));
+        assert!(!reloc_str.contains("/mantle-out/"));
+    }
+
+    #[test]
+    fn rejects_unsupported_crate_types_emits_and_traversal_paths() {
+        assert!(parse_rustc_invocation(&strs(&["--crate-type=unknown", "lib.rs"])).is_err());
+        assert!(parse_rustc_invocation(&strs(&["--emit=bogus", "lib.rs"])).is_err());
+        assert!(
+            synthesize_cargo_output_contracts(&strs(&["--crate-name=x", "--out-dir=/a/../b", "lib.rs"]), "/work", 1024)
+                .is_err()
+        );
+    }
+}

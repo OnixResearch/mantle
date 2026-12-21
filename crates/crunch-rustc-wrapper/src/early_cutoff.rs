@@ -1380,8 +1380,19 @@ fn compute_abi_cutoff_action_digest_internal(
         hash_str_tagged(&mut hasher, b"host_digest", &artifact.digest_blake3)?;
     }
 
-    hash_len_u64(&mut hasher, action_in.build_script_facts.len())?;
-    for fact in &action_in.build_script_facts {
+    let non_volatile_build_facts: Vec<_> = action_in
+        .build_script_facts
+        .iter()
+        .filter(|fact| {
+            !matches!(
+                fact.name.as_str(),
+                crunch_rust_cache_core::wrapper::MANIFEST_ARGUMENTS_BINDING_FACT
+                    | crunch_rust_cache_core::wrapper::MANIFEST_INPUTS_BINDING_FACT
+            )
+        })
+        .collect();
+    hash_len_u64(&mut hasher, non_volatile_build_facts.len())?;
+    for fact in non_volatile_build_facts {
         hash_str_tagged(&mut hasher, b"build_fact_name", &fact.name)?;
         hash_str_tagged(&mut hasher, b"build_fact_digest", &fact.value_digest_blake3)?;
     }

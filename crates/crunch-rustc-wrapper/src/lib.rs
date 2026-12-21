@@ -79,9 +79,11 @@ use crunch_rust_cache_core::canonical_remap::evaluate_artifact_entropy_gate;
 use crunch_rust_cache_core::canonical_remap::format_entropy_gate_dwarf_diagnostics;
 use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::shared::RustResultProducerIdentity;
+use crunch_rust_cache_core::wrapper::CANONICAL_SANDBOX_STAGE_ROOT;
 use crunch_rust_cache_core::wrapper::CurrentManifestFacts;
 use crunch_rust_cache_core::wrapper::DeclaredInput;
 use crunch_rust_cache_core::wrapper::DeclaredInputKind;
+use crunch_rust_cache_core::wrapper::WRAPPER_REQUEST_SCHEMA;
 use crunch_rust_cache_core::wrapper::WRAPPER_RESPONSE_SCHEMA;
 use crunch_rust_cache_core::wrapper::WrapperArtifactKind;
 use crunch_rust_cache_core::wrapper::WrapperBypassClass;
@@ -98,11 +100,17 @@ use crunch_rust_cache_core::wrapper::WrapperRequest;
 use crunch_rust_cache_core::wrapper::WrapperRequestInput;
 use crunch_rust_cache_core::wrapper::WrapperResponse;
 use crunch_rust_cache_core::wrapper::arguments_identity_blake3;
+use crunch_rust_cache_core::wrapper::canonical_wrapper_action;
+use crunch_rust_cache_core::wrapper::canonicalize_dep_info_bytes;
 use crunch_rust_cache_core::wrapper::classify_wrapper_request;
 use crunch_rust_cache_core::wrapper::environment_identity_blake3;
+use crunch_rust_cache_core::wrapper::parse_rustc_invocation;
+use crunch_rust_cache_core::wrapper::relocalize_dep_info_bytes;
 use crunch_rust_cache_core::wrapper::seal_wrapper_manifest;
 use crunch_rust_cache_core::wrapper::seal_wrapper_receipt;
 use crunch_rust_cache_core::wrapper::seal_wrapper_request;
+use crunch_rust_cache_core::wrapper::synthesize_cargo_output_contracts;
+use crunch_rust_cache_core::wrapper::synthesize_rustc_output_contracts;
 use crunch_rust_cache_core::wrapper::validate_wrapper_manifest;
 use crunch_rust_cache_core::wrapper::validate_wrapper_policy;
 use crunch_rust_cache_core::wrapper::validate_wrapper_request;
@@ -123,6 +131,9 @@ const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const SOCKET_MODE: u32 = 0o600;
 const ACCEPT_POLL_MILLIS: u64 = 20;
 const CHILD_POLL_MILLIS: u64 = 10;
+const SOCKET_REQUEST_READ_TIMEOUT_MILLIS: u64 = 5_000;
+const FRAME_SCHEMA_PREFIX_SCAN_BYTES: usize = 4_096;
+const MAX_CC_LOOKUP_FRAME_BYTES: u64 = 65_536;
 const MAX_POLICY_BYTES: u64 = 1_048_576;
 const MAX_MANIFEST_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES;
 const SIGNING_KEY_BYTES: usize = 32;
@@ -133,6 +144,8 @@ const WRAPPER_MANIFEST_ENV: &str = "MANTLE_RUSTC_MANIFEST";
 const WRAPPER_MANIFEST_DIR_ENV: &str = "MANTLE_RUSTC_MANIFEST_DIR";
 const WRAPPER_MANIFEST_REF_ENV: &str = "MANTLE_RUSTC_MANIFEST_REF";
 const BWRAP_BASENAME: &str = "bwrap";
+const CANONICAL_SANDBOX_UID: &str = "1000";
+const CANONICAL_SANDBOX_GID: &str = "1000";
 
 /// Canonical hostname pinned inside the isolated UTS namespace of the
 /// production `bwrap` compiler sandbox.
@@ -659,14 +672,175 @@ fn rust_execution_permit(context: &DaemonContext) -> Result<RustExecutionPermit<
     Ok(RustExecutionPermit(&context.rust_active))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchedSchema {
+    Cc,
+    Slot,
+    Wrapper,
+}
+
+#[derive(serde::Deserialize)]
+struct SchemaHeaderProbe {
+    schema: String,
+}
+
+fn classify_schema_name(schema: &str) -> Result<DispatchedSchema, Error> {
+    if schema == cc::CC_PROTOCOL_SCHEMA {
+        Ok(DispatchedSchema::Cc)
+    } else if schema == slots::SLOT_ACQUIRE_SCHEMA {
+        Ok(DispatchedSchema::Slot)
+    } else if schema == WRAPPER_REQUEST_SCHEMA {
+        Ok(DispatchedSchema::Wrapper)
+    } else {
+        Err(Error::Protocol("rustc-wrapper-request-schema-unsupported".to_string()))
+    }
+}
+
+/// Pure bounded JSON prefix scanner that extracts a top-level `"schema": "<value>"`
+/// string from the first `FRAME_SCHEMA_PREFIX_SCAN_BYTES` bytes of an incoming
+/// frame WITHOUT allocating a `serde_json::Value` DOM or reading past 4 KiB.
+fn extract_top_level_schema_prefix(prefix: &[u8]) -> Option<String> {
+    let mut index = skip_json_ws(prefix, 0);
+    if prefix.get(index) != Some(&b'{') {
+        return None;
+    }
+    index += 1;
+    let mut depth = 1usize;
+    while index < prefix.len() {
+        index = skip_json_ws(prefix, index);
+        let &byte = prefix.get(index)?;
+        if depth == 1 && byte == b'"' {
+            let (key, next_idx) = parse_json_simple_string(prefix, index)?;
+            index = skip_json_ws(prefix, next_idx);
+            if prefix.get(index) != Some(&b':') {
+                return None;
+            }
+            index = skip_json_ws(prefix, index + 1);
+            if key == "schema" {
+                let (value, _) = parse_json_simple_string(prefix, index)?;
+                return Some(value);
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                index = skip_json_string(prefix, index)?;
+            }
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_ws(bytes: &[u8], mut index: usize) -> usize {
+    while let Some(&b) = bytes.get(index) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = index.checked_add(2)?,
+            b'"' => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn parse_json_simple_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let end = skip_json_string(bytes, start)?;
+    let decoded = serde_json::from_slice::<String>(&bytes[start..end]).ok()?;
+    Some((decoded, end))
+}
+
+fn read_dispatched_frame(
+    reader: &mut impl Read,
+    max_wrapper_bytes: u64,
+    max_slot_bytes: u64,
+    max_cc_bytes: u64,
+) -> Result<(DispatchedSchema, Vec<u8>), Error> {
+    let mut prefix = [0_u8; FRAME_PREFIX_BYTES];
+    reader.read_exact(&mut prefix).map_err(|source| Error::Io {
+        context: "read-protocol-frame-prefix".to_string(),
+        source,
+    })?;
+    let length_bytes = u64::from_be_bytes(prefix);
+    let max_any = max_wrapper_bytes.max(max_slot_bytes).max(max_cc_bytes);
+    if length_bytes == 0 || length_bytes > max_any {
+        return Err(Error::Bound("rustc-wrapper-frame-size-invalid".to_string()));
+    }
+    let total_len =
+        usize::try_from(length_bytes).map_err(|_| Error::Bound("rustc-wrapper-frame-size-invalid".to_string()))?;
+    let head_len = total_len.min(FRAME_SCHEMA_PREFIX_SCAN_BYTES);
+    let mut bytes = vec![0_u8; head_len];
+    reader.read_exact(&mut bytes).map_err(|source| Error::Io {
+        context: "read-protocol-frame-body".to_string(),
+        source,
+    })?;
+    let schema_name = if total_len <= FRAME_SCHEMA_PREFIX_SCAN_BYTES {
+        serde_json::from_slice::<SchemaHeaderProbe>(&bytes)
+            .map_err(|source| Error::Json {
+                context: "decode-protocol-frame-schema".to_string(),
+                source,
+            })?
+            .schema
+    } else {
+        extract_top_level_schema_prefix(&bytes)
+            .ok_or_else(|| Error::Bound("rustc-wrapper-frame-schema-prefix-invalid".to_string()))?
+    };
+    let kind = classify_schema_name(&schema_name)?;
+    let operation_limit = match kind {
+        DispatchedSchema::Wrapper => max_wrapper_bytes,
+        DispatchedSchema::Slot => max_slot_bytes,
+        DispatchedSchema::Cc => max_cc_bytes,
+    };
+    if length_bytes > operation_limit {
+        return Err(Error::Bound("rustc-wrapper-frame-size-invalid".to_string()));
+    }
+    if total_len > head_len {
+        bytes.resize(total_len, 0);
+        reader.read_exact(&mut bytes[head_len..]).map_err(|source| Error::Io {
+            context: "read-protocol-frame-body".to_string(),
+            source,
+        })?;
+    }
+    assert_eq!(bytes.len(), total_len);
+    Ok((kind, bytes))
+}
+
 fn handle_connection(stream: &mut UnixStream, context: &DaemonContext) -> Result<(), Error> {
     assert!(context.policy.limits.elapsed_millis > 0);
-    let timeout_millis = Some(Duration::from_millis(context.policy.limits.elapsed_millis));
-    stream.set_read_timeout(timeout_millis).map_err(|source| Error::Io {
+    let request_io_timeout =
+        Some(Duration::from_millis(context.policy.limits.elapsed_millis.min(SOCKET_REQUEST_READ_TIMEOUT_MILLIS)));
+    stream.set_read_timeout(request_io_timeout).map_err(|source| Error::Io {
         context: "set-client-read-timeout".to_string(),
         source,
     })?;
-    stream.set_write_timeout(timeout_millis).map_err(|source| Error::Io {
+    stream.set_write_timeout(request_io_timeout).map_err(|source| Error::Io {
         context: "set-client-write-timeout".to_string(),
         source,
     })?;
@@ -675,31 +849,50 @@ fn handle_connection(stream: &mut UnixStream, context: &DaemonContext) -> Result
         return Err(Error::Protocol("rustc-wrapper-peer-uid-rejected".to_string()));
     }
     assert!(context.policy.allowed_peer_uids.binary_search(&peer_uid).is_ok());
-    let value = read_frame::<serde_json::Value>(stream, cc::MAX_CC_FRAME_BYTES)?;
-    if value.get("schema").and_then(serde_json::Value::as_str) == Some(cc::CC_PROTOCOL_SCHEMA) {
-        let request = serde_json::from_value::<cc::Request>(value).map_err(|source| Error::Json {
-            context: "cc-request".into(),
-            source,
-        })?;
-        return cc::serve(
-            stream,
-            &context.cache,
-            cc::CacheAccess {
-                reads: context.policy.local_reads_enabled,
-                writes: context.policy.local_writes_enabled,
-            },
-            request,
-        );
+    // SAFETY: `geteuid()` is a standard POSIX query with no memory safety preconditions.
+    let daemon_uid = unsafe { libc::geteuid() };
+    let allow_cc_publish = cc::cc_client_publish_allowed(
+        &context.policy.allowed_peer_uids,
+        daemon_uid,
+        peer_uid,
+        context.policy.allow_cc_client_publish_multi_uid,
+    );
+    let cc_frame_limit = if allow_cc_publish && context.policy.local_writes_enabled {
+        cc::MAX_CC_FRAME_BYTES
+    } else {
+        MAX_CC_LOOKUP_FRAME_BYTES
+    };
+    let (schema_kind, frame_bytes) =
+        read_dispatched_frame(stream, context.policy.max_request_bytes, slots::SLOT_FRAME_BYTES, cc_frame_limit)?;
+    match schema_kind {
+        DispatchedSchema::Cc => {
+            let request = serde_json::from_slice::<cc::Request>(&frame_bytes).map_err(|source| Error::Json {
+                context: "cc-request".into(),
+                source,
+            })?;
+            return cc::serve(
+                stream,
+                &context.cache,
+                cc::CacheAccess {
+                    reads: context.policy.local_reads_enabled,
+                    writes: context.policy.local_writes_enabled,
+                    allow_client_publish: allow_cc_publish,
+                },
+                request,
+            );
+        }
+        DispatchedSchema::Slot => {
+            let request =
+                serde_json::from_slice::<slots::SlotAcquireRequest>(&frame_bytes).map_err(|source| Error::Json {
+                    context: "slot-request".into(),
+                    source,
+                })?;
+            let authority = context.slots.as_ref().ok_or_else(|| Error::Policy("compile-slots-disabled".into()))?;
+            return authority.handle_connection(stream, request);
+        }
+        DispatchedSchema::Wrapper => {}
     }
-    if value.get("schema").and_then(serde_json::Value::as_str) == Some(slots::SLOT_ACQUIRE_SCHEMA) {
-        let request = serde_json::from_value::<slots::SlotAcquireRequest>(value).map_err(|source| Error::Json {
-            context: "slot-request".into(),
-            source,
-        })?;
-        let authority = context.slots.as_ref().ok_or_else(|| Error::Policy("compile-slots-disabled".into()))?;
-        return authority.handle_connection(stream, request);
-    }
-    let request = serde_json::from_value::<WrapperRequest>(value).map_err(|source| Error::Json {
+    let request = serde_json::from_slice::<WrapperRequest>(&frame_bytes).map_err(|source| Error::Json {
         context: "wrapper-request".into(),
         source,
     })?;
@@ -755,6 +948,12 @@ fn admit_request(
     assert!(!request.request_ref.is_empty());
     assert!(!context.policy.policy_id.is_empty());
     let Some(manifest) = manifest else {
+        if let Some(bypass) = crunch_rust_cache_core::wrapper::classify_argument_bypass(&request.input.arguments) {
+            return Ok(Err(WrapperDecision::Bypass(bypass)));
+        }
+        if context.policy.synthesize_cargo_contracts {
+            return admit_synthesized_cargo_request(context, request);
+        }
         let decision = classify_wrapper_request(request, None, &context.policy, None);
         return Ok(Err(decision));
     };
@@ -782,6 +981,224 @@ fn admit_request(
         manifest: manifest.clone(),
         stage_root,
     }))
+}
+
+fn admit_synthesized_cargo_request(
+    context: &DaemonContext,
+    request: &WrapperRequest,
+) -> Result<Result<AdmittedManifest, WrapperDecision>, Error> {
+    let fail = |class: WrapperBypassClass| {
+        Ok(Err(crunch_rust_cache_core::wrapper::failure_decision(context.policy.failure_mode, class)))
+    };
+    let Ok(parsed) = parse_rustc_invocation(&request.input.arguments) else {
+        return fail(WrapperBypassClass::OutputContractUnsupported);
+    };
+    let Ok(expected_outputs) = synthesize_rustc_output_contracts(
+        &parsed,
+        &request.input.working_directory,
+        context.policy.limits.artifact_bytes,
+    ) else {
+        return fail(WrapperBypassClass::OutputContractUnsupported);
+    };
+    if expected_outputs != request.input.output_contracts {
+        return fail(WrapperBypassClass::OutputContractUnsupported);
+    }
+    if !outputs_are_admissible(&context.policy, &expected_outputs) {
+        return fail(WrapperBypassClass::OutputContractUnsupported);
+    }
+    if !enforcement_is_available(&context.policy) {
+        return fail(WrapperBypassClass::EnforcementUnavailable);
+    }
+    if !path_is_within_roots(&request.input.working_directory, &context.policy.readable_roots) {
+        return fail(WrapperBypassClass::InputOutOfRoot);
+    }
+    if !path_is_within_roots(&request.input.real_compiler_path, &context.policy.readable_roots) {
+        return fail(WrapperBypassClass::InputOutOfRoot);
+    }
+    let Some(raw_source) = &parsed.source_file else {
+        return fail(WrapperBypassClass::InputMissing);
+    };
+    let source_path = resolve_host_input_path(&request.input.working_directory, raw_source);
+    let Some(source_text) = source_path.to_str().map(str::to_string) else {
+        return fail(WrapperBypassClass::InputUnclassified);
+    };
+    if !path_is_within_roots(&source_text, &context.policy.readable_roots) {
+        return fail(WrapperBypassClass::InputOutOfRoot);
+    }
+    let compiler_limit = crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+    let Ok(compiler_digest) = hash_file_bounded(Path::new(&request.input.real_compiler_path), compiler_limit) else {
+        return fail(WrapperBypassClass::InputMissing);
+    };
+    let Ok(source_digest) = hash_file_bounded(&source_path, context.policy.limits.artifact_bytes) else {
+        return fail(WrapperBypassClass::InputMissing);
+    };
+    let mut declared_inputs = vec![
+        DeclaredInput {
+            role: "compiler".to_string(),
+            path: request.input.real_compiler_path.clone(),
+            kind: DeclaredInputKind::File,
+            digest_blake3: compiler_digest.clone(),
+        },
+        DeclaredInput {
+            role: "source".to_string(),
+            path: source_text,
+            kind: DeclaredInputKind::File,
+            digest_blake3: source_digest.clone(),
+        },
+        DeclaredInput {
+            role: "sysroot".to_string(),
+            path: request.input.real_compiler_path.clone(),
+            kind: DeclaredInputKind::File,
+            digest_blake3: compiler_digest.clone(),
+        },
+    ];
+    let mut seen_extra_paths = BTreeSet::new();
+    let self_destinations: BTreeSet<&str> = expected_outputs.iter().map(|c| c.destination_path.as_str()).collect();
+    let mut dependency_artifacts = Vec::new();
+    for (idx, extern_arg) in parsed.extern_files.iter().enumerate() {
+        let resolved = resolve_host_input_path(&request.input.working_directory, &extern_arg.path);
+        let Some(ext_text) = resolved.to_str().map(str::to_string) else {
+            return fail(WrapperBypassClass::InputUnclassified);
+        };
+        if !path_is_within_roots(&ext_text, &context.policy.readable_roots) {
+            return fail(WrapperBypassClass::InputOutOfRoot);
+        }
+        if !seen_extra_paths.insert(ext_text.clone()) {
+            continue;
+        }
+        let Ok(digest) = hash_file_bounded(&resolved, context.policy.limits.artifact_bytes) else {
+            return fail(WrapperBypassClass::InputMissing);
+        };
+        dependency_artifacts.push(crunch_rust_cache_core::RustArtifactIdentity {
+            role: "extern".to_string(),
+            name: extern_arg.crate_name.clone(),
+            digest_blake3: digest.clone(),
+        });
+        declared_inputs.push(DeclaredInput {
+            role: format!("extern-{idx}"),
+            path: ext_text,
+            kind: DeclaredInputKind::File,
+            digest_blake3: digest,
+        });
+    }
+    let mut search_idx = 0usize;
+    for search_dir in &parsed.search_paths {
+        let resolved_dir = resolve_host_input_path(&request.input.working_directory, search_dir);
+        let Some(dir_text) = resolved_dir.to_str() else {
+            return fail(WrapperBypassClass::InputUnclassified);
+        };
+        if !path_is_within_roots(dir_text, &context.policy.readable_roots) {
+            return fail(WrapperBypassClass::InputOutOfRoot);
+        }
+        let Ok(entries) = read_directory_entries(&resolved_dir, crunch_rust_cache_core::wrapper::MAX_WRAPPER_INPUTS)
+        else {
+            continue;
+        };
+        for entry in entries {
+            let entry_path = entry.path();
+            let Some(entry_text) = entry_path.to_str().map(str::to_string) else {
+                continue;
+            };
+            if self_destinations.contains(entry_text.as_str()) {
+                continue;
+            }
+            let is_dep_artifact = entry_path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a"));
+            if !is_dep_artifact || !seen_extra_paths.insert(entry_text.clone()) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(digest) = hash_file_bounded(&entry_path, context.policy.limits.artifact_bytes) else {
+                return fail(WrapperBypassClass::InputUnclassified);
+            };
+            declared_inputs.push(DeclaredInput {
+                role: format!("search-{search_idx}"),
+                path: entry_text,
+                kind: DeclaredInputKind::File,
+                digest_blake3: digest,
+            });
+            search_idx += 1;
+            if declared_inputs.len() >= crunch_rust_cache_core::wrapper::MAX_WRAPPER_INPUTS {
+                return fail(WrapperBypassClass::InputUnclassified);
+            }
+        }
+    }
+    let Ok(arguments_blake3) = arguments_identity_blake3(&request.input.arguments) else {
+        return fail(WrapperBypassClass::ManifestInvalid);
+    };
+    let Ok(environment_blake3) = environment_identity_blake3(&request.input.admitted_environment) else {
+        return fail(WrapperBypassClass::ManifestInvalid);
+    };
+    let crate_name = parsed.crate_name.clone().unwrap_or_else(|| "crate".to_string());
+    let target_kind = parsed.crate_types.first().map_or("bin", |ct| ct.as_str()).to_string();
+    let host_triple = early_cutoff::default_host_target_triple().to_string();
+    let target_triple = parsed.target_triple.clone().unwrap_or_else(|| host_triple.clone());
+    let Ok(action) = canonical_wrapper_action(
+        crunch_rust_cache_core::RustUnitActionInput {
+            unit_id: format!("cargo-synth-{crate_name}"),
+            package_id: format!("cargo-synth-{crate_name}"),
+            crate_name,
+            target_kind,
+            execution_kind: "target".to_string(),
+            host_triple,
+            target_triple,
+            profile: "cargo".to_string(),
+            mode: "build".to_string(),
+            features: Vec::new(),
+            source_digest_blake3: source_digest,
+            compiler_digest_blake3: compiler_digest.clone(),
+            compiler_version_digest_blake3: compiler_digest.clone(),
+            toolchain_closure_digest_blake3: compiler_digest.clone(),
+            execution_platform_digest_blake3: compiler_digest,
+            semantic_arguments: Vec::new(),
+            admitted_environment: request.input.admitted_environment.clone(),
+            dependency_artifacts,
+            host_artifacts: Vec::new(),
+            build_script_facts: Vec::new(),
+            native_link_facts: Vec::new(),
+            compiler_policy_digest_blake3: context.policy.sandbox_program_blake3.clone(),
+        },
+        &arguments_blake3,
+        &declared_inputs,
+        &expected_outputs,
+    ) else {
+        return fail(WrapperBypassClass::ManifestInvalid);
+    };
+    let Ok(manifest) = seal_wrapper_manifest(WrapperInvocationManifestInput {
+        policy_id: context.policy.policy_id.clone(),
+        action,
+        real_compiler_path: request.input.real_compiler_path.clone(),
+        arguments_blake3,
+        environment_blake3,
+        working_directory: request.input.working_directory.clone(),
+        readable_roots: context.policy.readable_roots.clone(),
+        writable_roots: context.policy.writable_roots.clone(),
+        declared_inputs,
+        output_contracts: expected_outputs,
+        effects: context.policy.effects.clone(),
+        limits: context.policy.limits.clone(),
+    }) else {
+        return fail(WrapperBypassClass::ManifestInvalid);
+    };
+    let stage_root = stage_root_for_request(request, &manifest.input.output_contracts)?;
+    assert!(!path_entry_exists(&stage_root));
+    Ok(Ok(AdmittedManifest { manifest, stage_root }))
+}
+
+fn resolve_host_input_path(working_directory: &str, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        Path::new(working_directory).join(candidate)
+    }
 }
 
 fn execute_admitted_request(
@@ -889,7 +1306,13 @@ fn try_abi_cutoff_local_cache(
         remove_tree_if_exists(stage_root)?;
         return Ok(None);
     }
-    if commit_staged_outputs(stage_root, &manifest.input.output_contracts).is_err() {
+    if commit_staged_outputs_with_policy(
+        stage_root,
+        &manifest.input.output_contracts,
+        context.policy.replace_existing_outputs,
+    )
+    .is_err()
+    {
         let response = runtime_failure_response(context, request, manifest, RuntimeFailureInput {
             class: WrapperBypassClass::ProtocolFailure,
             observed_compiler_status: 0,
@@ -1037,7 +1460,13 @@ fn finish_cache_hit(
             });
         }
     };
-    if commit_staged_outputs(stage_root, &manifest.input.output_contracts).is_err() {
+    if commit_staged_outputs_with_policy(
+        stage_root,
+        &manifest.input.output_contracts,
+        context.policy.replace_existing_outputs,
+    )
+    .is_err()
+    {
         return runtime_failure_response(context, request, manifest, RuntimeFailureInput {
             class: WrapperBypassClass::ProtocolFailure,
             observed_compiler_status: 0,
@@ -1116,7 +1545,15 @@ fn start_compiler(
     stage_root: &Path,
 ) -> Result<ShellStep<CompilerOutput>, Error> {
     create_private_directory(stage_root)?;
-    let arguments = rewrite_output_arguments(&request.input.arguments, &manifest.input.output_contracts, stage_root);
+    let is_bwrap =
+        Path::new(&context.policy.sandbox_program).file_name().and_then(|name| name.to_str()) == Some(BWRAP_BASENAME);
+    let compiler_stage_root = if is_bwrap {
+        Path::new(CANONICAL_SANDBOX_STAGE_ROOT)
+    } else {
+        stage_root
+    };
+    let arguments =
+        rewrite_output_arguments(&request.input.arguments, &manifest.input.output_contracts, compiler_stage_root);
     let arguments = match arguments {
         Ok(arguments) => arguments,
         Err(_error) => {
@@ -1133,7 +1570,7 @@ fn start_compiler(
         match apply_canonical_remap_args(
             &request.input.real_compiler_path,
             &request.input.working_directory,
-            stage_root,
+            compiler_stage_root,
             &manifest.input.declared_inputs,
             &arguments,
         ) {
@@ -1189,6 +1626,14 @@ fn finish_successful_compile(
             });
         }
     }
+    if canonicalize_staged_dep_info_outputs(stage_root, &manifest.input.output_contracts).is_err() {
+        return runtime_failure_response(context, request, manifest, RuntimeFailureInput {
+            class: WrapperBypassClass::OutputContractUnsupported,
+            observed_compiler_status: output.status,
+            compiler_executed: true,
+            reason: "output-validation-failed",
+        });
+    }
     let verified = match verify_staged_outputs(stage_root, &manifest.input.output_contracts, &manifest.input.limits) {
         Ok(verified) => verified,
         Err(_error) => {
@@ -1206,6 +1651,35 @@ fn finish_successful_compile(
         verified,
         preliminary,
     })
+}
+
+fn canonicalize_staged_dep_info_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<(), Error> {
+    let stage_text =
+        stage_root.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-stage-path-not-utf8".to_string()))?;
+    for contract in contracts {
+        if !contract.staged_relative_path.ends_with(".d") {
+            continue;
+        }
+        let staged_path = stage_root.join(&contract.staged_relative_path);
+        let metadata = match fs::symlink_metadata(&staged_path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(Error::Policy("rustc-wrapper-staged-output-kind-invalid".to_string()));
+        }
+        let bytes = read_file_bounded(&staged_path, contract.max_bytes, "canonicalize-dep-info-staged")?;
+        let canonical = canonicalize_dep_info_bytes(&bytes, stage_text);
+        if canonical != bytes {
+            let canonical_len = u64::try_from(canonical.len())
+                .map_err(|_| Error::Bound("rustc-wrapper-staged-output-too-large".to_string()))?;
+            if canonical_len > contract.max_bytes {
+                return Err(Error::Bound("rustc-wrapper-staged-output-too-large".to_string()));
+            }
+            replace_staged_file_atomic(&staged_path, &canonical, metadata.permissions())?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_preliminary_receipt(
@@ -1264,7 +1738,13 @@ fn publish_verified_compile(
             });
         }
     }
-    if commit_staged_outputs(stage_root, &manifest.input.output_contracts).is_err() {
+    if commit_staged_outputs_with_policy(
+        stage_root,
+        &manifest.input.output_contracts,
+        context.policy.replace_existing_outputs,
+    )
+    .is_err()
+    {
         return runtime_failure_response(context, request, manifest, RuntimeFailureInput {
             class: WrapperBypassClass::ProtocolFailure,
             observed_compiler_status: input.output.status,
@@ -1780,9 +2260,9 @@ fn sandbox_command(
             "--die-with-parent",
             "--unshare-user",
             "--uid",
-            "0",
+            CANONICAL_SANDBOX_UID,
             "--gid",
-            "0",
+            CANONICAL_SANDBOX_GID,
             "--unshare-uts",
             "--hostname",
             CANONICAL_SANDBOX_HOSTNAME,
@@ -1794,19 +2274,39 @@ fn sandbox_command(
             "/",
             "--dev",
             "/dev",
+            "--dev-bind",
+            "/dev/null",
+            "/dev/random",
+            "--dev-bind",
+            "/dev/null",
+            "/dev/urandom",
             "--proc",
             "/proc",
+            "--dir",
+            "/tmp",
         ]);
         command.args(["--dir", &request.input.working_directory]);
         let mut bound_paths = BTreeSet::new();
+        let bind_nix_store = policy.readable_roots.iter().any(|root| root == "/nix/store")
+            && (request.input.real_compiler_path.starts_with("/nix/store/")
+                || declared_inputs.iter().any(|input| input.path == "/nix/store"));
+        if bind_nix_store && Path::new("/nix/store").exists() && bound_paths.insert("/nix/store") {
+            command.args(["--ro-bind", "/nix/store", "/nix/store"]);
+        }
         for input in declared_inputs {
+            if bind_nix_store && input.path.starts_with("/nix/store/") {
+                continue;
+            }
             if bound_paths.insert(input.path.as_str()) {
                 command.args(["--ro-bind", &input.path, &input.path]);
             }
         }
-        let stage_root =
+        let stage_root_text =
             stage_root.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-stage-path-not-utf8".to_string()))?;
-        command.args(["--bind", stage_root, stage_root]);
+        command.args(["--bind", stage_root_text, CANONICAL_SANDBOX_STAGE_ROOT]);
+        if rewritten_arguments.iter().any(|argument| argument.contains(stage_root_text)) {
+            command.args(["--bind", stage_root_text, stage_root_text]);
+        }
         command.args([
             "--chdir",
             &request.input.working_directory,
@@ -1840,29 +2340,134 @@ fn rewrite_output_arguments(
     let common_parent_text = common_parent
         .to_str()
         .ok_or_else(|| Error::Policy("rustc-wrapper-output-parent-not-utf8".to_string()))?;
+    let common_parent_trimmed = common_parent_text.trim_end_matches('/');
+    let mut staged_by_destination = BTreeMap::new();
+    for contract in contracts {
+        let staged = stage_root.join(&contract.staged_relative_path);
+        let staged_text =
+            staged.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-staged-output-not-utf8".to_string()))?;
+        staged_by_destination.insert(contract.destination_path.as_str(), staged_text.to_string());
+    }
+
     let mut rewritten = Vec::with_capacity(arguments.len());
-    for argument in arguments {
-        let out_dir_assignment = format!("--out-dir={common_parent_text}");
-        let mut value = if argument == common_parent_text {
-            stage_text.to_string()
-        } else if argument == &out_dir_assignment {
-            format!("--out-dir={stage_text}")
-        } else {
-            argument.clone()
-        };
-        for contract in contracts {
-            let staged = stage_root.join(&contract.staged_relative_path);
-            let staged =
-                staged.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-staged-output-not-utf8".to_string()))?;
-            value = value.replace(&contract.destination_path, staged);
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let arg = &arguments[index];
+        // Explicitly preserve input/search/sysroot/remap flags and their paired values untouched.
+        if matches!(arg.as_str(), "-L" | "--extern" | "--sysroot" | "--remap-path-prefix") {
+            rewritten.push(arg.clone());
+            if let Some(next) = arguments.get(index + 1) {
+                rewritten.push(next.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
         }
-        rewritten.push(value);
+        if (arg.starts_with("-L") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg.starts_with("--extern=")
+            || arg.starts_with("--sysroot=")
+            || arg.starts_with("--remap-path-prefix=")
+        {
+            rewritten.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        // Rewrite `--out-dir <DIR>` ONLY when paired with `--out-dir`.
+        if arg == "--out-dir" {
+            rewritten.push(arg.clone());
+            if let Some(next) = arguments.get(index + 1) {
+                if next.trim_end_matches('/') == common_parent_trimmed {
+                    rewritten.push(stage_text.to_string());
+                } else {
+                    rewritten.push(next.clone());
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(out_dir_val) = arg.strip_prefix("--out-dir=") {
+            if out_dir_val.trim_end_matches('/') == common_parent_trimmed {
+                rewritten.push(format!("--out-dir={stage_text}"));
+            } else {
+                rewritten.push(arg.clone());
+            }
+            index += 1;
+            continue;
+        }
+        // Rewrite `-o <PATH>` and `-o<PATH>` ONLY when matching a declared output destination.
+        if arg == "-o" {
+            rewritten.push(arg.clone());
+            if let Some(next) = arguments.get(index + 1) {
+                if let Some(staged) = staged_by_destination.get(next.as_str()) {
+                    rewritten.push(staged.clone());
+                } else {
+                    rewritten.push(next.clone());
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(out_val) = arg.strip_prefix("-o")
+            && !out_val.is_empty()
+            && !arg.starts_with("--")
+        {
+            if let Some(staged) = staged_by_destination.get(out_val) {
+                rewritten.push(format!("-o{staged}"));
+            } else {
+                rewritten.push(arg.clone());
+            }
+            index += 1;
+            continue;
+        }
+        // Rewrite `--emit <SPEC>` and `--emit=<SPEC>` explicit `kind=PATH` overrides.
+        if arg == "--emit" {
+            rewritten.push(arg.clone());
+            if let Some(next) = arguments.get(index + 1) {
+                rewritten.push(rewrite_emit_spec_paths(next, &staged_by_destination));
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(emit_spec) = arg.strip_prefix("--emit=") {
+            let rewritten_spec = rewrite_emit_spec_paths(emit_spec, &staged_by_destination);
+            rewritten.push(format!("--emit={rewritten_spec}"));
+            index += 1;
+            continue;
+        }
+        // Preserve non-rustc mock fixtures (e.g. `cp <src> <dst>`) that pass an exact
+        // destination file path as a positional argument without rewriting directories.
+        if let Some(staged) = staged_by_destination.get(arg.as_str()) {
+            rewritten.push(staged.clone());
+        } else {
+            rewritten.push(arg.clone());
+        }
+        index += 1;
     }
     if rewritten == arguments {
         return Err(Error::Policy("rustc-wrapper-output-arguments-not-rewritten".to_string()));
     }
     assert_eq!(rewritten.len(), arguments.len());
     Ok(rewritten)
+}
+
+fn rewrite_emit_spec_paths(spec: &str, staged_by_destination: &BTreeMap<&str, String>) -> String {
+    spec.split(',')
+        .map(|item| match item.split_once('=') {
+            Some((kind, path)) => match staged_by_destination.get(path) {
+                Some(staged) => format!("{kind}={staged}"),
+                None => item.to_string(),
+            },
+            None => item.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Append deterministic, deduplicated, longest-prefix-first `--remap-path-prefix`
@@ -2356,7 +2961,7 @@ fn verify_declared_input(input: &DeclaredInput, limit: u64) -> Result<bool, Erro
 }
 
 fn outputs_are_admissible(policy: &WrapperDaemonPolicy, contracts: &[WrapperOutputContract]) -> bool {
-    if contracts.len() != 1 {
+    if contracts.is_empty() || contracts.len() > crunch_rust_cache_core::wrapper::MAX_WRAPPER_OUTPUTS {
         return false;
     }
     for contract in contracts {
@@ -2366,8 +2971,18 @@ fn outputs_are_admissible(policy: &WrapperDaemonPolicy, contracts: &[WrapperOutp
         if !output_parent_is_admitted(&contract.destination_path, &policy.writable_roots) {
             return false;
         }
-        if path_entry_exists(Path::new(&contract.destination_path)) {
-            return false;
+        let destination = Path::new(&contract.destination_path);
+        match fs::symlink_metadata(destination) {
+            Ok(metadata) => {
+                if !policy.replace_existing_outputs {
+                    return false;
+                }
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
         }
     }
     common_destination_parent(contracts).is_ok()
@@ -2493,10 +3108,38 @@ fn validate_staged_output_set(stage_root: &Path, contracts: &[WrapperOutputContr
     Ok(())
 }
 
+#[cfg(test)]
 fn commit_staged_outputs(stage_root: &Path, contracts: &[WrapperOutputContract]) -> Result<(), Error> {
+    commit_staged_outputs_with_policy(stage_root, contracts, false)
+}
+
+fn commit_staged_outputs_with_policy(
+    stage_root: &Path,
+    contracts: &[WrapperOutputContract],
+    replace_existing: bool,
+) -> Result<(), Error> {
     assert!(!stage_root.as_os_str().is_empty());
     assert!(!contracts.is_empty());
-    let mut committed = Vec::with_capacity(contracts.len());
+    let common_parent = common_destination_parent(contracts)?;
+    let parent_fd = open_verified_output_parent_dir(&common_parent)?;
+    let parent_text = common_parent
+        .to_str()
+        .ok_or_else(|| Error::Policy("rustc-wrapper-output-parent-not-utf8".to_string()))?;
+    let stage_text =
+        stage_root.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-stage-path-not-utf8".to_string()))?;
+
+    if replace_existing {
+        return commit_staged_outputs_atomic_replace(
+            stage_root,
+            stage_text,
+            &common_parent,
+            parent_text,
+            &parent_fd,
+            contracts,
+        );
+    }
+
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(contracts.len());
     for contract in contracts {
         let source = stage_root.join(&contract.staged_relative_path);
         let destination = Path::new(&contract.destination_path);
@@ -2504,24 +3147,264 @@ fn commit_staged_outputs(stage_root: &Path, contracts: &[WrapperOutputContract])
             rollback_committed(&committed)?;
             return Err(Error::Policy("rustc-wrapper-output-destination-exists".to_string()));
         }
-        let parent = destination
-            .parent()
-            .ok_or_else(|| Error::Policy("rustc-wrapper-output-parent-missing".to_string()))?;
-        if !parent.exists() {
-            rollback_committed(&committed)?;
-            return Err(Error::Policy("rustc-wrapper-output-parent-absent".to_string()));
+        if contract.staged_relative_path.ends_with(".d") {
+            let temp = match stage_relocalized_dep_info_in_parent(
+                &source,
+                contract,
+                stage_text,
+                &common_parent,
+                parent_text,
+            ) {
+                Ok(temp) => temp,
+                Err(error) => {
+                    rollback_committed(&committed)?;
+                    return Err(error);
+                }
+            };
+            if let Err(source_error) = rename_noreplace(temp.path(), destination) {
+                drop(temp);
+                rollback_committed(&committed)?;
+                return Err(Error::Io {
+                    context: "commit-staged-output".to_string(),
+                    source: source_error,
+                });
+            }
+            let _ = temp.into_temp_path().keep();
+            committed.push((destination.to_path_buf(), None));
+        } else {
+            if let Err(source_error) = rename_noreplace(&source, destination) {
+                rollback_committed(&committed)?;
+                return Err(Error::Io {
+                    context: "commit-staged-output".to_string(),
+                    source: source_error,
+                });
+            }
+            committed.push((destination.to_path_buf(), Some(source)));
         }
-        if let Err(source_error) = rename_noreplace(&source, destination) {
-            rollback_committed(&committed)?;
-            return Err(Error::Io {
-                context: "commit-staged-output".to_string(),
-                source: source_error,
-            });
-        }
-        committed.push((destination.to_path_buf(), source));
     }
     assert_eq!(committed.len(), contracts.len());
     Ok(())
+}
+
+fn commit_staged_outputs_atomic_replace(
+    stage_root: &Path,
+    stage_text: &str,
+    common_parent: &Path,
+    parent_text: &str,
+    parent_fd: &OwnedFd,
+    contracts: &[WrapperOutputContract],
+) -> Result<(), Error> {
+    let mut staged_temps = Vec::with_capacity(contracts.len());
+    for contract in contracts {
+        let destination = Path::new(&contract.destination_path);
+        let dest_name = destination
+            .file_name()
+            .ok_or_else(|| Error::Policy("rustc-wrapper-output-filename-missing".to_string()))?;
+        let dest_cstr = CString::new(dest_name.as_bytes())
+            .map_err(|_| Error::Policy("rustc-wrapper-output-filename-invalid".to_string()))?;
+        verify_destination_absent_or_regular_file(parent_fd, &dest_cstr)?;
+
+        let source = stage_root.join(&contract.staged_relative_path);
+        let temp = if contract.staged_relative_path.ends_with(".d") {
+            stage_relocalized_dep_info_in_parent(&source, contract, stage_text, common_parent, parent_text)?
+        } else {
+            stage_regular_output_in_parent(&source, contract, common_parent)?
+        };
+        let temp_name = temp
+            .path()
+            .file_name()
+            .ok_or_else(|| Error::Policy("rustc-wrapper-temp-filename-missing".to_string()))?;
+        let temp_cstr = CString::new(temp_name.as_bytes())
+            .map_err(|_| Error::Policy("rustc-wrapper-temp-filename-invalid".to_string()))?;
+        staged_temps.push((temp, temp_cstr, dest_cstr));
+    }
+
+    for (temp, temp_cstr, dest_cstr) in staged_temps {
+        verify_destination_absent_or_regular_file(parent_fd, &dest_cstr)?;
+        renameat_replace(parent_fd, &temp_cstr, &dest_cstr).map_err(|source| Error::Io {
+            context: "commit-staged-output".to_string(),
+            source,
+        })?;
+        let _ = temp.into_temp_path().keep();
+    }
+    Ok(())
+}
+
+fn open_verified_output_parent_dir(parent: &Path) -> Result<OwnedFd, Error> {
+    let metadata = fs::symlink_metadata(parent).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            Error::Policy("rustc-wrapper-output-parent-absent".to_string())
+        } else {
+            Error::Io {
+                context: "stat-output-parent".to_string(),
+                source,
+            }
+        }
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(Error::Policy("rustc-wrapper-output-parent-symlink-rejected".to_string()));
+    }
+    let parent_cstr = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| Error::Policy("rustc-wrapper-output-parent-invalid".to_string()))?;
+    // SAFETY: `parent_cstr` is a valid NUL-terminated path and flags open a read-only
+    // non-symlink directory descriptor.
+    let raw = unsafe {
+        libc::open(parent_cstr.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    };
+    if raw < 0 {
+        return Err(Error::Io {
+            context: "open-output-parent".to_string(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `raw` is a newly opened owned file descriptor returned by `libc::open`.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn verify_destination_absent_or_regular_file(parent_fd: &OwnedFd, dest_cstr: &CString) -> Result<(), Error> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `parent_fd` is a valid open directory fd, `dest_cstr` is NUL-terminated, and `stat` is
+    // valid.
+    let rc = unsafe {
+        libc::fstatat(parent_fd.as_raw_fd(), dest_cstr.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(Error::Io {
+            context: "stat-output-destination".to_string(),
+            source: error,
+        });
+    }
+    // SAFETY: `libc::fstatat` succeeded and initialized `stat`.
+    let st = unsafe { stat.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(Error::Policy("rustc-wrapper-output-destination-symlink-rejected".to_string()));
+    }
+    Ok(())
+}
+
+fn stage_relocalized_dep_info_in_parent(
+    source: &Path,
+    contract: &WrapperOutputContract,
+    stage_text: &str,
+    common_parent: &Path,
+    parent_text: &str,
+) -> Result<tempfile::NamedTempFile, Error> {
+    let metadata = fs::symlink_metadata(source).map_err(|source_error| Error::Io {
+        context: "commit-staged-output".to_string(),
+        source: source_error,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(Error::Policy("rustc-wrapper-staged-output-kind-invalid".to_string()));
+    }
+    let raw = read_file_bounded(source, contract.max_bytes, "read-staged-dep-info")?;
+    let canonical = canonicalize_dep_info_bytes(&raw, stage_text);
+    let relocalized = relocalize_dep_info_bytes(&canonical, parent_text);
+    write_temp_output_in_parent(common_parent, &relocalized, metadata.permissions())
+}
+
+fn stage_regular_output_in_parent(
+    source: &Path,
+    contract: &WrapperOutputContract,
+    common_parent: &Path,
+) -> Result<tempfile::NamedTempFile, Error> {
+    let metadata = fs::symlink_metadata(source).map_err(|source_error| Error::Io {
+        context: "commit-staged-output".to_string(),
+        source: source_error,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(Error::Policy("rustc-wrapper-staged-output-kind-invalid".to_string()));
+    }
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(source)
+        .map_err(|source_error| Error::Io {
+            context: "commit-staged-output".to_string(),
+            source: source_error,
+        })?;
+    let mut temp = Builder::new()
+        .prefix(".mantle-rustc-commit-")
+        .suffix(TEMP_SUFFIX)
+        .tempfile_in(common_parent)
+        .map_err(|source_error| Error::Io {
+            context: "create-output-commit-temp".to_string(),
+            source: source_error,
+        })?;
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; READ_BUFFER_BYTES];
+    loop {
+        let count = reader.read(&mut buffer).map_err(|source_error| Error::Io {
+            context: "read-staged-output-commit".to_string(),
+            source: source_error,
+        })?;
+        if count == 0 {
+            break;
+        }
+        copied = copied
+            .checked_add(
+                u64::try_from(count).map_err(|_| Error::Bound("rustc-wrapper-output-size-overflow".to_string()))?,
+            )
+            .ok_or_else(|| Error::Bound("rustc-wrapper-output-size-overflow".to_string()))?;
+        if copied > contract.max_bytes {
+            return Err(Error::Bound("rustc-wrapper-staged-output-too-large".to_string()));
+        }
+        temp.as_file_mut().write_all(&buffer[..count]).map_err(|source_error| Error::Io {
+            context: "write-output-commit-temp".to_string(),
+            source: source_error,
+        })?;
+    }
+    temp.as_file_mut().sync_all().map_err(|source_error| Error::Io {
+        context: "sync-output-commit-temp".to_string(),
+        source: source_error,
+    })?;
+    fs::set_permissions(temp.path(), metadata.permissions()).map_err(|source_error| Error::Io {
+        context: "chmod-output-commit-temp".to_string(),
+        source: source_error,
+    })?;
+    Ok(temp)
+}
+
+fn write_temp_output_in_parent(
+    common_parent: &Path,
+    bytes: &[u8],
+    permissions: fs::Permissions,
+) -> Result<tempfile::NamedTempFile, Error> {
+    let mut temp = Builder::new()
+        .prefix(".mantle-rustc-commit-")
+        .suffix(TEMP_SUFFIX)
+        .tempfile_in(common_parent)
+        .map_err(|source_error| Error::Io {
+            context: "create-output-commit-temp".to_string(),
+            source: source_error,
+        })?;
+    temp.as_file_mut().write_all(bytes).map_err(|source_error| Error::Io {
+        context: "write-output-commit-temp".to_string(),
+        source: source_error,
+    })?;
+    temp.as_file_mut().sync_all().map_err(|source_error| Error::Io {
+        context: "sync-output-commit-temp".to_string(),
+        source: source_error,
+    })?;
+    fs::set_permissions(temp.path(), permissions).map_err(|source_error| Error::Io {
+        context: "chmod-output-commit-temp".to_string(),
+        source: source_error,
+    })?;
+    Ok(temp)
+}
+
+fn renameat_replace(parent_fd: &OwnedFd, source_name: &CString, destination_name: &CString) -> std::io::Result<()> {
+    // SAFETY: `parent_fd` is a valid open directory fd and both names are valid NUL-terminated strings.
+    let result = unsafe {
+        libc::renameat(parent_fd.as_raw_fd(), source_name.as_ptr(), parent_fd.as_raw_fd(), destination_name.as_ptr())
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
 }
 
 fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -2541,12 +3424,19 @@ fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
     Err(std::io::Error::last_os_error())
 }
 
-fn rollback_committed(committed: &[(PathBuf, PathBuf)]) -> Result<(), Error> {
+fn rollback_committed(committed: &[(PathBuf, Option<PathBuf>)]) -> Result<(), Error> {
     for (destination, source) in committed.iter().rev() {
-        fs::rename(destination, source).map_err(|source_error| Error::Io {
-            context: "rollback-staged-output".to_string(),
-            source: source_error,
-        })?;
+        if let Some(source) = source {
+            fs::rename(destination, source).map_err(|source_error| Error::Io {
+                context: "rollback-staged-output".to_string(),
+                source: source_error,
+            })?;
+        } else {
+            fs::remove_file(destination).map_err(|source_error| Error::Io {
+                context: "rollback-staged-output".to_string(),
+                source: source_error,
+            })?;
+        }
     }
     assert!(committed.iter().all(|(destination, _source)| !destination.exists()));
     Ok(())
@@ -2605,8 +3495,6 @@ fn build_client_request(
     let expected_manifest_ref = std::env::var(WRAPPER_MANIFEST_REF_ENV)
         .ok()
         .or_else(|| manifest.as_ref().map(|value| value.manifest_ref.clone()));
-    let output_contracts = manifest.as_ref().map_or_else(Vec::new, |value| value.input.output_contracts.clone());
-    let admitted_environment = admitted_environment(policy)?;
     let working_directory = std::env::current_dir()
         .map_err(|source| Error::Io {
             context: "read-wrapper-working-directory".to_string(),
@@ -2615,6 +3503,15 @@ fn build_client_request(
         .to_str()
         .ok_or_else(|| Error::Policy("rustc-wrapper-working-directory-not-utf8".to_string()))?
         .to_string();
+    let output_contracts = match &manifest {
+        Some(value) => value.input.output_contracts.clone(),
+        None if policy.synthesize_cargo_contracts => {
+            synthesize_cargo_output_contracts(&arguments, &working_directory, policy.limits.artifact_bytes)
+                .map_err(|error| Error::Core(String::from(error.code())))?
+        }
+        None => Vec::new(),
+    };
+    let admitted_environment = admitted_environment(policy)?;
     let manifest_path = manifest_path
         .as_ref()
         .map(|path| {
@@ -3835,9 +4732,18 @@ fn output_parent_is_admitted(destination: &str, roots: &[String]) -> bool {
     let Some(parent) = Path::new(destination).parent() else {
         return false;
     };
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return false;
+    }
     let Ok(canonical_parent) = fs::canonicalize(parent) else {
         return false;
     };
+    if canonical_parent != parent {
+        return false;
+    }
     for root in roots {
         let root_path = Path::new(root);
         let Ok(canonical_root) = fs::canonicalize(root_path) else {
@@ -4287,6 +5193,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let compiler_script = format!(
@@ -4432,6 +5341,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -4650,6 +5562,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         let arguments = vec![input_text.clone(), output_text.clone()];
@@ -4660,35 +5575,39 @@ mod tests {
             max_bytes: ARTIFACT_LIMIT_BYTES,
             executable: false,
         }];
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: compiler_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: compiler_digest.clone(),
+            },
+            DeclaredInput {
+                role: "source".to_string(),
+                path: input_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: source_digest.clone(),
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: compiler_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: compiler_digest,
+            },
+        ];
+        let arguments_blake3 = arguments_identity_blake3(&arguments).unwrap();
+        let action =
+            canonical_wrapper_action(action.input, &arguments_blake3, &declared_inputs, &output_contracts).unwrap();
         let manifest = seal_wrapper_manifest(WrapperInvocationManifestInput {
             policy_id: policy.policy_id.clone(),
             action,
             real_compiler_path: compiler_text.clone(),
-            arguments_blake3: arguments_identity_blake3(&arguments).unwrap(),
+            arguments_blake3,
             environment_blake3: environment_identity_blake3(&BTreeMap::new()).unwrap(),
             working_directory: root_text.clone(),
             readable_roots: policy.readable_roots.clone(),
             writable_roots: policy.writable_roots.clone(),
-            declared_inputs: vec![
-                DeclaredInput {
-                    role: "compiler".to_string(),
-                    path: compiler_text.clone(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: compiler_digest.clone(),
-                },
-                DeclaredInput {
-                    role: "source".to_string(),
-                    path: input_text.clone(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: source_digest.clone(),
-                },
-                DeclaredInput {
-                    role: "sysroot".to_string(),
-                    path: compiler_text.clone(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: compiler_digest,
-                },
-            ],
+            declared_inputs,
             output_contracts: output_contracts.clone(),
             effects,
             limits,
@@ -5183,6 +6102,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -5193,42 +6115,46 @@ mod tests {
             max_bytes: ARTIFACT_LIMIT_BYTES,
             executable: false,
         }];
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: rustc_path.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: compiler_digest.clone(),
+            },
+            DeclaredInput {
+                role: "extern".to_string(),
+                path: dep_rmeta.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: dep_rmeta_digest,
+            },
+            DeclaredInput {
+                role: "source".to_string(),
+                path: app_src.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: source_digest,
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: rustc_path.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: compiler_digest,
+            },
+        ];
+        let arguments_blake3 = arguments_identity_blake3(&arguments).unwrap();
+        let action =
+            canonical_wrapper_action(action.input, &arguments_blake3, &declared_inputs, &output_contracts).unwrap();
         let manifest_path = root.path().join("manifest.json");
         let manifest = seal_wrapper_manifest(WrapperInvocationManifestInput {
             policy_id: policy.policy_id.clone(),
             action: action.clone(),
             real_compiler_path: rustc_path.display().to_string(),
-            arguments_blake3: arguments_identity_blake3(&arguments).unwrap(),
+            arguments_blake3,
             environment_blake3: environment_identity_blake3(&BTreeMap::new()).unwrap(),
             working_directory: root_text.clone(),
             readable_roots,
             writable_roots: vec![root_text.clone()],
-            declared_inputs: vec![
-                DeclaredInput {
-                    role: "compiler".to_string(),
-                    path: rustc_path.display().to_string(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: compiler_digest.clone(),
-                },
-                DeclaredInput {
-                    role: "extern".to_string(),
-                    path: dep_rmeta.display().to_string(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: dep_rmeta_digest,
-                },
-                DeclaredInput {
-                    role: "source".to_string(),
-                    path: app_src.display().to_string(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: source_digest,
-                },
-                DeclaredInput {
-                    role: "sysroot".to_string(),
-                    path: rustc_path.display().to_string(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: compiler_digest,
-                },
-            ],
+            declared_inputs,
             output_contracts: output_contracts.clone(),
             effects,
             limits,
@@ -5406,6 +6332,9 @@ mod tests {
                 canonicalize_ar_outputs: false,
                 canonicalize_archive_outputs: false,
                 canonicalize_elf_outputs: false,
+                replace_existing_outputs: false,
+                synthesize_cargo_contracts: false,
+                allow_cc_client_publish_multi_uid: false,
             };
             validate_wrapper_policy(&policy).unwrap();
 
@@ -5555,6 +6484,35 @@ mod tests {
                 max_bytes: Self::ARTIFACT_LIMIT_BYTES,
                 executable: spec.executable,
             }];
+            let declared_inputs = vec![
+                DeclaredInput {
+                    role: "compiler".to_string(),
+                    path: self.rustc_path.display().to_string(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: self.compiler_digest.clone(),
+                },
+                DeclaredInput {
+                    role: "extern".to_string(),
+                    path: spec.dep_extern_path.display().to_string(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: dep_digest,
+                },
+                DeclaredInput {
+                    role: "source".to_string(),
+                    path: spec.src_path.display().to_string(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: source_digest,
+                },
+                DeclaredInput {
+                    role: "sysroot".to_string(),
+                    path: self.rustc_path.display().to_string(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: self.compiler_digest.clone(),
+                },
+            ];
+            let arguments_blake3 = arguments_identity_blake3(&arguments).unwrap();
+            let action =
+                canonical_wrapper_action(action.input, &arguments_blake3, &declared_inputs, &output_contracts).unwrap();
 
             self.manifest_seq += 1;
             let manifest_path = self.root.path().join(format!("manifest-{}.json", self.manifest_seq));
@@ -5563,37 +6521,12 @@ mod tests {
                 policy_id: self.policy.policy_id.clone(),
                 action,
                 real_compiler_path: self.rustc_path.display().to_string(),
-                arguments_blake3: arguments_identity_blake3(&arguments).unwrap(),
+                arguments_blake3,
                 environment_blake3: environment_identity_blake3(&admitted_environment).unwrap(),
                 working_directory: root_text.clone(),
                 readable_roots: self.policy.readable_roots.clone(),
                 writable_roots: self.policy.writable_roots.clone(),
-                declared_inputs: vec![
-                    DeclaredInput {
-                        role: "compiler".to_string(),
-                        path: self.rustc_path.display().to_string(),
-                        kind: DeclaredInputKind::File,
-                        digest_blake3: self.compiler_digest.clone(),
-                    },
-                    DeclaredInput {
-                        role: "extern".to_string(),
-                        path: spec.dep_extern_path.display().to_string(),
-                        kind: DeclaredInputKind::File,
-                        digest_blake3: dep_digest,
-                    },
-                    DeclaredInput {
-                        role: "source".to_string(),
-                        path: spec.src_path.display().to_string(),
-                        kind: DeclaredInputKind::File,
-                        digest_blake3: source_digest,
-                    },
-                    DeclaredInput {
-                        role: "sysroot".to_string(),
-                        path: self.rustc_path.display().to_string(),
-                        kind: DeclaredInputKind::File,
-                        digest_blake3: self.compiler_digest.clone(),
-                    },
-                ],
+                declared_inputs,
                 output_contracts: output_contracts.clone(),
                 effects: self.policy.effects.clone(),
                 limits: self.policy.limits.clone(),
@@ -6236,6 +7169,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
 
@@ -7262,6 +8198,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&base_policy).unwrap();
 
@@ -7442,5 +8381,708 @@ mod tests {
                 "policy target {rejected:?} must be rejected",
             );
         }
+    }
+
+    #[test]
+    fn output_rewrite_preserves_search_paths_and_externs_while_rewriting_out_dir_and_emit() {
+        let deps_dir = "/work/target/debug/deps";
+        let contracts = vec![
+            WrapperOutputContract {
+                staged_relative_path: "custom.d".to_string(),
+                destination_path: format!("{deps_dir}/custom.d"),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_048_576,
+                executable: false,
+            },
+            WrapperOutputContract {
+                staged_relative_path: "libapp.rlib".to_string(),
+                destination_path: format!("{deps_dir}/libapp.rlib"),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_048_576,
+                executable: false,
+            },
+            WrapperOutputContract {
+                staged_relative_path: "libapp.rmeta".to_string(),
+                destination_path: format!("{deps_dir}/libapp.rmeta"),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_048_576,
+                executable: false,
+            },
+        ];
+        let arguments = vec![
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "-L".to_string(),
+            deps_dir.to_string(),
+            "-L".to_string(),
+            format!("dependency={deps_dir}"),
+            "--extern".to_string(),
+            format!("dep={deps_dir}/libdep.rlib"),
+            "--sysroot".to_string(),
+            deps_dir.to_string(),
+            format!("--emit=dep-info={deps_dir}/custom.d,metadata,link"),
+            "--out-dir".to_string(),
+            deps_dir.to_string(),
+            "/work/src/lib.rs".to_string(),
+        ];
+        let rewritten = rewrite_output_arguments(&arguments, &contracts, Path::new(CANONICAL_SANDBOX_STAGE_ROOT))
+            .expect("multi-emit output arguments must rewrite cleanly");
+        assert_eq!(rewritten[2], "-L");
+        assert_eq!(rewritten[3], deps_dir, "bare `-L <deps_dir>` MUST NOT be rewritten");
+        assert_eq!(rewritten[4], "-L");
+        assert_eq!(rewritten[5], format!("dependency={deps_dir}"), "`-L dependency=` MUST NOT be rewritten");
+        assert_eq!(rewritten[6], "--extern");
+        assert_eq!(rewritten[7], format!("dep={deps_dir}/libdep.rlib"), "`--extern` MUST NOT be rewritten");
+        assert_eq!(rewritten[8], "--sysroot");
+        assert_eq!(rewritten[9], deps_dir, "`--sysroot` MUST NOT be rewritten");
+        assert_eq!(rewritten[10], "--emit=dep-info=/mantle-out/custom.d,metadata,link");
+        assert_eq!(rewritten[11], "--out-dir");
+        assert_eq!(rewritten[12], CANONICAL_SANDBOX_STAGE_ROOT);
+        assert_eq!(rewritten[13], "/work/src/lib.rs");
+    }
+
+    #[test]
+    fn atomic_replace_commit_overwrites_regular_files_and_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let out_dir = root.path().join("deps");
+        let stage = root.path().join("stage");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        let rlib_dest = out_dir.join("libdemo.rlib");
+        let dep_dest = out_dir.join("demo.d");
+        fs::write(&rlib_dest, b"old-rlib-bytes").unwrap();
+        fs::write(&dep_dest, b"old-dep-bytes").unwrap();
+        fs::write(stage.join("libdemo.rlib"), b"new-rlib-bytes").unwrap();
+        fs::write(stage.join("demo.d"), b"/mantle-out/demo.d: /src/lib.rs\n/mantle-out/libdemo.rlib: /src/lib.rs\n")
+            .unwrap();
+
+        let contracts = vec![
+            WrapperOutputContract {
+                staged_relative_path: "demo.d".to_string(),
+                destination_path: dep_dest.display().to_string(),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_048_576,
+                executable: false,
+            },
+            WrapperOutputContract {
+                staged_relative_path: "libdemo.rlib".to_string(),
+                destination_path: rlib_dest.display().to_string(),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_048_576,
+                executable: false,
+            },
+        ];
+        commit_staged_outputs_with_policy(&stage, &contracts, true).unwrap();
+        assert_eq!(fs::read(&rlib_dest).unwrap(), b"new-rlib-bytes");
+        let relocalized_d = fs::read_to_string(&dep_dest).unwrap();
+        assert!(relocalized_d.contains(&format!("{}/demo.d: /src/lib.rs", out_dir.display())));
+        assert!(relocalized_d.contains(&format!("{}/libdemo.rlib: /src/lib.rs", out_dir.display())));
+        assert!(!relocalized_d.contains(CANONICAL_SANDBOX_STAGE_ROOT));
+
+        // Symlink destination MUST be rejected even when replace_existing == true.
+        let secret = root.path().join("secret-target");
+        fs::write(&secret, b"untouched").unwrap();
+        let symlink_dest = out_dir.join("symlinked.rlib");
+        std::os::unix::fs::symlink(&secret, &symlink_dest).unwrap();
+        fs::write(stage.join("symlinked.rlib"), b"attacker-bytes").unwrap();
+        let symlink_contract = WrapperOutputContract {
+            staged_relative_path: "symlinked.rlib".to_string(),
+            destination_path: symlink_dest.display().to_string(),
+            kind: WrapperArtifactKind::File,
+            max_bytes: 1_048_576,
+            executable: false,
+        };
+        let err = commit_staged_outputs_with_policy(&stage, &[symlink_contract], true).unwrap_err();
+        assert!(
+            matches!(err, Error::Policy(ref code) if code == "rustc-wrapper-output-destination-symlink-rejected"),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(&secret).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn oversized_wrapper_and_slot_frames_and_late_schema_are_rejected_fail_closed() {
+        // 1. Oversized WrapperRequest exceeding policy max_request_bytes (16 KiB) rejected before full
+        //    read.
+        let tight_wrapper_limit: u64 = 16_384;
+        let mut oversized_wrapper_payload =
+            format!("{{\"schema\":\"{WRAPPER_REQUEST_SCHEMA}\",\"padding\":\"").into_bytes();
+        oversized_wrapper_payload.resize(32_768, b'x');
+        oversized_wrapper_payload.extend_from_slice(b"\"}");
+        let mut wire = (oversized_wrapper_payload.len() as u64).to_be_bytes().to_vec();
+        wire.extend_from_slice(&oversized_wrapper_payload);
+        let mut cursor = std::io::Cursor::new(wire);
+        let err =
+            read_dispatched_frame(&mut cursor, tight_wrapper_limit, slots::SLOT_FRAME_BYTES, cc::MAX_CC_FRAME_BYTES)
+                .unwrap_err();
+        assert!(matches!(err, Error::Bound(ref code) if code == "rustc-wrapper-frame-size-invalid"), "{err:?}");
+        assert!(
+            cursor.position() <= (FRAME_PREFIX_BYTES + FRAME_SCHEMA_PREFIX_SCAN_BYTES) as u64,
+            "oversized wrapper frame must be rejected after reading <= 4 KiB header, read {} bytes",
+            cursor.position()
+        );
+
+        // 2. Oversized SlotAcquireRequest (> 4 KiB) rejected fail-closed.
+        let mut oversized_slot_payload =
+            format!("{{\"schema\":\"{}\",\"build_id\":\"", slots::SLOT_ACQUIRE_SCHEMA).into_bytes();
+        oversized_slot_payload.resize(8_192, b'a');
+        oversized_slot_payload.extend_from_slice(b"\"}");
+        let mut slot_wire = (oversized_slot_payload.len() as u64).to_be_bytes().to_vec();
+        slot_wire.extend_from_slice(&oversized_slot_payload);
+        let mut slot_cursor = std::io::Cursor::new(slot_wire);
+        let slot_err = read_dispatched_frame(
+            &mut slot_cursor,
+            crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            slots::SLOT_FRAME_BYTES,
+            cc::MAX_CC_FRAME_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(slot_err, Error::Bound(ref code) if code == "rustc-wrapper-frame-size-invalid"),
+            "{slot_err:?}"
+        );
+
+        // 3. Adversarial > 4 KiB frame pushing "schema" past the 4 KiB prefix is rejected before full
+        //    allocation.
+        let mut late_schema = b"{\"pad\":\"".to_vec();
+        late_schema.resize(16_384, b'z');
+        late_schema.extend_from_slice(format!("\",\"schema\":\"{WRAPPER_REQUEST_SCHEMA}\"}}").as_bytes());
+        let mut late_wire = (late_schema.len() as u64).to_be_bytes().to_vec();
+        late_wire.extend_from_slice(&late_schema);
+        let mut late_cursor = std::io::Cursor::new(late_wire);
+        let late_err = read_dispatched_frame(
+            &mut late_cursor,
+            crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            slots::SLOT_FRAME_BYTES,
+            cc::MAX_CC_FRAME_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(late_err, Error::Bound(ref code) if code == "rustc-wrapper-frame-schema-prefix-invalid"),
+            "{late_err:?}"
+        );
+    }
+
+    #[test]
+    fn bwrap_sandbox_drops_root_uid_and_masks_dev_random_and_urandom() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 1_048_576;
+        const EXECUTABLE_LIMIT_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let work_root = root.path().join("work");
+        let stage_root = root.path().join("stage");
+        fs::create_dir_all(&work_root).unwrap();
+        fs::create_dir_all(&stage_root).unwrap();
+        let bwrap_path = find_test_executable(BWRAP_BASENAME);
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let shell_path = fs::canonicalize(find_test_executable("sh")).unwrap();
+        let shell_digest = hash_file_bounded(&shell_path, EXECUTABLE_LIMIT_BYTES).unwrap();
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        readable_roots.sort();
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "bwrap-determinism-hardening-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::Off,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text.clone()],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 5_000,
+                stdout_bytes: 4_096,
+                stderr_bytes: 4_096,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.display().to_string(),
+            sandbox_program_blake3: bwrap_digest.clone(),
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: false,
+            local_writes_enabled: false,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
+        };
+        let probe_args = vec![
+            "-c".to_string(),
+            "read -r ur < /dev/urandom; read -r rn < /dev/random; printf 'ur=%s|rn=%s|out_exists=%s' \"$ur\" \"$rn\" \"$(test -d /mantle-out && echo yes)\" > /mantle-out/probe.txt".to_string(),
+        ];
+        let request = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: shell_path.display().to_string(),
+            arguments: probe_args.clone(),
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_root.display().to_string(),
+            output_contracts: vec![WrapperOutputContract {
+                staged_relative_path: "probe.txt".to_string(),
+                destination_path: work_root.join("probe.txt").display().to_string(),
+                kind: WrapperArtifactKind::File,
+                max_bytes: ARTIFACT_LIMIT_BYTES,
+                executable: false,
+            }],
+        })
+        .unwrap();
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: shell_path.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: shell_digest,
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: "/nix/store".to_string(),
+                kind: DeclaredInputKind::Directory,
+                digest_blake3: bwrap_digest,
+            },
+        ];
+        let cmd = sandbox_command(&policy, &request, &declared_inputs, &stage_root, &probe_args).unwrap();
+        let cmd_args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(cmd_args.windows(2).any(|w| w == ["--uid", CANONICAL_SANDBOX_UID]));
+        assert!(!cmd_args.windows(2).any(|w| w == ["--uid", "0"]), "bwrap must not map --uid 0");
+        assert!(cmd_args.windows(3).any(|w| w == ["--dev-bind", "/dev/null", "/dev/random"]));
+        assert!(cmd_args.windows(3).any(|w| w == ["--dev-bind", "/dev/null", "/dev/urandom"]));
+        assert!(cmd_args.windows(3).any(|w| {
+            w[0] == "--bind" && w[1] == stage_root.to_string_lossy() && w[2] == CANONICAL_SANDBOX_STAGE_ROOT
+        }));
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+        let output = execute_compiler(&context, &request, &declared_inputs, &stage_root, &probe_args).unwrap();
+        assert_eq!(output.status, 0, "stderr={}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read_to_string(stage_root.join("probe.txt")).unwrap(), "ur=|rn=|out_exists=yes");
+    }
+
+    #[test]
+    fn daemon_rejects_flag_or_cfg_mutation_reusing_action_ref_fail_closed() {
+        let mut harness = EarlyCutoffDaemonHarness::new("action-binding-fail-closed-v1");
+        let dep_src = harness.root.path().join("dep.rs");
+        let app_src = harness.root.path().join("app.rs");
+        let dep_out = harness.root.path().join("dep-out");
+        let app_out = harness.root.path().join("app-out");
+        fs::write(&dep_src, "pub fn dep_fn(x: i32) -> i32 { x + 1 }\n").unwrap();
+        fs::write(&app_src, "pub fn app_fn(x: i32) -> i32 { dep::dep_fn(x) }\n").unwrap();
+        let (_dep_rmeta, dep_rlib) = harness.compile_upstream_dep(&dep_src, &dep_out, 1);
+
+        let (base_manifest, base_request) = harness.build_request_and_manifest(&DownstreamBuildSpec {
+            crate_name: "bound_demo",
+            crate_type: "lib",
+            target_kind: "lib",
+            emit: "link",
+            extra_args: &["-C", "opt-level=0"],
+            src_path: &app_src,
+            dep_extern_path: &dep_rlib,
+            out_dir: &app_out,
+            output_filename: "libbound_demo.rlib",
+            executable: false,
+        });
+        let first = handle_request(&harness.context, &base_request).unwrap();
+        assert_eq!(first.disposition, WrapperDisposition::Compiled, "{first:?}");
+        assert_eq!(first.compiler_status, 0);
+
+        // Attempt to forge a manifest with `-C opt-level=3` while keeping the EXACT SAME `action` /
+        // `action_ref`.
+        let mut forged_args = base_request.input.arguments.clone();
+        for arg in &mut forged_args {
+            if arg == "opt-level=0" {
+                *arg = "opt-level=3".to_string();
+            }
+        }
+        let mut forged_manifest_input = base_manifest.input.clone();
+        forged_manifest_input.arguments_blake3 = arguments_identity_blake3(&forged_args).unwrap();
+        assert!(
+            seal_wrapper_manifest(forged_manifest_input.clone()).is_err(),
+            "sealing a manifest with mutated -C opt-level and reused action_ref MUST fail closed"
+        );
+        // Even if written raw to disk bypassing `seal_wrapper_manifest`, daemon MUST reject fail-closed.
+        let forged_manifest = WrapperInvocationManifest {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_MANIFEST_SCHEMA.to_string(),
+            manifest_ref: base_manifest.manifest_ref.clone(),
+            input: forged_manifest_input,
+        };
+        let forged_manifest_path = harness.root.path().join("forged-manifest.json");
+        fs::write(&forged_manifest_path, serde_json::to_vec(&forged_manifest).unwrap()).unwrap();
+        let mut forged_req_input = base_request.input.clone();
+        forged_req_input.arguments = forged_args;
+        forged_req_input.manifest_path = Some(forged_manifest_path.display().to_string());
+        forged_req_input.expected_manifest_ref = Some(forged_manifest.manifest_ref.clone());
+        let forged_req = seal_wrapper_request(forged_req_input).unwrap();
+        fs::remove_file(app_out.join("libbound_demo.rlib")).unwrap();
+        let err = handle_request(&harness.context, &forged_req).unwrap_err();
+        assert!(
+            matches!(err, Error::Core(ref code) if code == "rustc-wrapper-manifest-arguments-binding-invalid"),
+            "{err:?}"
+        );
+        assert!(!app_out.join("libbound_demo.rlib").exists());
+    }
+
+    #[test]
+    fn real_cargo_multi_emit_bwrap_miss_then_hit_over_existing_outputs_with_dep_info_relocalization_and_manifestless_mode()
+     {
+        const ARTIFACT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+        const EXECUTABLE_LIMIT_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let work_dir = root.path().join("work");
+        let src_dir = work_dir.join("src");
+        let deps_dir = work_dir.join("target/debug/deps");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let bwrap_path = find_test_executable(BWRAP_BASENAME);
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let rustc_path = fs::canonicalize(find_test_executable("rustc")).unwrap();
+        let rustc_text = rustc_path.to_str().unwrap().to_string();
+        let rustc_digest = hash_file_bounded(&rustc_path, EXECUTABLE_LIMIT_BYTES).unwrap();
+
+        // Pre-compile an upstream dependency `dep` directly into `deps_dir` (exact Cargo layout:
+        // `-L <deps_dir>` AND `--out-dir <deps_dir>` share the same directory!).
+        let dep_src = src_dir.join("dep.rs");
+        fs::write(&dep_src, "pub fn dep_value() -> u32 { 41 }\n").unwrap();
+        let dep_status = Command::new(&rustc_path)
+            .args([
+                "--crate-name",
+                "dep",
+                "--crate-type",
+                "lib",
+                "--emit=metadata,link",
+                "--out-dir",
+                deps_dir.to_str().unwrap(),
+                dep_src.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(dep_status.success());
+        let dep_rlib = deps_dir.join("libdep.rlib");
+        let dep_rlib_digest = hash_file_bounded(&dep_rlib, ARTIFACT_LIMIT_BYTES).unwrap();
+
+        let app_src = src_dir.join("lib.rs");
+        fs::write(&app_src, "pub fn answer() -> u32 { dep::dep_value() + 1 }\n").unwrap();
+        let app_src_digest = hash_file_bounded(&app_src, ARTIFACT_LIMIT_BYTES).unwrap();
+
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        readable_roots.sort();
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "cargo-multi-emit-bwrap-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::LocalReadWrite,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text.clone()],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 30_000,
+                stdout_bytes: 65_536,
+                stderr_bytes: 65_536,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.display().to_string(),
+            sandbox_program_blake3: bwrap_digest.clone(),
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: true,
+            local_writes_enabled: true,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: true,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+            replace_existing_outputs: true,
+            synthesize_cargo_contracts: true,
+            allow_cc_client_publish_multi_uid: false,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+
+        // === Part A: Explicit Manifest Multi-Emit (`--emit=dep-info,metadata,link`) in real bwrap ===
+        let arguments = vec![
+            "--crate-name".to_string(),
+            "cargo_demo".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-feed01".to_string(),
+            "-L".to_string(),
+            deps_dir.display().to_string(),
+            "--extern".to_string(),
+            format!("dep={}", dep_rlib.display()),
+            "--out-dir".to_string(),
+            deps_dir.display().to_string(),
+            app_src.display().to_string(),
+        ];
+        let output_contracts =
+            synthesize_cargo_output_contracts(&arguments, work_dir.to_str().unwrap(), ARTIFACT_LIMIT_BYTES).unwrap();
+        assert_eq!(output_contracts.len(), 3);
+
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: rustc_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: rustc_digest.clone(),
+            },
+            DeclaredInput {
+                role: "extern".to_string(),
+                path: dep_rlib.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: dep_rlib_digest,
+            },
+            DeclaredInput {
+                role: "source".to_string(),
+                path: app_src.display().to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: app_src_digest,
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: rustc_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: rustc_digest,
+            },
+        ];
+        let arguments_blake3 = arguments_identity_blake3(&arguments).unwrap();
+        let action = canonical_wrapper_action(
+            crunch_rust_cache_core::RustUnitActionInput {
+                unit_id: "cargo-demo".to_string(),
+                package_id: "cargo-demo-0.1.0".to_string(),
+                crate_name: "cargo_demo".to_string(),
+                target_kind: "lib".to_string(),
+                execution_kind: "target".to_string(),
+                host_triple: early_cutoff::default_host_target_triple().to_string(),
+                target_triple: early_cutoff::default_host_target_triple().to_string(),
+                profile: "debug".to_string(),
+                mode: "build".to_string(),
+                features: Vec::new(),
+                source_digest_blake3: declared_inputs
+                    .iter()
+                    .find(|i| i.role == "source")
+                    .unwrap()
+                    .digest_blake3
+                    .clone(),
+                compiler_digest_blake3: declared_inputs
+                    .iter()
+                    .find(|i| i.role == "compiler")
+                    .unwrap()
+                    .digest_blake3
+                    .clone(),
+                compiler_version_digest_blake3: declared_inputs
+                    .iter()
+                    .find(|i| i.role == "compiler")
+                    .unwrap()
+                    .digest_blake3
+                    .clone(),
+                toolchain_closure_digest_blake3: declared_inputs
+                    .iter()
+                    .find(|i| i.role == "sysroot")
+                    .unwrap()
+                    .digest_blake3
+                    .clone(),
+                execution_platform_digest_blake3: declared_inputs
+                    .iter()
+                    .find(|i| i.role == "compiler")
+                    .unwrap()
+                    .digest_blake3
+                    .clone(),
+                semantic_arguments: Vec::new(),
+                admitted_environment: BTreeMap::new(),
+                dependency_artifacts: Vec::new(),
+                host_artifacts: Vec::new(),
+                build_script_facts: Vec::new(),
+                native_link_facts: Vec::new(),
+                compiler_policy_digest_blake3: bwrap_digest,
+            },
+            &arguments_blake3,
+            &declared_inputs,
+            &output_contracts,
+        )
+        .unwrap();
+        let manifest = seal_wrapper_manifest(WrapperInvocationManifestInput {
+            policy_id: policy.policy_id.clone(),
+            action,
+            real_compiler_path: rustc_text.clone(),
+            arguments_blake3,
+            environment_blake3: environment_identity_blake3(&BTreeMap::new()).unwrap(),
+            working_directory: work_dir.display().to_string(),
+            readable_roots: policy.readable_roots.clone(),
+            writable_roots: policy.writable_roots.clone(),
+            declared_inputs,
+            output_contracts: output_contracts.clone(),
+            effects: policy.effects.clone(),
+            limits: policy.limits.clone(),
+        })
+        .unwrap();
+        let manifest_path = work_dir.join("manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let request = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: Some(manifest_path.display().to_string()),
+            expected_manifest_ref: Some(manifest.manifest_ref.clone()),
+            real_compiler_path: rustc_text.clone(),
+            arguments,
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_dir.display().to_string(),
+            output_contracts,
+        })
+        .unwrap();
+
+        // Run 1: Cold cache MISS -> executes real rustc in real bwrap -> emits all 3 outputs.
+        let miss = handle_request(&context, &request).unwrap();
+        assert_eq!(miss.disposition, WrapperDisposition::Compiled, "stderr={}", String::from_utf8_lossy(&miss.stderr));
+        assert_eq!(miss.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&miss.stderr));
+        assert!(miss.artifact_commit_complete);
+
+        let d_path = deps_dir.join("cargo_demo-feed01.d");
+        let rmeta_path = deps_dir.join("libcargo_demo-feed01.rmeta");
+        let rlib_path = deps_dir.join("libcargo_demo-feed01.rlib");
+        assert!(d_path.is_file());
+        assert!(rmeta_path.is_file());
+        assert!(rlib_path.is_file());
+
+        let d_run1 = fs::read_to_string(&d_path).unwrap();
+        let rmeta_run1 = fs::read(&rmeta_path).unwrap();
+        let rlib_run1 = fs::read(&rlib_path).unwrap();
+        assert!(
+            d_run1.contains(&format!("{}/libcargo_demo-feed01.rlib:", deps_dir.display())),
+            "relocalized .d must reference real_out_dir, got:\n{d_run1}"
+        );
+        assert!(!d_run1.contains(".stage"), ".d must NEVER embed ephemeral .stage paths:\n{d_run1}");
+        assert!(!d_run1.contains(CANONICAL_SANDBOX_STAGE_ROOT), ".d must NEVER leak /mantle-out:\n{d_run1}");
+
+        // Overwrite existing files with sentinel bytes to prove Run 2 atomically replaces existing
+        // destinations from cache WITHOUT re-running rustc!
+        fs::write(&d_path, b"stale-d").unwrap();
+        fs::write(&rmeta_path, b"stale-rmeta").unwrap();
+        fs::write(&rlib_path, b"stale-rlib").unwrap();
+
+        // Run 2: Cache HIT over existing destination files!
+        let hit = handle_request(&context, &request).unwrap();
+        assert_eq!(hit.disposition, WrapperDisposition::LocalHit, "{hit:?}");
+        assert_eq!(hit.compiler_status, 0);
+        assert!(hit.artifact_commit_complete);
+        let hit_receipt_digest = hit.receipt_ref.as_deref().unwrap().rsplit('/').next().unwrap();
+        let hit_receipt: WrapperReceipt = serde_json::from_slice(
+            &fs::read(options.receipt_dir.join(format!("{hit_receipt_digest}{RECEIPT_SUFFIX}"))).unwrap(),
+        )
+        .unwrap();
+        assert!(!hit_receipt.input.compiler_executed, "cache HIT MUST NOT re-execute rustc");
+        assert_eq!(fs::read_to_string(&d_path).unwrap(), d_run1);
+        assert_eq!(fs::read(&rmeta_path).unwrap(), rmeta_run1);
+        assert_eq!(fs::read(&rlib_path).unwrap(), rlib_run1);
+
+        // === Part B: Manifestless Cargo Wrapper Mode (`synthesize_cargo_contracts: true`) ===
+        let synth_args = vec![
+            "--crate-name".to_string(),
+            "synth_demo".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-c0ffee".to_string(),
+            "-L".to_string(),
+            deps_dir.display().to_string(),
+            "--extern".to_string(),
+            format!("dep={}", dep_rlib.display()),
+            "--out-dir".to_string(),
+            deps_dir.display().to_string(),
+            app_src.display().to_string(),
+        ];
+        let synth_outputs =
+            synthesize_cargo_output_contracts(&synth_args, work_dir.to_str().unwrap(), ARTIFACT_LIMIT_BYTES).unwrap();
+        let synth_req = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: rustc_text,
+            arguments: synth_args,
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_dir.display().to_string(),
+            output_contracts: synth_outputs,
+        })
+        .unwrap();
+        let synth_miss = handle_request(&context, &synth_req).unwrap();
+        assert_eq!(
+            synth_miss.disposition,
+            WrapperDisposition::Compiled,
+            "stderr={}",
+            String::from_utf8_lossy(&synth_miss.stderr)
+        );
+        let synth_d = deps_dir.join("synth_demo-c0ffee.d");
+        let synth_rmeta = deps_dir.join("libsynth_demo-c0ffee.rmeta");
+        let synth_rlib = deps_dir.join("libsynth_demo-c0ffee.rlib");
+        let synth_d_run1 = fs::read_to_string(&synth_d).unwrap();
+        let synth_rmeta_run1 = fs::read(&synth_rmeta).unwrap();
+        let synth_rlib_run1 = fs::read(&synth_rlib).unwrap();
+        assert!(synth_d_run1.contains(&format!("{}/libsynth_demo-c0ffee.rlib:", deps_dir.display())));
+        assert!(!synth_d_run1.contains(".stage"));
+        assert!(!synth_d_run1.contains(CANONICAL_SANDBOX_STAGE_ROOT));
+
+        // Second manifestless run (over existing destination files!) MUST serve a LocalHit!
+        let synth_hit = handle_request(&context, &synth_req).unwrap();
+        assert_eq!(synth_hit.disposition, WrapperDisposition::LocalHit, "{synth_hit:?}");
+        assert_eq!(fs::read_to_string(&synth_d).unwrap(), synth_d_run1);
+        assert_eq!(fs::read(&synth_rmeta).unwrap(), synth_rmeta_run1);
+        assert_eq!(fs::read(&synth_rlib).unwrap(), synth_rlib_run1);
     }
 }

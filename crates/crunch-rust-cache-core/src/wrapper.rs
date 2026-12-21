@@ -10,8 +10,22 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::BLAKE3_HEX_CHARS;
+use crate::RustBuildFact;
 use crate::RustUnitAction;
+use crate::RustUnitActionInput;
+use crate::canonical_rust_action;
 use crate::error::RustCacheError;
+pub use crate::rustc_argv::CANONICAL_SANDBOX_STAGE_ROOT;
+pub use crate::rustc_argv::ParsedExternArg;
+pub use crate::rustc_argv::ParsedRustcInvocation;
+pub use crate::rustc_argv::RustcCrateType;
+pub use crate::rustc_argv::RustcEmitKind;
+pub use crate::rustc_argv::RustcEmitSpec;
+pub use crate::rustc_argv::canonicalize_dep_info_bytes;
+pub use crate::rustc_argv::parse_rustc_invocation;
+pub use crate::rustc_argv::relocalize_dep_info_bytes;
+pub use crate::rustc_argv::synthesize_cargo_output_contracts;
+pub use crate::rustc_argv::synthesize_rustc_output_contracts;
 use crate::validate_rust_action;
 
 pub const WRAPPER_MANIFEST_SCHEMA: &str = "mantle-rustc-wrapper-manifest-v1";
@@ -42,12 +56,23 @@ pub const MIN_WRAPPER_CONCURRENCY: u32 = 1;
 pub const MAX_WRAPPER_FRAME_PREFIX_BYTES: usize = 4;
 pub const WRAPPER_SOCKET_MODE: u32 = 0o600;
 pub const WRAPPER_PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+/// `RustBuildFact::name` binding the full normalized wrapper compiler arguments
+/// digest (`arguments_blake3`) into `RustUnitAction::action_ref`.
+pub const MANIFEST_ARGUMENTS_BINDING_FACT: &str = "mantle.wrapper.arguments-blake3";
+/// `RustBuildFact::name` binding the full canonical sorted `declared_inputs`
+/// `(role, path, kind, digest_blake3)` digest into `RustUnitAction::action_ref`.
+pub const MANIFEST_INPUTS_BINDING_FACT: &str = "mantle.wrapper.declared-inputs-blake3";
+/// `RustBuildFact::name` binding the full canonical sorted `output_contracts`
+/// digest into `RustUnitAction::action_ref`.
+pub const MANIFEST_OUTPUTS_BINDING_FACT: &str = "mantle.wrapper.output-contracts-blake3";
 
 const MANIFEST_DOMAIN: &[u8] = b"mantle.rustc-wrapper.manifest.v1";
 const REQUEST_DOMAIN: &[u8] = b"mantle.rustc-wrapper.request.v1";
 const RECEIPT_DOMAIN: &[u8] = b"mantle.rustc-wrapper.receipt.v1";
 const ARGUMENTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.arguments.v1";
 const ENVIRONMENT_DOMAIN: &[u8] = b"mantle.rustc-wrapper.environment.v1";
+const DECLARED_INPUTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.declared-inputs.v1";
+const OUTPUT_CONTRACTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.output-contracts.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
 
 #[derive(Clone, Copy)]
@@ -308,6 +333,20 @@ pub struct WrapperDaemonPolicy {
     pub canonicalize_archive_outputs: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub canonicalize_elf_outputs: bool,
+    /// Permit atomic replacement of existing regular destination files (e.g.
+    /// incremental Cargo rebuilds into `target/*/deps/`). Symlinks and
+    /// directories at destinations are always rejected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_existing_outputs: bool,
+    /// Permit manifestless Cargo `rustc` wrapper invocations to synthesize
+    /// bounded `output_contracts` and an ephemeral daemon-verified manifest.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub synthesize_cargo_contracts: bool,
+    /// Explicitly opt in to accepting client-pushed `cc::Operation::Publish`
+    /// frames even when `allowed_peer_uids` admits multiple UIDs or a UID other
+    /// than the daemon's own UID.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_cc_client_publish_multi_uid: bool,
 }
 
 impl WrapperDaemonPolicy {
@@ -551,6 +590,60 @@ pub fn environment_identity_blake3(environment: &BTreeMap<String, String>) -> Re
     canonical_digest(ENVIRONMENT_DOMAIN, environment)
 }
 
+/// Canonical BLAKE3 digest of the full sorted `declared_inputs` set
+/// `(role, path, kind, digest_blake3)`.
+pub fn declared_inputs_identity_blake3(inputs: &[DeclaredInput]) -> Result<String, RustCacheError> {
+    if inputs.is_empty() || inputs.len() > MAX_WRAPPER_INPUTS {
+        return Err(RustCacheError::new("rustc-wrapper-manifest-input-count-invalid".to_string()));
+    }
+    let canonical = sorted_unique(inputs.to_vec());
+    canonical_digest(DECLARED_INPUTS_DOMAIN, &canonical)
+}
+
+/// Canonical BLAKE3 digest of the full sorted `output_contracts` set.
+pub fn output_contracts_identity_blake3(outputs: &[WrapperOutputContract]) -> Result<String, RustCacheError> {
+    if outputs.is_empty() || outputs.len() > MAX_WRAPPER_OUTPUTS {
+        return Err(RustCacheError::new("rustc-wrapper-output-count-invalid".to_string()));
+    }
+    let canonical = sorted_unique(outputs.to_vec());
+    validate_output_contract_shape(&canonical)?;
+    canonical_digest(OUTPUT_CONTRACTS_DOMAIN, &canonical)
+}
+
+/// Seal a [`RustUnitAction`] with cryptographic manifest bindings for the full
+/// `arguments_blake3`, sorted `declared_inputs`, and sorted `output_contracts`
+/// so two invocations with differing flags, `--extern` inputs, or output
+/// contracts can never share the same `action_ref`.
+pub fn canonical_wrapper_action(
+    mut action_input: RustUnitActionInput,
+    arguments_blake3: &str,
+    declared_inputs: &[DeclaredInput],
+    output_contracts: &[WrapperOutputContract],
+) -> Result<RustUnitAction, RustCacheError> {
+    validate_blake3(arguments_blake3, ValidationCode("rustc-wrapper-manifest-arguments-invalid"))?;
+    let inputs_digest = declared_inputs_identity_blake3(declared_inputs)?;
+    let outputs_digest = output_contracts_identity_blake3(output_contracts)?;
+    action_input.build_script_facts.retain(|fact| {
+        !matches!(
+            fact.name.as_str(),
+            MANIFEST_ARGUMENTS_BINDING_FACT | MANIFEST_INPUTS_BINDING_FACT | MANIFEST_OUTPUTS_BINDING_FACT
+        )
+    });
+    action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_ARGUMENTS_BINDING_FACT.to_string(),
+        value_digest_blake3: arguments_blake3.to_string(),
+    });
+    action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_INPUTS_BINDING_FACT.to_string(),
+        value_digest_blake3: inputs_digest,
+    });
+    action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_OUTPUTS_BINDING_FACT.to_string(),
+        value_digest_blake3: outputs_digest,
+    });
+    canonical_rust_action(action_input)
+}
+
 pub fn classify_wrapper_request(
     request: &WrapperRequest,
     manifest: Option<&WrapperInvocationManifest>,
@@ -664,8 +757,8 @@ fn validate_manifest_input(input: &WrapperInvocationManifestInput) -> Result<(),
     validate_absolute_roots(&input.readable_roots, "rustc-wrapper-manifest-readable-roots-invalid")?;
     validate_absolute_roots(&input.writable_roots, "rustc-wrapper-manifest-writable-roots-invalid")?;
     validate_declared_inputs(&input.declared_inputs, &input.readable_roots)?;
-    validate_manifest_action_bindings(input)?;
     validate_output_contracts(&input.output_contracts, &input.writable_roots)?;
+    validate_manifest_action_bindings(input)?;
     validate_effects(&input.effects)?;
     validate_limits(&input.limits)?;
     assert!(!input.declared_inputs.is_empty());
@@ -745,10 +838,34 @@ fn validate_manifest_action_bindings(input: &WrapperInvocationManifestInput) -> 
     if action_environment_blake3 != input.environment_blake3 {
         return Err(RustCacheError::new("rustc-wrapper-manifest-environment-binding-invalid".to_string()));
     }
+    let bound_arguments = action_binding_fact_digest(&input.action, MANIFEST_ARGUMENTS_BINDING_FACT);
+    if bound_arguments != Some(input.arguments_blake3.as_str()) {
+        return Err(RustCacheError::new("rustc-wrapper-manifest-arguments-binding-invalid".to_string()));
+    }
+    let expected_inputs_digest = declared_inputs_identity_blake3(&input.declared_inputs)?;
+    let bound_inputs = action_binding_fact_digest(&input.action, MANIFEST_INPUTS_BINDING_FACT);
+    if bound_inputs != Some(expected_inputs_digest.as_str()) {
+        return Err(RustCacheError::new("rustc-wrapper-manifest-inputs-binding-invalid".to_string()));
+    }
+    let expected_outputs_digest = output_contracts_identity_blake3(&input.output_contracts)?;
+    let bound_outputs = action_binding_fact_digest(&input.action, MANIFEST_OUTPUTS_BINDING_FACT);
+    if bound_outputs != Some(expected_outputs_digest.as_str()) {
+        return Err(RustCacheError::new("rustc-wrapper-manifest-outputs-binding-invalid".to_string()));
+    }
     assert_eq!(compiler.path, input.real_compiler_path);
     assert_eq!(source.digest_blake3, input.action.input.source_digest_blake3);
     assert_eq!(sysroot.digest_blake3, input.action.input.toolchain_closure_digest_blake3);
+    assert_eq!(bound_arguments, Some(input.arguments_blake3.as_str()));
     Ok(())
+}
+
+fn action_binding_fact_digest<'a>(action: &'a RustUnitAction, name: &str) -> Option<&'a str> {
+    action
+        .input
+        .build_script_facts
+        .iter()
+        .find(|fact| fact.name == name)
+        .map(|fact| fact.value_digest_blake3.as_str())
 }
 
 fn declared_input_for_role<'a>(inputs: &'a [DeclaredInput], role: &str) -> Result<&'a DeclaredInput, RustCacheError> {
@@ -1420,40 +1537,113 @@ mod tests {
     fn manifest() -> WrapperInvocationManifest {
         let arguments = vec!["--crate-name".to_string(), "fixture".to_string()];
         let environment = BTreeMap::from([("PATH".to_string(), "/toolchain/bin".to_string())]);
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: "/toolchain/bin/rustc".to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: DIGEST_A.to_string(),
+            },
+            DeclaredInput {
+                role: "source".to_string(),
+                path: "/source/lib.rs".to_string(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: DIGEST_A.to_string(),
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: "/toolchain/lib/rustlib".to_string(),
+                kind: DeclaredInputKind::Directory,
+                digest_blake3: DIGEST_B.to_string(),
+            },
+        ];
+        let output_contracts = outputs();
+        let arguments_blake3 = arguments_identity_blake3(&arguments).unwrap();
+        let action =
+            canonical_wrapper_action(action().input, &arguments_blake3, &declared_inputs, &output_contracts).unwrap();
         seal_wrapper_manifest(WrapperInvocationManifestInput {
             policy_id: "policy-v1".to_string(),
-            action: action(),
+            action,
             real_compiler_path: "/toolchain/bin/rustc".to_string(),
-            arguments_blake3: arguments_identity_blake3(&arguments).unwrap(),
+            arguments_blake3,
             environment_blake3: environment_identity_blake3(&environment).unwrap(),
             working_directory: "/work".to_string(),
             readable_roots: vec!["/source".to_string(), "/toolchain".to_string()],
             writable_roots: vec!["/work/target".to_string()],
-            declared_inputs: vec![
-                DeclaredInput {
-                    role: "compiler".to_string(),
-                    path: "/toolchain/bin/rustc".to_string(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: DIGEST_A.to_string(),
-                },
-                DeclaredInput {
-                    role: "source".to_string(),
-                    path: "/source/lib.rs".to_string(),
-                    kind: DeclaredInputKind::File,
-                    digest_blake3: DIGEST_A.to_string(),
-                },
-                DeclaredInput {
-                    role: "sysroot".to_string(),
-                    path: "/toolchain/lib/rustlib".to_string(),
-                    kind: DeclaredInputKind::Directory,
-                    digest_blake3: DIGEST_B.to_string(),
-                },
-            ],
-            output_contracts: outputs(),
+            declared_inputs,
+            output_contracts,
             effects: effects(),
             limits: limits(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn changing_opt_level_cfg_extern_input_or_output_with_same_action_ref_fails_closed() {
+        let base = manifest();
+
+        // Changing -C opt-level while reusing the same action_ref MUST fail closed.
+        let mut opt_level_changed = base.input.clone();
+        opt_level_changed.arguments_blake3 = arguments_identity_blake3(&[
+            "--crate-name".to_string(),
+            "fixture".to_string(),
+            "-C".to_string(),
+            "opt-level=3".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            seal_wrapper_manifest(opt_level_changed),
+            Err(RustCacheError::new("rustc-wrapper-manifest-arguments-binding-invalid"))
+        );
+
+        // Changing --cfg while reusing the same action_ref MUST fail closed.
+        let mut cfg_changed = base.input.clone();
+        cfg_changed.arguments_blake3 = arguments_identity_blake3(&[
+            "--crate-name".to_string(),
+            "fixture".to_string(),
+            "--cfg".to_string(),
+            "feature=\"nightly\"".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            seal_wrapper_manifest(cfg_changed),
+            Err(RustCacheError::new("rustc-wrapper-manifest-arguments-binding-invalid"))
+        );
+
+        // Adding/changing an extra --extern declared_input with same action_ref MUST fail closed.
+        let mut extra_input = base.input.clone();
+        extra_input.declared_inputs.push(DeclaredInput {
+            role: "extern-dep".to_string(),
+            path: "/source/libdep.rlib".to_string(),
+            kind: DeclaredInputKind::File,
+            digest_blake3: DIGEST_B.to_string(),
+        });
+        assert_eq!(
+            seal_wrapper_manifest(extra_input),
+            Err(RustCacheError::new("rustc-wrapper-manifest-inputs-binding-invalid"))
+        );
+
+        // Changing output_contracts with same action_ref MUST fail closed.
+        let mut outputs_changed = base.input.clone();
+        outputs_changed.output_contracts.push(WrapperOutputContract {
+            staged_relative_path: "libfixture.rmeta".to_string(),
+            destination_path: "/work/target/libfixture.rmeta".to_string(),
+            kind: WrapperArtifactKind::File,
+            max_bytes: 1_048_576,
+            executable: false,
+        });
+        assert_eq!(
+            seal_wrapper_manifest(outputs_changed),
+            Err(RustCacheError::new("rustc-wrapper-manifest-outputs-binding-invalid"))
+        );
+
+        // Unbound raw action (without canonical_wrapper_action facts) MUST fail closed.
+        let mut unbound_action = base.input.clone();
+        unbound_action.action = action();
+        assert_eq!(
+            seal_wrapper_manifest(unbound_action),
+            Err(RustCacheError::new("rustc-wrapper-manifest-arguments-binding-invalid"))
+        );
     }
 
     fn request(manifest: &WrapperInvocationManifest) -> WrapperRequest {
@@ -1512,6 +1702,9 @@ mod tests {
             canonicalize_ar_outputs: false,
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
         policy
@@ -1527,6 +1720,9 @@ mod tests {
         assert!(!object.contains_key("canonicalize_ar_outputs"));
         assert!(!object.contains_key("canonicalize_archive_outputs"));
         assert!(!object.contains_key("canonicalize_elf_outputs"));
+        assert!(!object.contains_key("replace_existing_outputs"));
+        assert!(!object.contains_key("synthesize_cargo_contracts"));
+        assert!(!object.contains_key("allow_cc_client_publish_multi_uid"));
         let decoded: WrapperDaemonPolicy = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, baseline);
         assert!(!decoded.canonical_remap_enabled);
@@ -1534,6 +1730,9 @@ mod tests {
         assert!(!decoded.canonicalize_ar_outputs);
         assert!(!decoded.canonicalize_archive_outputs);
         assert!(!decoded.canonicalize_elf_outputs);
+        assert!(!decoded.replace_existing_outputs);
+        assert!(!decoded.synthesize_cargo_contracts);
+        assert!(!decoded.allow_cc_client_publish_multi_uid);
         assert!(!decoded.auto_archive_canonicalization_enabled());
         assert!(!decoded.auto_artifact_canonicalization_enabled());
     }
