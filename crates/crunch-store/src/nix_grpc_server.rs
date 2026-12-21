@@ -1972,9 +1972,40 @@ pub(crate) fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
+fn relax_tree_permissions_for_removal(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        let desired = if meta.file_type().is_dir() {
+            mode | 0o700
+        } else {
+            mode | 0o600
+        };
+        if desired != mode {
+            perms.set_mode(desired);
+            let _ = fs::set_permissions(&path, perms);
+        }
+        if meta.file_type().is_dir()
+            && let Ok(entries) = fs::read_dir(&path)
+        {
+            for entry in entries.flatten() {
+                stack.push(entry.path());
+            }
+        }
+    }
+}
+
 fn remove_path_any(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_dir() {
+        relax_tree_permissions_for_removal(path);
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)

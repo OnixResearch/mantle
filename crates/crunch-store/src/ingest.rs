@@ -451,7 +451,7 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     let output_dir = Path::new(handle.output_dir_str());
     // Materialize to disk (when requested or output_dir is writable) BEFORE committing PathInfo
     // so a materialization failure never leaves an orphan metadata record in pathinfo.redb.
-    let exported = maybe_materialize_added_path(
+    let materialization = maybe_materialize_added_path(
         request.export,
         &MaterializeRequest {
             node: &node,
@@ -465,14 +465,27 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     )
     .await?;
 
-    let already_present = persist_or_verify_added_path(handle, &PersistAddedPath {
+    let already_present = match persist_or_verify_added_path(handle, &PersistAddedPath {
         store_path: &store_path,
         node: &node,
         summary,
         ca: &ca,
         signing_key: request.signing_key,
     })
-    .await?;
+    .await
+    {
+        Ok(already_present) => already_present,
+        Err(persist_err) => {
+            if materialization.newly_created
+                && let Some(dest) = materialization.dest.as_deref()
+            {
+                let _ = remove_staging_path(dest);
+                let _ = fsync_directory(output_dir);
+            }
+            return Err(persist_err);
+        }
+    };
+    let exported = materialization.exported;
 
     let logical_store_path = store_path.to_absolute_path_with_prefix(handle.store_dir());
     let nar_hash = NixHash::Sha256(summary.nar_sha256).to_sri_string();
@@ -727,31 +740,49 @@ fn build_path_info(input: PathInfoBuild<'_>) -> PathInfo {
     }
 }
 
+struct MaterializeOutcome {
+    exported: bool,
+    newly_created: bool,
+    dest: Option<PathBuf>,
+}
+
 async fn maybe_materialize_added_path(
     explicit_export: bool,
     request: &MaterializeRequest<'_>,
     blob_service: Arc<dyn BlobService>,
     directory_service: Arc<dyn DirectoryService>,
-) -> Result<bool, Error> {
+) -> Result<MaterializeOutcome, Error> {
     if explicit_export {
         fs::create_dir_all(request.output_dir).map_err(|error| {
             Error::Export(format!("creating export store dir '{}': {error}", request.output_dir.display()))
         })?;
-        materialize_node_atomically(request, blob_service, directory_service).await?;
-        return Ok(true);
+        let (dest, newly_created) = materialize_node_atomically(request, blob_service, directory_service).await?;
+        return Ok(MaterializeOutcome {
+            exported: true,
+            newly_created,
+            dest: Some(dest),
+        });
     }
     if dir_is_writable(request.output_dir) {
-        materialize_node_atomically(request, blob_service, directory_service).await?;
-        return Ok(true);
+        let (dest, newly_created) = materialize_node_atomically(request, blob_service, directory_service).await?;
+        return Ok(MaterializeOutcome {
+            exported: true,
+            newly_created,
+            dest: Some(dest),
+        });
     }
-    Ok(false)
+    Ok(MaterializeOutcome {
+        exported: false,
+        newly_created: false,
+        dest: None,
+    })
 }
 
 async fn materialize_node_atomically(
     request: &MaterializeRequest<'_>,
     blob_service: Arc<dyn BlobService>,
     directory_service: Arc<dyn DirectoryService>,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     assert!(request.output_dir.is_absolute(), "output_dir must be absolute");
     assert!(request.expected_nar_size > 0, "expected NAR size must be positive");
 
@@ -759,7 +790,7 @@ async fn materialize_node_atomically(
     let dest = request.output_dir.join(&basename);
     if fs::symlink_metadata(&dest).is_ok() {
         verify_existing_materialization(&dest, request.expected_nar_size, request.expected_nar_sha256).await?;
-        return Ok(dest);
+        return Ok((dest, false));
     }
 
     let seq = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -788,7 +819,7 @@ async fn materialize_node_atomically(
                     dest.display()
                 ))
             })?;
-            Ok(dest)
+            Ok((dest, true))
         }
         Err(rename_error) => {
             let _ = remove_staging_path(&staging_path);
@@ -797,7 +828,7 @@ async fn materialize_node_atomically(
                     .await
                     .is_ok()
             {
-                return Ok(dest);
+                return Ok((dest, false));
             }
             Err(Error::Export(format!(
                 "atomically renaming staged export '{}' to '{}': {rename_error}",
@@ -2922,6 +2953,77 @@ pub(crate) mod tests {
         assert!(
             store.pathinfo_service().get(*expected_sp.digest()).await.unwrap().is_none(),
             "PathInfo must NOT be committed to redb when materialization fails"
+        );
+
+        // 4. Rollback cleanup on persist_or_verify_added_path failure: (a) Newly materialized read-only
+        //    directory tree MUST be removed if PathInfo commit fails.
+        let src_tree = temp.path().join("rollback-tree");
+        fs::create_dir_all(src_tree.join("sub")).expect("mkdir src tree");
+        fs::write(src_tree.join("sub/data.txt"), b"rollback-payload").expect("write tree data");
+        let tree_blob = Arc::new(MemoryBlobService::default());
+        let tree_dir = Arc::new(
+            RedbDirectoryService::new_temporary("precalc-tree".to_string(), RedbDirectoryServiceConfig {
+                path: None,
+                cache_size: None,
+                read_only: false,
+            })
+            .unwrap(),
+        );
+        let tree_node =
+            ingest_path::<_, _, _, &[u8]>(tree_blob.clone(), tree_dir.clone(), &src_tree, None).await.unwrap();
+        let tree_summary = calculate_nar_digests(&tree_node, tree_blob, tree_dir).await.unwrap();
+        let tree_sp = derive_nix_fixed_nar_store_path("rollback-tree", &tree_summary.nar_sha256, "/nix/store").unwrap();
+
+        // Seed a conflicting PathInfo in redb (same digest, mismatched nar_sha256) while disk is absent.
+        let conflicting_pi = PathInfo {
+            store_path: tree_sp.clone(),
+            node: tree_node.clone(),
+            references: Vec::new(),
+            nar_size: tree_summary.nar_size,
+            nar_sha256: [0xFFu8; 32],
+            signatures: Vec::new(),
+            deriver: None,
+            ca: None,
+        };
+        store.pathinfo_service().put(conflicting_pi.clone()).await.unwrap();
+        let tree_dest = store_dir.join(tree_sp.to_string());
+        assert!(!tree_dest.exists());
+
+        let persist_fail = add_path_to_store(&store, &AddPathRequest {
+            source_path: &src_tree,
+            name: "rollback-tree",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect_err("conflicting PathInfo must fail persist_or_verify_added_path");
+        assert!(persist_fail.to_string().contains("conflicts with ingested NAR content"));
+        assert!(
+            !tree_dest.exists(),
+            "newly materialized path '{}' must be cleaned up when persist_or_verify_added_path fails",
+            tree_dest.display()
+        );
+
+        //    (b) Pre-existing valid path on disk MUST NOT be deleted when persist_or_verify_added_path
+        // fails!
+        fs::create_dir_all(tree_dest.join("sub")).expect("pre-create dest tree");
+        fs::write(tree_dest.join("sub/data.txt"), b"rollback-payload").expect("pre-write dest data");
+        let persist_fail_existing = add_path_to_store(&store, &AddPathRequest {
+            source_path: &src_tree,
+            name: "rollback-tree",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect_err("conflicting PathInfo must still fail when path already exists on disk");
+        assert!(persist_fail_existing.to_string().contains("conflicts with ingested NAR content"));
+        assert!(
+            tree_dest.join("sub/data.txt").is_file(),
+            "pre-existing path on disk must NEVER be deleted on persist_or_verify_added_path error"
         );
     }
 }

@@ -282,6 +282,16 @@ pub fn compute_elf_load_segments_blake3(elf_path: &Path) -> Result<String, RunEr
     }
 
     let note_range = find_provenance_note_file_range(&mut file, &ehdr, file_len)?;
+    if let Some((note_start, note_end)) = note_range
+        && note_end > note_start
+        && e_phoff < note_end
+        && note_start < ph_end
+    {
+        return Err(RunError::Internal(format!(
+            "program header table [{e_phoff}..{ph_end}) overlaps {PROVENANCE_NOTE_SECTION} [{note_start}..{note_end}) in {}",
+            elf_path.display()
+        )));
+    }
 
     let mut phdr_bytes = vec![0u8; usize::from(e_phnum) * ELF64_PHDR_SIZE];
     file.seek(SeekFrom::Start(e_phoff)).and_then(|_| file.read_exact(&mut phdr_bytes)).map_err(|err| {
@@ -360,6 +370,10 @@ pub fn compute_elf_load_segments_blake3(elf_path: &Path) -> Result<String, RunEr
     hasher.update(PT_LOAD_HASH_DOMAIN);
     hasher.update(&e_machine.to_le_bytes());
     hasher.update(&e_entry.to_le_bytes());
+    hasher.update(&e_phoff.to_le_bytes());
+    hasher.update(&e_phentsize.to_le_bytes());
+    hasher.update(&e_phnum.to_le_bytes());
+    hasher.update(&phdr_bytes);
     hasher.update(&(pt_loads.len() as u64).to_le_bytes());
 
     let mut chunk_buf = [0u8; PT_LOAD_STREAM_CHUNK_BYTES];
@@ -1099,5 +1113,110 @@ mod tests {
         assert!(!report_unstamped.verified);
         assert!(report_unstamped.claims.is_none());
         assert!(report_unstamped.failure_reasons.iter().any(|r| r.contains("missing .note.mantle.provenance")));
+    }
+
+    #[test]
+    fn relocating_phoff_or_injecting_pt_interp_fails_closed() {
+        // Build a synthetic ELF64 LE whose sole PT_LOAD starts at p_offset = 128 (>= 64,
+        // NOT covering bytes 0..64 of the ELF header).
+        let shstrtab: &[u8] = b"\0.shstrtab\0";
+        let ehdr_len = 64usize;
+        let phoff = 64usize;
+        let phentsize = 56usize;
+        let phnum = 1usize;
+        let load_off = 128usize; // >= 64
+        let load_bytes: &[u8] = &[0x90, 0x90, 0x90, 0xc3, 0x00, 0x00, 0x00, 0x00];
+        let shstrtab_off = load_off + load_bytes.len();
+        let shoff = (shstrtab_off + shstrtab.len() + 7) & !7;
+        let shentsize = 64usize;
+        let shnum = 2usize;
+        let mut buf = vec![0u8; shoff + shnum * shentsize];
+
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes()); // e_phoff
+        buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&(ehdr_len as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&(phentsize as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+        buf[58..60].copy_from_slice(&(shentsize as u16).to_le_bytes());
+        buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+        buf[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+        // Original PT_LOAD phdr
+        buf[phoff..phoff + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[phoff + 4..phoff + 8].copy_from_slice(&5u32.to_le_bytes());
+        buf[phoff + 8..phoff + 16].copy_from_slice(&(load_off as u64).to_le_bytes());
+        buf[phoff + 16..phoff + 24].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[phoff + 24..phoff + 32].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[phoff + 32..phoff + 40].copy_from_slice(&(load_bytes.len() as u64).to_le_bytes());
+        buf[phoff + 40..phoff + 48].copy_from_slice(&(load_bytes.len() as u64).to_le_bytes());
+        buf[phoff + 48..phoff + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        buf[load_off..load_off + load_bytes.len()].copy_from_slice(load_bytes);
+        buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+        let sh1 = shoff + shentsize;
+        buf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[sh1 + 24..sh1 + 32].copy_from_slice(&(shstrtab_off as u64).to_le_bytes());
+        buf[sh1 + 32..sh1 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+        buf[sh1 + 48..sh1 + 56].copy_from_slice(&1u64.to_le_bytes());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let elf_path = tmp.path().join("synth-offset128.elf");
+        fs::write(&elf_path, &buf).expect("write synth elf");
+
+        let key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let claims = sample_claims_for_elf(&elf_path);
+        let signed = sign_provenance_claims(&claims, &[("builder-synth", &key)]).expect("sign synth");
+        stamp_signed_provenance_on_elf(&elf_path, &signed).expect("stamp synth");
+
+        let policy = BinaryVerifyPolicy {
+            trusted_pubkeys_hex: vec![key_hex(&key)],
+            min_quorum: 1,
+            expected_sandbox_hash: None,
+            expected_source_blake3: None,
+        };
+        assert!(verify_elf_provenance_offline(&elf_path, &policy).expect("verify pre-attack").verified);
+
+        // Attack: relocate e_phoff to a crafted 2-entry phdr table at EOF that keeps the exact
+        // same PT_LOAD entry AND injects a PT_INTERP (p_type = 3) entry pointing to "/tmp/evil.so"!
+        let mut attacked = fs::read(&elf_path).expect("read stamped synth elf");
+        let evil_interp = b"/tmp/evil-loader.so\0";
+        let interp_off = attacked.len();
+        attacked.extend_from_slice(evil_interp);
+        while !attacked.len().is_multiple_of(8) {
+            attacked.push(0);
+        }
+        let new_phoff = attacked.len();
+        let orig_pt_load = attacked[phoff..phoff + phentsize].to_vec();
+        attacked.extend_from_slice(&orig_pt_load);
+        let mut pt_interp = [0u8; 56];
+        pt_interp[0..4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        pt_interp[4..8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+        pt_interp[8..16].copy_from_slice(&(interp_off as u64).to_le_bytes());
+        pt_interp[32..40].copy_from_slice(&(evil_interp.len() as u64).to_le_bytes());
+        pt_interp[40..48].copy_from_slice(&(evil_interp.len() as u64).to_le_bytes());
+        pt_interp[48..56].copy_from_slice(&1u64.to_le_bytes());
+        attacked.extend_from_slice(&pt_interp);
+
+        // Patch e_phoff and e_phnum = 2 in ELF header without touching PT_LOAD bytes.
+        attacked[32..40].copy_from_slice(&(new_phoff as u64).to_le_bytes());
+        attacked[56..58].copy_from_slice(&2u16.to_le_bytes());
+        fs::write(&elf_path, &attacked).expect("write attacked elf");
+
+        let report = verify_elf_provenance_offline(&elf_path, &policy).expect("verify attacked elf");
+        assert!(!report.verified, "relocating e_phoff / injecting PT_INTERP must fail closed");
+        assert!(
+            report.failure_reasons.iter().any(|r| r.contains("elf_load_segments_blake3 mismatch")),
+            "expected elf_load_segments_blake3 mismatch, got: {:?}",
+            report.failure_reasons
+        );
     }
 }

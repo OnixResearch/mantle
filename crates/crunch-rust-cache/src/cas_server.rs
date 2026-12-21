@@ -24,6 +24,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
@@ -1382,7 +1383,7 @@ impl CasHttpClient {
             source,
         })?;
 
-        read_http_response(&mut stream)
+        read_http_response(&mut stream, self.timeout)
     }
 }
 
@@ -1418,7 +1419,7 @@ fn authorize_put_request(
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     local_addr: SocketAddrV4,
     store: &CasDirectoryStore,
     metrics: &CasMetrics,
@@ -1426,10 +1427,34 @@ fn handle_connection(
     read_through: Option<&CasReadThroughConfig>,
     put_bearer_token: Option<&str>,
 ) -> Result<(), CasServerError> {
-    configure_stream_timeouts(&stream, DEFAULT_IO_TIMEOUT)?;
-    let peer_is_loopback = stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
+    handle_connection_with_timeout(
+        stream,
+        local_addr,
+        store,
+        metrics,
+        transport_mode,
+        read_through,
+        put_bearer_token,
+        DEFAULT_IO_TIMEOUT,
+    )
+}
 
-    let (head_bytes, body_prefix) = match read_http_head(&mut stream) {
+#[allow(clippy::too_many_arguments)]
+fn handle_connection_with_timeout(
+    mut stream: TcpStream,
+    local_addr: SocketAddrV4,
+    store: &CasDirectoryStore,
+    metrics: &CasMetrics,
+    transport_mode: CasTransportMode,
+    read_through: Option<&CasReadThroughConfig>,
+    put_bearer_token: Option<&str>,
+    io_timeout: Duration,
+) -> Result<(), CasServerError> {
+    configure_stream_timeouts(&stream, io_timeout)?;
+    let peer_is_loopback = stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
+    let deadline = Instant::now() + io_timeout;
+
+    let (head_bytes, body_prefix) = match read_http_head(&mut stream, deadline) {
         Ok(parsed) => parsed,
         Err(CasServerError::Protocol(error)) => {
             write_error_response(&mut stream, &error)?;
@@ -1549,7 +1574,7 @@ fn handle_connection(
                 write_error_response(&mut stream, &error)?;
                 return Ok(());
             }
-            let body = match read_exact_body(&mut stream, body_prefix, expected_len) {
+            let body = match read_exact_body(&mut stream, body_prefix, expected_len, deadline) {
                 Ok(body) => body,
                 Err(CasServerError::Protocol(error)) => {
                     write_error_response(&mut stream, &error)?;
@@ -1671,7 +1696,7 @@ fn handle_connection(
                 write_error_response(&mut stream, &error)?;
                 return Ok(());
             }
-            let body = match read_exact_body(&mut stream, body_prefix, expected_len) {
+            let body = match read_exact_body(&mut stream, body_prefix, expected_len, deadline) {
                 Ok(body) => body,
                 Err(CasServerError::Protocol(error)) => {
                     write_error_response(&mut stream, &error)?;
@@ -1713,7 +1738,18 @@ fn configure_stream_timeouts(stream: &TcpStream, timeout: Duration) -> Result<()
     Ok(())
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), CasServerError> {
+fn remaining_until_deadline(deadline: Instant, context: &str) -> Result<Duration, CasServerError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CasServerError::Io {
+            context: context.to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "cumulative io deadline exceeded"),
+        });
+    }
+    Ok(remaining)
+}
+
+fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<(Vec<u8>, Vec<u8>), CasServerError> {
     let mut buffer = Vec::with_capacity(512);
     let mut chunk = [0_u8; 1024];
 
@@ -1727,10 +1763,21 @@ fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), CasServe
         if buffer.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(CasServerError::Protocol(CasHttpError::MalformedRequest("http-headers-too-large".to_string())));
         }
-        let read = stream.read(&mut chunk).map_err(|source| CasServerError::Io {
-            context: "read-http-head".to_string(),
+        let remaining = remaining_until_deadline(deadline, "read-http-head")?;
+        stream.set_read_timeout(Some(remaining)).map_err(|source| CasServerError::Io {
+            context: "set-read-head-timeout".to_string(),
             source,
         })?;
+        let read = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(CasServerError::Io {
+                    context: "read-http-head".to_string(),
+                    source,
+                });
+            }
+        };
         if read == 0 {
             return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
                 "unexpected-eof-in-headers".to_string(),
@@ -1773,6 +1820,7 @@ fn read_exact_body(
     stream: &mut TcpStream,
     mut prefix: Vec<u8>,
     expected_len: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, CasServerError> {
     validate_payload_size(expected_len)?;
     if prefix.len() > expected_len {
@@ -1780,21 +1828,42 @@ fn read_exact_body(
             "body-exceeds-content-length".to_string(),
         )));
     }
-    let remaining = expected_len - prefix.len();
-    if remaining > 0 {
-        let start = prefix.len();
+    if prefix.len() < expected_len {
+        let mut filled = prefix.len();
         prefix.resize(expected_len, 0);
-        stream.read_exact(&mut prefix[start..]).map_err(|source| CasServerError::Io {
-            context: "read-http-body".to_string(),
-            source,
-        })?;
+        while filled < expected_len {
+            let remaining = remaining_until_deadline(deadline, "read-http-body")?;
+            stream.set_read_timeout(Some(remaining)).map_err(|source| CasServerError::Io {
+                context: "set-read-body-timeout".to_string(),
+                source,
+            })?;
+            match stream.read(&mut prefix[filled..]) {
+                Ok(0) => {
+                    return Err(CasServerError::Io {
+                        context: "read-http-body".to_string(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF while reading request body",
+                        ),
+                    });
+                }
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(CasServerError::Io {
+                        context: "read-http-body".to_string(),
+                        source,
+                    });
+                }
+            }
+        }
     }
     assert_eq!(prefix.len(), expected_len);
     Ok(prefix)
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), CasServerError> {
-    let (head_bytes, body_prefix) = read_http_head(stream)?;
+fn read_http_response(stream: &mut TcpStream, timeout: Duration) -> Result<(u16, Vec<u8>), CasServerError> {
+    let (head_bytes, body_prefix) = read_http_head(stream, Instant::now() + timeout)?;
     let head_str = std::str::from_utf8(&head_bytes)
         .map_err(|_| CasServerError::Protocol(CasHttpError::MalformedRequest("non-utf8-response-head".to_string())))?;
     let mut lines = head_str.split("\r\n");
@@ -1804,18 +1873,36 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), CasServe
     let status = parse_status_code(status_line)?;
     let content_length = parse_content_length(lines)?;
 
+    let body_deadline = Instant::now() + timeout;
     let body = if let Some(expected_len) = content_length {
-        read_exact_body(stream, body_prefix, expected_len)?
+        read_exact_body(stream, body_prefix, expected_len, body_deadline)?
     } else {
         let max_bytes = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
         let mut rest = body_prefix;
-        stream
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut rest)
-            .map_err(|source| CasServerError::Io {
-                context: "read-http-response-body".to_string(),
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let remaining = remaining_until_deadline(body_deadline, "read-http-response-body")?;
+            stream.set_read_timeout(Some(remaining)).map_err(|source| CasServerError::Io {
+                context: "set-read-response-timeout".to_string(),
                 source,
             })?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    rest.extend_from_slice(&chunk[..n]);
+                    if u64::try_from(rest.len()).unwrap_or(u64::MAX) > max_bytes {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(CasServerError::Io {
+                        context: "read-http-response-body".to_string(),
+                        source,
+                    });
+                }
+            }
+        }
         validate_payload_size(rest.len())?;
         rest
     };
@@ -3266,10 +3353,72 @@ mod tests {
         raw.write_all(req.as_bytes()).unwrap();
         raw.write_all(put_payload).unwrap();
         raw.flush().unwrap();
-        let (status, _) = read_http_response(&mut raw).expect("read auth put response");
+        let (status, _) = read_http_response(&mut raw, Duration::from_secs(5)).expect("read auth put response");
         assert_eq!(status, 200);
 
         drop(_stalled);
         handle.shutdown();
+    }
+
+    #[test]
+    fn slowloris_byte_trickle_cut_off_at_cumulative_deadline() {
+        // 1. Slow-drip header bytes (1 byte every 35ms) must be cut off at a 200ms cumulative deadline
+        //    instead of resetting SO_RCVTIMEO on every byte!
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let dripper = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).expect("connect dripper");
+            let slow_headers = b"GET /v1/cas/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+            for &b in slow_headers {
+                if client.write_all(&[b]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+            for _ in 0..40 {
+                if client.write_all(b"a").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+        });
+        let (mut server_stream, _) = listener.accept().expect("accept dripper");
+        let started = Instant::now();
+        let head_err = read_http_head(&mut server_stream, Instant::now() + Duration::from_millis(200))
+            .expect_err("slow-drip headers must time out at cumulative deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(head_err, CasServerError::Io { ref source, .. } if matches!(source.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)),
+            "expected timeout error on slow-drip headers, got: {head_err:?}"
+        );
+        assert!(elapsed < Duration::from_millis(900), "head timeout took too long: {elapsed:?}");
+        drop(server_stream);
+        let _ = dripper.join();
+
+        // 2. Slow-drip body bytes (1 byte every 35ms) must also be cut off at cumulative deadline!
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind listener2");
+        let addr2 = listener2.local_addr().expect("local addr2");
+        let body_dripper = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr2).expect("connect body dripper");
+            for _ in 0..40 {
+                if client.write_all(b"x").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+        });
+        let (mut server_stream2, _) = listener2.accept().expect("accept body dripper");
+        let started2 = Instant::now();
+        let body_err =
+            read_exact_body(&mut server_stream2, Vec::new(), 40, Instant::now() + Duration::from_millis(200))
+                .expect_err("slow-drip body must time out at cumulative deadline");
+        let elapsed2 = started2.elapsed();
+        assert!(
+            matches!(body_err, CasServerError::Io { ref source, .. } if matches!(source.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)),
+            "expected timeout error on slow-drip body, got: {body_err:?}"
+        );
+        assert!(elapsed2 < Duration::from_millis(900), "body timeout took too long: {elapsed2:?}");
+        drop(server_stream2);
+        let _ = body_dripper.join();
     }
 }

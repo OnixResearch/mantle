@@ -126,7 +126,10 @@ fn component_to_cstring(seg: &OsStr) -> std::io::Result<CString> {
 fn open_dir_nofollow(root: &Path) -> std::io::Result<fs::File> {
     let c_root = component_to_cstring(root.as_os_str())?;
     let fd = unsafe {
-        nix::libc::open(c_root.as_ptr(), nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+        nix::libc::open(
+            c_root.as_ptr(),
+            nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC,
+        )
     };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
