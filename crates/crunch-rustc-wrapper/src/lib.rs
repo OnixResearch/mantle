@@ -12,6 +12,7 @@
 //! cache orchestration, output publication, and receipt persistence.
 pub mod cc;
 pub mod early_cutoff;
+pub mod iroh_mesh_cache;
 pub mod observed_process;
 pub mod quorum_cli;
 pub mod slots;
@@ -4662,6 +4663,12 @@ fn open_result_sources(policy: &WrapperDaemonPolicy) -> Result<Vec<Arc<dyn RustR
                 HttpRustResultSource::new(&configured.endpoint, Duration::from_millis(policy.limits.elapsed_millis))
                     .map_err(|error| Error::Process(format!("open-http-result-source:{error}")))?,
             ),
+            crunch_rust_cache_core::wrapper::WrapperResultSourceKind::IrohMesh => {
+                Arc::new(iroh_mesh_cache::IrohMeshRustResultSource::open_from_endpoint_uri(
+                    &configured.endpoint,
+                    Duration::from_millis(policy.limits.elapsed_millis),
+                )?)
+            }
         };
         if source.source_id() != configured.source_id {
             return Err(Error::Policy("rustc-wrapper-result-source-id-mismatch".to_string()));

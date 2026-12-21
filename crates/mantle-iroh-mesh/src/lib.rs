@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::fs::{self};
@@ -27,13 +28,15 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use iroh::Endpoint;
-use iroh::EndpointAddr;
-use iroh::EndpointId;
+pub use iroh::EndpointAddr;
+pub use iroh::EndpointId;
 use iroh::RelayMode;
-use iroh::SecretKey;
+pub use iroh::SecretKey;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
+use iroh_blobs::Hash;
+use iroh_blobs::api::TempTag;
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use iroh_smol_kv::Client as KvClient;
@@ -49,6 +52,8 @@ pub mod bao_outboard_cas;
 pub mod bao_range_stream;
 pub mod drvcs_bridge;
 pub mod eval_cache_mesh;
+pub mod remote_build_mesh;
+pub mod rust_cache_mesh;
 pub mod store_mesh;
 pub mod ticket_share;
 
@@ -109,6 +114,14 @@ pub use drvcs_bridge::validate_strict_nix_store_path;
 use eval_cache_mesh::BoundedEvalCacheStore;
 use eval_cache_mesh::EVAL_CACHE_ALPN;
 use eval_cache_mesh::EvalCacheMeshHandler;
+use remote_build_mesh::REMOTE_BUILD_ALPN;
+use remote_build_mesh::RemoteBuildMeshClient;
+use remote_build_mesh::RemoteBuildMeshHandler;
+use remote_build_mesh::RemoteBuildWorkerConfig;
+use rust_cache_mesh::BoundedRustCacheMeshRegistry;
+use rust_cache_mesh::RUST_CACHE_MESH_ALPN;
+use rust_cache_mesh::RustCacheMeshClient;
+use rust_cache_mesh::RustCacheMeshHandler;
 use store_mesh::AllowlistedBlobsProtocol;
 use store_mesh::AllowlistedGossipProtocol;
 use store_mesh::IrohFleetConfig;
@@ -285,12 +298,14 @@ pub fn load_or_generate_secret_key(path: Option<&Path>) -> Result<SecretKey, Sto
     })
 }
 
-/// Unified live Iroh 1.5.0 mesh server serving all four Mantle mesh protocols on one
+/// Unified live Iroh 1.5.0 mesh server serving all six Mantle mesh protocols on one
 /// [`iroh::Endpoint`] + [`iroh::protocol::Router`]:
 /// - `/onix/store-blobs/1` (Bao-verified `iroh-blobs` transfers)
 /// - `/onix/store-lookup/1` (framed store-path/BLAKE3 lookup)
 /// - `iroh-gossip` (`onix.store-have.v1` signed have announcements)
 /// - `/onix/eval-cache/1` (BLAKE3 eval-cache & drvcs-proof mesh)
+/// - `/onix/mantle-remote-build/1` (attenuated P2P remote build dispatch)
+/// - `/onix/rust-cache/1` (fleet-shared quorum `rustc` cache mesh)
 pub struct UnifiedMeshNode {
     endpoint: Endpoint,
     router: Router,
@@ -298,7 +313,12 @@ pub struct UnifiedMeshNode {
     _kv: KvClient,
     _write_scope: WriteScope,
     policy: Arc<StoreMeshPeerPolicy>,
+    address_lookup: MemoryLookup,
+    rpc_timeout: Duration,
     eval_cache: Arc<RwLock<BoundedEvalCacheStore>>,
+    rust_cache_registry: Arc<RwLock<BoundedRustCacheMeshRegistry>>,
+    remote_build_handler: RemoteBuildMeshHandler,
+    pinned_cas_blobs: Arc<RwLock<BTreeMap<String, TempTag>>>,
 }
 
 impl fmt::Debug for UnifiedMeshNode {
@@ -317,6 +337,17 @@ impl UnifiedMeshNode {
         config: UnifiedMeshConfig,
         policy: StoreMeshPeerPolicy,
     ) -> Result<Self, StoreMeshError> {
+        Self::bind_with_remote_build(secret_key, config, policy, RemoteBuildWorkerConfig::disabled()).await
+    }
+
+    /// Bind and start a unified live mesh server with an explicit [`RemoteBuildWorkerConfig`]
+    /// serving `/onix/mantle-remote-build/1` alongside Bao CAS and `/onix/rust-cache/1`.
+    pub async fn bind_with_remote_build(
+        secret_key: SecretKey,
+        config: UnifiedMeshConfig,
+        policy: StoreMeshPeerPolicy,
+        remote_build_config: RemoteBuildWorkerConfig,
+    ) -> Result<Self, StoreMeshError> {
         config.store_config.validate()?;
 
         let address_lookup = MemoryLookup::new();
@@ -325,7 +356,7 @@ impl UnifiedMeshNode {
         } else {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
         };
-        builder = builder.secret_key(secret_key.clone()).address_lookup(address_lookup);
+        builder = builder.secret_key(secret_key.clone()).address_lookup(address_lookup.clone());
 
         if config.store_config.bind_loopback_only {
             let port = config.bind_port.unwrap_or(0);
@@ -354,6 +385,7 @@ impl UnifiedMeshNode {
             config.store_config.max_local_published_bytes,
         )));
         let eval_cache = Arc::new(RwLock::new(BoundedEvalCacheStore::new()));
+        let rust_cache_registry = Arc::new(RwLock::new(BoundedRustCacheMeshRegistry::new()));
 
         let blobs_handler = AllowlistedBlobsProtocol {
             store: store.clone().into(),
@@ -373,12 +405,28 @@ impl UnifiedMeshNode {
         };
         let eval_cache_handler = EvalCacheMeshHandler::new(Arc::clone(&eval_cache), Arc::clone(&policy))
             .with_rpc_timeout(config.store_config.rpc_timeout);
+        let remote_build_handler = RemoteBuildMeshHandler::new(
+            endpoint.clone(),
+            &secret_key,
+            store.clone(),
+            Arc::clone(&policy),
+            address_lookup.clone(),
+            remote_build_config,
+        );
+        let rust_cache_handler = RustCacheMeshHandler::new(
+            store.clone(),
+            Arc::clone(&rust_cache_registry),
+            Arc::clone(&policy),
+            config.store_config.rpc_timeout,
+        );
 
         let router = Router::builder(endpoint.clone())
             .accept(STORE_BLOBS_ALPN, blobs_handler)
             .accept(STORE_LOOKUP_ALPN, lookup_handler)
             .accept(iroh_gossip::ALPN, gossip_handler)
             .accept(EVAL_CACHE_ALPN, eval_cache_handler)
+            .accept(REMOTE_BUILD_ALPN, remote_build_handler.clone())
+            .accept(RUST_CACHE_MESH_ALPN, rust_cache_handler)
             .spawn();
 
         let topic =
@@ -406,7 +454,12 @@ impl UnifiedMeshNode {
             _kv: kv,
             _write_scope: write_scope,
             policy,
+            address_lookup,
+            rpc_timeout: config.store_config.rpc_timeout,
             eval_cache,
+            rust_cache_registry,
+            remote_build_handler,
+            pinned_cas_blobs: Arc::new(RwLock::new(BTreeMap::new())),
         })
     }
 
@@ -422,16 +475,99 @@ impl UnifiedMeshNode {
         self.endpoint.addr()
     }
 
+    /// Return this node's underlying Iroh [`Endpoint`].
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
     /// Return this node's active peer allowlist policy.
     #[must_use]
     pub fn policy(&self) -> &StoreMeshPeerPolicy {
         &self.policy
     }
 
+    /// Register an allowlisted peer's [`EndpointAddr`] for direct QUIC dialing.
+    pub fn register_peer_addr(&self, addr: &EndpointAddr) -> Result<(), StoreMeshError> {
+        self.policy.check_allowed(&addr.id)?;
+        self.address_lookup.add_endpoint_info(addr.clone());
+        Ok(())
+    }
+
+    /// Publish raw bytes into this node's Bao-verified CAS (`MemStore`) so allowlisted
+    /// peers can pull them over `/onix/store-blobs/1`.
+    pub async fn publish_cas_blob(&self, bytes: Vec<u8>) -> Result<String, StoreMeshError> {
+        if bytes.len() > store_mesh::MAX_STORE_BLOB_BYTES {
+            return Err(StoreMeshError::PayloadTooLarge {
+                actual: bytes.len() as u64,
+                max: store_mesh::MAX_STORE_BLOB_BYTES,
+            });
+        }
+        let expected_hash = Hash::new(&bytes);
+        let hex = expected_hash.to_hex();
+        let tag = self.store.blobs().add_bytes(bytes).temp_tag().await.map_err(|err| StoreMeshError::Transport {
+            detail: format!("iroh-blobs add_bytes failed: {err}"),
+        })?;
+        if tag.hash() != expected_hash {
+            return Err(StoreMeshError::HashMismatch {
+                expected: hex,
+                actual: tag.hash().to_hex(),
+            });
+        }
+        let mut guard = self.pinned_cas_blobs.write().map_err(|_| StoreMeshError::ProtocolError {
+            detail: "pinned_cas_blobs lock poisoned".to_owned(),
+        })?;
+        if guard.len() >= store_mesh::MAX_LOCAL_PUBLISHED_ARTIFACTS
+            && !guard.contains_key(&hex)
+            && let Some(first) = guard.keys().next().cloned()
+        {
+            guard.remove(&first);
+        }
+        guard.insert(hex.clone(), tag);
+        Ok(hex)
+    }
+
+    /// Return a client handle for querying and submitting P2P remote builds over
+    /// `/onix/mantle-remote-build/1`.
+    #[must_use]
+    pub fn remote_build_client(&self) -> RemoteBuildMeshClient {
+        RemoteBuildMeshClient::new(
+            self.endpoint.clone(),
+            Arc::clone(&self.policy),
+            self.address_lookup.clone(),
+            self.rpc_timeout,
+        )
+    }
+
+    /// Return a client handle for querying and publishing to the fleet Rust cache mesh
+    /// (`/onix/rust-cache/1`).
+    #[must_use]
+    pub fn rust_cache_client(&self) -> RustCacheMeshClient {
+        RustCacheMeshClient::new(
+            self.endpoint.clone(),
+            Arc::clone(&self.policy),
+            self.address_lookup.clone(),
+            self.rpc_timeout,
+        )
+    }
+
+    /// Return this node's `/onix/mantle-remote-build/1` handler (for seeding warm blobs or reading
+    /// live status).
+    #[must_use]
+    pub fn remote_build_handler(&self) -> &RemoteBuildMeshHandler {
+        &self.remote_build_handler
+    }
+
     /// Return the shared eval-cache store served on `/onix/eval-cache/1`.
     #[must_use]
     pub fn eval_cache(&self) -> &Arc<RwLock<BoundedEvalCacheStore>> {
         &self.eval_cache
+    }
+
+    /// Return the shared rust-cache registry served on `/onix/rust-cache/1`.
+    #[must_use]
+    pub fn rust_cache_registry(&self) -> &Arc<RwLock<BoundedRustCacheMeshRegistry>> {
+        &self.rust_cache_registry
     }
 
     /// Gracefully shut down the router, store, and underlying Iroh endpoint.

@@ -149,6 +149,7 @@ pub enum WrapperDisposition {
 pub enum WrapperResultSourceKind {
     Directory,
     Http,
+    IrohMesh,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -961,6 +962,17 @@ fn validate_result_sources(sources: &[WrapperResultSourcePolicy]) -> Result<(), 
             WrapperResultSourceKind::Http => {
                 let is_http = source.endpoint.starts_with("http://") || source.endpoint.starts_with("https://");
                 if !is_http || source.endpoint.contains('@') || source.endpoint.contains('#') {
+                    return Err(RustCacheError::new("rustc-wrapper-result-source-endpoint-invalid".to_string()));
+                }
+            }
+            WrapperResultSourceKind::IrohMesh => {
+                let Some(rest) = source.endpoint.strip_prefix("iroh://") else {
+                    return Err(RustCacheError::new("rustc-wrapper-result-source-endpoint-invalid".to_string()));
+                };
+                let host_part = rest.split_once('?').map_or(rest, |(host, _)| host);
+                let is_valid_id =
+                    host_part.len() == 64 && host_part.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+                if !is_valid_id || source.endpoint.contains('@') || source.endpoint.contains('#') {
                     return Err(RustCacheError::new("rustc-wrapper-result-source-endpoint-invalid".to_string()));
                 }
             }

@@ -1,8 +1,9 @@
 # Remote build pools
 
-`mantle build --builder-pool NAME` dispatches the ready goals of one native
-Linux build across the endpoints of an operator-declared worker pool. This page
-describes the contract the current implementation enforces. It is an
+`mantle build --builder-pool NAME` dispatches ready build goals across the
+endpoints of an operator-declared worker pool, supporting both same-host `stdio`
+and multi-host Iroh 1.5.0 QUIC P2P (`/onix/mantle-remote-build/1`) transports.
+This page describes the contract the current implementation enforces. It is an
 experimental surface: every statement below is bounded by the non-claims at the
 end.
 
@@ -27,8 +28,10 @@ mantle build TARGET.ncl \
   `--impure`, `--strict-hermetic`, `--evaluation-stream`,
   `--compile-driver-runtime`, `--rust-wait-diagnostics`,
   `--offline-source-preflight`, and `--fix`. `run_build_command` repeats the
-  watch, impure, evaluation-stream, and non-Linux checks for callers that bypass
-  the CLI.
+  watch, impure, and evaluation-stream checks for callers that bypass the CLI;
+  client-side pool dispatch is no longer gated to Linux-only hosts so
+  `aarch64-darwin` and `aarch64-linux` clients can submit and route remote
+  builds across heterogeneous target triples.
 - `--plan` is accepted with a pool: the evaluated pool must exist, every
   selected endpoint must resolve its current binding, and each transport
   program must match its declared BLAKE3 identity. Plan mode reads no ticket
@@ -85,8 +88,10 @@ Admission rules enforced before dispatch:
   unique across the pool. Each endpoint must declare at least one trusted output
   key, and its key names and key materials must each be unique within that
   endpoint.
-- `transport` must be one of `stdio`, `ssh-stdio`, or `p2p`; only `stdio` is
-  exercised end to end.
+- `transport` must be one of `stdio`, `ssh-stdio`, or `p2p`; both `stdio` and
+  Iroh QUIC `p2p` (`/onix/mantle-remote-build/1` + Bao CAS `/onix/store-blobs/1`)
+  are implemented and exercised end to end (`ssh-stdio` remains admitted by
+  configuration only).
 - The session policy must be bounded: `max_concurrency` 1..=1024,
   `job_count_max` 1..=1_000_000, `session_bytes_max` 1..=1 TiB.
 - A session with `max_concurrency > 1` requires at least one endpoint to declare
@@ -171,6 +176,46 @@ Cancellation is not a placement failure: it is never retried on another
 endpoint. A cancellation that arrives before a goal is dispatched refuses that
 goal with `remote-pool:cancelled-before-dispatch`.
 
+## Iroh QUIC P2P Transport & Shared Quorum Rust Cache
+
+`UnifiedMeshNode` (`mantle-iroh-mesh`) serves two additional fleet protocols on
+the same Ed25519 allowlist-gated Iroh 1.5.0 `Endpoint` + `Router` alongside
+`/onix/store-blobs/1`, `/onix/store-lookup/1`, `iroh-gossip`, and
+`/onix/eval-cache/1`:
+
+- **P2P Remote Build (`/onix/mantle-remote-build/1`)**:
+  - **Attenuated admission**: every build submission carries either a
+    holder-signed UCAN presentation (`AttenuatedUcanAdmissionHook` delegating
+    fail-closed to `src/remote_build/attenuated_admission::admit_presented_grant`)
+    or an Ed25519-signed attenuated `SignedBuildCapabilityV1` (enforcing issuer
+    trust root, holder/worker binding, validity window, target allowlist,
+    capacity cap, optional action-digest scope, and single-use replay nonce).
+    Unauthorized, expired, tampered, over-privileged, or replayed tokens fail
+    closed before pulling inputs or invoking the executor.
+  - **Target-triple, live capacity, and Bao CAS warmth routing**
+    (`crunch_remote_core::p2p_protocol::select_p2p_build_worker`): queries live
+    `WorkerLiveStatus` over `/onix/mantle-remote-build/1` and routes strictly
+    by exact target triple (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`),
+    live remaining `Capacity`, cached output availability, and Bao CAS input
+    blob warmth. Workers with a mismatched target triple are never selected and
+    also reject direct submissions fail-closed.
+  - **Bao-verified CAS streaming & signed `RemoteBuildReceiptV1`**: workers pull
+    missing input closures on demand over `/onix/store-blobs/1` using Bao
+    Merkle chunk verification, execute the bounded action, publish outputs into
+    Bao CAS, and return an Ed25519-signed `RemoteBuildReceiptV1` (`action_id`,
+    `input_digest`, `output_digest`, `worker_node_id`, `target_triple`,
+    `cache_hit`, `duration_ms`, `issued_unix_s`, `signature_hex`). Clients
+    verify the worker signature and pull/re-verify every output chunk via Bao
+    CAS before accepting the result; corrupted Bao chunks fail closed.
+- **Shared Quorum `crunch-rustc-wrapper` Cache (`/onix/rust-cache/1`)**:
+  - `WrapperResultSourceKind::IrohMesh` (`iroh://<64-hex-endpoint-id>[?addr=<ip:port>]`)
+    and `IrohMeshRustResultSource` wire `crunch-rustc-wrapper` / `RustCache`
+    lookup, publication, and Ed25519 quorum attestation sync directly over live
+    Iroh QUIC (`/onix/rust-cache/1` + Bao-verified `/onix/store-blobs/1`).
+  - Remote `.rlib`/`.rmeta` cache hits fail closed on untrusted/unsigned
+    envelopes, corrupted Bao chunks, BLAKE3 mismatches, or multi-builder
+    reproducibility divergence.
+
 ## Verified behavior
 
 The current test suites cover: single-goal and diamond dispatch, CA leaf and
@@ -184,13 +229,25 @@ refusal, cache hits on a second build, admitted pre-dispatch local fallback
 ticket credential rejected before dispatch, a live source input uploaded from
 the client store backend, a declared resource requirement placed only within a
 declared inventory, a stale completion rejected after a newer-fence
-reassignment (no outputs exported), and a returned `mantle-plan-v1` chain (two
-dependent units built through the pool).
+reassignment (no outputs exported), a returned `mantle-plan-v1` chain (two
+dependent units built through the pool), and multi-node loopback Iroh 1.5.0
+QUIC end-to-end tests covering `/onix/mantle-remote-build/1` (target-triple
+routing across `x86_64-linux` and `aarch64-linux`, Bao CAS warmth routing,
+holder-attenuated UCAN and signed-capability admission, Bao chunk corruption
+fail-closed rejection, signed `RemoteBuildReceiptV1` verification, and
+second-client remote cache hits without re-execution) plus `/onix/rust-cache/1`
+shared quorum `.rlib`/`.rmeta` cache hits and untrusted/divergent fail-closed
+rejections.
 
 ## Non-claims
 
-- Same-host `stdio` loopback is the only transport exercised end to end;
-  `ssh-stdio` and `p2p` are admitted by configuration but unproven here.
+- `ssh-stdio` is admitted by configuration and route planning but remains
+  unproven end to end here.
+- Multi-node Iroh QUIC P2P tests exercise distinct live `iroh 1.5.0` endpoints
+  over loopback; they prove wire protocol, allowlist/UCAN admission, routing,
+  Bao Merkle chunk verification, receipt signing, and quorum cache hits, not
+  WAN NAT traversal, cross-host network latency, or cross-machine physical
+  determinism.
 - Dynamic-plan re-admission is covered for one two-unit chain; larger plans,
   multi-root plans, and per-goal placement observations are not.
 - Stale-fence, unknown-future-fence, and lease overcommit rules are covered by

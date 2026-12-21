@@ -80,8 +80,21 @@ pub fn parse_pool_ticket_fds(values: &[String]) -> Result<Vec<PoolTicketFd>, Run
 /// read, duplicated, or transferred here.
 pub fn verify_owned_descriptors(fds: &[PoolTicketFd]) -> Result<(), RunError> {
     for entry in fds {
-        let link = format!("/proc/self/fd/{}", entry.fd);
-        std::fs::read_link(Path::new(&link)).map_err(|_| pool_error("pool-ticket-fd-not-owned"))?;
+        #[cfg(target_os = "linux")]
+        {
+            let link = format!("/proc/self/fd/{}", entry.fd);
+            std::fs::read_link(Path::new(&link)).map_err(|_| pool_error("pool-ticket-fd-not-owned"))?;
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let dev_fd = format!("/dev/fd/{}", entry.fd);
+            std::fs::metadata(Path::new(&dev_fd)).map_err(|_| pool_error("pool-ticket-fd-not-owned"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = entry;
+            return Err(pool_error("pool-ticket-fd-not-owned"));
+        }
     }
     debug_assert!(fds.len() <= MAX_POOL_TICKET_FDS);
     debug_assert!(fds.iter().all(|entry| !entry.endpoint_name.is_empty()));
@@ -189,7 +202,10 @@ fn plan_route(
     endpoint: &crate::remote_farm_config::RemoteEndpoint,
     programs: &[VerifiedTransportProgram],
 ) -> Result<PoolRoutePlan, RunError> {
-    if !matches!(endpoint.transport, RemoteTransportMode::Stdio | RemoteTransportMode::SshStdio) {
+    if !matches!(
+        endpoint.transport,
+        RemoteTransportMode::Stdio | RemoteTransportMode::SshStdio | RemoteTransportMode::P2p
+    ) {
         return Err(pool_error("pool-transport-unsupported"));
     }
     let program = programs
@@ -714,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_renders_routes_without_credentials_and_rejects_unimplemented_transport() {
+    fn plan_renders_routes_without_credentials_and_admits_p2p_transport() {
         let dir = tempfile::tempdir().expect("binding state dir");
         let bindings = seeded_bindings(dir.path());
         let (program, digest) = transport_program(dir.path());
@@ -728,11 +744,11 @@ mod tests {
         assert_eq!(report.endpoints[0].output_key_names, vec![String::from("worker-a-1")]);
         assert_eq!(report.session.max_concurrency, 1);
 
-        let mut unsupported = farm(&program, &digest);
-        unsupported.pools[0].endpoints[0].transport = RemoteTransportMode::P2p;
-        let error = plan_selected_pool(&unsupported, "native-pool", &bindings, NOW_UNIX_S)
-            .expect_err("unimplemented transport denies the plan");
-        assert!(error.to_string().contains("pool-transport-unsupported"));
+        let mut p2p_farm = farm(&program, &digest);
+        p2p_farm.pools[0].endpoints[0].transport = RemoteTransportMode::P2p;
+        let p2p_report = plan_selected_pool(&p2p_farm, "native-pool", &bindings, NOW_UNIX_S)
+            .expect("iroh p2p transport is admitted in pool plan");
+        assert_eq!(p2p_report.endpoints[0].transport, "p2p");
     }
 
     #[test]

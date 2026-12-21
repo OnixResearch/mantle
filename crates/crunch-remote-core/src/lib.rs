@@ -17,6 +17,7 @@ pub mod lease;
 pub mod nominal;
 pub mod output;
 pub mod p2p_pool;
+pub mod p2p_protocol;
 pub mod pool;
 #[cfg(test)]
 mod pool_tests;

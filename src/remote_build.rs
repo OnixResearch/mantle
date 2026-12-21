@@ -153,6 +153,7 @@ pub mod demand;
 pub mod endpoint;
 pub mod endpoint_config;
 pub mod endpoint_service;
+pub mod iroh_p2p_transport;
 pub mod live_state;
 pub mod pool_config;
 pub mod pool_factory;

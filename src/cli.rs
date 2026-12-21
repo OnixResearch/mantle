@@ -7299,6 +7299,10 @@ fn run_ux_serve_mesh(
             std::str::from_utf8(mantle_iroh_mesh::store_mesh::STORE_LOOKUP_ALPN).unwrap_or("/onix/store-lookup/1"),
             mantle_iroh_mesh::store_mesh::STORE_HAVE_SCHEMA,
             std::str::from_utf8(mantle_iroh_mesh::eval_cache_mesh::EVAL_CACHE_ALPN).unwrap_or("/onix/eval-cache/1"),
+            std::str::from_utf8(mantle_iroh_mesh::remote_build_mesh::REMOTE_BUILD_ALPN)
+                .unwrap_or("/onix/mantle-remote-build/1"),
+            std::str::from_utf8(mantle_iroh_mesh::rust_cache_mesh::RUST_CACHE_MESH_ALPN)
+                .unwrap_or("/onix/rust-cache/1"),
         ];
 
         if ctx.json {
@@ -9497,9 +9501,6 @@ fn validate_pool_build_input(
         }
         if input.output_mode == BuildOutputMode::EvaluationStream {
             return Err(RunError::Build("--builder-pool does not support --evaluation-stream".to_string()));
-        }
-        if !cfg!(target_os = "linux") {
-            return Err(RunError::Build("--builder-pool is supported only for Linux native builds".to_string()));
         }
     }
     if resource_requirements.is_some() && input.remote_builder.is_none() && input.builder_pool.is_none() {
