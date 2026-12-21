@@ -6436,7 +6436,7 @@ mod tests {
         server_handle.join().unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_pull_blocks_zstd_skippable_frame_bomb_when_file_size_omitted() {
         let tmp = tempfile::tempdir().unwrap();
         let push_store = open_test_store(&tmp.path().join("push")).await;
@@ -6495,10 +6495,14 @@ mod tests {
                             let _ = stream.write_all(narinfo_body.as_bytes());
                         } else if path == nar_url_path {
                             // Stream chunked zstd skippable frames without Content-Length until client disconnects.
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                             let _ = stream.write_all(
                                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
                             );
-                            for _ in 0..64 {
+                            for _ in 0..512 {
+                                if stop_thread.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 let header = format!("{:x}\r\n", skippable_frame.len());
                                 if stream.write_all(header.as_bytes()).is_err()
                                     || stream.write_all(&skippable_frame).is_err()
@@ -6539,9 +6543,10 @@ mod tests {
             report.skipped_hash_mismatch_count >= 1,
             "zstd skippable-frame bomb must be refused cleanly: {report:?}"
         );
-        // Verify we did not consume all 64 * 32 KiB = 2 MiB of skippable frames!
+        // Verify we did not consume all 512 * 32 KiB = 16 MiB of skippable frames
+        // (exceeding Linux loopback TCP send+recv kernel buffers).
         assert!(
-            bytes_written.load(Ordering::SeqCst) < 64 * 32 * 1024,
+            bytes_written.load(Ordering::SeqCst) < 512 * 32 * 1024,
             "pull must abort early before draining unbounded skippable frames"
         );
 
