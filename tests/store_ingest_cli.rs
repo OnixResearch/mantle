@@ -1185,10 +1185,16 @@ fn cli_store_verify_guest_image_and_verify_tcb_emit_rising_tide_receipt_fail_clo
 }
 
 fn build_cli_elf_with_shstrtab(elf_class: u8, e_type: u16, e_machine: u16) -> Vec<u8> {
-    // Minimal ELF64 LE binary with 2 section headers: [0] SHT_NULL, [1] SHT_STRTAB (.shstrtab).
+    // Minimal ELF64 LE binary with 1 PT_LOAD segment and 2 section headers:
+    // [0] SHT_NULL, [1] SHT_STRTAB (.shstrtab).
     let shstrtab: &[u8] = b"\0.shstrtab\0";
     let ehdr_len = 64usize;
-    let shstrtab_off = ehdr_len;
+    let phoff = ehdr_len;
+    let phentsize = 56usize;
+    let phnum = 1usize;
+    let text_off = phoff + phnum * phentsize; // 120
+    let text_bytes: &[u8] = &[0x90, 0x90, 0x90, 0xc3, 0x00, 0x00, 0x00, 0x00];
+    let shstrtab_off = text_off + text_bytes.len();
     let shoff = (shstrtab_off + shstrtab.len() + 7) & !7;
     let shentsize = 64usize;
     let shnum = 2usize;
@@ -1201,12 +1207,27 @@ fn build_cli_elf_with_shstrtab(elf_class: u8, e_type: u16, e_machine: u16) -> Ve
     buf[16..18].copy_from_slice(&e_type.to_le_bytes());
     buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
     buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes()); // e_entry
+    buf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes()); // e_phoff
     buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
     buf[52..54].copy_from_slice(&(ehdr_len as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(phentsize as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
     buf[58..60].copy_from_slice(&(shentsize as u16).to_le_bytes());
     buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
     buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
 
+    // Program header 0: PT_LOAD covering [text_off..text_off + text_bytes.len())
+    buf[phoff..phoff + 4].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    buf[phoff + 4..phoff + 8].copy_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
+    buf[phoff + 8..phoff + 16].copy_from_slice(&(text_off as u64).to_le_bytes()); // p_offset
+    buf[phoff + 16..phoff + 24].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
+    buf[phoff + 24..phoff + 32].copy_from_slice(&0x400000u64.to_le_bytes()); // p_paddr
+    buf[phoff + 32..phoff + 40].copy_from_slice(&(text_bytes.len() as u64).to_le_bytes()); // p_filesz
+    buf[phoff + 40..phoff + 48].copy_from_slice(&(text_bytes.len() as u64).to_le_bytes()); // p_memsz
+    buf[phoff + 48..phoff + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    buf[text_off..text_off + text_bytes.len()].copy_from_slice(text_bytes);
     buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
 
     // Section header 1: .shstrtab (SHT_STRTAB = 3)
@@ -1396,8 +1417,12 @@ fn cli_store_add_path_stamp_provenance_stamps_copy_without_mutating_source() {
     );
     let prov_stdout = String::from_utf8_lossy(&read_prov.stdout);
     assert!(
-        prov_stdout.contains("mantle.slsa-provenance.v1"),
-        "stamped provenance should contain SLSA v1 schema, got: {prov_stdout}"
+        prov_stdout.contains("mantle-slsa-provenance-v2"),
+        "stamped provenance should contain SLSA v2 schema, got: {prov_stdout}"
+    );
+    assert!(
+        prov_stdout.contains("elf_load_segments_blake3"),
+        "stamped provenance should contain elf_load_segments_blake3, got: {prov_stdout}"
     );
 
     // Special file (Unix socket) inside staged dir must fail closed under `--stamp-provenance`.

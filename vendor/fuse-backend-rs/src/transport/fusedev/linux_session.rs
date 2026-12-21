@@ -24,21 +24,21 @@ use mio::Poll;
 use mio::Token;
 use mio::Waker;
 use nix::errno::Errno;
-use nix::fcntl::fcntl;
 use nix::fcntl::FcntlArg;
 use nix::fcntl::FdFlag;
 use nix::fcntl::OFlag;
-use nix::mount::mount;
-use nix::mount::umount2;
+use nix::fcntl::fcntl;
 use nix::mount::MntFlags;
 use nix::mount::MsFlags;
-use nix::poll::poll;
+use nix::mount::mount;
+use nix::mount::umount2;
 use nix::poll::PollFd;
 use nix::poll::PollFlags;
-use nix::sys::epoll::epoll_ctl;
+use nix::poll::poll;
 use nix::sys::epoll::EpollEvent;
 use nix::sys::epoll::EpollFlags;
 use nix::sys::epoll::EpollOp;
+use nix::sys::epoll::epoll_ctl;
 use nix::unistd::getgid;
 use nix::unistd::getuid;
 use nix::unistd::read;
@@ -46,12 +46,12 @@ use nix::unistd::read;
 use super::super::pagesize;
 use super::Error::IoError;
 use super::Error::SessionFailure;
+use super::FUSE_HEADER_SIZE;
+use super::FUSE_KERN_BUF_PAGES;
 use super::FuseBuf;
 use super::FuseDevWriter;
 use super::Reader;
 use super::Result;
-use super::FUSE_HEADER_SIZE;
-use super::FUSE_KERN_BUF_PAGES;
 
 // These follows definition from libfuse.
 const POLL_EVENTS_CAPACITY: usize = 1024;
@@ -84,6 +84,8 @@ pub struct FuseSession {
     file: Option<File>,
     // Socket to keep alive / drop for fusermount's auto_unmount.
     keep_alive: Option<UnixStream>,
+    // Background fusermount3 process monitoring `keep_alive` when `auto_unmount` is enabled.
+    auto_unmount_child: Option<std::process::Child>,
     bufsize: usize,
     readonly: bool,
     wakers: Mutex<Vec<Arc<Waker>>>,
@@ -121,6 +123,7 @@ impl FuseSession {
             subtype: subtype.to_owned(),
             file: None,
             keep_alive: None,
+            auto_unmount_child: None,
             bufsize: FUSE_KERN_BUF_PAGES * pagesize() + FUSE_HEADER_SIZE,
             readonly,
             wakers: Mutex::new(Vec::new()),
@@ -214,7 +217,7 @@ impl FuseSession {
         if self.readonly {
             flags |= MsFlags::MS_RDONLY;
         }
-        let (file, socket) = fuse_kern_mount(
+        let (file, socket, auto_unmount_child) = fuse_kern_mount(
             &self.mountpoint,
             &self.fsname,
             &self.subtype,
@@ -227,17 +230,39 @@ impl FuseSession {
 
         fcntl(file.as_raw_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
             .map_err(|e| SessionFailure(format!("set fd nonblocking: {e}")))?;
+        fcntl(file.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+            .map_err(|e| SessionFailure(format!("set fuse fd close-on-exec: {e}")))?;
+        if let Some(ref keep_alive) = socket {
+            fcntl(keep_alive.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+                .map_err(|e| SessionFailure(format!("set keep_alive socket close-on-exec: {e}")))?;
+        }
         self.file = Some(file);
         self.keep_alive = socket;
+        self.auto_unmount_child = auto_unmount_child;
 
         Ok(())
     }
 
     /// Destroy a fuse session.
     pub fn umount(&mut self) -> Result<()> {
-        // If we have a keep_alive socket, just drop it,
-        // and let fusermount do the unmount.
-        if let (None, Some(file)) = (self.keep_alive.take(), self.file.take()) {
+        let keep_alive = self.keep_alive.take();
+        let file = self.file.take();
+        let child = self.auto_unmount_child.take();
+
+        if let Some(keep_alive) = keep_alive {
+            // Closing keep_alive triggers fusermount's background auto_unmount daemon (crash-safe
+            // fallback). Because that daemon detaches asynchronously, also perform a synchronous
+            // lazy unmount right away so callers can delete the mountpoint directory immediately
+            // without racing EBUSY; if auto_unmount already detached the mount, treat as Ok(()).
+            drop(keep_alive);
+            if let Some(mut proc) = child {
+                let _ = proc.wait();
+            }
+            if let (Some(file), Some(mountpoint)) = (file, self.mountpoint.to_str()) {
+                let _ = fuse_kern_umount(mountpoint, file, self.fusermount.as_str());
+            }
+            Ok(())
+        } else if let Some(file) = file {
             if let Some(mountpoint) = self.mountpoint.to_str() {
                 fuse_kern_umount(mountpoint, file, self.fusermount.as_str())
             } else {
@@ -419,7 +444,7 @@ fn fuse_kern_mount(
     allow_other: bool,
     target_mntns: Option<libc::pid_t>,
     fusermount: &str,
-) -> Result<(File, Option<UnixStream>)> {
+) -> Result<(File, Option<UnixStream>, Option<std::process::Child>)> {
     let file = OpenOptions::new()
         .create(false)
         .read(true)
@@ -461,7 +486,7 @@ fn fuse_kern_mount(
         fuse_fusermount_mount(mountpoint, fsname, subtype, opts, flags, auto_unmount, target_mntns, fusermount)
     } else {
         match mount(Some(fsname), mountpoint, Some(fstype.deref()), flags, Some(opts.deref())) {
-            Ok(()) => Ok((file, None)),
+            Ok(()) => Ok((file, None, None)),
             Err(Errno::EPERM) => {
                 fuse_fusermount_mount(mountpoint, fsname, subtype, opts, flags, auto_unmount, target_mntns, fusermount)
             }
@@ -494,7 +519,7 @@ fn fuse_fusermount_mount(
     auto_unmount: bool,
     target_mntns: Option<libc::pid_t>,
     fusermount: &str,
-) -> Result<(File, Option<UnixStream>)> {
+) -> Result<(File, Option<UnixStream>, Option<std::process::Child>)> {
     // Strip kernel-specific mount options that fuse_kern_mount() baked into
     // the opts string.  fusermount3 opens its own /dev/fuse and fills in
     // fd=, rootmode=, user_id=, group_id= itself.  Passing the caller's
@@ -521,7 +546,13 @@ fn fuse_fusermount_mount(
     let opts = opts.join(",");
     info!("fuse_fusermount_mount: cleaned opts={}, fusermount={}", opts, fusermount);
 
-    let (send, recv) = UnixStream::pair().unwrap();
+    let (send, recv) = UnixStream::pair().map_err(IoError)?;
+
+    // Ensure the parent's keep_alive endpoint is never inherited by child processes
+    // (including fusermount itself or subsequent build subprocesses), so auto_unmount
+    // fires deterministically if this daemon dies.
+    fcntl(recv.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+        .map_err(|e| SessionFailure(format!("Failed to set close-on-exec flag on keep_alive socket: {e}")))?;
 
     // Keep the sending socket around after exec to pass to fusermount.
     // When its partner recv closes, fusermount will unmount.
@@ -556,7 +587,7 @@ fn fuse_fusermount_mount(
         match proc.wait().map_err(IoError)?.code() {
             Some(0) => {}
             exit_code => {
-                return Err(SessionFailure(format!("Unexpected exit code when running fusermount: {exit_code:?}")))
+                return Err(SessionFailure(format!("Unexpected exit code when running fusermount: {exit_code:?}")));
             }
         }
     }
@@ -564,12 +595,12 @@ fn fuse_fusermount_mount(
 
     let failure = match vmm_sys_util::sock_ctrl_msg::ScmSocket::recv_with_fd(&recv, &mut [0u8; 8]) {
         Ok((_recv_bytes, Some(file))) => {
+            fcntl(file.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+                .map_err(|e| SessionFailure(format!("Failed to set close-on-exec flag on fuse fd: {e}")))?;
             if auto_unmount {
-                std::thread::spawn(move || {
-                    let _ = proc.wait();
-                });
+                return Ok((file, Some(recv), Some(proc)));
             }
-            return Ok((file, if auto_unmount { Some(recv) } else { None }));
+            return Ok((file, None, None));
         }
         Ok((recv_bytes, None)) => {
             format!("fusermount did not send a file descriptor.  We received {recv_bytes} bytes.")
@@ -585,7 +616,7 @@ fn fuse_fusermount_mount(
             exit_code => {
                 return Err(SessionFailure(format!(
                     "{failure} Unexpected exit code when running fusermount: {exit_code:?}"
-                )))
+                )));
             }
         }
     }

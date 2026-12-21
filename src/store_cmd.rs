@@ -5088,8 +5088,7 @@ fn stage_and_stamp_provenance_copy(
     }
 
     let keypair = crate::signing_key::load_or_generate_signing_keypair(None, state_dir, false)?;
-    let built_at_unix_s =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let built_at_unix_s = crate::binary_provenance_verify::resolve_deterministic_built_at_unix_s();
     let stamped_count = stamp_staged_elf64_binaries(&staged_root, resolved_name, &keypair, built_at_unix_s)?;
     if stamped_count == 0 {
         return Err(RunError::Build(format!(
@@ -5306,6 +5305,7 @@ fn stamp_single_staged_elf64(
         .map_err(|error| RunError::Internal(format!("making staged '{}' writable: {error}", staged_elf.display())))?;
 
     let source_blake3 = hash_file_blake3_streaming(staged_elf)?;
+    let elf_load_segments_blake3 = crate::binary_provenance_verify::compute_elf_load_segments_blake3(staged_elf)?;
     let mut action_hasher = blake3::Hasher::new();
     action_hasher.update(b"mantle.store-add-path.v1\0");
     action_hasher.update(resolved_name.as_bytes());
@@ -5316,13 +5316,14 @@ fn stamp_single_staged_elf64(
     let action_digest = format!("blake3:{}", action_hasher.finalize().to_hex());
 
     let claims = crate::binary_provenance_verify::MantleProvenanceClaims {
-        schema: crate::binary_provenance_verify::SLSA_PROVENANCE_SCHEMA_V1.to_string(),
+        schema: crate::binary_provenance_verify::SLSA_PROVENANCE_SCHEMA_V2.to_string(),
         action_digest,
         sandbox_profile_hash: ADD_PATH_PROVENANCE_SANDBOX_PROFILE.to_string(),
         source_blake3: source_blake3.clone(),
         output_name: output_name.to_string(),
         builder_endpoint_id: format!("mantle-store-add-path:{}", keypair.verifying_key.name()),
         built_at_unix_s,
+        elf_load_segments_blake3,
     };
     let signed = crate::binary_provenance_verify::sign_provenance_claims_with_narinfo_keypair(&claims, keypair)?;
     crate::binary_provenance_verify::stamp_signed_provenance_on_elf(staged_elf, &signed)?;

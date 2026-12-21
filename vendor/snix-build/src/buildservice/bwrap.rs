@@ -622,6 +622,24 @@ where
             );
         }
 
+        let mut validated_scratches = Vec::with_capacity(request.scratch_paths.len());
+        for scratch in &request.scratch_paths {
+            let clean = crate::bwrap::CleanRelativePath::parse(scratch, "sandbox scratch")
+                .map_err(|error| super::wrap_classified_io_error(error, super::SandboxFailureClass::SandboxStartup))?;
+            validated_scratches.push(clean);
+        }
+        for file in &request.additional_files {
+            let clean_file = crate::bwrap::CleanRelativePath::parse(&file.path, "sandbox additional file")
+                .map_err(|error| super::wrap_classified_io_error(error, super::SandboxFailureClass::SandboxStartup))?;
+            if !validated_scratches.iter().any(|scratch| clean_file.is_strictly_under(scratch)) {
+                return Err(super::classified_io_error(
+                    std::io::ErrorKind::InvalidInput,
+                    super::SandboxFailureClass::SandboxStartup,
+                    format!("Additional file does not belong to any scratch: {:?}", file.path),
+                ));
+            }
+        }
+
         let spec = SandboxSpec::builder()
             .host_workdir(sandbox_dir.path().to_path_buf())
             .sandbox_workdir(request.working_dir)

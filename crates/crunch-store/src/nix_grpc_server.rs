@@ -55,6 +55,7 @@ use tonic::transport::Server;
 
 use crate::Error;
 use crate::StoreHandle;
+use crate::StoreMutationGuard;
 use crate::cache_auth::CacheAuthConfig;
 use crate::export_castore_to_disk;
 use crate::multi_cache::MultiCacheClient;
@@ -113,6 +114,40 @@ const FETCH_NAR_FRAME_BYTES: usize = 256 * 1024;
 const BUILD_LOG_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 const NIX_STORE_HASH_LEN: usize = 32;
+const GRPC_MUTATION_LOCK_TIMEOUT_MS: u64 = 30_000;
+static GRPC_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Security policy for [`NixRemoteService`] and [`start_nix_grpc_server_with_policy`].
+#[derive(Clone, Default)]
+pub struct NixGrpcSecurityPolicy {
+    /// Optional shared bearer token required on every gRPC RPC (`Authorization: Bearer <token>`).
+    /// Mandatory when binding to any non-loopback address.
+    pub bearer_token: Option<String>,
+    /// Allow `AddMultipleToStore` with `repair: true` to replace an existing `PathInfo` with a
+    /// different `nar_sha256` (still requires cryptographic signature verification against
+    /// `trusted_public_keys`). Default: `false` (fail-closed).
+    pub allow_repair_overwrite: bool,
+}
+
+impl std::fmt::Debug for NixGrpcSecurityPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NixGrpcSecurityPolicy")
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "<redacted>"))
+            .field("allow_repair_overwrite", &self.allow_repair_overwrite)
+            .finish()
+    }
+}
+
+fn constant_time_eq_bytes(provided: &[u8], expected: &[u8]) -> bool {
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&a, &b) in provided.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
 
 /// Configuration for [`NixRemoteService`] and [`start_nix_grpc_server`].
 #[derive(Clone, Debug)]
@@ -310,6 +345,8 @@ impl Drop for NixGrpcServerHandle {
 pub struct NixRemoteService {
     store: Arc<StoreHandle>,
     config: NixGrpcServerConfig,
+    security: NixGrpcSecurityPolicy,
+    mutation_mutex: Arc<tokio::sync::Mutex<()>>,
     build_hook: Option<Arc<dyn BuildDerivationHook>>,
     advertise_addr: String,
     next_assign_id: Arc<AtomicU64>,
@@ -322,10 +359,50 @@ impl NixRemoteService {
         Self {
             store,
             config,
+            security: NixGrpcSecurityPolicy::default(),
+            mutation_mutex: Arc::new(tokio::sync::Mutex::new(())),
             build_hook: None,
             advertise_addr: "127.0.0.1:0".to_string(),
             next_assign_id: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Attach an explicit [`NixGrpcSecurityPolicy`].
+    #[must_use]
+    pub fn with_security_policy(mut self, security: NixGrpcSecurityPolicy) -> Self {
+        self.security = security;
+        self
+    }
+
+    /// Require a shared bearer token on every gRPC RPC.
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.security.bearer_token = Some(token.into());
+        self
+    }
+
+    /// Control whether `AddMultipleToStore(repair: true)` may replace an existing `PathInfo`
+    /// (signature verification against `trusted_public_keys` is still mandatory).
+    #[must_use]
+    pub fn with_allow_repair_overwrite(mut self, allow: bool) -> Self {
+        self.security.allow_repair_overwrite = allow;
+        self
+    }
+
+    fn authorize_request(&self, metadata: &tonic::metadata::MetadataMap) -> Result<(), Status> {
+        let Some(expected) = self.security.bearer_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+            return Ok(());
+        };
+        let Some(raw_header) = metadata.get("authorization").and_then(|v| v.to_str().ok()) else {
+            return Err(Status::unauthenticated("missing Authorization bearer token"));
+        };
+        let mut parts = raw_header.trim().splitn(2, char::is_whitespace);
+        let scheme = parts.next().unwrap_or("");
+        let token = parts.next().map(str::trim).unwrap_or("");
+        if !scheme.eq_ignore_ascii_case("bearer") || !constant_time_eq_bytes(token.as_bytes(), expected.as_bytes()) {
+            return Err(Status::unauthenticated("invalid Authorization bearer token"));
+        }
+        Ok(())
     }
 
     /// Attach an optional [`BuildDerivationHook`] to execute `BuildDerivation` RPCs.
@@ -470,10 +547,8 @@ impl NixRemoteService {
                     return Some((dl, parsed.nar_size));
                 }
             } else {
-                let dir_path = trimmed
-                    .strip_prefix("file://")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(trimmed));
+                let dir_path =
+                    trimmed.strip_prefix("file://").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(trimmed));
                 let narinfo_path = dir_path.join(format!("{hash_b32}.narinfo"));
                 if let Ok(text) = tokio::fs::read_to_string(&narinfo_path).await
                     && let Ok(parsed) = NarInfo::parse_with_store_dir(&text, store_dir)
@@ -486,7 +561,10 @@ impl NixRemoteService {
         None
     }
 
-    async fn resolve_wire_path_info(&self, path: &StorePath<String>) -> Result<Option<WireUnkeyedValidPathInfo>, Status> {
+    async fn resolve_wire_path_info(
+        &self,
+        path: &StorePath<String>,
+    ) -> Result<Option<WireUnkeyedValidPathInfo>, Status> {
         let store_dir = self.store_dir();
         if let Some(pi) = self.lookup_store_path_info(path).await? {
             return Ok(Some(wire_info_from_path_info(&pi, store_dir)));
@@ -525,13 +603,15 @@ impl NixRemote for NixRemoteService {
     type BuildDerivationStream = Pin<Box<dyn Stream<Item = Result<BuildDerivationChunk, Status>> + Send + 'static>>;
     type GetBuildLogStream = Pin<Box<dyn Stream<Item = Result<GetBuildLogChunk, Status>> + Send + 'static>>;
 
-    async fn connect(&self, _request: Request<Streaming<Chunk>>) -> Result<Response<Self::ConnectStream>, Status> {
+    async fn connect(&self, request: Request<Streaming<Chunk>>) -> Result<Response<Self::ConnectStream>, Status> {
+        self.authorize_request(request.metadata())?;
         Err(Status::unimplemented(
             "use typed NixRemote RPCs (QueryValidPaths, QueryPathInfos, FetchNars, AddMultipleToStore, BuildDerivation)",
         ))
     }
 
-    async fn store_info(&self, _request: Request<StoreInfoRequest>) -> Result<Response<StoreInfoReply>, Status> {
+    async fn store_info(&self, request: Request<StoreInfoRequest>) -> Result<Response<StoreInfoReply>, Status> {
+        self.authorize_request(request.metadata())?;
         Ok(Response::new(StoreInfoReply {
             trusted: Some(self.config.trusted),
         }))
@@ -541,6 +621,7 @@ impl NixRemote for NixRemoteService {
         &self,
         request: Request<QueryValidPathsRequest>,
     ) -> Result<Response<QueryValidPathsReply>, Status> {
+        self.authorize_request(request.metadata())?;
         let req = request.into_inner();
         let mut parsed = Vec::with_capacity(req.paths.len());
         for raw in &req.paths {
@@ -581,6 +662,7 @@ impl NixRemote for NixRemoteService {
         &self,
         request: Request<QueryPathInfosRequest>,
     ) -> Result<Response<QueryPathInfosReply>, Status> {
+        self.authorize_request(request.metadata())?;
         let req = request.into_inner();
         let mut infos = Vec::with_capacity(req.paths.len());
         for raw in &req.paths {
@@ -599,6 +681,7 @@ impl NixRemote for NixRemoteService {
     }
 
     async fn fetch_nars(&self, request: Request<FetchNarsRequest>) -> Result<Response<Self::FetchNarsStream>, Status> {
+        self.authorize_request(request.metadata())?;
         let req = request.into_inner();
         let mut parsed_paths = Vec::with_capacity(req.paths.len());
         for raw in &req.paths {
@@ -694,9 +777,10 @@ impl NixRemote for NixRemoteService {
         &self,
         request: Request<Streaming<AddMultipleChunk>>,
     ) -> Result<Response<AddMultipleReply>, Status> {
+        self.authorize_request(request.metadata())?;
         let mut stream = request.into_inner();
         let mut repair = false;
-        let mut _check_sigs = true;
+        let mut check_sigs = true;
         let mut saw_first = false;
         let mut compressed = Vec::new();
 
@@ -704,7 +788,7 @@ impl NixRemote for NixRemoteService {
             let chunk = chunk?;
             if !saw_first {
                 repair = chunk.repair;
-                _check_sigs = chunk.check_sigs;
+                check_sigs = chunk.check_sigs;
                 saw_first = true;
             }
             if compressed.len().saturating_add(chunk.data.len()) > MAX_ADD_MULTIPLE_COMPRESSED_BYTES {
@@ -719,10 +803,21 @@ impl NixRemote for NixRemoteService {
             return Err(Status::invalid_argument("AddMultipleToStore stream carried no zstd data"));
         }
 
-        let decompressed = tokio::task::spawn_blocking(move || decompress_zstd_bounded(&compressed, MAX_ADD_MULTIPLE_DECOMPRESSED_BYTES))
-            .await
-            .map_err(|err| Status::internal(format!("zstd decompression task panicked: {err}")))?
-            .map_err(|err| Status::invalid_argument(format!("invalid zstd stream in AddMultipleToStore: {err}")))?;
+        let trusted_keys = parse_verifying_keys(&self.config.trusted_public_keys)
+            .map_err(|err| Status::failed_precondition(format!("invalid trusted_public_keys configuration: {err}")))?;
+        let require_sigs = check_sigs || !self.config.trusted || repair;
+        if require_sigs && trusted_keys.is_empty() {
+            return Err(Status::permission_denied(
+                "AddMultipleToStore requires signature verification, but no trusted_public_keys are configured",
+            ));
+        }
+
+        let decompressed = tokio::task::spawn_blocking(move || {
+            decompress_zstd_bounded(&compressed, MAX_ADD_MULTIPLE_DECOMPRESSED_BYTES)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("zstd decompression task panicked: {err}")))?
+        .map_err(|err| Status::invalid_argument(format!("invalid zstd stream in AddMultipleToStore: {err}")))?;
 
         let store_dir = self.store_dir().to_string();
         let mut cursor = Cursor::new(decompressed.as_slice());
@@ -734,22 +829,40 @@ impl NixRemote for NixRemoteService {
             )));
         }
 
-        for idx in 0..entry_count {
-            let wire_vpi = decode_valid_path_info(&mut cursor).map_err(|err| {
-                Status::invalid_argument(format!("decoding ValidPathInfo at index {idx}: {err}"))
-            })?;
-            let store_path = self.parse_requested_store_path(&wire_vpi.path)?;
-            let expected_nar_sha256 = parse_wire_nar_hash_sha256(&wire_vpi.info.nar_hash_hex).map_err(|err| {
-                Status::invalid_argument(format!("invalid nar_hash for {store_path}: {err}"))
-            })?;
+        // Acquire in-process + cross-process store mutation lock around existence checks,
+        // atomic materialization, and PathInfo commit.
+        let _inproc_guard = self.mutation_mutex.lock().await;
+        let state_dir = self.store.state_dir().to_path_buf();
+        let _file_guard = if !state_dir.as_os_str().is_empty() {
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    StoreMutationGuard::acquire_wait_bounded(
+                        &state_dir,
+                        "nix-grpc-add-multiple",
+                        GRPC_MUTATION_LOCK_TIMEOUT_MS,
+                    )
+                })
+                .await
+                .map_err(|err| Status::internal(format!("store mutation lock task panicked: {err}")))?
+                .map_err(|err| Status::aborted(format!("acquiring store mutation lock: {err}")))?,
+            )
+        } else {
+            None
+        };
 
-            let nar_len = usize::try_from(wire_vpi.info.nar_size).map_err(|_| {
-                Status::invalid_argument(format!("nar_size overflow for {store_path}"))
-            })?;
+        for idx in 0..entry_count {
+            let wire_vpi = decode_valid_path_info(&mut cursor)
+                .map_err(|err| Status::invalid_argument(format!("decoding ValidPathInfo at index {idx}: {err}")))?;
+            let store_path = self.parse_requested_store_path(&wire_vpi.path)?;
+            let expected_nar_sha256 = parse_wire_nar_hash_sha256(&wire_vpi.info.nar_hash_hex)
+                .map_err(|err| Status::invalid_argument(format!("invalid nar_hash for {store_path}: {err}")))?;
+
+            let nar_len = usize::try_from(wire_vpi.info.nar_size)
+                .map_err(|_| Status::invalid_argument(format!("nar_size overflow for {store_path}")))?;
             let pos = usize::try_from(cursor.position()).unwrap_or(decompressed.len());
-            let end = pos.checked_add(nar_len).ok_or_else(|| {
-                Status::invalid_argument(format!("nar_size bounds overflow for {store_path}"))
-            })?;
+            let end = pos
+                .checked_add(nar_len)
+                .ok_or_else(|| Status::invalid_argument(format!("nar_size bounds overflow for {store_path}")))?;
             if end > decompressed.len() {
                 return Err(Status::invalid_argument(format!(
                     "truncated NAR payload for {store_path}: expected {nar_len} bytes, only {} remaining",
@@ -768,6 +881,58 @@ impl NixRemote for NixRemoteService {
                 )));
             }
 
+            let mut references = Vec::with_capacity(wire_vpi.info.references.len());
+            for raw_ref in &wire_vpi.info.references {
+                references.push(self.parse_requested_store_path(raw_ref)?);
+            }
+
+            let mut signatures = Vec::with_capacity(wire_vpi.info.sigs.len());
+            for raw_sig in &wire_vpi.info.sigs {
+                let sig = Signature::<String>::parse(raw_sig).map_err(|err| {
+                    Status::invalid_argument(format!("invalid signature '{raw_sig}' for {store_path}: {err}"))
+                })?;
+                signatures.push(sig);
+            }
+
+            // Verify Ed25519 signature(s) against trusted_public_keys BEFORE ingesting or mutating state.
+            let sig_verified = if !trusted_keys.is_empty() {
+                let sp_ref = store_path.as_ref();
+                let ref_refs: Vec<_> = references.iter().map(StorePath::as_ref).collect();
+                let fp = nix_compat::narinfo::fingerprint_with_store_dir(
+                    &sp_ref,
+                    &expected_nar_sha256,
+                    wire_vpi.info.nar_size,
+                    ref_refs.iter(),
+                    &store_dir,
+                );
+                signatures.iter().any(|sig| trusted_keys.iter().any(|key| key.verify(&fp, &sig.as_ref())))
+            } else {
+                false
+            };
+
+            if require_sigs && !sig_verified {
+                return Err(Status::permission_denied(format!(
+                    "AddMultipleToStore signature verification failed for {store_path}"
+                )));
+            }
+
+            // Refuse to overwrite an existing PathInfo with a different nar_sha256/nar_size unless
+            // repair overwrite is explicitly enabled in security policy AND signature-verified.
+            let existing = self
+                .store
+                .pathinfo_service()
+                .get(*store_path.digest())
+                .await
+                .map_err(|err| Status::internal(format!("checking existing PathInfo for {store_path}: {err}")))?;
+            if let Some(existing_pi) = &existing
+                && (existing_pi.nar_sha256 != expected_nar_sha256 || existing_pi.nar_size != wire_vpi.info.nar_size)
+                && !(repair && self.security.allow_repair_overwrite && sig_verified)
+            {
+                return Err(Status::already_exists(format!(
+                    "store path {store_path} already exists with a different NAR digest; refusing overwrite"
+                )));
+            }
+
             let ca = if wire_vpi.info.ca.is_empty() {
                 None
             } else {
@@ -777,24 +942,13 @@ impl NixRemote for NixRemoteService {
             };
 
             let mut nar_reader = Cursor::new(nar_slice);
-            let (node, ingested_sha256, ingested_size) = ingest_nar_and_hash(
-                self.store.blob_service(),
-                self.store.directory_service(),
-                &mut nar_reader,
-                &ca,
-            )
-            .await
-            .map_err(|err| Status::invalid_argument(format!("NAR ingestion failed for {store_path}: {err}")))?;
+            let (node, ingested_sha256, ingested_size) =
+                ingest_nar_and_hash(self.store.blob_service(), self.store.directory_service(), &mut nar_reader, &ca)
+                    .await
+                    .map_err(|err| Status::invalid_argument(format!("NAR ingestion failed for {store_path}: {err}")))?;
 
             if ingested_sha256 != expected_nar_sha256 || ingested_size != wire_vpi.info.nar_size {
-                return Err(Status::invalid_argument(format!(
-                    "ingested NAR digest/size mismatch for {store_path}"
-                )));
-            }
-
-            let mut references = Vec::with_capacity(wire_vpi.info.references.len());
-            for raw_ref in &wire_vpi.info.references {
-                references.push(self.parse_requested_store_path(raw_ref)?);
+                return Err(Status::invalid_argument(format!("ingested NAR digest/size mismatch for {store_path}")));
             }
 
             let deriver = if wire_vpi.info.deriver.is_empty() {
@@ -803,12 +957,27 @@ impl NixRemote for NixRemoteService {
                 Some(parse_wire_deriver_store_path(&wire_vpi.info.deriver, &store_dir)?)
             };
 
-            let mut signatures = Vec::with_capacity(wire_vpi.info.sigs.len());
-            for raw_sig in &wire_vpi.info.sigs {
-                let sig = Signature::<String>::parse(raw_sig).map_err(|err| {
-                    Status::invalid_argument(format!("invalid signature '{raw_sig}' for {store_path}: {err}"))
-                })?;
-                signatures.push(sig);
+            // Materialize atomically via sibling temp + fsync + rename BEFORE committing PathInfo to redb.
+            if let Some(host_root) = &self.config.host_store_root
+                && dir_is_writable(host_root)
+            {
+                let dest = host_root.join(store_path.to_string());
+                let allow_replace = repair && self.security.allow_repair_overwrite && sig_verified;
+                let should_export = allow_replace || fs::symlink_metadata(&dest).is_err();
+                if should_export {
+                    materialize_grpc_node_atomically(
+                        host_root,
+                        &store_path.to_string(),
+                        &node,
+                        &self.store.blob_service(),
+                        &self.store.directory_service(),
+                        allow_replace,
+                    )
+                    .await
+                    .map_err(|err| {
+                        Status::internal(format!("materializing {store_path} into host_store_root: {err}"))
+                    })?;
+                }
             }
 
             let path_info = PathInfo {
@@ -827,24 +996,6 @@ impl NixRemote for NixRemoteService {
                 .put(path_info)
                 .await
                 .map_err(|err| Status::internal(format!("persisting PathInfo for {store_path}: {err}")))?;
-
-            if let Some(host_root) = &self.config.host_store_root
-                && dir_is_writable(host_root)
-            {
-                let dest = host_root.join(store_path.to_string());
-                let should_export = repair || fs::symlink_metadata(&dest).is_err();
-                if should_export {
-                    if repair && fs::symlink_metadata(&dest).is_ok() {
-                        let _ = remove_path_any(&dest);
-                    }
-                    let dest_str = dest.to_string_lossy().into_owned();
-                    let bs = self.store.blob_service();
-                    let ds = self.store.directory_service();
-                    export_castore_to_disk(&node, &dest_str, &bs, &ds)
-                        .await
-                        .map_err(|err| Status::internal(format!("materializing {store_path} into host_store_root: {err}")))?;
-                }
-            }
         }
 
         Ok(Response::new(AddMultipleReply {}))
@@ -854,6 +1005,7 @@ impl NixRemote for NixRemoteService {
         &self,
         request: Request<QueryMissingRequest>,
     ) -> Result<Response<QueryMissingReply>, Status> {
+        self.authorize_request(request.metadata())?;
         let req = request.into_inner();
         let store_dir = self.store_dir();
 
@@ -904,6 +1056,7 @@ impl NixRemote for NixRemoteService {
         &self,
         request: Request<GetBuildLogRequest>,
     ) -> Result<Response<Self::GetBuildLogStream>, Status> {
+        self.authorize_request(request.metadata())?;
         let req = request.into_inner();
         let Some(logs_dir) = &self.config.build_logs_dir else {
             return Err(Status::unimplemented("build logs are not configured on this store"));
@@ -913,12 +1066,11 @@ impl NixRemote for NixRemoteService {
         let base_name = sp.to_string();
         let plain_bytes = read_build_log_plain(logs_dir, &base_name).await?;
 
-        let compressed = tokio::task::spawn_blocking(move || {
-            zstd::stream::encode_all(Cursor::new(plain_bytes), DEFAULT_ZSTD_LEVEL)
-        })
-        .await
-        .map_err(|err| Status::internal(format!("zstd log compression task panicked: {err}")))?
-        .map_err(|err| Status::internal(format!("zstd log compression failed: {err}")))?;
+        let compressed =
+            tokio::task::spawn_blocking(move || zstd::stream::encode_all(Cursor::new(plain_bytes), DEFAULT_ZSTD_LEVEL))
+                .await
+                .map_err(|err| Status::internal(format!("zstd log compression task panicked: {err}")))?
+                .map_err(|err| Status::internal(format!("zstd log compression failed: {err}")))?;
 
         let (tx, rx) = mpsc::channel::<Result<GetBuildLogChunk, Status>>(8);
         tokio::spawn(async move {
@@ -926,13 +1078,7 @@ impl NixRemote for NixRemoteService {
                 return;
             }
             for chunk in compressed.chunks(BUILD_LOG_CHUNK_BYTES) {
-                if tx
-                    .send(Ok(GetBuildLogChunk {
-                        data: chunk.to_vec(),
-                    }))
-                    .await
-                    .is_err()
-                {
+                if tx.send(Ok(GetBuildLogChunk { data: chunk.to_vec() })).await.is_err() {
                     break;
                 }
             }
@@ -945,21 +1091,17 @@ impl NixRemote for NixRemoteService {
         &self,
         request: Request<BuildDerivationRequest>,
     ) -> Result<Response<Self::BuildDerivationStream>, Status> {
+        self.authorize_request(request.metadata())?;
         let req = request.into_inner();
         let sp = self.parse_requested_store_path(&req.drv_path)?;
         if !sp.name().ends_with(".drv") {
-            return Err(Status::invalid_argument(format!(
-                "BuildDerivation drv_path '{sp}' must end with '.drv'"
-            )));
+            return Err(Status::invalid_argument(format!("BuildDerivation drv_path '{sp}' must end with '.drv'")));
         }
-        let parsed_drv = parse_basic_derivation(&req.drv).map_err(|err| {
-            Status::invalid_argument(format!("invalid BasicDerivation wire payload for {sp}: {err}"))
-        })?;
+        let parsed_drv = parse_basic_derivation(&req.drv)
+            .map_err(|err| Status::invalid_argument(format!("invalid BasicDerivation wire payload for {sp}: {err}")))?;
 
         let Some(hook) = &self.build_hook else {
-            return Err(Status::unimplemented(
-                "no BuildDerivationHook attached to Mantle NixRemote gRPC server",
-            ));
+            return Err(Status::unimplemented("no BuildDerivationHook attached to Mantle NixRemote gRPC server"));
         };
 
         let hook_req = BuildDerivationHookRequest {
@@ -1036,6 +1178,7 @@ impl Scheduler for NixRemoteService {
         &self,
         request: Request<Streaming<ClientMsgs>>,
     ) -> Result<Response<Self::ScheduleStream>, Status> {
+        self.authorize_request(request.metadata())?;
         let mut incoming = request.into_inner();
         let advertise_addr = self.advertise_addr.clone();
         let next_assign_id = Arc::clone(&self.next_assign_id);
@@ -1075,11 +1218,10 @@ impl Scheduler for NixRemoteService {
 
     async fn worker_session(
         &self,
-        _request: Request<Streaming<WorkerMsgs>>,
+        request: Request<Streaming<WorkerMsgs>>,
     ) -> Result<Response<Self::WorkerSessionStream>, Status> {
-        Err(Status::unimplemented(
-            "WorkerSession is not implemented on standalone Mantle gRPC store",
-        ))
+        self.authorize_request(request.metadata())?;
+        Err(Status::unimplemented("WorkerSession is not implemented on standalone Mantle gRPC store"))
     }
 }
 
@@ -1090,7 +1232,7 @@ pub async fn start_nix_grpc_server(
     config: NixGrpcServerConfig,
     bind_addr: SocketAddr,
 ) -> Result<NixGrpcServerHandle, Error> {
-    start_nix_grpc_server_inner(Arc::new(store), config, bind_addr, None).await
+    start_nix_grpc_server_inner(Arc::new(store), config, bind_addr, None, NixGrpcSecurityPolicy::default()).await
 }
 
 /// Bind a [`TcpListener`] at `bind_addr` and start a background `nix.remote.NixRemote` gRPC server
@@ -1101,7 +1243,19 @@ pub async fn start_nix_grpc_server_with_hook(
     bind_addr: SocketAddr,
     build_hook: Arc<dyn BuildDerivationHook>,
 ) -> Result<NixGrpcServerHandle, Error> {
-    start_nix_grpc_server_inner(store, config, bind_addr, Some(build_hook)).await
+    start_nix_grpc_server_inner(store, config, bind_addr, Some(build_hook), NixGrpcSecurityPolicy::default()).await
+}
+
+/// Bind a [`TcpListener`] at `bind_addr` and start a background `nix.remote.NixRemote` gRPC server
+/// with explicit [`NixGrpcSecurityPolicy`] (e.g. bearer token auth for non-loopback binds).
+pub async fn start_nix_grpc_server_with_policy(
+    store: Arc<StoreHandle>,
+    config: NixGrpcServerConfig,
+    bind_addr: SocketAddr,
+    build_hook: Option<Arc<dyn BuildDerivationHook>>,
+    security: NixGrpcSecurityPolicy,
+) -> Result<NixGrpcServerHandle, Error> {
+    start_nix_grpc_server_inner(store, config, bind_addr, build_hook, security).await
 }
 
 async fn start_nix_grpc_server_inner(
@@ -1109,11 +1263,18 @@ async fn start_nix_grpc_server_inner(
     config: NixGrpcServerConfig,
     bind_addr: SocketAddr,
     build_hook: Option<Arc<dyn BuildDerivationHook>>,
+    security: NixGrpcSecurityPolicy,
 ) -> Result<NixGrpcServerHandle, Error> {
     if config.store_dir.is_empty() || !config.store_dir.starts_with('/') {
         return Err(Error::Store(format!(
             "nix gRPC server store_dir must be an absolute path, got {:?}",
             config.store_dir
+        )));
+    }
+    let has_bearer_auth = security.bearer_token.as_deref().map(str::trim).is_some_and(|token| !token.is_empty());
+    if !bind_addr.ip().is_loopback() && !has_bearer_auth {
+        return Err(Error::Store(format!(
+            "refusing to bind nix gRPC server on non-loopback address {bind_addr} without bearer token authentication configured"
         )));
     }
 
@@ -1124,7 +1285,9 @@ async fn start_nix_grpc_server_inner(
         .local_addr()
         .map_err(|err| Error::Store(format!("reading bound nix gRPC server address: {err}")))?;
 
-    let mut service = NixRemoteService::new(store, config).with_advertise_addr(addr.to_string());
+    let mut service = NixRemoteService::new(store, config)
+        .with_security_policy(security)
+        .with_advertise_addr(addr.to_string());
     if let Some(hook) = build_hook {
         service = service.with_build_hook(hook);
     }
@@ -1147,6 +1310,66 @@ async fn start_nix_grpc_server_inner(
         shutdown_tx: Some(shutdown_tx),
         task: Some(task),
     })
+}
+
+fn fsync_path_recursive(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.file_type().is_file() {
+        fs::File::open(path)?.sync_all()?;
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            fsync_path_recursive(&entry.path())?;
+        }
+        fs::File::open(path)?.sync_all()?;
+    }
+    Ok(())
+}
+
+async fn materialize_grpc_node_atomically(
+    host_root: &Path,
+    basename: &str,
+    node: &snix_castore::Node,
+    blob_service: &Arc<dyn snix_castore::blobservice::BlobService>,
+    directory_service: &Arc<dyn snix_castore::directoryservice::DirectoryService>,
+    allow_replace: bool,
+) -> Result<(), Error> {
+    let dest = host_root.join(basename);
+    let seq = GRPC_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_path = host_root.join(format!(".{basename}.mantle-grpc-tmp-{}-{seq}", std::process::id()));
+    let staging_str = staging_path
+        .to_str()
+        .ok_or_else(|| Error::Export(format!("non-UTF-8 staging path '{}'", staging_path.display())))?;
+
+    if let Err(err) = export_castore_to_disk(node, staging_str, blob_service, directory_service).await {
+        let _ = remove_path_any(&staging_path);
+        return Err(Error::Export(err));
+    }
+
+    let staging_for_sync = staging_path.clone();
+    let host_root_for_sync = host_root.to_path_buf();
+    let dest_for_rename = dest.clone();
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        fsync_path_recursive(&staging_for_sync)?;
+        if allow_replace && fs::symlink_metadata(&dest_for_rename).is_ok() {
+            let _ = remove_path_any(&dest_for_rename);
+        }
+        fs::rename(&staging_for_sync, &dest_for_rename)?;
+        fs::File::open(&host_root_for_sync)?.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| Error::Export(format!("atomic materialization task panicked: {err}")))?
+    .map_err(|err| {
+        let _ = remove_path_any(&staging_path);
+        Error::Export(format!("atomic materialization of '{}': {err}", dest.display()))
+    })?;
+    Ok(())
 }
 
 // ── Nix protocol 1.16 / 1.37 wire framing helpers ────────────────────────────
@@ -1191,9 +1414,8 @@ fn read_wire_bytes(r: &mut dyn Read, max_len: u64) -> io::Result<Vec<u8>> {
             format!("wire string length {len} exceeds maximum {max_len}"),
         ));
     }
-    let len_usize = usize::try_from(len).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "wire string length exceeds address space")
-    })?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wire string length exceeds address space"))?;
     let mut buf = vec![0u8; len_usize];
     r.read_exact(&mut buf)?;
     let rem = len_usize % 8;
@@ -1201,10 +1423,7 @@ fn read_wire_bytes(r: &mut dyn Read, max_len: u64) -> io::Result<Vec<u8>> {
         let mut pad = [0u8; 8];
         r.read_exact(&mut pad[..8 - rem])?;
         if pad[..8 - rem].iter().any(|&b| b != 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "non-zero padding in Nix wire string",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "non-zero padding in Nix wire string"));
         }
     }
     Ok(buf)
@@ -1212,12 +1431,8 @@ fn read_wire_bytes(r: &mut dyn Read, max_len: u64) -> io::Result<Vec<u8>> {
 
 fn read_wire_str(r: &mut dyn Read) -> io::Result<String> {
     let bytes = read_wire_bytes(r, MAX_WIRE_STRING_BYTES)?;
-    String::from_utf8(bytes).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("non-UTF-8 wire string: {err}"),
-        )
-    })
+    String::from_utf8(bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 wire string: {err}")))
 }
 
 fn read_wire_strs(r: &mut dyn Read) -> io::Result<Vec<String>> {
@@ -1228,9 +1443,8 @@ fn read_wire_strs(r: &mut dyn Read) -> io::Result<Vec<String>> {
             format!("wire string list count {count} exceeds maximum {MAX_WIRE_LIST_ITEMS}"),
         ));
     }
-    let count_usize = usize::try_from(count).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "wire list count exceeds address space")
-    })?;
+    let count_usize = usize::try_from(count)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wire list count exceeds address space"))?;
     let mut out = Vec::with_capacity(count_usize.min(1024));
     for _ in 0..count_usize {
         out.push(read_wire_str(r)?);
@@ -1242,10 +1456,7 @@ fn read_wire_bool(r: &mut dyn Read) -> io::Result<bool> {
     match read_wire_u64(r)? {
         0 => Ok(false),
         1 => Ok(true),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid Nix wire bool value {other}"),
-        )),
+        other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid Nix wire bool value {other}"))),
     }
 }
 
@@ -1322,10 +1533,7 @@ pub fn parse_basic_derivation(bytes: &[u8]) -> io::Result<WireBasicDerivation> {
     let mut r = Cursor::new(bytes);
     let output_count = read_wire_u64(&mut r)?;
     if output_count > MAX_WIRE_LIST_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "BasicDerivation outputs count too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "BasicDerivation outputs count too large"));
     }
     let mut outputs = Vec::with_capacity(usize::try_from(output_count).unwrap_or(0).min(64));
     for _ in 0..output_count {
@@ -1346,10 +1554,7 @@ pub fn parse_basic_derivation(bytes: &[u8]) -> io::Result<WireBasicDerivation> {
     let args = read_wire_strs(&mut r)?;
     let env_count = read_wire_u64(&mut r)?;
     if env_count > MAX_WIRE_LIST_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "BasicDerivation env count too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "BasicDerivation env count too large"));
     }
     let mut env = BTreeMap::new();
     for _ in 0..env_count {
@@ -1358,10 +1563,7 @@ pub fn parse_basic_derivation(bytes: &[u8]) -> io::Result<WireBasicDerivation> {
         env.insert(key, val);
     }
     if usize::try_from(r.position()).unwrap_or(bytes.len()) != bytes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing bytes after BasicDerivation wire payload",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing bytes after BasicDerivation wire payload"));
     }
     Ok(WireBasicDerivation {
         outputs,
@@ -1409,10 +1611,7 @@ pub fn decode_build_result(r: &mut dyn Read) -> io::Result<WireBuildResult> {
     let cpu_system_us = read_wire_opt_u64(r)?;
     let built_count = read_wire_u64(r)?;
     if built_count > MAX_WIRE_LIST_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "BuildResult built_outputs count too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "BuildResult built_outputs count too large"));
     }
     let mut built_outputs = BTreeMap::new();
     for _ in 0..built_count {
@@ -1452,10 +1651,7 @@ fn read_wire_opt_u64(r: &mut dyn Read) -> io::Result<Option<u64>> {
     match read_wire_u64(r)? {
         0 => Ok(None),
         1 => Ok(Some(read_wire_u64(r)?)),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid Nix wire optional tag {other}"),
-        )),
+        other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid Nix wire optional tag {other}"))),
     }
 }
 
@@ -1475,11 +1671,7 @@ fn wire_info_from_path_info(pi: &PathInfo, store_dir: &str) -> WireUnkeyedValidP
         })
         .unwrap_or_default();
 
-    let mut references: Vec<String> = pi
-        .references
-        .iter()
-        .map(|r| format!("{store_dir}/{r}"))
-        .collect();
+    let mut references: Vec<String> = pi.references.iter().map(|r| format!("{store_dir}/{r}")).collect();
     references.sort();
     references.dedup();
 
@@ -1702,8 +1894,8 @@ fn parse_verifying_keys(keys: &[String]) -> Result<Vec<VerifyingKey>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let key = VerifyingKey::parse(trimmed)
-            .map_err(|err| format!("invalid trusted public key '{trimmed}': {err}"))?;
+        let key =
+            VerifyingKey::parse(trimmed).map_err(|err| format!("invalid trusted public key '{trimmed}': {err}"))?;
         parsed.push(key);
     }
     Ok(parsed)
@@ -1729,10 +1921,7 @@ async fn read_build_log_plain(logs_dir: &Path, drv_base: &str) -> Result<Vec<u8>
             Ok(_) => continue,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
-                return Err(Status::internal(format!(
-                    "stating build log '{}': {err}",
-                    path.display()
-                )));
+                return Err(Status::internal(format!("stating build log '{}': {err}", path.display())));
             }
         };
         if meta.len() > MAX_BUILD_LOG_BYTES {
@@ -1794,11 +1983,10 @@ fn remove_path_any(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use bzip2::Compression as BzCompression;
     use bzip2::write::BzEncoder;
     use nix_compat::narinfo::SigningKey;
+    use proto::nix_remote_client::NixRemoteClient;
     use snix_castore::B3Digest;
     use snix_castore::Directory;
     use snix_castore::Node;
@@ -1809,19 +1997,14 @@ mod tests {
     use zstd::stream::raw::Operation as _;
     use zstd::stream::raw::OutBuffer;
 
+    use super::*;
     use crate::StoreBackend;
     use crate::StoreConfig;
     use crate::StoreFallbackMode;
     use crate::source_admission::TestSourceAdmission;
 
-    use proto::nix_remote_client::NixRemoteClient;
-
     async fn connect_test_client(url: String) -> NixRemoteClient<tonic::transport::Channel> {
-        let channel = tonic::transport::Endpoint::from_shared(url)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let channel = tonic::transport::Endpoint::from_shared(url).unwrap().connect().await.unwrap();
         NixRemoteClient::new(channel)
     }
 
@@ -1903,34 +2086,25 @@ mod tests {
         let readme_content = b"hello grpc store\n";
         let readme_digest = ingest_blob(store, readme_content).await;
 
-        let bin_dir = Directory::try_from_iter([(
-            PathComponent::try_from("run").unwrap(),
-            Node::File {
-                digest: bin_digest,
-                size: bin_content.len() as u64,
-                executable: true,
-            },
-        )])
+        let bin_dir = Directory::try_from_iter([(PathComponent::try_from("run").unwrap(), Node::File {
+            digest: bin_digest,
+            size: bin_content.len() as u64,
+            executable: true,
+        })])
         .unwrap();
         let bin_dir_size = bin_dir.size();
         let bin_dir_digest = store.directory_service().put(bin_dir).await.unwrap();
 
         let root_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("bin").unwrap(),
-                Node::Directory {
-                    digest: bin_dir_digest,
-                    size: bin_dir_size,
-                },
-            ),
-            (
-                PathComponent::try_from("README.txt").unwrap(),
-                Node::File {
-                    digest: readme_digest,
-                    size: readme_content.len() as u64,
-                    executable: false,
-                },
-            ),
+            (PathComponent::try_from("bin").unwrap(), Node::Directory {
+                digest: bin_dir_digest,
+                size: bin_dir_size,
+            }),
+            (PathComponent::try_from("README.txt").unwrap(), Node::File {
+                digest: readme_digest,
+                size: readme_content.len() as u64,
+                executable: false,
+            }),
         ])
         .unwrap();
         let root_size = root_dir.size();
@@ -1963,24 +2137,15 @@ mod tests {
         let store = open_test_store(tmp.path(), "/nix/store").await;
         let dep = put_file_path(&store, "dep-1.0", 0x11, b"dep-body", vec![], None).await;
         let drv = make_store_path("app-1.0", 0x22);
-        let app = put_file_path(
-            &store,
-            "app-1.0",
-            0x33,
-            b"app-body",
-            vec![dep.store_path.clone()],
-            Some(drv.clone()),
-        )
-        .await;
+        let app =
+            put_file_path(&store, "app-1.0", 0x33, b"app-body", vec![dep.store_path.clone()], Some(drv.clone())).await;
         let missing = make_store_path("missing-1.0", 0x44);
 
         let config = NixGrpcServerConfig {
             trusted: true,
             ..NixGrpcServerConfig::for_store(&store)
         };
-        let handle = start_nix_grpc_server(store, config, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap();
+        let handle = start_nix_grpc_server(store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         // StoreInfo
@@ -2000,10 +2165,7 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(
-            valid_reply.paths,
-            vec![app.store_path.to_string(), dep.store_path.to_string()]
-        );
+        assert_eq!(valid_reply.paths, vec![app.store_path.to_string(), dep.store_path.to_string()]);
 
         // QueryPathInfos — verify exact protocol-1.16 wire decoding and omission of unknown paths
         let infos_reply = client
@@ -2057,9 +2219,7 @@ mod tests {
             host_store_root: Some(host_root),
             ..NixGrpcServerConfig::for_store(&store)
         };
-        let handle = start_nix_grpc_server(store, config, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap();
+        let handle = start_nix_grpc_server(store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         // Host fallback path should also appear in QueryPathInfos with crunch_nar parity!
@@ -2073,10 +2233,7 @@ mod tests {
         assert_eq!(host_info_reply.infos.len(), 1);
         let host_wire = decode_unkeyed_valid_path_info(&mut Cursor::new(&host_info_reply.infos[0].info)).unwrap();
         assert_eq!(host_wire.nar_size, host_obs.nar_size);
-        assert_eq!(
-            host_wire.nar_hash_hex,
-            data_encoding::HEXLOWER.encode(host_obs.digest.digest_as_bytes())
-        );
+        assert_eq!(host_wire.nar_hash_hex, data_encoding::HEXLOWER.encode(host_obs.digest.digest_as_bytes()));
 
         // FetchNars for BOTH paths in a single shared zstd stream, decoding frame-by-frame
         // exactly as numtide/iets NarDecoder does!
@@ -2117,10 +2274,7 @@ mod tests {
         assert_eq!(eof_seen, [true, true]);
         assert_eq!(decoded_nars[0], expected_store_nar);
         assert_eq!(decoded_nars[1].len() as u64, host_obs.nar_size);
-        assert_eq!(
-            crunch_nar::digest_bytes(&decoded_nars[1], HashAlgo::Sha256),
-            host_obs.digest
-        );
+        assert_eq!(crunch_nar::digest_bytes(&decoded_nars[1], HashAlgo::Sha256), host_obs.digest);
 
         handle.shutdown().await.unwrap();
     }
@@ -2130,17 +2284,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src_store = open_test_store(&tmp.path().join("src"), "/nix/store").await;
         let dst_store = open_test_store(&tmp.path().join("dst"), "/nix/store").await;
-        let uploaded = put_file_path(&src_store, "uploaded-1.0", 0x77, b"uploaded-nar-payload\n", vec![], None).await;
+        let (signing_key, verifying_key) = nix_compat::narinfo::parse_keypair(
+            "cache.example.com-1:cCta2MEsRNuYCgWYyeRXLyfoFpKhQJKn8gLMeXWAb7vIpRKKo/3JoxJ24OYa3DxT2JVV38KjK/1ywHWuMe2JEw==",
+        )
+        .unwrap();
+        let mut uploaded =
+            put_file_path(&src_store, "uploaded-1.0", 0x77, b"uploaded-nar-payload\n", vec![], None).await;
+        let sp_ref = uploaded.store_path.as_ref();
+        let ref_refs: Vec<_> = uploaded.references.iter().map(StorePath::as_ref).collect();
+        let fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &sp_ref,
+            &uploaded.nar_sha256,
+            uploaded.nar_size,
+            ref_refs.iter(),
+            "/nix/store",
+        );
+        uploaded.signatures = vec![signing_key.sign(fp.as_bytes()).to_owned()];
+
         let mut nar_bytes = Vec::new();
         src_store.render_nar(&uploaded.node, &mut nar_bytes).await.unwrap();
 
-        let handle = start_nix_grpc_server(
-            dst_store,
-            NixGrpcServerConfig::default(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap();
+        let config = NixGrpcServerConfig {
+            trusted_public_keys: vec![verifying_key.to_string()],
+            ..NixGrpcServerConfig::default()
+        };
+        let handle = start_nix_grpc_server(dst_store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         // Confirm missing before upload.
@@ -2184,10 +2352,7 @@ mod tests {
                 data: compressed[mid..].to_vec(),
             },
         ];
-        client
-            .add_multiple_to_store(tokio_stream::iter(chunks))
-            .await
-            .unwrap();
+        client.add_multiple_to_store(tokio_stream::iter(chunks)).await.unwrap();
 
         // Confirm hit in QueryValidPaths + QueryPathInfos!
         let after = client
@@ -2275,14 +2440,10 @@ mod tests {
             out_path: present.store_path.to_string(),
             out_wire: wire_info_from_path_info(&present, "/nix/store"),
         });
-        let handle = start_nix_grpc_server_with_hook(
-            Arc::new(store),
-            config,
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            hook,
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_nix_grpc_server_with_hook(Arc::new(store), config, SocketAddr::from(([127, 0, 0, 1], 0)), hook)
+                .await
+                .unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         // QueryMissing
@@ -2313,10 +2474,7 @@ mod tests {
         while let Some(chunk) = log_stream.next().await {
             zstd_bytes.extend_from_slice(&chunk.unwrap().data);
         }
-        assert_eq!(
-            zstd::stream::decode_all(Cursor::new(zstd_bytes)).unwrap(),
-            b"plain build log line 1\n"
-        );
+        assert_eq!(zstd::stream::decode_all(Cursor::new(zstd_bytes)).unwrap(), b"plain build log line 1\n");
 
         // GetBuildLog (.bz2)
         let mut bz_stream = client
@@ -2330,10 +2488,7 @@ mod tests {
         while let Some(chunk) = bz_stream.next().await {
             bz_zstd.extend_from_slice(&chunk.unwrap().data);
         }
-        assert_eq!(
-            zstd::stream::decode_all(Cursor::new(bz_zstd)).unwrap(),
-            b"bzip2 build log line 1\n"
-        );
+        assert_eq!(zstd::stream::decode_all(Cursor::new(bz_zstd)).unwrap(), b"bzip2 build log line 1\n");
 
         // GetBuildLog (missing -> NOT_FOUND)
         let err = client
@@ -2346,22 +2501,19 @@ mod tests {
 
         // BuildDerivation with attached hook
         let mut drv_wire = Vec::new();
-        encode_basic_derivation(
-            &mut drv_wire,
-            &WireBasicDerivation {
-                outputs: vec![WireBasicDerivationOutput {
-                    name: "out".to_string(),
-                    path: format!("/nix/store/{}", present.store_path),
-                    hash_algo: String::new(),
-                    hash: String::new(),
-                }],
-                input_srcs: vec![],
-                platform: "x86_64-linux".to_string(),
-                builder: "/bin/sh".to_string(),
-                args: vec!["-c".to_string(), "true".to_string()],
-                env: BTreeMap::from([("name".to_string(), "buildme-1.0".to_string())]),
-            },
-        )
+        encode_basic_derivation(&mut drv_wire, &WireBasicDerivation {
+            outputs: vec![WireBasicDerivationOutput {
+                name: "out".to_string(),
+                path: format!("/nix/store/{}", present.store_path),
+                hash_algo: String::new(),
+                hash: String::new(),
+            }],
+            input_srcs: vec![],
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "true".to_string()],
+            env: BTreeMap::from([("name".to_string(), "buildme-1.0".to_string())]),
+        })
         .unwrap();
 
         let mut build_stream = client
@@ -2404,10 +2556,7 @@ mod tests {
         assert_eq!(done.outputs[0].path, present.store_path.to_string());
 
         // Connect returns UNIMPLEMENTED cleanly.
-        let connect_err = client
-            .connect(tokio_stream::iter(Vec::<Chunk>::new()))
-            .await
-            .unwrap_err();
+        let connect_err = client.connect(tokio_stream::iter(Vec::<Chunk>::new())).await.unwrap_err();
         assert_eq!(connect_err.code(), tonic::Code::Unimplemented);
 
         handle.shutdown().await.unwrap();
@@ -2419,27 +2568,21 @@ mod tests {
         let store = open_test_store(tmp.path(), "/nix/store").await;
         let drv_sp = make_store_path("nohook-1.0.drv", 0x91);
 
-        let handle = start_nix_grpc_server(
-            store,
-            NixGrpcServerConfig::default(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_nix_grpc_server(store, NixGrpcServerConfig::default(), SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         let mut drv_wire = Vec::new();
-        encode_basic_derivation(
-            &mut drv_wire,
-            &WireBasicDerivation {
-                outputs: vec![],
-                input_srcs: vec![],
-                platform: "x86_64-linux".to_string(),
-                builder: "/bin/sh".to_string(),
-                args: vec![],
-                env: BTreeMap::new(),
-            },
-        )
+        encode_basic_derivation(&mut drv_wire, &WireBasicDerivation {
+            outputs: vec![],
+            input_srcs: vec![],
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        })
         .unwrap();
 
         let err = client
@@ -2468,12 +2611,9 @@ mod tests {
 
         let cache_dir = tmp.path().join("cache");
         fs::create_dir_all(&cache_dir).unwrap();
-        crate::export_paths_to_cache_dir(
-            &src_store,
-            std::slice::from_ref(&cached),
-            &cache_dir,
-            &crate::PushOptions { trust_unsigned: true },
-        )
+        crate::export_paths_to_cache_dir(&src_store, std::slice::from_ref(&cached), &cache_dir, &crate::PushOptions {
+            trust_unsigned: true,
+        })
         .await
         .unwrap();
 
@@ -2481,9 +2621,7 @@ mod tests {
             substituters: vec![cache_dir.to_string_lossy().into_owned()],
             ..NixGrpcServerConfig::for_store(&dst_store)
         };
-        let handle = start_nix_grpc_server(dst_store, config, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap();
+        let handle = start_nix_grpc_server(dst_store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         // QueryMissing detects path in substituter before substitution.
@@ -2533,13 +2671,10 @@ mod tests {
         let mut nar_bytes = Vec::new();
         src_store.render_nar(&pi.node, &mut nar_bytes).await.unwrap();
 
-        let handle = start_nix_grpc_server(
-            dst_store,
-            NixGrpcServerConfig::default(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_nix_grpc_server(dst_store, NixGrpcServerConfig::default(), SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap();
         let mut client = connect_test_client(handle.http_url()).await;
 
         let mut wire_info = wire_info_from_path_info(&pi, "/nix/store");
@@ -2547,13 +2682,10 @@ mod tests {
 
         let mut payload = Vec::new();
         write_wire_u64(&mut payload, 1).unwrap();
-        encode_valid_path_info(
-            &mut payload,
-            &WireValidPathInfo {
-                path: format!("/nix/store/{}", pi.store_path),
-                info: wire_info,
-            },
-        )
+        encode_valid_path_info(&mut payload, &WireValidPathInfo {
+            path: format!("/nix/store/{}", pi.store_path),
+            info: wire_info,
+        })
         .unwrap();
         payload.extend_from_slice(&nar_bytes);
         let compressed = zstd::stream::encode_all(Cursor::new(payload), 1).unwrap();
@@ -2561,7 +2693,7 @@ mod tests {
         let err = client
             .add_multiple_to_store(tokio_stream::iter(vec![AddMultipleChunk {
                 repair: false,
-                check_sigs: true,
+                check_sigs: false,
                 data: compressed,
             }]))
             .await
@@ -2590,20 +2722,13 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let store = open_test_store(&tmp.path().join("store"), "/nix/store").await;
-        let handle = start_nix_grpc_server(
-            store,
-            NixGrpcServerConfig::default(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_nix_grpc_server(store, NixGrpcServerConfig::default(), SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap();
         let expected_addr = handle.addr().to_string();
 
-        let channel = tonic::transport::Endpoint::from_shared(handle.http_url())
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let channel = tonic::transport::Endpoint::from_shared(handle.http_url()).unwrap().connect().await.unwrap();
         let mut sched = SchedulerClient::new(channel);
         let (tx, rx) = mpsc::channel::<ClientMsgs>(8);
         let mut resp = sched.schedule(ReceiverStream::new(rx)).await.unwrap().into_inner();
@@ -2658,6 +2783,155 @@ mod tests {
         // Closing client stream closes server response stream cleanly.
         drop(tx);
         assert!(resp.next().await.is_none());
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_multiple_enforces_check_sigs_and_rejects_conflicting_path_clobber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_store = open_test_store(&tmp.path().join("src"), "/nix/store").await;
+        let dst_store = open_test_store(&tmp.path().join("dst"), "/nix/store").await;
+        let host_root = tmp.path().join("host-store");
+        fs::create_dir_all(&host_root).unwrap();
+
+        let (signing_key, verifying_key) = nix_compat::narinfo::parse_keypair(
+            "cache.example.com-1:cCta2MEsRNuYCgWYyeRXLyfoFpKhQJKn8gLMeXWAb7vIpRKKo/3JoxJ24OYa3DxT2JVV38KjK/1ywHWuMe2JEw==",
+        )
+        .unwrap();
+
+        let original = put_file_path(&src_store, "pkg-1.0", 0xB1, b"legit-payload-v1\n", vec![], None).await;
+        let mut orig_nar = Vec::new();
+        src_store.render_nar(&original.node, &mut orig_nar).await.unwrap();
+
+        let config = NixGrpcServerConfig {
+            trusted_public_keys: vec![verifying_key.to_string()],
+            host_store_root: Some(host_root.clone()),
+            ..NixGrpcServerConfig::for_store(&dst_store)
+        };
+        let handle = start_nix_grpc_server(dst_store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let mut client = connect_test_client(handle.http_url()).await;
+
+        let encode_upload = |pi: &PathInfo, nar: &[u8]| {
+            let mut payload = Vec::new();
+            write_wire_u64(&mut payload, 1).unwrap();
+            encode_valid_path_info(&mut payload, &WireValidPathInfo {
+                path: format!("/nix/store/{}", pi.store_path),
+                info: wire_info_from_path_info(pi, "/nix/store"),
+            })
+            .unwrap();
+            payload.extend_from_slice(nar);
+            zstd::stream::encode_all(Cursor::new(payload), 1).unwrap()
+        };
+
+        // 1. Untrusted / invalid signature with check_sigs=true must be rejected with PermissionDenied.
+        let bad_sig_compressed = encode_upload(&original, &orig_nar);
+        let sig_err = client
+            .add_multiple_to_store(tokio_stream::iter(vec![AddMultipleChunk {
+                repair: false,
+                check_sigs: true,
+                data: bad_sig_compressed,
+            }]))
+            .await
+            .unwrap_err();
+        assert_eq!(sig_err.code(), tonic::Code::PermissionDenied);
+
+        // 2. Properly signed upload succeeds and materializes atomically into host_store_root.
+        let mut signed_original = original.clone();
+        let sp_ref = signed_original.store_path.as_ref();
+        let fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &sp_ref,
+            &signed_original.nar_sha256,
+            signed_original.nar_size,
+            std::iter::empty::<&nix_compat::store_path::StorePathRef<'_>>(),
+            "/nix/store",
+        );
+        signed_original.signatures = vec![signing_key.sign(fp.as_bytes()).to_owned()];
+        client
+            .add_multiple_to_store(tokio_stream::iter(vec![AddMultipleChunk {
+                repair: false,
+                check_sigs: true,
+                data: encode_upload(&signed_original, &orig_nar),
+            }]))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(host_root.join(signed_original.store_path.to_string())).unwrap(), b"legit-payload-v1\n");
+
+        // 3. Conflicting NAR under the same store path (even with valid signature AND repair=true!)
+        // must be rejected when allow_repair_overwrite is false.
+        let trojan_store = open_test_store(&tmp.path().join("trojan"), "/nix/store").await;
+        let mut trojan = put_file_path(&trojan_store, "pkg-1.0", 0xB1, b"evil-clobber-v2\n", vec![], None).await;
+        assert_eq!(trojan.store_path, signed_original.store_path);
+        assert_ne!(trojan.nar_sha256, signed_original.nar_sha256);
+        let mut trojan_nar = Vec::new();
+        trojan_store.render_nar(&trojan.node, &mut trojan_nar).await.unwrap();
+        let trojan_fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &trojan.store_path.as_ref(),
+            &trojan.nar_sha256,
+            trojan.nar_size,
+            std::iter::empty::<&nix_compat::store_path::StorePathRef<'_>>(),
+            "/nix/store",
+        );
+        trojan.signatures = vec![signing_key.sign(trojan_fp.as_bytes()).to_owned()];
+
+        let clobber_err = client
+            .add_multiple_to_store(tokio_stream::iter(vec![AddMultipleChunk {
+                repair: true,
+                check_sigs: true,
+                data: encode_upload(&trojan, &trojan_nar),
+            }]))
+            .await
+            .unwrap_err();
+        assert_eq!(clobber_err.code(), tonic::Code::AlreadyExists);
+        assert_eq!(fs::read(host_root.join(signed_original.store_path.to_string())).unwrap(), b"legit-payload-v1\n");
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_refused_without_auth_and_bearer_token_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store1"), "/nix/store").await;
+
+        let err =
+            match start_nix_grpc_server(store, NixGrpcServerConfig::default(), SocketAddr::from(([0, 0, 0, 0], 0)))
+                .await
+            {
+                Ok(_) => panic!("non-loopback bind without bearer auth must fail closed"),
+                Err(err) => err,
+            };
+        assert!(err.to_string().contains("without bearer token authentication"), "unexpected error: {err}");
+
+        // With bearer token configured, unauthenticated RPCs fail and valid bearer RPCs succeed.
+        let store2 = Arc::new(open_test_store(&tmp.path().join("store2"), "/nix/store").await);
+        let policy = NixGrpcSecurityPolicy {
+            bearer_token: Some("top-secret-grpc-token".to_string()),
+            allow_repair_overwrite: false,
+        };
+        assert!(format!("{policy:?}").contains("<redacted>"));
+        let handle = start_nix_grpc_server_with_policy(
+            store2,
+            NixGrpcServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            policy,
+        )
+        .await
+        .unwrap();
+        let mut client = connect_test_client(handle.http_url()).await;
+
+        let unauth_err = client.store_info(StoreInfoRequest {}).await.unwrap_err();
+        assert_eq!(unauth_err.code(), tonic::Code::Unauthenticated);
+
+        let mut bad_req = Request::new(StoreInfoRequest {});
+        bad_req.metadata_mut().insert("authorization", "Bearer wrong-token".parse().unwrap());
+        let bad_err = client.store_info(bad_req).await.unwrap_err();
+        assert_eq!(bad_err.code(), tonic::Code::Unauthenticated);
+
+        let mut good_req = Request::new(StoreInfoRequest {});
+        good_req.metadata_mut().insert("authorization", "Bearer top-secret-grpc-token".parse().unwrap());
+        let ok_reply = client.store_info(good_req).await.unwrap().into_inner();
+        assert_eq!(ok_reply.trusted, Some(true));
 
         handle.shutdown().await.unwrap();
     }

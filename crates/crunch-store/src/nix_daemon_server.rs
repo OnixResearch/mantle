@@ -16,11 +16,14 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::io::Cursor;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use futures::StreamExt;
 use nix_compat::derivation::Derivation;
@@ -44,6 +47,7 @@ use tokio::io::BufReader;
 use tokio::io::BufWriter;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tonic::Request;
 use tonic::Status;
@@ -115,6 +119,54 @@ const MAX_FRAMED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ADD_MULTIPLE_ENTRIES: u64 = 65_536;
 const NIX_HASH_PART_LEN: usize = 32;
 const PLACEHOLDER_DRV_HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const DEFAULT_DAEMON_SOCKET_MODE: u32 = 0o600;
+const MAX_DAEMON_CONCURRENT_CONNECTIONS: usize = 128;
+const DEFAULT_DAEMON_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Socket-level security policy for [`start_nix_daemon_server_with_policy`].
+#[derive(Clone, Debug)]
+pub struct NixDaemonSecurityPolicy {
+    /// File permissions applied to the bound Unix socket (default: `0o600`).
+    pub socket_mode: u32,
+    /// Optional explicit UID allowlist verified via `SO_PEERCRED` (default: owner UID + root `0`).
+    pub allowed_uids: Option<Vec<u32>>,
+    /// Maximum concurrent client connections permitted (default: 128).
+    pub max_connections: usize,
+    /// Maximum time allowed for client protocol handshake (default: 15s).
+    pub handshake_timeout: Duration,
+}
+
+impl Default for NixDaemonSecurityPolicy {
+    fn default() -> Self {
+        Self {
+            socket_mode: DEFAULT_DAEMON_SOCKET_MODE,
+            allowed_uids: None,
+            max_connections: MAX_DAEMON_CONCURRENT_CONNECTIONS,
+            handshake_timeout: DEFAULT_DAEMON_HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
+fn resolve_daemon_allowed_uids(configured: Option<&[u32]>) -> BTreeSet<u32> {
+    if let Some(uids) = configured {
+        return uids.iter().copied().collect();
+    }
+    let mut allowed = BTreeSet::new();
+    allowed.insert(0);
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and returns the caller's effective UID.
+        allowed.insert(unsafe { libc::geteuid() });
+    }
+    allowed
+}
+
+fn daemon_peer_uid_allowed(stream: &UnixStream, allowed_uids: &BTreeSet<u32>) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => allowed_uids.contains(&cred.uid()),
+        Err(_) => false,
+    }
+}
 
 const fn proto_minor(version: u64) -> u64 {
     version & 0xff
@@ -235,10 +287,7 @@ fn remove_socket_file(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(StoreError::Store(format!(
-            "removing nix daemon socket '{}': {err}",
-            path.display()
-        ))),
+        Err(err) => Err(StoreError::Store(format!("removing nix daemon socket '{}': {err}", path.display()))),
     }
 }
 
@@ -263,10 +312,7 @@ fn prepare_socket_path(path: &Path) -> Result<(), StoreError> {
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(StoreError::Store(format!(
-            "inspecting nix daemon socket path '{}': {err}",
-            path.display()
-        ))),
+        Err(err) => Err(StoreError::Store(format!("inspecting nix daemon socket path '{}': {err}", path.display()))),
     }
 }
 
@@ -280,12 +326,25 @@ pub async fn start_nix_daemon_server(
     start_nix_daemon_server_with_arc(Arc::new(store), config, build_hook).await
 }
 
-/// Bind `config.socket_path` and serve the Nix worker protocol backed by a shared `Arc<StoreHandle>`
-/// (so the server and its [`BuildDerivationHook`] can share one opened store handle).
+/// Bind `config.socket_path` and serve the Nix worker protocol backed by a shared
+/// `Arc<StoreHandle>` (so the server and its [`BuildDerivationHook`] can share one opened store
+/// handle).
 pub async fn start_nix_daemon_server_with_arc(
     store: Arc<StoreHandle>,
     config: NixDaemonServerConfig,
     build_hook: Option<Arc<dyn BuildDerivationHook>>,
+) -> Result<NixDaemonServerHandle, StoreError> {
+    start_nix_daemon_server_with_policy(store, config, build_hook, NixDaemonSecurityPolicy::default()).await
+}
+
+/// Bind `config.socket_path` and serve the Nix worker protocol with explicit
+/// [`NixDaemonSecurityPolicy`] (socket mode, `SO_PEERCRED` UID allowlist, bounded connections,
+/// and handshake timeout).
+pub async fn start_nix_daemon_server_with_policy(
+    store: Arc<StoreHandle>,
+    config: NixDaemonServerConfig,
+    build_hook: Option<Arc<dyn BuildDerivationHook>>,
+    security: NixDaemonSecurityPolicy,
 ) -> Result<NixDaemonServerHandle, StoreError> {
     if config.store_dir.is_empty() || !config.store_dir.starts_with('/') {
         return Err(StoreError::Store(format!(
@@ -301,11 +360,23 @@ pub async fn start_nix_daemon_server_with_arc(
     }
     prepare_socket_path(&config.socket_path)?;
     let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
-        StoreError::Store(format!(
-            "binding nix daemon socket '{}': {err}",
-            config.socket_path.display()
-        ))
+        StoreError::Store(format!("binding nix daemon socket '{}': {err}", config.socket_path.display()))
     })?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(security.socket_mode)).map_err(
+            |err| {
+                StoreError::Store(format!(
+                    "setting permissions {:o} on nix daemon socket '{}': {err}",
+                    security.socket_mode,
+                    config.socket_path.display()
+                ))
+            },
+        )?;
+    }
+
+    let allowed_uids = Arc::new(resolve_daemon_allowed_uids(security.allowed_uids.as_deref()));
+    let conn_semaphore = Arc::new(Semaphore::new(security.max_connections.max(1)));
 
     let mut service = NixRemoteService::new(Arc::clone(&store), config.grpc_config());
     if let Some(hook) = &build_hook {
@@ -319,6 +390,7 @@ pub async fn start_nix_daemon_server_with_arc(
         build_hook,
         http: reqwest::Client::new(),
         next_assign_id: AtomicU64::new(1),
+        handshake_timeout: security.handshake_timeout,
     });
 
     let task = tokio::spawn(async move {
@@ -327,8 +399,19 @@ pub async fn start_nix_daemon_server_with_arc(
             while connections.try_join_next().is_some() {}
             match listener.accept().await {
                 Ok((stream, _addr)) => {
+                    if !daemon_peer_uid_allowed(&stream, &allowed_uids) {
+                        tracing::warn!("nix_daemon_server: rejected unauthorized SO_PEERCRED UID");
+                        drop(stream);
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                        tracing::warn!("nix_daemon_server: max concurrent connection cap reached; rejecting client");
+                        drop(stream);
+                        continue;
+                    };
                     let ctx = Arc::clone(&ctx);
                     connections.spawn(async move {
+                        let _permit = permit;
                         if let Err(err) = ctx.serve_connection(stream).await {
                             tracing::debug!("nix_daemon_server: connection closed with error: {err}");
                         }
@@ -595,6 +678,7 @@ struct DaemonContext {
     build_hook: Option<Arc<dyn BuildDerivationHook>>,
     http: reqwest::Client,
     next_assign_id: AtomicU64,
+    handshake_timeout: Duration,
 }
 
 /// Per-connection negotiated state.
@@ -627,9 +711,7 @@ impl DaemonContext {
         let base = match trimmed.strip_prefix(store_dir).and_then(|rest| rest.strip_prefix('/')) {
             Some(rest) => rest,
             None if trimmed.starts_with('/') => {
-                return Err(DaemonError::Op(format!(
-                    "path '{trimmed}' is not in the Nix store '{store_dir}'"
-                )));
+                return Err(DaemonError::Op(format!("path '{trimmed}' is not in the Nix store '{store_dir}'")));
             }
             None => trimmed,
         };
@@ -644,7 +726,9 @@ impl DaemonContext {
         let (read_half, write_half) = stream.into_split();
         let mut r = BufReader::new(read_half);
         let mut w = BufWriter::new(write_half);
-        let version = self.handshake(&mut r, &mut w).await?;
+        let version = tokio::time::timeout(self.handshake_timeout, self.handshake(&mut r, &mut w))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "nix daemon handshake timed out"))??;
         let mut state = ConnState {
             version,
             max_silent_time: 0,
@@ -739,9 +823,7 @@ impl DaemonContext {
             opcode::ENSURE_PATH => {
                 let path = read_string(r).await?;
                 if self.query_valid(vec![path.clone()], true).await?.is_empty() {
-                    return Err(DaemonError::Op(format!(
-                        "path '{path}' is not valid and could not be substituted"
-                    )));
+                    return Err(DaemonError::Op(format!("path '{path}' is not valid and could not be substituted")));
                 }
                 put_u64(&mut out, STDERR_LAST);
                 put_u64(&mut out, 1);
@@ -859,11 +941,8 @@ impl DaemonContext {
             }
             opcode::QUERY_MISSING => {
                 let targets = read_strings(r).await?;
-                let reply = self
-                    .service
-                    .query_missing(Request::new(QueryMissingRequest { targets }))
-                    .await?
-                    .into_inner();
+                let reply =
+                    self.service.query_missing(Request::new(QueryMissingRequest { targets })).await?.into_inner();
                 put_u64(&mut out, STDERR_LAST);
                 put_strs(&mut out, &reply.will_build);
                 put_strs(&mut out, &reply.will_substitute);
@@ -895,9 +974,7 @@ impl DaemonContext {
                 return Ok(());
             }
             other => {
-                return Err(DaemonError::Fatal(format!(
-                    "invalid or unsupported worker operation {other}"
-                )));
+                return Err(DaemonError::Fatal(format!("invalid or unsupported worker operation {other}")));
             }
         }
         w.write_all(&out).await?;
@@ -1007,9 +1084,7 @@ impl DaemonContext {
                 }
             } else {
                 let dir = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-                tokio::fs::read_to_string(Path::new(dir).join(format!("{hash_b32}.narinfo")))
-                    .await
-                    .ok()
+                tokio::fs::read_to_string(Path::new(dir).join(format!("{hash_b32}.narinfo"))).await.ok()
             };
             let Some(text) = text else { continue };
             let Ok(parsed) = NarInfo::parse_with_store_dir(&text, store_dir) else {
@@ -1073,9 +1148,7 @@ impl DaemonContext {
             return Err(DaemonError::Op(format!("derivation path '{drv_path}' must end with '.drv'")));
         }
         let Some(hook) = &self.build_hook else {
-            return Err(DaemonError::Op(
-                "no BuildDerivationHook attached to Mantle nix daemon server".to_string(),
-            ));
+            return Err(DaemonError::Op("no BuildDerivationHook attached to Mantle nix daemon server".to_string()));
         };
         let mut drv_wire_bytes = Vec::new();
         encode_basic_derivation(&mut drv_wire_bytes, &drv)?;
@@ -1121,9 +1194,7 @@ impl DaemonContext {
             .map_err(|err| DaemonError::Op(format!("pathinfo lookup failed for {drv_sp}: {err}")))?
         {
             let Node::File { digest, .. } = &pi.node else {
-                return Err(DaemonError::Op(format!(
-                    "derivation store path '{drv_sp}' is not a regular file"
-                )));
+                return Err(DaemonError::Op(format!("derivation store path '{drv_sp}' is not a regular file")));
             };
             let Some(mut reader) = self
                 .store
@@ -1132,9 +1203,7 @@ impl DaemonContext {
                 .await
                 .map_err(|err| DaemonError::Op(format!("reading derivation blob for {drv_sp}: {err}")))?
             else {
-                return Err(DaemonError::Op(format!(
-                    "derivation blob missing for '{drv_sp}'"
-                )));
+                return Err(DaemonError::Op(format!("derivation blob missing for '{drv_sp}'")));
             };
             let mut buf = Vec::new();
             reader
@@ -1223,25 +1292,17 @@ impl DaemonContext {
             return Ok(existing.clone());
         }
         if !drv_sp.name().ends_with(".drv") {
-            return Err(DaemonError::Op(format!(
-                "derivation path '{drv_sp}' must end with '.drv'"
-            )));
+            return Err(DaemonError::Op(format!("derivation path '{drv_sp}' must end with '.drv'")));
         }
         let Some(hook) = &self.build_hook else {
-            return Err(DaemonError::Op(
-                "no BuildDerivationHook attached to Mantle nix daemon server".to_string(),
-            ));
+            return Err(DaemonError::Op("no BuildDerivationHook attached to Mantle nix daemon server".to_string()));
         };
 
         let drv = self.load_derivation(drv_sp).await?;
         let store_dir = self.store_dir().to_string();
 
         // Recursively build input_derivations first and collect their output paths into input_srcs.
-        let mut input_srcs: BTreeSet<String> = drv
-            .input_sources
-            .iter()
-            .map(|sp| format!("{store_dir}/{sp}"))
-            .collect();
+        let mut input_srcs: BTreeSet<String> = drv.input_sources.iter().map(|sp| format!("{store_dir}/{sp}")).collect();
 
         for (dep_sp, dep_out_names) in &drv.input_derivations {
             let dep_res = Box::pin(self.build_drv_closure(state, dep_sp, build_mode, built_drvs, w)).await?;
@@ -1274,14 +1335,12 @@ impl DaemonContext {
             .iter()
             .map(|(name, out)| {
                 let (hash_algo, hash) = match &out.ca_hash {
-                    Some(CAHash::Flat(h)) => (
-                        h.algo().to_string(),
-                        data_encoding::HEXLOWER.encode(h.digest_as_bytes()),
-                    ),
-                    Some(CAHash::Nar(h)) => (
-                        format!("r:{}", h.algo()),
-                        data_encoding::HEXLOWER.encode(h.digest_as_bytes()),
-                    ),
+                    Some(CAHash::Flat(h)) => {
+                        (h.algo().to_string(), data_encoding::HEXLOWER.encode(h.digest_as_bytes()))
+                    }
+                    Some(CAHash::Nar(h)) => {
+                        (format!("r:{}", h.algo()), data_encoding::HEXLOWER.encode(h.digest_as_bytes()))
+                    }
                     _ => (String::new(), String::new()),
                 };
                 WireBasicDerivationOutput {
@@ -1413,9 +1472,10 @@ impl DaemonContext {
         let ca = if vpi.info.ca.is_empty() {
             None
         } else {
-            Some(CAHash::from_nix_hex_str(&vpi.info.ca).ok_or_else(|| {
-                DaemonError::Op(format!("invalid CA field '{}' for {store_path}", vpi.info.ca))
-            })?)
+            Some(
+                CAHash::from_nix_hex_str(&vpi.info.ca)
+                    .ok_or_else(|| DaemonError::Op(format!("invalid CA field '{}' for {store_path}", vpi.info.ca)))?,
+            )
         };
 
         let mut reader = Cursor::new(nar);
@@ -1441,9 +1501,10 @@ impl DaemonContext {
                 .and_then(|rest| rest.strip_prefix('/'))
                 .unwrap_or(&vpi.info.deriver);
             let normalized = base.strip_suffix(".drv").unwrap_or(base);
-            Some(StorePath::from_bytes(normalized.as_bytes()).map_err(|err| {
-                DaemonError::Op(format!("invalid deriver '{}': {err}", vpi.info.deriver))
-            })?)
+            Some(
+                StorePath::from_bytes(normalized.as_bytes())
+                    .map_err(|err| DaemonError::Op(format!("invalid deriver '{}': {err}", vpi.info.deriver)))?,
+            )
         };
         let mut signatures = Vec::with_capacity(vpi.info.sigs.len());
         for raw in &vpi.info.sigs {
@@ -1514,14 +1575,13 @@ fn remove_path_any(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use nix_compat::narinfo::SigningKey;
     use snix_castore::B3Digest;
     use snix_castore::Node;
     use tokio::net::unix::OwnedReadHalf;
     use tokio::net::unix::OwnedWriteHalf;
 
+    use super::*;
     use crate::StoreBackend;
     use crate::StoreConfig;
     use crate::StoreFallbackMode;
@@ -1607,11 +1667,7 @@ mod tests {
 
     fn wire_info(pi: &PathInfo) -> WireUnkeyedValidPathInfo {
         WireUnkeyedValidPathInfo {
-            deriver: pi
-                .deriver
-                .as_ref()
-                .map(|d| format!("/nix/store/{d}.drv"))
-                .unwrap_or_default(),
+            deriver: pi.deriver.as_ref().map(|d| format!("/nix/store/{d}.drv")).unwrap_or_default(),
             nar_hash_hex: data_encoding::HEXLOWER.encode(&pi.nar_sha256),
             references: pi.references.iter().map(|r| format!("/nix/store/{r}")).collect(),
             registration_time: 0,
@@ -1834,9 +1890,7 @@ mod tests {
         client.op_with_path(opcode::QUERY_PATH_FROM_HASH_PART, &missing_hash).await.unwrap();
         assert_eq!(client.string().await, "");
 
-        let valid = client
-            .query_valid_paths(&[full(&b.store_path), full(&missing), full(&a.store_path)], false)
-            .await;
+        let valid = client.query_valid_paths(&[full(&b.store_path), full(&missing), full(&a.store_path)], false).await;
         assert_eq!(valid, vec![full(&b.store_path), full(&a.store_path)]);
 
         handle.shutdown().await.unwrap();
@@ -1916,13 +1970,10 @@ mod tests {
         let mut payload = Vec::new();
         put_u64(&mut payload, 2);
         for pi in [&dep, &app] {
-            encode_valid_path_info(
-                &mut payload,
-                &WireValidPathInfo {
-                    path: full(&pi.store_path),
-                    info: wire_info(pi),
-                },
-            )
+            encode_valid_path_info(&mut payload, &WireValidPathInfo {
+                path: full(&pi.store_path),
+                info: wire_info(pi),
+            })
             .unwrap();
             payload.extend_from_slice(&render(&src, pi).await);
         }
@@ -1937,9 +1988,7 @@ mod tests {
         client.send(&out).await;
         assert_eq!(client.stderr().await, Ok(vec![]));
 
-        let valid = client
-            .query_valid_paths(&[full(&dep.store_path), full(&app.store_path)], false)
-            .await;
+        let valid = client.query_valid_paths(&[full(&dep.store_path), full(&app.store_path)], false).await;
         assert_eq!(valid, vec![full(&dep.store_path), full(&app.store_path)]);
 
         client.op_with_path(opcode::QUERY_PATH_INFO, &full(&app.store_path)).await.unwrap();
@@ -1983,22 +2032,19 @@ mod tests {
     fn put_test_drv(out: &mut Vec<u8>, drv_path: &str, out_path: &str) {
         put_u64(out, opcode::BUILD_DERIVATION);
         put_str(out, drv_path);
-        encode_basic_derivation(
-            out,
-            &WireBasicDerivation {
-                outputs: vec![WireBasicDerivationOutput {
-                    name: "out".to_string(),
-                    path: out_path.to_string(),
-                    hash_algo: String::new(),
-                    hash: String::new(),
-                }],
-                input_srcs: vec![],
-                platform: "x86_64-linux".to_string(),
-                builder: "/bin/sh".to_string(),
-                args: vec!["-c".to_string(), "echo hi > $out".to_string()],
-                env: BTreeMap::from([("out".to_string(), out_path.to_string())]),
-            },
-        )
+        encode_basic_derivation(out, &WireBasicDerivation {
+            outputs: vec![WireBasicDerivationOutput {
+                name: "out".to_string(),
+                path: out_path.to_string(),
+                hash_algo: String::new(),
+                hash: String::new(),
+            }],
+            input_srcs: vec![],
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo hi > $out".to_string()],
+            env: BTreeMap::from([("out".to_string(), out_path.to_string())]),
+        })
         .unwrap();
         put_u64(out, 0); // bmNormal
     }
@@ -2019,7 +2065,10 @@ mod tests {
         put_test_drv(&mut out, &drv, &out_path);
         client.send(&out).await;
         let logs = client.stderr().await.unwrap();
-        assert_eq!(logs, vec!["Running phase: buildPhase\n".to_string(), "hello from stub\n".to_string()]);
+        assert_eq!(logs, vec![
+            "Running phase: buildPhase\n".to_string(),
+            "hello from stub\n".to_string()
+        ]);
 
         // BuildResult @ 1.37
         assert_eq!(client.u64().await, 0); // status Built
@@ -2048,11 +2097,7 @@ mod tests {
         let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
         let mut client = TestClient::connect(handle.socket_path(), V137).await;
         let mut out = Vec::new();
-        put_test_drv(
-            &mut out,
-            &full(&make_store_path("x-1.0.drv", 0x93)),
-            &full(&make_store_path("x-1.0", 0x94)),
-        );
+        put_test_drv(&mut out, &full(&make_store_path("x-1.0.drv", 0x93)), &full(&make_store_path("x-1.0", 0x94)));
         client.send(&out).await;
         let err = client.stderr().await.unwrap_err();
         assert!(err.contains("no BuildDerivationHook"), "{err}");
@@ -2072,9 +2117,7 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             &src,
         );
-        let cache = crate::nix_cache_server::spawn_nix_cache_server(Arc::new(src), cache_config)
-            .await
-            .unwrap();
+        let cache = crate::nix_cache_server::spawn_nix_cache_server(Arc::new(src), cache_config).await.unwrap();
 
         let config = NixDaemonServerConfig {
             substituters: vec![cache.base_url()],
@@ -2211,10 +2254,7 @@ mod tests {
         // Regular files are never clobbered.
         std::fs::write(&socket, b"not a socket").unwrap();
         let store = open_test_store(&tmp.path().join("store2")).await;
-        let err = start_nix_daemon_server(store, daemon_config(tmp.path()), None)
-            .await
-            .err()
-            .unwrap();
+        let err = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.err().unwrap();
         assert!(err.to_string().contains("not a socket"), "{err}");
     }
 
@@ -2230,13 +2270,10 @@ mod tests {
         let root_out_sp = make_store_path("root", 0xa4);
 
         let dep_drv = Derivation {
-            outputs: BTreeMap::from([(
-                "out".to_string(),
-                Output {
-                    path: Some(dep_out_sp.clone()),
-                    ca_hash: None,
-                },
-            )]),
+            outputs: BTreeMap::from([("out".to_string(), Output {
+                path: Some(dep_out_sp.clone()),
+                ca_hash: None,
+            })]),
             system: "x86_64-linux".to_string(),
             builder: "/bin/sh".to_string(),
             arguments: vec!["-c".to_string(), "echo dep > $out".to_string()],
@@ -2244,17 +2281,11 @@ mod tests {
             ..Derivation::default()
         };
         let root_drv = Derivation {
-            outputs: BTreeMap::from([(
-                "out".to_string(),
-                Output {
-                    path: Some(root_out_sp.clone()),
-                    ca_hash: None,
-                },
-            )]),
-            input_derivations: BTreeMap::from([(
-                dep_drv_sp.clone(),
-                BTreeSet::from(["out".to_string()]),
-            )]),
+            outputs: BTreeMap::from([("out".to_string(), Output {
+                path: Some(root_out_sp.clone()),
+                ca_hash: None,
+            })]),
+            input_derivations: BTreeMap::from([(dep_drv_sp.clone(), BTreeSet::from(["out".to_string()]))]),
             system: "x86_64-linux".to_string(),
             builder: "/bin/sh".to_string(),
             arguments: vec!["-c".to_string(), "echo root > $out".to_string()],
@@ -2263,20 +2294,11 @@ mod tests {
         };
 
         let _ = put_file_path(&store, "dep.drv", 0xa1, &dep_drv.to_aterm_bytes(), vec![], None).await;
-        let _ = put_file_path(
-            &store,
-            "root.drv",
-            0xa3,
-            &root_drv.to_aterm_bytes(),
-            vec![dep_drv_sp.clone()],
-            None,
-        )
-        .await;
+        let _ =
+            put_file_path(&store, "root.drv", 0xa3, &root_drv.to_aterm_bytes(), vec![dep_drv_sp.clone()], None).await;
 
         let hook: Arc<dyn BuildDerivationHook> = Arc::new(StubHook);
-        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), Some(hook))
-            .await
-            .unwrap();
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), Some(hook)).await.unwrap();
         let mut client = TestClient::connect(handle.socket_path(), V137).await;
         client.set_options(&[("timeout", "60"), ("max-silent-time", "30")]).await;
 
@@ -2314,5 +2336,59 @@ mod tests {
         assert_eq!(client.string().await, full(&root_out_sp));
 
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nix_daemon_socket_enforces_0600_mode_peercred_uid_and_handshake_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), None).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(handle.socket_path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "nix daemon socket must default to 0o600, got {:o}", mode);
+        }
+        handle.shutdown().await.unwrap();
+
+        // Unauthorized peer UID is immediately disconnected.
+        let store2 = Arc::new(open_test_store(&tmp.path().join("store2")).await);
+        let denied_cfg = NixDaemonServerConfig {
+            socket_path: tmp.path().join("denied-nix-daemon.sock"),
+            ..NixDaemonServerConfig::default()
+        };
+        let my_uid = unsafe { libc::geteuid() };
+        let denied_policy = NixDaemonSecurityPolicy {
+            allowed_uids: Some(vec![my_uid.wrapping_add(10_000)]),
+            handshake_timeout: Duration::from_millis(200),
+            ..NixDaemonSecurityPolicy::default()
+        };
+        let denied_handle = start_nix_daemon_server_with_policy(store2, denied_cfg, None, denied_policy).await.unwrap();
+        let mut s = UnixStream::connect(denied_handle.socket_path()).await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "unauthorized peer UID must receive immediate EOF");
+        denied_handle.shutdown().await.unwrap();
+
+        // Stalled client that never completes handshake is closed after handshake_timeout.
+        let store3 = Arc::new(open_test_store(&tmp.path().join("store3")).await);
+        let timeout_cfg = NixDaemonServerConfig {
+            socket_path: tmp.path().join("timeout-nix-daemon.sock"),
+            ..NixDaemonServerConfig::default()
+        };
+        let timeout_policy = NixDaemonSecurityPolicy {
+            handshake_timeout: Duration::from_millis(100),
+            ..NixDaemonSecurityPolicy::default()
+        };
+        let timeout_handle =
+            start_nix_daemon_server_with_policy(store3, timeout_cfg, None, timeout_policy).await.unwrap();
+        let mut slow = UnixStream::connect(timeout_handle.socket_path()).await.unwrap();
+        let mut buf2 = [0u8; 8];
+        let n2 = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf2))
+            .await
+            .expect("stalled handshake must time out")
+            .unwrap();
+        assert_eq!(n2, 0, "stalled handshake must close connection");
+        timeout_handle.shutdown().await.unwrap();
     }
 }

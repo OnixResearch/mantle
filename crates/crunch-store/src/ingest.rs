@@ -20,10 +20,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use crunch_attestation_core::fleet_seal_gate::FleetCaImplCertInputs;
+use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V1;
+use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V2;
+use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V3;
 use crunch_attestation_core::fleet_seal_gate::NPKG_MAX_FILE_BYTES;
 use crunch_attestation_core::fleet_seal_gate::NpkgV3EnvelopeSummary;
 use crunch_attestation_core::fleet_seal_gate::SEAL_BLAKE3_LEN;
 use crunch_attestation_core::fleet_seal_gate::SealRejectReason;
+use crunch_attestation_core::fleet_seal_gate::UNPKG_MAGIC;
 use crunch_attestation_core::fleet_seal_gate::classify_generation_seal_symlink;
 use crunch_attestation_core::fleet_seal_gate::compute_fleet_ca_impl_cert_v1;
 use crunch_attestation_core::fleet_seal_gate::compute_fleet_tcb_impl_cert_v1;
@@ -444,16 +448,9 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
 
     let ca = CAHash::Nar(NixHash::Sha256(summary.nar_sha256));
     let store_path = derive_nix_fixed_nar_store_path(request.name, &summary.nar_sha256, handle.store_dir())?;
-    let already_present = persist_or_verify_added_path(handle, &PersistAddedPath {
-        store_path: &store_path,
-        node: &node,
-        summary,
-        ca: &ca,
-        signing_key: request.signing_key,
-    })
-    .await?;
-
     let output_dir = Path::new(handle.output_dir_str());
+    // Materialize to disk (when requested or output_dir is writable) BEFORE committing PathInfo
+    // so a materialization failure never leaves an orphan metadata record in pathinfo.redb.
     let exported = maybe_materialize_added_path(
         request.export,
         &MaterializeRequest {
@@ -466,6 +463,15 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
         blob_service,
         directory_service,
     )
+    .await?;
+
+    let already_present = persist_or_verify_added_path(handle, &PersistAddedPath {
+        store_path: &store_path,
+        node: &node,
+        summary,
+        ca: &ca,
+        signing_key: request.signing_key,
+    })
     .await?;
 
     let logical_store_path = store_path.to_absolute_path_with_prefix(handle.store_dir());
@@ -768,8 +774,22 @@ async fn materialize_node_atomically(
         return Err(Error::Export(format!("staging '{}' for export: {error}", dest.display())));
     }
 
+    if let Err(sync_err) = fsync_staged_tree(&staging_path) {
+        let _ = remove_staging_path(&staging_path);
+        return Err(Error::Export(format!("fsyncing staged export '{}': {sync_err}", staging_path.display())));
+    }
+
     match fs::rename(&staging_path, &dest) {
-        Ok(()) => Ok(dest),
+        Ok(()) => {
+            fsync_directory(request.output_dir).map_err(|sync_err| {
+                Error::Export(format!(
+                    "fsyncing parent directory '{}' after renaming '{}': {sync_err}",
+                    request.output_dir.display(),
+                    dest.display()
+                ))
+            })?;
+            Ok(dest)
+        }
         Err(rename_error) => {
             let _ = remove_staging_path(&staging_path);
             if fs::symlink_metadata(&dest).is_ok()
@@ -786,6 +806,29 @@ async fn materialize_node_atomically(
             )))
         }
     }
+}
+
+fn fsync_staged_tree(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.file_type().is_file() {
+        fs::File::open(path)?.sync_all()?;
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            fsync_staged_tree(&entry.path())?;
+        }
+        fs::File::open(path)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn fsync_directory(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 async fn verify_existing_materialization(
@@ -1328,15 +1371,50 @@ fn validate_fleet_seal_ingest_gate(root: &Path, enforce_absolute_symlinks: bool)
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SniffedFleetContainer {
+    Unpkg,
+    Npkg,
+}
+
+fn sniff_fleet_container_magic(path: &Path) -> Result<Option<SniffedFleetContainer>, Error> {
+    let mut file = fs::File::open(path)
+        .map_err(|error| Error::Store(format!("opening '{}' for fleet seal magic sniff: {error}", path.display())))?;
+    let mut header = [0u8; 8];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let n = file.read(&mut header[filled..]).map_err(|error| {
+            Error::Store(format!("reading magic bytes of '{}' for fleet seal gate: {error}", path.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let slice = &header[..filled];
+    if (filled == 8 && slice == UNPKG_MAGIC) || slice.starts_with(b"UNPKG\x01") {
+        return Ok(Some(SniffedFleetContainer::Unpkg));
+    }
+    if (filled == 8 && (slice == NPKG_MAGIC_V1 || slice == NPKG_MAGIC_V2 || slice == NPKG_MAGIC_V3))
+        || slice.starts_with(b"NPKG\x01")
+        || slice.starts_with(b"NPKG\x02")
+        || slice.starts_with(b"NPKG\x03")
+    {
+        return Ok(Some(SniffedFleetContainer::Npkg));
+    }
+    Ok(None)
+}
+
 fn validate_single_file_fleet_seal(path: &Path) -> Result<(), Error> {
-    if has_extension_ci(path, "unpkg") {
+    let sniffed = sniff_fleet_container_magic(path)?;
+    if has_extension_ci(path, "unpkg") || sniffed == Some(SniffedFleetContainer::Unpkg) {
         return Err(Error::Store(format!(
             "fleet seal gate rejected '{}': {}",
             path.display(),
             SealRejectReason::UnpkgContainerForbidden
         )));
     }
-    if has_extension_ci(path, "npkg") {
+    if has_extension_ci(path, "npkg") || sniffed == Some(SniffedFleetContainer::Npkg) {
         let _ = verify_unpinned_npkg_file(path)?;
         return Ok(());
     }
@@ -1401,9 +1479,17 @@ fn scan_fleet_seal_tree(root: &Path) -> Result<FleetSealTreeScan, Error> {
             } else if file_type.is_dir() {
                 stack.push((path, depth.saturating_add(1)));
             } else if file_type.is_file() {
+                let sniffed = sniff_fleet_container_magic(&path)?;
+                if sniffed == Some(SniffedFleetContainer::Unpkg) {
+                    return Err(Error::Store(format!(
+                        "fleet seal gate rejected '{}': {}",
+                        path.display(),
+                        SealRejectReason::UnpkgContainerForbidden
+                    )));
+                }
                 if path.file_name() == Some(OsStr::new(FLEET_TCB_PINS_FILENAME)) {
                     scan.manifests.push(path);
-                } else if has_extension_ci(&path, "npkg") {
+                } else if has_extension_ci(&path, "npkg") || sniffed == Some(SniffedFleetContainer::Npkg) {
                     scan.npkg_files.push(path);
                 }
             }
@@ -2737,5 +2823,105 @@ pub(crate) mod tests {
             .expect_err("symlink escape in Fleet TCB directory must fail closed");
             assert!(sym_err.to_string().contains("symlink"), "unexpected symlink error: {sym_err}");
         }
+    }
+
+    #[tokio::test]
+    async fn renamed_unpkg_and_npkg_containers_rejected_by_magic_sniffing_and_materialize_before_put() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_dir = temp.path().join("store");
+        fs::create_dir_all(&store_dir).expect("mkdir store");
+        let store = open_test_store(temp.path(), "/nix/store", store_dir.clone()).await;
+
+        // 1. Renamed UNPKG container (`payload.bin` with UNPK\x01 or UNPKG\x01 magic) fails closed!
+        for (idx, magic) in [UNPKG_MAGIC.as_slice(), b"UNPKG\x01\x00\x00".as_slice()].iter().enumerate() {
+            let renamed_file = temp.path().join(format!("payload-{idx}.bin"));
+            let mut bytes = vec![0u8; 64];
+            bytes[..magic.len()].copy_from_slice(magic);
+            fs::write(&renamed_file, &bytes).expect("write renamed unpkg");
+            let err = add_path_to_store(&store, &AddPathRequest {
+                source_path: &renamed_file,
+                name: "disguised-unpkg",
+                export: false,
+                assert_static_elf64: false,
+                verify_elf_arch: None,
+                signing_key: None,
+            })
+            .await
+            .expect_err("renamed UNPKG file must fail closed via magic sniffing");
+            assert!(err.to_string().contains("unconditionally forbidden"), "unexpected error: {err}");
+
+            let renamed_dir = temp.path().join(format!("disguised-dir-{idx}"));
+            fs::create_dir_all(&renamed_dir).expect("mkdir dir");
+            fs::write(renamed_dir.join("innocent.dat"), &bytes).expect("write nested unpkg");
+            let dir_err = add_path_to_store(&store, &AddPathRequest {
+                source_path: &renamed_dir,
+                name: "disguised-dir",
+                export: false,
+                assert_static_elf64: false,
+                verify_elf_arch: None,
+                signing_key: None,
+            })
+            .await
+            .expect_err("nested renamed UNPKG file must fail closed via magic sniffing");
+            assert!(dir_err.to_string().contains("unconditionally forbidden"), "unexpected dir error: {dir_err}");
+        }
+
+        // 2. Renamed legacy/corrupt NPKG container (`payload.bin` with NPKG\x01/02/03) fails closed!
+        for (idx, magic) in [NPKG_MAGIC_V1, NPKG_MAGIC_V2, NPKG_MAGIC_V3].iter().enumerate() {
+            let renamed_npkg = temp.path().join(format!("disguised-npkg-{idx}.bin"));
+            let mut bytes = vec![0u8; 64];
+            bytes[..8].copy_from_slice(magic);
+            fs::write(&renamed_npkg, &bytes).expect("write renamed npkg");
+            assert!(
+                add_path_to_store(&store, &AddPathRequest {
+                    source_path: &renamed_npkg,
+                    name: "disguised-npkg",
+                    export: false,
+                    assert_static_elf64: false,
+                    verify_elf_arch: None,
+                    signing_key: None,
+                })
+                .await
+                .is_err(),
+                "renamed NPKG v{} file must fail closed via magic sniffing",
+                idx + 1
+            );
+        }
+
+        // 3. Materialize-before-put: if target output path already contains conflicting bytes,
+        //    add_path_to_store fails AND does NOT commit PathInfo into pathinfo.redb!
+        let src_file = temp.path().join("good-file.txt");
+        fs::write(&src_file, b"expected-good-content").expect("write src");
+        let tmp_blob = Arc::new(MemoryBlobService::default());
+        let tmp_dir = Arc::new(
+            RedbDirectoryService::new_temporary("precalc".to_string(), RedbDirectoryServiceConfig {
+                path: None,
+                cache_size: None,
+                read_only: false,
+            })
+            .unwrap(),
+        );
+        let node = ingest_path::<_, _, _, &[u8]>(tmp_blob.clone(), tmp_dir.clone(), &src_file, None).await.unwrap();
+        let summary = calculate_nar_digests(&node, tmp_blob, tmp_dir).await.unwrap();
+        let expected_sp = derive_nix_fixed_nar_store_path("mat-before-put", &summary.nar_sha256, "/nix/store").unwrap();
+
+        // Pre-populate conflicting content at output_dir/<expected_sp>.
+        fs::write(store_dir.join(expected_sp.to_string()), b"corrupt-preexisting").expect("seed conflict");
+
+        let mat_err = add_path_to_store(&store, &AddPathRequest {
+            source_path: &src_file,
+            name: "mat-before-put",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect_err("conflicting materialized destination must fail");
+        assert!(mat_err.to_string().contains("differs from expected NAR content"), "unexpected err: {mat_err}");
+        assert!(
+            store.pathinfo_service().get(*expected_sp.digest()).await.unwrap().is_none(),
+            "PathInfo must NOT be committed to redb when materialization fails"
+        );
     }
 }

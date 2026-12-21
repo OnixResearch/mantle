@@ -2,35 +2,61 @@
 //! `inotify` DICE file watching, Unix-socket JSON-RPC, and zero-`BUILD`-file
 //! native Cargo workspace `.rmeta`-pipelined builds with early cutoff.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use data_encoding::HEXLOWER;
 use ed25519_dalek::SigningKey;
-use mantle_dice::{CommitReport, DiceEngine, DiceKey};
+use mantle_dice::CommitReport;
+use mantle_dice::DiceEngine;
+use mantle_dice::DiceKey;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, oneshot};
+use serde::Deserialize;
+use serde::Serialize;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::net::UnixListener;
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
 
-use crate::binary_provenance_verify::{
-    MantleProvenanceClaims, SLSA_PROVENANCE_SCHEMA_V1, sign_provenance_claims, stamp_signed_provenance_on_elf,
-};
+use crate::binary_provenance_verify::MantleProvenanceClaims;
+use crate::binary_provenance_verify::SLSA_PROVENANCE_SCHEMA_V2;
+use crate::binary_provenance_verify::compute_elf_load_segments_blake3;
+use crate::binary_provenance_verify::resolve_deterministic_built_at_unix_s;
+use crate::binary_provenance_verify::sign_provenance_claims;
+use crate::binary_provenance_verify::stamp_signed_provenance_on_elf;
 use crate::errors::RunError;
-use crate::graph_query_ide::{
-    BuildTargetGraph, BuildTraceRecorder, CriticalPathReport, TraceSpan, TraceSpanCategory, eval_graph_query,
-};
-use crate::rust_pipelining::{
-    FullPipelinedBuildReport, PipelinedBuildGraph, PipelinedCrateSpec, RmetaEarlyCutoffReport,
-    execute_full_pipelined_rust_build, execute_pipelined_rust_with_early_cutoff, plan_pipelined_rust_graph,
-    refresh_pipelined_binary_sidecar,
-};
-use crate::sandbox_profile_hash::{compute_sandbox_profile_hash, detect_current_sandbox_profile};
+use crate::graph_query_ide::BuildTargetGraph;
+use crate::graph_query_ide::BuildTraceRecorder;
+use crate::graph_query_ide::CriticalPathReport;
+use crate::graph_query_ide::TraceSpan;
+use crate::graph_query_ide::TraceSpanCategory;
+use crate::graph_query_ide::eval_graph_query;
+use crate::rust_pipelining::FullPipelinedBuildReport;
+use crate::rust_pipelining::PipelinedBuildGraph;
+use crate::rust_pipelining::PipelinedCrateSpec;
+use crate::rust_pipelining::RmetaEarlyCutoffReport;
+use crate::rust_pipelining::execute_full_pipelined_rust_build;
+use crate::rust_pipelining::execute_pipelined_rust_with_early_cutoff;
+use crate::rust_pipelining::plan_pipelined_rust_graph;
+use crate::rust_pipelining::refresh_pipelined_binary_sidecar;
+use crate::sandbox_profile_hash::compute_sandbox_profile_hash;
+use crate::sandbox_profile_hash::detect_current_sandbox_profile;
 
 const MANIFEST_NAME: &str = "Cargo.toml";
 const DEFAULT_EDITION: &str = "2015";
@@ -39,6 +65,10 @@ const MANTLED_SNAPSHOT_VERSION: u32 = 1;
 const MAX_CLEAN_BUILD_CACHE_ENTRIES: usize = 16;
 const MAX_TRACKED_WORKSPACES: usize = 32;
 const RPC_BUF_READER_CAPACITY: usize = 4096;
+const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_RPC_CONNECTIONS: usize = 128;
+const RPC_LINE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SOCKET_MODE: u32 = 0o600;
 
 static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -223,22 +253,19 @@ impl InotifyDiceWatcher {
                 continue;
             }
             self.add_single_watch(&current)?;
-            let entries = fs::read_dir(&current)
-                .map_err(|e| internal(format!("read_dir {}: {e}", current.display())))?;
+            let entries =
+                fs::read_dir(&current).map_err(|e| internal(format!("read_dir {}: {e}", current.display())))?;
             for entry in entries {
                 let entry = entry.map_err(|e| internal(format!("read_dir entry {}: {e}", current.display())))?;
                 let path = entry.path();
-                let ft = entry
-                    .file_type()
-                    .map_err(|e| internal(format!("file_type {}: {e}", path.display())))?;
+                let ft = entry.file_type().map_err(|e| internal(format!("file_type {}: {e}", path.display())))?;
                 if ft.is_dir() {
                     if !should_skip_watch_dir(&path) && !self.is_ignored_path(&path) {
                         stack.push(path);
                     }
                 } else if ft.is_file() {
                     if let Some(batch) = seed_batch.as_deref_mut() {
-                        let bytes =
-                            fs::read(&path).map_err(|e| internal(format!("read {}: {e}", path.display())))?;
+                        let bytes = fs::read(&path).map_err(|e| internal(format!("read {}: {e}", path.display())))?;
                         let digest = *blake3::hash(&bytes).as_bytes();
                         self.known_digests.insert(path.clone(), digest);
                         batch.push((DiceKey::FileContent(path), bytes));
@@ -278,11 +305,7 @@ impl InotifyDiceWatcher {
     }
 
     #[cfg(target_os = "linux")]
-    fn drain_events_internal(
-        &mut self,
-        engine: &DiceEngine,
-        store_full_bytes: bool,
-    ) -> Result<CommitReport, RunError> {
+    fn drain_events_internal(&mut self, engine: &DiceEngine, store_full_bytes: bool) -> Result<CommitReport, RunError> {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
@@ -294,7 +317,8 @@ impl InotifyDiceWatcher {
         let header_size = std::mem::size_of::<libc::inotify_event>();
 
         loop {
-            // SAFETY: `self.fd` is a valid non-blocking inotify fd; `aligned_buf` is writable for `buf_len` bytes.
+            // SAFETY: `self.fd` is a valid non-blocking inotify fd; `aligned_buf` is writable for `buf_len`
+            // bytes.
             let n = unsafe { libc::read(self.fd, aligned_buf.as_mut_ptr().cast::<libc::c_void>(), buf_len) };
             if n == 0 {
                 break;
@@ -310,15 +334,14 @@ impl InotifyDiceWatcher {
 
             let bytes_read = usize::try_from(n).unwrap_or(0);
             // SAFETY: `aligned_buf` holds `bytes_read` initialized bytes from `libc::read`.
-            let raw_bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), bytes_read) };
+            let raw_bytes: &[u8] = unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), bytes_read) };
 
             let mut offset = 0usize;
             while offset + header_size <= bytes_read {
-                // SAFETY: `offset + header_size <= bytes_read` guarantees a full `inotify_event` header is in bounds.
-                let event = unsafe {
-                    std::ptr::read_unaligned(raw_bytes.as_ptr().add(offset).cast::<libc::inotify_event>())
-                };
+                // SAFETY: `offset + header_size <= bytes_read` guarantees a full `inotify_event` header is in
+                // bounds.
+                let event =
+                    unsafe { std::ptr::read_unaligned(raw_bytes.as_ptr().add(offset).cast::<libc::inotify_event>()) };
                 let name_len = usize::try_from(event.len).unwrap_or(0);
                 let name_start = offset + header_size;
                 let name_end = (name_start.saturating_add(name_len)).min(bytes_read);
@@ -489,11 +512,7 @@ fn dep_tables<'a>(manifest: &'a toml::Table, section: &str) -> Vec<&'a toml::Tab
     tables
 }
 
-fn collect_workspace_dep_dirs(
-    tables: &[&toml::Table],
-    ws_deps: Option<&toml::Table>,
-    member_dir: &str,
-) -> Vec<String> {
+fn collect_workspace_dep_dirs(tables: &[&toml::Table], ws_deps: Option<&toml::Table>, member_dir: &str) -> Vec<String> {
     let mut out = Vec::new();
     for table in tables {
         for (key, spec) in *table {
@@ -546,10 +565,7 @@ pub fn synthesize_cargo_workspace_pipelined_specs(workspace_root: &Path) -> Resu
         dirs.extend(expand_workspace_members(&root, ws_table)?);
     }
     if dirs.is_empty() {
-        return Err(internal(format!(
-            "no Cargo packages or workspace members found in {}",
-            root.display()
-        )));
+        return Err(internal(format!("no Cargo packages or workspace members found in {}", root.display())));
     }
 
     let mut scanned = Vec::with_capacity(dirs.len());
@@ -569,10 +585,9 @@ pub fn synthesize_cargo_workspace_pipelined_specs(workspace_root: &Path) -> Resu
             .to_string();
         let edition = match pkg.get("edition") {
             Some(toml::Value::String(s)) => s.clone(),
-            Some(toml::Value::Table(t)) if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) => ws_pkg
-                .and_then(|w| str_of(w, "edition"))
-                .unwrap_or(DEFAULT_EDITION)
-                .to_string(),
+            Some(toml::Value::Table(t)) if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+                ws_pkg.and_then(|w| str_of(w, "edition")).unwrap_or(DEFAULT_EDITION).to_string()
+            }
             _ => DEFAULT_EDITION.to_string(),
         };
 
@@ -582,10 +597,7 @@ pub fn synthesize_cargo_workspace_pipelined_specs(workspace_root: &Path) -> Resu
             .map_or_else(|| "src/lib.rs".to_string(), |p| normalize_rel(Path::new(p)));
         let lib_path = member_root.join(&lib_rel);
         let (lib_crate_name, lib_root) = if lib_path.is_file() {
-            let cname = lib_table
-                .and_then(|l| str_of(l, "name"))
-                .unwrap_or(&package_name)
-                .replace('-', "_");
+            let cname = lib_table.and_then(|l| str_of(l, "name")).unwrap_or(&package_name).replace('-', "_");
             (Some(cname), Some(lib_path))
         } else {
             (None, None)
@@ -763,12 +775,11 @@ fn build_cargo_workspace_pipelined_with_trace(
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .map_err(|e| internal(format!("create trace dir {}: {e}", parent.display())))?;
+            fs::create_dir_all(parent).map_err(|e| internal(format!("create trace dir {}: {e}", parent.display())))?;
         }
         let chrome_json = recorder.to_chrome_trace_json();
-        let bytes = serde_json::to_vec_pretty(&chrome_json)
-            .map_err(|e| internal(format!("encode chrome trace: {e}")))?;
+        let bytes =
+            serde_json::to_vec_pretty(&chrome_json).map_err(|e| internal(format!("encode chrome trace: {e}")))?;
         fs::write(path, bytes).map_err(|e| internal(format!("write trace {}: {e}", path.display())))?;
         Some(path.to_path_buf())
     } else {
@@ -797,7 +808,8 @@ pub fn build_cargo_workspace_pipelined(
     prev_rmeta_hashes: &BTreeMap<String, String>,
     trace_out: Option<&Path>,
 ) -> Result<WorkspaceBuildReport, RunError> {
-    let (report, _cp) = build_cargo_workspace_pipelined_with_trace(workspace_root, out_dir, prev_rmeta_hashes, trace_out)?;
+    let (report, _cp) =
+        build_cargo_workspace_pipelined_with_trace(workspace_root, out_dir, prev_rmeta_hashes, trace_out)?;
     Ok(report)
 }
 
@@ -816,6 +828,13 @@ pub struct MantledConfig {
     /// Optional path for persistent cross-restart DICE epoch and `.rmeta` hash snapshots.
     #[serde(default)]
     pub snapshot_path: Option<PathBuf>,
+    /// Optional Unix socket file permissions mode (default: `0o600`; e.g. `0o660` for group
+    /// access).
+    #[serde(default)]
+    pub socket_mode: Option<u32>,
+    /// Optional explicit UID allowlist checked via `SO_PEERCRED` (default: owner UID + root `0`).
+    #[serde(default)]
+    pub allowed_uids: Option<Vec<u32>>,
 }
 
 impl MantledConfig {
@@ -835,6 +854,8 @@ impl MantledConfig {
             network_mode: "restricted".to_string(),
             fleet_peers: Vec::new(),
             snapshot_path,
+            socket_mode: None,
+            allowed_uids: None,
         }
     }
 }
@@ -1059,9 +1080,7 @@ fn normalize_out_dir_key(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
     };
     let mut tail = Vec::new();
     let mut cur = abs.as_path();
@@ -1119,8 +1138,8 @@ fn load_snapshot(path: &Path) -> Result<Option<MantledSnapshot>, RunError> {
         return Ok(None);
     }
     let bytes = fs::read(path).map_err(|e| internal(format!("read snapshot {}: {e}", path.display())))?;
-    let snapshot: MantledSnapshot = serde_json::from_slice(&bytes)
-        .map_err(|e| internal(format!("decode snapshot {}: {e}", path.display())))?;
+    let snapshot: MantledSnapshot =
+        serde_json::from_slice(&bytes).map_err(|e| internal(format!("decode snapshot {}: {e}", path.display())))?;
     Ok(Some(snapshot))
 }
 
@@ -1223,14 +1242,12 @@ fn build_cargo_workspace_full_pipelined_with_trace(
 
     let mut stamped_binaries = Vec::new();
     if stamp_provenance {
-        let built_at_unix_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let built_at_unix_s = resolve_deterministic_built_at_unix_s();
         for (bin_name, bin_path) in &full_report.binary_outputs {
             if !is_elf64_file(bin_path) {
                 continue;
             }
+            let elf_load_segments_blake3 = compute_elf_load_segments_blake3(bin_path)?;
             let mut src_hasher = blake3::Hasher::new();
             src_hasher.update(b"mantle.workspace-source.v1\0");
             src_hasher.update(bin_name.as_bytes());
@@ -1252,13 +1269,14 @@ fn build_cargo_workspace_full_pipelined_with_trace(
             let action_digest = format!("blake3:{}", act_hasher.finalize().to_hex());
 
             let claims = MantleProvenanceClaims {
-                schema: SLSA_PROVENANCE_SCHEMA_V1.to_string(),
+                schema: SLSA_PROVENANCE_SCHEMA_V2.to_string(),
                 action_digest,
                 sandbox_profile_hash: sandbox_hash.to_string(),
                 source_blake3,
                 output_name: bin_name.clone(),
                 builder_endpoint_id: format!("mantled:{signing_pubkey_hex}"),
                 built_at_unix_s,
+                elf_load_segments_blake3,
             };
             let signed = sign_provenance_claims(&claims, &[("mantled", signing_key)])?;
             stamp_signed_provenance_on_elf(bin_path, &signed)?;
@@ -1338,12 +1356,11 @@ fn build_cargo_workspace_full_pipelined_with_trace(
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .map_err(|e| internal(format!("create trace dir {}: {e}", parent.display())))?;
+            fs::create_dir_all(parent).map_err(|e| internal(format!("create trace dir {}: {e}", parent.display())))?;
         }
         let chrome_json = recorder.to_chrome_trace_json();
-        let bytes = serde_json::to_vec_pretty(&chrome_json)
-            .map_err(|e| internal(format!("encode chrome trace: {e}")))?;
+        let bytes =
+            serde_json::to_vec_pretty(&chrome_json).map_err(|e| internal(format!("encode chrome trace: {e}")))?;
         fs::write(path, bytes).map_err(|e| internal(format!("write trace {}: {e}", path.display())))?;
         Some(path.to_path_buf())
     } else {
@@ -1381,9 +1398,7 @@ impl MantledServerHandle {
             let _ = tx.send(());
         }
         if let Some(handle) = self.join_handle.take() {
-            handle
-                .await
-                .map_err(|e| internal(format!("mantled task join failed: {e}")))?;
+            handle.await.map_err(|e| internal(format!("mantled task join failed: {e}")))?;
         }
         let _ = fs::remove_file(&self.socket_path);
         Ok(())
@@ -1393,9 +1408,7 @@ impl MantledServerHandle {
     /// `Shutdown` RPC from `mantle daemon stop`) or `signal` completes, then
     /// gracefully shuts down the daemon and removes its Unix socket file.
     pub async fn wait_or_shutdown<F>(mut self, signal: F) -> Result<(), RunError>
-    where
-        F: std::future::Future<Output = ()>,
-    {
+    where F: std::future::Future<Output = ()> {
         if let Some(mut handle) = self.join_handle.take() {
             tokio::select! {
                 res = &mut handle => {
@@ -1433,8 +1446,7 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
     if let Some(parent) = config.socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .map_err(|e| internal(format!("create socket parent {}: {e}", parent.display())))?;
+        fs::create_dir_all(parent).map_err(|e| internal(format!("create socket parent {}: {e}", parent.display())))?;
     }
     if config.socket_path.exists() {
         let _ = fs::remove_file(&config.socket_path);
@@ -1442,13 +1454,16 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
 
     let listener = UnixListener::bind(&config.socket_path)
         .map_err(|e| internal(format!("bind unix socket {}: {e}", config.socket_path.display())))?;
+    #[cfg(unix)]
+    {
+        let mode = config.socket_mode.unwrap_or(DEFAULT_SOCKET_MODE);
+        fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(mode))
+            .map_err(|e| internal(format!("chmod unix socket {} to {:o}: {e}", config.socket_path.display(), mode)))?;
+    }
+    let allowed_uids: Arc<BTreeSet<u32>> = Arc::new(resolve_mantled_allowed_uids(config.allowed_uids.as_deref()));
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_CONNECTIONS));
 
-    let profile = detect_current_sandbox_profile(
-        &config.store_prefix,
-        &config.sandbox_mode,
-        &config.network_mode,
-        &[],
-    );
+    let profile = detect_current_sandbox_profile(&config.store_prefix, &config.sandbox_mode, &config.network_mode, &[]);
     let sandbox_hash = compute_sandbox_profile_hash(&profile);
     let key_path = signing_key_path_for(&config);
     let signing_key = load_or_create_signing_key(&key_path)?;
@@ -1497,9 +1512,18 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
                     let Ok((stream, _addr)) = accepted else {
                         break;
                     };
+                    if !peer_cred_uid_allowed(&stream, &allowed_uids) {
+                        drop(stream);
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let state_cloned = Arc::clone(&task_state);
                     let shutdown_cell = Arc::clone(&rpc_shutdown_cell);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_connection(stream, state_cloned, shutdown_cell).await;
                     });
                 }
@@ -1520,21 +1544,67 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
     })
 }
 
+fn resolve_mantled_allowed_uids(configured: Option<&[u32]>) -> BTreeSet<u32> {
+    if let Some(uids) = configured {
+        return uids.iter().copied().collect();
+    }
+    let mut allowed = BTreeSet::new();
+    allowed.insert(0);
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and returns the caller's effective UID.
+        allowed.insert(unsafe { libc::geteuid() });
+    }
+    allowed
+}
+
+fn peer_cred_uid_allowed(stream: &UnixStream, allowed_uids: &BTreeSet<u32>) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => allowed_uids.contains(&cred.uid()),
+        Err(_) => false,
+    }
+}
+
 async fn handle_connection(
     stream: UnixStream,
     state: Arc<Mutex<MantledState>>,
     shutdown_cell: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 ) -> Result<(), RunError> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::with_capacity(RPC_BUF_READER_CAPACITY, reader);
-    let mut line = String::new();
-    let n = lines
-        .read_line(&mut line)
-        .await
-        .map_err(|e| internal(format!("read rpc request: {e}")))?;
+    let bounded_reader = reader.take((MAX_RPC_LINE_BYTES as u64).saturating_add(1));
+    let mut lines = BufReader::with_capacity(RPC_BUF_READER_CAPACITY, bounded_reader);
+    let mut raw_line = Vec::new();
+    let n = match tokio::time::timeout(RPC_LINE_READ_TIMEOUT, lines.read_until(b'\n', &mut raw_line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(internal(format!("read rpc request: {e}"))),
+        Err(_) => {
+            let err_resp = MantledResponse::Error {
+                message: "rpc request read timed out".to_string(),
+            };
+            let _ = write_response(&mut writer, &err_resp).await;
+            return Ok(());
+        }
+    };
     if n == 0 {
         return Ok(());
     }
+    if raw_line.len() > MAX_RPC_LINE_BYTES {
+        let err_resp = MantledResponse::Error {
+            message: format!("rpc request line exceeds maximum limit of {MAX_RPC_LINE_BYTES} bytes"),
+        };
+        let _ = write_response(&mut writer, &err_resp).await;
+        return Ok(());
+    }
+    let line = match String::from_utf8(raw_line) {
+        Ok(s) => s,
+        Err(e) => {
+            let err_resp = MantledResponse::Error {
+                message: format!("invalid utf-8 rpc request: {e}"),
+            };
+            write_response(&mut writer, &err_resp).await?;
+            return Ok(());
+        }
+    };
 
     let request: MantledRequest = match serde_json::from_str(line.trim()) {
         Ok(req) => req,
@@ -1563,14 +1633,8 @@ async fn write_response(
 ) -> Result<(), RunError> {
     let mut payload = serde_json::to_vec(response).map_err(|e| internal(format!("encode rpc response: {e}")))?;
     payload.push(b'\n');
-    writer
-        .write_all(&payload)
-        .await
-        .map_err(|e| internal(format!("write rpc response: {e}")))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| internal(format!("flush rpc response: {e}")))?;
+    writer.write_all(&payload).await.map_err(|e| internal(format!("write rpc response: {e}")))?;
+    writer.flush().await.map_err(|e| internal(format!("flush rpc response: {e}")))?;
     Ok(())
 }
 
@@ -1634,12 +1698,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             let out_lock = {
                 let mut guard = state.lock().await;
                 let key = normalize_out_dir_key(&out_dir);
-                Arc::clone(
-                    guard
-                        .out_dir_locks
-                        .entry(key)
-                        .or_insert_with(|| Arc::new(Mutex::new(()))),
-                )
+                Arc::clone(guard.out_dir_locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
             };
             let _out_dir_guard = out_lock.lock().await;
 
@@ -1669,12 +1728,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                 };
                 let current_epoch = guard.effective_dice_epoch();
                 let canonical_out = fs::canonicalize(&out_dir).unwrap_or_else(|_| out_dir.clone());
-                let cache_key = (
-                    canonical.clone(),
-                    canonical_out,
-                    full_link,
-                    stamp_provenance,
-                );
+                let cache_key = (canonical.clone(), canonical_out, full_link, stamp_provenance);
                 let is_watched = guard.auto_watched_workspaces.contains(&canonical);
                 if is_watched
                     && let Some(cached) = guard.last_clean_builds.get(&cache_key)
@@ -1760,8 +1814,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                             MAX_TRACKED_WORKSPACES,
                         );
                         guard.last_trace = Some(cp_dto);
-                        let canonical_out =
-                            fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
+                        let canonical_out = fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
                         if canonical_out != canonical_ws && canonical_out.starts_with(&canonical_ws) {
                             guard.watcher.ignore_dir(&canonical_out);
                         }
@@ -1836,8 +1889,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                             MAX_TRACKED_WORKSPACES,
                         );
                         guard.last_trace = Some(cp_dto);
-                        let canonical_out =
-                            fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
+                        let canonical_out = fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
                         if canonical_out != canonical_ws && canonical_out.starts_with(&canonical_ws) {
                             guard.watcher.ignore_dir(&canonical_out);
                         }
@@ -1896,12 +1948,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             let out_lock = {
                 let mut guard = state.lock().await;
                 let key = normalize_out_dir_key(&out_dir);
-                Arc::clone(
-                    guard
-                        .out_dir_locks
-                        .entry(key)
-                        .or_insert_with(|| Arc::new(Mutex::new(()))),
-                )
+                Arc::clone(guard.out_dir_locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
             };
             let _out_dir_guard = out_lock.lock().await;
 
@@ -1957,15 +2004,13 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
 
             match build_res {
                 Ok(Ok(report)) => {
-                    let expected_binary_paths: Vec<PathBuf> =
-                        report.binary_outputs.values().cloned().collect();
+                    let expected_binary_paths: Vec<PathBuf> = report.binary_outputs.values().cloned().collect();
                     let total_targets = report.compiled_libs
                         + report.linked_bins
                         + report.skipped_downstream_via_abi_cutoff
                         + report.skipped_unchanged;
                     let mut guard = state.lock().await;
-                    let canonical_out =
-                        fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
+                    let canonical_out = fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
                     if canonical_out != watch_root && canonical_out.starts_with(&watch_root) {
                         guard.watcher.ignore_dir(&canonical_out);
                     }
@@ -2010,12 +2055,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             let out_lock = {
                 let mut guard = state.lock().await;
                 let key = normalize_out_dir_key(&out_dir);
-                Arc::clone(
-                    guard
-                        .out_dir_locks
-                        .entry(key)
-                        .or_insert_with(|| Arc::new(Mutex::new(()))),
-                )
+                Arc::clone(guard.out_dir_locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
             };
             let _out_dir_guard = out_lock.lock().await;
 
@@ -2062,18 +2102,13 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             let out_dir_for_cache = out_dir.clone();
             let build_res = tokio::task::spawn_blocking(move || {
                 let registry_dirs = crate::cargo_lock_lowering::discover_default_registry_dirs();
-                crate::cargo_full_executor::execute_cargo_lock_workspace_build(
-                    &ws_for_build,
-                    &out_dir,
-                    &registry_dirs,
-                )
+                crate::cargo_full_executor::execute_cargo_lock_workspace_build(&ws_for_build, &out_dir, &registry_dirs)
             })
             .await;
 
             match build_res {
                 Ok(Ok(report)) => {
-                    let expected_binary_paths: Vec<PathBuf> =
-                        report.binary_outputs.values().cloned().collect();
+                    let expected_binary_paths: Vec<PathBuf> = report.binary_outputs.values().cloned().collect();
                     let total_actions = report.executed_build_scripts
                         + report.compiled_proc_macros
                         + report.compiled_external_crates
@@ -2081,8 +2116,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                         + report.linked_bins
                         + report.cas_hits;
                     let mut guard = state.lock().await;
-                    let canonical_out =
-                        fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
+                    let canonical_out = fs::canonicalize(&out_dir_for_cache).unwrap_or(out_dir_for_cache);
                     if canonical_out != canonical_ws && canonical_out.starts_with(&canonical_ws) {
                         guard.watcher.ignore_dir(&canonical_out);
                     }
@@ -2148,21 +2182,12 @@ pub async fn mantled_rpc_call(socket_path: &Path, request: &MantledRequest) -> R
 
     let mut payload = serde_json::to_vec(request).map_err(|e| internal(format!("encode rpc request: {e}")))?;
     payload.push(b'\n');
-    writer
-        .write_all(&payload)
-        .await
-        .map_err(|e| internal(format!("write rpc request: {e}")))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| internal(format!("flush rpc request: {e}")))?;
+    writer.write_all(&payload).await.map_err(|e| internal(format!("write rpc request: {e}")))?;
+    writer.flush().await.map_err(|e| internal(format!("flush rpc request: {e}")))?;
 
     let mut lines = BufReader::with_capacity(RPC_BUF_READER_CAPACITY, reader);
     let mut line = String::new();
-    let n = lines
-        .read_line(&mut line)
-        .await
-        .map_err(|e| internal(format!("read rpc response: {e}")))?;
+    let n = lines.read_line(&mut line).await.map_err(|e| internal(format!("read rpc response: {e}")))?;
     if n == 0 {
         return Err(internal("mantled closed connection without response"));
     }
@@ -2191,8 +2216,10 @@ pub fn render_mantled_systemd_unit(mantle_bin: &Path, socket_path: &Path) -> Str
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn write_file(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
@@ -2352,10 +2379,7 @@ edition.workspace = true
 core-lib = { workspace = true }
 "#,
         );
-        write_file(
-            &root.join("crates/cli-app/src/main.rs"),
-            "fn main() { let _ = core_lib::v(); }\n",
-        );
+        write_file(&root.join("crates/cli-app/src/main.rs"), "fn main() { let _ = core_lib::v(); }\n");
 
         let specs = synthesize_cargo_workspace_pipelined_specs(root).unwrap();
         assert_eq!(specs.len(), 2);
@@ -2394,7 +2418,8 @@ core-lib = { workspace = true }
 
     #[test]
     fn render_systemd_unit_contains_exec_start_and_socket() {
-        let unit = render_mantled_systemd_unit(Path::new("/usr/local/bin/mantle"), Path::new("/run/user/1000/mantled.sock"));
+        let unit =
+            render_mantled_systemd_unit(Path::new("/usr/local/bin/mantle"), Path::new("/run/user/1000/mantled.sock"));
         assert!(unit.contains("ExecStart=/usr/local/bin/mantle daemon --socket /run/user/1000/mantled.sock"));
         assert!(unit.contains("WantedBy=default.target"));
     }
@@ -2437,9 +2462,8 @@ core-lib = { workspace = true }
         }
 
         // 2) WatchDir
-        let watched = mantled_rpc_call(&socket_path, &MantledRequest::WatchDir { path: ws_root.clone() })
-            .await
-            .unwrap();
+        let watched =
+            mantled_rpc_call(&socket_path, &MantledRequest::WatchDir { path: ws_root.clone() }).await.unwrap();
         match watched {
             MantledResponse::Watched { watched_dirs, .. } => {
                 assert!(watched_dirs >= 3, "expected workspace root + member dirs watched, got {watched_dirs}");
@@ -2448,16 +2472,13 @@ core-lib = { workspace = true }
         }
 
         // 3) Cold BuildWorkspace
-        let cold = mantled_rpc_call(
-            &socket_path,
-            &MantledRequest::BuildWorkspace {
-                workspace: ws_root.clone(),
-                out_dir: out_dir.clone(),
-                trace_out: Some(trace_path.clone()),
-                full_link: false,
-                stamp_provenance: false,
-            },
-        )
+        let cold = mantled_rpc_call(&socket_path, &MantledRequest::BuildWorkspace {
+            workspace: ws_root.clone(),
+            out_dir: out_dir.clone(),
+            trace_out: Some(trace_path.clone()),
+            full_link: false,
+            stamp_provenance: false,
+        })
         .await
         .unwrap();
         match cold {
@@ -2492,16 +2513,13 @@ fn helper() -> u32 {
 
         // 5) Warm BuildWorkspace: inotify bumps DICE epoch + daemon RAM prev_rmeta_hashes
         // gives automatic .rmeta early cutoff on app_bin!
-        let warm = mantled_rpc_call(
-            &socket_path,
-            &MantledRequest::BuildWorkspace {
-                workspace: ws_root.clone(),
-                out_dir: out_dir.clone(),
-                trace_out: Some(trace_path.clone()),
-                full_link: false,
-                stamp_provenance: false,
-            },
-        )
+        let warm = mantled_rpc_call(&socket_path, &MantledRequest::BuildWorkspace {
+            workspace: ws_root.clone(),
+            out_dir: out_dir.clone(),
+            trace_out: Some(trace_path.clone()),
+            full_link: false,
+            stamp_provenance: false,
+        })
         .await
         .unwrap();
         match warm {
@@ -2526,8 +2544,7 @@ fn helper() -> u32 {
         }
 
         // Verify Perfetto/Chrome trace.json is valid JSON with traceEvents
-        let trace_json: serde_json::Value =
-            serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
+        let trace_json: serde_json::Value = serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
         assert!(trace_json["traceEvents"].as_array().is_some_and(|a| !a.is_empty()));
 
         // 6) LastTrace
@@ -2542,13 +2559,10 @@ fn helper() -> u32 {
         }
 
         // 7) Query
-        let query = mantled_rpc_call(
-            &socket_path,
-            &MantledRequest::Query {
-                workspace: ws_root.clone(),
-                expr: "deps(//app_bin:app_bin)".to_string(),
-            },
-        )
+        let query = mantled_rpc_call(&socket_path, &MantledRequest::Query {
+            workspace: ws_root.clone(),
+            expr: "deps(//app_bin:app_bin)".to_string(),
+        })
         .await
         .unwrap();
         match query {
@@ -2570,7 +2584,9 @@ fn helper() -> u32 {
     #[tokio::test]
     async fn live_mantled_full_link_and_slsa4_provenance_stamping() {
         use std::process::Command;
-        use crate::binary_provenance_verify::{BinaryVerifyPolicy, verify_elf_provenance_offline};
+
+        use crate::binary_provenance_verify::BinaryVerifyPolicy;
+        use crate::binary_provenance_verify::verify_elf_provenance_offline;
 
         let tmp = tempfile::tempdir().unwrap();
         let ws_root = tmp.path().join("ws");
@@ -2596,16 +2612,13 @@ fn helper() -> u32 {
         };
         assert_eq!(pubkey_hex.len(), 64);
 
-        let resp = mantled_rpc_call(
-            &socket_path,
-            &MantledRequest::BuildWorkspace {
-                workspace: ws_root.clone(),
-                out_dir: out_dir.clone(),
-                trace_out: None,
-                full_link: true,
-                stamp_provenance: true,
-            },
-        )
+        let resp = mantled_rpc_call(&socket_path, &MantledRequest::BuildWorkspace {
+            workspace: ws_root.clone(),
+            out_dir: out_dir.clone(),
+            trace_out: None,
+            full_link: true,
+            stamp_provenance: true,
+        })
         .await
         .unwrap();
 
@@ -2667,16 +2680,13 @@ fn helper() -> u32 {
             other => panic!("expected Pong, got {other:?}"),
         };
 
-        let cold = mantled_rpc_call(
-            &socket_path,
-            &MantledRequest::BuildWorkspace {
-                workspace: ws_root.clone(),
-                out_dir: out_dir.clone(),
-                trace_out: None,
-                full_link: true,
-                stamp_provenance: true,
-            },
-        )
+        let cold = mantled_rpc_call(&socket_path, &MantledRequest::BuildWorkspace {
+            workspace: ws_root.clone(),
+            out_dir: out_dir.clone(),
+            trace_out: None,
+            full_link: true,
+            stamp_provenance: true,
+        })
         .await
         .unwrap();
         match cold {
@@ -2711,16 +2721,13 @@ fn helper() -> u32 {
         assert_eq!(pubkey1, pubkey2, "signing key must persist across daemon restarts");
 
         // Very first build after restart must achieve 0 recompiles and 0 re-links!
-        let post_restart = mantled_rpc_call(
-            &socket_path,
-            &MantledRequest::BuildWorkspace {
-                workspace: ws_root.clone(),
-                out_dir: out_dir.clone(),
-                trace_out: None,
-                full_link: true,
-                stamp_provenance: false,
-            },
-        )
+        let post_restart = mantled_rpc_call(&socket_path, &MantledRequest::BuildWorkspace {
+            workspace: ws_root.clone(),
+            out_dir: out_dir.clone(),
+            trace_out: None,
+            full_link: true,
+            stamp_provenance: false,
+        })
         .await
         .unwrap();
         match post_restart {
@@ -2809,10 +2816,7 @@ fn helper() -> u32 {
             }
             other => panic!("expected fast-path BuildWorkspace, got {other:?}"),
         }
-        assert!(
-            fast_elapsed.as_millis() < 50,
-            "expected fast-path RPC to complete rapidly, took {fast_elapsed:?}"
-        );
+        assert!(fast_elapsed.as_millis() < 50, "expected fast-path RPC to complete rapidly, took {fast_elapsed:?}");
 
         // 3) mtime-only `touch` (rewrite identical bytes): STILL hits fast path with 0 epoch bumps!
         let lib_rs = ws_root.join("lib_core/src/lib.rs");
@@ -2876,7 +2880,10 @@ fn helper() -> u32 {
     #[tokio::test]
     async fn live_mantled_cpp_abi_build_and_sub_ms_noop() {
         use std::process::Command;
-        use crate::cpp_abi_pipeline::{CppAbiManifest, CppBinSpec, CppSharedLibSpec};
+
+        use crate::cpp_abi_pipeline::CppAbiManifest;
+        use crate::cpp_abi_pipeline::CppBinSpec;
+        use crate::cpp_abi_pipeline::CppSharedLibSpec;
 
         let tmp = tempfile::tempdir().unwrap();
         let ws_root = tmp.path().join("cpp_ws");
@@ -2888,10 +2895,7 @@ fn helper() -> u32 {
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&inc_dir).unwrap();
 
-        write_file(
-            &inc_dir.join("core.hpp"),
-            "#pragma once\nextern \"C\" int core_val(int x);\n",
-        );
+        write_file(&inc_dir.join("core.hpp"), "#pragma once\nextern \"C\" int core_val(int x);\n");
         let core_cpp = src_dir.join("core.cpp");
         let app_cpp = src_dir.join("app.cpp");
         write_file(
@@ -3013,10 +3017,7 @@ fn helper() -> u32 {
         let out_dir = tmp.path().join("out");
         let socket_path = tmp.path().join("mantled.sock");
         create_two_crate_workspace(&ws_root);
-        write_file(
-            &ws_root.join("app_bin/src/main.rs"),
-            "fn main() { println!(\"full={}\", lib_core::answer()); }\n",
-        );
+        write_file(&ws_root.join("app_bin/src/main.rs"), "fn main() { println!(\"full={}\", lib_core::answer()); }\n");
         write_file(
             &ws_root.join("Cargo.lock"),
             r#"version = 4
@@ -3092,10 +3093,7 @@ dependencies = [
         );
 
         // 3) Real edit invalidates fast-path cache and updates binary output!
-        write_file(
-            &ws_root.join("lib_core/src/lib.rs"),
-            "pub fn answer() -> u32 { 77 }\n",
-        );
+        write_file(&ws_root.join("lib_core/src/lib.rs"), "pub fn answer() -> u32 { 77 }\n");
         let edited = mantled_rpc_call(&socket_path, &req).await.unwrap();
         match edited {
             MantledResponse::BuildCargoFullResult {
@@ -3122,26 +3120,17 @@ dependencies = [
         let out_dir = tmp.path().join("out");
         let socket_path = tmp.path().join("mantled.sock");
 
-        write_file(
-            &ws_root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"c0\", \"app_bin\"]\nresolver = \"2\"\n",
-        );
+        write_file(&ws_root.join("Cargo.toml"), "[workspace]\nmembers = [\"c0\", \"app_bin\"]\nresolver = \"2\"\n");
         write_file(
             &ws_root.join("c0/Cargo.toml"),
             "[package]\nname = \"c0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         );
-        write_file(
-            &ws_root.join("c0/src/lib.rs"),
-            "pub fn c0() -> u64 { 123 }\n",
-        );
+        write_file(&ws_root.join("c0/src/lib.rs"), "pub fn c0() -> u64 { 123 }\n");
         write_file(
             &ws_root.join("app_bin/Cargo.toml"),
             "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nc0 = { path = \"../c0\" }\n",
         );
-        write_file(
-            &ws_root.join("app_bin/src/main.rs"),
-            "fn main() { println!(\"val={}\", c0::c0()); }\n",
-        );
+        write_file(&ws_root.join("app_bin/src/main.rs"), "fn main() { println!(\"val={}\", c0::c0()); }\n");
 
         let cfg = MantledConfig::new(socket_path.clone());
         let handle = start_mantled_daemon(cfg).await.unwrap();
@@ -3152,16 +3141,13 @@ dependencies = [
             let ws = ws_root.clone();
             let out = out_dir.clone();
             tasks.push(tokio::spawn(async move {
-                mantled_rpc_call(
-                    &sock,
-                    &MantledRequest::BuildWorkspace {
-                        workspace: ws,
-                        out_dir: out,
-                        trace_out: None,
-                        full_link: true,
-                        stamp_provenance: false,
-                    },
-                )
+                mantled_rpc_call(&sock, &MantledRequest::BuildWorkspace {
+                    workspace: ws,
+                    out_dir: out,
+                    trace_out: None,
+                    full_link: true,
+                    stamp_provenance: false,
+                })
                 .await
             }));
         }
@@ -3174,12 +3160,55 @@ dependencies = [
             }
         }
 
-        let run = std::process::Command::new(out_dir.join("app_bin"))
-            .output()
-            .unwrap();
+        let run = std::process::Command::new(out_dir.join("app_bin")).output().unwrap();
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "val=123");
 
         handle.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mantled_socket_enforces_0600_mode_peercred_uid_and_bounded_rpc_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_path = tmp.path().join("mantled-hardened.sock");
+
+        let cfg = MantledConfig::new(socket_path.clone());
+        let handle = start_mantled_daemon(cfg).await.unwrap();
+
+        // 1. Socket permissions must be 0o600 by default.
+        let mode = fs::metadata(&socket_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mantled unix socket must default to 0o600, got {:o}", mode);
+
+        // 2. Oversized line without '\n' must fail closed without OOM or hang!
+        let mut client = UnixStream::connect(&socket_path).await.unwrap();
+        let oversized = vec![b'A'; MAX_RPC_LINE_BYTES + 4096];
+        let _ = client.write_all(&oversized).await;
+        let _ = client.flush().await;
+        let mut resp_bytes = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut resp_bytes))
+            .await
+            .expect("oversized line must fail closed promptly");
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_str.contains("exceeds maximum limit") || resp_bytes.is_empty(),
+            "unexpected oversized response: {resp_str}"
+        );
+
+        // 3. Daemon remains healthy for legitimate Ping after oversized line attack.
+        let pong = mantled_rpc_call(&socket_path, &MantledRequest::Ping).await.unwrap();
+        assert!(matches!(pong, MantledResponse::Pong { .. }));
+
+        handle.shutdown().await.unwrap();
+
+        // 4. Unauthorized UID allowlist rejects peer immediately via SO_PEERCRED.
+        let denied_sock = tmp.path().join("mantled-denied.sock");
+        let mut denied_cfg = MantledConfig::new(denied_sock.clone());
+        let my_uid = unsafe { libc::geteuid() };
+        denied_cfg.allowed_uids = Some(vec![my_uid.wrapping_add(10_000)]);
+        let denied_handle = start_mantled_daemon(denied_cfg).await.unwrap();
+        let err = mantled_rpc_call(&denied_sock, &MantledRequest::Ping).await;
+        assert!(err.is_err(), "peer UID outside allowlist must be rejected via SO_PEERCRED");
+        denied_handle.shutdown().await.unwrap();
     }
 }

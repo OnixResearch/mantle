@@ -1,13 +1,13 @@
 //! Lazy FUSE 3 `$PATH` directory (`omnibin`: "Every Package Is Already Installed").
 //!
 //! Mounts a read-only virtual `bin/` directory backed by a `nix-index` JSON database where:
-//! - Every indexed binary appears immediately as a `0o555` executable regular file with zero
-//!   bytes consumed on disk and zero network or store-realization traffic on `ls`, `stat`,
-//!   `which`, or shell `$PATH` hashing.
+//! - Every indexed binary appears immediately as a `0o555` executable regular file with zero bytes
+//!   consumed on disk and zero network or store-realization traffic on `ls`, `stat`, `which`, or
+//!   shell `$PATH` hashing.
 //! - Executing an already-materialized store binary directly `exec`s `<store_path>/bin/<binary>`
 //!   with zero `mantle` overhead.
-//! - Executing an unmaterialized binary transparently `exec`s
-//!   `<mantle_bin> --nix-compat run 'nixpkgs#<attr>' -- "$@"`.
+//! - Executing an unmaterialized binary transparently `exec`s `<mantle_bin> --nix-compat run
+//!   'nixpkgs#<attr>' -- "$@"`.
 //! - All mutating filesystem operations fail closed with `EROFS`.
 
 use std::collections::BTreeMap;
@@ -146,12 +146,7 @@ pub fn load_omnibin_entries(index_path: &Path) -> Result<BTreeMap<String, Omnibi
         .get("binaries")
         .and_then(serde_json::Value::as_object)
         .or_else(|| value.as_object())
-        .ok_or_else(|| {
-            RunError::Eval(format!(
-                "omnibin index '{}' must be a JSON object",
-                index_path.display()
-            ))
-        })?;
+        .ok_or_else(|| RunError::Eval(format!("omnibin index '{}' must be a JSON object", index_path.display())))?;
 
     let mut triples = Vec::with_capacity(map.len());
     for (binary, providers) in map {
@@ -166,10 +161,8 @@ pub fn load_omnibin_entries(index_path: &Path) -> Result<BTreeMap<String, Omnibi
                         serde_json::Value::String(attr) => triples.push((binary.clone(), attr.clone(), None)),
                         serde_json::Value::Object(obj) => {
                             if let Some(attr) = obj.get("attr").and_then(serde_json::Value::as_str) {
-                                let store_path = obj
-                                    .get("store_path")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_string);
+                                let store_path =
+                                    obj.get("store_path").and_then(serde_json::Value::as_str).map(str::to_string);
                                 triples.push((binary.clone(), attr.to_string(), store_path));
                             }
                         }
@@ -179,10 +172,7 @@ pub fn load_omnibin_entries(index_path: &Path) -> Result<BTreeMap<String, Omnibi
             }
             serde_json::Value::Object(obj) => {
                 if let Some(attr) = obj.get("attr").and_then(serde_json::Value::as_str) {
-                    let store_path = obj
-                        .get("store_path")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
+                    let store_path = obj.get("store_path").and_then(serde_json::Value::as_str).map(str::to_string);
                     triples.push((binary.clone(), attr.to_string(), store_path));
                 }
             }
@@ -193,10 +183,7 @@ pub fn load_omnibin_entries(index_path: &Path) -> Result<BTreeMap<String, Omnibi
 }
 
 fn starts_with_canonical_schema(raw: &[u8]) -> bool {
-    let trimmed = raw
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map_or(&[][..], |idx| &raw[idx..]);
+    let trimmed = raw.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |idx| &raw[idx..]);
     let prefix = format!("{{\"schema\":\"{NIX_INDEX_SCHEMA}\"");
     trimmed.starts_with(prefix.as_bytes())
 }
@@ -212,9 +199,7 @@ fn is_valid_binary_name(name: &str) -> bool {
 fn is_valid_attr_name(attr: &str) -> bool {
     !attr.is_empty()
         && attr.len() <= MAX_ATTR_NAME_BYTES
-        && !attr
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == 0 || b == b'\n' || b == b'\r')
+        && !attr.bytes().any(|b| b.is_ascii_whitespace() || b == 0 || b == b'\n' || b == b'\r')
 }
 
 fn sanitize_store_path(store_path: Option<String>) -> Option<String> {
@@ -288,9 +273,7 @@ fn shell_single_quote(value: &str) -> String {
 /// Quote an executable path only when it contains characters outside a safe bare subset.
 fn shell_quote_executable(value: &str) -> String {
     let is_bare_safe = !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'-'));
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'-'));
     if is_bare_safe {
         value.to_string()
     } else {
@@ -310,10 +293,7 @@ fn candidate_store_binaries(entry: &OmnibinEntry, store_prefix: &str) -> Vec<Pat
     if !trimmed_prefix.is_empty()
         && let Some(basename) = Path::new(store_path).file_name()
     {
-        let prefixed = Path::new(trimmed_prefix)
-            .join(basename)
-            .join("bin")
-            .join(&entry.binary);
+        let prefixed = Path::new(trimmed_prefix).join(basename).join("bin").join(&entry.binary);
         if prefixed != direct {
             candidates.push(prefixed);
         }
@@ -342,13 +322,9 @@ pub fn render_omnibin_launcher_script(entry: &OmnibinEntry, mantle_bin: &Path, s
     let mut script = String::from("#!/bin/sh\n");
     for candidate in &candidates {
         let quoted_target = shell_single_quote(&candidate.to_string_lossy());
-        script.push_str(&format!(
-            "if [ -x {quoted_target} ]; then\n  exec {quoted_target} \"$@\"\nfi\n"
-        ));
+        script.push_str(&format!("if [ -x {quoted_target} ]; then\n  exec {quoted_target} \"$@\"\nfi\n"));
     }
-    script.push_str(&format!(
-        "exec {mantle_arg} --nix-compat run {flake_ref} -- \"$@\"\n"
-    ));
+    script.push_str(&format!("exec {mantle_arg} --nix-compat run {flake_ref} -- \"$@\"\n"));
     script
 }
 
@@ -502,10 +478,7 @@ impl FileSystem for OmnibinFs {
         let Ok(name_str) = name.to_str() else {
             return Err(os_err(libc::ENOENT));
         };
-        let Ok(idx) = self
-            .entries
-            .binary_search_by(|record| record.entry.binary.as_str().cmp(name_str))
-        else {
+        let Ok(idx) = self.entries.binary_search_by(|record| record.entry.binary.as_str().cmp(name_str)) else {
             return Err(os_err(libc::ENOENT));
         };
         Ok(self.file_entry(&self.entries[idx]))
@@ -700,14 +673,7 @@ impl FileSystem for OmnibinFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn mkdir(
-        &self,
-        _ctx: &Context,
-        _parent: Self::Inode,
-        _name: &CStr,
-        _mode: u32,
-        _umask: u32,
-    ) -> io::Result<Entry> {
+    fn mkdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr, _mode: u32, _umask: u32) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -731,13 +697,7 @@ impl FileSystem for OmnibinFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn link(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _newparent: Self::Inode,
-        _newname: &CStr,
-    ) -> io::Result<Entry> {
+    fn link(&self, _ctx: &Context, _inode: Self::Inode, _newparent: Self::Inode, _newname: &CStr) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -831,11 +791,7 @@ impl OmnibinMountHandle {
     }
 
     fn unmount_inner(&self) -> Result<(), RunError> {
-        let maybe_session = self
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let maybe_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).take();
         let mut first_err: Option<RunError> = None;
         if let Some(mut session) = maybe_session {
             if let Err(err) = session.umount() {
@@ -914,19 +870,13 @@ pub fn mount_omnibin_fuse(config: OmnibinConfig, mountpoint: &Path) -> Result<Om
     let fs = OmnibinFs::new(entries, config.mantle_bin, config.store_prefix);
     let server = Arc::new(Server::new(Arc::new(fs)));
 
-    let mut session = FuseSession::new(mountpoint, FUSE_FS_NAME, "", true).map_err(|err| {
-        RunError::Internal(format!(
-            "initializing omnibin FUSE session at {}: {err}",
-            mountpoint.display()
-        ))
+    let mut session = FuseSession::new_with_autounmount(mountpoint, FUSE_FS_NAME, "", true, true).map_err(|err| {
+        RunError::Internal(format!("initializing omnibin FUSE session at {}: {err}", mountpoint.display()))
     })?;
     session.set_allow_other(false);
-    session.mount().map_err(|err| {
-        RunError::Internal(format!(
-            "mounting omnibin FUSE at {}: {err}",
-            mountpoint.display()
-        ))
-    })?;
+    session
+        .mount()
+        .map_err(|err| RunError::Internal(format!("mounting omnibin FUSE at {}: {err}", mountpoint.display())))?;
     let canonical_mountpoint = session.mountpoint().to_path_buf();
 
     let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
@@ -959,9 +909,7 @@ pub fn mount_omnibin_fuse(config: OmnibinConfig, mountpoint: &Path) -> Result<Om
                 for worker in workers {
                     let _ = worker.join();
                 }
-                return Err(RunError::Internal(format!(
-                    "spawning omnibin FUSE worker #{idx}: {err}"
-                )));
+                return Err(RunError::Internal(format!("spawning omnibin FUSE worker #{idx}: {err}")));
             }
         };
         workers.push(handle);
@@ -1008,10 +956,7 @@ mod tests {
         let tmp = TempDir::new().expect("temp dir");
         let script_path = tmp.path().join("check.sh");
         fs::write(&script_path, script).expect("write script");
-        let output = Command::new("/bin/sh")
-            .args(["-n", &script_path.to_string_lossy()])
-            .output()
-            .expect("run sh -n");
+        let output = Command::new("/bin/sh").args(["-n", &script_path.to_string_lossy()]).output().expect("run sh -n");
         assert!(
             output.status.success(),
             "sh -n failed for script:\n{script}\nstderr: {}",
@@ -1052,11 +997,8 @@ mod tests {
         {
             let file = fs::File::create(&index_path).expect("create large index");
             let mut writer = io::BufWriter::new(file);
-            writeln!(
-                writer,
-                "{{\"schema\":\"{NIX_INDEX_SCHEMA}\",\"system\":\"x86_64-linux\",\"entries\":["
-            )
-            .expect("write header");
+            writeln!(writer, "{{\"schema\":\"{NIX_INDEX_SCHEMA}\",\"system\":\"x86_64-linux\",\"entries\":[")
+                .expect("write header");
             let total = 95_000usize;
             for i in 0..total {
                 let comma = if i + 1 == total { "" } else { "," };
@@ -1133,11 +1075,7 @@ mod tests {
 
         let write_err = fs::write(handle.mountpoint().join("should-fail"), b"nope")
             .expect_err("writes to omnibin FUSE mount must fail with EROFS");
-        assert_eq!(
-            write_err.raw_os_error(),
-            Some(libc::EROFS),
-            "expected EROFS, got: {write_err}"
-        );
+        assert_eq!(write_err.raw_os_error(), Some(libc::EROFS), "expected EROFS, got: {write_err}");
 
         // 2. Real kernel execve through FUSE 3 for local /nix/store/*-jq-*/bin/jq!
         let jq_output = Command::new(&jq_path)
@@ -1150,10 +1088,7 @@ mod tests {
             String::from_utf8_lossy(&jq_output.stderr)
         );
         let jq_stdout = String::from_utf8_lossy(&jq_output.stdout);
-        assert!(
-            jq_stdout.starts_with("jq-"),
-            "expected jq version stdout starting with 'jq-', got: {jq_stdout:?}"
-        );
+        assert!(jq_stdout.starts_with("jq-"), "expected jq version stdout starting with 'jq-', got: {jq_stdout:?}");
 
         // 3. Verify virtual unmaterialized entry script content and POSIX sh syntax.
         let rg_path = handle.mountpoint().join("rg");

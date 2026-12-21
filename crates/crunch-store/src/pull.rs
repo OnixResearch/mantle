@@ -83,6 +83,10 @@ pub(crate) const NIX_CACHE_INFO_FILE_NAME: &str = "nix-cache-info";
 pub const DEFAULT_NIX_CACHE_PRIORITY: u32 = 40;
 /// Bound the physical NAR observation to the same 16 TiB limit as `store verify`.
 const MAX_PULL_NAR_OBSERVATION_BYTES: u64 = 17_592_186_044_416;
+/// Sane policy upper bound on compressed HTTP transport bytes for a single NAR pull (16 GiB).
+const MAX_SINGLE_PULL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Fixed framing overhead allowance for compressed NAR streams beyond signed `NarSize`.
+const MAX_COMPRESSED_TRANSPORT_OVERHEAD_BYTES: u64 = 64 * 1024;
 /// Maximum bytes of a NAR refusal detail carried into an operator-visible error.
 const MAX_NAR_REFUSAL_DETAIL_BYTES: usize = 512;
 /// Bytes appended to a truncation message at the end of a bounded refusal detail.
@@ -93,7 +97,8 @@ const NAR_REFUSAL_TRUNCATION_MARKER: &str = "...";
 pub struct NixCacheInfo {
     /// Declared `StoreDir:` prefix (e.g. `/nix/store` or `/mantle/store`).
     pub store_dir: Option<String>,
-    /// Declared `Priority:` value (defaults to [`DEFAULT_NIX_CACHE_PRIORITY`] = 40; lower is preferred).
+    /// Declared `Priority:` value (defaults to [`DEFAULT_NIX_CACHE_PRIORITY`] = 40; lower is
+    /// preferred).
     pub priority: u32,
     /// Declared `WantMassQuery:` flag, if present.
     pub want_mass_query: Option<bool>,
@@ -650,7 +655,8 @@ pub async fn import_http_cache_closures(
     import_http_cache_closures_with_auth(handle, cache_url, roots, options, limits, &auth).await
 }
 
-/// Discover and import one or more complete signed HTTP cache closures with optional authentication.
+/// Discover and import one or more complete signed HTTP cache closures with optional
+/// authentication.
 pub async fn import_http_cache_closures_with_auth(
     handle: &StoreHandle,
     cache_url: &Url,
@@ -758,7 +764,8 @@ pub async fn probe_http_cache_path(
     probe_http_cache_path_with_auth(handle, cache_url, path, options, &auth).await
 }
 
-/// Probe whether one path is offered by an authenticated signed HTTP cache, without importing content.
+/// Probe whether one path is offered by an authenticated signed HTTP cache, without importing
+/// content.
 pub async fn probe_http_cache_path_with_auth(
     handle: &StoreHandle,
     cache_url: &Url,
@@ -1506,14 +1513,44 @@ fn check_transport_integrity(
     Ok(())
 }
 
+/// Compute the strict maximum allowed compressed transport bytes as a function of the
+/// signed `NarInfo::nar_size` (`nar_size + nar_size/8 + 64 KiB`, capped at
+/// `MAX_SINGLE_PULL_BYTES`).
+#[must_use]
+pub(crate) fn max_compressed_transport_bytes_for_nar_size(nar_size: u64) -> u64 {
+    nar_size
+        .saturating_add(nar_size / 8)
+        .saturating_add(MAX_COMPRESSED_TRANSPORT_OVERHEAD_BYTES)
+        .min(MAX_SINGLE_PULL_BYTES)
+}
+
 /// Download and verify compressed HTTP response bytes against `.narinfo` `FileSize` and `FileHash`
-/// BEFORE handing any bytes to a decompressor.
+/// BEFORE handing any bytes to a decompressor, strictly bounded by `max_compressed_bytes`.
 async fn read_and_verify_http_transport(
     nar_response: reqwest::Response,
     expected_size: Option<u64>,
     expected_hash: Option<[u8; 32]>,
+    max_compressed_bytes: u64,
     nar_url_label: &str,
 ) -> Result<VerifiedTransportPayload, NarRefusal> {
+    if let Some(expected) = expected_size
+        && expected > max_compressed_bytes
+    {
+        return Err(NarRefusal::new(
+            "nar-ingestion-failed",
+            format!("{nar_url_label}: declared FileSize {expected} exceeds compressed limit {max_compressed_bytes}"),
+        ));
+    }
+    if let Some(content_len) = nar_response.content_length()
+        && content_len > max_compressed_bytes
+    {
+        return Err(NarRefusal::new(
+            "nar-ingestion-failed",
+            format!(
+                "{nar_url_label}: HTTP Content-Length {content_len} exceeds compressed limit {max_compressed_bytes}"
+            ),
+        ));
+    }
     if let (Some(expected), Some(content_len)) = (expected_size, nar_response.content_length())
         && content_len != expected
     {
@@ -1548,10 +1585,10 @@ async fn read_and_verify_http_transport(
             };
             return Err(NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: {integrity_err}")));
         }
-        if total_bytes > MAX_PULL_NAR_OBSERVATION_BYTES {
+        if total_bytes > max_compressed_bytes {
             return Err(NarRefusal::new(
                 "nar-ingestion-failed",
-                format!("{nar_url_label}: compressed payload exceeds maximum size"),
+                format!("{nar_url_label}: compressed payload exceeds maximum size {max_compressed_bytes}"),
             ));
         }
 
@@ -1596,7 +1633,10 @@ async fn read_and_verify_http_transport(
                 NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: flushing staging temp file: {error}"))
             })?;
             file.seek(SeekFrom::Start(0)).await.map_err(|error| {
-                NarRefusal::new("nar-ingestion-failed", format!("{nar_url_label}: rewinding staging temp file: {error}"))
+                NarRefusal::new(
+                    "nar-ingestion-failed",
+                    format!("{nar_url_label}: rewinding staging temp file: {error}"),
+                )
             })?;
             Ok(VerifiedTransportPayload::TempFile(file))
         }
@@ -1664,13 +1704,9 @@ pub(crate) async fn ingest_decoded_nar_reader(
 ) -> Result<IngestedNar, NarRefusal> {
     let nar_read_limit = narinfo.nar_size.saturating_add(1);
     let mut bounded_nar_reader = nar_reader.take(nar_read_limit);
-    let ingestion = ingest_nar_and_hash(
-        handle.blob_service(),
-        handle.directory_service(),
-        &mut bounded_nar_reader,
-        &narinfo.ca,
-    )
-    .await;
+    let ingestion =
+        ingest_nar_and_hash(handle.blob_service(), handle.directory_service(), &mut bounded_nar_reader, &narinfo.ca)
+            .await;
     match ingestion {
         Ok((node, nar_sha256, nar_size_bytes)) => {
             // Drain any remaining decompressed byte so truncated multi-frame streams or
@@ -1719,36 +1755,86 @@ pub(crate) async fn ingest_verified_http_response(
         )));
     }
 
-    let nar_reader: Box<dyn AsyncRead + Send + Unpin> =
-        if narinfo.file_hash.is_some() || narinfo.file_size.is_some() {
-            let verified =
-                match read_and_verify_http_transport(nar_response, narinfo.file_size, narinfo.file_hash, narinfo.url)
-                    .await
-                {
-                    Ok(payload) => payload,
-                    Err(refusal) => {
-                        tracing::warn!(requested_path = %requested_path_text, "HTTP NAR transport verification failed: {}", refusal.render());
-                        result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
-                        return Ok(NarIngestion::Refused(refusal));
-                    }
-                };
-            match verified {
-                VerifiedTransportPayload::Memory(bytes) => {
-                    let reader = tokio::io::BufReader::new(std::io::Cursor::new(bytes));
-                    decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
-                }
-                VerifiedTransportPayload::TempFile(file) => {
-                    let reader = tokio::io::BufReader::new(file);
-                    decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+    let max_compressed = max_compressed_transport_bytes_for_nar_size(narinfo.nar_size);
+    if let Some(expected_file_size) = narinfo.file_size
+        && expected_file_size > max_compressed
+    {
+        let refusal = NarRefusal::new(
+            "nar-ingestion-failed",
+            format!(
+                "{}: declared FileSize {expected_file_size} exceeds compressed limit {max_compressed} for NarSize {}",
+                narinfo.url, narinfo.nar_size
+            ),
+        );
+        tracing::warn!(requested_path = %requested_path_text, "HTTP NAR FileSize rejected before download: {}", refusal.render());
+        result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+        return Ok(NarIngestion::Refused(refusal));
+    }
+
+    let nar_reader: Box<dyn AsyncRead + Send + Unpin> = if narinfo.file_hash.is_some() || narinfo.file_size.is_some() {
+        let verified = match read_and_verify_http_transport(
+            nar_response,
+            narinfo.file_size,
+            narinfo.file_hash,
+            max_compressed,
+            narinfo.url,
+        )
+        .await
+        {
+            Ok(payload) => payload,
+            Err(refusal) => {
+                tracing::warn!(requested_path = %requested_path_text, "HTTP NAR transport verification failed: {}", refusal.render());
+                result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+                return Ok(NarIngestion::Refused(refusal));
+            }
+        };
+        match verified {
+            VerifiedTransportPayload::Memory(bytes) => {
+                let reader = tokio::io::BufReader::new(std::io::Cursor::new(bytes));
+                decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+            }
+            VerifiedTransportPayload::TempFile(file) => {
+                let reader = tokio::io::BufReader::new(file);
+                decoded_nar_reader(reader, narinfo.compression).expect("compression pre-checked above")
+            }
+        }
+    } else {
+        if let Some(content_len) = nar_response.content_length()
+            && content_len > max_compressed
+        {
+            let refusal = NarRefusal::new(
+                "nar-ingestion-failed",
+                format!(
+                    "{}: HTTP Content-Length {content_len} exceeds compressed limit {max_compressed} for NarSize {}",
+                    narinfo.url, narinfo.nar_size
+                ),
+            );
+            tracing::warn!(requested_path = %requested_path_text, "HTTP NAR Content-Length rejected: {}", refusal.render());
+            result.skipped_hash_mismatch_count = result.skipped_hash_mismatch_count.saturating_add(1);
+            return Ok(NarIngestion::Refused(refusal));
+        }
+        // A cache URL can carry userinfo or query tokens; the stream error must not echo it.
+        // Always wrap in a strict compressed-byte limiter derived from signed NarSize so
+        // zstd skippable-frame bombs cannot stream unbounded bytes when FileSize is omitted.
+        let mut compressed_seen: u64 = 0;
+        let response_stream = nar_response.bytes_stream().map(move |chunk_res| match chunk_res {
+            Ok(chunk) => {
+                let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                compressed_seen = compressed_seen.saturating_add(chunk_len);
+                if compressed_seen > max_compressed {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("compressed HTTP transport stream exceeded limit of {max_compressed} bytes"),
+                    ))
+                } else {
+                    Ok(chunk)
                 }
             }
-        } else {
-            // A cache URL can carry userinfo or query tokens; the stream error must not echo it.
-            let response_stream =
-                nar_response.bytes_stream().map_err(|error| std::io::Error::other(error.without_url().to_string()));
-            let response_reader = tokio::io::BufReader::new(StreamReader::new(response_stream));
-            decoded_nar_reader(response_reader, narinfo.compression).expect("compression pre-checked above")
-        };
+            Err(error) => Err(std::io::Error::other(error.without_url().to_string())),
+        });
+        let response_reader = tokio::io::BufReader::new(StreamReader::new(response_stream));
+        decoded_nar_reader(response_reader, narinfo.compression).expect("compression pre-checked above")
+    };
 
     match ingest_decoded_nar_reader(handle, nar_reader, narinfo, narinfo.url).await {
         Ok(ingested) => Ok(NarIngestion::Ingested(ingested)),
@@ -6063,17 +6149,16 @@ mod tests {
         for (label, compression, ext) in [("zstd", "zstd", "zst"), ("xz", "xz", "xz")] {
             let tmp = tempfile::tempdir().unwrap();
             let push_store = open_test_store(&tmp.path().join("push")).await;
-            let pi = make_signed_pathinfo(&push_store, &format!("tamper-{label}"), b"compressed integrity payload")
-                .await;
+            let pi =
+                make_signed_pathinfo(&push_store, &format!("tamper-{label}"), b"compressed integrity payload").await;
             let cache_dir = tmp.path().join("cache");
             export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
                 .await
                 .unwrap();
 
-            let raw_nar = std::fs::read(
-                cache_dir.join("nar").join(format!("{}.nar", nixbase32::encode(&pi.nar_sha256))),
-            )
-            .unwrap();
+            let raw_nar =
+                std::fs::read(cache_dir.join("nar").join(format!("{}.nar", nixbase32::encode(&pi.nar_sha256))))
+                    .unwrap();
             let compressed = match compression {
                 "zstd" => compress_zstd(&raw_nar),
                 "xz" => {
@@ -6101,7 +6186,8 @@ mod tests {
                 format!("/{NIX_CACHE_INFO_FILE_NAME}"),
                 HttpResponse::ok_text("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n".to_string()),
             );
-            routes_hash.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::ok_text(updated.clone()));
+            routes_hash
+                .insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::ok_text(updated.clone()));
             routes_hash.insert(format!("/{nar_rel_url}"), HttpResponse::ok_bytes(tampered_hash_bytes));
             let server_hash = HttpTestServer::spawn(routes_hash);
             let pull_store_hash = open_test_store(&tmp.path().join("pull-hash")).await;
@@ -6288,12 +6374,15 @@ mod tests {
                             let _ = stream.flush();
                             continue;
                         }
-                        if let Some(HttpResponse::Fixed { status_line, headers, body }) = routes.get(path) {
-                            let mut out = format!(
-                                "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                body.len()
-                            )
-                            .into_bytes();
+                        if let Some(HttpResponse::Fixed {
+                            status_line,
+                            headers,
+                            body,
+                        }) = routes.get(path)
+                        {
+                            let mut out =
+                                format!("{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())
+                                    .into_bytes();
                             for (k, v) in headers {
                                 out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
                             }
@@ -6341,6 +6430,120 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(auth_report.imported_count, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        server_handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_pull_blocks_zstd_skippable_frame_bomb_when_file_size_omitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let pi = make_signed_pathinfo(&push_store, "skippable-bomb", b"tiny-legit-payload").await;
+        let hash_prefix = nixbase32::encode(pi.store_path.digest());
+        let nar_url_path = format!("/nar/{hash_prefix}.nar.zst");
+
+        // Build a valid signed .narinfo with Compression: zstd and NO FileSize / FileHash!
+        let narinfo_body = format!(
+            "StorePath: /nix/store/{}\nURL: nar/{hash_prefix}.nar.zst\nCompression: zstd\nNarHash: sha256:{}\nNarSize: {}\nReferences: \nSig: {}\n",
+            pi.store_path,
+            nixbase32::encode(&pi.nar_sha256),
+            pi.nar_size,
+            pi.signatures[0],
+        );
+        let narinfo_path = format!("/{hash_prefix}.narinfo");
+
+        // Build a zstd skippable-frame bomb (magic 0x184D2A50, 32 KiB payload per frame, 8 frames = 256
+        // KiB, yielding 0 decompressed bytes and far exceeding max_compressed for this tiny
+        // NarSize!).
+        let mut skippable_frame = Vec::with_capacity(8 + 32 * 1024);
+        skippable_frame.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        skippable_frame.extend_from_slice(&(32 * 1024u32).to_le_bytes());
+        skippable_frame.resize(8 + 32 * 1024, 0u8);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let bytes_written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_written_thread = Arc::clone(&bytes_written);
+
+        let server_handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        if path == "/nix-cache-info" {
+                            let body = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else if path == narinfo_path {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                narinfo_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(narinfo_body.as_bytes());
+                        } else if path == nar_url_path {
+                            // Stream chunked zstd skippable frames without Content-Length until client disconnects.
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            );
+                            for _ in 0..64 {
+                                let header = format!("{:x}\r\n", skippable_frame.len());
+                                if stream.write_all(header.as_bytes()).is_err()
+                                    || stream.write_all(&skippable_frame).is_err()
+                                    || stream.write_all(b"\r\n").is_err()
+                                    || stream.flush().is_err()
+                                {
+                                    break;
+                                }
+                                bytes_written_thread.fetch_add(skippable_frame.len(), Ordering::SeqCst);
+                            }
+                            let _ = stream.write_all(b"0\r\n\r\n");
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            }
+        });
+
+        let pull_store = open_test_store(&tmp.path().join("pull-bomb")).await;
+        let base_url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let report = import_paths_from_http_cache(
+            &pull_store,
+            &base_url,
+            std::slice::from_ref(&pi.store_path),
+            &default_pull_options(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.imported_count, 0, "zstd skippable-frame bomb must not be imported");
+        assert!(
+            report.skipped_hash_mismatch_count >= 1,
+            "zstd skippable-frame bomb must be refused cleanly: {report:?}"
+        );
+        // Verify we did not consume all 64 * 32 KiB = 2 MiB of skippable frames!
+        assert!(
+            bytes_written.load(Ordering::SeqCst) < 64 * 32 * 1024,
+            "pull must abort early before draining unbounded skippable frames"
+        );
 
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);

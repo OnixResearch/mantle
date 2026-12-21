@@ -65,6 +65,10 @@ impl FuseDaemon {
     {
         let server = Arc::new(fuse_backend_rs::api::server::Server::new(Arc::new(fs)));
 
+        #[cfg(target_os = "linux")]
+        let mut session = FuseSession::new_with_autounmount(mountpoint.as_ref(), "snix-castore", "", true, true)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        #[cfg(not(target_os = "linux"))]
         let mut session = FuseSession::new(mountpoint.as_ref(), "snix-castore", "", true)
             .map_err(|e| io::Error::other(e.to_string()))?;
 

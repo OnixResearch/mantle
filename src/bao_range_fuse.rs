@@ -110,7 +110,8 @@ pub struct BaoRangeFuseMetrics {
     pub files_exposed: u64,
     /// Number of 16 KiB Bao chunk groups fetched over Iroh QUIC on cache miss.
     pub chunk_faults: u64,
-    /// Number of 16 KiB chunk group reads served from the in-memory `(ino, chunk_group_index)` cache.
+    /// Number of 16 KiB chunk group reads served from the in-memory `(ino, chunk_group_index)`
+    /// cache.
     pub chunk_cache_hits: u64,
     /// Exact Bao-verified bytes transferred over QUIC across all chunk faults (payload + proofs).
     pub bao_bytes_transferred: u64,
@@ -132,10 +133,7 @@ fn os_err(code: libc::c_int) -> io::Error {
 }
 
 fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn split_rel_path(rel_path: &str) -> Result<Vec<&str>, RunError> {
@@ -202,11 +200,7 @@ impl std::fmt::Debug for BaoRangeFuseFs {
 
 impl Drop for BaoRangeFuseFs {
     fn drop(&mut self) {
-        let runtime = self
-            .runtime
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let runtime = self.runtime.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(runtime) = runtime {
             // Shut down in background so dropping inside an outer Tokio runtime never panics.
             runtime.shutdown_background();
@@ -253,10 +247,7 @@ impl BaoRangeFuseFs {
 
         for entry in &manifest.entries {
             if !seen.insert(entry.rel_path.as_str()) {
-                return Err(RunError::Build(format!(
-                    "duplicate manifest rel_path '{}'",
-                    entry.rel_path
-                )));
+                return Err(RunError::Build(format!("duplicate manifest rel_path '{}'", entry.rel_path)));
             }
             if !is_canonical_blake3_hex(&entry.blake3_hex) {
                 return Err(RunError::Build(format!(
@@ -264,12 +255,8 @@ impl BaoRangeFuseFs {
                     entry.rel_path, entry.blake3_hex
                 )));
             }
-            let ticket = parse_raw_blob_ticket(&entry.blob_ticket).map_err(|err| {
-                RunError::Build(format!(
-                    "entry '{}' has invalid blob_ticket: {err}",
-                    entry.rel_path
-                ))
-            })?;
+            let ticket = parse_raw_blob_ticket(&entry.blob_ticket)
+                .map_err(|err| RunError::Build(format!("entry '{}' has invalid blob_ticket: {err}", entry.rel_path)))?;
             let ticket_hash_hex = ticket.hash().to_hex().to_string();
             if ticket_hash_hex != entry.blake3_hex {
                 return Err(RunError::Build(format!(
@@ -279,9 +266,9 @@ impl BaoRangeFuseFs {
             }
 
             let components = split_rel_path(&entry.rel_path)?;
-            let (file_name, dirs) = components.split_last().ok_or_else(|| {
-                RunError::Build(format!("invalid manifest rel_path '{}'", entry.rel_path))
-            })?;
+            let (file_name, dirs) = components
+                .split_last()
+                .ok_or_else(|| RunError::Build(format!("invalid manifest rel_path '{}'", entry.rel_path)))?;
 
             let mut parent_idx = 0usize;
             for dir in dirs {
@@ -350,12 +337,8 @@ impl BaoRangeFuseFs {
         });
         let endpoint = rx
             .recv()
-            .map_err(|err| {
-                RunError::Internal(format!("bao-range endpoint init channel closed: {err}"))
-            })?
-            .map_err(|err| {
-                RunError::Internal(format!("binding persistent bao-range iroh endpoint: {err}"))
-            })?;
+            .map_err(|err| RunError::Internal(format!("bao-range endpoint init channel closed: {err}")))?
+            .map_err(|err| RunError::Internal(format!("binding persistent bao-range iroh endpoint: {err}")))?;
 
         Ok(Self {
             nodes,
@@ -378,9 +361,7 @@ impl BaoRangeFuseFs {
         let bytes_saved_pct = if self.total_virtual_bytes == 0 {
             0.0
         } else {
-            let saved = self
-                .total_virtual_bytes
-                .saturating_sub(bao_bytes_transferred);
+            let saved = self.total_virtual_bytes.saturating_sub(bao_bytes_transferred);
             (saved as f64 / self.total_virtual_bytes as f64) * 100.0
         };
         BaoRangeFuseMetrics {
@@ -471,27 +452,16 @@ impl BaoRangeFuseFs {
             return Ok(cached);
         }
 
-        let group_start = chunk_group_index
-            .checked_mul(BAO_CHUNK_GROUP_BYTES)
-            .ok_or_else(|| os_err(libc::EIO))?;
+        let group_start = chunk_group_index.checked_mul(BAO_CHUNK_GROUP_BYTES).ok_or_else(|| os_err(libc::EIO))?;
         if group_start >= entry.size_bytes {
             return Ok(Arc::new(Vec::new()));
         }
-        let expected_len = usize::try_from(
-            entry
-                .size_bytes
-                .saturating_sub(group_start)
-                .min(BAO_CHUNK_GROUP_BYTES),
-        )
-        .map_err(|_| os_err(libc::EIO))?;
+        let expected_len = usize::try_from(entry.size_bytes.saturating_sub(group_start).min(BAO_CHUNK_GROUP_BYTES))
+            .map_err(|_| os_err(libc::EIO))?;
 
         let handle = {
             let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .as_ref()
-                .ok_or_else(|| os_err(libc::EIO))?
-                .handle()
-                .clone()
+            guard.as_ref().ok_or_else(|| os_err(libc::EIO))?.handle().clone()
         };
 
         let result = handle
@@ -635,13 +605,7 @@ impl FileSystem for BaoRangeFuseFs {
         Ok(())
     }
 
-    fn releasedir(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _flags: u32,
-        _handle: Self::Handle,
-    ) -> io::Result<()> {
+    fn releasedir(&self, _ctx: &Context, _inode: Self::Inode, _flags: u32, _handle: Self::Handle) -> io::Result<()> {
         Ok(())
     }
 
@@ -687,9 +651,7 @@ impl FileSystem for BaoRangeFuseFs {
             return Ok(0);
         }
 
-        let read_end = offset
-            .saturating_add(u64::from(size))
-            .min(entry.size_bytes);
+        let read_end = offset.saturating_add(u64::from(size)).min(entry.size_bytes);
         let read_len = usize::try_from(read_end - offset).map_err(|_| os_err(libc::EIO))?;
         let first_group = offset / BAO_CHUNK_GROUP_BYTES;
         let last_group = (read_end - 1) / BAO_CHUNK_GROUP_BYTES;
@@ -748,13 +710,7 @@ impl FileSystem for BaoRangeFuseFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn symlink(
-        &self,
-        _ctx: &Context,
-        _linkname: &CStr,
-        _parent: Self::Inode,
-        _name: &CStr,
-    ) -> io::Result<Entry> {
+    fn symlink(&self, _ctx: &Context, _linkname: &CStr, _parent: Self::Inode, _name: &CStr) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -770,14 +726,7 @@ impl FileSystem for BaoRangeFuseFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn mkdir(
-        &self,
-        _ctx: &Context,
-        _parent: Self::Inode,
-        _name: &CStr,
-        _mode: u32,
-        _umask: u32,
-    ) -> io::Result<Entry> {
+    fn mkdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr, _mode: u32, _umask: u32) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -801,13 +750,7 @@ impl FileSystem for BaoRangeFuseFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn link(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _newparent: Self::Inode,
-        _newname: &CStr,
-    ) -> io::Result<Entry> {
+    fn link(&self, _ctx: &Context, _inode: Self::Inode, _newparent: Self::Inode, _newname: &CStr) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -903,11 +846,7 @@ impl BaoRangeMountHandle {
     }
 
     fn unmount_inner(&self) -> Result<(), RunError> {
-        let maybe_session = self
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let maybe_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).take();
         let mut first_err: Option<RunError> = None;
         if let Some(mut session) = maybe_session {
             if let Err(err) = session.umount() {
@@ -926,12 +865,7 @@ impl BaoRangeMountHandle {
             }
             drop(session);
         }
-        let workers = mem::take(
-            &mut *self
-                .workers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let workers = mem::take(&mut *self.workers.lock().unwrap_or_else(PoisonError::into_inner));
         for worker in workers {
             let _ = worker.join();
         }
@@ -988,14 +922,7 @@ pub fn mount_bao_range_fuse(
     mountpoint: &Path,
     num_threads: usize,
 ) -> Result<BaoRangeMountHandle, RunError> {
-    mount_bao_range_fuse_with_options(
-        manifest,
-        mountpoint,
-        num_threads,
-        false,
-        false,
-        DEFAULT_RANGE_FETCH_TIMEOUT,
-    )
+    mount_bao_range_fuse_with_options(manifest, mountpoint, num_threads, false, false, DEFAULT_RANGE_FETCH_TIMEOUT)
 }
 
 /// Same as [`mount_bao_range_fuse`], with explicit relay, loopback, and per-chunk timeout controls.
@@ -1008,27 +935,16 @@ pub fn mount_bao_range_fuse_with_options(
     fetch_timeout: Duration,
 ) -> Result<BaoRangeMountHandle, RunError> {
     let thread_count = num_threads.max(1);
-    let fs = Arc::new(BaoRangeFuseFs::with_options(
-        manifest,
-        relay_enabled,
-        loopback_only,
-        fetch_timeout,
-    )?);
+    let fs = Arc::new(BaoRangeFuseFs::with_options(manifest, relay_enabled, loopback_only, fetch_timeout)?);
     let server = Arc::new(Server::new(Arc::clone(&fs)));
 
-    let mut session = FuseSession::new(mountpoint, FUSE_FS_NAME, "", true).map_err(|err| {
-        RunError::Internal(format!(
-            "initializing bao-range FUSE session at {}: {err}",
-            mountpoint.display()
-        ))
+    let mut session = FuseSession::new_with_autounmount(mountpoint, FUSE_FS_NAME, "", true, true).map_err(|err| {
+        RunError::Internal(format!("initializing bao-range FUSE session at {}: {err}", mountpoint.display()))
     })?;
     session.set_allow_other(false);
-    session.mount().map_err(|err| {
-        RunError::Internal(format!(
-            "mounting bao-range FUSE at {}: {err}",
-            mountpoint.display()
-        ))
-    })?;
+    session
+        .mount()
+        .map_err(|err| RunError::Internal(format!("mounting bao-range FUSE at {}: {err}", mountpoint.display())))?;
     let canonical_mountpoint = session.mountpoint().to_path_buf();
 
     let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
@@ -1047,10 +963,9 @@ pub fn mount_bao_range_fuse_with_options(
                     Err(err) => Some(format!("spawning bao-range FUSE worker #{idx}: {err}")),
                 }
             }
-            Err(err) => Some(format!(
-                "creating bao-range FUSE channel #{idx} at {}: {err}",
-                canonical_mountpoint.display()
-            )),
+            Err(err) => {
+                Some(format!("creating bao-range FUSE channel #{idx} at {}: {err}", canonical_mountpoint.display()))
+            }
         };
         if let Some(message) = failure {
             let _ = session.umount();
@@ -1084,9 +999,7 @@ mod tests {
     use super::*;
 
     fn patterned_256k() -> Vec<u8> {
-        (0usize..(256 * 1024))
-            .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xff) as u8)
-            .collect()
+        (0usize..(256 * 1024)).map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xff) as u8).collect()
     }
 
     fn fuse_available() -> bool {
@@ -1106,10 +1019,7 @@ mod tests {
             }],
         };
         let json = serde_json::to_string(&m).expect("serialize");
-        assert_eq!(
-            serde_json::from_str::<BaoRangeManifest>(&json).expect("deserialize"),
-            m
-        );
+        assert_eq!(serde_json::from_str::<BaoRangeManifest>(&json).expect("deserialize"), m);
 
         let err = BaoRangeFuseFs::new(m.clone()).expect_err("invalid ticket must fail");
         assert!(err.message().contains("invalid blob_ticket"));
@@ -1122,10 +1032,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_fuse_3_bao_range_256k_faults_only_single_chunk_caches_and_enforces_erofs() {
-        assert!(
-            fuse_available(),
-            "/dev/fuse is required for the live FUSE 3 Bao chunk-range test"
-        );
+        assert!(fuse_available(), "/dev/fuse is required for the live FUSE 3 Bao chunk-range test");
 
         let tmp = TempDir::new().expect("tempdir");
         let src_path = tmp.path().join("blob256k.bin");
@@ -1194,11 +1101,7 @@ mod tests {
             "expected <= 32768 Bao bytes transferred, got {}",
             m1.bao_bytes_transferred
         );
-        assert!(
-            m1.bytes_saved_pct >= 80.0,
-            "expected >= 80.0% bytes saved, got {:.2}%",
-            m1.bytes_saved_pct
-        );
+        assert!(m1.bytes_saved_pct >= 80.0, "expected >= 80.0% bytes saved, got {:.2}%", m1.bytes_saved_pct);
 
         // 3. Second read of same offset -> chunk_cache_hits >= 1, chunk_faults unchanged!
         let mut buf2 = vec![0u8; 4096];
@@ -1215,10 +1118,7 @@ mod tests {
             "second read of same chunk group must hit cache, got {}",
             m2.chunk_cache_hits
         );
-        assert_eq!(
-            m2.chunk_faults, m1.chunk_faults,
-            "cached read must not trigger additional chunk faults"
-        );
+        assert_eq!(m2.chunk_faults, m1.chunk_faults, "cached read must not trigger additional chunk faults");
         assert_eq!(m2.bao_bytes_transferred, m1.bao_bytes_transferred);
 
         // 4. Write attempts -> EROFS.
@@ -1228,21 +1128,12 @@ mod tests {
             fs::create_dir(root.join("newdir")).expect_err("mkdir"),
             fs::remove_file(&file_path).expect_err("unlink"),
         ] {
-            assert_eq!(
-                err.raw_os_error(),
-                Some(libc::EROFS),
-                "expected EROFS, got {err}"
-            );
+            assert_eq!(err.raw_os_error(), Some(libc::EROFS), "expected EROFS, got {err}");
         }
 
         // 5. Clean unmount.
         handle.unmount().expect("clean unmount");
-        assert!(
-            fs::read_dir(&mountpoint)
-                .expect("empty mountpoint dir after unmount")
-                .next()
-                .is_none()
-        );
+        assert!(fs::read_dir(&mountpoint).expect("empty mountpoint dir after unmount").next().is_none());
 
         share.shutdown().await;
     }

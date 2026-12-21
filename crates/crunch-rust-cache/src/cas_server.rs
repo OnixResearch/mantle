@@ -16,9 +16,11 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -50,6 +52,8 @@ use crunch_rust_cache_core::cas_http::verify_object_digest;
 use crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest;
 use crunch_rust_cache_core::fleet_peers::rank_peers_for_host;
 use crunch_rust_cache_core::shared::SHARED_RUST_ENVELOPE_REF_PREFIX;
+use crunch_rust_cache_core::shared::SignedRustResultEnvelope;
+use crunch_rust_cache_core::shared::validate_signed_rust_result_envelope;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -69,6 +73,19 @@ const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_WAKE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
+const CAS_HTTP_WORKER_THREADS: usize = 16;
+const CAS_HTTP_PENDING_QUEUE_CAP: usize = 128;
+
+fn constant_time_eq_bytes(provided: &[u8], expected: &[u8]) -> bool {
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&a, &b) in provided.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
 
 /// Errors returned by the CAS HTTP server, directory store, and client.
 #[derive(Debug, Error)]
@@ -272,10 +289,16 @@ impl CasDirectoryStore {
             context: format!("sync-cas-temp:{}", target_path.display()),
             source,
         })?;
-        temp.persist(&target_path).map_err(|error| CasServerError::Io {
-            context: format!("persist-cas-object:{}", target_path.display()),
-            source: error.error,
-        })?;
+        match temp.persist_noclobber(&target_path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(CasServerError::Io {
+                    context: format!("persist-cas-object-noclobber:{}", target_path.display()),
+                    source: error.error,
+                });
+            }
+        }
 
         assert!(target_path.is_file());
         Ok(())
@@ -441,9 +464,21 @@ impl CasDirectoryStore {
             }
             SharedRustCasRoute::Envelope { envelope_id } => {
                 validate_shared_metadata_size(bytes.len())?;
-                let _parsed = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| {
-                    CasServerError::Protocol(CasHttpError::MalformedRequest("invalid-envelope-json".to_string()))
+                let signed = serde_json::from_slice::<SignedRustResultEnvelope>(bytes).map_err(|_| {
+                    CasServerError::Protocol(CasHttpError::MalformedRequest("invalid-envelope-schema".to_string()))
                 })?;
+                validate_signed_rust_result_envelope(&signed).map_err(|err| {
+                    CasServerError::Protocol(CasHttpError::MalformedRequest(format!(
+                        "invalid-envelope-digest:{}",
+                        err.code()
+                    )))
+                })?;
+                let expected_envelope_ref = format!("{SHARED_RUST_ENVELOPE_REF_PREFIX}{}", envelope_id.as_str());
+                if signed.envelope.envelope_ref != expected_envelope_ref {
+                    return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                        "envelope-id-digest-mismatch".to_string(),
+                    )));
+                }
                 self.shared_envelope_path(envelope_id)
             }
             SharedRustCasRoute::Object { object_id } => {
@@ -461,7 +496,8 @@ impl CasDirectoryStore {
             source,
         })?;
 
-        if if_none_match && target_path.exists() {
+        let _ = if_none_match;
+        if target_path.exists() {
             return Err(CasServerError::Protocol(CasHttpError::PreconditionFailed(route.canonical_path())));
         }
 
@@ -477,23 +513,18 @@ impl CasDirectoryStore {
             context: format!("sync-shared-rust-temp:{}", target_path.display()),
             source,
         })?;
-        if if_none_match {
-            temp.persist_noclobber(&target_path).map_err(|error| {
-                if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                    CasServerError::Protocol(CasHttpError::PreconditionFailed(route.canonical_path()))
-                } else {
-                    CasServerError::Io {
-                        context: format!("persist-shared-rust-noclobber:{}", target_path.display()),
-                        source: error.error,
-                    }
+        // Unconditional persist_noclobber: immutable CAS/envelope/candidate routes can never be
+        // overwritten even when the client omits `If-None-Match: *`.
+        temp.persist_noclobber(&target_path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                CasServerError::Protocol(CasHttpError::PreconditionFailed(route.canonical_path()))
+            } else {
+                CasServerError::Io {
+                    context: format!("persist-shared-rust-noclobber:{}", target_path.display()),
+                    source: error.error,
                 }
-            })?;
-        } else {
-            temp.persist(&target_path).map_err(|error| CasServerError::Io {
-                context: format!("persist-shared-rust:{}", target_path.display()),
-                source: error.error,
-            })?;
-        }
+            }
+        })?;
         assert!(target_path.is_file());
         Ok(())
     }
@@ -519,10 +550,12 @@ fn read_bounded_optional_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<
         }
     };
     let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| CasServerError::Io {
-        context: format!("read-shared-rust-file:{}", path.display()),
-        source,
-    })?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| CasServerError::Io {
+            context: format!("read-shared-rust-file:{}", path.display()),
+            source,
+        })?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge {
             size: bytes.len(),
@@ -561,6 +594,7 @@ pub struct CasHttpServer {
     metrics: Arc<CasMetrics>,
     transport_mode: CasTransportMode,
     read_through: Option<Arc<CasReadThroughConfig>>,
+    put_bearer_token: Option<Arc<String>>,
 }
 
 impl CasHttpServer {
@@ -605,7 +639,19 @@ impl CasHttpServer {
             metrics: Arc::new(CasMetrics::new()),
             transport_mode,
             read_through: None,
+            put_bearer_token: None,
         })
+    }
+
+    /// Require a shared bearer token on `PUT` requests (verified in constant time).
+    /// Non-loopback `PUT` requests are refused fail-closed when no bearer token is configured.
+    #[must_use]
+    pub fn with_put_bearer_token(mut self, token: impl Into<String>) -> Self {
+        let tok = token.into();
+        if !tok.trim().is_empty() {
+            self.put_bearer_token = Some(Arc::new(tok));
+        }
+        self
     }
 
     /// Enable bounded 1-hop BLAKE3-verified read-through peer fetching on local
@@ -691,45 +737,92 @@ impl CasHttpServer {
             context: "accept-cas-connection".to_string(),
             source,
         })?;
-        handle_connection(stream, &self.store, &self.metrics, self.transport_mode, self.read_through.as_deref())
+        handle_connection(
+            stream,
+            self.local_addr,
+            &self.store,
+            &self.metrics,
+            self.transport_mode,
+            self.read_through.as_deref(),
+            self.put_bearer_token.as_deref().map(String::as_str),
+        )
     }
 
-    /// Spawn the server accept loop on a dedicated background thread.
+    /// Spawn the server accept loop and a bounded worker thread pool so a stalled client cannot
+    /// block the accept thread or other connections.
     pub fn spawn(self) -> Result<CasServerHandle, CasServerError> {
         let local_addr = self.local_addr;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_worker = Arc::clone(&shutdown);
+        let shutdown_accept = Arc::clone(&shutdown);
         let listener = self.listener;
-        let store = self.store;
+        let store = Arc::new(self.store);
         let metrics = Arc::clone(&self.metrics);
-        let metrics_worker = self.metrics;
         let transport_mode = self.transport_mode;
         let read_through = self.read_through;
+        let put_bearer_token = self.put_bearer_token;
+
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(CAS_HTTP_PENDING_QUEUE_CAP);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(CAS_HTTP_WORKER_THREADS);
+        for worker_idx in 0..CAS_HTTP_WORKER_THREADS {
+            let rx_worker = Arc::clone(&rx);
+            let store_worker = Arc::clone(&store);
+            let metrics_worker = Arc::clone(&metrics);
+            let read_through_worker = read_through.clone();
+            let put_token_worker = put_bearer_token.clone();
+            let worker_handle = thread::Builder::new()
+                .name(format!("mantle-cas-http-w{worker_idx}"))
+                .spawn(move || {
+                    loop {
+                        let stream = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
+                            };
+                            match guard.recv() {
+                                Ok(stream) => stream,
+                                Err(_) => break,
+                            }
+                        };
+                        let _ = handle_connection(
+                            stream,
+                            local_addr,
+                            &store_worker,
+                            &metrics_worker,
+                            transport_mode,
+                            read_through_worker.as_deref(),
+                            put_token_worker.as_deref().map(String::as_str),
+                        );
+                    }
+                })
+                .map_err(|source| CasServerError::Io {
+                    context: format!("spawn-cas-http-worker-{worker_idx}"),
+                    source,
+                })?;
+            workers.push(worker_handle);
+        }
 
         let join = thread::Builder::new()
             .name("mantle-cas-http".to_string())
             .spawn(move || {
-                while !shutdown_worker.load(Ordering::Acquire) {
+                while !shutdown_accept.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if shutdown_worker.load(Ordering::Acquire) {
+                            if shutdown_accept.load(Ordering::Acquire) {
                                 break;
                             }
-                            let _ = handle_connection(
-                                stream,
-                                &store,
-                                &metrics_worker,
-                                transport_mode,
-                                read_through.as_deref(),
-                            );
+                            if tx.try_send(stream).is_err() {
+                                // Queue saturated: drop excess connection cleanly rather than
+                                // blocking accept.
+                            }
                         }
                         Err(_) => {
-                            if shutdown_worker.load(Ordering::Acquire) {
+                            if shutdown_accept.load(Ordering::Acquire) {
                                 break;
                             }
                         }
                     }
                 }
+                drop(tx);
             })
             .map_err(|source| CasServerError::Io {
                 context: "spawn-cas-http-thread".to_string(),
@@ -742,6 +835,7 @@ impl CasHttpServer {
             metrics,
             transport_mode,
             join: Some(join),
+            workers,
         })
     }
 }
@@ -753,6 +847,7 @@ pub struct CasServerHandle {
     metrics: Arc<CasMetrics>,
     transport_mode: CasTransportMode,
     join: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl CasServerHandle {
@@ -762,7 +857,7 @@ impl CasServerHandle {
         self.local_addr
     }
 
-    /// Return the shared atomic metrics counters for the running server.
+    /// Return the shared atomic metrics counters for this server.
     #[must_use]
     pub const fn metrics(&self) -> &Arc<CasMetrics> {
         &self.metrics
@@ -774,7 +869,7 @@ impl CasServerHandle {
         self.transport_mode
     }
 
-    /// Signal shutdown, wake the accept loop, and join the server thread.
+    /// Signal shutdown, wake the accept loop, and join the accept and worker threads.
     pub fn shutdown(mut self) {
         self.stop_inner();
     }
@@ -784,6 +879,9 @@ impl CasServerHandle {
         let _ = TcpStream::connect_timeout(&SocketAddr::V4(self.local_addr), SHUTDOWN_WAKE_TIMEOUT);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -1288,14 +1386,48 @@ impl CasHttpClient {
     }
 }
 
+fn authorize_put_request(
+    header_lines: &[&str],
+    local_addr: SocketAddrV4,
+    peer_is_loopback: bool,
+    put_bearer_token: Option<&str>,
+) -> Result<(), (u16, &'static str, &'static str)> {
+    if let Some(expected_token) = put_bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        let provided = header_lines.iter().find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if !name.trim().eq_ignore_ascii_case("authorization") {
+                return None;
+            }
+            let mut parts = val.trim().splitn(2, char::is_whitespace);
+            let scheme = parts.next().unwrap_or("");
+            let token = parts.next().map(str::trim).unwrap_or("");
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
+        });
+        let Some(token) = provided else {
+            return Err((401, "Unauthorized", "missing-bearer-token"));
+        };
+        if !constant_time_eq_bytes(token.as_bytes(), expected_token.as_bytes()) {
+            return Err((401, "Unauthorized", "invalid-bearer-token"));
+        }
+        return Ok(());
+    }
+    if !local_addr.ip().is_loopback() || !peer_is_loopback {
+        return Err((403, "Forbidden", "non-loopback-put-requires-bearer-auth"));
+    }
+    Ok(())
+}
+
 fn handle_connection(
     mut stream: TcpStream,
+    local_addr: SocketAddrV4,
     store: &CasDirectoryStore,
     metrics: &CasMetrics,
     transport_mode: CasTransportMode,
     read_through: Option<&CasReadThroughConfig>,
+    put_bearer_token: Option<&str>,
 ) -> Result<(), CasServerError> {
     configure_stream_timeouts(&stream, DEFAULT_IO_TIMEOUT)?;
+    let peer_is_loopback = stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
 
     let (head_bytes, body_prefix) = match read_http_head(&mut stream) {
         Ok(parsed) => parsed,
@@ -1337,7 +1469,7 @@ fn handle_connection(
         line.split_once(':')
             .is_some_and(|(name, val)| name.trim().eq_ignore_ascii_case("if-none-match") && val.trim() == "*")
     });
-    let content_length = match parse_content_length(header_lines.into_iter()) {
+    let content_length = match parse_content_length(header_lines.iter().copied()) {
         Ok(len) => len,
         Err(error) => {
             write_error_response(&mut stream, &error)?;
@@ -1396,6 +1528,16 @@ fn handle_connection(
             Err(error) => write_internal_error(&mut stream, &error.to_string()),
         },
         CasRequest::PutObject(id) => {
+            if let Err((status, reason, detail)) =
+                authorize_put_request(&header_lines, local_addr, peer_is_loopback, put_bearer_token)
+            {
+                let body = serde_json::to_vec(&ErrorBody {
+                    error: "auth-rejected".to_string(),
+                    detail: detail.to_string(),
+                })
+                .unwrap_or_default();
+                return write_http_response(&mut stream, status, reason, "application/json", &body);
+            }
             let Some(expected_len) = content_length else {
                 write_error_response(
                     &mut stream,
@@ -1508,6 +1650,16 @@ fn handle_connection(
             }
         }
         CasRequest::PutSharedRust(route) => {
+            if let Err((status, reason, detail)) =
+                authorize_put_request(&header_lines, local_addr, peer_is_loopback, put_bearer_token)
+            {
+                let body = serde_json::to_vec(&ErrorBody {
+                    error: "auth-rejected".to_string(),
+                    detail: detail.to_string(),
+                })
+                .unwrap_or_default();
+                return write_http_response(&mut stream, status, reason, "application/json", &body);
+            }
             let Some(expected_len) = content_length else {
                 write_error_response(
                     &mut stream,
@@ -2872,13 +3024,10 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let blobs: Arc<dyn BlobService> = Arc::new(MemoryBlobService::default());
             let dirs: Arc<dyn DirectoryService> = Arc::new(
-                RedbDirectoryService::new(
-                    "shared-p2p-test".to_string(),
-                    RedbDirectoryServiceConfig {
-                        path: Some(dir.join("dirs.redb")),
-                        ..Default::default()
-                    },
-                )
+                RedbDirectoryService::new("shared-p2p-test".to_string(), RedbDirectoryServiceConfig {
+                    path: Some(dir.join("dirs.redb")),
+                    ..Default::default()
+                })
                 .await
                 .unwrap(),
             );
@@ -3013,8 +3162,8 @@ mod tests {
         assert_eq!(fs::read(consumer_out.join("libp2p_crate.rlib")).unwrap(), artifact_payload);
         assert!(handle_b_http.metrics().snapshot().peer_hits >= 1);
 
-        // 6. Shut down Host A completely; Host B must still serve the locally cached shared
-        //    result to a fresh consumer!
+        // 6. Shut down Host A completely; Host B must still serve the locally cached shared result to a
+        //    fresh consumer!
         server_a_iroh.shutdown();
         handle_a_http.shutdown();
 
@@ -3043,5 +3192,84 @@ mod tests {
             canonical_7780.source_id(),
             "mantle-rust-source://blake3/3bb60c72c5c1a3ea54864cb56a7952f827fd309794b901886cc2d1dad9343e92"
         );
+    }
+
+    #[test]
+    fn cas_server_enforces_envelope_schema_noclobber_put_bearer_auth_and_concurrent_workers() {
+        let root = TempDir::new().expect("tempdir");
+
+        // 1. Envelope PUT rejects arbitrary/non-envelope JSON and mismatched envelope_id.
+        let store = CasDirectoryStore::open(root.path().join("store-unit")).expect("open store");
+        let fake_id = CasObjectId::parse(&"1".repeat(64)).expect("id");
+        let env_route = SharedRustCasRoute::Envelope {
+            envelope_id: fake_id.clone(),
+        };
+        let err = store.put_shared_rust(&env_route, br#"{"arbitrary":true}"#, false).unwrap_err();
+        assert!(matches!(err, CasServerError::Protocol(CasHttpError::MalformedRequest(_))));
+
+        // 2. Unconditional noclobber: omitting If-None-Match still refuses overwriting existing object.
+        let payload = b"immutable-shared-object";
+        let obj_id = CasObjectId::from_bytes(payload);
+        let obj_route = SharedRustCasRoute::Object { object_id: obj_id };
+        store.put_shared_rust(&obj_route, payload, false).expect("first put");
+        let clobber = store.put_shared_rust(&obj_route, payload, false).unwrap_err();
+        assert!(matches!(clobber, CasServerError::Protocol(CasHttpError::PreconditionFailed(_))));
+
+        // 3. Non-loopback PUT refused when no bearer token is configured.
+        let tailscale_addr = SocketAddrV4::new(std::net::Ipv4Addr::new(100, 64, 0, 10), 7780);
+        assert_eq!(
+            authorize_put_request(&[], tailscale_addr, false, None),
+            Err((403, "Forbidden", "non-loopback-put-requires-bearer-auth"))
+        );
+        assert_eq!(
+            authorize_put_request(
+                &["Authorization: Bearer secret-cas-tok"],
+                tailscale_addr,
+                false,
+                Some("secret-cas-tok")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_put_request(&["Authorization: Bearer wrong"], tailscale_addr, false, Some("secret-cas-tok")),
+            Err((401, "Unauthorized", "invalid-bearer-token"))
+        );
+
+        // 4. Live HTTP server enforces bearer auth on PUT AND serves health concurrently while another
+        //    socket is stalled (proving worker pool does not block accept thread!).
+        let handle = CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), root.path().join("store-live"))
+            .expect("bind cas")
+            .with_put_bearer_token("cas-live-secret")
+            .spawn()
+            .expect("spawn cas");
+        let addr = SocketAddr::V4(handle.local_addr());
+
+        // Hold one stalled connection open without sending HTTP headers.
+        let _stalled = TcpStream::connect(addr).expect("connect stalled socket");
+
+        // Another connection immediately succeeds on GET /v1/cas/health!
+        let client = CasHttpClient::default();
+        client.health(addr).expect("concurrent health check must not be blocked by stalled socket");
+
+        // Unauthenticated PUT fails with 401.
+        let put_payload = b"hello-auth-cas";
+        let put_id = CasObjectId::from_bytes(put_payload);
+        let unauth_err = client.put_object(addr, &put_id, put_payload).unwrap_err();
+        assert!(matches!(unauth_err, CasServerError::RemoteStatus { status: 401, .. }));
+
+        // Authenticated PUT with Bearer token succeeds with 200.
+        let mut raw = TcpStream::connect(addr).expect("connect auth put");
+        let req = format!(
+            "PUT /v1/cas/objects/{put_id} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer cas-live-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            put_payload.len()
+        );
+        raw.write_all(req.as_bytes()).unwrap();
+        raw.write_all(put_payload).unwrap();
+        raw.flush().unwrap();
+        let (status, _) = read_http_response(&mut raw).expect("read auth put response");
+        assert_eq!(status, 200);
+
+        drop(_stalled);
+        handle.shutdown();
     }
 }

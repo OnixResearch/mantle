@@ -158,10 +158,7 @@ impl MemoryBaoFetcher {
 
     /// Store `bytes` under an arbitrary key (used to simulate tampered or poisoned blobs).
     pub fn insert_unchecked(&self, blake3_hex: String, bytes: Vec<u8>) {
-        self.blobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(blake3_hex, bytes);
+        self.blobs.lock().unwrap_or_else(PoisonError::into_inner).insert(blake3_hex, bytes);
     }
 
     /// Number of fetch calls served (successful or not).
@@ -181,10 +178,7 @@ impl BaoSliceFetcher for MemoryBaoFetcher {
             .get(&entry.blake3_hex)
             .cloned()
             .ok_or_else(|| {
-                RunError::Build(format!(
-                    "blob {} for '{}' not found in memory store",
-                    entry.blake3_hex, entry.rel_path
-                ))
+                RunError::Build(format!("blob {} for '{}' not found in memory store", entry.blake3_hex, entry.rel_path))
             })?;
         verify_entry_bytes(entry, &bytes)?;
         Ok(bytes)
@@ -254,10 +248,7 @@ impl IrohTicketBaoFetcher {
 
     fn cache_path(&self, entry: &VirtualOutputEntry) -> Result<PathBuf, RunError> {
         if !is_canonical_blake3_hex(&entry.blake3_hex) {
-            return Err(RunError::Build(format!(
-                "entry '{}' has non-canonical blake3 digest",
-                entry.rel_path
-            )));
+            return Err(RunError::Build(format!("entry '{}' has non-canonical blake3 digest", entry.rel_path)));
         }
         Ok(self.cache_dir.join(format!("{}.blob", entry.blake3_hex)))
     }
@@ -282,9 +273,10 @@ impl BaoSliceFetcher for IrohTicketBaoFetcher {
             // Corrupt cache file: discard and re-pull.
             let _ = std::fs::remove_file(&cache_path);
         }
-        let ticket = entry.blob_ticket.as_deref().ok_or_else(|| {
-            RunError::Build(format!("entry '{}' has no blob_ticket to fault from", entry.rel_path))
-        })?;
+        let ticket = entry
+            .blob_ticket
+            .as_deref()
+            .ok_or_else(|| RunError::Build(format!("entry '{}' has no blob_ticket to fault from", entry.rel_path)))?;
         let handle = {
             let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
             guard
@@ -576,7 +568,11 @@ impl ZeroMatFuseFs {
     }
 
     /// Fault `entry` through the fetcher exactly once (concurrent readers serialize per file).
-    fn faulted_bytes(&self, entry: &VirtualOutputEntry, slot: &Mutex<Option<Arc<Vec<u8>>>>) -> io::Result<Arc<Vec<u8>>> {
+    fn faulted_bytes(
+        &self,
+        entry: &VirtualOutputEntry,
+        slot: &Mutex<Option<Arc<Vec<u8>>>>,
+    ) -> io::Result<Arc<Vec<u8>>> {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(bytes) = guard.as_ref() {
             self.metrics.cache_hits.fetch_add(1, Ordering::SeqCst);
@@ -589,9 +585,7 @@ impl ZeroMatFuseFs {
         match fetched {
             Ok(bytes) => {
                 self.metrics.files_faulted.fetch_add(1, Ordering::SeqCst);
-                self.metrics
-                    .bytes_faulted
-                    .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+                self.metrics.bytes_faulted.fetch_add(bytes.len() as u64, Ordering::SeqCst);
                 let bytes = Arc::new(bytes);
                 *guard = Some(Arc::clone(&bytes));
                 Ok(bytes)
@@ -615,8 +609,10 @@ impl FileSystem for ZeroMatFuseFs {
     type Handle = u64;
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        let wanted =
-            FsOptions::ASYNC_READ | FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO | FsOptions::PARALLEL_DIROPS;
+        let wanted = FsOptions::ASYNC_READ
+            | FsOptions::DO_READDIRPLUS
+            | FsOptions::READDIRPLUS_AUTO
+            | FsOptions::PARALLEL_DIROPS;
         Ok(wanted & capable)
     }
 
@@ -1009,16 +1005,13 @@ pub fn mount_zero_mat_fuse(
     let fs = Arc::new(ZeroMatFuseFs::new(manifest, fetcher)?);
     let server = Arc::new(Server::new(Arc::clone(&fs)));
 
-    let mut session = FuseSession::new(mountpoint, FUSE_FS_NAME, "", true).map_err(|err| {
-        RunError::Internal(format!(
-            "initializing zero-mat FUSE session at {}: {err}",
-            mountpoint.display()
-        ))
+    let mut session = FuseSession::new_with_autounmount(mountpoint, FUSE_FS_NAME, "", true, true).map_err(|err| {
+        RunError::Internal(format!("initializing zero-mat FUSE session at {}: {err}", mountpoint.display()))
     })?;
     session.set_allow_other(false);
-    session.mount().map_err(|err| {
-        RunError::Internal(format!("mounting zero-mat FUSE at {}: {err}", mountpoint.display()))
-    })?;
+    session
+        .mount()
+        .map_err(|err| RunError::Internal(format!("mounting zero-mat FUSE at {}: {err}", mountpoint.display())))?;
     let canonical_mountpoint = session.mountpoint().to_path_buf();
 
     let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
@@ -1037,10 +1030,9 @@ pub fn mount_zero_mat_fuse(
                     Err(err) => Some(format!("spawning zero-mat FUSE worker #{idx}: {err}")),
                 }
             }
-            Err(err) => Some(format!(
-                "creating zero-mat FUSE channel #{idx} at {}: {err}",
-                canonical_mountpoint.display()
-            )),
+            Err(err) => {
+                Some(format!("creating zero-mat FUSE channel #{idx} at {}: {err}", canonical_mountpoint.display()))
+            }
         };
         if let Some(message) = failure {
             let _ = session.umount();
@@ -1110,10 +1102,7 @@ mod tests {
         let fetcher = Arc::new(MemoryBaoFetcher::new());
         for bad in ["", "/abs", "a//b", "a/../b", "./a", "a/", "nul\0byte"] {
             let m = manifest(vec![entry(bad, b"x", 0o644)]);
-            assert!(
-                ZeroMatFuseFs::new(m, fetcher.clone()).is_err(),
-                "path {bad:?} must be rejected"
-            );
+            assert!(ZeroMatFuseFs::new(m, fetcher.clone()).is_err(), "path {bad:?} must be rejected");
         }
         let dup = manifest(vec![entry("a", b"x", 0o644), entry("a", b"x", 0o644)]);
         assert!(ZeroMatFuseFs::new(dup, fetcher.clone()).is_err());

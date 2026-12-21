@@ -1,8 +1,8 @@
 //! Live FUSE 3 lazy streaming `/nix/store` filesystem backed by [`LazyStoreBackend`].
 //!
 //! Exposes a read-only POSIX view of a lazily hydrated closure where:
-//! - Metadata operations (`lookup`, `getattr`, `readdir`, `readdirplus`, `readlink`, `statfs`)
-//!   are answered directly from [`LazyStoreBackend::table`] in microseconds with **zero NAR
+//! - Metadata operations (`lookup`, `getattr`, `readdir`, `readdirplus`, `readlink`, `statfs`) are
+//!   answered directly from [`LazyStoreBackend::table`] in microseconds with **zero NAR
 //!   downloads**.
 //! - Regular-file `read` operations trigger coalesced, on-demand NAR materialization of **only**
 //!   the single owning store path on first read via [`LazyStoreBackend::read`].
@@ -120,9 +120,7 @@ pub struct LazyFuseFs {
 
 impl std::fmt::Debug for LazyFuseFs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LazyFuseFs")
-            .field("backend", &self.backend)
-            .finish_non_exhaustive()
+        f.debug_struct("LazyFuseFs").field("backend", &self.backend).finish_non_exhaustive()
     }
 }
 
@@ -164,10 +162,7 @@ impl FileSystem for LazyFuseFs {
         let Ok(name_str) = name.to_str() else {
             return Err(os_err(libc::ENOENT));
         };
-        let attr = self
-            .backend
-            .lookup(parent, name_str)
-            .ok_or_else(|| os_err(libc::ENOENT))?;
+        let attr = self.backend.lookup(parent, name_str).ok_or_else(|| os_err(libc::ENOENT))?;
         Ok(lazy_attr_to_fuse_entry(attr))
     }
 
@@ -327,13 +322,10 @@ impl FileSystem for LazyFuseFs {
             Some(_) => return Err(os_err(libc::EINVAL)),
             None => return Err(os_err(libc::ENOENT)),
         }
-        let bytes = self
-            .rt_handle
-            .block_on(self.backend.read(inode, offset, u64::from(size)))
-            .map_err(|err| {
-                tracing::warn!(inode, offset, size, %err, "lazy FUSE on-demand read failed");
-                os_err(libc::EIO)
-            })?;
+        let bytes = self.rt_handle.block_on(self.backend.read(inode, offset, u64::from(size))).map_err(|err| {
+            tracing::warn!(inode, offset, size, %err, "lazy FUSE on-demand read failed");
+            os_err(libc::EIO)
+        })?;
         w.write_all(&bytes)?;
         Ok(bytes.len())
     }
@@ -342,9 +334,7 @@ impl FileSystem for LazyFuseFs {
         // SAFETY: `statvfs64` is a plain C struct with only POD integer fields.
         let mut st: statvfs64 = unsafe { mem::zeroed() };
         let metrics = self.backend.metrics();
-        let total_bytes = metrics
-            .nar_bytes_materialized
-            .saturating_add(metrics.bytes_avoided_estimate);
+        let total_bytes = metrics.nar_bytes_materialized.saturating_add(metrics.bytes_avoided_estimate);
         let blk = u64::from(FUSE_BLKSIZE);
         st.f_bsize = blk;
         st.f_frsize = blk;
@@ -386,14 +376,7 @@ impl FileSystem for LazyFuseFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn mkdir(
-        &self,
-        _ctx: &Context,
-        _parent: Self::Inode,
-        _name: &CStr,
-        _mode: u32,
-        _umask: u32,
-    ) -> io::Result<Entry> {
+    fn mkdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr, _mode: u32, _umask: u32) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -417,13 +400,7 @@ impl FileSystem for LazyFuseFs {
         Err(os_err(libc::EROFS))
     }
 
-    fn link(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _newparent: Self::Inode,
-        _newname: &CStr,
-    ) -> io::Result<Entry> {
+    fn link(&self, _ctx: &Context, _inode: Self::Inode, _newparent: Self::Inode, _newname: &CStr) -> io::Result<Entry> {
         Err(os_err(libc::EROFS))
     }
 
@@ -517,26 +494,18 @@ impl LazyFuseMountHandle {
     }
 
     fn unmount_inner(&self) -> Result<(), StoreError> {
-        let maybe_session = self
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let maybe_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).take();
         let mut first_err: Option<StoreError> = None;
         if let Some(mut session) = maybe_session {
             if let Err(err) = session.umount() {
-                first_err = Some(Error::Store(format!(
-                    "unmounting lazy FUSE store at {}: {err}",
-                    self.mountpoint.display()
-                )));
+                first_err =
+                    Some(Error::Store(format!("unmounting lazy FUSE store at {}: {err}", self.mountpoint.display())));
             }
             if let Err(err) = session.wake()
                 && first_err.is_none()
             {
-                first_err = Some(Error::Store(format!(
-                    "waking lazy FUSE workers at {}: {err}",
-                    self.mountpoint.display()
-                )));
+                first_err =
+                    Some(Error::Store(format!("waking lazy FUSE workers at {}: {err}", self.mountpoint.display())));
             }
             drop(session);
         }
@@ -599,19 +568,12 @@ pub fn mount_lazy_fuse_store(
     let fs = LazyFuseFs::new(Arc::clone(&backend), rt_handle);
     let server = Arc::new(Server::new(Arc::new(fs)));
 
-    let mut session = FuseSession::new(mountpoint, FUSE_FS_NAME, "", true).map_err(|err| {
-        Error::Store(format!(
-            "initializing lazy FUSE session at {}: {err}",
-            mountpoint.display()
-        ))
-    })?;
+    let mut session = FuseSession::new_with_autounmount(mountpoint, FUSE_FS_NAME, "", true, true)
+        .map_err(|err| Error::Store(format!("initializing lazy FUSE session at {}: {err}", mountpoint.display())))?;
     session.set_allow_other(false);
-    session.mount().map_err(|err| {
-        Error::Store(format!(
-            "mounting lazy FUSE store at {}: {err}",
-            mountpoint.display()
-        ))
-    })?;
+    session
+        .mount()
+        .map_err(|err| Error::Store(format!("mounting lazy FUSE store at {}: {err}", mountpoint.display())))?;
     let canonical_mountpoint = session.mountpoint().to_path_buf();
 
     let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
@@ -644,9 +606,7 @@ pub fn mount_lazy_fuse_store(
                 for worker in workers {
                     let _ = worker.join();
                 }
-                return Err(Error::Store(format!(
-                    "spawning lazy FUSE worker #{idx}: {err}"
-                )));
+                return Err(Error::Store(format!("spawning lazy FUSE worker #{idx}: {err}")));
             }
         };
         workers.push(handle);
@@ -753,14 +713,11 @@ mod tests {
     async fn put_package(store: &StoreHandle, name: &str, seed: u8, references: Vec<StorePath<String>>) -> Package {
         let bin = bin_contents(name);
         let lib = lib_contents(seed);
-        let bin_dir = Directory::try_from_iter([(
-            PathComponent::try_from(name).unwrap(),
-            Node::File {
-                digest: put_blob(store, &bin).await,
-                size: bin.len() as u64,
-                executable: true,
-            },
-        )])
+        let bin_dir = Directory::try_from_iter([(PathComponent::try_from(name).unwrap(), Node::File {
+            digest: put_blob(store, &bin).await,
+            size: bin.len() as u64,
+            executable: true,
+        })])
         .unwrap();
         let bin_dir_size = bin_dir.size();
         let bin_dir_digest = store.directory_service().put(bin_dir).await.unwrap();
@@ -776,26 +733,17 @@ mod tests {
         let lib_dir_size = lib_dir.size();
         let lib_dir_digest = store.directory_service().put(lib_dir).await.unwrap();
         let root_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("bin").unwrap(),
-                Node::Directory {
-                    digest: bin_dir_digest,
-                    size: bin_dir_size,
-                },
-            ),
-            (
-                PathComponent::try_from("current").unwrap(),
-                Node::Symlink {
-                    target: format!("bin/{name}").as_str().try_into().unwrap(),
-                },
-            ),
-            (
-                PathComponent::try_from("lib").unwrap(),
-                Node::Directory {
-                    digest: lib_dir_digest,
-                    size: lib_dir_size,
-                },
-            ),
+            (PathComponent::try_from("bin").unwrap(), Node::Directory {
+                digest: bin_dir_digest,
+                size: bin_dir_size,
+            }),
+            (PathComponent::try_from("current").unwrap(), Node::Symlink {
+                target: format!("bin/{name}").as_str().try_into().unwrap(),
+            }),
+            (PathComponent::try_from("lib").unwrap(), Node::Directory {
+                digest: lib_dir_digest,
+                size: lib_dir_size,
+            }),
         ])
         .unwrap();
         let root_size = root_dir.size();
@@ -891,7 +839,9 @@ mod tests {
         let method = parts.next().unwrap_or_default().to_string();
         let target = parts.next().unwrap_or_default().to_string();
         log.lock().unwrap().push(target.clone());
-        let Ok(mut up) = TcpStream::connect(upstream).await else { return };
+        let Ok(mut up) = TcpStream::connect(upstream).await else {
+            return;
+        };
         let request = format!("{method} {target} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n");
         if up.write_all(request.as_bytes()).await.is_err() {
             return;
@@ -905,7 +855,9 @@ mod tests {
     }
 
     fn make_tree_writable(path: &Path) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
         if meta.is_dir() {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
             if let Ok(entries) = std::fs::read_dir(path) {
@@ -965,20 +917,17 @@ mod tests {
         let libb_pkg = put_package(&store, "libb-1.0", 13, vec![sp(&libc_pkg)]).await;
         let app_pkg = put_package(&store, "app-1.0", 14, vec![sp(&liba_pkg), sp(&libb_pkg)]).await;
 
-        let server = spawn_nix_cache_server(
-            Arc::clone(&store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/nix/store".to_string(),
-                priority: 30,
-                compression: ServeCompression::Zstd { level: 3 },
-                signing_key: Some(signing_key),
-                allow_upload: false,
-                upload_bearer_token: None,
-                log_dir: None,
-                realisations_dir: None,
-            },
-        )
+        let server = spawn_nix_cache_server(Arc::clone(&store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            priority: 30,
+            compression: ServeCompression::Zstd { level: 3 },
+            signing_key: Some(signing_key),
+            allow_upload: false,
+            upload_bearer_token: None,
+            log_dir: None,
+            realisations_dir: None,
+        })
         .await
         .unwrap();
         let proxy = CountingProxy::spawn(server.addr()).await;
@@ -999,9 +948,7 @@ mod tests {
         let config = fx.config();
         let app = fx.app();
 
-        let report = hydrate_lazy_closure_metadata(std::slice::from_ref(&app.base), &config)
-            .await
-            .unwrap();
+        let report = hydrate_lazy_closure_metadata(std::slice::from_ref(&app.base), &config).await.unwrap();
         assert_eq!(report.lazy_hydrated, 4);
         let _ = fx.proxy.take();
 
@@ -1019,35 +966,24 @@ mod tests {
         assert_eq!(fs.mkdir(&ctx, LAZY_ROOT_INODE, &name, 0o755, 0).unwrap_err().raw_os_error(), Some(libc::EROFS));
         assert_eq!(fs.unlink(&ctx, LAZY_ROOT_INODE, &name).unwrap_err().raw_os_error(), Some(libc::EROFS));
         assert_eq!(fs.rmdir(&ctx, LAZY_ROOT_INODE, &name).unwrap_err().raw_os_error(), Some(libc::EROFS));
-        assert_eq!(
-            fs.symlink(&ctx, &name, LAZY_ROOT_INODE, &name).unwrap_err().raw_os_error(),
-            Some(libc::EROFS)
-        );
+        assert_eq!(fs.symlink(&ctx, &name, LAZY_ROOT_INODE, &name).unwrap_err().raw_os_error(), Some(libc::EROFS));
 
         // open with O_WRONLY fails with EROFS without triggering any NAR download.
         let exe_ino = backend.table().resolve(&app.base, &format!("bin/{}", app.name)).unwrap();
-        assert_eq!(
-            fs.open(&ctx, exe_ino, libc::O_WRONLY as u32, 0).unwrap_err().raw_os_error(),
-            Some(libc::EROFS)
-        );
+        assert_eq!(fs.open(&ctx, exe_ino, libc::O_WRONLY as u32, 0).unwrap_err().raw_os_error(), Some(libc::EROFS));
         assert!(fx.proxy.take().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn live_fuse3_lazy_store_zero_nar_metadata_and_single_path_demand_read() {
-        assert!(
-            check_fuse_available(),
-            "live FUSE 3 test requires readable /dev/fuse and fusermount3"
-        );
+        assert!(check_fuse_available(), "live FUSE 3 test requires readable /dev/fuse and fusermount3");
 
         let fx = four_path_fixture().await;
         let config = fx.config();
         let app = fx.app();
 
         // 1. Metadata-only hydration for 4-path closure: ZERO `.nar` requests.
-        let report = hydrate_lazy_closure_metadata(std::slice::from_ref(&app.base), &config)
-            .await
-            .unwrap();
+        let report = hydrate_lazy_closure_metadata(std::slice::from_ref(&app.base), &config).await.unwrap();
         assert_eq!(report.total_paths, 4);
         assert_eq!(report.lazy_hydrated, 4);
         assert_eq!(report.nar_bytes_fetched, 0);
@@ -1061,17 +997,12 @@ mod tests {
         let mountpoint = fx.root.join("mnt");
         std::fs::create_dir_all(&mountpoint).unwrap();
         let backend = Arc::new(LazyStoreBackend::from_report(config.clone(), &report).unwrap());
-        let handle = mount_lazy_fuse_store(
-            Arc::clone(&backend),
-            &mountpoint,
-            tokio::runtime::Handle::current(),
-            2,
-        )
-        .expect("mount_lazy_fuse_store must succeed on live FUSE 3 host");
+        let handle = mount_lazy_fuse_store(Arc::clone(&backend), &mountpoint, tokio::runtime::Handle::current(), 2)
+            .expect("mount_lazy_fuse_store must succeed on live FUSE 3 host");
         assert_eq!(handle.mountpoint(), mountpoint.canonicalize().unwrap());
 
-        // 3. Walk ALL 4 store paths via real POSIX syscalls (read_dir, symlink_metadata, read_link).
-        //    Must trigger ZERO `.nar` HTTP requests!
+        // 3. Walk ALL 4 store paths via real POSIX syscalls (read_dir, symlink_metadata, read_link). Must
+        //    trigger ZERO `.nar` HTTP requests!
         let root_names: BTreeSet<String> = std::fs::read_dir(handle.mountpoint())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1085,10 +1016,7 @@ mod tests {
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
                 .collect();
-            assert_eq!(
-                pkg_entries,
-                BTreeSet::from(["bin".to_string(), "current".to_string(), "lib".to_string()])
-            );
+            assert_eq!(pkg_entries, BTreeSet::from(["bin".to_string(), "current".to_string(), "lib".to_string()]));
 
             let exe_meta = std::fs::symlink_metadata(pkg_dir.join("bin").join(&pkg.name)).unwrap();
             assert!(exe_meta.is_file());
@@ -1125,11 +1053,7 @@ mod tests {
         assert_eq!(actual_bytes, bin_contents(&app.name));
 
         let read_requests = fx.proxy.take();
-        assert_eq!(
-            read_requests.len(),
-            1,
-            "reading 1 file must download ONLY 1 NAR, got: {read_requests:?}"
-        );
+        assert_eq!(read_requests.len(), 1, "reading 1 file must download ONLY 1 NAR, got: {read_requests:?}");
         assert!(is_nar_request(&read_requests[0]));
         let app_narinfo = NarInfo::parse(&backend.meta(&app.base).unwrap().narinfo_text).unwrap();
         assert_eq!(read_requests[0], format!("/{}", app_narinfo.url));

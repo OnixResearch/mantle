@@ -1,7 +1,15 @@
+use std::ffi::CString;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::FromRawFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -28,6 +36,176 @@ pub(crate) mod watch_cancel;
 
 const BWRAP_PROGRAM: &str = "bwrap";
 const BWRAP_PATH_ENV: &str = "SNIX_BUILD_BWRAP";
+
+/// Validated non-empty clean relative path containing only `Component::Normal` segments
+/// with no NUL bytes, `.`, `..`, root, or prefix components.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CleanRelativePath {
+    path: PathBuf,
+    components: Vec<OsString>,
+}
+
+impl CleanRelativePath {
+    pub(crate) fn parse(raw: &Path, label: &str) -> std::io::Result<Self> {
+        let raw_bytes = raw.as_os_str().as_encoded_bytes();
+        if raw_bytes.is_empty() {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, format!("{label} path must not be empty")));
+        }
+        if raw_bytes.contains(&0) {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, format!("{label} path contains NUL byte")));
+        }
+        let mut components = Vec::new();
+        let mut normalized = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let seg_bytes = seg.as_encoded_bytes();
+                    if seg_bytes.is_empty()
+                        || seg_bytes == b"."
+                        || seg_bytes == b".."
+                        || seg_bytes.contains(&0)
+                        || seg_bytes.contains(&b'/')
+                    {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("{label} path contains invalid segment: {raw:?}"),
+                        ));
+                    }
+                    components.push(seg.to_os_string());
+                    normalized.push(seg);
+                }
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir | Component::CurDir => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("{label} path must be a clean relative path without root/./.. components: {raw:?}"),
+                    ));
+                }
+            }
+        }
+        if components.is_empty() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} path must contain at least one normal component: {raw:?}"),
+            ));
+        }
+        // Reject unnormalized forms such as leading/trailing "./" that Rust's Path::components
+        // strips implicitly in some positions.
+        if raw_bytes.starts_with(b"./")
+            || raw_bytes.ends_with(b"/.")
+            || raw_bytes.windows(3).any(|w| w == b"/./")
+            || raw_bytes.starts_with(b"/")
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} path must not contain root or '.' segments: {raw:?}"),
+            ));
+        }
+        Ok(Self {
+            path: normalized,
+            components,
+        })
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_strictly_under(&self, dir_prefix: &Self) -> bool {
+        self.components.len() > dir_prefix.components.len()
+            && self.components[..dir_prefix.components.len()] == dir_prefix.components[..]
+    }
+}
+
+#[cfg(unix)]
+fn component_to_cstring(seg: &OsStr) -> std::io::Result<CString> {
+    CString::new(seg.as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "path component contains interior NUL byte"))
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(root: &Path) -> std::io::Result<fs::File> {
+    let c_root = component_to_cstring(root.as_os_str())?;
+    let fd = unsafe {
+        nix::libc::open(c_root.as_ptr(), nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn ensure_clean_dir_components(root: &Path, dir_components: &[OsString]) -> std::io::Result<fs::File> {
+    let mut current = open_dir_nofollow(root)?;
+    for seg in dir_components {
+        let c_name = component_to_cstring(seg)?;
+        let rc = unsafe { nix::libc::mkdirat(current.as_raw_fd(), c_name.as_ptr(), 0o755) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(nix::libc::EEXIST) {
+                return Err(err);
+            }
+        }
+        let child_fd = unsafe {
+            nix::libc::openat(
+                current.as_raw_fd(),
+                c_name.as_ptr(),
+                nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC,
+            )
+        };
+        if child_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        current = unsafe { fs::File::from_raw_fd(child_fd) };
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn write_clean_file_under(root: &Path, rel: &CleanRelativePath, contents: &[u8]) -> std::io::Result<()> {
+    let (file_name, parent_components) = rel.components.split_last().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "additional file path has no filename component")
+    })?;
+    let parent_dir = ensure_clean_dir_components(root, parent_components)?;
+    let c_file = component_to_cstring(file_name)?;
+    let fd = unsafe {
+        nix::libc::openat(
+            parent_dir.as_raw_fd(),
+            c_file.as_ptr(),
+            nix::libc::O_WRONLY
+                | nix::libc::O_CREAT
+                | nix::libc::O_TRUNC
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+            0o644 as nix::libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    file.write_all(contents)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_clean_dir_components(root: &Path, dir_components: &[OsString]) -> std::io::Result<()> {
+    let mut path = root.to_path_buf();
+    for seg in dir_components {
+        path.push(seg);
+        fs::create_dir_all(&path)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_clean_file_under(root: &Path, rel: &CleanRelativePath, contents: &[u8]) -> std::io::Result<()> {
+    let target = root.join(rel.as_path());
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target, contents)
+}
 
 /// Convert a sandbox environment value to an argument without assuming UTF-8.
 ///
@@ -761,10 +939,12 @@ impl Bwrap {
             Path::new("/").join(&host_inputs_dir).into(),
             Path::new("/").join(spec.inputs_provider().inputs_dir()).into(),
         ]);
+        let mut clean_scratches: Vec<CleanRelativePath> = Vec::new();
         for scratch in spec.scratches() {
-            let scratch_path = scratch_dir.join(scratch);
-            fs::create_dir_all(&scratch_path)?;
-            if scratch == spec.inputs_provider().inputs_dir() {
+            let clean_scratch = CleanRelativePath::parse(scratch, "sandbox scratch")?;
+            let _ = ensure_clean_dir_components(&scratch_dir, &clean_scratch.components)?;
+            let scratch_path = scratch_dir.join(clean_scratch.as_path());
+            if clean_scratch.as_path() == spec.inputs_provider().inputs_dir() {
                 let overlay_workdir = spec.host_workdir().join("overlay_workdir");
                 fs::create_dir_all(&overlay_workdir)?;
                 args.extend([
@@ -779,9 +959,10 @@ impl Bwrap {
                 args.extend([
                     "--bind".into(),
                     scratch_path.into(),
-                    Path::new("/").join(scratch).into(),
+                    Path::new("/").join(clean_scratch.as_path()).into(),
                 ]);
             }
+            clean_scratches.push(clean_scratch);
         }
         append_prevalidated_mount_args(&mut args, spec.mounts())?;
         args.extend(["--chdir".into(), Path::new("/").join(spec.sandbox_workdir()).into()]);
@@ -795,23 +976,15 @@ impl Bwrap {
         }
 
         for file in spec.additional_files() {
-            let mut found = false;
-            for scratch in spec.scratches() {
-                if file.path.starts_with(scratch) {
-                    found = true;
-                }
-            }
+            let clean_file = CleanRelativePath::parse(&file.path, "sandbox additional file")?;
+            let found = clean_scratches.iter().any(|scratch| clean_file.is_strictly_under(scratch));
             if !found {
-                return Err(std::io::Error::other(format!(
-                    "Additional file does not belong to any scratch: {:?}",
-                    file.path
-                )));
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Additional file does not belong to any scratch: {:?}", file.path),
+                ));
             }
-            // TODO: prevent files from escaping the sandbox, i.e. don't allow additional files
-            // of this form: build/../../hello.
-            let file_path = scratch_dir.join(&file.path);
-            fs::create_dir_all(file_path.parent().expect("parent"))?;
-            fs::write(&file_path, &file.contents)?;
+            write_clean_file_under(&scratch_dir, &clean_file, &file.contents)?;
         }
         let etc = &spec.host_workdir().join("etc");
         fs::create_dir_all(etc)?;
@@ -1262,5 +1435,89 @@ mod tests {
         fs::write(&host_resolv, "# comment\nnameserver 192.0.2.53\nsearch lab.local\n").unwrap();
         let parsed = SandboxDnsConfig::from_host_resolv_conf(&host_resolv).expect("valid host resolv snapshot");
         assert_eq!(parsed.render_resolv_conf().unwrap(), "nameserver 192.0.2.53\nsearch lab.local\n");
+    }
+
+    #[test]
+    fn additional_file_path_traversal_fails_closed_without_host_write() {
+        use crate::buildservice::AdditionalFile;
+
+        let outer = tempfile::tempdir().expect("outer tempdir");
+        let workdir = outer.path().join("sandbox-work");
+        fs::create_dir_all(&workdir).expect("create workdir");
+        let escaped_target = outer.path().join("evil");
+
+        let spec = SandboxSpec::builder()
+            .host_workdir(&workdir)
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .additional_files([AdditionalFile {
+                path: PathBuf::from("build/../../evil"),
+                contents: bytes::Bytes::from_static(b"pwned"),
+            }])
+            .build();
+        let err = match Bwrap::initialize(spec) {
+            Ok(_) => panic!("build/../../evil traversal must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!escaped_target.exists(), "traversal must not create any file outside scratch_dir");
+        assert!(!workdir.join("evil").exists(), "traversal must not create any file in workdir");
+
+        // Also reject traversal in scratches, absolute paths, CurDir, NUL, and empty paths.
+        for bad_scratch in ["../escape", "/abs/scratch", "build/./nested", "", "bad\0name"] {
+            let bad_spec = SandboxSpec::builder()
+                .host_workdir(&workdir)
+                .command(["/bin/sh", "-c", "true"])
+                .sandbox_workdir("build")
+                .scratches([bad_scratch])
+                .build();
+            let scratch_err = match Bwrap::initialize(bad_spec) {
+                Ok(_) => panic!("invalid scratch {bad_scratch:?} must fail closed"),
+                Err(err) => err,
+            };
+            assert_eq!(scratch_err.kind(), ErrorKind::InvalidInput);
+        }
+
+        // Reject symlink escape inside scratch_dir via O_NOFOLLOW openat containment.
+        #[cfg(unix)]
+        {
+            let sym_workdir = outer.path().join("sym-work");
+            let outside_dir = outer.path().join("outside");
+            fs::create_dir_all(&outside_dir).expect("create outside");
+            fs::create_dir_all(sym_workdir.join("scratches/build")).expect("create scratch build");
+            std::os::unix::fs::symlink(&outside_dir, sym_workdir.join("scratches/build/link")).expect("create symlink");
+            let sym_spec = SandboxSpec::builder()
+                .host_workdir(&sym_workdir)
+                .command(["/bin/sh", "-c", "true"])
+                .sandbox_workdir("build")
+                .scratches(["build"])
+                .additional_files([AdditionalFile {
+                    path: PathBuf::from("build/link/escaped.txt"),
+                    contents: bytes::Bytes::from_static(b"nope"),
+                }])
+                .build();
+            assert!(Bwrap::initialize(sym_spec).is_err(), "symlink traversal must fail closed");
+            assert!(!outside_dir.join("escaped.txt").exists(), "symlink escape must not write outside scratch_dir");
+        }
+
+        // Valid nested additional file under scratch succeeds cleanly.
+        let ok_workdir = outer.path().join("ok-work");
+        fs::create_dir_all(&ok_workdir).expect("create ok workdir");
+        let ok_spec = SandboxSpec::builder()
+            .host_workdir(&ok_workdir)
+            .command(["/bin/sh", "-c", "true"])
+            .sandbox_workdir("build")
+            .scratches(["build"])
+            .additional_files([AdditionalFile {
+                path: PathBuf::from("build/sub/input.txt"),
+                contents: bytes::Bytes::from_static(b"safe-payload"),
+            }])
+            .build();
+        let _ = Bwrap::initialize(ok_spec).expect("valid additional file must succeed");
+        assert_eq!(
+            fs::read(ok_workdir.join("scratches/build/sub/input.txt")).expect("read staged file"),
+            b"safe-payload"
+        );
     }
 }

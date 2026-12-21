@@ -3,6 +3,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -20,11 +24,34 @@ use crate::elf_shrinkwrap::read_elf_provenance_constant_memory;
 use crate::elf_shrinkwrap::stamp_elf_provenance_constant_memory;
 use crate::errors::RunError;
 
-/// Schema identifier for [`MantleProvenanceClaims`] records.
+/// Legacy schema identifier for unbound v1 [`MantleProvenanceClaims`] records.
 pub const SLSA_PROVENANCE_SCHEMA_V1: &str = "mantle.slsa-provenance.v1";
+
+/// Schema identifier for ELF `PT_LOAD`-bound v2 [`MantleProvenanceClaims`] records.
+pub const SLSA_PROVENANCE_SCHEMA_V2: &str = "mantle-slsa-provenance-v2";
 
 /// Domain separation prefix for Ed25519 signatures over provenance claims.
 pub const SLSA_SIGNING_DOMAIN: &str = "mantle.slsa-provenance.sig.v1";
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_SIZE: usize = 56;
+const ELF64_SHDR_SIZE: usize = 64;
+const MAX_PROGRAMS: usize = 4_096;
+const MAX_SECTIONS: usize = 65_535;
+const MAX_SHSTRTAB_BYTES: usize = 16 * 1024 * 1024;
+const PT_LOAD: u32 = 1;
+const SHN_XINDEX: u16 = 0xffff;
+const PT_LOAD_HASH_DOMAIN: &[u8] = b"mantle.elf64.pt-load.v2\0";
+const PT_LOAD_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Resolves deterministic build timestamp from `SOURCE_DATE_EPOCH`, defaulting to `0` when unset.
+#[must_use]
+pub fn resolve_deterministic_built_at_unix_s() -> u64 {
+    std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|raw| raw.trim().parse::<u64>().ok()).unwrap_or(0)
+}
 
 /// A single builder/verifier quorum signature over canonical provenance claims.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,6 +71,8 @@ pub struct MantleProvenanceClaims {
     pub output_name: String,
     pub builder_endpoint_id: String,
     pub built_at_unix_s: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub elf_load_segments_blake3: String,
 }
 
 /// Signed provenance envelope stored inside `.note.mantle.provenance`.
@@ -63,6 +92,13 @@ pub struct BinaryVerifyPolicy {
     pub expected_source_blake3: Option<String>,
 }
 
+/// Extra verification knobs; defaults to strict fail-closed v2 enforcement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BinaryVerifyOptions {
+    /// Explicit opt-in to accept legacy unbound `mantle.slsa-provenance.v1` notes.
+    pub allow_legacy_v1: bool,
+}
+
 /// Structured result of offline `.note.mantle.provenance` verification.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BinaryVerifyReport {
@@ -72,6 +108,291 @@ pub struct BinaryVerifyReport {
     pub valid_trusted_signers: Vec<String>,
     pub rejected_signatures: Vec<String>,
     pub failure_reasons: Vec<String>,
+}
+
+fn is_valid_blake3_hex(hex: &str) -> bool {
+    hex.len() == 64 && HEXLOWER.decode(hex.as_bytes()).is_ok_and(|bytes| bytes.len() == 32)
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+fn find_provenance_note_file_range(
+    file: &mut File,
+    ehdr: &[u8; ELF64_EHDR_SIZE],
+    file_len: u64,
+) -> Result<Option<(u64, u64)>, RunError> {
+    let e_shoff = read_u64_le(ehdr, 40);
+    let e_shentsize = read_u16_le(ehdr, 58);
+    let e_shnum = read_u16_le(ehdr, 60);
+    let e_shstrndx = read_u16_le(ehdr, 62);
+
+    if e_shoff == 0 || e_shnum == 0 {
+        return Ok(None);
+    }
+    if usize::from(e_shentsize) != ELF64_SHDR_SIZE || usize::from(e_shnum) > MAX_SECTIONS {
+        return Err(RunError::Internal("invalid ELF64 section header table".to_string()));
+    }
+    if e_shstrndx == SHN_XINDEX || e_shstrndx >= e_shnum {
+        return Ok(None);
+    }
+    let shdr_len = u64::from(e_shnum)
+        .checked_mul(ELF64_SHDR_SIZE as u64)
+        .ok_or_else(|| RunError::Internal("section header table size overflow".to_string()))?;
+    let shdr_end = e_shoff
+        .checked_add(shdr_len)
+        .ok_or_else(|| RunError::Internal("section header table offset overflow".to_string()))?;
+    if shdr_end > file_len {
+        return Err(RunError::Internal("ELF64 section header table truncated".to_string()));
+    }
+
+    let mut shdr_bytes = vec![0u8; usize::from(e_shnum) * ELF64_SHDR_SIZE];
+    file.seek(SeekFrom::Start(e_shoff))
+        .and_then(|_| file.read_exact(&mut shdr_bytes))
+        .map_err(|err| RunError::Internal(format!("failed to read ELF64 section headers: {err}")))?;
+
+    let shstr_base = usize::from(e_shstrndx) * ELF64_SHDR_SIZE;
+    let shstr_off = read_u64_le(&shdr_bytes, shstr_base + 24);
+    let shstr_size_u64 = read_u64_le(&shdr_bytes, shstr_base + 32);
+    let shstr_size = usize::try_from(shstr_size_u64)
+        .map_err(|_| RunError::Internal(".shstrtab size exceeds addressable range".to_string()))?;
+    if shstr_size > MAX_SHSTRTAB_BYTES {
+        return Err(RunError::Internal(format!(".shstrtab size {shstr_size} exceeds limit {MAX_SHSTRTAB_BYTES}")));
+    }
+    let shstr_end = shstr_off
+        .checked_add(shstr_size_u64)
+        .ok_or_else(|| RunError::Internal(".shstrtab offset overflow".to_string()))?;
+    if shstr_end > file_len {
+        return Err(RunError::Internal(".shstrtab truncated".to_string()));
+    }
+
+    let mut shstrtab = vec![0u8; shstr_size];
+    file.seek(SeekFrom::Start(shstr_off))
+        .and_then(|_| file.read_exact(&mut shstrtab))
+        .map_err(|err| RunError::Internal(format!("failed to read .shstrtab: {err}")))?;
+
+    for idx in 0..usize::from(e_shnum) {
+        let base = idx * ELF64_SHDR_SIZE;
+        let name_off = usize::try_from(read_u32_le(&shdr_bytes, base)).unwrap_or(usize::MAX);
+        if name_off >= shstrtab.len() {
+            continue;
+        }
+        let tail = &shstrtab[name_off..];
+        let nul_pos = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        if &tail[..nul_pos] == PROVENANCE_NOTE_SECTION.as_bytes() {
+            let note_off = read_u64_le(&shdr_bytes, base + 24);
+            let note_size = read_u64_le(&shdr_bytes, base + 32);
+            let note_end = note_off
+                .checked_add(note_size)
+                .ok_or_else(|| RunError::Internal("provenance note section range overflow".to_string()))?;
+            return Ok(Some((note_off, note_end)));
+        }
+    }
+    Ok(None)
+}
+
+/// Mask `e_shoff` (`40..48`) and `e_shnum` (`60..62`) in file-offset view `0..64` so
+/// stamping `.note.mantle.provenance` at EOF leaves the `PT_LOAD` hash invariant when
+/// the first `PT_LOAD` segment begins at file offset `0`.
+fn mask_section_table_header_fields(file_offset: u64, buf: &mut [u8]) {
+    let buf_end = file_offset.saturating_add(buf.len() as u64);
+    for (field_start, field_end) in [(40u64, 48u64), (60u64, 62u64)] {
+        let overlap_start = file_offset.max(field_start);
+        let overlap_end = buf_end.min(field_end);
+        if overlap_start < overlap_end {
+            let start_idx = usize::try_from(overlap_start - file_offset).unwrap_or(0);
+            let end_idx = usize::try_from(overlap_end - file_offset).unwrap_or(buf.len());
+            buf[start_idx..end_idx].fill(0);
+        }
+    }
+}
+
+/// Streams and computes the 64-hex BLAKE3 binding digest over an ELF64 little-endian binary's
+/// `e_machine || e_entry || sorted PT_LOAD headers & segment bytes` in O(1) memory.
+///
+/// Rejects ELF binaries with zero `PT_LOAD` segments or any `PT_LOAD` segment whose file range
+/// overlaps `.note.mantle.provenance`.
+pub fn compute_elf_load_segments_blake3(elf_path: &Path) -> Result<String, RunError> {
+    let mut file = File::open(elf_path).map_err(|err| {
+        RunError::Internal(format!("failed to open ELF binary {} for PT_LOAD hashing: {err}", elf_path.display()))
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| RunError::Internal(format!("failed to stat ELF binary {}: {err}", elf_path.display())))?
+        .len();
+    if file_len < ELF64_EHDR_SIZE as u64 {
+        return Err(RunError::Internal(format!(
+            "ELF binary {} is truncated before 64-byte header",
+            elf_path.display()
+        )));
+    }
+
+    let mut ehdr = [0u8; ELF64_EHDR_SIZE];
+    file.read_exact(&mut ehdr)
+        .map_err(|err| RunError::Internal(format!("failed to read ELF64 header of {}: {err}", elf_path.display())))?;
+    if ehdr[0..4] != ELF_MAGIC || ehdr[4] != ELFCLASS64 || ehdr[5] != ELFDATA2LSB {
+        return Err(RunError::Internal(format!("{} is not a little-endian ELF64 binary", elf_path.display())));
+    }
+
+    let e_machine = read_u16_le(&ehdr, 18);
+    let e_entry = read_u64_le(&ehdr, 24);
+    let e_phoff = read_u64_le(&ehdr, 32);
+    let e_phentsize = read_u16_le(&ehdr, 54);
+    let e_phnum = read_u16_le(&ehdr, 56);
+
+    if e_phoff == 0
+        || e_phnum == 0
+        || usize::from(e_phentsize) != ELF64_PHDR_SIZE
+        || usize::from(e_phnum) > MAX_PROGRAMS
+    {
+        return Err(RunError::Internal(format!(
+            "ELF binary {} has no valid program header table (phoff={e_phoff}, phnum={e_phnum}, phentsize={e_phentsize})",
+            elf_path.display()
+        )));
+    }
+    let ph_len = u64::from(e_phnum)
+        .checked_mul(ELF64_PHDR_SIZE as u64)
+        .ok_or_else(|| RunError::Internal("program header table size overflow".to_string()))?;
+    let ph_end = e_phoff
+        .checked_add(ph_len)
+        .ok_or_else(|| RunError::Internal("program header table offset overflow".to_string()))?;
+    if ph_end > file_len {
+        return Err(RunError::Internal(format!(
+            "ELF binary {} program header table extends past EOF",
+            elf_path.display()
+        )));
+    }
+
+    let note_range = find_provenance_note_file_range(&mut file, &ehdr, file_len)?;
+
+    let mut phdr_bytes = vec![0u8; usize::from(e_phnum) * ELF64_PHDR_SIZE];
+    file.seek(SeekFrom::Start(e_phoff)).and_then(|_| file.read_exact(&mut phdr_bytes)).map_err(|err| {
+        RunError::Internal(format!("failed to read ELF64 program headers of {}: {err}", elf_path.display()))
+    })?;
+
+    #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+    struct PtLoadEntry {
+        p_vaddr: u64,
+        p_offset: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+        p_flags: u32,
+        p_align: u64,
+        p_paddr: u64,
+        raw: [u8; ELF64_PHDR_SIZE],
+    }
+
+    let mut pt_loads = Vec::new();
+    for idx in 0..usize::from(e_phnum) {
+        let base = idx * ELF64_PHDR_SIZE;
+        let p_type = read_u32_le(&phdr_bytes, base);
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32_le(&phdr_bytes, base + 4);
+        let p_offset = read_u64_le(&phdr_bytes, base + 8);
+        let p_vaddr = read_u64_le(&phdr_bytes, base + 16);
+        let p_paddr = read_u64_le(&phdr_bytes, base + 24);
+        let p_filesz = read_u64_le(&phdr_bytes, base + 32);
+        let p_memsz = read_u64_le(&phdr_bytes, base + 40);
+        let p_align = read_u64_le(&phdr_bytes, base + 48);
+
+        let seg_end = p_offset
+            .checked_add(p_filesz)
+            .ok_or_else(|| RunError::Internal("PT_LOAD segment offset overflow".to_string()))?;
+        if seg_end > file_len {
+            return Err(RunError::Internal(format!(
+                "PT_LOAD segment [{p_offset}..{seg_end}) in {} extends past EOF ({file_len})",
+                elf_path.display()
+            )));
+        }
+        if let Some((note_start, note_end)) = note_range
+            && note_end > note_start
+            && p_filesz > 0
+            && p_offset < note_end
+            && note_start < seg_end
+        {
+            return Err(RunError::Internal(format!(
+                "PT_LOAD segment [{p_offset}..{seg_end}) overlaps {PROVENANCE_NOTE_SECTION} [{note_start}..{note_end}) in {}",
+                elf_path.display()
+            )));
+        }
+
+        let mut raw = [0u8; ELF64_PHDR_SIZE];
+        raw.copy_from_slice(&phdr_bytes[base..base + ELF64_PHDR_SIZE]);
+        pt_loads.push(PtLoadEntry {
+            p_vaddr,
+            p_offset,
+            p_filesz,
+            p_memsz,
+            p_flags,
+            p_align,
+            p_paddr,
+            raw,
+        });
+    }
+
+    if pt_loads.is_empty() {
+        return Err(RunError::Internal(format!("ELF binary {} has zero PT_LOAD segments", elf_path.display())));
+    }
+
+    pt_loads.sort();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PT_LOAD_HASH_DOMAIN);
+    hasher.update(&e_machine.to_le_bytes());
+    hasher.update(&e_entry.to_le_bytes());
+    hasher.update(&(pt_loads.len() as u64).to_le_bytes());
+
+    let mut chunk_buf = [0u8; PT_LOAD_STREAM_CHUNK_BYTES];
+    for seg in &pt_loads {
+        hasher.update(&seg.raw);
+        file.seek(SeekFrom::Start(seg.p_offset)).map_err(|err| {
+            RunError::Internal(format!(
+                "failed to seek to PT_LOAD offset {} in {}: {err}",
+                seg.p_offset,
+                elf_path.display()
+            ))
+        })?;
+        let mut remaining = seg.p_filesz;
+        let mut cur_offset = seg.p_offset;
+        while remaining > 0 {
+            let to_read =
+                usize::try_from(remaining.min(PT_LOAD_STREAM_CHUNK_BYTES as u64)).unwrap_or(PT_LOAD_STREAM_CHUNK_BYTES);
+            file.read_exact(&mut chunk_buf[..to_read]).map_err(|err| {
+                RunError::Internal(format!(
+                    "failed to read PT_LOAD bytes at offset {cur_offset} in {}: {err}",
+                    elf_path.display()
+                ))
+            })?;
+            if cur_offset < ELF64_EHDR_SIZE as u64 {
+                mask_section_table_header_fields(cur_offset, &mut chunk_buf[..to_read]);
+            }
+            hasher.update(&chunk_buf[..to_read]);
+            remaining -= to_read as u64;
+            cur_offset += to_read as u64;
+        }
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Computes the canonical `blake3:<64-hex>` digest of `claims`.
@@ -89,18 +410,29 @@ fn domain_signing_message(claims_blake3: &str) -> Vec<u8> {
     msg
 }
 
+fn validate_claims_for_signing(claims: &MantleProvenanceClaims) -> Result<(), RunError> {
+    if claims.schema != SLSA_PROVENANCE_SCHEMA_V2 {
+        return Err(RunError::Internal(format!(
+            "unsupported provenance schema `{}` (expected `{SLSA_PROVENANCE_SCHEMA_V2}`)",
+            claims.schema
+        )));
+    }
+    if !is_valid_blake3_hex(&claims.elf_load_segments_blake3) {
+        return Err(RunError::Internal(format!(
+            "invalid elf_load_segments_blake3 `{}` (expected 64 lowercase hex characters)",
+            claims.elf_load_segments_blake3
+        )));
+    }
+    Ok(())
+}
+
 /// Signs [`MantleProvenanceClaims`] with one or more Ed25519 signers using
 /// domain-separated signatures bound to the canonical claims BLAKE3 digest.
 pub fn sign_provenance_claims(
     claims: &MantleProvenanceClaims,
     signers: &[(&str, &SigningKey)],
 ) -> Result<SignedBinaryProvenance, RunError> {
-    if claims.schema != SLSA_PROVENANCE_SCHEMA_V1 {
-        return Err(RunError::Internal(format!(
-            "unsupported provenance schema `{}` (expected `{SLSA_PROVENANCE_SCHEMA_V1}`)",
-            claims.schema
-        )));
-    }
+    validate_claims_for_signing(claims)?;
     if signers.is_empty() {
         return Err(RunError::Internal(
             "at least one Ed25519 signer is required to sign provenance claims".to_string(),
@@ -137,12 +469,7 @@ pub fn sign_provenance_claims_with_narinfo_keypair(
     claims: &MantleProvenanceClaims,
     keypair: &crunch_build::KeyPair,
 ) -> Result<SignedBinaryProvenance, RunError> {
-    if claims.schema != SLSA_PROVENANCE_SCHEMA_V1 {
-        return Err(RunError::Internal(format!(
-            "unsupported provenance schema `{}` (expected `{SLSA_PROVENANCE_SCHEMA_V1}`)",
-            claims.schema
-        )));
-    }
+    validate_claims_for_signing(claims)?;
     let signer_id = keypair.verifying_key.name();
     if signer_id.trim().is_empty() {
         return Err(RunError::Internal("signing keypair name must not be empty".to_string()));
@@ -175,15 +502,27 @@ pub fn stamp_signed_provenance_on_elf(
 }
 
 /// Verifies an ELF64 binary's `.note.mantle.provenance` section completely offline
-/// in O(1) memory relative to binary size.
-///
-/// Fails closed on missing/corrupt notes, schema mismatch, tampered claims,
-/// untrusted keys, invalid or malleable Ed25519 signatures, sybil duplicate
-/// signatures from the same public key, insufficient quorum, or sandbox/source
-/// digest mismatches.
+/// in O(1) memory relative to binary size, failing closed on v1 unbound notes and
+/// verifying `elf_load_segments_blake3` against the ELF's `PT_LOAD` segments.
 pub fn verify_elf_provenance_offline(
     elf_path: &Path,
     policy: &BinaryVerifyPolicy,
+) -> Result<BinaryVerifyReport, RunError> {
+    verify_elf_provenance_offline_with_options(elf_path, policy, BinaryVerifyOptions::default())
+}
+
+/// Verifies an ELF64 binary's `.note.mantle.provenance` section completely offline
+/// with explicit [`BinaryVerifyOptions`].
+///
+/// Fails closed on missing/corrupt notes, schema mismatch, unbound v1 notes (unless
+/// `options.allow_legacy_v1` is explicitly enabled), `PT_LOAD` digest mismatch or note overlap,
+/// tampered claims, untrusted keys, invalid or malleable Ed25519 signatures, sybil duplicate
+/// signatures from the same public key, insufficient quorum, or sandbox/source
+/// digest mismatches.
+pub fn verify_elf_provenance_offline_with_options(
+    elf_path: &Path,
+    policy: &BinaryVerifyPolicy,
+    options: BinaryVerifyOptions,
 ) -> Result<BinaryVerifyReport, RunError> {
     let Some(raw_note) = read_elf_provenance_constant_memory(elf_path)? else {
         return Ok(BinaryVerifyReport {
@@ -214,11 +553,40 @@ pub fn verify_elf_provenance_offline(
     let mut valid_trusted_signers = Vec::new();
     let mut rejected_signatures = Vec::new();
 
-    if provenance.claims.schema != SLSA_PROVENANCE_SCHEMA_V1 {
-        failure_reasons.push(format!(
-            "unexpected provenance schema `{}` (expected `{SLSA_PROVENANCE_SCHEMA_V1}`)",
-            provenance.claims.schema
-        ));
+    match provenance.claims.schema.as_str() {
+        SLSA_PROVENANCE_SCHEMA_V2 => {
+            if !is_valid_blake3_hex(&provenance.claims.elf_load_segments_blake3) {
+                failure_reasons.push(format!(
+                    "invalid elf_load_segments_blake3 `{}` (expected 64 lowercase hex characters)",
+                    provenance.claims.elf_load_segments_blake3
+                ));
+            } else {
+                match compute_elf_load_segments_blake3(elf_path) {
+                    Ok(actual_elf_digest) => {
+                        if actual_elf_digest != provenance.claims.elf_load_segments_blake3 {
+                            failure_reasons.push(format!(
+                                "elf_load_segments_blake3 mismatch: recorded `{}` != computed `{actual_elf_digest}`",
+                                provenance.claims.elf_load_segments_blake3
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        failure_reasons.push(format!("failed to hash ELF PT_LOAD segments: {err}"));
+                    }
+                }
+            }
+        }
+        SLSA_PROVENANCE_SCHEMA_V1 => {
+            if !options.allow_legacy_v1 {
+                failure_reasons.push(format!(
+                    "legacy unbound provenance schema `{SLSA_PROVENANCE_SCHEMA_V1}` rejected (requires `{SLSA_PROVENANCE_SCHEMA_V2}` bound to ELF PT_LOAD segments)"
+                ));
+            }
+        }
+        other => {
+            failure_reasons
+                .push(format!("unexpected provenance schema `{other}` (expected `{SLSA_PROVENANCE_SCHEMA_V2}`)"));
+        }
     }
 
     let recomputed_blake3 = compute_claims_blake3(&provenance.claims)?;
@@ -341,6 +709,9 @@ pub fn render_binary_verify_report(report: &BinaryVerifyReport, color: bool) -> 
         let _ = writeln!(out, "  {dim}action_digest:{reset}   {}", claims.action_digest);
         let _ = writeln!(out, "  {dim}sandbox_profile:{reset} {}", claims.sandbox_profile_hash);
         let _ = writeln!(out, "  {dim}source_blake3:{reset}   {}", claims.source_blake3);
+        if !claims.elf_load_segments_blake3.is_empty() {
+            let _ = writeln!(out, "  {dim}elf_pt_load:{reset}     {}", claims.elf_load_segments_blake3);
+        }
         let _ = writeln!(
             out,
             "  {dim}builder:{reset}         {} (built_at={})",
@@ -424,15 +795,16 @@ mod tests {
         fs::set_permissions(dst, perms).expect("chmod 0755");
     }
 
-    fn sample_claims() -> MantleProvenanceClaims {
+    fn sample_claims_for_elf(elf_path: &Path) -> MantleProvenanceClaims {
         MantleProvenanceClaims {
-            schema: SLSA_PROVENANCE_SCHEMA_V1.to_string(),
+            schema: SLSA_PROVENANCE_SCHEMA_V2.to_string(),
             action_digest: "blake3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             sandbox_profile_hash: "blake3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
             source_blake3: "blake3:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
             output_name: "bin/jq".to_string(),
             builder_endpoint_id: "builder-node-alpha".to_string(),
             built_at_unix_s: 1_760_000_000,
+            elf_load_segments_blake3: compute_elf_load_segments_blake3(elf_path).expect("compute ELF PT_LOAD blake3"),
         }
     }
 
@@ -449,7 +821,7 @@ mod tests {
 
         let key_a = SigningKey::from_bytes(&[0x11u8; 32]);
         let key_b = SigningKey::from_bytes(&[0x22u8; 32]);
-        let claims = sample_claims();
+        let claims = sample_claims_for_elf(&dst_jq);
 
         let signed = sign_provenance_claims(&claims, &[("builder-a", &key_a), ("builder-b", &key_b)])
             .expect("sign provenance claims");
@@ -474,6 +846,7 @@ mod tests {
         let rendered_plain = render_binary_verify_report(&report, false);
         assert!(rendered_plain.contains("[VERIFIED]"));
         assert!(rendered_plain.contains("builder-a, builder-b"));
+        assert!(rendered_plain.contains("elf_pt_load:"));
         let rendered_color = render_binary_verify_report(&report, true);
         assert!(rendered_color.contains("\x1b[32;1mVERIFIED\x1b[0m"));
 
@@ -488,6 +861,149 @@ mod tests {
     }
 
     #[test]
+    fn patching_single_byte_in_pt_load_fails_closed() {
+        let src_jq = find_real_nix_jq();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst_jq = tmp.path().join("jq-patched-pt-load");
+        copy_executable(&src_jq, &dst_jq);
+
+        let key_a = SigningKey::from_bytes(&[0x15u8; 32]);
+        let claims = sample_claims_for_elf(&dst_jq);
+        let signed = sign_provenance_claims(&claims, &[("builder-a", &key_a)]).expect("sign v2 claims");
+        stamp_signed_provenance_on_elf(&dst_jq, &signed).expect("stamp ELF");
+
+        let policy = BinaryVerifyPolicy {
+            trusted_pubkeys_hex: vec![key_hex(&key_a)],
+            min_quorum: 1,
+            expected_sandbox_hash: None,
+            expected_source_blake3: None,
+        };
+        assert!(verify_elf_provenance_offline(&dst_jq, &policy).expect("pre-patch verify").verified);
+
+        // Locate an executable PT_LOAD segment and flip 1 byte inside it.
+        let mut bytes = fs::read(&dst_jq).expect("read stamped ELF");
+        let e_phoff = usize::try_from(read_u64_le(&bytes, 32)).expect("e_phoff");
+        let e_phnum = usize::from(read_u16_le(&bytes, 56));
+        let mut patch_offset = None;
+        for idx in 0..e_phnum {
+            let base = e_phoff + idx * ELF64_PHDR_SIZE;
+            if read_u32_le(&bytes, base) == PT_LOAD {
+                let p_offset = usize::try_from(read_u64_le(&bytes, base + 8)).expect("p_offset");
+                let p_filesz = usize::try_from(read_u64_le(&bytes, base + 32)).expect("p_filesz");
+                if p_filesz > 128 {
+                    patch_offset = Some(p_offset + 96);
+                    break;
+                }
+            }
+        }
+        let offset = patch_offset.expect("ELF must have a PT_LOAD segment > 128 bytes");
+        bytes[offset] ^= 0xff;
+        fs::write(&dst_jq, &bytes).expect("write patched ELF");
+
+        let report = verify_elf_provenance_offline(&dst_jq, &policy).expect("verify patched ELF");
+        assert!(!report.verified, "patching 1 byte in PT_LOAD must fail closed");
+        assert!(
+            report.failure_reasons.iter().any(|r| r.contains("elf_load_segments_blake3 mismatch")),
+            "expected elf_load_segments_blake3 mismatch, got: {:?}",
+            report.failure_reasons
+        );
+    }
+
+    #[test]
+    fn transplanting_provenance_note_onto_another_elf_fails_closed() {
+        let src_jq = find_real_nix_jq();
+        let other_elf = std::env::current_exe().expect("current test executable");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let legit_elf = tmp.path().join("legit-jq");
+        let trojan_elf = tmp.path().join("trojan-bin");
+        copy_executable(&src_jq, &legit_elf);
+        if fs::canonicalize(&other_elf).ok() == fs::canonicalize(&src_jq).ok() {
+            // Ensure trojan_elf differs in PT_LOAD content even if jq wasn't found and fallback was
+            // current_exe.
+            copy_executable(&src_jq, &trojan_elf);
+            let mut bytes = fs::read(&trojan_elf).expect("read trojan copy");
+            let e_phoff = usize::try_from(read_u64_le(&bytes, 32)).expect("e_phoff");
+            let p_offset = usize::try_from(read_u64_le(&bytes, e_phoff + 8)).expect("p_offset");
+            bytes[p_offset + 96] ^= 0x42;
+            fs::write(&trojan_elf, &bytes).expect("mutate trojan");
+        } else {
+            copy_executable(&other_elf, &trojan_elf);
+        }
+
+        let key_a = SigningKey::from_bytes(&[0x19u8; 32]);
+        let claims = sample_claims_for_elf(&legit_elf);
+        let signed = sign_provenance_claims(&claims, &[("builder-a", &key_a)]).expect("sign v2 claims");
+        stamp_signed_provenance_on_elf(&legit_elf, &signed).expect("stamp legit ELF");
+
+        // Extract the signed `.note.mantle.provenance` from legit_elf and transplant it onto trojan_elf.
+        let stolen_note =
+            read_elf_provenance_constant_memory(&legit_elf).expect("read stolen note").expect("note exists");
+        stamp_elf_provenance_constant_memory(&trojan_elf, &stolen_note).expect("transplant note");
+
+        let policy = BinaryVerifyPolicy {
+            trusted_pubkeys_hex: vec![key_hex(&key_a)],
+            min_quorum: 1,
+            expected_sandbox_hash: None,
+            expected_source_blake3: None,
+        };
+        let report = verify_elf_provenance_offline(&trojan_elf, &policy).expect("verify transplanted ELF");
+        assert!(!report.verified, "transplanted provenance note must fail closed");
+        assert!(
+            report.failure_reasons.iter().any(|r| r.contains("elf_load_segments_blake3 mismatch")),
+            "expected elf_load_segments_blake3 mismatch, got: {:?}",
+            report.failure_reasons
+        );
+    }
+
+    #[test]
+    fn legacy_v1_unbound_provenance_note_fails_closed_by_default() {
+        let src_jq = find_real_nix_jq();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst_jq = tmp.path().join("jq-v1-legacy");
+        copy_executable(&src_jq, &dst_jq);
+
+        let key_a = SigningKey::from_bytes(&[0x25u8; 32]);
+        let v1_claims = MantleProvenanceClaims {
+            schema: SLSA_PROVENANCE_SCHEMA_V1.to_string(),
+            action_digest: "blake3:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            sandbox_profile_hash: "blake3:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+            source_blake3: "blake3:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+            output_name: "bin/jq".to_string(),
+            builder_endpoint_id: "legacy-builder".to_string(),
+            built_at_unix_s: 0,
+            elf_load_segments_blake3: String::new(),
+        };
+        let claims_blake3 = compute_claims_blake3(&v1_claims).expect("v1 claims blake3");
+        let sig_msg = domain_signing_message(&claims_blake3);
+        let sig = key_a.sign(&sig_msg);
+        let legacy_signed = SignedBinaryProvenance {
+            claims: v1_claims,
+            claims_blake3,
+            quorum_signatures: vec![QuorumSignatureEntry {
+                signer_id: "legacy-a".to_string(),
+                pubkey_hex: key_hex(&key_a),
+                signature_hex: HEXLOWER.encode(&sig.to_bytes()),
+            }],
+        };
+        stamp_signed_provenance_on_elf(&dst_jq, &legacy_signed).expect("stamp legacy v1");
+
+        let policy = BinaryVerifyPolicy {
+            trusted_pubkeys_hex: vec![key_hex(&key_a)],
+            min_quorum: 1,
+            expected_sandbox_hash: None,
+            expected_source_blake3: None,
+        };
+        let report_default = verify_elf_provenance_offline(&dst_jq, &policy).expect("verify default");
+        assert!(!report_default.verified, "legacy v1 note must fail closed by default");
+        assert!(report_default.failure_reasons.iter().any(|r| r.contains("legacy unbound provenance schema")));
+
+        let report_opt_in =
+            verify_elf_provenance_offline_with_options(&dst_jq, &policy, BinaryVerifyOptions { allow_legacy_v1: true })
+                .expect("verify legacy opt-in");
+        assert!(report_opt_in.verified, "explicit allow_legacy_v1 should accept valid v1 note: {report_opt_in:?}");
+    }
+
+    #[test]
     fn sybil_duplicate_signature_from_same_key_fails_closed() {
         let src_jq = find_real_nix_jq();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -496,7 +1012,7 @@ mod tests {
 
         let key_a = SigningKey::from_bytes(&[0x33u8; 32]);
         let key_b = SigningKey::from_bytes(&[0x44u8; 32]);
-        let claims = sample_claims();
+        let claims = sample_claims_for_elf(&dst_jq);
 
         // Same key signs twice under two different signer_ids to attempt a sybil quorum!
         let signed = sign_provenance_claims(&claims, &[("builder-a-1", &key_a), ("builder-a-2", &key_a)])
@@ -525,11 +1041,11 @@ mod tests {
 
         let key_trusted = SigningKey::from_bytes(&[0x55u8; 32]);
         let key_rogue = SigningKey::from_bytes(&[0x66u8; 32]);
-        let claims = sample_claims();
 
         // 1. Tampered claims after signing -> fails closed.
         let tampered_elf = tmp.path().join("jq-tampered");
         copy_executable(&src_jq, &tampered_elf);
+        let claims = sample_claims_for_elf(&tampered_elf);
         let mut tampered = sign_provenance_claims(&claims, &[("trusted-1", &key_trusted)]).expect("sign");
         tampered.claims.output_name = "bin/evil".to_string();
         stamp_signed_provenance_on_elf(&tampered_elf, &tampered).expect("stamp tampered");

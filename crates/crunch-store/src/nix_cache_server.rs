@@ -45,6 +45,7 @@ use tokio::sync::watch;
 
 use crate::Error;
 use crate::StoreHandle;
+use crate::StoreMutationGuard;
 
 /// Default binary cache priority advertised in `/nix-cache-info`.
 pub const DEFAULT_NIX_CACHE_PRIORITY: u32 = 30;
@@ -58,6 +59,8 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_NARINFO_UPLOAD_BYTES: usize = 1024 * 1024;
 const MAX_REALISATION_UPLOAD_BYTES: usize = 1024 * 1024;
 const MAX_NAR_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_NAR_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const CACHE_MUTATION_LOCK_TIMEOUT_MS: u64 = 30_000;
 const MAX_LOG_READ_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHED_NARS: usize = 256;
 const MAX_CACHED_NAR_BYTES: usize = 256 * 1024 * 1024;
@@ -84,7 +87,9 @@ pub enum ServeCompression {
 
 impl Default for ServeCompression {
     fn default() -> Self {
-        Self::Zstd { level: DEFAULT_ZSTD_LEVEL }
+        Self::Zstd {
+            level: DEFAULT_ZSTD_LEVEL,
+        }
     }
 }
 
@@ -250,16 +255,14 @@ async fn serve_listener(
     config: NixCacheServerConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    let realisations_dir = config
-        .realisations_dir
-        .clone()
-        .unwrap_or_else(|| store.state_dir().join("realisations"));
+    let realisations_dir = config.realisations_dir.clone().unwrap_or_else(|| store.state_dir().join("realisations"));
     let state = Arc::new(ServerState {
         store,
         config,
         realisations_dir,
         nar_cache: Mutex::new(ServedNarCache::default()),
         staged_nars: Mutex::new(StagedNarCache::default()),
+        mutation_mutex: Mutex::new(()),
     });
     let connection_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let (close_tx, close_rx) = watch::channel(false);
@@ -304,6 +307,7 @@ struct ServerState {
     realisations_dir: PathBuf,
     nar_cache: Mutex<ServedNarCache>,
     staged_nars: Mutex<StagedNarCache>,
+    mutation_mutex: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -363,7 +367,8 @@ impl ServedNarCache {
             self.order.retain(|hash| hash != &entry.nar_sha256);
         }
 
-        while self.entries.len() >= MAX_CACHED_NARS || self.total_bytes.saturating_add(payload_len) > MAX_CACHED_NAR_BYTES
+        while self.entries.len() >= MAX_CACHED_NARS
+            || self.total_bytes.saturating_add(payload_len) > MAX_CACHED_NAR_BYTES
         {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -464,10 +469,7 @@ struct RequestHead {
 
 impl RequestHead {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
@@ -523,6 +525,10 @@ impl HttpResponse {
         resp
     }
 
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::text_error(409, "Conflict", message)
+    }
+
     fn payload_too_large(message: impl Into<String>) -> Self {
         Self::text_error(413, "Payload Too Large", message)
     }
@@ -538,11 +544,7 @@ enum ReadHeadOutcome {
     Error(HttpResponse),
 }
 
-async fn handle_connection(
-    stream: TcpStream,
-    state: Arc<ServerState>,
-    close_rx: &mut watch::Receiver<bool>,
-) {
+async fn handle_connection(stream: TcpStream, state: Arc<ServerState>, close_rx: &mut watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
 
@@ -587,9 +589,7 @@ async fn handle_connection(
                     (dispatch_get(&state, parsed_route).await, true)
                 }
             }
-            HttpMethod::Put => {
-                handle_put_request(&state, &mut reader, &head, parsed_route).await
-            }
+            HttpMethod::Put => handle_put_request(&state, &mut reader, &head, parsed_route).await,
             HttpMethod::Other => (HttpResponse::method_not_allowed("GET, HEAD, PUT"), !has_request_body),
         };
 
@@ -812,12 +812,9 @@ async fn read_request_body(
     max_bytes: usize,
 ) -> Result<Vec<u8>, HttpResponse> {
     if head.is_chunked {
-        return tokio::time::timeout(
-            Duration::from_secs(BODY_READ_TIMEOUT_SECS),
-            read_chunked_body(reader, max_bytes),
-        )
-        .await
-        .map_err(|_| HttpResponse::text_error(408, "Request Timeout", "timed out reading chunked body\n"))?;
+        return tokio::time::timeout(Duration::from_secs(BODY_READ_TIMEOUT_SECS), read_chunked_body(reader, max_bytes))
+            .await
+            .map_err(|_| HttpResponse::text_error(408, "Request Timeout", "timed out reading chunked body\n"))?;
     }
 
     let Some(content_length) = head.content_length else {
@@ -850,11 +847,11 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>, max_bytes: usize) 
         if n == 0 {
             return Err(HttpResponse::bad_request("unexpected EOF in chunked body\n"));
         }
-        let header_str = std::str::from_utf8(trim_crlf(&line))
-            .map_err(|_| HttpResponse::bad_request("non-UTF8 chunk size\n"))?;
+        let header_str =
+            std::str::from_utf8(trim_crlf(&line)).map_err(|_| HttpResponse::bad_request("non-UTF8 chunk size\n"))?;
         let size_hex = header_str.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| HttpResponse::bad_request("invalid chunk size\n"))?;
+        let chunk_size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| HttpResponse::bad_request("invalid chunk size\n"))?;
 
         if chunk_size == 0 {
             for _ in 0..=MAX_TRAILER_LINES {
@@ -1067,9 +1064,7 @@ fn is_valid_realisation_id(id: &str) -> bool {
         && id.len() <= MAX_ROUTE_ID_LEN
         && !id.starts_with('.')
         && !id.contains("..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'!' | b'.' | b'-'))
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'!' | b'.' | b'-'))
 }
 
 fn is_valid_nar_upload_name(name: &str) -> bool {
@@ -1101,10 +1096,7 @@ async fn dispatch_get(state: &ServerState, route: Route) -> HttpResponse {
 }
 
 fn handle_get_nix_cache_info(state: &ServerState) -> HttpResponse {
-    let body = format!(
-        "StoreDir: {}\nWantMassQuery: 1\nPriority: {}\n",
-        state.config.store_dir, state.config.priority
-    );
+    let body = format!("StoreDir: {}\nWantMassQuery: 1\nPriority: {}\n", state.config.store_dir, state.config.priority);
     HttpResponse::ok("text/x-nix-cache-info", "public, max-age=3600", body.into_bytes())
 }
 
@@ -1220,8 +1212,8 @@ async fn get_or_prepare_served_nar(
     state.store.render_nar(&path_info.node, &mut nar_bytes).await?;
 
     let actual_nar_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
-    let actual_nar_size = u64::try_from(nar_bytes.len())
-        .map_err(|_| Error::Export("rendered NAR size exceeds u64".to_string()))?;
+    let actual_nar_size =
+        u64::try_from(nar_bytes.len()).map_err(|_| Error::Export("rendered NAR size exceeds u64".to_string()))?;
     if actual_nar_sha256 != path_info.nar_sha256 || actual_nar_size != path_info.nar_size {
         return Err(Error::Export(format!(
             "rendered NAR mismatch for {}: expected size {} hash {}, observed size {} hash {}",
@@ -1236,17 +1228,18 @@ async fn get_or_prepare_served_nar(
     let (payload, file_hash) = match compression {
         ServeCompression::None => (nar_bytes, actual_nar_sha256),
         ServeCompression::Zstd { level } => {
-            let compressed = tokio::task::spawn_blocking(move || zstd::stream::encode_all(Cursor::new(nar_bytes), level))
-                .await
-                .map_err(|err| Error::Export(format!("zstd compression task panicked: {err}")))?
-                .map_err(|err| Error::Export(format!("zstd compression failed: {err}")))?;
+            let compressed =
+                tokio::task::spawn_blocking(move || zstd::stream::encode_all(Cursor::new(nar_bytes), level))
+                    .await
+                    .map_err(|err| Error::Export(format!("zstd compression task panicked: {err}")))?
+                    .map_err(|err| Error::Export(format!("zstd compression failed: {err}")))?;
             let compressed_hash: [u8; 32] = Sha256::digest(&compressed).into();
             (compressed, compressed_hash)
         }
     };
 
-    let file_size = u64::try_from(payload.len())
-        .map_err(|_| Error::Export("served NAR payload size exceeds u64".to_string()))?;
+    let file_size =
+        u64::try_from(payload.len()).map_err(|_| Error::Export("served NAR payload size exceeds u64".to_string()))?;
 
     let entry = CachedNarEntry {
         store_path_digest: *path_info.store_path.digest(),
@@ -1398,9 +1391,7 @@ async fn handle_get_realisation(state: &ServerState, id: &str) -> HttpResponse {
     let path = state.realisations_dir.join(format!("{id}.doi"));
     match tokio::fs::read(&path).await {
         Ok(bytes) => HttpResponse::ok("application/json", "public, max-age=3600", bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            HttpResponse::not_found("realisation not found\n")
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HttpResponse::not_found("realisation not found\n"),
         Err(err) => HttpResponse::internal_error(format!("reading realisation: {err}\n")),
     }
 }
@@ -1590,12 +1581,25 @@ async fn handle_put_narinfo(state: &ServerState, hash_str: &str, body: Vec<u8>) 
         return HttpResponse::bad_request("uploaded NAR hash does not match narinfo FileHash\n");
     }
 
-    let Some(decoded_reader) = build_decompression_reader(staged.bytes, narinfo.compression) else {
-        return HttpResponse::bad_request(format!(
-            "unsupported narinfo compression {:?}\n",
-            narinfo.compression
+    if narinfo.nar_size > MAX_DECOMPRESSED_NAR_UPLOAD_BYTES {
+        return HttpResponse::payload_too_large(format!(
+            "narinfo NarSize {} exceeds decompressed upload limit {MAX_DECOMPRESSED_NAR_UPLOAD_BYTES}\n",
+            narinfo.nar_size
         ));
+    }
+
+    let Some(decoded_reader) = build_decompression_reader(staged.bytes, narinfo.compression) else {
+        return HttpResponse::bad_request(format!("unsupported narinfo compression {:?}\n", narinfo.compression));
     };
+
+    // Fast-fail conflict check before decompressing if an incompatible PathInfo already exists.
+    match state.store.pathinfo_service().get(url_digest).await {
+        Ok(Some(existing)) if existing.nar_sha256 != narinfo.nar_hash || existing.nar_size != narinfo.nar_size => {
+            return HttpResponse::conflict("store path already exists with a different NAR digest\n");
+        }
+        Ok(_) => {}
+        Err(err) => return HttpResponse::internal_error(format!("checking existing PathInfo failed: {err}\n")),
+    }
 
     let mut bounded_reader = decoded_reader.take(narinfo.nar_size.saturating_add(1));
     let (node, actual_nar_sha256, actual_nar_size) = match ingest_nar_and_hash(
@@ -1625,6 +1629,39 @@ async fn handle_put_narinfo(state: &ServerState, hash_str: &str, body: Vec<u8>) 
         ca: narinfo.ca.clone(),
     };
 
+    // Serialize check-and-commit under in-process mutex + cross-process StoreMutationGuard.
+    let _inproc_guard = state.mutation_mutex.lock().await;
+    let state_dir = state.store.state_dir().to_path_buf();
+    let _file_guard = if !state_dir.as_os_str().is_empty() {
+        match tokio::task::spawn_blocking(move || {
+            StoreMutationGuard::acquire_wait_bounded(
+                &state_dir,
+                "nix-cache-put-narinfo",
+                CACHE_MUTATION_LOCK_TIMEOUT_MS,
+            )
+        })
+        .await
+        {
+            Ok(Ok(guard)) => Some(guard),
+            Ok(Err(err)) => {
+                return HttpResponse::internal_error(format!("acquiring store mutation lock failed: {err}\n"));
+            }
+            Err(err) => {
+                return HttpResponse::internal_error(format!("store mutation lock task panicked: {err}\n"));
+            }
+        }
+    } else {
+        None
+    };
+
+    match state.store.pathinfo_service().get(url_digest).await {
+        Ok(Some(existing)) if existing.nar_sha256 != actual_nar_sha256 || existing.nar_size != actual_nar_size => {
+            return HttpResponse::conflict("store path already exists with a different NAR digest\n");
+        }
+        Ok(_) => {}
+        Err(err) => return HttpResponse::internal_error(format!("checking existing PathInfo failed: {err}\n")),
+    }
+
     if let Err(err) = state.store.pathinfo_service().put(path_info).await {
         return HttpResponse::internal_error(format!("persisting uploaded PathInfo failed: {err}\n"));
     }
@@ -1632,10 +1669,7 @@ async fn handle_put_narinfo(state: &ServerState, hash_str: &str, body: Vec<u8>) 
     HttpResponse::ok("text/plain; charset=utf-8", "no-cache", b"ok\n".to_vec())
 }
 
-fn build_decompression_reader(
-    bytes: Vec<u8>,
-    compression: Option<&str>,
-) -> Option<Box<dyn AsyncRead + Unpin + Send>> {
+fn build_decompression_reader(bytes: Vec<u8>, compression: Option<&str>) -> Option<Box<dyn AsyncRead + Unpin + Send>> {
     let cursor = BufReader::new(Cursor::new(bytes));
     match compression {
         None | Some("none") => Some(Box::new(cursor)),
@@ -1720,10 +1754,7 @@ mod tests {
     fn test_keypair(name: &str, seed_byte: u8) -> (SigningKey<ed25519_dalek::SigningKey>, VerifyingKey) {
         let secret = ed25519_dalek::SigningKey::from_bytes(&[seed_byte; 32]);
         let public = secret.verifying_key();
-        (
-            SigningKey::new(name.to_string(), secret),
-            VerifyingKey::new(name.to_string(), public),
-        )
+        (SigningKey::new(name.to_string(), secret), VerifyingKey::new(name.to_string(), public))
     }
 
     async fn open_test_store(dir: &Path, store_dir: &str) -> StoreHandle {
@@ -1788,40 +1819,28 @@ mod tests {
         let readme_content = b"mantle nix cache test\n";
         let readme_digest = ingest_file_blob(store, readme_content).await;
 
-        let bin_dir = Directory::try_from_iter([(
-            PathComponent::try_from("app").unwrap(),
-            Node::File {
-                digest: bin_digest,
-                size: bin_content.len() as u64,
-                executable: true,
-            },
-        )])
+        let bin_dir = Directory::try_from_iter([(PathComponent::try_from("app").unwrap(), Node::File {
+            digest: bin_digest,
+            size: bin_content.len() as u64,
+            executable: true,
+        })])
         .unwrap();
         let bin_dir_size = bin_dir.size();
         let bin_dir_digest = store.directory_service().put(bin_dir).await.unwrap();
 
         let root_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("README").unwrap(),
-                Node::File {
-                    digest: readme_digest,
-                    size: readme_content.len() as u64,
-                    executable: false,
-                },
-            ),
-            (
-                PathComponent::try_from("bin").unwrap(),
-                Node::Directory {
-                    digest: bin_dir_digest,
-                    size: bin_dir_size,
-                },
-            ),
-            (
-                PathComponent::try_from("current").unwrap(),
-                Node::Symlink {
-                    target: "bin/app".try_into().unwrap(),
-                },
-            ),
+            (PathComponent::try_from("README").unwrap(), Node::File {
+                digest: readme_digest,
+                size: readme_content.len() as u64,
+                executable: false,
+            }),
+            (PathComponent::try_from("bin").unwrap(), Node::Directory {
+                digest: bin_dir_digest,
+                size: bin_dir_size,
+            }),
+            (PathComponent::try_from("current").unwrap(), Node::Symlink {
+                target: "bin/app".try_into().unwrap(),
+            }),
         ])
         .unwrap();
         let root_dir_size = root_dir.size();
@@ -1894,14 +1913,8 @@ mod tests {
         // Build a 2-path dependency closure: app -> lib.
         // Leave `lib` unsigned in store A so we also test dynamic signing on serve!
         let lib_pi = put_file_path(&store_a, "libfoo-1.0", 11, b"libfoo-binary-contents", vec![], None).await;
-        let app_pi = put_directory_path(
-            &store_a,
-            "app-1.0",
-            22,
-            vec![lib_pi.store_path.clone()],
-            Some(&signing_key),
-        )
-        .await;
+        let app_pi =
+            put_directory_path(&store_a, "app-1.0", 22, vec![lib_pi.store_path.clone()], Some(&signing_key)).await;
 
         let log_dir = tmp.path().join("logs");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -1915,20 +1928,17 @@ mod tests {
         let doi_json = format!(r#"{{"id":"{doi_id}","outPath":"/nix/store/{}"}}"#, app_pi.store_path);
         std::fs::write(realisations_dir.join(format!("{doi_id}.doi")), &doi_json).unwrap();
 
-        let server = spawn_nix_cache_server(
-            Arc::clone(&store_a),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/nix/store".to_string(),
-                priority: 25,
-                compression: ServeCompression::Zstd { level: 3 },
-                signing_key: Some(signing_key.clone()),
-                allow_upload: false,
-                upload_bearer_token: None,
-                log_dir: Some(log_dir),
-                realisations_dir: Some(realisations_dir),
-            },
-        )
+        let server = spawn_nix_cache_server(Arc::clone(&store_a), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            priority: 25,
+            compression: ServeCompression::Zstd { level: 3 },
+            signing_key: Some(signing_key.clone()),
+            allow_upload: false,
+            upload_bearer_token: None,
+            log_dir: Some(log_dir),
+            realisations_dir: Some(realisations_dir),
+        })
         .await
         .unwrap();
 
@@ -1938,32 +1948,19 @@ mod tests {
         // 1. GET & HEAD /nix-cache-info
         let info_resp = client.get(format!("{base}/nix-cache-info")).send().await.unwrap();
         assert_eq!(info_resp.status(), 200);
-        assert_eq!(
-            info_resp.headers().get("content-type").unwrap().to_str().unwrap(),
-            "text/x-nix-cache-info"
-        );
+        assert_eq!(info_resp.headers().get("content-type").unwrap().to_str().unwrap(), "text/x-nix-cache-info");
         let info_text = info_resp.text().await.unwrap();
         assert_eq!(info_text, "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 25\n");
 
         let info_head = client.head(format!("{base}/nix-cache-info")).send().await.unwrap();
         assert_eq!(info_head.status(), 200);
-        assert_eq!(
-            info_head.headers().get("content-length").unwrap().to_str().unwrap(),
-            info_text.len().to_string()
-        );
+        assert_eq!(info_head.headers().get("content-length").unwrap().to_str().unwrap(), info_text.len().to_string());
 
         // 2. HEAD & GET /<hash>.narinfo (both pre-signed `app` and dynamically-signed `lib`)
         for (hash, pi) in [(&app_hash, &app_pi), (&lib_hash, &lib_pi)] {
             let head = client.head(format!("{base}/{hash}.narinfo")).send().await.unwrap();
             assert_eq!(head.status(), 200);
-            let head_len: usize = head
-                .headers()
-                .get("content-length")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .parse()
-                .unwrap();
+            let head_len: usize = head.headers().get("content-length").unwrap().to_str().unwrap().parse().unwrap();
 
             let resp = client.get(format!("{base}/{hash}.narinfo")).send().await.unwrap();
             assert_eq!(resp.status(), 200);
@@ -2024,9 +2021,7 @@ mod tests {
         assert_eq!(ls_json["root"]["entries"]["README"]["type"], "regular");
         assert!(ls_json["root"]["entries"]["README"].get("executable").is_none());
         assert!(
-            ls_json["root"]["entries"]["README"]["narOffset"]
-                .as_u64()
-                .is_some_and(|offset| offset > 0),
+            ls_json["root"]["entries"]["README"]["narOffset"].as_u64().is_some_and(|offset| offset > 0),
             "expected positive narOffset for README in {ls_text}"
         );
         assert_eq!(ls_json["root"]["entries"]["current"]["type"], "symlink");
@@ -2042,10 +2037,7 @@ mod tests {
         // 6. GET /log/<hash>
         let log_resp = client.get(format!("{base}/log/{app_hash}")).send().await.unwrap();
         assert_eq!(log_resp.status(), 200);
-        assert_eq!(
-            log_resp.headers().get("content-type").unwrap().to_str().unwrap(),
-            "text/plain; charset=utf-8"
-        );
+        assert_eq!(log_resp.headers().get("content-type").unwrap().to_str().unwrap(), "text/plain; charset=utf-8");
         assert_eq!(log_resp.text().await.unwrap(), "building app-1.0...\ndone!\n");
         let missing_log = client.get(format!("{base}/log/{lib_hash}")).send().await.unwrap();
         assert_eq!(missing_log.status(), 404);
@@ -2076,10 +2068,7 @@ mod tests {
                 &format!("GET {bad_target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
             )
             .await;
-            assert!(
-                raw.starts_with("HTTP/1.1 400 "),
-                "expected 400 Bad Request for {bad_target}, got: {raw}"
-            );
+            assert!(raw.starts_with("HTTP/1.1 400 "), "expected 400 Bad Request for {bad_target}, got: {raw}");
         }
 
         // 10. Full round-trip with Mantle's own pull.rs using STRICT signature verification
@@ -2139,18 +2128,9 @@ mod tests {
         assert_eq!(std::fs::read(&lib_disk_path).unwrap(), b"libfoo-binary-contents");
 
         let app_disk_dir = Path::new(store_b.output_dir_str()).join(app_pi.store_path.to_string());
-        assert_eq!(
-            std::fs::read(app_disk_dir.join("bin/app")).unwrap(),
-            b"#!/bin/sh\necho hello from app\n"
-        );
-        assert_eq!(
-            std::fs::read(app_disk_dir.join("README")).unwrap(),
-            b"mantle nix cache test\n"
-        );
-        assert_eq!(
-            std::fs::read_link(app_disk_dir.join("current")).unwrap(),
-            PathBuf::from("bin/app")
-        );
+        assert_eq!(std::fs::read(app_disk_dir.join("bin/app")).unwrap(), b"#!/bin/sh\necho hello from app\n");
+        assert_eq!(std::fs::read(app_disk_dir.join("README")).unwrap(), b"mantle nix cache test\n");
+        assert_eq!(std::fs::read_link(app_disk_dir.join("current")).unwrap(), PathBuf::from("bin/app"));
 
         server.shutdown().await.unwrap();
     }
@@ -2183,16 +2163,13 @@ mod tests {
         let client = reqwest::Client::new();
 
         // 1. When allow_upload = false, PUT returns 405 Method Not Allowed.
-        let ro_server = spawn_nix_cache_server(
-            Arc::clone(&server_store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/nix/store".to_string(),
-                allow_upload: false,
-                upload_bearer_token: Some("secret-token".to_string()),
-                ..NixCacheServerConfig::default()
-            },
-        )
+        let ro_server = spawn_nix_cache_server(Arc::clone(&server_store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            allow_upload: false,
+            upload_bearer_token: Some("secret-token".to_string()),
+            ..NixCacheServerConfig::default()
+        })
         .await
         .unwrap();
 
@@ -2207,27 +2184,20 @@ mod tests {
         ro_server.shutdown().await.unwrap();
 
         // 2. When allow_upload = true, verify 401 without/wrong token and 200 with valid Bearer token.
-        let rw_server = spawn_nix_cache_server(
-            Arc::clone(&server_store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/nix/store".to_string(),
-                allow_upload: true,
-                upload_bearer_token: Some("super-secret-upload-token".to_string()),
-                ..NixCacheServerConfig::default()
-            },
-        )
+        let rw_server = spawn_nix_cache_server(Arc::clone(&server_store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            allow_upload: true,
+            upload_bearer_token: Some("super-secret-upload-token".to_string()),
+            ..NixCacheServerConfig::default()
+        })
         .await
         .unwrap();
         let base = rw_server.base_url();
 
         // Missing token -> 401
-        let no_auth = client
-            .put(format!("{base}/nar/{nar_filename}"))
-            .body(compressed_nar.clone())
-            .send()
-            .await
-            .unwrap();
+        let no_auth =
+            client.put(format!("{base}/nar/{nar_filename}")).body(compressed_nar.clone()).send().await.unwrap();
         assert_eq!(no_auth.status(), 401);
 
         // Wrong token -> 401
@@ -2321,16 +2291,13 @@ mod tests {
         let pi = put_file_path(&store, "plain-pkg", 44, b"plain nar content", vec![], None).await;
         let hash = nixbase32::encode(pi.store_path.digest());
 
-        let server = spawn_nix_cache_server(
-            Arc::clone(&store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/nix/store".to_string(),
-                compression: ServeCompression::None,
-                signing_key: Some(signing_key),
-                ..NixCacheServerConfig::default()
-            },
-        )
+        let server = spawn_nix_cache_server(Arc::clone(&store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            compression: ServeCompression::None,
+            signing_key: Some(signing_key),
+            ..NixCacheServerConfig::default()
+        })
         .await
         .unwrap();
 
@@ -2363,15 +2330,12 @@ mod tests {
         pi.deriver = Some(StorePath::from_name_and_digest_fixed("custom-pkg-1.0.drv", [5u8; 20]).unwrap());
         store_a.pathinfo_service().put(pi.clone()).await.unwrap();
 
-        let server = spawn_nix_cache_server(
-            Arc::clone(&store_a),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/crunch/store".to_string(),
-                signing_key: Some(signing_key),
-                ..NixCacheServerConfig::default()
-            },
-        )
+        let server = spawn_nix_cache_server(Arc::clone(&store_a), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/crunch/store".to_string(),
+            signing_key: Some(signing_key),
+            ..NixCacheServerConfig::default()
+        })
         .await
         .unwrap();
 
@@ -2380,11 +2344,7 @@ mod tests {
 
         // Cold-cache direct GET /nar/<nar_sha256>.nar.zst before any .narinfo query.
         let nar_b32 = nixbase32::encode(&pi.nar_sha256);
-        let cold_zst = client
-            .get(format!("{base}/nar/{nar_b32}.nar.zst"))
-            .send()
-            .await
-            .unwrap();
+        let cold_zst = client.get(format!("{base}/nar/{nar_b32}.nar.zst")).send().await.unwrap();
         assert_eq!(cold_zst.status(), 200);
         let decompressed = zstd::stream::decode_all(Cursor::new(cold_zst.bytes().await.unwrap())).unwrap();
         let actual_hash: [u8; 32] = Sha256::digest(&decompressed).into();
@@ -2423,15 +2383,12 @@ mod tests {
         let store = Arc::new(open_test_store(&tmp.path().join("store-edge"), "/nix/store").await);
 
         // allow_upload = true WITHOUT upload_bearer_token must fail closed with 401.
-        let no_token_server = spawn_nix_cache_server(
-            Arc::clone(&store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                allow_upload: true,
-                upload_bearer_token: None,
-                ..NixCacheServerConfig::default()
-            },
-        )
+        let no_token_server = spawn_nix_cache_server(Arc::clone(&store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allow_upload: true,
+            upload_bearer_token: None,
+            ..NixCacheServerConfig::default()
+        })
         .await
         .unwrap();
 
@@ -2447,15 +2404,12 @@ mod tests {
         no_token_server.shutdown().await.unwrap();
 
         // Test keep-alive (two sequential requests on one TCP stream) + chunked PUT + Expect: 100-continue.
-        let server = spawn_nix_cache_server(
-            Arc::clone(&store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                allow_upload: true,
-                upload_bearer_token: Some("tok-123".to_string()),
-                ..NixCacheServerConfig::default()
-            },
-        )
+        let server = spawn_nix_cache_server(Arc::clone(&store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allow_upload: true,
+            upload_bearer_token: Some("tok-123".to_string()),
+            ..NixCacheServerConfig::default()
+        })
         .await
         .unwrap();
 
@@ -2502,13 +2456,9 @@ mod tests {
         let (tx, rx) = oneshot::channel::<()>();
 
         let task = tokio::spawn(async move {
-            serve_nix_cache(
-                store,
-                NixCacheServerConfig::default(),
-                async move {
-                    let _ = rx.await;
-                },
-            )
+            serve_nix_cache(store, NixCacheServerConfig::default(), async move {
+                let _ = rx.await;
+            })
             .await
         });
         tokio::task::yield_now().await;
@@ -2533,5 +2483,127 @@ mod tests {
         assert!(!dbg.contains("top-secret-bearer"), "bearer token must be redacted in Debug");
         assert!(dbg.contains("<redacted>"));
         assert!(dbg.contains("redact-key-1"));
+    }
+
+    #[tokio::test]
+    async fn nix_cache_server_rejects_oversized_nar_size_and_conflicting_narinfo_clobber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_store = open_test_store(&tmp.path().join("src"), "/nix/store").await;
+        let dst_store = Arc::new(open_test_store(&tmp.path().join("dst"), "/nix/store").await);
+
+        let orig = put_file_path(&src_store, "immutable-pkg", 0x61, b"original-immutable-bytes", vec![], None).await;
+        let mut orig_nar = Vec::new();
+        src_store.render_nar(&orig.node, &mut orig_nar).await.unwrap();
+        let orig_hash_part = nixbase32::encode(orig.store_path.digest());
+
+        let token = "upload-secret-token";
+        let cfg = NixCacheServerConfig {
+            allow_upload: true,
+            upload_bearer_token: Some(token.to_string()),
+            ..NixCacheServerConfig::for_store(SocketAddr::from(([127, 0, 0, 1], 0)), &dst_store)
+        };
+        let server = spawn_nix_cache_server(Arc::clone(&dst_store), cfg).await.unwrap();
+        let client = reqwest::Client::new();
+        let base = server.base_url();
+
+        // 1. Oversized declared NarSize (> MAX_DECOMPRESSED_NAR_UPLOAD_BYTES) rejected with 413 before
+        //    decompression!
+        let dummy_nar_name = format!("{orig_hash_part}-bomb.nar");
+        let put_bomb_nar = client
+            .put(format!("{base}/nar/{dummy_nar_name}"))
+            .bearer_auth(token)
+            .body(orig_nar.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_bomb_nar.status(), reqwest::StatusCode::OK);
+
+        let bomb_narinfo = format!(
+            "StorePath: /nix/store/{}\nURL: nar/{dummy_nar_name}\nCompression: none\nNarHash: sha256:{}\nNarSize: {}\nReferences: \n",
+            orig.store_path,
+            nixbase32::encode(&orig.nar_sha256),
+            MAX_DECOMPRESSED_NAR_UPLOAD_BYTES + 1,
+        );
+        let bomb_resp = client
+            .put(format!("{base}/{orig_hash_part}.narinfo"))
+            .bearer_auth(token)
+            .body(bomb_narinfo)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bomb_resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. Upload legitimate PathInfo successfully.
+        let legit_nar_name = format!("{orig_hash_part}-legit.nar");
+        assert_eq!(
+            client
+                .put(format!("{base}/nar/{legit_nar_name}"))
+                .bearer_auth(token)
+                .body(orig_nar.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let legit_narinfo = format!(
+            "StorePath: /nix/store/{}\nURL: nar/{legit_nar_name}\nCompression: none\nNarHash: sha256:{}\nNarSize: {}\nReferences: \n",
+            orig.store_path,
+            nixbase32::encode(&orig.nar_sha256),
+            orig.nar_size,
+        );
+        assert_eq!(
+            client
+                .put(format!("{base}/{orig_hash_part}.narinfo"))
+                .bearer_auth(token)
+                .body(legit_narinfo)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // 3. Attempting to clobber the same store path digest with a different NAR must return 409
+        //    Conflict!
+        let evil_store = open_test_store(&tmp.path().join("evil"), "/nix/store").await;
+        let evil = put_file_path(&evil_store, "immutable-pkg", 0x61, b"evil-replacement-bytes!!", vec![], None).await;
+        assert_eq!(evil.store_path, orig.store_path);
+        assert_ne!(evil.nar_sha256, orig.nar_sha256);
+        let mut evil_nar = Vec::new();
+        evil_store.render_nar(&evil.node, &mut evil_nar).await.unwrap();
+
+        let evil_nar_name = format!("{orig_hash_part}-evil.nar");
+        assert_eq!(
+            client
+                .put(format!("{base}/nar/{evil_nar_name}"))
+                .bearer_auth(token)
+                .body(evil_nar)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let evil_narinfo = format!(
+            "StorePath: /nix/store/{}\nURL: nar/{evil_nar_name}\nCompression: none\nNarHash: sha256:{}\nNarSize: {}\nReferences: \n",
+            evil.store_path,
+            nixbase32::encode(&evil.nar_sha256),
+            evil.nar_size,
+        );
+        let conflict_resp = client
+            .put(format!("{base}/{orig_hash_part}.narinfo"))
+            .bearer_auth(token)
+            .body(evil_narinfo)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), reqwest::StatusCode::CONFLICT);
+
+        // Original PathInfo must remain intact!
+        let stored = dst_store.pathinfo_service().get(*orig.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(stored.nar_sha256, orig.nar_sha256);
+
+        server.shutdown().await.unwrap();
     }
 }
