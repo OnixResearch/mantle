@@ -628,6 +628,15 @@ enum LocalArchivePathState {
     ConflictingMetadata,
 }
 
+fn path_info_content_matches(local: &PathInfo, incoming: &PathInfo) -> bool {
+    local.store_path == incoming.store_path
+        && local.node == incoming.node
+        && local.nar_size == incoming.nar_size
+        && local.nar_sha256 == incoming.nar_sha256
+        && local.references == incoming.references
+        && local.ca == incoming.ca
+}
+
 async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) -> Result<LocalArchivePathState, Error> {
     assert!(!path_info.store_path.name().is_empty(), "archive import path name must not be empty");
     assert_eq!(path_info.store_path.digest().len(), STORE_PATH_DIGEST_BYTES);
@@ -645,7 +654,7 @@ async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) ->
             path_info.store_path, local.store_path
         )));
     }
-    if local != *path_info {
+    if !path_info_content_matches(&local, path_info) {
         return Ok(LocalArchivePathState::ConflictingMetadata);
     }
     if handle.castore_has_content(&local.node).await? {
@@ -2165,6 +2174,38 @@ mod tests {
         assert!(err.to_string().contains("conflicts with archive metadata"));
         let retained = dest_store.pathinfo_service().get(*stale.store_path.digest()).await.unwrap().unwrap();
         assert_eq!(retained.nar_sha256, stale.nar_sha256);
+    }
+
+    #[tokio::test]
+    async fn archive_import_skips_content_identical_unsigned_local_pathinfo() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let signed = signed_pathinfo(&source_store, "adopted-root", b"identical content").await;
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "adopted-root", b"identical content").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.deriver = None;
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let mut reader = std::io::Cursor::new(archive);
+        let report = import_store_archive(&dest_store, &mut reader, &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
     }
 
     #[tokio::test]
