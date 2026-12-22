@@ -624,7 +624,7 @@ pub fn plan_cohort_minification(input: &CohortMinifyInput) -> Result<MinifyPlan,
     Ok(plan)
 }
 
-fn compute_witness_digest(witness: &EquivalenceWitness) -> Result<String, CoreFailure> {
+pub(crate) fn compute_witness_digest(witness: &EquivalenceWitness) -> Result<String, CoreFailure> {
     assert!(!witness.package_name.is_empty(), "package_name must not be empty");
     let mut unsigned = witness.clone();
     unsigned.witness_digest_blake3.clear();

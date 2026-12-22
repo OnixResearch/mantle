@@ -444,8 +444,11 @@ fn load_or_fetch_cas_artifact(
             fs::create_dir_all(parent)
                 .map_err(|err| RunError::Internal(format!("build-script-pe: create cas dir: {err}")))?;
         }
-        fs::write(&cas_path, &remote_bytes)
+        let tmp_cas = cas_path.with_file_name(format!(".{digest_blake3}.tmp.{}", std::process::id()));
+        fs::write(&tmp_cas, &remote_bytes)
             .map_err(|err| RunError::Internal(format!("build-script-pe: write fetched cas obj: {err}")))?;
+        fs::rename(&tmp_cas, &cas_path)
+            .map_err(|err| RunError::Internal(format!("build-script-pe: rename fetched cas obj: {err}")))?;
         (remote_bytes, Some(peer))
     } else {
         return Err(RunError::Build(format!("build-script-pe: missing CAS object {}", cas_path.display())));
@@ -572,7 +575,12 @@ pub(crate) fn run_build_script_capture(request: BuildScriptCaptureRequest<'_>) -
         (Some(peers_path), Some(peer_host)) => {
             replicate_out_dir_to_iroh(peers_path, peer_host, request.cas_dir, &entry.out_dir_artifacts)?
         }
-        _ => (0, None),
+        (None, None) => (0, None),
+        _ => {
+            return Err(RunError::Build(String::from(
+                "build-script-pe: --peers and --peer-host must be provided together",
+            )));
+        }
     };
     if let Some(parent) = request.entry_out.parent()
         && !parent.as_os_str().is_empty()
@@ -620,7 +628,15 @@ pub(crate) fn run_build_script_replay(request: BuildScriptReplayRequest<'_>) -> 
         .map_err(|err| RunError::Build(format!("build-script-pe: read {}: {err}", request.entry_path.display())))?;
     let entry: FrozenBuildScriptEntry = serde_json::from_slice(&raw)
         .map_err(|err| RunError::Build(format!("build-script-pe: invalid entry JSON: {err}")))?;
-    let remote_cfg = request.peers_path.zip(request.peer_host);
+    let remote_cfg = match (request.peers_path, request.peer_host) {
+        (Some(peers_path), Some(peer_host)) => Some((peers_path, peer_host)),
+        (None, None) => None,
+        _ => {
+            return Err(RunError::Build(String::from(
+                "build-script-pe: --peers and --peer-host must be provided together",
+            )));
+        }
+    };
     let outcome = replay_entry_to_out_dir(&entry, request.manifest_dir, request.out_dir, request.cas_dir, remote_cfg)?;
     assert_eq!(entry.entry_digest_blake3.len(), 64);
     match &outcome.decision {

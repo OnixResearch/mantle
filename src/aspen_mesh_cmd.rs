@@ -42,6 +42,7 @@ use crate::errors::RunError;
 
 pub(crate) const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1_200;
 const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+const MAX_JSON_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Request for `mantle rust-cache mesh-probe`.
 pub(crate) struct MeshProbeRequest<'a> {
@@ -82,6 +83,20 @@ pub(crate) struct CanaryAdmitRequest<'a> {
 fn now_epoch_ms() -> u64 {
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+fn read_bounded_json_file(path: &Path, label: &str) -> Result<Vec<u8>, RunError> {
+    assert!(!label.is_empty(), "label must not be empty");
+    let meta = fs::metadata(path).map_err(|err| RunError::Build(format!("{label}: stat {}: {err}", path.display())))?;
+    if meta.len() > MAX_JSON_INPUT_BYTES {
+        return Err(RunError::Build(format!(
+            "{label}: {} exceeds maximum allowed size ({MAX_JSON_INPUT_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path).map_err(|err| RunError::Build(format!("{label}: read {}: {err}", path.display())))?;
+    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_JSON_INPUT_BYTES);
+    Ok(bytes)
 }
 
 fn probe_single_iroh_peer(peer: &FleetCasPeer, timeout_ms: u64, observed_ms: u64) -> PeerHealthSample {
@@ -161,31 +176,48 @@ pub(crate) fn probe_fleet_peers_parallel(
     }
 }
 
-fn write_json_optional<T: serde::Serialize>(value: &T, out: Option<&Path>, label: &str) -> Result<(), RunError> {
+fn write_json_atomic<T: serde::Serialize>(value: &T, out: Option<&Path>, label: &str) -> Result<(), RunError> {
     assert!(!label.is_empty(), "label must not be empty");
-    assert!(out.is_none_or(|path| !path.as_os_str().is_empty()), "output path must not be empty");
-    if let Some(path) = out {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|err| RunError::Internal(format!("{label}: create {}: {err}", parent.display())))?;
-        }
-        let encoded =
-            serde_json::to_string_pretty(value).map_err(|err| RunError::Internal(format!("{label}: encode: {err}")))?;
-        fs::write(path, format!("{encoded}\n"))
-            .map_err(|err| RunError::Internal(format!("{label}: write {}: {err}", path.display())))?;
+    let Some(path) = out else {
+        return Ok(());
+    };
+    if path.as_os_str().is_empty() {
+        return Err(RunError::Build(format!("{label}: output path must not be empty")));
     }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| RunError::Internal(format!("{label}: create {}: {err}", parent.display())))?;
+    }
+    let encoded =
+        serde_json::to_string_pretty(value).map_err(|err| RunError::Internal(format!("{label}: encode: {err}")))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
+        std::process::id(),
+        now_epoch_ms()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, format!("{encoded}\n"))
+        .map_err(|err| RunError::Internal(format!("{label}: write {}: {err}", tmp_path.display())))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|err| RunError::Internal(format!("{label}: rename {}: {err}", path.display())))?;
+    assert!(path.is_file());
     Ok(())
 }
 
 /// Execute `mantle rust-cache mesh-probe`.
 pub(crate) fn run_mesh_probe(request: MeshProbeRequest<'_>) -> Result<MeshHealthSnapshot, RunError> {
-    assert!(!request.local_host.is_empty(), "local_host must not be empty");
-    assert!(request.timeout_ms > 0, "timeout_ms must be positive");
+    if request.local_host.is_empty() {
+        return Err(RunError::Build(String::from("mesh-probe: --host must not be empty")));
+    }
+    if request.timeout_ms == 0 {
+        return Err(RunError::Build(String::from("mesh-probe: --timeout-ms must be positive")));
+    }
     let manifest = load_fleet_cas_peers(request.peers_path).map_err(|err| RunError::Build(err.to_string()))?;
     let snapshot = probe_fleet_peers_parallel(&manifest, request.local_host, request.timeout_ms);
-    write_json_optional(&snapshot, request.out, "mesh-probe")?;
+    write_json_atomic(&snapshot, request.out, "mesh-probe")?;
     if request.is_json {
         let compact =
             serde_json::to_string(&snapshot).map_err(|err| RunError::Internal(format!("mesh-probe: json: {err}")))?;
@@ -203,6 +235,7 @@ pub(crate) fn run_mesh_probe(request: MeshProbeRequest<'_>) -> Result<MeshHealth
             );
         }
     }
+    assert_eq!(snapshot.local_host, request.local_host);
     Ok(snapshot)
 }
 
@@ -211,6 +244,8 @@ fn peer_system_triple(peer: &FleetCasPeer) -> String {
         String::from("aarch64-linux")
     } else if peer.capabilities.iter().any(|c| c == "aarch64-darwin") {
         String::from("aarch64-darwin")
+    } else if peer.capabilities.iter().any(|c| c == "x86_64-darwin") {
+        String::from("x86_64-darwin")
     } else {
         String::from("x86_64-linux")
     }
@@ -234,7 +269,12 @@ fn build_host_alive_assertion(peer: &FleetCasPeer, port: u16, rtt_ms: u64, obser
 
 /// Execute `mantle aspen-mesh dataspace-emit`.
 pub(crate) fn run_aspen_dataspace_emit(request: DataspaceEmitRequest<'_>) -> Result<AspenDataspaceSnapshot, RunError> {
-    assert!(!request.local_host.is_empty(), "local_host must not be empty");
+    if request.local_host.is_empty() {
+        return Err(RunError::Build(String::from("aspen-mesh: --host must not be empty")));
+    }
+    if request.timeout_ms == 0 {
+        return Err(RunError::Build(String::from("aspen-mesh: --timeout-ms must be positive")));
+    }
     let manifest = load_fleet_cas_peers(request.peers_path).map_err(|err| RunError::Build(err.to_string()))?;
     let probe = probe_fleet_peers_parallel(&manifest, request.local_host, request.timeout_ms);
     let mut assertions = Vec::new();
@@ -252,8 +292,7 @@ pub(crate) fn run_aspen_dataspace_emit(request: DataspaceEmitRequest<'_>) -> Res
         }
     }
     if let Some(plan_path) = request.minify_plan {
-        let bytes = fs::read(plan_path)
-            .map_err(|err| RunError::Build(format!("aspen-mesh: read {}: {err}", plan_path.display())))?;
+        let bytes = read_bounded_json_file(plan_path, "aspen-mesh")?;
         let plan: MinifyPlan = serde_json::from_slice(&bytes)
             .map_err(|err| RunError::Build(format!("aspen-mesh: invalid minify plan: {err}")))?;
         assertions.push(DataspaceAssertion::MinifiedCatalogReady {
@@ -267,7 +306,7 @@ pub(crate) fn run_aspen_dataspace_emit(request: DataspaceEmitRequest<'_>) -> Res
     let snapshot = seal_dataspace_snapshot(request.local_host, probe.observed_epoch_ms, assertions, offline_hosts)
         .map_err(|err| RunError::Build(format!("aspen-mesh: dataspace seal failed: {:?}", err.diagnostics)))?;
     assert!(snapshot.live_host_count <= u32::try_from(manifest.peers.len()).unwrap_or(u32::MAX));
-    write_json_optional(&snapshot, request.out, "aspen-dataspace")?;
+    write_json_atomic(&snapshot, request.out, "aspen-dataspace")?;
     if request.is_json {
         println!(
             "{}",
@@ -287,20 +326,17 @@ pub(crate) fn run_aspen_dataspace_emit(request: DataspaceEmitRequest<'_>) -> Res
 
 /// Execute `mantle aspen-mesh dag-plan`.
 pub(crate) fn run_aspen_dag_plan(request: DagPlanRequest<'_>) -> Result<AspenDagFanoutPlan, RunError> {
-    assert!(!request.minify_plan.as_os_str().is_empty(), "minify_plan path must not be empty");
-    let plan_bytes = fs::read(request.minify_plan)
-        .map_err(|err| RunError::Build(format!("aspen-mesh: read {}: {err}", request.minify_plan.display())))?;
+    let plan_bytes = read_bounded_json_file(request.minify_plan, "aspen-mesh")?;
     let plan: MinifyPlan = serde_json::from_slice(&plan_bytes)
         .map_err(|err| RunError::Build(format!("aspen-mesh: invalid minify plan: {err}")))?;
-    let ds_bytes = fs::read(request.dataspace)
-        .map_err(|err| RunError::Build(format!("aspen-mesh: read {}: {err}", request.dataspace.display())))?;
+    let ds_bytes = read_bounded_json_file(request.dataspace, "aspen-mesh")?;
     let snapshot: AspenDataspaceSnapshot = serde_json::from_slice(&ds_bytes)
         .map_err(|err| RunError::Build(format!("aspen-mesh: invalid dataspace snapshot: {err}")))?;
 
     let fanout = plan_aspen_dag_fanout(&plan, &snapshot, now_epoch_ms())
         .map_err(|err| RunError::Build(format!("aspen-mesh: dag fanout failed: {:?}", err.diagnostics)))?;
     assert!(fanout.scheduled_node_count <= fanout.total_node_count);
-    write_json_optional(&fanout, request.out, "aspen-dag-plan")?;
+    write_json_atomic(&fanout, request.out, "aspen-dag-plan")?;
     if request.is_json {
         println!(
             "{}",
@@ -332,47 +368,50 @@ pub(crate) fn run_aspen_dag_plan(request: DagPlanRequest<'_>) -> Result<AspenDag
 
 /// Execute `mantle aspen-mesh canary-admit`.
 pub(crate) fn run_aspen_canary_admit(request: CanaryAdmitRequest<'_>) -> Result<CanaryAdmissionDecision, RunError> {
-    assert!(!request.dataspace.as_os_str().is_empty(), "dataspace path must not be empty");
-    let ds_bytes = fs::read(request.dataspace)
-        .map_err(|err| RunError::Build(format!("aspen-mesh: read {}: {err}", request.dataspace.display())))?;
+    if request.min_live_peers == 0 {
+        return Err(RunError::Build(String::from("aspen-mesh: --min-live-peers must be at least 1")));
+    }
+    let ds_bytes = read_bounded_json_file(request.dataspace, "aspen-mesh")?;
     let snapshot: AspenDataspaceSnapshot = serde_json::from_slice(&ds_bytes)
         .map_err(|err| RunError::Build(format!("aspen-mesh: invalid dataspace snapshot: {err}")))?;
     let mut witnesses = Vec::with_capacity(request.witnesses.len());
     for path in request.witnesses {
-        let bytes = fs::read(path)
-            .map_err(|err| RunError::Build(format!("aspen-mesh: read witness {}: {err}", path.display())))?;
+        let bytes = read_bounded_json_file(path, "aspen-mesh")?;
         let witness: EquivalenceWitness = serde_json::from_slice(&bytes)
             .map_err(|err| RunError::Build(format!("aspen-mesh: invalid witness {}: {err}", path.display())))?;
         witnesses.push(witness);
     }
-    let decision = admit_canary_rollout(&snapshot, &witnesses, request.min_live_peers)
+    let decision = admit_canary_rollout(&snapshot, &witnesses, request.min_live_peers, now_epoch_ms())
         .map_err(|err| RunError::Build(format!("aspen-mesh: canary admit failed: {:?}", err.diagnostics)))?;
     assert!(!request.witnesses.is_empty() || matches!(decision, CanaryAdmissionDecision::Denied { .. }));
-    write_json_optional(&decision, request.out, "aspen-canary-admit")?;
+    write_json_atomic(&decision, request.out, "aspen-canary-admit")?;
     if request.is_json {
         println!(
             "{}",
             serde_json::to_string(&decision).map_err(|err| RunError::Internal(format!("aspen-mesh: json: {err}")))?
         );
-    } else {
-        match &decision {
-            CanaryAdmissionDecision::Admitted {
-                admission_digest_blake3,
-                canary_host_order,
-                verified_witness_count,
-                live_peer_count,
-                ..
-            } => println!(
-                "ADMITTED canary rollout {}: order={:?} witnesses={} live_peers={}",
-                &admission_digest_blake3[..12],
-                canary_host_order,
-                verified_witness_count,
-                live_peer_count
-            ),
-            CanaryAdmissionDecision::Denied { reasons, .. } => {
-                return Err(RunError::Build(format!("aspen-canary-denied:{}", reasons.join(","))));
+    }
+    match &decision {
+        CanaryAdmissionDecision::Admitted {
+            admission_digest_blake3,
+            canary_host_order,
+            verified_witness_count,
+            live_peer_count,
+            ..
+        } => {
+            if !request.is_json {
+                println!(
+                    "ADMITTED canary rollout {}: order={:?} witnesses={} live_peers={}",
+                    &admission_digest_blake3[..12],
+                    canary_host_order,
+                    verified_witness_count,
+                    live_peer_count
+                );
             }
+            Ok(decision)
+        }
+        CanaryAdmissionDecision::Denied { reasons, .. } => {
+            Err(RunError::Build(format!("aspen-canary-denied:{}", reasons.join(","))))
         }
     }
-    Ok(decision)
 }

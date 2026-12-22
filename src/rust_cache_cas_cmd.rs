@@ -388,6 +388,11 @@ pub(crate) fn fetch_bytes_from_manifest_peers(
 ) -> Result<Vec<u8>, RunError> {
     let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
     let mode = transport_mode_for_manifest(&manifest);
+    if mode == CasTransportMode::IrohOnly {
+        let session = RankedCasSession::open(peers, host, capability)?;
+        let (_peer, bytes) = session.fetch_object(object_id)?;
+        return Ok(bytes);
+    }
     let plan = CasPeerLookupPlan::from_manifest_with_mode(&manifest, host, capability, object_id.clone(), mode);
     let mut client = CasHttpClient::default().with_transport_mode(mode);
     if let Some(iroh_client) =
@@ -464,12 +469,11 @@ fn put_bytes_to_endpoint(
     }
 }
 
-/// Health-ranked multi-peer CAS session that probes peers once and fails over across live
-/// endpoints.
+/// Health-ranked multi-peer CAS session that probes peers once, caches the Iroh QUIC
+/// client across requests, and fails over cleanly across live endpoints.
 pub(crate) struct RankedCasSession {
-    manifest: FleetCasPeerManifest,
-    host: String,
-    mode: CasTransportMode,
+    iroh_client: Option<std::sync::Arc<CasIrohClient>>,
+    http_client: CasHttpClient,
     candidates: Vec<(String, CasPeerEndpoint)>,
 }
 
@@ -493,11 +497,13 @@ impl RankedCasSession {
                 candidates.push((peer.host.clone(), endpoint));
             }
         }
+        let iroh_client =
+            build_iroh_client_for_manifest(&manifest, host).map_err(|error| RunError::Build(error.to_string()))?;
+        let http_client = CasHttpClient::default().with_transport_mode(mode);
         assert!(candidates.len() <= manifest.peers.len());
         Ok(Self {
-            manifest,
-            host: String::from(host),
-            mode,
+            iroh_client,
+            http_client,
             candidates,
         })
     }
@@ -506,15 +512,24 @@ impl RankedCasSession {
         assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES, "CAS payload exceeds bound");
         let mut last_error: Option<RunError> = None;
         for (peer_host, endpoint) in &self.candidates {
-            match put_bytes_to_endpoint(
-                &self.manifest,
-                &self.host,
-                self.mode,
-                peer_host,
-                endpoint.clone(),
-                object_id,
-                bytes,
-            ) {
+            let result = match endpoint {
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => match self.iroh_client.as_ref() {
+                    Some(client) => client
+                        .put_object(endpoint_id, alpn, object_id, bytes)
+                        .map_err(|error| RunError::Build(error.to_string())),
+                    None => {
+                        Err(RunError::Build(format!("cas-push: no direct Iroh address resolved for peer {peer_host}")))
+                    }
+                },
+                CasPeerEndpoint::HttpTailnet { url } => parse_peer_http_endpoint(url)
+                    .map_err(|error| RunError::Build(error.to_string()))
+                    .and_then(|(addr, _)| {
+                        self.http_client
+                            .put_object(SocketAddr::V4(addr), object_id, bytes)
+                            .map_err(|error| RunError::Build(error.to_string()))
+                    }),
+            };
+            match result {
                 Ok(()) => return Ok(peer_host.clone()),
                 Err(error) => last_error = Some(error),
             }
@@ -524,18 +539,16 @@ impl RankedCasSession {
 
     pub(crate) fn fetch_object(&self, object_id: &CasObjectId) -> Result<(String, Vec<u8>), RunError> {
         assert_eq!(object_id.as_str().len(), 64, "object_id must be 64-char hex");
-        let iroh_client = build_iroh_client_for_manifest(&self.manifest, &self.host)
-            .map_err(|error| RunError::Build(error.to_string()))?;
-        let http_client = CasHttpClient::default().with_transport_mode(self.mode);
         for (peer_host, endpoint) in &self.candidates {
             let fetched = match endpoint {
-                CasPeerEndpoint::Iroh { endpoint_id, alpn } => iroh_client
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => self
+                    .iroh_client
                     .as_ref()
                     .and_then(|client| client.get_object(endpoint_id, alpn, object_id).ok())
                     .flatten(),
                 CasPeerEndpoint::HttpTailnet { url } => parse_peer_http_endpoint(url)
                     .ok()
-                    .and_then(|(addr, _)| http_client.get_object(SocketAddr::V4(addr), object_id).ok())
+                    .and_then(|(addr, _)| self.http_client.get_object(SocketAddr::V4(addr), object_id).ok())
                     .flatten(),
             };
             if let Some(bytes) = fetched {

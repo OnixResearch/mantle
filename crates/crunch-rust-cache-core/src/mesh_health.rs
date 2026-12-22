@@ -19,6 +19,7 @@ pub const MESH_HEALTH_SCHEMA: &str = "mantle-iroh-mesh-health-v1";
 pub const MESH_GOSSIP_SCHEMA: &str = "mantle-iroh-mesh-gossip-v1";
 pub const BLOOM_FILTER_BYTES: usize = 256;
 pub const MAX_GOSSIP_ARTIFACTS: usize = 512;
+pub const MAX_GOSSIP_HOT_DIGESTS: usize = 4_096;
 pub const DEFAULT_CIRCUIT_COOLDOWN_MS: u64 = 30_000;
 const BLAKE3_HEX_LEN: usize = 64;
 const GOSSIP_DOMAIN: &[u8] = b"mantle.iroh.mesh.gossip.v1\0";
@@ -294,9 +295,30 @@ pub fn rank_peers_with_health<'a>(
     ranked
 }
 
+fn compute_gossip_digest(announcement: &MeshGossipAnnouncement) -> Result<String, RustCacheError> {
+    assert!(!announcement.schema.is_empty(), "gossip schema must not be empty");
+    let mut zeroed = announcement.clone();
+    zeroed.announcement_digest_blake3.clear();
+    let canonical = serde_json::to_vec(&zeroed).map_err(|_| RustCacheError::new("mesh-gossip-encode-failed"))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(GOSSIP_DOMAIN);
+    hasher.update(&canonical);
+    let digest = String::from(hasher.finalize().to_hex().as_str());
+    assert_eq!(digest.len(), BLAKE3_HEX_LEN);
+    Ok(digest)
+}
+
 /// Seal a deterministic [`MeshGossipAnnouncement`] with a BLAKE3 Bloom filter of hot digests.
 pub fn seal_gossip_announcement(input: GossipAnnouncementInput) -> Result<MeshGossipAnnouncement, RustCacheError> {
-    assert!(!input.node_host.is_empty(), "node_host must not be empty");
+    if input.node_host.is_empty() {
+        return Err(RustCacheError::new("mesh-gossip-node-host-empty"));
+    }
+    if input.iroh_endpoint_id.is_empty() {
+        return Err(RustCacheError::new("mesh-gossip-endpoint-id-empty"));
+    }
+    if input.hot_digests.len() > MAX_GOSSIP_HOT_DIGESTS {
+        return Err(RustCacheError::new("mesh-gossip-hot-digest-limit-exceeded"));
+    }
     if input.sealed_artifacts.len() > MAX_GOSSIP_ARTIFACTS {
         return Err(RustCacheError::new("mesh-gossip-artifact-limit-exceeded"));
     }
@@ -327,13 +349,34 @@ pub fn seal_gossip_announcement(input: GossipAnnouncementInput) -> Result<MeshGo
         sealed_artifacts: artifacts,
         announced_epoch_ms: input.announced_epoch_ms,
     };
-    let canonical = serde_json::to_vec(&announcement).map_err(|_| RustCacheError::new("mesh-gossip-encode-failed"))?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(GOSSIP_DOMAIN);
-    hasher.update(&canonical);
-    announcement.announcement_digest_blake3 = String::from(hasher.finalize().to_hex().as_str());
+    announcement.announcement_digest_blake3 = compute_gossip_digest(&announcement)?;
     assert_eq!(announcement.announcement_digest_blake3.len(), BLAKE3_HEX_LEN);
     Ok(announcement)
+}
+
+/// Fail-closed verification of a received [`MeshGossipAnnouncement`].
+pub fn verify_gossip_announcement(announcement: &MeshGossipAnnouncement) -> Result<(), RustCacheError> {
+    if announcement.schema != MESH_GOSSIP_SCHEMA {
+        return Err(RustCacheError::new("mesh-gossip-schema-unsupported"));
+    }
+    if announcement.node_host.is_empty() || announcement.iroh_endpoint_id.is_empty() {
+        return Err(RustCacheError::new("mesh-gossip-identity-empty"));
+    }
+    if announcement.sealed_artifacts.len() > MAX_GOSSIP_ARTIFACTS {
+        return Err(RustCacheError::new("mesh-gossip-artifact-limit-exceeded"));
+    }
+    let bloom = DigestBloomFilter::from_hex(&announcement.hot_digest_bloom_hex)?;
+    for notice in &announcement.sealed_artifacts {
+        if !bloom.may_contain_blake3_hex(&notice.digest_blake3) {
+            return Err(RustCacheError::new("mesh-gossip-bloom-artifact-missing"));
+        }
+    }
+    let recomputed = compute_gossip_digest(announcement)?;
+    if recomputed != announcement.announcement_digest_blake3 {
+        return Err(RustCacheError::new("mesh-gossip-digest-tampered"));
+    }
+    assert_eq!(recomputed.len(), BLAKE3_HEX_LEN);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -439,5 +482,63 @@ mod tests {
         let decoded = DigestBloomFilter::from_hex(&announcement.hot_digest_bloom_hex).expect("bloom decode");
         assert!(decoded.may_contain_blake3_hex(&d1));
         assert!(decoded.may_contain_blake3_hex(&d2));
+        verify_gossip_announcement(&announcement).expect("sealed gossip announcement verifies");
+
+        let mut tampered = announcement.clone();
+        tampered.free_disk_gib = 9_999;
+        assert!(verify_gossip_announcement(&tampered).is_err());
+
+        let mut bad_bloom = DigestBloomFilter::new();
+        assert!(bad_bloom.insert_blake3_hex("ZZZZ").is_err());
+        assert!(DigestBloomFilter::from_hex("abcd").is_err());
+    }
+
+    #[test]
+    fn circuit_cooldown_expiry_and_all_open_fallback() {
+        let manifest = FleetCasPeerManifest {
+            schema: String::from(FLEET_CAS_PEERS_SCHEMA),
+            store_prefix: String::from(FLEET_CAS_STORE_PREFIX),
+            transport: String::from(FLEET_CAS_TRANSPORT_IROH_ONLY),
+            peers: vec![
+                peer("britton-desktop", "192.168.1.252", "x86_64-linux"),
+                peer("aspen1", "192.168.1.239", "x86_64-linux"),
+                peer("aspen2", "192.168.1.130", "x86_64-linux"),
+            ],
+        };
+        let t0 = 1_000_000;
+        let samples = vec![
+            PeerHealthSample {
+                host: String::from("aspen1"),
+                address: String::from("192.168.1.239"),
+                iroh_port: 7781,
+                is_reachable: false,
+                rtt_ms: 1200,
+                consecutive_failures: 1,
+                observed_epoch_ms: t0,
+                circuit: classify_peer_circuit(PeerReachability::Unreachable, 1200, 1, t0, 5_000),
+                error_detail: Some(String::from("timeout")),
+            },
+            PeerHealthSample {
+                host: String::from("aspen2"),
+                address: String::from("192.168.1.130"),
+                iroh_port: 7781,
+                is_reachable: false,
+                rtt_ms: 1200,
+                consecutive_failures: 1,
+                observed_epoch_ms: t0,
+                circuit: classify_peer_circuit(PeerReachability::Unreachable, 1200, 1, t0, 5_000),
+                error_detail: Some(String::from("timeout")),
+            },
+        ];
+
+        // When ALL remote peers have open circuits, fallback still returns them deterministically.
+        let fallback = rank_peers_with_health(&manifest, "britton-desktop", Some("rust-cache"), &samples, t0 + 100);
+        let fallback_hosts: Vec<&str> = fallback.iter().map(|p| p.host.as_str()).collect();
+        assert_eq!(fallback_hosts, vec!["aspen1", "aspen2"]);
+
+        // Once cooldown expires (t0 + 5_000), peers are re-admitted as eligible probes.
+        let after_cooldown =
+            rank_peers_with_health(&manifest, "britton-desktop", Some("rust-cache"), &samples, t0 + 5_000);
+        assert_eq!(after_cooldown.len(), 2);
     }
 }
