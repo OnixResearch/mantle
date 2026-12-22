@@ -42,8 +42,9 @@ use crunch_rust_cache::cas_iroh::load_or_generate_iroh_signing_key;
 use crunch_rust_cache::cas_server::CasHttpClient;
 use crunch_rust_cache::cas_server::CasHttpServer;
 use crunch_rust_cache::cas_server::CasServerHandle;
-use crunch_rust_cache::fleet_peers::rank_peers_for_host;
+use crunch_rust_cache::fleet_peers::FleetCasPeerManifest;
 use crunch_rust_cache::load_fleet_cas_peers;
+use crunch_rust_cache_core::mesh_health::rank_peers_with_health;
 use serde::Serialize;
 use snix_store::pathinfoservice::PathInfoService;
 use tempfile::NamedTempFile;
@@ -379,7 +380,7 @@ fn try_read_existing_local_base(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn fetch_bytes_from_manifest_peers(
+pub(crate) fn fetch_bytes_from_manifest_peers(
     peers: &Path,
     host: &str,
     capability: Option<&str>,
@@ -431,7 +432,122 @@ pub(crate) fn push_file_to_cas_peer(input: &CasPushInput<'_>) -> Result<CasPushS
     })
 }
 
-fn push_bytes_to_manifest_peer(
+fn put_bytes_to_endpoint(
+    manifest: &FleetCasPeerManifest,
+    host: &str,
+    mode: CasTransportMode,
+    target_host: &str,
+    target_endpoint: CasPeerEndpoint,
+    object_id: &CasObjectId,
+    bytes: &[u8],
+) -> Result<(), RunError> {
+    assert!(!target_host.is_empty(), "target_host must not be empty");
+    assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES, "CAS payload exceeds bound");
+    match target_endpoint {
+        CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
+            let iroh_client = build_iroh_client_for_manifest(manifest, host)
+                .map_err(|error| RunError::Build(error.to_string()))?
+                .ok_or_else(|| {
+                    RunError::Build(format!("cas-push: no direct Iroh address resolved for peer {target_host}"))
+                })?;
+            iroh_client
+                .put_object(&endpoint_id, alpn, object_id, bytes)
+                .map_err(|error| RunError::Build(error.to_string()))
+        }
+        CasPeerEndpoint::HttpTailnet { url } => {
+            let (addr, _prefix) = parse_peer_http_endpoint(&url).map_err(|error| RunError::Build(error.to_string()))?;
+            let client = CasHttpClient::default().with_transport_mode(mode);
+            client
+                .put_object(SocketAddr::V4(addr), object_id, bytes)
+                .map_err(|error| RunError::Build(error.to_string()))
+        }
+    }
+}
+
+/// Health-ranked multi-peer CAS session that probes peers once and fails over across live
+/// endpoints.
+pub(crate) struct RankedCasSession {
+    manifest: FleetCasPeerManifest,
+    host: String,
+    mode: CasTransportMode,
+    candidates: Vec<(String, CasPeerEndpoint)>,
+}
+
+impl RankedCasSession {
+    pub(crate) fn open(peers: &Path, host: &str, capability: Option<&str>) -> Result<Self, RunError> {
+        assert!(!host.is_empty(), "host must not be empty");
+        let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
+        let mode = transport_mode_for_manifest(&manifest);
+        let probe = crate::aspen_mesh_cmd::probe_fleet_peers_parallel(
+            &manifest,
+            host,
+            crate::aspen_mesh_cmd::DEFAULT_PROBE_TIMEOUT_MS,
+        );
+        let ranked = rank_peers_with_health(&manifest, host, capability, &probe.samples, probe.observed_epoch_ms);
+        let mut candidates = Vec::with_capacity(ranked.len());
+        for peer in ranked {
+            if let Ok(parsed) = CasPeerEndpoint::parse(&peer.cache_endpoint)
+                && let Ok(selected) = select_peer_endpoints_for_mode(&[parsed], mode)
+                && let Some(endpoint) = selected.into_iter().next()
+            {
+                candidates.push((peer.host.clone(), endpoint));
+            }
+        }
+        assert!(candidates.len() <= manifest.peers.len());
+        Ok(Self {
+            manifest,
+            host: String::from(host),
+            mode,
+            candidates,
+        })
+    }
+
+    pub(crate) fn push_object(&self, object_id: &CasObjectId, bytes: &[u8]) -> Result<String, RunError> {
+        assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES, "CAS payload exceeds bound");
+        let mut last_error: Option<RunError> = None;
+        for (peer_host, endpoint) in &self.candidates {
+            match put_bytes_to_endpoint(
+                &self.manifest,
+                &self.host,
+                self.mode,
+                peer_host,
+                endpoint.clone(),
+                object_id,
+                bytes,
+            ) {
+                Ok(()) => return Ok(peer_host.clone()),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| RunError::Build("cas-push: no eligible remote peer in manifest".to_string())))
+    }
+
+    pub(crate) fn fetch_object(&self, object_id: &CasObjectId) -> Result<(String, Vec<u8>), RunError> {
+        assert_eq!(object_id.as_str().len(), 64, "object_id must be 64-char hex");
+        let iroh_client = build_iroh_client_for_manifest(&self.manifest, &self.host)
+            .map_err(|error| RunError::Build(error.to_string()))?;
+        let http_client = CasHttpClient::default().with_transport_mode(self.mode);
+        for (peer_host, endpoint) in &self.candidates {
+            let fetched = match endpoint {
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => iroh_client
+                    .as_ref()
+                    .and_then(|client| client.get_object(endpoint_id, alpn, object_id).ok())
+                    .flatten(),
+                CasPeerEndpoint::HttpTailnet { url } => parse_peer_http_endpoint(url)
+                    .ok()
+                    .and_then(|(addr, _)| http_client.get_object(SocketAddr::V4(addr), object_id).ok())
+                    .flatten(),
+            };
+            if let Some(bytes) = fetched {
+                assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES);
+                return Ok((peer_host.clone(), bytes));
+            }
+        }
+        Err(RunError::Build(format!("cas-http-not-found:{object_id}")))
+    }
+}
+
+pub(crate) fn push_bytes_to_manifest_peer(
     peers: &Path,
     host: &str,
     explicit_peer: Option<&str>,
@@ -439,10 +555,9 @@ fn push_bytes_to_manifest_peer(
     object_id: &CasObjectId,
     bytes: &[u8],
 ) -> Result<String, RunError> {
-    let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
-    let mode = transport_mode_for_manifest(&manifest);
-
-    let (target_host, target_endpoint) = if let Some(explicit_peer) = explicit_peer {
+    if let Some(explicit_peer) = explicit_peer {
+        let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
+        let mode = transport_mode_for_manifest(&manifest);
         if explicit_peer == host {
             return Err(RunError::Build(format!("cas-push: target --peer must differ from --host ({explicit_peer})")));
         }
@@ -457,45 +572,12 @@ fn push_bytes_to_manifest_peer(
         let endpoint = selected.into_iter().next().ok_or_else(|| {
             RunError::Build(format!("cas-push: target peer rejected by transport mode: {explicit_peer}"))
         })?;
-        (peer.host.clone(), endpoint)
-    } else {
-        let ranked = rank_peers_for_host(&manifest, host, capability);
-        let mut chosen = None;
-        for peer in ranked {
-            let Ok(parsed) = CasPeerEndpoint::parse(&peer.cache_endpoint) else {
-                continue;
-            };
-            if let Ok(selected) = select_peer_endpoints_for_mode(&[parsed], mode)
-                && let Some(endpoint) = selected.into_iter().next()
-            {
-                chosen = Some((peer.host.clone(), endpoint));
-                break;
-            }
-        }
-        chosen.ok_or_else(|| RunError::Build("cas-push: no eligible remote peer in manifest".to_string()))?
-    };
-
-    match target_endpoint {
-        CasPeerEndpoint::Iroh { endpoint_id, alpn } => {
-            let iroh_client = build_iroh_client_for_manifest(&manifest, host)
-                .map_err(|error| RunError::Build(error.to_string()))?
-                .ok_or_else(|| {
-                    RunError::Build(format!("cas-push: no direct Iroh address resolved for peer {target_host}"))
-                })?;
-            iroh_client
-                .put_object(&endpoint_id, alpn, object_id, bytes)
-                .map_err(|error| RunError::Build(error.to_string()))?;
-        }
-        CasPeerEndpoint::HttpTailnet { url } => {
-            let (addr, _prefix) = parse_peer_http_endpoint(&url).map_err(|error| RunError::Build(error.to_string()))?;
-            let client = CasHttpClient::default().with_transport_mode(mode);
-            client
-                .put_object(SocketAddr::V4(addr), object_id, bytes)
-                .map_err(|error| RunError::Build(error.to_string()))?;
-        }
+        put_bytes_to_endpoint(&manifest, host, mode, &peer.host, endpoint, object_id, bytes)?;
+        return Ok(peer.host.clone());
     }
 
-    Ok(target_host)
+    let session = RankedCasSession::open(peers, host, capability)?;
+    session.push_object(object_id, bytes)
 }
 
 /// Export one or more store path closures into a signed `mantle-store-archive-v1`

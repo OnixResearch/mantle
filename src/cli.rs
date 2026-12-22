@@ -445,6 +445,73 @@ pub(crate) enum RustCacheAction {
         #[command(subcommand)]
         action: BuildScriptPeAction,
     },
+
+    /// Probe all fleet CAS peers concurrently over Ed25519-pinned Iroh QUIC and emit health rankings.
+    MeshProbe {
+        /// Path to fleet CAS peer manifest JSON (e.g. `/etc/kiln/mantle-cas-peers.json`)
+        #[arg(long)]
+        peers: PathBuf,
+
+        /// Local host name (excluded from remote peer probes)
+        #[arg(long)]
+        host: String,
+
+        /// Per-peer probe timeout in milliseconds
+        #[arg(long = "timeout-ms", default_value_t = 1200)]
+        timeout_ms: u64,
+
+        /// Optional JSON output path for the sealed mesh health snapshot
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum AspenMeshAction {
+    /// Probe the live Iroh mesh and emit a sealed Aspen / Molten dataspace snapshot.
+    DataspaceEmit {
+        #[arg(long)]
+        peers: PathBuf,
+
+        #[arg(long)]
+        host: String,
+
+        #[arg(long = "timeout-ms", default_value_t = 1200)]
+        timeout_ms: u64,
+
+        #[arg(long = "minify-plan")]
+        minify_plan: Option<PathBuf>,
+
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Partition a Mantlepkgs MinifyPlan across live Aspen peers and mint attenuated build tickets.
+    DagPlan {
+        #[arg(long = "minify-plan")]
+        minify_plan: PathBuf,
+
+        #[arg(long)]
+        dataspace: PathBuf,
+
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Fail-closed canary rollout admission gated by verified witnesses and live peer quorum.
+    CanaryAdmit {
+        #[arg(long)]
+        dataspace: PathBuf,
+
+        #[arg(long = "witness")]
+        witnesses: Vec<PathBuf>,
+
+        #[arg(long = "min-live-peers", default_value_t = 1)]
+        min_live_peers: u32,
+
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -486,6 +553,14 @@ pub(crate) enum BuildScriptPeAction {
 
         #[arg(long = "entry-out")]
         entry_out: PathBuf,
+
+        /// Optional fleet peer manifest JSON to replicate `OUT_DIR` blobs over Iroh QUIC
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Local fleet hostname used when replicating `OUT_DIR` blobs over `--peers`
+        #[arg(long = "peer-host")]
+        peer_host: Option<String>,
     },
 
     /// Replay a frozen `build.rs` entry into `OUT_DIR` with fail-closed platform/file/env drift verification.
@@ -501,6 +576,14 @@ pub(crate) enum BuildScriptPeAction {
 
         #[arg(long = "cas-dir")]
         cas_dir: PathBuf,
+
+        /// Optional fleet peer manifest JSON for Iroh QUIC read-through fetch on local CAS miss
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Local fleet hostname used for Iroh QUIC read-through fetch
+        #[arg(long = "peer-host")]
+        peer_host: Option<String>,
 
         /// Emit exact captured `cargo:` directives to stdout instead of a summary.
         #[arg(long = "emit-stdout")]
@@ -1110,6 +1193,13 @@ pub(crate) enum Command {
     Mantlepkgs {
         #[command(subcommand)]
         action: MantlepkgsAction,
+    },
+
+    /// Aspen / Molten reactive dataspace, capability-scoped DAG fan-out, and canary rollout admission.
+    #[command(hide = true)]
+    AspenMesh {
+        #[command(subcommand)]
+        action: AspenMeshAction,
     },
 
     /// Generate and lock pre-admitted binary package catalogs (zero-nixpkgs hot path).
@@ -5678,6 +5768,7 @@ fn enforce_portable_command_admission(
             | Command::Debug { .. }
             | Command::Platform { .. }
             | Command::Daemon { .. }
+            | Command::AspenMesh { .. }
             | Command::Plumbing
     ) {
         return Ok(());
@@ -5744,6 +5835,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::NixFreeDemo { .. } => "nix-free-demo",
         Command::ForeignImport { .. } => "foreign-import",
         Command::Mantlepkgs { .. } => "mantlepkgs",
+        Command::AspenMesh { .. } => "aspen-mesh",
         Command::Catalog(_) => "catalog",
         Command::Eval { .. } => "eval",
         Command::EvalDaemon(_) => "eval-daemon",
@@ -5895,6 +5987,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Debug { .. }
         | Command::Platform { .. }
         | Command::Daemon { .. }
+        | Command::AspenMesh { .. }
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
@@ -5976,6 +6069,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::NixFreeDemo { .. } => "nix-free-demo",
         Command::ForeignImport { .. } => "foreign-import",
         Command::Mantlepkgs { .. } => "mantlepkgs",
+        Command::AspenMesh { .. } => "aspen-mesh",
         Command::Catalog(catalog_args) => catalog_cmd::command_label(catalog_args),
         Command::Eval { .. } => "eval",
         Command::EvalDaemon(eval_daemon_args) => eval_daemon_cmd::command_label(eval_daemon_args),
@@ -6668,6 +6762,47 @@ fn dispatch_adapter_command(args: &Args, ctx: &RunContext) -> Result<(), RunErro
                 json: ctx.json,
             })
         }
+        Command::AspenMesh { action } => match action {
+            AspenMeshAction::DataspaceEmit {
+                peers,
+                host,
+                timeout_ms,
+                minify_plan,
+                out,
+            } => crate::aspen_mesh_cmd::run_aspen_dataspace_emit(crate::aspen_mesh_cmd::DataspaceEmitRequest {
+                peers_path: peers,
+                local_host: host,
+                timeout_ms: *timeout_ms,
+                minify_plan: minify_plan.as_deref(),
+                out: out.as_deref(),
+                is_json: ctx.json,
+            })
+            .map(|_| ()),
+            AspenMeshAction::DagPlan {
+                minify_plan,
+                dataspace,
+                out,
+            } => crate::aspen_mesh_cmd::run_aspen_dag_plan(crate::aspen_mesh_cmd::DagPlanRequest {
+                minify_plan,
+                dataspace,
+                out: out.as_deref(),
+                is_json: ctx.json,
+            })
+            .map(|_| ()),
+            AspenMeshAction::CanaryAdmit {
+                dataspace,
+                witnesses,
+                min_live_peers,
+                out,
+            } => crate::aspen_mesh_cmd::run_aspen_canary_admit(crate::aspen_mesh_cmd::CanaryAdmitRequest {
+                dataspace,
+                witnesses,
+                min_live_peers: *min_live_peers,
+                out: out.as_deref(),
+                is_json: ctx.json,
+            })
+            .map(|_| ()),
+        },
         _ => Err(RunError::Internal("unexpected command in graph/adapter dispatcher".to_string())),
     }
 }
@@ -8590,7 +8725,8 @@ fn dispatch_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> {
         | Command::Stage0Inventory { .. }
         | Command::NixFreeDemo { .. }
         | Command::ForeignImport { .. }
-        | Command::Mantlepkgs { .. } => dispatch_graph_or_adapter_command(args, ctx),
+        | Command::Mantlepkgs { .. }
+        | Command::AspenMesh { .. } => dispatch_graph_or_adapter_command(args, ctx),
         _ => dispatch_execution_or_store_command(args, ctx),
     }
 }
@@ -8805,6 +8941,19 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             }
             Ok(())
         }
+        RustCacheAction::MeshProbe {
+            peers,
+            host,
+            timeout_ms,
+            out,
+        } => crate::aspen_mesh_cmd::run_mesh_probe(crate::aspen_mesh_cmd::MeshProbeRequest {
+            peers_path: peers,
+            local_host: host,
+            timeout_ms: *timeout_ms,
+            out: out.as_deref(),
+            is_json: ctx.json,
+        })
+        .map(|_| ()),
         RustCacheAction::BuildScriptPe { action } => match action {
             BuildScriptPeAction::Capture {
                 crate_name,
@@ -8819,6 +8968,8 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                 out_dir,
                 cas_dir,
                 entry_out,
+                peers,
+                peer_host,
             } => crate::rust_cache_build_script_pe_cmd::run_build_script_capture(
                 crate::rust_cache_build_script_pe_cmd::BuildScriptCaptureRequest {
                     crate_name,
@@ -8833,6 +8984,8 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                     out_dir,
                     cas_dir,
                     entry_out,
+                    peers_path: peers.as_deref(),
+                    peer_host: peer_host.as_deref(),
                     is_json: ctx.json,
                 },
             ),
@@ -8841,6 +8994,8 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                 manifest_dir,
                 out_dir,
                 cas_dir,
+                peers,
+                peer_host,
                 emit_stdout,
             } => crate::rust_cache_build_script_pe_cmd::run_build_script_replay(
                 crate::rust_cache_build_script_pe_cmd::BuildScriptReplayRequest {
@@ -8848,6 +9003,8 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                     manifest_dir,
                     out_dir,
                     cas_dir,
+                    peers_path: peers.as_deref(),
+                    peer_host: peer_host.as_deref(),
                     emit_stdout: *emit_stdout,
                     is_json: ctx.json,
                 },

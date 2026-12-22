@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod aspen_dag;
 mod catalog;
 mod domains;
 mod error;
@@ -20,6 +21,7 @@ mod render;
 mod updates;
 mod versions;
 
+pub use aspen_dag::*;
 pub use catalog::*;
 pub use domains::*;
 pub use error::*;

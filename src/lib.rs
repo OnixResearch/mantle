@@ -17,6 +17,7 @@ mod ambient_env;
     tigerstyle::numeric_units
 )]
 mod artifact_cmd;
+mod aspen_mesh_cmd;
 mod ast_grep_evidence;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.

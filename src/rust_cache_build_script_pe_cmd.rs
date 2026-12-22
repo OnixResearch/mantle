@@ -29,6 +29,7 @@ use crunch_rust_cache_core::build_script_pe::parse_cargo_directives;
 use crunch_rust_cache_core::build_script_pe::seal_build_script_witness;
 use crunch_rust_cache_core::build_script_pe::seal_frozen_build_script;
 use crunch_rust_cache_core::build_script_pe::validate_relative_artifact_path;
+use crunch_rust_cache_core::cas_http::CasObjectId;
 
 use crate::errors::RunError;
 
@@ -48,6 +49,8 @@ pub(crate) struct BuildScriptCaptureRequest<'a> {
     pub(crate) out_dir: &'a Path,
     pub(crate) cas_dir: &'a Path,
     pub(crate) entry_out: &'a Path,
+    pub(crate) peers_path: Option<&'a Path>,
+    pub(crate) peer_host: Option<&'a str>,
     pub(crate) is_json: bool,
 }
 
@@ -57,6 +60,8 @@ pub(crate) struct BuildScriptReplayRequest<'a> {
     pub(crate) manifest_dir: &'a Path,
     pub(crate) out_dir: &'a Path,
     pub(crate) cas_dir: &'a Path,
+    pub(crate) peers_path: Option<&'a Path>,
+    pub(crate) peer_host: Option<&'a str>,
     pub(crate) emit_stdout: bool,
     pub(crate) is_json: bool,
 }
@@ -380,12 +385,116 @@ fn capture_entry(
     Ok(entry)
 }
 
+fn replicate_out_dir_to_iroh(
+    peers_path: &Path,
+    peer_host: &str,
+    cas_dir: &Path,
+    artifacts: &[OutDirArtifact],
+) -> Result<(usize, Option<String>), RunError> {
+    assert!(!peer_host.is_empty(), "peer_host must not be empty");
+    assert!(artifacts.len() <= MAX_BUILD_SCRIPT_OUT_DIR_FILES, "artifact count exceeds bound");
+    if artifacts.is_empty() {
+        return Ok((0, None));
+    }
+    let session = crate::rust_cache_cas_cmd::RankedCasSession::open(peers_path, peer_host, Some("rust-cache"))?;
+    let mut pushed_count = 0usize;
+    let mut target_peer: Option<String> = None;
+    for artifact in artifacts {
+        let cas_path = cas_object_path(cas_dir, &artifact.digest_blake3);
+        let bytes = fs::read(&cas_path)
+            .map_err(|err| RunError::Internal(format!("build-script-pe: read cas {}: {err}", cas_path.display())))?;
+        let object_id = CasObjectId::parse(&artifact.digest_blake3)
+            .map_err(|err| RunError::Build(format!("build-script-pe: invalid digest: {err}")))?;
+        let peer = session.push_object(&object_id, &bytes)?;
+        target_peer = Some(peer);
+        pushed_count = pushed_count.saturating_add(1);
+    }
+    Ok((pushed_count, target_peer))
+}
+
+fn load_or_fetch_cas_artifact(
+    cas_dir: &Path,
+    digest_blake3: &str,
+    remote_cfg: Option<(&Path, &str)>,
+    session_slot: &mut Option<crate::rust_cache_cas_cmd::RankedCasSession>,
+) -> Result<(Vec<u8>, Option<String>), RunError> {
+    assert_eq!(digest_blake3.len(), 64, "digest must be 64-char BLAKE3 hex");
+    let cas_path = cas_object_path(cas_dir, digest_blake3);
+    let (bytes, fetched_peer) = if cas_path.is_file() {
+        let local_bytes = fs::read(&cas_path).map_err(|err| {
+            RunError::Build(format!("build-script-pe: read local CAS object {}: {err}", cas_path.display()))
+        })?;
+        (local_bytes, None)
+    } else if let Some((peers_path, peer_host)) = remote_cfg {
+        if session_slot.is_none() {
+            *session_slot =
+                Some(crate::rust_cache_cas_cmd::RankedCasSession::open(peers_path, peer_host, Some("rust-cache"))?);
+        }
+        let object_id = CasObjectId::parse(digest_blake3)
+            .map_err(|err| RunError::Build(format!("build-script-pe: invalid digest: {err}")))?;
+        let session = session_slot
+            .as_ref()
+            .ok_or_else(|| RunError::Internal(String::from("build-script-pe: missing CAS session")))?;
+        let (peer, remote_bytes) = session.fetch_object(&object_id)?;
+        let actual_b3 = String::from(blake3::hash(&remote_bytes).to_hex().as_str());
+        if actual_b3 != digest_blake3 {
+            return Err(RunError::Build(String::from("build-script-pe: remote-cas-object-blake3-mismatch")));
+        }
+        if let Some(parent) = cas_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| RunError::Internal(format!("build-script-pe: create cas dir: {err}")))?;
+        }
+        fs::write(&cas_path, &remote_bytes)
+            .map_err(|err| RunError::Internal(format!("build-script-pe: write fetched cas obj: {err}")))?;
+        (remote_bytes, Some(peer))
+    } else {
+        return Err(RunError::Build(format!("build-script-pe: missing CAS object {}", cas_path.display())));
+    };
+
+    let actual_b3 = String::from(blake3::hash(&bytes).to_hex().as_str());
+    if actual_b3 != digest_blake3 {
+        return Err(RunError::Build(String::from("build-script-pe: cas-object-blake3-mismatch")));
+    }
+    assert_eq!(actual_b3.len(), 64);
+    Ok((bytes, fetched_peer))
+}
+
+struct ReplayOutcome {
+    decision: ReplayDecision,
+    replay_wall_ms: u64,
+    replayed_stdout_b3: String,
+    replayed_out_dir_b3: String,
+    remote_fetches: usize,
+    remote_peer: Option<String>,
+}
+
+fn write_materialized_artifact(out_dir: &Path, artifact: &OutDirArtifact, bytes: &[u8]) -> Result<(), RunError> {
+    assert!(!artifact.relative_path.is_empty(), "artifact path must not be empty");
+    validate_relative_artifact_path(&artifact.relative_path)
+        .map_err(|err| RunError::Build(format!("build-script-pe: unsafe artifact path: {err}")))?;
+    let dest = out_dir.join(&artifact.relative_path);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| RunError::Internal(format!("build-script-pe: create parent: {err}")))?;
+    }
+    fs::write(&dest, bytes)
+        .map_err(|err| RunError::Internal(format!("build-script-pe: write {}: {err}", dest.display())))?;
+    #[cfg(unix)]
+    if artifact.is_executable {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+    }
+    assert!(dest.is_file());
+    Ok(())
+}
+
 fn replay_entry_to_out_dir(
     entry: &FrozenBuildScriptEntry,
     manifest_dir: &Path,
     out_dir: &Path,
     cas_dir: &Path,
-) -> Result<(ReplayDecision, u64, String, String), RunError> {
+    remote_cfg: Option<(&Path, &str)>,
+) -> Result<ReplayOutcome, RunError> {
     assert!(!entry.entry_digest_blake3.is_empty(), "entry digest must not be empty");
     let started = Instant::now();
     let current_platform = build_platform_identity(&PlatformSpec {
@@ -403,42 +512,45 @@ fn replay_entry_to_out_dir(
         .map_err(|err| RunError::Build(format!("build-script-pe: validity error: {err}")))?;
     if !matches!(decision, ReplayDecision::Hit { .. }) {
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        return Ok((decision, elapsed_ms, String::new(), String::new()));
+        return Ok(ReplayOutcome {
+            decision,
+            replay_wall_ms: elapsed_ms,
+            replayed_stdout_b3: String::new(),
+            replayed_out_dir_b3: String::new(),
+            remote_fetches: 0,
+            remote_peer: None,
+        });
     }
 
     fs::create_dir_all(out_dir)
         .map_err(|err| RunError::Internal(format!("build-script-pe: create replay OUT_DIR: {err}")))?;
     let mut materialized = Vec::with_capacity(entry.out_dir_artifacts.len());
+    let mut remote_session = None;
+    let mut remote_fetches = 0usize;
+    let mut remote_peer = None;
     for artifact in &entry.out_dir_artifacts {
-        validate_relative_artifact_path(&artifact.relative_path)
-            .map_err(|err| RunError::Build(format!("build-script-pe: unsafe artifact path: {err}")))?;
-        let cas_path = cas_object_path(cas_dir, &artifact.digest_blake3);
-        let bytes = fs::read(&cas_path).map_err(|err| {
-            RunError::Build(format!("build-script-pe: missing CAS object {}: {err}", cas_path.display()))
-        })?;
-        let actual_b3 = String::from(blake3::hash(&bytes).to_hex().as_str());
-        if actual_b3 != artifact.digest_blake3 {
-            return Err(RunError::Build(String::from("build-script-pe: cas-object-blake3-mismatch")));
+        let (bytes, fetched_peer) =
+            load_or_fetch_cas_artifact(cas_dir, &artifact.digest_blake3, remote_cfg, &mut remote_session)?;
+        if let Some(peer) = fetched_peer {
+            remote_fetches = remote_fetches.saturating_add(1);
+            remote_peer = Some(peer);
         }
-        let dest = out_dir.join(&artifact.relative_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| RunError::Internal(format!("build-script-pe: create parent: {err}")))?;
-        }
-        fs::write(&dest, &bytes)
-            .map_err(|err| RunError::Internal(format!("build-script-pe: write {}: {err}", dest.display())))?;
-        #[cfg(unix)]
-        if artifact.is_executable {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
-        }
+        write_materialized_artifact(out_dir, artifact, &bytes)?;
         materialized.push(artifact.clone());
     }
     let replayed_out_dir_b3 = compute_out_dir_tree_blake3(&materialized)
         .map_err(|err| RunError::Build(format!("build-script-pe: hash replayed OUT_DIR: {err}")))?;
     let replayed_stdout_b3 = String::from(blake3::hash(entry.raw_stdout.as_bytes()).to_hex().as_str());
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok((decision, elapsed_ms, replayed_stdout_b3, replayed_out_dir_b3))
+    assert_eq!(materialized.len(), entry.out_dir_artifacts.len());
+    Ok(ReplayOutcome {
+        decision,
+        replay_wall_ms: elapsed_ms,
+        replayed_stdout_b3,
+        replayed_out_dir_b3,
+        remote_fetches,
+        remote_peer,
+    })
 }
 
 /// Execute `mantle rust-cache build-script-pe capture`.
@@ -456,6 +568,12 @@ pub(crate) fn run_build_script_capture(request: BuildScriptCaptureRequest<'_>) -
     })?;
     let entry =
         capture_entry(platform, request.manifest_dir, request.build_script_bin, request.out_dir, request.cas_dir)?;
+    let (replicated_count, replicated_peer) = match (request.peers_path, request.peer_host) {
+        (Some(peers_path), Some(peer_host)) => {
+            replicate_out_dir_to_iroh(peers_path, peer_host, request.cas_dir, &entry.out_dir_artifacts)?
+        }
+        _ => (0, None),
+    };
     if let Some(parent) = request.entry_out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -470,6 +588,17 @@ pub(crate) fn run_build_script_capture(request: BuildScriptCaptureRequest<'_>) -
         let compact = serde_json::to_string(&entry)
             .map_err(|err| RunError::Internal(format!("build-script-pe: encode json: {err}")))?;
         println!("{compact}");
+    } else if let Some(peer) = replicated_peer {
+        println!(
+            "captured build.rs for {} (platform_key={}, directives={}, out_dir_files={}, capture_wall_ms={}, iroh_replicated={} -> {})",
+            entry.platform.crate_name,
+            &entry.platform_key_blake3[..12],
+            entry.directives.len(),
+            entry.out_dir_artifacts.len(),
+            entry.capture_wall_ms,
+            replicated_count,
+            peer
+        );
     } else {
         println!(
             "captured build.rs for {} (platform_key={}, directives={}, out_dir_files={}, capture_wall_ms={})",
@@ -480,6 +609,7 @@ pub(crate) fn run_build_script_capture(request: BuildScriptCaptureRequest<'_>) -
             entry.capture_wall_ms
         );
     }
+    assert_eq!(entry.entry_digest_blake3.len(), 64);
     Ok(())
 }
 
@@ -490,9 +620,10 @@ pub(crate) fn run_build_script_replay(request: BuildScriptReplayRequest<'_>) -> 
         .map_err(|err| RunError::Build(format!("build-script-pe: read {}: {err}", request.entry_path.display())))?;
     let entry: FrozenBuildScriptEntry = serde_json::from_slice(&raw)
         .map_err(|err| RunError::Build(format!("build-script-pe: invalid entry JSON: {err}")))?;
-    let (decision, replay_wall_ms, _, _) =
-        replay_entry_to_out_dir(&entry, request.manifest_dir, request.out_dir, request.cas_dir)?;
-    match &decision {
+    let remote_cfg = request.peers_path.zip(request.peer_host);
+    let outcome = replay_entry_to_out_dir(&entry, request.manifest_dir, request.out_dir, request.cas_dir, remote_cfg)?;
+    assert_eq!(entry.entry_digest_blake3.len(), 64);
+    match &outcome.decision {
         ReplayDecision::Hit { .. } => {
             if request.emit_stdout {
                 print!("{}", entry.raw_stdout);
@@ -505,15 +636,26 @@ pub(crate) fn run_build_script_replay(request: BuildScriptReplayRequest<'_>) -> 
                     "stdout_blake3": entry.stdout_blake3,
                     "out_dir_tree_blake3": entry.out_dir_tree_blake3,
                     "out_dir_files": entry.out_dir_artifacts.len(),
-                    "replay_wall_ms": replay_wall_ms,
+                    "replay_wall_ms": outcome.replay_wall_ms,
+                    "remote_iroh_fetches": outcome.remote_fetches,
+                    "remote_iroh_peer": outcome.remote_peer,
                 });
                 println!("{summary}");
+            } else if let Some(peer) = &outcome.remote_peer {
+                println!(
+                    "HIT build-script-pe {}: materialized {} files in {}ms (iroh read-through fetched {} blobs from {})",
+                    entry.platform.crate_name,
+                    entry.out_dir_artifacts.len(),
+                    outcome.replay_wall_ms,
+                    outcome.remote_fetches,
+                    peer
+                );
             } else {
                 println!(
                     "HIT build-script-pe {}: materialized {} files in {}ms",
                     entry.platform.crate_name,
                     entry.out_dir_artifacts.len(),
-                    replay_wall_ms
+                    outcome.replay_wall_ms
                 );
             }
             Ok(())
@@ -583,23 +725,22 @@ pub(crate) fn run_build_script_verify(request: BuildScriptVerifyRequest<'_>) -> 
     let replay_out = work_root.join("replay-out");
 
     let entry = capture_entry(platform, request.manifest_dir, request.build_script_bin, &capture_out, request.cas_dir)?;
-    let (decision, replay_wall_ms, replayed_stdout_b3, replayed_out_dir_b3) =
-        replay_entry_to_out_dir(&entry, request.manifest_dir, &replay_out, request.cas_dir)?;
+    let outcome = replay_entry_to_out_dir(&entry, request.manifest_dir, &replay_out, request.cas_dir, None)?;
     let _ = fs::remove_dir_all(&work_root);
 
-    if !matches!(decision, ReplayDecision::Hit { .. }) {
-        return Err(RunError::Build(format!("build-script-pe: verify replay missed: {decision:?}")));
+    if !matches!(outcome.decision, ReplayDecision::Hit { .. }) {
+        return Err(RunError::Build(format!("build-script-pe: verify replay missed: {:?}", outcome.decision)));
     }
     let witness = seal_build_script_witness(BuildScriptWitnessInput {
         crate_name: entry.platform.crate_name.clone(),
         platform_key_blake3: entry.platform_key_blake3.clone(),
         entry_digest_blake3: entry.entry_digest_blake3.clone(),
         original_stdout_blake3: entry.stdout_blake3.clone(),
-        replayed_stdout_blake3: replayed_stdout_b3,
+        replayed_stdout_blake3: outcome.replayed_stdout_b3,
         original_out_dir_tree_blake3: entry.out_dir_tree_blake3.clone(),
-        replayed_out_dir_tree_blake3: replayed_out_dir_b3,
+        replayed_out_dir_tree_blake3: outcome.replayed_out_dir_b3,
         capture_wall_ms: entry.capture_wall_ms,
-        replay_wall_ms,
+        replay_wall_ms: outcome.replay_wall_ms,
         cc_invocations_eliminated: entry.cc_invocations_eliminated,
         pkg_config_invocations_eliminated: entry.pkg_config_invocations_eliminated,
         out_dir_file_count: u32::try_from(entry.out_dir_artifacts.len()).unwrap_or(u32::MAX),
