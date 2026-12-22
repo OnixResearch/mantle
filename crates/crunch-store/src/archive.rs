@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
+use nix_compat::narinfo::Signature;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::store_path::StorePath;
 use nix_compat::store_path::StorePathRef;
@@ -591,14 +592,18 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
         )));
     }
     let local_state = local_archive_path_state(context.handle, &record.path_frame.path_info).await?;
-    if local_state == LocalArchivePathState::ConflictingMetadata {
-        return Err(Error::Store(format!(
-            "local PathInfo for {} conflicts with archive metadata",
-            record.listed.store_path
-        )));
-    }
+    let local_present = match local_state {
+        LocalArchivePathState::ConflictingMetadata => {
+            return Err(Error::Store(format!(
+                "local PathInfo for {} conflicts with archive metadata",
+                record.listed.store_path
+            )));
+        }
+        LocalArchivePathState::Present(local) => Some(local),
+        LocalArchivePathState::Missing => None,
+    };
     let facts = ArchiveImportFacts {
-        is_local_present: local_state == LocalArchivePathState::Present,
+        is_local_present: local_present.is_some(),
         is_store_prefix_matching: true,
         are_signatures_trusted: signatures_trusted(
             &record.path_frame.path_info,
@@ -610,6 +615,18 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
     match decision.action {
         ArchiveImportAction::SkipExisting => {
             drain_payload(reader, &record.path_frame).await?;
+            if let Some(local) = local_present
+                && let Some(enriched) = enrich_local_path_info(
+                    &local,
+                    &record.path_frame.path_info,
+                    context.handle.store_dir(),
+                    context.options,
+                )
+            {
+                context.handle.pathinfo_service().put(enriched).await.map_err(|err| {
+                    Error::PathInfoService(format!("enriching local PathInfo for {}: {err}", record.listed.store_path))
+                })?;
+            }
             context.result.skipped_already_present_count =
                 context.result.skipped_already_present_count.saturating_add(1);
             Ok(())
@@ -621,10 +638,10 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalArchivePathState {
     Missing,
-    Present,
+    Present(Box<PathInfo>),
     ConflictingMetadata,
 }
 
@@ -635,6 +652,47 @@ fn path_info_content_matches(local: &PathInfo, incoming: &PathInfo) -> bool {
         && local.nar_sha256 == incoming.nar_sha256
         && local.references == incoming.references
         && local.ca == incoming.ca
+}
+
+fn enrich_local_path_info(
+    local: &PathInfo,
+    incoming: &PathInfo,
+    store_dir: &str,
+    options: &ArchiveImportOptions,
+) -> Option<PathInfo> {
+    assert!(path_info_content_matches(local, incoming), "enrichment requires identical PathInfo content");
+    assert!(!store_dir.is_empty());
+    assert!(store_dir.starts_with('/'));
+    if !signatures_trusted(incoming, store_dir, options) {
+        return None;
+    }
+
+    let verified_incoming = verified_trusted_signatures(incoming, store_dir, &options.trusted_public_keys);
+    let mut enriched = local.clone();
+    let mut changed = false;
+
+    for signature in verified_incoming {
+        if !enriched.signatures.contains(&signature) {
+            enriched.signatures.push(signature);
+            changed = true;
+        }
+    }
+
+    if enriched.deriver.is_none()
+        && let Some(deriver) = incoming.deriver.clone()
+    {
+        enriched.deriver = Some(deriver);
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+
+    enriched.signatures.sort_by_key(|signature| signature.to_string());
+    enriched.signatures.dedup();
+    assert!(path_info_content_matches(local, &enriched), "enrichment must preserve PathInfo content identity");
+    Some(enriched)
 }
 
 async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) -> Result<LocalArchivePathState, Error> {
@@ -661,7 +719,7 @@ async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) ->
         require_current_final_nar_facts(&local, handle)
             .await
             .map_err(|message| Error::Store(format!("archive import rejects local {message}")))?;
-        return Ok(LocalArchivePathState::Present);
+        return Ok(LocalArchivePathState::Present(Box::new(local)));
     }
     Ok(LocalArchivePathState::Missing)
 }
@@ -751,14 +809,15 @@ fn validate_imported_payload(
     Ok(())
 }
 
-fn signatures_trusted(path_info: &PathInfo, store_dir: &str, options: &ArchiveImportOptions) -> bool {
+fn verified_trusted_signatures(
+    path_info: &PathInfo,
+    store_dir: &str,
+    trusted_public_keys: &[VerifyingKey],
+) -> Vec<Signature<String>> {
     assert!(!store_dir.is_empty());
     assert!(store_dir.starts_with('/'));
-    if options.trust_unsigned {
-        return true;
-    }
-    if path_info.signatures.is_empty() {
-        return false;
+    if path_info.signatures.is_empty() || trusted_public_keys.is_empty() {
+        return Vec::new();
     }
     let store_path_ref: StorePathRef = path_info.store_path.as_ref();
     let refs: Vec<StorePathRef> = path_info.references.iter().map(StorePath::as_ref).collect();
@@ -772,7 +831,18 @@ fn signatures_trusted(path_info: &PathInfo, store_dir: &str, options: &ArchiveIm
     path_info
         .signatures
         .iter()
-        .any(|signature| options.trusted_public_keys.iter().any(|key| key.verify(&fp, &signature.as_ref())))
+        .filter(|signature| trusted_public_keys.iter().any(|key| key.verify(&fp, &signature.as_ref())))
+        .cloned()
+        .collect()
+}
+
+fn signatures_trusted(path_info: &PathInfo, store_dir: &str, options: &ArchiveImportOptions) -> bool {
+    assert!(!store_dir.is_empty());
+    assert!(store_dir.starts_with('/'));
+    if options.trust_unsigned {
+        return true;
+    }
+    !verified_trusted_signatures(path_info, store_dir, &options.trusted_public_keys).is_empty()
 }
 
 fn listed_path_from_frame(path_frame: &ArchivePathFrame) -> Result<ArchiveListedPath, Error> {
@@ -2206,6 +2276,274 @@ mod tests {
         .unwrap();
         assert_eq!(report.imported_count, 0);
         assert_eq!(report.skipped_already_present_count, 1);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enriches_unsigned_local_pathinfo_with_trusted_signatures() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let mut signed = signed_pathinfo(&source_store, "enrich-root", b"identical enriched content").await;
+        signed.deriver = Some(StorePath::from_name_and_digest_fixed("enrich-root.drv", [0x33u8; 20]).unwrap());
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "enrich-root", b"identical enriched content").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.deriver = None;
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let options = ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        };
+        let mut reader = std::io::Cursor::new(archive.clone());
+        let report = import_store_archive(&dest_store, &mut reader, &options).await.unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+
+        let enriched = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(enriched.signatures, signed.signatures);
+        assert_eq!(enriched.deriver, signed.deriver);
+        assert_eq!(enriched.store_path, unsigned_local.store_path);
+        assert_eq!(enriched.node, unsigned_local.node);
+        assert_eq!(enriched.nar_size, unsigned_local.nar_size);
+        assert_eq!(enriched.nar_sha256, unsigned_local.nar_sha256);
+        assert_eq!(enriched.references, unsigned_local.references);
+        assert_eq!(enriched.ca, unsigned_local.ca);
+
+        let mut second_reader = std::io::Cursor::new(archive);
+        let second_report = import_store_archive(&dest_store, &mut second_reader, &options).await.unwrap();
+        assert_eq!(second_report.imported_count, 0);
+        assert_eq!(second_report.skipped_already_present_count, 1);
+        let after_second =
+            dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_second, enriched);
+    }
+
+    #[tokio::test]
+    async fn archive_import_rejects_untrusted_signature_even_when_content_matches_unsigned_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let signed = signed_pathinfo(&source_store, "untrusted-local-match", b"shared content").await;
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut signed_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&signed),
+            &mut signed_archive,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let mut unsigned_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&signed),
+            &mut unsigned_archive,
+            &ArchiveExportOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "untrusted-local-match", b"shared content").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.deriver = None;
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let mut wrong_key_reader = std::io::Cursor::new(signed_archive);
+        let err = import_store_archive(&dest_store, &mut wrong_key_reader, &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![wrong_verifying_key()],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("untrusted-signature"), "{err}");
+
+        let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained.signatures.is_empty());
+        assert_eq!(retained, unsigned_local);
+
+        let mut unsigned_reader = std::io::Cursor::new(unsigned_archive);
+        let unsigned_err = import_store_archive(&dest_store, &mut unsigned_reader, &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(unsigned_err.to_string().contains("untrusted-signature"), "{unsigned_err}");
+
+        let retained_after_unsigned =
+            dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained_after_unsigned.signatures.is_empty());
+        assert_eq!(retained_after_unsigned, unsigned_local);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enrichment_merges_only_verified_signatures_and_preserves_existing_deriver() {
+        let raw_a = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let key_a = SigningKey::new("enrich-a-1".to_string(), raw_a.clone());
+        let pub_a = VerifyingKey::new("enrich-a-1".to_string(), raw_a.verifying_key());
+
+        let raw_b = ed25519_dalek::SigningKey::from_bytes(&[0x22u8; 32]);
+        let key_b = SigningKey::new("enrich-b-1".to_string(), raw_b.clone());
+        let pub_b = VerifyingKey::new("enrich-b-1".to_string(), raw_b.verifying_key());
+
+        let raw_untrusted = ed25519_dalek::SigningKey::from_bytes(&[0x33u8; 32]);
+        let key_untrusted = SigningKey::new("enrich-untrusted-1".to_string(), raw_untrusted);
+
+        let drv_first = StorePath::from_name_and_digest_fixed("multi-sig.drv", [0x44u8; 20]).unwrap();
+        let drv_second = StorePath::from_name_and_digest_fixed("multi-sig-other.drv", [0x55u8; 20]).unwrap();
+
+        let source_temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(source_temp.path(), "/mantle/store").await;
+        let mut incoming = signed_pathinfo(&source_store, "multi-sig-root", b"multi-sig payload").await;
+        incoming.signatures.clear();
+        sign_pathinfo_with_key(&mut incoming, &key_a);
+        sign_pathinfo_with_key(&mut incoming, &key_b);
+        sign_pathinfo_with_key(&mut incoming, &key_untrusted);
+        incoming.deriver = Some(drv_first.clone());
+        source_store.pathinfo_service().put(incoming.clone()).await.unwrap();
+
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&incoming), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut local = signed_pathinfo(&dest_store, "multi-sig-root", b"multi-sig payload").await;
+        local.signatures.clear();
+        sign_pathinfo_with_key(&mut local, &key_a);
+        local.deriver = None;
+        dest_store.pathinfo_service().put(local.clone()).await.unwrap();
+
+        let options = ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![pub_a.clone(), pub_b.clone()],
+            materialize: false,
+        };
+        let report = import_store_archive(&dest_store, &mut std::io::Cursor::new(archive), &options).await.unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+
+        let enriched = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(enriched.signatures.len(), 2);
+        let sig_names: BTreeSet<&str> = enriched.signatures.iter().map(|sig| sig.name().as_str()).collect();
+        assert_eq!(sig_names, BTreeSet::from(["enrich-a-1", "enrich-b-1"]));
+        assert_eq!(enriched.deriver, Some(drv_first.clone()));
+        assert!(path_info_content_matches(&local, &enriched));
+
+        // A subsequent archive with a different deriver must not overwrite the existing deriver.
+        let mut second_incoming = incoming.clone();
+        second_incoming.deriver = Some(drv_second);
+        source_store.pathinfo_service().put(second_incoming.clone()).await.unwrap();
+        let mut second_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&second_incoming),
+            &mut second_archive,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let second_report = import_store_archive(&dest_store, &mut std::io::Cursor::new(second_archive), &options)
+            .await
+            .unwrap();
+        assert_eq!(second_report.imported_count, 0);
+        assert_eq!(second_report.skipped_already_present_count, 1);
+        let after_second = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_second.deriver, Some(drv_first));
+        assert_eq!(after_second.signatures, enriched.signatures);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enrichment_does_not_persist_on_tampered_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let payload = b"untampered archive bytes";
+        let signed = signed_pathinfo(&source_store, "tamper-enrich", payload).await;
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+        tamper_payload_content(&mut archive, payload);
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "tamper-enrich", payload).await;
+        unsigned_local.signatures.clear();
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let err = import_store_archive(&dest_store, &mut std::io::Cursor::new(archive), &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("mismatch"), "{err}");
+
+        let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained.signatures.is_empty());
+        assert_eq!(retained, unsigned_local);
+    }
+
+    #[tokio::test]
+    async fn archive_import_enrichment_rejects_conflicting_references_even_with_trusted_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(temp.path(), "/mantle/store").await;
+        let dep = signed_pathinfo(&source_store, "conflict-ref-dep", b"dep bytes").await;
+        let mut signed = signed_pathinfo(&source_store, "conflict-ref-root", b"same root bytes").await;
+        signed.references = vec![dep.store_path.clone()];
+        signed.signatures.clear();
+        sign_pathinfo(&mut signed);
+        source_store.pathinfo_service().put(dep.clone()).await.unwrap();
+        source_store.pathinfo_service().put(signed.clone()).await.unwrap();
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&signed), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut unsigned_local = signed_pathinfo(&dest_store, "conflict-ref-root", b"same root bytes").await;
+        unsigned_local.signatures.clear();
+        unsigned_local.references.clear();
+        dest_store.pathinfo_service().put(unsigned_local.clone()).await.unwrap();
+
+        let err = import_store_archive(&dest_store, &mut std::io::Cursor::new(archive), &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts with archive metadata"), "{err}");
+
+        let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
+        assert!(retained.signatures.is_empty());
+        assert!(retained.references.is_empty());
     }
 
     #[tokio::test]
