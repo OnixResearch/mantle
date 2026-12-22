@@ -592,18 +592,19 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
         )));
     }
     let local_state = local_archive_path_state(context.handle, &record.path_frame.path_info).await?;
-    let local_present = match local_state {
+    let (is_local_present, writable_local) = match local_state {
         LocalArchivePathState::ConflictingMetadata => {
             return Err(Error::Store(format!(
                 "local PathInfo for {} conflicts with archive metadata",
                 record.listed.store_path
             )));
         }
-        LocalArchivePathState::Present(local) => Some(local),
-        LocalArchivePathState::Missing => None,
+        LocalArchivePathState::PresentWritable(local) => (true, Some(local)),
+        LocalArchivePathState::PresentReadOnlyBase => (true, None),
+        LocalArchivePathState::Missing => (false, None),
     };
     let facts = ArchiveImportFacts {
-        is_local_present: local_present.is_some(),
+        is_local_present,
         is_store_prefix_matching: true,
         are_signatures_trusted: signatures_trusted(
             &record.path_frame.path_info,
@@ -615,7 +616,7 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
     match decision.action {
         ArchiveImportAction::SkipExisting => {
             drain_payload(reader, &record.path_frame).await?;
-            if let Some(local) = local_present
+            if let Some(local) = writable_local
                 && let Some(enriched) = enrich_local_path_info(
                     &local,
                     &record.path_frame.path_info,
@@ -641,7 +642,8 @@ async fn import_or_skip_path<R: AsyncRead + Unpin + Send>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalArchivePathState {
     Missing,
-    Present(Box<PathInfo>),
+    PresentWritable(Box<PathInfo>),
+    PresentReadOnlyBase,
     ConflictingMetadata,
 }
 
@@ -663,11 +665,11 @@ fn enrich_local_path_info(
     assert!(path_info_content_matches(local, incoming), "enrichment requires identical PathInfo content");
     assert!(!store_dir.is_empty());
     assert!(store_dir.starts_with('/'));
-    if !signatures_trusted(incoming, store_dir, options) {
+    let verified_incoming = verified_trusted_signatures(incoming, store_dir, &options.trusted_public_keys);
+    if verified_incoming.is_empty() {
         return None;
     }
 
-    let verified_incoming = verified_trusted_signatures(incoming, store_dir, &options.trusted_public_keys);
     let mut enriched = local.clone();
     let mut changed = false;
 
@@ -698,14 +700,16 @@ fn enrich_local_path_info(
 async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) -> Result<LocalArchivePathState, Error> {
     assert!(!path_info.store_path.name().is_empty(), "archive import path name must not be empty");
     assert_eq!(path_info.store_path.digest().len(), STORE_PATH_DIGEST_BYTES);
-    let local = handle
+    let local_read = handle
         .pathinfo_service()
-        .get(*path_info.store_path.digest())
+        .get_with_layer(*path_info.store_path.digest())
         .await
         .map_err(|err| Error::PathInfoService(format!("checking local archive import path: {err}")))?;
-    let Some(local) = local else {
+    let Some(local_read) = local_read else {
         return Ok(LocalArchivePathState::Missing);
     };
+    let layer_index = local_read.layer_index;
+    let local = local_read.value;
     if local.store_path != path_info.store_path {
         return Err(Error::PathInfoService(format!(
             "PathInfo digest collision for {}: stored path was {}",
@@ -719,7 +723,10 @@ async fn local_archive_path_state(handle: &StoreHandle, path_info: &PathInfo) ->
         require_current_final_nar_facts(&local, handle)
             .await
             .map_err(|message| Error::Store(format!("archive import rejects local {message}")))?;
-        return Ok(LocalArchivePathState::Present(Box::new(local)));
+        if layer_index == 0 {
+            return Ok(LocalArchivePathState::PresentWritable(Box::new(local)));
+        }
+        return Ok(LocalArchivePathState::PresentReadOnlyBase);
     }
     Ok(LocalArchivePathState::Missing)
 }
@@ -2544,6 +2551,200 @@ mod tests {
         let retained = dest_store.pathinfo_service().get(*unsigned_local.store_path.digest()).await.unwrap().unwrap();
         assert!(retained.signatures.is_empty());
         assert!(retained.references.is_empty());
+    }
+
+    #[tokio::test]
+    async fn archive_import_trust_unsigned_does_not_enrich_deriver_without_verified_signature() {
+        let forged_drv = StorePath::from_name_and_digest_fixed("forged-deriver.drv", [0x66u8; 20]).unwrap();
+        let rogue_raw = ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32]);
+        let rogue_key = SigningKey::new("rogue-signer-1".to_string(), rogue_raw);
+
+        let source_temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(source_temp.path(), "/mantle/store").await;
+        let mut rogue_entry = signed_pathinfo(&source_store, "unsigned-no-enrich", b"shared immutable bytes").await;
+        rogue_entry.signatures.clear();
+        sign_pathinfo_with_key(&mut rogue_entry, &rogue_key);
+        rogue_entry.deriver = Some(forged_drv.clone());
+        source_store.pathinfo_service().put(rogue_entry.clone()).await.unwrap();
+
+        let mut unsigned_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&rogue_entry),
+            &mut unsigned_archive,
+            &ArchiveExportOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        let mut rogue_signed_archive = Vec::new();
+        export_store_archive(
+            &source_store,
+            std::slice::from_ref(&rogue_entry),
+            &mut rogue_signed_archive,
+            &ArchiveExportOptions { trust_unsigned: false },
+        )
+        .await
+        .unwrap();
+
+        let dest_temp = tempfile::tempdir().unwrap();
+        let dest_store = open_test_store(dest_temp.path(), "/mantle/store").await;
+        let mut local = signed_pathinfo(&dest_store, "unsigned-no-enrich", b"shared immutable bytes").await;
+        local.signatures.clear();
+        local.deriver = None;
+        dest_store.pathinfo_service().put(local.clone()).await.unwrap();
+
+        let options = ArchiveImportOptions {
+            trust_unsigned: true,
+            trusted_public_keys: vec![test_keypair().1],
+            materialize: false,
+        };
+
+        let unsigned_report = import_store_archive(&dest_store, &mut std::io::Cursor::new(unsigned_archive), &options)
+            .await
+            .unwrap();
+        assert_eq!(unsigned_report.imported_count, 0);
+        assert_eq!(unsigned_report.skipped_already_present_count, 1);
+        let after_unsigned = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_unsigned, local);
+        assert!(after_unsigned.deriver.is_none());
+        assert!(after_unsigned.signatures.is_empty());
+
+        let rogue_report = import_store_archive(&dest_store, &mut std::io::Cursor::new(rogue_signed_archive), &options)
+            .await
+            .unwrap();
+        assert_eq!(rogue_report.imported_count, 0);
+        assert_eq!(rogue_report.skipped_already_present_count, 1);
+        let after_rogue = dest_store.pathinfo_service().get(*local.store_path.digest()).await.unwrap().unwrap();
+        assert_eq!(after_rogue, local);
+        assert!(after_rogue.deriver.is_none());
+        assert!(after_rogue.signatures.is_empty());
+    }
+
+    struct ReadOnlyTreeGuard {
+        saved: Vec<(PathBuf, std::fs::Permissions)>,
+    }
+
+    impl ReadOnlyTreeGuard {
+        fn lock(root: &std::path::Path) -> Self {
+            let mut directories = vec![root.to_path_buf()];
+            let mut visited_directories = Vec::new();
+            let mut saved = Vec::new();
+            while let Some(directory) = directories.pop() {
+                let dir_permissions = std::fs::metadata(&directory).unwrap().permissions();
+                visited_directories.push((directory.clone(), dir_permissions));
+                for entry in std::fs::read_dir(&directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    let metadata = std::fs::symlink_metadata(&path).unwrap();
+                    if metadata.file_type().is_symlink() {
+                        continue;
+                    }
+                    if metadata.is_dir() {
+                        directories.push(path);
+                        continue;
+                    }
+                    let original = metadata.permissions();
+                    let mut readonly = original.clone();
+                    readonly.set_readonly(true);
+                    std::fs::set_permissions(&path, readonly).unwrap();
+                    saved.push((path, original));
+                }
+            }
+            for (directory, original) in visited_directories.into_iter().rev() {
+                let mut readonly = original.clone();
+                readonly.set_readonly(true);
+                std::fs::set_permissions(&directory, readonly).unwrap();
+                saved.push((directory, original));
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ReadOnlyTreeGuard {
+        fn drop(&mut self) {
+            for (path, original) in self.saved.iter().rev() {
+                if path.exists() {
+                    let _ = std::fs::set_permissions(path, original.clone());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_import_skips_read_only_base_layer_without_overlay_backfill() {
+        let base_temp = tempfile::tempdir().unwrap();
+        let base_store = open_test_store(base_temp.path(), "/mantle/store").await;
+        let base_state_dir = base_store.state_dir().to_path_buf();
+        std::fs::write(base_state_dir.join("overlay-trusted-public-keys"), format!("{}\n", test_keypair().1)).unwrap();
+
+        let mut base_entry = signed_pathinfo(&base_store, "overlay-base-root", b"base layer payload").await;
+        base_entry.deriver = None;
+        base_store.pathinfo_service().put(base_entry.clone()).await.unwrap();
+        drop(base_store);
+        let _restore_writable = ReadOnlyTreeGuard::lock(&base_state_dir);
+
+        // Build a content-identical archive carrying an extra signing key (not in overlay trust
+        // policy) and a deriver so any erroneous backfill into layer 0 would both write layer 0
+        // and fail overlay trust validation on subsequent reads.
+        let extra_raw = ed25519_dalek::SigningKey::from_bytes(&[0x88u8; 32]);
+        let extra_signer = SigningKey::new("archive-extra-1".to_string(), extra_raw.clone());
+        let extra_pub = VerifyingKey::new("archive-extra-1".to_string(), extra_raw.verifying_key());
+        let extra_drv = StorePath::from_name_and_digest_fixed("overlay-base-root.drv", [0x99u8; 20]).unwrap();
+
+        let source_temp = tempfile::tempdir().unwrap();
+        let source_store = open_test_store(source_temp.path(), "/mantle/store").await;
+        let mut incoming = signed_pathinfo(&source_store, "overlay-base-root", b"base layer payload").await;
+        incoming.signatures.clear();
+        sign_pathinfo_with_key(&mut incoming, &extra_signer);
+        incoming.deriver = Some(extra_drv);
+        source_store.pathinfo_service().put(incoming.clone()).await.unwrap();
+
+        let mut archive = Vec::new();
+        export_store_archive(&source_store, std::slice::from_ref(&incoming), &mut archive, &ArchiveExportOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
+
+        let overlay_temp = tempfile::tempdir().unwrap();
+        let overlay_state_dir = overlay_temp.path().join("state");
+        std::fs::create_dir_all(&overlay_state_dir).unwrap();
+        std::fs::write(overlay_state_dir.join("overlay-trusted-public-keys"), format!("{}\n", test_keypair().1))
+            .unwrap();
+        let overlay_store = StoreHandle::open_overlay(StoreConfig {
+            source_admission: Some(Arc::new(crate::source_admission::TestSourceAdmission)),
+            backend: crate::StoreBackend::Snix,
+            state_dir: overlay_state_dir.clone(),
+            output_dir: overlay_temp.path().join("store"),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: StoreFallbackMode::Practical,
+            store_dir: "/mantle/store".to_string(),
+            base_state_dirs: vec![base_state_dir],
+        })
+        .await
+        .unwrap();
+
+        let report = import_store_archive(&overlay_store, &mut std::io::Cursor::new(archive), &ArchiveImportOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![extra_pub],
+            materialize: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.imported_count, 0);
+        assert_eq!(report.skipped_already_present_count, 1);
+
+        let layered = overlay_store.path_info_with_layer(&base_entry.store_path).await.unwrap().unwrap();
+        assert_eq!(layered.layer, crate::layer::StoreLayer::Base { index: 1 });
+        assert!(layered.shadows.is_empty());
+        assert_eq!(layered.value, base_entry);
+        drop(overlay_store);
+
+        let standalone_overlay = open_test_store(overlay_temp.path(), "/mantle/store").await;
+        assert!(
+            standalone_overlay.pathinfo_service().get(*base_entry.store_path.digest()).await.unwrap().is_none(),
+            "read-only base-layer hit must not backfill into writable layer 0"
+        );
     }
 
     #[tokio::test]
