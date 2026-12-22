@@ -76,6 +76,7 @@ pub const DEFAULT_RUST_CACHE_MESH_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_CONCURRENT_RUST_CACHE_STREAMS: usize = 32;
 
 const FRAME_HEADER_BYTES: usize = 4;
+const RAW_BINARY_HEADER_BYTES: usize = 8;
 const RUST_CACHE_DENIED_CODE: u32 = 403;
 const RUST_CACHE_DENIED_REASON: &[u8] = b"peer_not_allowlisted";
 const ACTION_REF_PREFIX: &str = "mantle-rust-action://blake3/";
@@ -183,7 +184,7 @@ pub enum RustCacheMeshRequest {
     },
     PublishObject {
         object_ref: String,
-        bytes: Vec<u8>,
+        size_bytes: u64,
     },
     PublishEnvelope {
         envelope_ref: String,
@@ -383,49 +384,9 @@ impl RustCacheMeshHandler {
                     None => RustCacheMeshResponse::NotFound,
                 }
             }
-            RustCacheMeshRequest::PublishObject { object_ref, bytes } => {
-                let expected_hex = match extract_typed_ref_hex(&object_ref, OBJECT_REF_PREFIX, "publish.object_ref") {
-                    Ok(hex) => hex,
-                    Err(err) => {
-                        return RustCacheMeshResponse::Denied {
-                            reason: err.to_string(),
-                        };
-                    }
-                };
-                if bytes.len() > MAX_RUST_CACHE_OBJECT_BYTES {
-                    return RustCacheMeshResponse::Denied {
-                        reason: "object-too-large".to_owned(),
-                    };
-                }
-                let actual_hex = blake3_hash_hex(&bytes);
-                if actual_hex != expected_hex {
-                    return RustCacheMeshResponse::Denied {
-                        reason: format!("object-digest-mismatch:{expected_hex}!={actual_hex}"),
-                    };
-                }
-                let expected_hash = Hash::new(&bytes);
-                let size_bytes = bytes.len() as u64;
-                let tag = match self.store.blobs().add_bytes(bytes).temp_tag().await {
-                    Ok(tag) => tag,
-                    Err(err) => {
-                        return RustCacheMeshResponse::Denied {
-                            reason: format!("blob-store-put-failed:{err}"),
-                        };
-                    }
-                };
-                if tag.hash() != expected_hash {
-                    return RustCacheMeshResponse::Denied {
-                        reason: "blob-store-hash-mismatch".to_owned(),
-                    };
-                }
-                let Ok(mut guard) = self.registry.write() else {
-                    return RustCacheMeshResponse::Denied {
-                        reason: "registry-lock-poisoned".to_owned(),
-                    };
-                };
-                guard.insert_pinned_object(object_ref, tag, size_bytes);
-                RustCacheMeshResponse::Published
-            }
+            RustCacheMeshRequest::PublishObject { .. } => RustCacheMeshResponse::Denied {
+                reason: "publish-object-requires-binary-stream".to_owned(),
+            },
             RustCacheMeshRequest::PublishEnvelope { envelope_ref, bytes } => {
                 if extract_typed_ref_hex(&envelope_ref, ENVELOPE_REF_PREFIX, "publish.envelope_ref").is_err() {
                     return RustCacheMeshResponse::Denied {
@@ -515,6 +476,50 @@ impl RustCacheMeshHandler {
             }
         }
     }
+
+    async fn handle_publish_object(&self, object_ref: String, bytes: Vec<u8>) -> RustCacheMeshResponse {
+        let expected_hex = match extract_typed_ref_hex(&object_ref, OBJECT_REF_PREFIX, "publish.object_ref") {
+            Ok(hex) => hex,
+            Err(err) => {
+                return RustCacheMeshResponse::Denied {
+                    reason: err.to_string(),
+                };
+            }
+        };
+        if bytes.len() > MAX_RUST_CACHE_OBJECT_BYTES {
+            return RustCacheMeshResponse::Denied {
+                reason: "object-too-large".to_owned(),
+            };
+        }
+        let actual_hex = blake3_hash_hex(&bytes);
+        if actual_hex != expected_hex {
+            return RustCacheMeshResponse::Denied {
+                reason: format!("object-digest-mismatch:{expected_hex}!={actual_hex}"),
+            };
+        }
+        let expected_hash = Hash::new(&bytes);
+        let size_bytes = bytes.len() as u64;
+        let tag = match self.store.blobs().add_bytes(bytes).temp_tag().await {
+            Ok(tag) => tag,
+            Err(err) => {
+                return RustCacheMeshResponse::Denied {
+                    reason: format!("blob-store-put-failed:{err}"),
+                };
+            }
+        };
+        if tag.hash() != expected_hash {
+            return RustCacheMeshResponse::Denied {
+                reason: "blob-store-hash-mismatch".to_owned(),
+            };
+        }
+        let Ok(mut guard) = self.registry.write() else {
+            return RustCacheMeshResponse::Denied {
+                reason: "registry-lock-poisoned".to_owned(),
+            };
+        };
+        guard.insert_pinned_object(object_ref, tag, size_bytes);
+        RustCacheMeshResponse::Published
+    }
 }
 
 impl ProtocolHandler for RustCacheMeshHandler {
@@ -549,6 +554,28 @@ impl ProtocolHandler for RustCacheMeshHandler {
                                 &mut recv,
                                 MAX_RUST_CACHE_FRAME_BYTES,
                             ).await {
+                                Ok(RustCacheMeshRequest::PublishObject { object_ref, size_bytes }) => {
+                                    if extract_typed_ref_hex(&object_ref, OBJECT_REF_PREFIX, "publish.object_ref").is_err() {
+                                        RustCacheMeshResponse::Denied {
+                                            reason: "invalid-object-ref".to_owned(),
+                                        }
+                                    } else if size_bytes > MAX_RUST_CACHE_OBJECT_BYTES as u64 {
+                                        RustCacheMeshResponse::Denied {
+                                            reason: "object-too-large".to_owned(),
+                                        }
+                                    } else {
+                                        match read_raw_binary_payload(
+                                            &mut recv,
+                                            size_bytes,
+                                            MAX_RUST_CACHE_OBJECT_BYTES,
+                                        ).await {
+                                            Ok(bytes) => handler.handle_publish_object(object_ref, bytes).await,
+                                            Err(err) => RustCacheMeshResponse::Denied {
+                                                reason: err.to_string(),
+                                            },
+                                        }
+                                    }
+                                }
                                 Ok(req) => handler.handle_request(req).await,
                                 Err(err) => RustCacheMeshResponse::Denied {
                                     reason: err.to_string(),
@@ -625,8 +652,27 @@ impl RustCacheMeshClient {
             .await?;
         match response {
             RustCacheMeshResponse::Candidates { candidates } => {
+                let max_allowed = usize::try_from(max_candidates)
+                    .unwrap_or(MAX_RUST_CACHE_CANDIDATES_PER_ACTION)
+                    .min(MAX_RUST_CACHE_CANDIDATES_PER_ACTION);
+                if candidates.len() > max_allowed {
+                    return Err(RustCacheMeshError::ProtocolError {
+                        detail: format!(
+                            "lookup returned {} candidates exceeding limit {max_allowed}",
+                            candidates.len()
+                        ),
+                    });
+                }
                 for candidate in &candidates {
                     candidate.validate()?;
+                    if candidate.action_ref != action_ref {
+                        return Err(RustCacheMeshError::ProtocolError {
+                            detail: format!(
+                                "candidate action_ref '{}' does not match requested '{action_ref}'",
+                                candidate.action_ref
+                            ),
+                        });
+                    }
                 }
                 Ok(candidates)
             }
@@ -726,7 +772,8 @@ impl RustCacheMeshClient {
         Ok(bytes)
     }
 
-    /// Publish a BLAKE3-verified object blob into `peer_addr`'s Bao CAS store.
+    /// Publish a BLAKE3-verified object blob into `peer_addr`'s Bao CAS store using raw binary
+    /// framing (no JSON array encoding blowup for multi-MiB `.rlib`/NAR payloads).
     pub async fn publish_object(
         &self,
         peer_addr: &EndpointAddr,
@@ -734,6 +781,12 @@ impl RustCacheMeshClient {
         bytes: Vec<u8>,
     ) -> Result<(), RustCacheMeshError> {
         let expected_hex = extract_typed_ref_hex(object_ref, OBJECT_REF_PREFIX, "publish.object_ref")?;
+        if bytes.len() > MAX_RUST_CACHE_OBJECT_BYTES {
+            return Err(RustCacheMeshError::PayloadTooLarge {
+                actual: bytes.len(),
+                max: MAX_RUST_CACHE_OBJECT_BYTES,
+            });
+        }
         let actual_hex = blake3_hash_hex(&bytes);
         if actual_hex != expected_hex {
             return Err(RustCacheMeshError::DigestMismatch {
@@ -741,12 +794,32 @@ impl RustCacheMeshClient {
                 actual: actual_hex,
             });
         }
-        let response = self
-            .exchange(peer_addr, &RustCacheMeshRequest::PublishObject {
-                object_ref: object_ref.to_owned(),
-                bytes,
-            })
+        let size_bytes = u64::try_from(bytes.len()).map_err(|_| RustCacheMeshError::PayloadTooLarge {
+            actual: bytes.len(),
+            max: MAX_RUST_CACHE_OBJECT_BYTES,
+        })?;
+        let conn = self.connect_verified(peer_addr).await?;
+        let response = timeout(self.rpc_timeout, async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|err| RustCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?;
+            write_cache_frame(
+                &mut send,
+                &RustCacheMeshRequest::PublishObject {
+                    object_ref: object_ref.to_owned(),
+                    size_bytes,
+                },
+                MAX_RUST_CACHE_FRAME_BYTES,
+            )
             .await?;
+            write_raw_binary_payload(&mut send, &bytes, MAX_RUST_CACHE_OBJECT_BYTES).await?;
+            send.finish().map_err(|err| RustCacheMeshError::Transport {
+                detail: err.to_string(),
+            })?;
+            read_cache_frame::<RustCacheMeshResponse>(&mut recv, MAX_RUST_CACHE_FRAME_BYTES).await
+        })
+        .await
+        .map_err(|_| RustCacheMeshError::Deadline)??;
         expect_published(response)
     }
 
@@ -820,7 +893,17 @@ impl RustCacheMeshClient {
             })
             .await?;
         match response {
-            RustCacheMeshResponse::QuorumAttestations { attestations_json } => Ok(attestations_json),
+            RustCacheMeshResponse::QuorumAttestations { attestations_json } => {
+                if attestations_json.len() > MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION {
+                    return Err(RustCacheMeshError::ProtocolError {
+                        detail: format!(
+                            "quorum attestation count {} exceeds bound {MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION}",
+                            attestations_json.len()
+                        ),
+                    });
+                }
+                Ok(attestations_json)
+            }
             RustCacheMeshResponse::Denied { reason } => Err(RustCacheMeshError::RemoteDenied { reason }),
             _ => Err(RustCacheMeshError::ProtocolError {
                 detail: "unexpected response to FetchQuorumAttestations".to_owned(),
@@ -828,11 +911,7 @@ impl RustCacheMeshClient {
         }
     }
 
-    async fn exchange(
-        &self,
-        peer_addr: &EndpointAddr,
-        request: &RustCacheMeshRequest,
-    ) -> Result<RustCacheMeshResponse, RustCacheMeshError> {
+    async fn connect_verified(&self, peer_addr: &EndpointAddr) -> Result<Connection, RustCacheMeshError> {
         self.policy.check_allowed(&peer_addr.id)?;
         self.address_lookup.add_endpoint_info(peer_addr.clone());
 
@@ -850,6 +929,15 @@ impl RustCacheMeshClient {
                 peer_id: remote_id.to_string(),
             });
         }
+        Ok(conn)
+    }
+
+    async fn exchange(
+        &self,
+        peer_addr: &EndpointAddr,
+        request: &RustCacheMeshRequest,
+    ) -> Result<RustCacheMeshResponse, RustCacheMeshError> {
+        let conn = self.connect_verified(peer_addr).await?;
 
         timeout(self.rpc_timeout, async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|err| RustCacheMeshError::Transport {
@@ -944,4 +1032,62 @@ async fn read_cache_frame<T: DeserializeOwned>(
     serde_json::from_slice(&payload).map_err(|err| RustCacheMeshError::ProtocolError {
         detail: err.to_string(),
     })
+}
+
+async fn write_raw_binary_payload(
+    send: &mut SendStream,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), RustCacheMeshError> {
+    if bytes.len() > max_bytes {
+        return Err(RustCacheMeshError::PayloadTooLarge {
+            actual: bytes.len(),
+            max: max_bytes,
+        });
+    }
+    let len_u64 = u64::try_from(bytes.len()).map_err(|_| RustCacheMeshError::PayloadTooLarge {
+        actual: bytes.len(),
+        max: max_bytes,
+    })?;
+    send.write_all(&len_u64.to_be_bytes()).await.map_err(|err| RustCacheMeshError::Transport {
+        detail: err.to_string(),
+    })?;
+    send.write_all(bytes).await.map_err(|err| RustCacheMeshError::Transport {
+        detail: err.to_string(),
+    })?;
+    Ok(())
+}
+
+async fn read_raw_binary_payload(
+    recv: &mut RecvStream,
+    expected_len: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RustCacheMeshError> {
+    let mut header = [0u8; RAW_BINARY_HEADER_BYTES];
+    recv.read_exact(&mut header).await.map_err(|err| RustCacheMeshError::Transport {
+        detail: err.to_string(),
+    })?;
+    let wire_len = u64::from_be_bytes(header);
+    if wire_len != expected_len {
+        return Err(RustCacheMeshError::ProtocolError {
+            detail: format!("binary payload length {wire_len} != declared {expected_len}"),
+        });
+    }
+    let payload_len = usize::try_from(wire_len).map_err(|_| RustCacheMeshError::PayloadTooLarge {
+        actual: usize::MAX,
+        max: max_bytes,
+    })?;
+    if payload_len > max_bytes {
+        return Err(RustCacheMeshError::PayloadTooLarge {
+            actual: payload_len,
+            max: max_bytes,
+        });
+    }
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        recv.read_exact(&mut payload).await.map_err(|err| RustCacheMeshError::Transport {
+            detail: err.to_string(),
+        })?;
+    }
+    Ok(payload)
 }

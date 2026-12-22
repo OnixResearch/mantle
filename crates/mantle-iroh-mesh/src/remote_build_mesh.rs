@@ -45,7 +45,6 @@ use crunch_remote_core::resource::reserve_capacity;
 use ed25519_dalek::Signature;
 use ed25519_dalek::Signer as _;
 use ed25519_dalek::SigningKey;
-use ed25519_dalek::Verifier as _;
 use ed25519_dalek::VerifyingKey;
 use iroh::Endpoint;
 use iroh::EndpointAddr;
@@ -97,6 +96,18 @@ pub const MAX_WORKER_CACHED_ACTIONS: usize = 1_024;
 
 /// Maximum pinned CAS blobs retained per worker.
 pub const MAX_WORKER_PINNED_BLOBS: usize = 4_096;
+
+/// Deterministic ceiling on warm blob digests advertised in [`WorkerLiveStatus`].
+///
+/// Bounded so worst-case `RemoteBuildWireResponse::Status` stays strictly below
+/// [`MAX_REMOTE_BUILD_FRAME_BYTES`] (~107 KiB < 256 KiB).
+pub const MAX_STATUS_ADVERTISED_WARM_BLOBS: usize = 1_024;
+
+/// Deterministic ceiling on cached action digests advertised in [`WorkerLiveStatus`].
+///
+/// Bounded so worst-case `RemoteBuildWireResponse::Status` stays strictly below
+/// [`MAX_REMOTE_BUILD_FRAME_BYTES`] (~107 KiB < 256 KiB).
+pub const MAX_STATUS_ADVERTISED_CACHED_ACTIONS: usize = 512;
 
 /// Maximum replay nonces retained in [`SignedCapabilityAdmissionVerifier`].
 pub const MAX_ADMISSION_REPLAY_NONCES: usize = 16_384;
@@ -390,8 +401,14 @@ impl RemoteBuildActionRequest {
                 detail: format!("inputs count {} exceeds {MAX_REMOTE_BUILD_INPUTS}", self.inputs.len()),
             });
         }
+        let mut seen_input_names = BTreeSet::new();
         for input in &self.inputs {
             input.validate()?;
+            if !seen_input_names.insert(input.name.as_str()) {
+                return Err(RemoteBuildMeshError::InvalidRequest {
+                    detail: format!("duplicate input blob name '{}'", input.name),
+                });
+            }
         }
         let expected_input_digest =
             compute_action_input_digest(&self.action_id, &self.target_triple, &self.command_args, &self.inputs);
@@ -511,7 +528,7 @@ impl RemoteBuildAdmissionHook for DenyAllBuildAdmission {
 pub struct SignedCapabilityAdmissionVerifier {
     worker_endpoint_id: EndpointId,
     trusted_issuers: BTreeSet<[u8; 32]>,
-    seen_nonces: Mutex<BTreeSet<String>>,
+    seen_nonces: Mutex<BTreeMap<String, u64>>,
 }
 
 impl fmt::Debug for SignedCapabilityAdmissionVerifier {
@@ -531,6 +548,11 @@ impl SignedCapabilityAdmissionVerifier {
     ) -> Result<Self, RemoteBuildMeshError> {
         let mut issuers = BTreeSet::new();
         for key in trusted_issuers {
+            if key.is_weak() {
+                return Err(RemoteBuildMeshError::SignatureInvalid {
+                    detail: "weak Ed25519 issuer public key rejected".to_owned(),
+                });
+            }
             issuers.insert(key.to_bytes());
         }
         if issuers.is_empty() {
@@ -543,7 +565,7 @@ impl SignedCapabilityAdmissionVerifier {
         Ok(Self {
             worker_endpoint_id,
             trusted_issuers: issuers,
-            seen_nonces: Mutex::new(BTreeSet::new()),
+            seen_nonces: Mutex::new(BTreeMap::new()),
         })
     }
 }
@@ -565,11 +587,16 @@ impl RemoteBuildAdmissionHook for SignedCapabilityAdmissionVerifier {
         }
         let verifying_key =
             VerifyingKey::from_bytes(&issuer_bytes).map_err(|_| "capability-issuer-key-malformed".to_owned())?;
+        if verifying_key.is_weak() {
+            return Err("capability-issuer-key-weak".to_owned());
+        }
         let sig_bytes =
             parse_lower_hex_64(&capability.signature_hex).ok_or_else(|| "capability-signature-malformed".to_owned())?;
         let signature = Signature::from_bytes(&sig_bytes);
         let preimage = capability.signing_preimage();
-        verifying_key.verify(&preimage, &signature).map_err(|_| "capability-signature-invalid".to_owned())?;
+        verifying_key
+            .verify_strict(&preimage, &signature)
+            .map_err(|_| "capability-signature-invalid".to_owned())?;
 
         if capability.holder_endpoint_id != caller_endpoint_id.to_string() {
             return Err("capability-holder-mismatch".to_owned());
@@ -600,13 +627,15 @@ impl RemoteBuildAdmissionHook for SignedCapabilityAdmissionVerifier {
             return Err("capability-nonce-malformed".to_owned());
         }
         let mut nonces = self.seen_nonces.lock().map_err(|_| "capability-replay-lock-poisoned".to_owned())?;
+        nonces.retain(|_, expires_s| *expires_s >= now_unix_s);
+        if nonces.contains_key(&capability.nonce_hex) {
+            return Err("capability-nonce-replayed".to_owned());
+        }
         if nonces.len() >= MAX_ADMISSION_REPLAY_NONCES {
             return Err("capability-replay-ledger-full".to_owned());
         }
-        if !nonces.insert(capability.nonce_hex.clone()) {
-            return Err("capability-nonce-replayed".to_owned());
-        }
-        debug_assert!(nonces.contains(&capability.nonce_hex));
+        nonces.insert(capability.nonce_hex.clone(), capability.expires_unix_s);
+        debug_assert!(nonces.contains_key(&capability.nonce_hex));
         debug_assert!(now_unix_s >= capability.not_before_unix_s);
         Ok(())
     }
@@ -812,8 +841,18 @@ impl RemoteBuildMeshHandler {
             memory_bytes: 0,
             scratch_bytes: 0,
         });
-        let warm_blob_digests = guard.pinned_blobs.keys().cloned().collect();
-        let cached_action_digests = guard.action_cache.keys().map(|(input_digest, _)| input_digest.clone()).collect();
+        let warm_blob_digests: Vec<String> =
+            guard.pinned_blobs.keys().take(MAX_STATUS_ADVERTISED_WARM_BLOBS).cloned().collect();
+        let mut seen_cached_actions = BTreeSet::new();
+        let mut cached_action_digests = Vec::new();
+        for (input_digest, _) in guard.action_cache.keys() {
+            if cached_action_digests.len() >= MAX_STATUS_ADVERTISED_CACHED_ACTIONS {
+                break;
+            }
+            if seen_cached_actions.insert(input_digest.as_str()) {
+                cached_action_digests.push(input_digest.clone());
+            }
+        }
         Ok(WorkerLiveStatus {
             worker_node_id: self.endpoint.id().to_string(),
             supported_targets: self.supported_targets.clone(),
@@ -951,7 +990,14 @@ impl RemoteBuildMeshHandler {
         }
 
         let mut output_refs = Vec::with_capacity(raw_outputs.len());
+        let mut seen_output_names = BTreeSet::new();
         for (name, bytes) in raw_outputs {
+            if !seen_output_names.insert(name.clone()) {
+                return RemoteBuildWireResponse::Denied {
+                    code: "duplicate-output-name".to_owned(),
+                    detail: format!("executor returned duplicate output name '{name}'"),
+                };
+            }
             let size_bytes = bytes.len() as u64;
             let blake3_hex = match self.pin_blob_bytes(bytes).await {
                 Ok(hex) => hex,
@@ -1289,6 +1335,13 @@ impl RemoteBuildMeshClient {
                         detail: "worker status node id mismatch".to_owned(),
                     });
                 }
+                if status.warm_blob_digests.len() > MAX_STATUS_ADVERTISED_WARM_BLOBS
+                    || status.cached_action_digests.len() > MAX_STATUS_ADVERTISED_CACHED_ACTIONS
+                {
+                    return Err(RemoteBuildMeshError::ProtocolError {
+                        detail: "worker status digest advertisement exceeds bound".to_owned(),
+                    });
+                }
                 Ok(status)
             }
             RemoteBuildWireResponse::Denied { code, detail } => {
@@ -1386,8 +1439,14 @@ impl RemoteBuildMeshClient {
                 }
                 let mut sorted_refs = outputs;
                 sorted_refs.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut seen_output_names = BTreeSet::new();
                 for blob_ref in &sorted_refs {
                     blob_ref.validate()?;
+                    if !seen_output_names.insert(blob_ref.name.as_str()) {
+                        return Err(RemoteBuildMeshError::ReceiptInvalid {
+                            detail: format!("duplicate output blob name '{}'", blob_ref.name),
+                        });
+                    }
                 }
                 let declared_output_digest = compute_outputs_digest(&sorted_refs);
                 if declared_output_digest != receipt.output_digest {
@@ -1582,6 +1641,11 @@ pub fn verify_remote_build_receipt(
         VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| RemoteBuildMeshError::SignatureInvalid {
             detail: "malformed worker Ed25519 public key".to_owned(),
         })?;
+    if verifying_key.is_weak() {
+        return Err(RemoteBuildMeshError::SignatureInvalid {
+            detail: "weak worker Ed25519 public key rejected".to_owned(),
+        });
+    }
     let sig_bytes =
         parse_lower_hex_64(&receipt.signature_hex).ok_or_else(|| RemoteBuildMeshError::SignatureInvalid {
             detail: "malformed receipt Ed25519 signature hex".to_owned(),
@@ -1590,9 +1654,11 @@ pub fn verify_remote_build_receipt(
     let preimage = receipt_v1_signing_bytes(receipt).map_err(|err| RemoteBuildMeshError::ReceiptInvalid {
         detail: err.as_str().to_owned(),
     })?;
-    verifying_key.verify(&preimage, &signature).map_err(|_| RemoteBuildMeshError::SignatureInvalid {
-        detail: "RemoteBuildReceiptV1 Ed25519 signature verification failed".to_owned(),
-    })?;
+    verifying_key
+        .verify_strict(&preimage, &signature)
+        .map_err(|_| RemoteBuildMeshError::SignatureInvalid {
+            detail: "RemoteBuildReceiptV1 Ed25519 signature verification failed".to_owned(),
+        })?;
     debug_assert_eq!(receipt.worker_node_id, expected_worker.to_string());
     debug_assert_eq!(receipt.input_digest, expected_input_digest);
     Ok(())
@@ -1756,4 +1822,180 @@ async fn read_build_frame<T: DeserializeOwned>(
     serde_json::from_slice(&payload).map_err(|err| RemoteBuildMeshError::ProtocolError {
         detail: err.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_endpoint_id(seed: u8) -> EndpointId {
+        SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    #[test]
+    fn weak_ed25519_keys_are_rejected_in_capability_verifier_and_receipt_verification() {
+        // Ed25519 identity point (0, 1) encoded as compressed bytes [1, 0, ..., 0] is a valid
+        // curve point with small order (is_weak() == true).
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        let weak_key = VerifyingKey::from_bytes(&identity_point).expect("identity point decodes");
+        assert!(weak_key.is_weak());
+
+        let worker_id = test_endpoint_id(7);
+        let err = SignedCapabilityAdmissionVerifier::new(worker_id, [weak_key])
+            .expect_err("weak issuer key must be rejected");
+        assert!(matches!(err, RemoteBuildMeshError::SignatureInvalid { .. }));
+
+        let weak_worker_id = EndpointId::from_bytes(&identity_point).expect("endpoint id from identity point");
+        let receipt = RemoteBuildReceiptV1 {
+            schema: REMOTE_BUILD_RECEIPT_V1_SCHEMA.to_owned(),
+            action_id: "weak-key-action".to_owned(),
+            input_digest: "a".repeat(64),
+            output_digest: "b".repeat(64),
+            worker_node_id: weak_worker_id.to_string(),
+            target_triple: "x86_64-linux".to_owned(),
+            cache_hit: false,
+            duration_ms: 1,
+            issued_unix_s: 1_700_000_000,
+            signature_hex: "0".repeat(128),
+        };
+        let receipt_err =
+            verify_remote_build_receipt(&receipt, weak_worker_id, "weak-key-action", &"a".repeat(64), "x86_64-linux")
+                .expect_err("weak worker key in receipt must be rejected");
+        assert!(matches!(receipt_err, RemoteBuildMeshError::SignatureInvalid { .. }));
+    }
+
+    #[test]
+    fn expired_admission_nonces_are_pruned_before_capacity_exhaustion() {
+        let issuer = SigningKey::from_bytes(&[11u8; 32]);
+        let holder = test_endpoint_id(12);
+        let worker = test_endpoint_id(13);
+        let verifier = SignedCapabilityAdmissionVerifier::new(worker, [issuer.verifying_key()]).expect("verifier");
+
+        // Pre-populate the replay ledger to full capacity with nonces expiring at t = 1_000.
+        {
+            let mut nonces = verifier.seen_nonces.lock().expect("lock");
+            for i in 0..MAX_ADMISSION_REPLAY_NONCES {
+                nonces.insert(format!("{i:064x}"), 1_000);
+            }
+            assert_eq!(nonces.len(), MAX_ADMISSION_REPLAY_NONCES);
+        }
+
+        let input = RemoteBuildBlobRef {
+            name: "src.rs".to_owned(),
+            blake3_hex: blake3_hash_hex(b"fn a() {}"),
+            size_bytes: 9,
+        };
+        let args = vec!["rustc".to_owned()];
+        let input_digest =
+            compute_action_input_digest("act-prune", "x86_64-linux", &args, std::slice::from_ref(&input));
+        let cap = SignedBuildCapabilityV1::sign(&issuer, BuildCapabilitySpec {
+            holder_endpoint_id: holder,
+            worker_endpoint_id: worker,
+            allowed_targets: vec!["x86_64-linux".to_owned()],
+            max_capacity: Capacity {
+                cpu_units: 4,
+                memory_bytes: 4096,
+                scratch_bytes: 4096,
+            },
+            action_digest_scope: Some(input_digest.clone()),
+            not_before_unix_s: 900,
+            expires_unix_s: 2_000,
+            nonce: [0xee; 32],
+        })
+        .expect("sign cap");
+        let req = RemoteBuildActionRequest {
+            action_id: "act-prune".to_owned(),
+            input_digest,
+            target_triple: "x86_64-linux".to_owned(),
+            requested_cpu_units: 1,
+            requested_memory_bytes: 512,
+            requested_scratch_bytes: 512,
+            command_args: args,
+            inputs: vec![input],
+            requester_addr: EndpointAddr::from_parts(holder, Vec::new()),
+            admission_token: RemoteBuildAdmissionToken::SignedCapabilityV1 { capability: cap },
+        };
+
+        // At t = 1_000, all existing nonces are still unexpired -> fails closed as full.
+        let full_err = verifier.verify_admission(holder, &req, 1_000).expect_err("ledger full at t=1000");
+        assert_eq!(full_err, "capability-replay-ledger-full");
+
+        // At t = 1_001, all 16,384 expired nonces are pruned -> new valid request succeeds!
+        verifier.verify_admission(holder, &req, 1_001).expect("expired nonces pruned");
+        assert_eq!(verifier.seen_nonces.lock().expect("lock").len(), 1);
+
+        // Replaying the newly inserted unexpired nonce still fails closed!
+        let replay_err = verifier.verify_admission(holder, &req, 1_002).expect_err("replay rejected");
+        assert_eq!(replay_err, "capability-nonce-replayed");
+    }
+
+    #[test]
+    fn duplicate_input_blob_names_fail_closed_in_validation() {
+        let holder = test_endpoint_id(21);
+        let worker = test_endpoint_id(22);
+        let issuer = SigningKey::from_bytes(&[23u8; 32]);
+        let dup_inputs = vec![
+            RemoteBuildBlobRef {
+                name: "lib.rs".to_owned(),
+                blake3_hex: blake3_hash_hex(b"first"),
+                size_bytes: 5,
+            },
+            RemoteBuildBlobRef {
+                name: "lib.rs".to_owned(),
+                blake3_hex: blake3_hash_hex(b"second"),
+                size_bytes: 6,
+            },
+        ];
+        let args = vec!["rustc".to_owned()];
+        let input_digest = compute_action_input_digest("dup-in", "x86_64-linux", &args, &dup_inputs);
+        let cap = SignedBuildCapabilityV1::sign(&issuer, BuildCapabilitySpec {
+            holder_endpoint_id: holder,
+            worker_endpoint_id: worker,
+            allowed_targets: vec!["x86_64-linux".to_owned()],
+            max_capacity: Capacity {
+                cpu_units: 2,
+                memory_bytes: 1024,
+                scratch_bytes: 1024,
+            },
+            action_digest_scope: None,
+            not_before_unix_s: 0,
+            expires_unix_s: 100,
+            nonce: [1u8; 32],
+        })
+        .expect("cap");
+        let req = RemoteBuildActionRequest {
+            action_id: "dup-in".to_owned(),
+            input_digest,
+            target_triple: "x86_64-linux".to_owned(),
+            requested_cpu_units: 1,
+            requested_memory_bytes: 128,
+            requested_scratch_bytes: 128,
+            command_args: args,
+            inputs: dup_inputs,
+            requester_addr: EndpointAddr::from_parts(holder, Vec::new()),
+            admission_token: RemoteBuildAdmissionToken::SignedCapabilityV1 { capability: cap },
+        };
+        let err = req.validate().expect_err("duplicate input name must fail closed");
+        assert!(matches!(err, RemoteBuildMeshError::InvalidRequest { .. }));
+    }
+
+    #[test]
+    fn worst_case_worker_live_status_strictly_fits_within_frame_bound() {
+        let status = WorkerLiveStatus {
+            worker_node_id: "f".repeat(64),
+            supported_targets: (0..MAX_WORKER_TARGETS).map(|idx| format!("arch{idx}-vendor-os-abi")).collect(),
+            remaining_cpu_units: u32::MAX,
+            remaining_memory_bytes: u64::MAX,
+            remaining_scratch_bytes: u64::MAX,
+            warm_blob_digests: (0..MAX_STATUS_ADVERTISED_WARM_BLOBS).map(|idx| format!("{idx:064x}")).collect(),
+            cached_action_digests: (0..MAX_STATUS_ADVERTISED_CACHED_ACTIONS).map(|idx| format!("{idx:064x}")).collect(),
+        };
+        let encoded = serde_json::to_vec(&RemoteBuildWireResponse::Status { status }).expect("encode status");
+        assert!(
+            encoded.len() < MAX_REMOTE_BUILD_FRAME_BYTES,
+            "worst-case WorkerLiveStatus frame ({} bytes) must fit strictly below MAX_REMOTE_BUILD_FRAME_BYTES ({MAX_REMOTE_BUILD_FRAME_BYTES})",
+            encoded.len()
+        );
+    }
 }

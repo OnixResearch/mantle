@@ -28,6 +28,7 @@ use crunch_rust_cache::shared::RustResultSource;
 use crunch_rust_cache::shared::SharedRustCandidateClaim;
 use crunch_rust_cache::shared::SharedSourceLookup;
 use crunch_rust_cache::shared::SourceError;
+use crunch_rust_cache_core::wrapper::is_valid_iroh_mesh_endpoint_uri;
 use iroh::EndpointAddr;
 use iroh::EndpointId;
 use iroh::SecretKey;
@@ -35,6 +36,7 @@ use iroh::TransportAddr;
 use mantle_iroh_mesh::UnifiedMeshConfig;
 use mantle_iroh_mesh::UnifiedMeshNode;
 use mantle_iroh_mesh::blake3_hash_hex;
+use mantle_iroh_mesh::rust_cache_mesh::MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION;
 use mantle_iroh_mesh::rust_cache_mesh::MAX_RUST_CACHE_OBJECT_BYTES;
 use mantle_iroh_mesh::rust_cache_mesh::RustCacheMeshCandidate;
 use mantle_iroh_mesh::rust_cache_mesh::RustCacheMeshClient;
@@ -62,8 +64,13 @@ pub fn iroh_mesh_source_id(peer_id: EndpointId) -> String {
     id
 }
 
-/// Parse an `iroh://<64-hex-endpoint-id>[?addr=<ip:port>]` URI into an [`EndpointAddr`].
+/// Parse an `iroh://<64-hex-endpoint-id>[?addr=<ip:port>(&addr=<ip:port>)*]` URI into an
+/// [`EndpointAddr`], rejecting fragments, empty queries, unknown query keys, invalid socket
+/// addresses, and whitespace/control characters fail-closed.
 pub fn parse_iroh_mesh_endpoint(endpoint: &str) -> Result<EndpointAddr, Error> {
+    if !is_valid_iroh_mesh_endpoint_uri(endpoint) {
+        return Err(Error::Policy("rustc-wrapper-iroh-endpoint-uri-invalid".to_owned()));
+    }
     let Some(rest) = endpoint.strip_prefix(IROH_URI_PREFIX) else {
         return Err(Error::Policy("rustc-wrapper-iroh-endpoint-scheme-invalid".to_owned()));
     };
@@ -75,12 +82,16 @@ pub fn parse_iroh_mesh_endpoint(endpoint: &str) -> Result<EndpointAddr, Error> {
         .map_err(|_| Error::Policy("rustc-wrapper-iroh-endpoint-id-invalid".to_owned()))?;
     let mut addrs = Vec::new();
     if let Some(query) = query_part {
+        if query.is_empty() {
+            return Err(Error::Policy("rustc-wrapper-iroh-endpoint-query-empty".to_owned()));
+        }
         for pair in query.split('&') {
-            if let Some(raw_addr) = pair.strip_prefix("addr=") {
-                let parsed = SocketAddr::from_str(raw_addr)
-                    .map_err(|_| Error::Policy("rustc-wrapper-iroh-endpoint-addr-invalid".to_owned()))?;
-                addrs.push(TransportAddr::Ip(parsed));
-            }
+            let Some(raw_addr) = pair.strip_prefix("addr=") else {
+                return Err(Error::Policy("rustc-wrapper-iroh-endpoint-query-key-invalid".to_owned()));
+            };
+            let parsed = SocketAddr::from_str(raw_addr)
+                .map_err(|_| Error::Policy("rustc-wrapper-iroh-endpoint-addr-invalid".to_owned()))?;
+            addrs.push(TransportAddr::Ip(parsed));
         }
     }
     let addr = EndpointAddr::from_parts(endpoint_id, addrs);
@@ -96,6 +107,20 @@ pub struct IrohMeshRustResultSource {
     peer_addr: EndpointAddr,
     client: RustCacheMeshClient,
     _owned_node: Option<Arc<UnifiedMeshNode>>,
+    _owned_runtime: Option<Arc<tokio::runtime::Runtime>>,
+}
+
+impl Drop for IrohMeshRustResultSource {
+    fn drop(&mut self) {
+        // Drop the owned Iroh node first while the owned multi-thread Tokio runtime is still live,
+        // then shut the runtime down in the background so dropping inside an async context never panics.
+        drop(self._owned_node.take());
+        if let Some(runtime_arc) = self._owned_runtime.take()
+            && let Ok(runtime) = Arc::try_unwrap(runtime_arc)
+        {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl std::fmt::Debug for IrohMeshRustResultSource {
@@ -121,14 +146,25 @@ impl IrohMeshRustResultSource {
             peer_addr,
             client,
             _owned_node: None,
+            _owned_runtime: None,
         }
     }
 
     /// Construct a source from a policy `iroh://<64-hex>[?addr=<ip:port>]` endpoint string by
-    /// binding an ephemeral client [`UnifiedMeshNode`] allowlisting the configured peer.
+    /// binding an ephemeral client [`UnifiedMeshNode`] on an owned multi-thread Tokio runtime
+    /// kept alive for the lifetime of this source.
     pub fn open_from_endpoint_uri(endpoint_uri: &str, timeout: Duration) -> Result<Self, Error> {
+        Self::open_from_endpoint_uri_with_secret_key(endpoint_uri, SecretKey::generate(), timeout)
+    }
+
+    /// Construct a source from a policy `iroh://` endpoint URI with an explicit client Ed25519
+    /// [`SecretKey`], keeping the owned multi-thread Tokio runtime alive until drop.
+    pub fn open_from_endpoint_uri_with_secret_key(
+        endpoint_uri: &str,
+        secret_key: SecretKey,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
         let peer_addr = parse_iroh_mesh_endpoint(endpoint_uri)?;
-        let secret_key = SecretKey::generate();
         let policy = StoreMeshPeerPolicy::from_endpoint_ids([secret_key.public(), peer_addr.id])
             .map_err(|err| Error::Process(format!("iroh-mesh-policy:{err}")))?;
         let mut store_config = StoreMeshConfig::default();
@@ -139,12 +175,25 @@ impl IrohMeshRustResultSource {
             bind_port: Some(0),
             store_config,
         };
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|source| Error::Io {
-            context: "create-iroh-mesh-source-runtime".to_owned(),
-            source,
-        })?;
-        let node = rt
-            .block_on(UnifiedMeshNode::bind_with_secret_key(secret_key, config, policy))
+        let rt =
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|source| Error::Io {
+                    context: "create-iroh-mesh-source-runtime".to_owned(),
+                    source,
+                })?;
+        // Bind on the owned multi-thread runtime via a bounded sync channel so this constructor
+        // works safely from both synchronous callers and inside an existing Tokio runtime.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let bound = UnifiedMeshNode::bind_with_secret_key(secret_key, config, policy).await;
+            let _ = tx.send(bound);
+        });
+        let node = rx
+            .recv()
+            .map_err(|_| Error::Process("bind-iroh-mesh-source:channel-closed".to_owned()))?
             .map_err(|err| Error::Process(format!("bind-iroh-mesh-source:{err}")))?;
         let _ = node.register_peer_addr(&peer_addr);
         let client = node.rust_cache_client();
@@ -155,7 +204,14 @@ impl IrohMeshRustResultSource {
             peer_addr,
             client,
             _owned_node: Some(Arc::new(node)),
+            _owned_runtime: Some(Arc::new(rt)),
         })
+    }
+
+    /// Return the local [`EndpointId`] when this source owns its own [`UnifiedMeshNode`].
+    #[must_use]
+    pub fn local_endpoint_id(&self) -> Option<EndpointId> {
+        self._owned_node.as_ref().map(|node| node.endpoint_id())
     }
 
     /// Return the remote peer's [`EndpointAddr`].
@@ -342,6 +398,9 @@ pub async fn sync_quorum_attestations_from_mesh(
         .fetch_quorum_attestations(peer_addr, action_digest_blake3)
         .await
         .map_err(|err| Error::Process(format!("fetch-quorum-attestations:{err}")))?;
+    if raw_items.len() > MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION {
+        return Err(Error::Bound("quorum-attestation-count-exceeded".to_owned()));
+    }
     let mut last_outcome = None;
     for raw in raw_items {
         if raw.len() > MAX_QUORUM_ATTESTATION_JSON_BYTES {
@@ -351,6 +410,9 @@ pub async fn sync_quorum_attestations_from_mesh(
             context: "decode-remote-quorum-attestation".to_owned(),
             source,
         })?;
+        if attestation.payload.action_digest_blake3 != action_digest_blake3 {
+            return Err(Error::Policy("quorum-attestation-action-digest-mismatch".to_owned()));
+        }
         let outcome = cache
             .record_builder_attestation_and_evaluate(policy, &attestation)
             .map_err(|err| Error::Policy(format!("quorum-verify-failed:{err}")))?;

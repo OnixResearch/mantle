@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crunch_rust_cache::PublishRequest;
 use crunch_rust_cache::RustCache;
@@ -461,14 +462,156 @@ async fn untrusted_signer_and_divergent_quorum_attestation_fail_closed_over_iroh
         "expected reproducibility divergence error, got {div_err}"
     );
 
-    // 4. Endpoint URI parser rejects malformed URIs and accepts canonical `iroh://<64-hex>?addr=...`.
+    // 4. Cross-action quorum attestation spoofing fails closed before recording into cache!
+    let other_action_hex = blake3::hash(b"completely-different-action").to_hex().to_string();
+    let spoofed_att = sign_builder_attestation(
+        BuilderAttestationPayload {
+            schema: RUST_BUILDER_ATTESTATION_SCHEMA.to_owned(),
+            action_digest_blake3: other_action_hex.clone(),
+            output_tree_blake3: blake3::hash(b"tree-spoofed").to_hex().to_string(),
+            abi_cutoff_digest_blake3: None,
+            builder_id: "aspen2".to_owned(),
+            host_arch: "x86_64-linux".to_owned(),
+            rustc_version_digest: blake3::hash(b"rustc-1.96-nightly").to_hex().to_string(),
+        },
+        "aspen2-ed25519-1".to_owned(),
+        &trusted_signer_a,
+    )
+    .expect("sign spoofed att");
+    // Maliciously publish Action B's attestation under a distinct target action slot on the hub.
+    let victim_action_hex = blake3::hash(b"victim-action-slot").to_hex().to_string();
+    let spoofed_json = serde_json::to_vec(&spoofed_att).expect("encode spoofed att");
+    node_a
+        .rust_cache_client()
+        .publish_quorum_attestation(&node_hub.endpoint_addr(), &victim_action_hex, "aspen2", spoofed_json)
+        .await
+        .expect("hub stores raw attestation under victim slot");
+    let spoof_err = sync_quorum_attestations_from_mesh(
+        &node_c.rust_cache_client(),
+        &node_hub.endpoint_addr(),
+        &cache_c,
+        &quorum_policy,
+        &victim_action_hex,
+    )
+    .await
+    .expect_err("cross-action spoofed attestation must fail closed");
+    assert!(
+        spoof_err.to_string().contains("quorum-attestation-action-digest-mismatch"),
+        "expected action-digest mismatch error, got {spoof_err}"
+    );
+
+    // 5. Endpoint URI parser rejects malformed URIs (fragments, empty ?, unknown keys, bad addr,
+    // whitespace/control chars) and accepts canonical `iroh://<64-hex>?addr=...`.
     let valid_uri = format!("iroh://{}?addr=127.0.0.1:7781", node_hub.endpoint_id());
     let parsed = parse_iroh_mesh_endpoint(&valid_uri).expect("parse valid iroh URI");
     assert_eq!(parsed.id, node_hub.endpoint_id());
-    assert!(parse_iroh_mesh_endpoint("http://127.0.0.1:7781").is_err());
-    assert!(parse_iroh_mesh_endpoint("iroh://not-hex").is_err());
+    for bad_uri in [
+        "http://127.0.0.1:7781".to_owned(),
+        "iroh://not-hex".to_owned(),
+        format!("iroh://{}#frag", node_hub.endpoint_id()),
+        format!("iroh://{}?", node_hub.endpoint_id()),
+        format!("iroh://{}?foo=bar", node_hub.endpoint_id()),
+        format!("iroh://{}?addr=127.0.0.1:7781&foo=bar", node_hub.endpoint_id()),
+        format!("iroh://{}?addr=not-a-socket", node_hub.endpoint_id()),
+        format!("iroh://{}?addr= 127.0.0.1:7781", node_hub.endpoint_id()),
+    ] {
+        assert!(parse_iroh_mesh_endpoint(&bad_uri).is_err(), "URI must fail closed: {bad_uri}");
+    }
 
     node_c.shutdown().await;
     node_a.shutdown().await;
+    node_hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_from_endpoint_uri_keeps_owned_runtime_alive_and_serves_live_cache_hit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Reserve a free loopback UDP port so the server can bind to the exact URI passed to
+    // `IrohMeshRustResultSource::open_from_endpoint_uri`.
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe udp");
+    let hub_port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+
+    let key_hub = SecretKey::generate();
+    let key_pub = SecretKey::generate();
+    let hub_uri = format!("iroh://{}?addr=127.0.0.1:{hub_port}", key_hub.public());
+
+    // Open client directly via `open_from_endpoint_uri` (exercises the owned multi-thread Tokio
+    // runtime lifetime without any caller-provided `UnifiedMeshNode`).
+    let uri_source = Arc::new(
+        IrohMeshRustResultSource::open_from_endpoint_uri(&hub_uri, Duration::from_secs(15))
+            .expect("open_from_endpoint_uri succeeds"),
+    );
+    let uri_client_id = uri_source.local_endpoint_id().expect("owned node id");
+
+    let policy = StoreMeshPeerPolicy::from_endpoint_ids([key_hub.public(), key_pub.public(), uri_client_id])
+        .expect("peer policy");
+
+    let hub_cfg = UnifiedMeshConfig {
+        bind_port: Some(hub_port),
+        store_config: StoreMeshConfig::loopback(),
+    };
+    let node_hub = UnifiedMeshNode::bind_with_secret_key(key_hub, hub_cfg, policy.clone()).await.expect("bind hub");
+    let node_pub = UnifiedMeshNode::bind_with_secret_key(key_pub, loopback_mesh_config(), policy)
+        .await
+        .expect("bind publisher");
+
+    // Publisher compiles and publishes a signed `.rlib` to the hub.
+    let cache_pub = open_test_rust_cache(&tmp.path().join("pub-store")).await;
+    let cache_uri = open_test_rust_cache(&tmp.path().join("uri-store")).await;
+    let action = sample_rustc_action("uri_live_crate");
+    let out_dir = tmp.path().join("pub-out");
+    fs::create_dir_all(&out_dir).expect("mkdir");
+    let payload: Vec<u8> = (0usize..(24 * 1024)).map(|i| ((i.wrapping_mul(19)) & 0xff) as u8).collect();
+    fs::write(out_dir.join("liburi_live.rlib"), &payload).expect("write rlib");
+
+    let receipt_ref = format!("mantle-rust-receipt://blake3/{}", "b".repeat(64));
+    let local_res = cache_pub
+        .publish(PublishRequest {
+            action: &action,
+            output_dir: &out_dir,
+            producer_receipt_ref: &receipt_ref,
+            policy: &local_policy(),
+        })
+        .await
+        .expect("local publish");
+
+    let signer = SigningKey::from_bytes(&[44u8; 32]);
+    let pub_source = IrohMeshRustResultSource::from_mesh_client(node_pub.rust_cache_client(), node_hub.endpoint_addr());
+    cache_pub
+        .publish_shared(&pub_source, SharedPublishRequest {
+            result: &local_res,
+            producer: RustResultProducerIdentity {
+                producer_id: "aspen2".to_owned(),
+                producer_policy_id: "fleet-worker-policy-v1".to_owned(),
+            },
+            signer_name: "aspen2-ed25519-1".to_owned(),
+            signing_key: &signer,
+            policy: &shared_policy(),
+        })
+        .await
+        .expect("publish shared");
+
+    // Now restore directly through `uri_source` created by `open_from_endpoint_uri`!
+    let restored_dir = tmp.path().join("uri-restored");
+    let dyn_source: Arc<dyn RustResultSource> = uri_source;
+    let report = cache_uri
+        .restore_shared(SharedRestoreRequest {
+            action: &action,
+            output_dir: &restored_dir,
+            local_policy: &local_policy(),
+            shared_policy: &shared_policy(),
+            trust_policy: &trust_policy_for("aspen2-ed25519-1", &signer),
+            sources: &[dyn_source],
+        })
+        .await
+        .expect("restore_shared via open_from_endpoint_uri");
+
+    assert_eq!(report.disposition, SHARED_CACHE_HIT);
+    assert!(!report.compiler_executed);
+    assert_eq!(fs::read(restored_dir.join("liburi_live.rlib")).expect("read restored"), payload);
+
+    node_pub.shutdown().await;
     node_hub.shutdown().await;
 }

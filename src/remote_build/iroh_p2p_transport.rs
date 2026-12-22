@@ -159,6 +159,16 @@ impl RemoteBuildAdmissionHook for AttenuatedUcanAdmissionHook {
         if bound_input != Some(request.input_digest.as_str()) || bound_target != Some(request.target_triple.as_str()) {
             return Err(denied());
         }
+        // Fail-closed binding of wire capacity reservation against the UCAN-signed resource requirements.
+        let Some(ref requirements) = concrete.resource_requirements else {
+            return Err(denied());
+        };
+        if request.requested_cpu_units != requirements.quantities.cpu_units
+            || request.requested_memory_bytes != requirements.quantities.memory_bytes
+            || request.requested_scratch_bytes != requirements.quantities.scratch_bytes
+        {
+            return Err(denied());
+        }
 
         let admission = AttenuationAdmission {
             verifier: self.verifier.as_deref(),
@@ -211,6 +221,8 @@ mod tests {
     use basalt::ucan::VerificationLimits;
     use basalt::ucan::{self};
     use crunch_build::distributed::RemoteFailureDebugPolicy;
+    use crunch_build::distributed::RemoteResourceRequirements;
+    use crunch_build::distributed::RemoteResourceVector;
     use crunch_remote_core::resource::Capacity;
     use mantle_iroh_mesh::SecretKey;
     use mantle_iroh_mesh::UnifiedMeshConfig;
@@ -432,7 +444,16 @@ mod tests {
             }],
             production_attempt: None,
             transfer_policy: None,
-            resource_requirements: None,
+            resource_requirements: Some(RemoteResourceRequirements {
+                quantities: RemoteResourceVector {
+                    cpu_units: 2,
+                    memory_bytes: 1024 * 1024,
+                    scratch_bytes: 1024 * 1024,
+                    accelerators: Vec::new(),
+                    named_tokens: Vec::new(),
+                },
+                semantic_accelerator_classes: Vec::new(),
+            }),
             locality_scope: None,
             failure_debug_policy: RemoteFailureDebugPolicy::default(),
             failure_replay: None,
@@ -547,6 +568,57 @@ mod tests {
             .submit_build_verified(&worker_b.endpoint_addr(), denied_req)
             .await
             .expect_err("caveat-rejected UCAN must fail closed");
+        assert_eq!(err, RemoteBuildMeshError::AdmissionDenied {
+            reason: ATTENUATED_GRANT_DENIED.to_owned()
+        });
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+        // 2b. Negative: wire capacity exceeding or mismatching UCAN-bound resource_requirements fails
+        // closed!
+        let over_cpu_token = fixture.mint_token(&concrete, Vec::new(), now_s - 60, now_s + 600);
+        let over_cpu_req = RemoteBuildActionRequest {
+            action_id: action_id.to_owned(),
+            input_digest: input_digest.clone(),
+            target_triple: "x86_64-linux".to_owned(),
+            requested_cpu_units: 4, // UCAN binds cpu_units = 2
+            requested_memory_bytes: 1024 * 1024,
+            requested_scratch_bytes: 1024 * 1024,
+            command_args: args.clone(),
+            inputs: vec![input_ref.clone()],
+            requester_addr: node_a.endpoint_addr(),
+            admission_token: over_cpu_token,
+        };
+        let err = node_a
+            .remote_build_client()
+            .submit_build_verified(&worker_b.endpoint_addr(), over_cpu_req)
+            .await
+            .expect_err("over-CPU UCAN request must fail closed");
+        assert_eq!(err, RemoteBuildMeshError::AdmissionDenied {
+            reason: ATTENUATED_GRANT_DENIED.to_owned()
+        });
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+        // 2c. Negative: ConcreteBuildRequest with resource_requirements = None fails closed!
+        let mut unbounded_concrete = concrete.clone();
+        unbounded_concrete.resource_requirements = None;
+        let unbounded_token = fixture.mint_token(&unbounded_concrete, Vec::new(), now_s - 60, now_s + 600);
+        let unbounded_req = RemoteBuildActionRequest {
+            action_id: action_id.to_owned(),
+            input_digest: input_digest.clone(),
+            target_triple: "x86_64-linux".to_owned(),
+            requested_cpu_units: 2,
+            requested_memory_bytes: 1024 * 1024,
+            requested_scratch_bytes: 1024 * 1024,
+            command_args: args.clone(),
+            inputs: vec![input_ref.clone()],
+            requester_addr: node_a.endpoint_addr(),
+            admission_token: unbounded_token,
+        };
+        let err = node_a
+            .remote_build_client()
+            .submit_build_verified(&worker_b.endpoint_addr(), unbounded_req)
+            .await
+            .expect_err("UCAN without resource_requirements must fail closed");
         assert_eq!(err, RemoteBuildMeshError::AdmissionDenied {
             reason: ATTENUATED_GRANT_DENIED.to_owned()
         });

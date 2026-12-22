@@ -37,6 +37,7 @@ use mantle_iroh_mesh::remote_build_mesh::BuildMeshClock;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildActionRequest;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildAdmissionToken;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildBlobRef;
+use mantle_iroh_mesh::remote_build_mesh::RemoteBuildExecFuture;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildExecutionContext;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildExecutor;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildMeshError;
@@ -45,6 +46,12 @@ use mantle_iroh_mesh::remote_build_mesh::SignedBuildCapabilityV1;
 use mantle_iroh_mesh::remote_build_mesh::SignedCapabilityAdmissionVerifier;
 use mantle_iroh_mesh::remote_build_mesh::compute_action_input_digest;
 use mantle_iroh_mesh::remote_build_mesh::fetch_bao_verified_from_peer;
+use mantle_iroh_mesh::rust_cache_mesh::MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION;
+use mantle_iroh_mesh::rust_cache_mesh::RUST_CACHE_MESH_ALPN;
+use mantle_iroh_mesh::rust_cache_mesh::RustCacheMeshCandidate;
+use mantle_iroh_mesh::rust_cache_mesh::RustCacheMeshError;
+use mantle_iroh_mesh::rust_cache_mesh::RustCacheMeshRequest;
+use mantle_iroh_mesh::rust_cache_mesh::RustCacheMeshResponse;
 use mantle_iroh_mesh::store_mesh::STORE_BLOBS_ALPN;
 use mantle_iroh_mesh::store_mesh::StoreMeshConfig;
 use mantle_iroh_mesh::store_mesh::StoreMeshPeerPolicy;
@@ -787,4 +794,229 @@ async fn bao_cas_warmth_prefers_warm_worker_over_higher_cpu_cold_worker() {
     coord.shutdown().await;
     cold_worker.shutdown().await;
     warm_worker.shutdown().await;
+}
+
+/// Executor intentionally returning duplicate output names to test B5 server-side fail-closed
+/// guard.
+struct DuplicateOutputExecutor;
+
+impl RemoteBuildExecutor for DuplicateOutputExecutor {
+    fn execute<'a>(&'a self, _ctx: RemoteBuildExecutionContext) -> RemoteBuildExecFuture<'a> {
+        Box::pin(async move {
+            Ok(vec![
+                ("libdup.rlib".to_owned(), b"first-copy".to_vec()),
+                ("libdup.rlib".to_owned(), b"second-copy".to_vec()),
+            ])
+        })
+    }
+}
+
+#[tokio::test]
+async fn duplicate_output_names_fail_closed_on_live_worker_and_client() {
+    let issuer_key = SigningKey::from_bytes(&[71u8; 32]);
+    let key_a = SecretKey::generate();
+    let key_worker = SecretKey::generate();
+    let policy = StoreMeshPeerPolicy::from_endpoint_ids([key_a.public(), key_worker.public()]).expect("policy");
+
+    let node_a = UnifiedMeshNode::bind_with_secret_key(key_a.clone(), loopback_config(), policy.clone())
+        .await
+        .expect("bind A");
+    let worker = UnifiedMeshNode::bind_with_remote_build(
+        key_worker.clone(),
+        loopback_config(),
+        policy,
+        RemoteBuildWorkerConfig {
+            supported_targets: vec!["x86_64-linux".to_owned()],
+            total_capacity: Capacity {
+                cpu_units: 4,
+                memory_bytes: 1024 * 1024 * 1024,
+                scratch_bytes: 1024 * 1024 * 1024,
+            },
+            admission: Arc::new(
+                SignedCapabilityAdmissionVerifier::new(key_worker.public(), [issuer_key.verifying_key()])
+                    .expect("verifier"),
+            ),
+            executor: Arc::new(DuplicateOutputExecutor),
+            clock: BuildMeshClock::fixed(TEST_NOW_UNIX_S),
+            rpc_timeout: Duration::from_secs(15),
+            max_concurrent_streams: 8,
+        },
+    )
+    .await
+    .expect("bind worker");
+
+    let args = vec!["rustc".to_owned()];
+    let input_digest = compute_action_input_digest("dup-out-action", "x86_64-linux", &args, &[]);
+    let req = RemoteBuildActionRequest {
+        action_id: "dup-out-action".to_owned(),
+        input_digest,
+        target_triple: "x86_64-linux".to_owned(),
+        requested_cpu_units: 1,
+        requested_memory_bytes: 1024,
+        requested_scratch_bytes: 1024,
+        command_args: args,
+        inputs: Vec::new(),
+        requester_addr: node_a.endpoint_addr(),
+        admission_token: make_capability(
+            &issuer_key,
+            node_a.endpoint_id(),
+            worker.endpoint_id(),
+            &["x86_64-linux"],
+            2,
+            TEST_NOW_UNIX_S - 60,
+            TEST_NOW_UNIX_S + 300,
+            91,
+        ),
+    };
+    let err = node_a
+        .remote_build_client()
+        .submit_build_verified(&worker.endpoint_addr(), req)
+        .await
+        .expect_err("duplicate output names must fail closed");
+    assert!(
+        matches!(err, RemoteBuildMeshError::RemoteFailed { ref code, .. } if code == "duplicate-output-name"),
+        "expected duplicate-output-name denial, got {err}"
+    );
+
+    node_a.shutdown().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn rust_cache_publish_object_streams_over_five_mib_binary_without_json_blowup() {
+    let key_hub = SecretKey::generate();
+    let key_pub = SecretKey::generate();
+    let key_sub = SecretKey::generate();
+    let policy =
+        StoreMeshPeerPolicy::from_endpoint_ids([key_hub.public(), key_pub.public(), key_sub.public()]).expect("policy");
+
+    let hub = UnifiedMeshNode::bind_with_secret_key(key_hub, loopback_config(), policy.clone())
+        .await
+        .expect("bind hub");
+    let publisher = UnifiedMeshNode::bind_with_secret_key(key_pub, loopback_config(), policy.clone())
+        .await
+        .expect("bind publisher");
+    let subscriber = UnifiedMeshNode::bind_with_secret_key(key_sub, loopback_config(), policy)
+        .await
+        .expect("bind subscriber");
+
+    // 6 MiB payload: previously would have expanded to ~21 MiB as a JSON number array and failed
+    // with FrameTooLarge (>16 MiB). Raw binary framing streams it cleanly and verifies via Bao CAS.
+    let large_payload: Vec<u8> = (0usize..(6 * 1024 * 1024)).map(|i| ((i.wrapping_mul(31)) ^ 0x5A) as u8).collect();
+    let object_hex = blake3_hash_hex(&large_payload);
+    let object_ref = format!("mantle-shared-rust-object://blake3/{object_hex}");
+
+    publisher
+        .rust_cache_client()
+        .publish_object(&hub.endpoint_addr(), &object_ref, large_payload.clone())
+        .await
+        .expect("6 MiB object publishes via raw binary framing");
+
+    let fetched = subscriber
+        .rust_cache_client()
+        .fetch_object_bao_verified(&hub.endpoint_addr(), &object_ref, 8 * 1024 * 1024)
+        .await
+        .expect("6 MiB object fetches with Bao Merkle verification");
+    assert_eq!(fetched.len(), large_payload.len());
+    assert_eq!(fetched, large_payload);
+
+    subscriber.shutdown().await;
+    publisher.shutdown().await;
+    hub.shutdown().await;
+}
+
+/// Malicious `/onix/rust-cache/1` peer returning unbounded candidate/attestation vectors to test
+/// B3 fail-closed client bounds.
+#[derive(Clone, Debug)]
+struct ExcessiveRustCachePeer;
+
+impl ProtocolHandler for ExcessiveRustCachePeer {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            return Ok(());
+        };
+        let mut len_buf = [0u8; 4];
+        if recv.read_exact(&mut len_buf).await.is_err() {
+            return Ok(());
+        }
+        let req_len = u32::from_be_bytes(len_buf) as usize;
+        let mut req_buf = vec![0u8; req_len];
+        if recv.read_exact(&mut req_buf).await.is_err() {
+            return Ok(());
+        }
+        let Ok(req) = serde_json::from_slice::<RustCacheMeshRequest>(&req_buf) else {
+            return Ok(());
+        };
+        let response = match req {
+            RustCacheMeshRequest::Lookup { action_ref, .. } => {
+                // Return 5 candidates even if caller requested max_candidates = 2.
+                let candidates = (0..5usize)
+                    .map(|idx| RustCacheMeshCandidate {
+                        schema: "mantle-shared-rust-candidate-v1".to_owned(),
+                        action_ref: action_ref.clone(),
+                        envelope_ref: format!("mantle-shared-rust-envelope://blake3/{idx:064x}"),
+                        result_ref: format!("mantle-rust-result://blake3/{idx:064x}"),
+                    })
+                    .collect();
+                RustCacheMeshResponse::Candidates { candidates }
+            }
+            RustCacheMeshRequest::FetchQuorumAttestations { .. } => {
+                // Return MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION + 1 items.
+                let attestations_json = (0..=MAX_RUST_CACHE_ATTESTATIONS_PER_ACTION)
+                    .map(|idx| format!(r#"{{"idx":{idx}}}"#).into_bytes())
+                    .collect();
+                RustCacheMeshResponse::QuorumAttestations { attestations_json }
+            }
+            _ => RustCacheMeshResponse::Denied {
+                reason: "unsupported".to_owned(),
+            },
+        };
+        let payload = serde_json::to_vec(&response).expect("encode malicious response");
+        let len_u32 = u32::try_from(payload.len()).expect("len u32");
+        let _ = send.write_all(&len_u32.to_be_bytes()).await;
+        let _ = send.write_all(&payload).await;
+        let _ = send.finish();
+        let _ = send.stopped().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn rust_cache_client_rejects_excessive_candidates_and_attestations_fail_closed() {
+    let key_malicious = SecretKey::generate();
+    let key_client = SecretKey::generate();
+    let policy = StoreMeshPeerPolicy::from_endpoint_ids([key_malicious.public(), key_client.public()]).expect("policy");
+
+    let malicious_ep = Endpoint::builder(presets::N0)
+        .secret_key(key_malicious)
+        .relay_mode(RelayMode::Disabled)
+        .bind_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind addr")
+        .bind()
+        .await
+        .expect("bind malicious ep");
+    let malicious_router = Router::builder(malicious_ep).accept(RUST_CACHE_MESH_ALPN, ExcessiveRustCachePeer).spawn();
+    let malicious_addr = malicious_router.endpoint().addr();
+
+    let client_node = UnifiedMeshNode::bind_with_secret_key(key_client, loopback_config(), policy)
+        .await
+        .expect("bind client");
+    let client = client_node.rust_cache_client();
+
+    let action_hex = "a".repeat(64);
+    let action_ref = format!("mantle-rust-action://blake3/{action_hex}");
+    let cand_err = client
+        .lookup_candidates(&malicious_addr, &action_ref, 2)
+        .await
+        .expect_err("excessive candidates must fail closed");
+    assert!(matches!(cand_err, RustCacheMeshError::ProtocolError { .. }), "{cand_err}");
+
+    let att_err = client
+        .fetch_quorum_attestations(&malicious_addr, &action_hex)
+        .await
+        .expect_err("excessive attestations must fail closed");
+    assert!(matches!(att_err, RustCacheMeshError::ProtocolError { .. }), "{att_err}");
+
+    client_node.shutdown().await;
+    let _ = malicious_router.shutdown().await;
 }

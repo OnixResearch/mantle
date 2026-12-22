@@ -88,10 +88,14 @@ Admission rules enforced before dispatch:
   unique across the pool. Each endpoint must declare at least one trusted output
   key, and its key names and key materials must each be unique within that
   endpoint.
-- `transport` must be one of `stdio`, `ssh-stdio`, or `p2p`; both `stdio` and
-  Iroh QUIC `p2p` (`/onix/mantle-remote-build/1` + Bao CAS `/onix/store-blobs/1`)
-  are implemented and exercised end to end (`ssh-stdio` remains admitted by
-  configuration only).
+- `transport` must be one of `stdio`, `ssh-stdio`, or `p2p`. `stdio` is wired
+  into `RemotePoolExecutorFactory` (`src/remote_build/pool_factory.rs`) for
+  `mantle build --builder-pool`. `p2p` is admitted in pool configuration and
+  route planning (`src/remote_build/pool_config.rs`) and its live Iroh 1.5.0
+  QUIC transport (`/onix/mantle-remote-build/1` + Bao CAS
+  `/onix/store-blobs/1`) is implemented and exercised end to end via
+  `UnifiedMeshNode` and `src/remote_build/iroh_p2p_transport::dispatch_p2p_routed_build`;
+  `ssh-stdio` remains admitted by configuration only.
 - The session policy must be bounded: `max_concurrency` 1..=1024,
   `job_count_max` 1..=1_000_000, `session_bytes_max` 1..=1 TiB.
 - A session with `max_concurrency > 1` requires at least one endpoint to declare
@@ -243,6 +247,12 @@ rejections.
 
 - `ssh-stdio` is admitted by configuration and route planning but remains
   unproven end to end here.
+- `RemotePoolExecutorFactory` (`src/remote_build/pool_factory.rs`) currently
+  spawns per-endpoint `stdio` transports for `mantle build --builder-pool`;
+  multi-host Iroh QUIC P2P build dispatch currently enters through
+  `src/remote_build/iroh_p2p_transport::dispatch_p2p_routed_build` and
+  `UnifiedMeshNode` (`/onix/mantle-remote-build/1`), not yet through
+  `RemotePoolExecutorFactory`.
 - Multi-node Iroh QUIC P2P tests exercise distinct live `iroh 1.5.0` endpoints
   over loopback; they prove wire protocol, allowlist/UCAN admission, routing,
   Bao Merkle chunk verification, receipt signing, and quorum cache hits, not

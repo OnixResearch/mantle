@@ -946,6 +946,53 @@ fn validate_limits(limits: &WrapperResourceLimits) -> Result<(), RustCacheError>
     Ok(())
 }
 
+/// Maximum number of `addr=` query parameters accepted in an `iroh://` mesh endpoint URI.
+pub const MAX_IROH_MESH_URI_ADDRS: usize = 16;
+
+/// Validate an `iroh://<64-lower-hex>[?addr=<socket-addr>(&addr=<socket-addr>)*]` endpoint URI.
+///
+/// Rejects whitespace, control characters, `@` userinfo, `#` fragments, empty `?`, duplicate `?`,
+/// empty query pairs, unknown query keys, invalid `SocketAddr` values, and more than
+/// [`MAX_IROH_MESH_URI_ADDRS`] addresses.
+#[must_use]
+pub fn is_valid_iroh_mesh_endpoint_uri(endpoint: &str) -> bool {
+    if endpoint.is_empty()
+        || endpoint.len() > 1_024
+        || endpoint.bytes().any(|b| !b.is_ascii_graphic() || b == b'@' || b == b'#')
+    {
+        return false;
+    }
+    let Some(rest) = endpoint.strip_prefix("iroh://") else {
+        return false;
+    };
+    let (host_part, query_part) = match rest.split_once('?') {
+        Some((host, query)) => (host, Some(query)),
+        None => (rest, None),
+    };
+    if host_part.len() != 64 || !host_part.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    if let Some(query) = query_part {
+        if query.is_empty() || query.contains('?') {
+            return false;
+        }
+        let mut count: usize = 0;
+        for pair in query.split('&') {
+            let Some(raw_addr) = pair.strip_prefix("addr=") else {
+                return false;
+            };
+            if raw_addr.is_empty() || raw_addr.parse::<core::net::SocketAddr>().is_err() {
+                return false;
+            }
+            count = count.saturating_add(1);
+            if count > MAX_IROH_MESH_URI_ADDRS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn validate_result_sources(sources: &[WrapperResultSourcePolicy]) -> Result<(), RustCacheError> {
     if sources.len() > MAX_WRAPPER_RESULT_SOURCES || sources != sorted_unique(sources.to_vec()) {
         return Err(RustCacheError::new("rustc-wrapper-result-sources-invalid".to_string()));
@@ -966,13 +1013,7 @@ fn validate_result_sources(sources: &[WrapperResultSourcePolicy]) -> Result<(), 
                 }
             }
             WrapperResultSourceKind::IrohMesh => {
-                let Some(rest) = source.endpoint.strip_prefix("iroh://") else {
-                    return Err(RustCacheError::new("rustc-wrapper-result-source-endpoint-invalid".to_string()));
-                };
-                let host_part = rest.split_once('?').map_or(rest, |(host, _)| host);
-                let is_valid_id =
-                    host_part.len() == 64 && host_part.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-                if !is_valid_id || source.endpoint.contains('@') || source.endpoint.contains('#') {
+                if !is_valid_iroh_mesh_endpoint_uri(&source.endpoint) {
                     return Err(RustCacheError::new("rustc-wrapper-result-source-endpoint-invalid".to_string()));
                 }
             }
@@ -1831,5 +1872,41 @@ mod tests {
             compiler_policy_digest_blake3: DIGEST_A.to_string(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn iroh_mesh_endpoint_uri_validation_fails_closed_on_malformed_queries_and_fragments() {
+        let valid_id = "0123456789abcdef".repeat(4);
+        assert!(is_valid_iroh_mesh_endpoint_uri(&format!("iroh://{valid_id}")));
+        assert!(is_valid_iroh_mesh_endpoint_uri(&format!("iroh://{valid_id}?addr=127.0.0.1:4433")));
+        assert!(is_valid_iroh_mesh_endpoint_uri(&format!("iroh://{valid_id}?addr=[::1]:4433&addr=10.0.0.1:4434")));
+
+        // Reject fragments, empty ?, unknown keys, invalid SocketAddr, whitespace/control chars.
+        let invalid = [
+            format!("iroh://{valid_id}#frag"),
+            format!("iroh://{valid_id}?addr=127.0.0.1:4433#frag"),
+            format!("iroh://{valid_id}?"),
+            format!("iroh://{valid_id}?foo=bar"),
+            format!("iroh://{valid_id}?addr=127.0.0.1:4433&foo=bar"),
+            format!("iroh://{valid_id}?addr=127.0.0.1:4433&"),
+            format!("iroh://{valid_id}?&addr=127.0.0.1:4433"),
+            format!("iroh://{valid_id}?addr=not-an-ip"),
+            format!("iroh://{valid_id}?addr=127.0.0.1"),
+            format!("iroh://{valid_id}?addr=127.0.0.1:4433?addr=127.0.0.1:4434"),
+            format!("iroh://{valid_id}?addr= 127.0.0.1:4433"),
+            format!("iroh://{valid_id}\n"),
+            format!("iroh://user@{valid_id}"),
+            format!("iroh://{}", valid_id.to_uppercase()),
+            format!(
+                "iroh://{valid_id}?{}",
+                (0..=MAX_IROH_MESH_URI_ADDRS)
+                    .map(|idx| format!("addr=127.0.0.1:{}", 5000 + idx))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            ),
+        ];
+        for uri in invalid {
+            assert!(!is_valid_iroh_mesh_endpoint_uri(&uri), "URI must fail closed: {uri}");
+        }
     }
 }
