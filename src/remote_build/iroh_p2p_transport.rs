@@ -8,9 +8,9 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
-use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr as _;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -279,6 +279,9 @@ pub fn parse_p2p_worker_endpoint_uri(uri: &str) -> Result<EndpointAddr, String> 
                 return Err("remote-p2p:endpoint-addr-empty".to_owned());
             }
             let parsed = SocketAddr::from_str(raw_addr).map_err(|_| "remote-p2p:endpoint-addr-invalid".to_owned())?;
+            if parsed.port() == 0 || parsed.ip().is_unspecified() {
+                return Err("remote-p2p:endpoint-addr-unspecified-or-zero-port".to_owned());
+            }
             if !seen_sockets.insert(parsed) {
                 return Err("remote-p2p:endpoint-addr-duplicate".to_owned());
             }
@@ -303,7 +306,7 @@ pub fn validate_p2p_worker_addr(addr: &EndpointAddr, require_direct_addr: bool) 
     if addr.addrs.len() > MAX_P2P_ENDPOINT_ADDRS {
         return Err("remote-p2p:worker-endpoint-addr-limit-exceeded".to_owned());
     }
-    if require_direct_addr && addr.addrs.is_empty() {
+    if require_direct_addr && !addr.addrs.iter().any(|candidate| matches!(candidate, TransportAddr::Ip(_))) {
         return Err("remote-p2p:worker-endpoint-direct-addr-required".to_owned());
     }
     debug_assert_eq!(id_str.len(), CANONICAL_HEX_32_LEN);
@@ -441,6 +444,7 @@ pub fn read_p2p_admission_token_from_owned_fd(fd: i32) -> Result<RemoteBuildAdmi
     #[cfg(unix)]
     {
         use std::io::IsTerminal as _;
+        use std::io::Read as _;
         let file =
             std::fs::File::open(Path::new(&fd_path)).map_err(|_| "remote-p2p:admission-fd-unreadable".to_owned())?;
         if file.is_terminal() {
@@ -955,7 +959,7 @@ impl P2pPoolGoalExecutor {
             .await
             .map_err(|err| p2p_pool_io_error(&err))?;
 
-        let imported = self.ingest_verified_p2p_outputs(&expected_outputs, &outcome).await?;
+        let imported = self.ingest_verified_p2p_outputs(&derivation, &expected_outputs, &outcome).await?;
         let outputs = super::pool_goal_executor::match_pool_outputs(
             &goal.request.outputs,
             &imported,
@@ -1051,11 +1055,11 @@ impl P2pPoolGoalExecutor {
         }
 
         for (index, input_ref) in input_refs.iter().enumerate() {
-            let relative = input_ref
-                .strip_prefix(&self.dispatch.config.store_prefix)
-                .ok_or_else(|| p2p_pool_io_error("p2p-input-ref-prefix-mismatch"))?
-                .trim_start_matches('/');
-            let host_path = Path::new(self.dispatch.transfer.output_dir_str()).join(relative);
+            let host_path = resolve_p2p_input_host_path(
+                self.dispatch.transfer.output_dir_str(),
+                &self.dispatch.config.store_prefix,
+                input_ref,
+            )?;
             if !host_path.exists() {
                 return Err(p2p_pool_io_error(&format!("p2p-input-missing:{input_ref}")));
             }
@@ -1065,19 +1069,21 @@ impl P2pPoolGoalExecutor {
                 .ingest_host_path(&host_path)
                 .await
                 .map_err(|err| p2p_pool_io_error(&format!("p2p-input-ingest:{err}")))?;
-            let mut nar_bytes = Vec::new();
+            let remaining_budget = max_payload.saturating_sub(total_bytes);
+            let mut bounded_writer = BoundedNarVecWriter::new(remaining_budget);
             self.dispatch
                 .transfer
-                .render_nar(&node, &mut nar_bytes)
+                .render_nar(&node, &mut bounded_writer)
                 .await
                 .map_err(|err| p2p_pool_io_error(&format!("p2p-input-nar-render:{err}")))?;
-            push_bounded(&mut blobs, &mut total_bytes, format!("input-{index:04}.nar"), nar_bytes)?;
+            push_bounded(&mut blobs, &mut total_bytes, format!("input-{index:04}.nar"), bounded_writer.into_inner())?;
         }
         Ok(blobs)
     }
 
     async fn ingest_verified_p2p_outputs(
         &self,
+        derivation: &nix_compat::derivation::Derivation,
         expected_outputs: &[super::RemoteExpectedOutput],
         outcome: &VerifiedRemoteBuildOutcome,
     ) -> io::Result<Vec<(String, snix_castore::Node)>> {
@@ -1085,6 +1091,7 @@ impl P2pPoolGoalExecutor {
             return Err(p2p_pool_io_error("p2p-output-count-mismatch"));
         }
         let max_payload = self.dispatch.config.max_payload_bytes;
+        let mut total_output_bytes: usize = 0;
         let mut imported = Vec::with_capacity(expected_outputs.len());
         let mut matched_indices = BTreeSet::new();
         for expected in expected_outputs {
@@ -1098,18 +1105,47 @@ impl P2pPoolGoalExecutor {
             if raw_bytes.len() > max_payload {
                 return Err(p2p_pool_io_error(&format!("p2p-output-oversized:{}", expected.name)));
             }
+            let next_total = total_output_bytes
+                .checked_add(raw_bytes.len())
+                .ok_or_else(|| p2p_pool_io_error("p2p-output-total-bytes-overflow"))?;
+            if next_total > max_payload {
+                return Err(p2p_pool_io_error("p2p-output-total-bytes-limit-exceeded"));
+            }
+            total_output_bytes = next_total;
+
+            let expected_ca_hash = derivation.outputs.get(&expected.name).and_then(|output| output.ca_hash.clone());
             let nar_bytes = if raw_bytes.starts_with(NAR_HEADER_PREFIX) {
                 raw_bytes.clone()
             } else {
                 wrap_regular_file_as_nar(raw_bytes)?
             };
+            let expected_nar_len =
+                u64::try_from(nar_bytes.len()).map_err(|_| p2p_pool_io_error("p2p-output-nar-size-overflow"))?;
             let mut cursor = io::Cursor::new(nar_bytes.as_slice());
-            let (node, _nar_sha256, _nar_size) = self
+            let (node, nar_sha256, nar_size) = self
                 .dispatch
                 .transfer
-                .ingest_nar(&mut cursor, &None)
+                .ingest_nar(&mut cursor, &expected_ca_hash)
                 .await
                 .map_err(|err| p2p_pool_io_error(&format!("p2p-output-nar-ingest:{err}")))?;
+            if nar_size != expected_nar_len {
+                return Err(p2p_pool_io_error(&format!("p2p-output-nar-size-mismatch:{}", expected.name)));
+            }
+            // Re-verify canonical NAR byte count and SHA-256 without extra allocation so trailing
+            // unparsed bytes buffered by `BufReader` after NAR EOF cannot pass unnoticed.
+            let mut canonical_verifier = CanonicalNarVerifyWriter::new(expected_nar_len);
+            self.dispatch
+                .transfer
+                .render_nar(&node, &mut canonical_verifier)
+                .await
+                .map_err(|err| p2p_pool_io_error(&format!("p2p-output-nar-verify:{err}")))?;
+            let (canonical_len, canonical_sha256) = canonical_verifier.finish();
+            if canonical_len != expected_nar_len {
+                return Err(p2p_pool_io_error(&format!("p2p-output-nar-trailing-bytes:{}", expected.name)));
+            }
+            if canonical_sha256 != nar_sha256 {
+                return Err(p2p_pool_io_error(&format!("p2p-output-nar-digest-mismatch:{}", expected.name)));
+            }
             let logical_path = match expected.logical_path.as_ref() {
                 Some(path) => {
                     self.dispatch
@@ -1188,6 +1224,116 @@ fn wrap_regular_file_as_nar(contents: &[u8]) -> io::Result<Vec<u8>> {
 
 fn p2p_pool_io_error(code: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("remote-pool:{code}"))
+}
+
+/// Parse an input store reference fail-closed via `StorePath` so prefix confusion
+/// (`/mantle/store-evil/...`) and path traversal (`../../etc/passwd`) cannot escape `output_dir`.
+fn resolve_p2p_input_host_path(output_dir: &str, store_prefix: &str, input_ref: &str) -> io::Result<PathBuf> {
+    let store_path =
+        nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(input_ref.as_bytes(), store_prefix)
+            .map_err(|_| p2p_pool_io_error("p2p-input-ref-invalid"))?;
+    Ok(Path::new(output_dir).join(store_path.to_string()))
+}
+
+/// Bounded in-memory `AsyncWrite` sink that fails closed during NAR rendering before allocating
+/// past `limit` bytes.
+struct BoundedNarVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedNarVecWriter {
+    fn new(limit: usize) -> Self {
+        Self { buf: Vec::new(), limit }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedNarVecWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        chunk: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let next_len = self.buf.len().checked_add(chunk.len());
+        if next_len.is_none_or(|len| len > self.limit) {
+            return std::task::Poll::Ready(Err(p2p_pool_io_error("p2p-input-nar-size-limit-exceeded")));
+        }
+        self.buf.extend_from_slice(chunk);
+        std::task::Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Allocation-free `AsyncWrite` verifier that counts canonical NAR bytes and hashes SHA-256
+/// within a strict ceiling to reject trailing unparsed bytes after NAR EOF.
+struct CanonicalNarVerifyWriter {
+    hasher: sha2::Sha256,
+    written: u64,
+    limit: u64,
+}
+
+impl CanonicalNarVerifyWriter {
+    fn new(limit: u64) -> Self {
+        use sha2::Digest as _;
+        Self {
+            hasher: sha2::Sha256::new(),
+            written: 0,
+            limit,
+        }
+    }
+
+    fn finish(self) -> (u64, [u8; 32]) {
+        use sha2::Digest as _;
+        let digest = self.hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        (self.written, out)
+    }
+}
+
+impl tokio::io::AsyncWrite for CanonicalNarVerifyWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        chunk: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use sha2::Digest as _;
+        let Ok(chunk_len) = u64::try_from(chunk.len()) else {
+            return std::task::Poll::Ready(Err(p2p_pool_io_error("p2p-output-nar-size-overflow")));
+        };
+        let next = self.written.checked_add(chunk_len);
+        if next.is_none_or(|total| total > self.limit) {
+            return std::task::Poll::Ready(Err(p2p_pool_io_error("p2p-output-nar-size-mismatch")));
+        }
+        self.written = next.unwrap_or(self.limit);
+        self.hasher.update(chunk);
+        std::task::Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1684,5 +1830,57 @@ mod tests {
         node_c.shutdown().await;
         node_a.shutdown().await;
         worker_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn b1_input_path_traversal_prefix_confusion_bounded_nar_and_uri_hygiene_fail_closed() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // B1: Prefix confusion and path traversal fail closed via StorePath validation.
+        let valid = resolve_p2p_input_host_path(
+            "/tmp/store-out",
+            "/mantle/store",
+            "/mantle/store/00000000000000000000000000000000-src",
+        )
+        .expect("valid store path resolves");
+        assert_eq!(valid, PathBuf::from("/tmp/store-out/00000000000000000000000000000000-src"));
+
+        for bad_ref in [
+            "/mantle/store-evil/00000000000000000000000000000000-src",
+            "/mantle/store/../../etc/passwd",
+            "/mantle/store/../secret",
+            "/mantle/store/00000000000000000000000000000000-src/nested",
+            "/other/store/00000000000000000000000000000000-src",
+            "00000000000000000000000000000000-src",
+        ] {
+            let err = resolve_p2p_input_host_path("/tmp/store-out", "/mantle/store", bad_ref)
+                .expect_err("traversal or prefix-confused input ref must fail closed");
+            assert!(err.to_string().contains("p2p-input-ref-invalid"), "ref={bad_ref} err={err}");
+        }
+
+        // B1: BoundedNarVecWriter fails closed as soon as NAR render exceeds remaining budget.
+        let mut bounded = BoundedNarVecWriter::new(64);
+        bounded.write_all(&[0xAA; 32]).await.expect("within limit");
+        let overflow = bounded.write_all(&[0xBB; 33]).await.expect_err("exceeding limit must fail closed");
+        assert!(overflow.to_string().contains("p2p-input-nar-size-limit-exceeded"), "got {overflow}");
+        assert_eq!(bounded.into_inner().len(), 32);
+
+        // M1 & M2: Reject unspecified IP, zero port, and relay-only EndpointAddr when direct IP required.
+        let key = SecretKey::generate();
+        let id = key.public();
+        for bad_uri in [
+            format!("iroh://{id}?addr=0.0.0.0:4433"),
+            format!("iroh://{id}?addr=[::]:4433"),
+            format!("iroh://{id}?addr=127.0.0.1:0"),
+        ] {
+            let err = parse_p2p_worker_endpoint_uri(&bad_uri).expect_err("unspecified/zero-port must fail closed");
+            assert!(err.contains("endpoint-addr-unspecified-or-zero-port"), "uri={bad_uri} err={err}");
+        }
+        let relay_only = EndpointAddr::from_parts(id, [TransportAddr::Relay(
+            "https://relay.example.com".parse().expect("relay url"),
+        )]);
+        let direct_err = validate_p2p_worker_addr(&relay_only, true)
+            .expect_err("relay-only EndpointAddr must fail closed when direct IP is required");
+        assert!(direct_err.contains("worker-endpoint-direct-addr-required"), "got {direct_err}");
     }
 }

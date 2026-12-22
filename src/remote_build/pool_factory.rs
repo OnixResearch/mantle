@@ -2015,5 +2015,233 @@ let remote = import "{}" in
             .expect("plan_pool_factory admits p2p endpoint with JSON admission token");
             assert_eq!(factory.admitted.endpoint_names(), &["p2p-worker".to_string()]);
         }
+
+        struct TrailingBytesNarExecutor {
+            payload: Vec<u8>,
+            trailing: Vec<u8>,
+        }
+
+        impl RemoteBuildExecutor for TrailingBytesNarExecutor {
+            fn execute<'a>(
+                &'a self,
+                _ctx: RemoteBuildExecutionContext,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Vec<u8>)>, String>> + Send + 'a>> {
+                let payload = self.payload.clone();
+                let trailing = self.trailing.clone();
+                Box::pin(async move {
+                    let mut nar_buf = Vec::new();
+                    let nar = nix_compat::nar::writer::open(&mut nar_buf).map_err(|err| err.to_string())?;
+                    nar.file(false, payload.len() as u64, &mut std::io::Cursor::new(&payload))
+                        .map_err(|err| err.to_string())?;
+                    nar_buf.extend_from_slice(&trailing);
+                    Ok(vec![("out.nar".to_owned(), nar_buf)])
+                })
+            }
+        }
+
+        fn fod_goal(out_basename: &str, expected_nar_sha256_hex: &str) -> PreparedPoolGoal {
+            let drv_out_path = format!("/nix/store/{out_basename}");
+            let drv_json = serde_json::json!({
+                "args": ["-c", "echo fod"],
+                "builder": "/bin/sh",
+                "env": { "out": drv_out_path },
+                "inputDrvs": {},
+                "inputSrcs": [],
+                "outputs": {
+                    "out": {
+                        "path": drv_out_path,
+                        "hashAlgo": "r:sha256",
+                        "hash": expected_nar_sha256_hex,
+                    }
+                },
+                "system": "x86_64-linux",
+            })
+            .to_string();
+            let mut request = snix_build::buildservice::BuildRequest::default();
+            request.command_args = vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo fod".to_owned()];
+            request.outputs = vec![PathBuf::from(out_basename)];
+            PreparedPoolGoal::new(PreparedPoolGoalFacts {
+                request,
+                action_ref: format!("action:fod-{out_basename}"),
+                drv_path: format!("/mantle/store/00000000000000000000000000000000-fod-{out_basename}.drv"),
+                derivation_json: drv_json,
+                closure: Vec::new(),
+                system: "x86_64-linux".to_owned(),
+                required_features: Vec::new(),
+                required_sandbox_mode: "practical".to_owned(),
+                required_network_mode: "none".to_owned(),
+                semantic_accelerator_classes: Vec::new(),
+                requested: Capacity {
+                    cpu_units: 1,
+                    memory_bytes: 1024 * 1024,
+                    scratch_bytes: 1024 * 1024,
+                },
+                resource_requirements: Some(RemoteResourceRequirements {
+                    quantities: RemoteResourceVector {
+                        cpu_units: 1,
+                        memory_bytes: 1024 * 1024,
+                        scratch_bytes: 1024 * 1024,
+                        accelerators: Vec::new(),
+                        named_tokens: Vec::new(),
+                    },
+                    semantic_accelerator_classes: Vec::new(),
+                }),
+            })
+            .expect("fod prepared goal")
+        }
+
+        #[tokio::test]
+        async fn p2p_pool_factory_rejects_wrong_ca_hash_and_trailing_nar_bytes() {
+            use sha2::Digest as _;
+
+            let root = tempfile::tempdir().expect("tempdir");
+            let now_s = crate::unix_time_now_s().expect("unix time");
+            let issuer = SigningKey::from_bytes(&[83u8; 32]);
+            let client_key = SecretKey::generate();
+            let good_worker_key = SecretKey::generate();
+            let trailing_small_key = SecretKey::generate();
+            let trailing_large_key = SecretKey::generate();
+            let policy = StoreMeshPeerPolicy::from_endpoint_ids([
+                client_key.public(),
+                good_worker_key.public(),
+                trailing_small_key.public(),
+                trailing_large_key.public(),
+            ])
+            .expect("peer policy");
+
+            let clean_payload = b"fod-verified-content-12345".to_vec();
+            let mut expected_nar = Vec::new();
+            nix_compat::nar::writer::open(&mut expected_nar)
+                .expect("open nar")
+                .file(false, clean_payload.len() as u64, &mut std::io::Cursor::new(&clean_payload))
+                .expect("write nar");
+            let expected_sha256_hex = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&expected_nar));
+            let wrong_sha256_hex = "0".repeat(64);
+
+            let bind_worker = |key: SecretKey, trailing: Vec<u8>| {
+                let policy = policy.clone();
+                let payload = clean_payload.clone();
+                let verifying = issuer.verifying_key();
+                async move {
+                    let id = key.public();
+                    UnifiedMeshNode::bind_with_remote_build(
+                        key,
+                        loopback_mesh_config(),
+                        policy,
+                        RemoteBuildWorkerConfig {
+                            supported_targets: vec!["x86_64-linux".to_owned()],
+                            total_capacity: Capacity {
+                                cpu_units: 8,
+                                memory_bytes: 16 * 1024 * 1024 * 1024,
+                                scratch_bytes: 32 * 1024 * 1024 * 1024,
+                            },
+                            admission: Arc::new(
+                                SignedCapabilityAdmissionVerifier::new(id, [verifying]).expect("verifier"),
+                            ),
+                            executor: Arc::new(TrailingBytesNarExecutor { payload, trailing }),
+                            clock: BuildMeshClock::fixed(now_s),
+                            rpc_timeout: Duration::from_secs(20),
+                            max_concurrent_streams: 16,
+                        },
+                    )
+                    .await
+                    .expect("bind worker")
+                }
+            };
+
+            let good_worker = bind_worker(good_worker_key, Vec::new()).await;
+            let trailing_small_worker = bind_worker(trailing_small_key, vec![0xDE; 16]).await;
+            let trailing_large_worker = bind_worker(trailing_large_key, vec![0xAD; 16 * 1024]).await;
+            let client_node = Arc::new(
+                UnifiedMeshNode::bind_with_secret_key(client_key, loopback_mesh_config(), policy)
+                    .await
+                    .expect("bind client"),
+            );
+            let store = open_test_store(root.path()).await;
+
+            let make_dispatch = |worker_addr: EndpointAddr| {
+                let factory = RemotePoolExecutorFactory::new(
+                    admitted_p2p_pool(&[("worker-x86", "x86_64-linux")]),
+                    vec![make_p2p_plan(
+                        "worker-x86",
+                        "x86_64-linux",
+                        worker_addr,
+                        &root.path().join("coord"),
+                        now_s,
+                        Arc::new(DynamicSignedCapProvider {
+                            issuer: issuer.clone(),
+                            allowed_targets: vec!["x86_64-linux".to_owned()],
+                            now_s,
+                            next_nonce: AtomicU64::new(0),
+                        }),
+                        P2pPoolMeshBinding::ExistingNode(Arc::clone(&client_node)),
+                    )],
+                    Vec::new(),
+                )
+                .expect("factory");
+                factory.create(&store).expect("dispatch")
+            };
+
+            // 1. B2: Declared CAHash mismatch fails closed and does NOT export output to store.
+            let good_dispatch = make_dispatch(good_worker.endpoint_addr());
+            let bad_fod_name = "22222222222222222222222222222222-bad-fod";
+            let ca_err = good_dispatch
+                .dispatch(fod_goal(bad_fod_name, &wrong_sha256_hex))
+                .await
+                .expect_err("wrong declared CAHash must fail closed");
+            assert!(ca_err.to_string().contains("p2p-output-nar-ingest"), "got {ca_err}");
+            assert!(!root.path().join("store-out").join(bad_fod_name).exists());
+
+            // 2. B2 positive: Matching declared CAHash succeeds and exports verified output.
+            let ok_fod_name = "33333333333333333333333333333333-ok-fod";
+            good_dispatch
+                .dispatch(fod_goal(ok_fod_name, &expected_sha256_hex))
+                .await
+                .expect("matching declared CAHash succeeds");
+            assert_eq!(
+                std::fs::read(root.path().join("store-out").join(ok_fod_name)).expect("read ok fod"),
+                clean_payload
+            );
+
+            // 3. B2: Trailing 16 bytes after NAR EOF (inside BufReader window) fails closed!
+            let small_trail_dispatch = make_dispatch(trailing_small_worker.endpoint_addr());
+            let small_trail_name = "44444444444444444444444444444444-trail-16";
+            let (small_goal, _) = p2p_goal("x86_64-linux", small_trail_name);
+            let small_err = small_trail_dispatch
+                .dispatch(small_goal)
+                .await
+                .expect_err("16 trailing bytes after NAR EOF must fail closed");
+            assert!(
+                small_err.to_string().contains("p2p-output-nar-trailing-bytes")
+                    || small_err.to_string().contains("p2p-output-nar-size-mismatch"),
+                "got {small_err}"
+            );
+            assert!(!root.path().join("store-out").join(small_trail_name).exists());
+
+            // 4. B2: Trailing 16 KiB after NAR EOF (beyond BufReader window) fails closed!
+            let large_trail_dispatch = make_dispatch(trailing_large_worker.endpoint_addr());
+            let large_trail_name = "55555555555555555555555555555555-trail-16k";
+            let (large_goal, _) = p2p_goal("x86_64-linux", large_trail_name);
+            let large_err = large_trail_dispatch
+                .dispatch(large_goal)
+                .await
+                .expect_err("16 KiB trailing bytes after NAR EOF must fail closed");
+            assert!(
+                large_err.to_string().contains("p2p-output-nar-size-mismatch")
+                    || large_err.to_string().contains("p2p-output-nar-trailing-bytes"),
+                "got {large_err}"
+            );
+            assert!(!root.path().join("store-out").join(large_trail_name).exists());
+
+            drop(good_dispatch);
+            drop(small_trail_dispatch);
+            drop(large_trail_dispatch);
+            if let Ok(node) = Arc::try_unwrap(client_node) {
+                node.shutdown().await;
+            }
+            trailing_large_worker.shutdown().await;
+            trailing_small_worker.shutdown().await;
+            good_worker.shutdown().await;
+        }
     }
 }
