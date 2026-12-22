@@ -6,6 +6,7 @@
 //! or access castore. Shell code supplies normalized and verified facts.
 extern crate alloc;
 pub mod bao_stream;
+pub mod build_script_pe;
 pub mod canonical_ar;
 pub mod canonical_archive;
 pub mod canonical_elf;

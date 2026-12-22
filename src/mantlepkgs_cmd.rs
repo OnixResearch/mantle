@@ -918,6 +918,48 @@ pub(crate) enum MantlepkgsAction {
         #[arg(long = "denial-receipt-out")]
         denial_receipt_out: PathBuf,
     },
+
+    /// Partially evaluate and minify a verified Mantlepkgs cohort generation (Autoconf CSE, verbatim collapse, tool substitution)
+    Minify {
+        #[arg(long)]
+        generation: PathBuf,
+
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        #[arg(long = "emit-config-site")]
+        emit_config_site: Option<PathBuf>,
+    },
+
+    /// Execute original vs minified builds, prove bit-identical BLAKE3 output equivalence, and emit a witness receipt
+    MinifyProve {
+        #[arg(long)]
+        package: String,
+
+        #[arg(long)]
+        strategy: String,
+
+        #[arg(long = "original-cmd")]
+        original_cmd: String,
+
+        #[arg(long = "minified-cmd")]
+        minified_cmd: String,
+
+        #[arg(long = "original-out")]
+        original_out: PathBuf,
+
+        #[arg(long = "minified-out")]
+        minified_out: PathBuf,
+
+        #[arg(long = "platform-digest")]
+        platform_digest: String,
+
+        #[arg(long = "configure-input")]
+        configure_inputs: Vec<PathBuf>,
+
+        #[arg(long = "witness-out")]
+        witness_out: Option<PathBuf>,
+    },
 }
 
 pub(crate) struct MantlepkgsContext<'a> {
@@ -1164,6 +1206,45 @@ pub(crate) fn cmd_mantlepkgs(action: MantlepkgsAction, context: MantlepkgsContex
             denial_receipt_output: &denial_receipt_out,
             is_json: context.json,
         }),
+        MantlepkgsAction::Minify {
+            generation,
+            out,
+            emit_config_site,
+        } => crate::mantlepkgs_minify_cmd::run_minify_cohort(
+            crate::mantlepkgs_minify_cmd::MinifyCohortRequest {
+                generation: &generation,
+                out: out.as_deref(),
+                emit_config_site: emit_config_site.as_deref(),
+                is_json: context.json,
+            },
+        ),
+        MantlepkgsAction::MinifyProve {
+            package,
+            strategy,
+            original_cmd,
+            minified_cmd,
+            original_out,
+            minified_out,
+            platform_digest,
+            configure_inputs,
+            witness_out,
+        } => {
+            let _ = crate::mantlepkgs_minify_cmd::run_minify_prove(
+                crate::mantlepkgs_minify_cmd::MinifyProveRequest {
+                    package_name: &package,
+                    strategy_kind: &strategy,
+                    original_cmd: &original_cmd,
+                    minified_cmd: &minified_cmd,
+                    original_out: &original_out,
+                    minified_out: &minified_out,
+                    platform_digest_blake3: &platform_digest,
+                    configure_inputs: &configure_inputs,
+                    witness_out: witness_out.as_deref(),
+                    is_json: context.json,
+                },
+            )?;
+            Ok(())
+        }
     }
 }
 

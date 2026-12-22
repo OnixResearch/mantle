@@ -439,6 +439,109 @@ pub(crate) enum RustCacheAction {
         #[arg(long = "peer")]
         peers: Vec<String>,
     },
+
+    /// Partially evaluate Rust `build.rs` scripts (`capture` / `replay` / `verify`) with BLAKE3 equivalence witnesses.
+    BuildScriptPe {
+        #[command(subcommand)]
+        action: BuildScriptPeAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum BuildScriptPeAction {
+    /// Execute one compiled `build.rs`, freeze its directives + CAS-backed `OUT_DIR`, and seal the entry.
+    Capture {
+        #[arg(long = "crate-name")]
+        crate_name: String,
+
+        #[arg(long = "crate-version", default_value = "0.1.0")]
+        crate_version: String,
+
+        #[arg(long = "manifest-dir")]
+        manifest_dir: PathBuf,
+
+        #[arg(long = "build-script-bin")]
+        build_script_bin: PathBuf,
+
+        #[arg(long, default_value = "x86_64-unknown-linux-gnu")]
+        target: String,
+
+        #[arg(long, default_value = "x86_64-unknown-linux-gnu")]
+        host: String,
+
+        #[arg(long, default_value = "dev")]
+        profile: String,
+
+        #[arg(long = "opt-level", default_value = "0")]
+        opt_level: String,
+
+        #[arg(long = "feature")]
+        features: Vec<String>,
+
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+
+        #[arg(long = "cas-dir")]
+        cas_dir: PathBuf,
+
+        #[arg(long = "entry-out")]
+        entry_out: PathBuf,
+    },
+
+    /// Replay a frozen `build.rs` entry into `OUT_DIR` with fail-closed platform/file/env drift verification.
+    Replay {
+        #[arg(long)]
+        entry: PathBuf,
+
+        #[arg(long = "manifest-dir")]
+        manifest_dir: PathBuf,
+
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+
+        #[arg(long = "cas-dir")]
+        cas_dir: PathBuf,
+
+        /// Emit exact captured `cargo:` directives to stdout instead of a summary.
+        #[arg(long = "emit-stdout")]
+        emit_stdout: bool,
+    },
+
+    /// Run live `build.rs` capture + frozen replay and emit a bit-identical BLAKE3 equivalence witness.
+    Verify {
+        #[arg(long = "crate-name")]
+        crate_name: String,
+
+        #[arg(long = "crate-version", default_value = "0.1.0")]
+        crate_version: String,
+
+        #[arg(long = "manifest-dir")]
+        manifest_dir: PathBuf,
+
+        #[arg(long = "build-script-bin")]
+        build_script_bin: PathBuf,
+
+        #[arg(long, default_value = "x86_64-unknown-linux-gnu")]
+        target: String,
+
+        #[arg(long, default_value = "x86_64-unknown-linux-gnu")]
+        host: String,
+
+        #[arg(long, default_value = "dev")]
+        profile: String,
+
+        #[arg(long = "opt-level", default_value = "0")]
+        opt_level: String,
+
+        #[arg(long = "feature")]
+        features: Vec<String>,
+
+        #[arg(long = "cas-dir")]
+        cas_dir: PathBuf,
+
+        #[arg(long = "witness-out")]
+        witness_out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -8702,6 +8805,85 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             }
             Ok(())
         }
+        RustCacheAction::BuildScriptPe { action } => match action {
+            BuildScriptPeAction::Capture {
+                crate_name,
+                crate_version,
+                manifest_dir,
+                build_script_bin,
+                target,
+                host,
+                profile,
+                opt_level,
+                features,
+                out_dir,
+                cas_dir,
+                entry_out,
+            } => crate::rust_cache_build_script_pe_cmd::run_build_script_capture(
+                crate::rust_cache_build_script_pe_cmd::BuildScriptCaptureRequest {
+                    crate_name,
+                    crate_version,
+                    manifest_dir,
+                    build_script_bin,
+                    target_triple: target,
+                    host_triple: host,
+                    profile,
+                    opt_level,
+                    features,
+                    out_dir,
+                    cas_dir,
+                    entry_out,
+                    is_json: ctx.json,
+                },
+            ),
+            BuildScriptPeAction::Replay {
+                entry,
+                manifest_dir,
+                out_dir,
+                cas_dir,
+                emit_stdout,
+            } => crate::rust_cache_build_script_pe_cmd::run_build_script_replay(
+                crate::rust_cache_build_script_pe_cmd::BuildScriptReplayRequest {
+                    entry_path: entry,
+                    manifest_dir,
+                    out_dir,
+                    cas_dir,
+                    emit_stdout: *emit_stdout,
+                    is_json: ctx.json,
+                },
+            ),
+            BuildScriptPeAction::Verify {
+                crate_name,
+                crate_version,
+                manifest_dir,
+                build_script_bin,
+                target,
+                host,
+                profile,
+                opt_level,
+                features,
+                cas_dir,
+                witness_out,
+            } => {
+                let _ = crate::rust_cache_build_script_pe_cmd::run_build_script_verify(
+                    crate::rust_cache_build_script_pe_cmd::BuildScriptVerifyRequest {
+                        crate_name,
+                        crate_version,
+                        manifest_dir,
+                        build_script_bin,
+                        target_triple: target,
+                        host_triple: host,
+                        profile,
+                        opt_level,
+                        features,
+                        cas_dir,
+                        witness_out: witness_out.as_deref(),
+                        is_json: ctx.json,
+                    },
+                )?;
+                Ok(())
+            }
+        },
     }
 }
 

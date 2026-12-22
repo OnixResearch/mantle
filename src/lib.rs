@@ -551,6 +551,7 @@ mod mantlepkgs_adapter;
     tigerstyle::unbounded_loop
 )]
 mod mantlepkgs_cmd;
+mod mantlepkgs_minify_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(
@@ -911,6 +912,7 @@ mod remote_transfer;
 #[allow(tigerstyle::assertion_density)]
 mod run_binary_selection;
 mod rust_bootstrap_patch_plan;
+mod rust_cache_build_script_pe_cmd;
 mod rust_cache_cas_cmd;
 pub mod rust_cache_fleet;
 // Rust-plan compatibility receipts expose wide Cargo-shaped adapters and preserve detailed typed
