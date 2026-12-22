@@ -144,7 +144,7 @@ pub fn concrete_pool_goal_request(
 /// The derivation closure travels in the payload, so a dependency contributes
 /// its built outputs (which the client imported) rather than its `.drv` path,
 /// which is not a stored object in either store.
-fn pool_goal_input_refs(
+pub(crate) fn pool_goal_input_refs(
     goal: &PreparedPoolGoal,
     derivation: &nix_compat::derivation::Derivation,
     store_prefix: &str,
@@ -217,7 +217,7 @@ fn tamper_pool_output_nar_for_test(action: &crate::remote_build::RemoteOutputImp
 /// request carries placeholders while the worker reports realized paths. Those
 /// match by result order; input-addressed outputs match by declared logical
 /// path. A count difference or an unmatched requested output fails closed.
-fn match_pool_outputs(
+pub(crate) fn match_pool_outputs(
     requested: &[PathBuf],
     imported: &[(String, snix_castore::Node)],
     derivation: &nix_compat::derivation::Derivation,

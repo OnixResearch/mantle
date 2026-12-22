@@ -32,6 +32,7 @@ pub use iroh::EndpointAddr;
 pub use iroh::EndpointId;
 use iroh::RelayMode;
 pub use iroh::SecretKey;
+pub use iroh::TransportAddr;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;

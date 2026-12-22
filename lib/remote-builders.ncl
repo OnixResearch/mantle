@@ -360,6 +360,10 @@ let RemoteEndpointDefaults = {
     | doc "Bounded static transport arguments; credentials and shell syntax are forbidden"
     | Array String
     | default = [],
+  p2p_endpoint_uri
+    | doc "Iroh 1.5.0 QUIC worker endpoint URI (iroh://<64-hex>[?addr=<ip:port>]) for p2p transport"
+    | String
+    | optional,
   trusted_output_keys
     | doc "Separate full output-verification keys for this endpoint; names alone are not authority"
     | Array TrustRoot
@@ -379,6 +383,7 @@ let RemoteEndpoint = std.contract.Sequence [
     "transport_program",
     "transport_program_digest_blake3",
     "transport_args",
+    "p2p_endpoint_uri",
   ] RemoteEndpointRequired,
 ] in
 

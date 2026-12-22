@@ -88,14 +88,25 @@ Admission rules enforced before dispatch:
   unique across the pool. Each endpoint must declare at least one trusted output
   key, and its key names and key materials must each be unique within that
   endpoint.
-- `transport` must be one of `stdio`, `ssh-stdio`, or `p2p`. `stdio` is wired
-  into `RemotePoolExecutorFactory` (`src/remote_build/pool_factory.rs`) for
-  `mantle build --builder-pool`. `p2p` is admitted in pool configuration and
-  route planning (`src/remote_build/pool_config.rs`) and its live Iroh 1.5.0
-  QUIC transport (`/onix/mantle-remote-build/1` + Bao CAS
-  `/onix/store-blobs/1`) is implemented and exercised end to end via
-  `UnifiedMeshNode` and `src/remote_build/iroh_p2p_transport::dispatch_p2p_routed_build`;
-  `ssh-stdio` remains admitted by configuration only.
+- `transport` must be one of `stdio`, `ssh-stdio`, or `p2p`. Both `stdio` and
+  `p2p` are wired directly into `RemotePoolExecutorFactory`
+  (`src/remote_build/pool_factory.rs`) for `mantle build --builder-pool`.
+  - `stdio` spawns the declared `transport_program` and reads a
+    `ticket_id:secret` credential from the caller-owned `--builder-ticket-fd`.
+  - `p2p` dispatches natively in-process over live Iroh 1.5.0 QUIC
+    (`/onix/mantle-remote-build/1` + Bao CAS `/onix/store-blobs/1`) via
+    `P2pPoolGoalExecutor` (`UnifiedMeshNode` + `RemoteBuildMeshClient` +
+    `dispatch_p2p_routed_build`) with zero external subprocesses and zero SSH
+    `nix copy`. A `p2p` endpoint declares
+    `p2p_endpoint_uri = "iroh://<64-hex-endpoint-id>[?addr=<ip:port>...]"`,
+    does not require `transport_program`, and enforces fail-closed validation of
+    the worker URI/addresses, target triple, bounded RPC timeout (`1..=300s`),
+    bounded frame/payload limits, and a JSON `RemoteBuildAdmissionToken`
+    (`AttenuatedUcan` or `SignedCapabilityV1`) supplied via `--builder-ticket-fd`
+    or a programmatic `P2pAdmissionTokenProvider` (never falling back to
+    unauthenticated execution).
+  - `ssh-stdio` remains admitted by configuration and route planning only and
+    fails closed in `plan_pool_factory`.
 - The session policy must be bounded: `max_concurrency` 1..=1024,
   `job_count_max` 1..=1_000_000, `session_bytes_max` 1..=1 TiB.
 - A session with `max_concurrency > 1` requires at least one endpoint to declare
@@ -104,8 +115,11 @@ Admission rules enforced before dispatch:
 - Every selected endpoint needs a current binding and an owned ticket
   descriptor. Ticket uses remain per admitted goal under the existing ticket
   policy; a pool selection does not consume one use for the whole session.
-- `transport_program` is measured against its declared BLAKE3 identity at
-  admission. Nothing is resolved through `PATH`.
+- For `stdio` and `ssh-stdio`, `transport_program` is measured against its
+  declared BLAKE3 identity at admission. Nothing is resolved through `PATH`.
+  For `p2p`, `p2p_endpoint_uri` is validated fail-closed against canonical
+  64-hex Ed25519 endpoint IDs and bounded socket addresses (if `transport_program`
+  is also declared on a `p2p` endpoint, its BLAKE3 identity is still verified).
 
 ## Execution and outputs
 
@@ -239,25 +253,29 @@ QUIC end-to-end tests covering `/onix/mantle-remote-build/1` (target-triple
 routing across `x86_64-linux` and `aarch64-linux`, Bao CAS warmth routing,
 holder-attenuated UCAN and signed-capability admission, Bao chunk corruption
 fail-closed rejection, signed `RemoteBuildReceiptV1` verification, and
-second-client remote cache hits without re-execution) plus `/onix/rust-cache/1`
-shared quorum `.rlib`/`.rmeta` cache hits and untrusted/divergent fail-closed
-rejections.
+second-client remote cache hits without re-execution), live multi-endpoint
+`RemotePoolExecutorFactory` (`RemoteTransportMode::P2p`) tests against running
+`RemoteBuildMeshHandler` Iroh 1.5.0 QUIC endpoints (end-to-end execution + Bao
+CAS output verification + verified cache hit on a second call, fail-closed
+rejection on expired/caveat-denied/malformed UCAN and mismatched target triples,
+ephemeral runtime `Drop` safety in both async and sync contexts, and
+`plan_pool_factory` config/FD wiring), plus `/onix/rust-cache/1` shared quorum
+`.rlib`/`.rmeta` cache hits and untrusted/divergent fail-closed rejections.
 
 ## Non-claims
 
 - `ssh-stdio` is admitted by configuration and route planning but remains
-  unproven end to end here.
-- `RemotePoolExecutorFactory` (`src/remote_build/pool_factory.rs`) currently
-  spawns per-endpoint `stdio` transports for `mantle build --builder-pool`;
-  multi-host Iroh QUIC P2P build dispatch currently enters through
-  `src/remote_build/iroh_p2p_transport::dispatch_p2p_routed_build` and
-  `UnifiedMeshNode` (`/onix/mantle-remote-build/1`), not yet through
-  `RemotePoolExecutorFactory`.
+  unwired in `plan_pool_factory` and unproven end to end here.
+- CLI `mantle build --builder-pool` supplies one static JSON
+  `RemoteBuildAdmissionToken` per P2P endpoint via `--builder-ticket-fd`;
+  multi-goal CLI sessions against workers enforcing single-use replay nonces
+  require a per-goal `P2pAdmissionTokenProvider` rather than reusing one static
+  FD token across multiple goals.
 - Multi-node Iroh QUIC P2P tests exercise distinct live `iroh 1.5.0` endpoints
   over loopback; they prove wire protocol, allowlist/UCAN admission, routing,
-  Bao Merkle chunk verification, receipt signing, and quorum cache hits, not
-  WAN NAT traversal, cross-host network latency, or cross-machine physical
-  determinism.
+  Bao Merkle chunk verification, receipt signing, pool-factory dispatch, and
+  quorum cache hits, not WAN NAT traversal, cross-host network latency, or
+  cross-machine physical determinism.
 - Dynamic-plan re-admission is covered for one two-unit chain; larger plans,
   multi-root plans, and per-goal placement observations are not.
 - Stale-fence, unknown-future-fence, and lease overcommit rules are covered by

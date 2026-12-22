@@ -139,8 +139,22 @@ fn project_endpoint(
     if endpoint.credential_reference.is_empty() {
         return Err(pool_error("pool-endpoint-credential-reference-missing"));
     }
-    if endpoint.transport_program.is_empty() {
-        return Err(pool_error("pool-endpoint-transport-program-missing"));
+    match endpoint.transport {
+        RemoteTransportMode::P2p => {
+            if endpoint.p2p_endpoint_uri.is_empty() {
+                return Err(pool_error("pool-endpoint-p2p-uri-missing"));
+            }
+            crate::remote_build::iroh_p2p_transport::parse_p2p_worker_endpoint_uri(&endpoint.p2p_endpoint_uri)
+                .map_err(|_| pool_error("pool-endpoint-p2p-uri-invalid"))?;
+            if !crunch_remote_core::p2p_protocol::is_valid_target_triple(&endpoint.profile.system) {
+                return Err(pool_error("pool-endpoint-target-triple-invalid"));
+            }
+        }
+        RemoteTransportMode::Stdio | RemoteTransportMode::SshStdio => {
+            if endpoint.transport_program.is_empty() {
+                return Err(pool_error("pool-endpoint-transport-program-missing"));
+            }
+        }
     }
     let keys = endpoint
         .trusted_output_keys
@@ -392,36 +406,58 @@ pub fn observed_capacity(
 }
 
 /// Remeasure every selected endpoint's transport executable against its
-/// declared BLAKE3 identity. Nothing is executed or resolved through PATH.
+/// declared BLAKE3 identity (or verify the Iroh 1.5.0 worker URI for `p2p`
+/// endpoints, which spawn no external subprocess). Nothing is executed or
+/// resolved through PATH.
 pub(crate) fn verify_transport_programs(pool: &RemoteBuilderPool) -> Result<Vec<VerifiedTransportProgram>, RunError> {
     let mut verified = Vec::with_capacity(pool.endpoints.len());
     for endpoint in &pool.endpoints {
-        let path = Path::new(&endpoint.transport_program);
-        let metadata = std::fs::metadata(path).map_err(|_| pool_error("pool-transport-program-unreadable"))?;
-        if !metadata.is_file() || metadata.len() > MAX_TRANSPORT_PROGRAM_BYTES {
-            return Err(pool_error("pool-transport-program-unreadable"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return Err(pool_error("pool-transport-program-not-executable"));
+        if endpoint.transport == RemoteTransportMode::P2p {
+            let worker_addr =
+                crate::remote_build::iroh_p2p_transport::parse_p2p_worker_endpoint_uri(&endpoint.p2p_endpoint_uri)
+                    .map_err(|_| pool_error("pool-endpoint-p2p-uri-invalid"))?;
+            if !endpoint.transport_program.is_empty() {
+                verify_single_transport_program(endpoint)?;
             }
+            verified.push(VerifiedTransportProgram {
+                endpoint_name: endpoint.endpoint_id.clone(),
+                program: endpoint.p2p_endpoint_uri.clone(),
+                digest_blake3: worker_addr.id.to_string(),
+            });
+            continue;
         }
-        let bytes = std::fs::read(path).map_err(|_| pool_error("pool-transport-program-unreadable"))?;
-        let digest = blake3::hash(&bytes).to_hex().to_string();
-        if digest != endpoint.transport_program_digest_blake3 {
-            return Err(pool_error("pool-transport-program-drift"));
-        }
-        verified.push(VerifiedTransportProgram {
-            endpoint_name: endpoint.endpoint_id.clone(),
-            program: endpoint.transport_program.clone(),
-            digest_blake3: digest,
-        });
+        verified.push(verify_single_transport_program(endpoint)?);
     }
     debug_assert_eq!(verified.len(), pool.endpoints.len());
     debug_assert!(verified.iter().all(|program| program.digest_blake3.len() == 64));
     Ok(verified)
+}
+
+fn verify_single_transport_program(
+    endpoint: &crate::remote_farm_config::RemoteEndpoint,
+) -> Result<VerifiedTransportProgram, RunError> {
+    let path = Path::new(&endpoint.transport_program);
+    let metadata = std::fs::metadata(path).map_err(|_| pool_error("pool-transport-program-unreadable"))?;
+    if !metadata.is_file() || metadata.len() > MAX_TRANSPORT_PROGRAM_BYTES {
+        return Err(pool_error("pool-transport-program-unreadable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(pool_error("pool-transport-program-not-executable"));
+        }
+    }
+    let bytes = std::fs::read(path).map_err(|_| pool_error("pool-transport-program-unreadable"))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    if digest != endpoint.transport_program_digest_blake3 {
+        return Err(pool_error("pool-transport-program-drift"));
+    }
+    Ok(VerifiedTransportProgram {
+        endpoint_name: endpoint.endpoint_id.clone(),
+        program: endpoint.transport_program.clone(),
+        digest_blake3: digest,
+    })
 }
 
 fn admission_error(error: PoolAdmissionError) -> RunError {
@@ -584,6 +620,7 @@ mod tests {
             transport_program: program.display().to_string(),
             transport_program_digest_blake3: digest.to_string(),
             transport_args: vec![format!("{name}.example")],
+            p2p_endpoint_uri: String::new(),
         }
     }
 
@@ -744,11 +781,27 @@ mod tests {
         assert_eq!(report.endpoints[0].output_key_names, vec![String::from("worker-a-1")]);
         assert_eq!(report.session.max_concurrency, 1);
 
+        let worker_key = mantle_iroh_mesh::SecretKey::generate();
+        let worker_uri = format!("iroh://{}?addr=127.0.0.1:4433", worker_key.public());
         let mut p2p_farm = farm(&program, &digest);
         p2p_farm.pools[0].endpoints[0].transport = RemoteTransportMode::P2p;
+        p2p_farm.pools[0].endpoints[0].transport_program = String::new();
+        p2p_farm.pools[0].endpoints[0].transport_program_digest_blake3 = String::new();
+        let missing_uri = plan_selected_pool(&p2p_farm, "native-pool", &bindings, NOW_UNIX_S)
+            .expect_err("p2p endpoint without p2p_endpoint_uri must fail closed");
+        assert!(missing_uri.to_string().contains("pool-endpoint-p2p-uri-missing"));
+
+        p2p_farm.pools[0].endpoints[0].p2p_endpoint_uri = "iroh://not-a-valid-key".to_string();
+        let invalid_uri = plan_selected_pool(&p2p_farm, "native-pool", &bindings, NOW_UNIX_S)
+            .expect_err("p2p endpoint with malformed p2p_endpoint_uri must fail closed");
+        assert!(invalid_uri.to_string().contains("pool-endpoint-p2p-uri-invalid"));
+
+        p2p_farm.pools[0].endpoints[0].p2p_endpoint_uri = worker_uri.clone();
         let p2p_report = plan_selected_pool(&p2p_farm, "native-pool", &bindings, NOW_UNIX_S)
-            .expect("iroh p2p transport is admitted in pool plan");
+            .expect("iroh p2p transport is admitted in pool plan without subprocess transport_program");
         assert_eq!(p2p_report.endpoints[0].transport, "p2p");
+        assert_eq!(p2p_report.endpoints[0].transport_program, worker_uri);
+        assert_eq!(p2p_report.endpoints[0].transport_program_blake3, worker_key.public().to_string());
     }
 
     #[test]

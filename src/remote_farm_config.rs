@@ -350,6 +350,9 @@ pub struct RemoteEndpoint {
     /// Bounded static transport arguments; credentials and shell syntax are forbidden.
     #[serde(default = "empty_strings")]
     pub transport_args: Vec<String>,
+    /// Iroh 1.5.0 QUIC worker endpoint URI (`iroh://<64-hex>[?addr=<ip:port>...]`) for `p2p`.
+    #[serde(default = "empty_string")]
+    pub p2p_endpoint_uri: String,
 }
 
 /// Maximum transport arguments one endpoint may declare.
@@ -601,6 +604,21 @@ fn validate_remote_pool_transport_commands(pool: &RemoteBuilderPool) -> Result<(
         }
         if endpoint.transport_args.len() > MAX_ENDPOINT_TRANSPORT_ARGS {
             return Err(format!("endpoint '{}' declares too many transport arguments", endpoint.endpoint_id));
+        }
+        if !endpoint.p2p_endpoint_uri.is_empty() {
+            if endpoint.transport != RemoteTransportMode::P2p {
+                return Err(format!(
+                    "endpoint '{}' declares p2p_endpoint_uri for non-p2p transport",
+                    endpoint.endpoint_id
+                ));
+            }
+            crate::remote_build::iroh_p2p_transport::parse_p2p_worker_endpoint_uri(&endpoint.p2p_endpoint_uri)
+                .map_err(|reason| format!("endpoint '{}' p2p_endpoint_uri invalid: {reason}", endpoint.endpoint_id))?;
+        }
+        if endpoint.transport == RemoteTransportMode::P2p
+            && !crunch_remote_core::p2p_protocol::is_valid_target_triple(&endpoint.profile.system)
+        {
+            return Err(format!("endpoint '{}' p2p transport requires a valid target triple", endpoint.endpoint_id));
         }
         for arg in &endpoint.transport_args {
             let is_bounded = !arg.is_empty() && arg.len() <= MAX_ENDPOINT_TRANSPORT_ARGUMENT_BYTES;
@@ -1187,6 +1205,7 @@ mod tests {
                     transport_program: "/usr/bin/ssh".to_string(),
                     transport_program_digest_blake3: "a".repeat(64),
                     transport_args: vec!["builder-01.example".to_string()],
+                    p2p_endpoint_uri: String::new(),
                 }],
                 fallback_policy: RemoteFallbackPolicy::Always,
                 output_trust_roots: vec![TrustRoot {
