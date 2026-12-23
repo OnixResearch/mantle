@@ -1410,6 +1410,32 @@
           '';
         };
 
+        mantleBenchRunner = pkgs.writers.writeNuBin "mantle-bench-runner" ''
+          def --wrapped main [...args: string] {
+              let extra = [${
+                pkgs.lib.concatMapStringsSep " " (p: ''"${p}/bin"'') (
+                  nativeBuildInputs
+                  ++ [
+                    rustToolchain
+                    pkgs.nushell
+                  ]
+                )
+              }]
+              with-env {
+                  PATH: ($extra | append $env.PATH)
+                  PKG_CONFIG_PATH: ("${pkgs.lib.makeSearchPath "lib/pkgconfig" buildInputs}" + (if ("PKG_CONFIG_PATH" in $env) { ":" + $env.PKG_CONFIG_PATH } else { "" }))
+              } {
+                  ^"${pkgs.nushell}/bin/nu" "benchmarks/bench.nu" ...$args
+              }
+          }
+        '';
+
+        mantleProofsRunner = pkgs.writers.writeNuBin "mantle-proofs" ''
+          def --wrapped main [...args: string] {
+              ^"${pkgs.nushell}/bin/nu" "benchmarks/bench.nu" --proofs-only ...$args
+          }
+        '';
+
         releaseDeterminismQuality = craneLib.cargoNextest {
           pname = "crunch-release-determinism-quality";
           inherit src cargoArtifacts cargoVendorDir buildInputs;
@@ -1651,6 +1677,14 @@
           tigerstyle = flake-utils.lib.mkApp {
             drv = tigerstyleRunner;
             exePath = "/bin/crunch-tigerstyle";
+          };
+          bench = flake-utils.lib.mkApp {
+            drv = mantleBenchRunner;
+            exePath = "/bin/mantle-bench-runner";
+          };
+          proofs = flake-utils.lib.mkApp {
+            drv = mantleProofsRunner;
+            exePath = "/bin/mantle-proofs";
           };
         };
 
