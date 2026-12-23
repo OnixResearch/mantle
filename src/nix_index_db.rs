@@ -6,11 +6,11 @@
 //! interactive `command-not-found` hooks can suggest or resolve the right package.
 //!
 //! Index sources (all converted into one canonical on-disk format):
-//! 1. **Local seed** ([`build_local_nix_index`]): every `bin/*` entry below `/nix/store`,
-//!    the unprivileged `user-store`, and any OnixOS / nixpkgs package catalogs.
-//! 2. **Upstream `nix-index-database`** ([`sync_upstream_nix_index_db`]): the
-//!    `index-<system>` release asset (`NIXI` header + zstd-compressed frcode stream),
-//!    a mantle JSON index, or a line-delimited `<binary>\t<attr>[\t<store_path>]` file.
+//! 1. **Local seed** ([`build_local_nix_index`]): every `bin/*` entry below `/nix/store`, the
+//!    unprivileged `user-store`, and any OnixOS / nixpkgs package catalogs.
+//! 2. **Upstream `nix-index-database`** ([`sync_upstream_nix_index_db`]): the `index-<system>`
+//!    release asset (`NIXI` header + zstd-compressed frcode stream), a mantle JSON index, or a
+//!    line-delimited `<binary>\t<attr>[\t<store_path>]` file.
 //!
 //! Canonical on-disk format (`${XDG_CACHE_HOME:-$HOME/.cache}/mantle/nix-index/<system>.json`,
 //! overridable with `MANTLE_NIX_INDEX_DB`) is valid JSON with exactly one entry per line,
@@ -160,19 +160,108 @@ pub fn lookup_binary_in_nix_index(
     };
 
     if matches.is_empty() {
-        matches.extend(
-            BUILTIN_BINARY_ALIASES
-                .iter()
-                .filter(|(alias, _)| *alias == binary)
-                .map(|(alias, attr)| NixIndexMatch {
-                    binary: (*alias).to_string(),
-                    attr: (*attr).to_string(),
-                    store_path: None,
-                }),
-        );
+        matches.extend(BUILTIN_BINARY_ALIASES.iter().filter(|(alias, _)| *alias == binary).map(|(alias, attr)| {
+            NixIndexMatch {
+                binary: (*alias).to_string(),
+                attr: (*attr).to_string(),
+                store_path: None,
+            }
+        }));
     }
 
     Ok(rank_matches(matches))
+}
+
+/// Look up entries in the local `nix-index` database by nixpkgs attribute name (e.g. `"ripgrep"`
+/// when the binary name `"rg"` differs from the attribute name).
+///
+/// Uses an O(log n) positioned binary lookup first for known binary aliases, then falls back to
+/// a fast raw-byte scan over the canonical index without deserializing non-matching lines.
+pub fn lookup_attr_in_nix_index(
+    attr: &str,
+    system: &str,
+    index_path: Option<&Path>,
+) -> Result<Vec<NixIndexMatch>, RunError> {
+    if attr.is_empty() || attr.len() > MAX_BINARY_NAME_BYTES || attr.contains(['"', '\\', '\n', '\r']) {
+        return Ok(Vec::new());
+    }
+    validate_system(system)?;
+
+    let resolved_path = match index_path {
+        Some(path) => Some(path.to_path_buf()),
+        None => default_nix_index_path(system),
+    };
+    let Some(path) = resolved_path.filter(|p| p.is_file()) else {
+        return Ok(Vec::new());
+    };
+
+    // Fast path: if a built-in alias maps a binary to this attribute (e.g. rg -> ripgrep),
+    // do an O(log n) positioned binary search instead of scanning the file.
+    for &(alias_bin, alias_attr) in BUILTIN_BINARY_ALIASES {
+        if alias_attr == attr
+            && let Ok(found) = lookup_in_index_file(&path, alias_bin, system)
+        {
+            let matching: Vec<NixIndexMatch> = found.into_iter().filter(|m| m.attr == attr).collect();
+            if !matching.is_empty() {
+                return Ok(rank_matches(matching));
+            }
+        }
+    }
+
+    // Raw-byte needle scan for `,"<attr>",` or `,"<attr>"]` so we only parse matching rows.
+    let raw = read_bounded_file(&path)?;
+    let needle = format!(",\"{attr}\"");
+    let needle_bytes = needle.as_bytes();
+    let mut matches = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes_horspool(&raw[pos..], needle_bytes) {
+        let hit = pos + rel;
+        let line_start = raw[..hit].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let line_end = raw[hit..].iter().position(|&b| b == b'\n').map_or(raw.len(), |i| hit + i);
+        let line = std::str::from_utf8(&raw[line_start..line_end]).unwrap_or("").trim().trim_end_matches(',');
+        if let Ok(row) = serde_json::from_str::<Vec<Option<String>>>(line)
+            && row.len() >= 2
+            && let (Some(Some(bin)), Some(Some(row_attr))) = (row.first(), row.get(1))
+            && row_attr == attr
+        {
+            let store_path = row.get(2).and_then(Option::clone);
+            matches.push(NixIndexMatch {
+                binary: bin.clone(),
+                attr: row_attr.clone(),
+                store_path,
+            });
+            if matches.len() >= 32 {
+                break;
+            }
+        }
+        pos = line_end.saturating_add(1);
+        if pos >= raw.len() {
+            break;
+        }
+    }
+
+    Ok(rank_matches(matches))
+}
+
+fn find_bytes_horspool(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let m = needle.len();
+    let n = haystack.len();
+    if m == 0 || m > n {
+        return None;
+    }
+    let mut shift = [m; 256];
+    for (i, &b) in needle[..m - 1].iter().enumerate() {
+        shift[usize::from(b)] = m - 1 - i;
+    }
+    let last = m - 1;
+    let mut i = 0usize;
+    while i <= n - m {
+        if haystack[i + last] == needle[last] && haystack[i..i + last] == needle[..last] {
+            return Some(i);
+        }
+        i += shift[usize::from(haystack[i + last])];
+    }
+    None
 }
 
 /// Render `mantle nix-index locate <cmd>` output: one attribute per line (the contract the
@@ -215,8 +304,7 @@ pub fn build_local_nix_index(store_dirs: &[PathBuf], catalogs: &[PathBuf], out_p
             continue;
         }
         for (attr, store_path, main_program) in crate::nixpkgs_adhoc::load_catalog_attr_entries(catalog, &system)? {
-            let Some(basename) = Path::new(&store_path).file_name().and_then(|n| n.to_str()).map(str::to_string)
-            else {
+            let Some(basename) = Path::new(&store_path).file_name().and_then(|n| n.to_str()).map(str::to_string) else {
                 continue;
             };
             let physical_root = store_dirs
@@ -404,7 +492,8 @@ struct CanonicalIndexFile {
 impl CanonicalIndexFile {
     /// Open `path` when it is a canonical index (`Ok(None)` for any other format).
     fn open(path: &Path) -> Result<Option<Self>, RunError> {
-        let file = fs::File::open(path).map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
+        let file =
+            fs::File::open(path).map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
         let len = file
             .metadata()
             .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?
@@ -641,10 +730,7 @@ fn parse_line_delimited_index(raw: &[u8], source: &str) -> Result<Vec<NixIndexMa
         let (Some(raw_binary), Some(attr)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let binary = raw_binary
-            .trim_start_matches('/')
-            .strip_prefix("bin/")
-            .unwrap_or(raw_binary);
+        let binary = raw_binary.trim_start_matches('/').strip_prefix("bin/").unwrap_or(raw_binary);
         let store_path = fields.next().map(str::to_string);
         triples.push((binary.to_string(), attr.to_string(), store_path));
     }
@@ -728,10 +814,7 @@ fn decode_nixi_frcode_stream(stream: &[u8], source: &str) -> Result<Vec<NixIndex
     let mut pos = 0usize;
 
     while pos < stream.len() {
-        let nul = stream[pos..]
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| corrupt("missing NUL separator"))?;
+        let nul = stream[pos..].iter().position(|&b| b == 0).ok_or_else(|| corrupt("missing NUL separator"))?;
         let meta = &stream[pos..pos + nul];
         pos += nul + 1;
 
@@ -815,10 +898,7 @@ fn zstd_decompress(compressed: &[u8], source: &str) -> Result<Vec<u8>, RunError>
         .spawn()
         .map_err(|err| RunError::Internal(format!("spawning '{}': {err}", zstd_bin.display())))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| RunError::Internal("zstd stdin unavailable".to_string()))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| RunError::Internal("zstd stdin unavailable".to_string()))?;
     let input = compressed.to_vec();
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         stdin.write_all(&input)?;
@@ -826,19 +906,12 @@ fn zstd_decompress(compressed: &[u8], source: &str) -> Result<Vec<u8>, RunError>
         Ok(())
     });
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| RunError::Internal("zstd stdout unavailable".to_string()))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| RunError::Internal("zstd stdout unavailable".to_string()))?;
     let mut inflated = Vec::new();
     let read_result = (&mut stdout).take(MAX_DECOMPRESSED_BYTES + 1).read_to_end(&mut inflated);
     drop(stdout);
-    let status = child
-        .wait()
-        .map_err(|err| RunError::Internal(format!("waiting for zstd: {err}")))?;
-    let writer_result = writer
-        .join()
-        .map_err(|_| RunError::Internal("zstd writer thread panicked".to_string()))?;
+    let status = child.wait().map_err(|err| RunError::Internal(format!("waiting for zstd: {err}")))?;
+    let writer_result = writer.join().map_err(|_| RunError::Internal("zstd writer thread panicked".to_string()))?;
     read_result.map_err(|err| RunError::Internal(format!("reading zstd output: {err}")))?;
     if !status.success() {
         let mut stderr_text = String::new();
@@ -867,9 +940,7 @@ fn resolve_zstd_binary() -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join("zstd"))
-        .find(|candidate| candidate.is_file())
+    std::env::split_paths(&path_var).map(|dir| dir.join("zstd")).find(|candidate| candidate.is_file())
 }
 
 // ---------------------------------------------------------------------------
@@ -903,9 +974,7 @@ fn fetch_index_source(source: &str) -> Result<Vec<u8>, RunError> {
         .map_err(|err| RunError::Internal(format!("downloading nix-index '{source}': {err}")))?;
     let status = response.status().as_u16();
     if status != 200 {
-        return Err(RunError::Internal(format!(
-            "downloading nix-index '{source}': HTTP status {status}"
-        )));
+        return Err(RunError::Internal(format!("downloading nix-index '{source}': HTTP status {status}")));
     }
     let mut bytes = Vec::new();
     response
@@ -924,7 +993,8 @@ fn fetch_index_source(source: &str) -> Result<Vec<u8>, RunError> {
 }
 
 fn read_bounded_file(path: &Path) -> Result<Vec<u8>, RunError> {
-    let meta = fs::metadata(path).map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
+    let meta =
+        fs::metadata(path).map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
     if meta.len() > MAX_INDEX_FILE_BYTES {
         return Err(RunError::Internal(format!(
             "nix-index '{}' ({} bytes) exceeds limit of {MAX_INDEX_FILE_BYTES} bytes",
@@ -999,10 +1069,7 @@ fn scan_store_dir_bins(store_dir: &Path, skip_basenames: &BTreeSet<String>) -> V
                 })
             })
             .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap_or_default())
-            .collect()
+        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
     })
 }
 
@@ -1068,9 +1135,7 @@ fn derive_attr_from_store_name(pkg_part: &str) -> Option<String> {
 
 fn insert_bounded(entries: &mut BTreeSet<NixIndexMatch>, entry: NixIndexMatch) -> Result<(), RunError> {
     if entries.len() >= MAX_INDEX_ENTRIES {
-        return Err(RunError::Internal(format!(
-            "local nix-index exceeds limit of {MAX_INDEX_ENTRIES} entries"
-        )));
+        return Err(RunError::Internal(format!("local nix-index exceeds limit of {MAX_INDEX_ENTRIES} entries")));
     }
     entries.insert(entry);
     Ok(())
@@ -1088,10 +1153,7 @@ fn write_canonical_index<'a>(
 
     let header = serde_json::json!({ "schema": NIX_INDEX_SCHEMA, "system": system });
     let mut out = String::with_capacity(sorted.len().saturating_mul(64).saturating_add(128));
-    out.push_str(&format!(
-        "{{\"schema\":{},\"system\":{},\"entries\":[\n",
-        header["schema"], header["system"]
-    ));
+    out.push_str(&format!("{{\"schema\":{},\"system\":{},\"entries\":[\n", header["schema"], header["system"]));
     let total = sorted.len();
     for (idx, (binary, attr, store_path)) in sorted.keys().enumerate() {
         let line = serde_json::to_string(&(binary, attr, store_path))
@@ -1104,10 +1166,7 @@ fn write_canonical_index<'a>(
     }
     out.push_str("]}\n");
 
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", parent.display())))?;
     let mut temp = tempfile::Builder::new()
@@ -1148,9 +1207,7 @@ fn is_valid_attr(attr: &str) -> bool {
         && !attr.starts_with(['-', '.'])
         && !attr.ends_with('.')
         && !attr.contains("..")
-        && attr
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+        && attr.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
 fn validate_system(system: &str) -> Result<(), RunError> {
@@ -1291,7 +1348,12 @@ mod tests {
         let dig_attrs: Vec<&str> = dig.iter().map(|m| m.attr.as_str()).collect();
         assert_eq!(dig_attrs, vec!["dnsutils", "bind.dnsutils"]);
 
-        for (bin, attr) in [("a2ps", "a2ps"), ("zstd", "zstd"), ("[", "coreutils"), ("cowsay", "cowsay")] {
+        for (bin, attr) in [
+            ("a2ps", "a2ps"),
+            ("zstd", "zstd"),
+            ("[", "coreutils"),
+            ("cowsay", "cowsay"),
+        ] {
             let found = lookup_binary_in_nix_index(bin, SYSTEM, Some(&out)).unwrap();
             assert_eq!(found.first().map(|m| m.attr.as_str()), Some(attr), "lookup {bin}");
         }
@@ -1478,10 +1540,7 @@ mod tests {
 
         let rg = lookup_binary_in_nix_index("rg", SYSTEM, Some(&out)).unwrap();
         assert_eq!(rg[0].attr, "ripgrep");
-        assert_eq!(
-            rg[0].store_path.as_deref(),
-            Some(format!("/nix/store/{}-ripgrep-14.1.1", "a".repeat(32)).as_str())
-        );
+        assert_eq!(rg[0].store_path.as_deref(), Some(format!("/nix/store/{}-ripgrep-14.1.1", "a".repeat(32)).as_str()));
         let nslookup = lookup_binary_in_nix_index("nslookup", SYSTEM, Some(&out)).unwrap();
         assert_eq!(nslookup[0].attr, "bind.dnsutils");
         assert!(lookup_binary_in_nix_index("hidden", SYSTEM, Some(&out)).unwrap().is_empty());

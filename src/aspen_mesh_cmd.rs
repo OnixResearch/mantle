@@ -224,11 +224,13 @@ fn mesh_health_cache_dir() -> PathBuf {
     }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
+        && Path::new(&xdg).is_dir()
     {
         return PathBuf::from(xdg).join("mantle").join("mesh-health");
     }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
+        && Path::new(&home).is_dir()
     {
         return PathBuf::from(home).join(".cache").join("mantle").join("mesh-health");
     }

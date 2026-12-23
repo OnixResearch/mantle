@@ -3,7 +3,8 @@
 //! Covers:
 //! - Zero-flag smart defaults ([`should_auto_enable_nix_compat`], [`discover_project_manifest`])
 //! - Binary -> nixpkgs attribute auto-resolution for `mantle try` / `x` ([`resolve_try_spec`])
-//! - Sub-10ms unified local + indexed package search ([`search_packages`], [`render_search_results`])
+//! - Sub-10ms unified local + indexed package search ([`search_packages`],
+//!   [`render_search_results`])
 //! - Idempotent `mantle add` / `mantle rm` Nickel manifest editor ([`edit_manifest_packages`])
 //! - Visual closure size tree & `nvd`-style closure diff ([`build_closure_tree`],
 //!   [`render_closure_tree`], [`diff_closure_paths`], [`render_closure_diff`])
@@ -28,6 +29,7 @@ use serde::Serialize;
 use crate::errors::RunError;
 use crate::nix_index_db::NIX_INDEX_SCHEMA;
 use crate::nix_index_db::default_nix_index_path;
+use crate::nix_index_db::lookup_attr_in_nix_index;
 use crate::nix_index_db::lookup_binary_in_nix_index;
 
 const NIX_BASE32_HASH_LEN: usize = 32;
@@ -128,20 +130,10 @@ fn strip_leading_executable(raw_args: &[String]) -> &[String] {
     let Some(first) = raw_args.first() else {
         return raw_args;
     };
-    let is_mantle_bin = Path::new(first)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| {
-            name == "mantle"
-                || name == "crunch"
-                || name.starts_with("mantle-")
-                || name.starts_with("crunch-")
-        });
-    if is_mantle_bin {
-        &raw_args[1..]
-    } else {
-        raw_args
-    }
+    let is_mantle_bin = Path::new(first).file_name().and_then(OsStr::to_str).is_some_and(|name| {
+        name == "mantle" || name == "crunch" || name.starts_with("mantle-") || name.starts_with("crunch-")
+    });
+    if is_mantle_bin { &raw_args[1..] } else { raw_args }
 }
 
 fn is_nix_compat_target_arg(arg: &str) -> bool {
@@ -163,10 +155,7 @@ fn first_positional_subcommand(args: &[String]) -> Option<&str> {
             return None;
         }
         if arg.starts_with('-') {
-            if matches!(
-                arg.as_str(),
-                "--color" | "--profile" | "--store" | "--config" | "-C" | "--cwd"
-            ) {
+            if matches!(arg.as_str(), "--color" | "--profile" | "--store" | "--config" | "-C" | "--cwd") {
                 skip_next = true;
             }
             continue;
@@ -191,14 +180,24 @@ pub struct ResolvedTryPackage {
     pub binary: Option<String>,
     /// Local materialized store path when found in one of `store_dirs`.
     pub local_store_path: Option<PathBuf>,
-    /// How the spec was resolved (e.g. `"nix-index"`, `"nix-index-exact"`, `"local-store"`, `"direct"`).
+    /// How the spec was resolved (e.g. `"nix-index"`, `"nix-index-exact"`, `"local-store"`,
+    /// `"direct"`).
     pub resolution: String,
 }
 
 /// Resolve a `mantle try` / `mantle x` specification (such as `"rg"`, `"jq"`, or `"nixpkgs#rg"`)
 /// into its nixpkgs attribute, binary name, and optional local materialized store path.
-pub fn resolve_try_spec(
+pub fn resolve_try_spec(spec: &str, index_path: Option<&Path>, store_dirs: &[PathBuf]) -> ResolvedTryPackage {
+    resolve_try_spec_with_command_hint(spec, None, index_path, store_dirs)
+}
+
+/// Like [`resolve_try_spec`], but also accepts an optional executable name from the command being
+/// invoked (e.g. `"rg"` in `mantle try ripgrep -- rg --version`) so O(log n) binary index lookup
+/// resolves packages whose attribute name differs from their binary name without scanning
+/// `/nix/store`.
+pub fn resolve_try_spec_with_command_hint(
     spec: &str,
+    command_hint: Option<&str>,
     index_path: Option<&Path>,
     store_dirs: &[PathBuf],
 ) -> ResolvedTryPackage {
@@ -215,14 +214,28 @@ pub fn resolve_try_spec(
     }
 
     let system = current_nix_system();
-    let index_matches = lookup_binary_in_nix_index(bare, system, index_path).unwrap_or_default();
+    let mut index_matches = lookup_binary_in_nix_index(bare, system, index_path).unwrap_or_default();
+
+    // If `bare` is an attribute name (e.g. `ripgrep`) whose binary differs (`rg`), try the
+    // O(log n) binary lookup using `command_hint` first, then an attribute index lookup.
+    if index_matches.is_empty()
+        && let Some(hint_cmd) = command_hint
+            .and_then(|c| Path::new(c).file_name().and_then(OsStr::to_str))
+            .filter(|h| !h.is_empty() && *h != bare)
+        && let Ok(hint_matches) = lookup_binary_in_nix_index(hint_cmd, system, index_path)
+    {
+        index_matches = hint_matches.into_iter().filter(|m| m.attr == bare).collect();
+    }
+    if index_matches.is_empty() {
+        index_matches = lookup_attr_in_nix_index(bare, system, index_path).unwrap_or_default();
+    }
 
     if let Some(best) = select_best_index_match(bare, &index_matches) {
         let local_store_path = best
             .store_path
             .as_deref()
             .and_then(|sp| resolve_existing_store_path(sp, store_dirs))
-            .or_else(|| find_local_store_path_for_attr(&best.attr, Some(bare), store_dirs));
+            .or_else(|| find_local_store_path_for_attr(&best.attr, Some(&best.binary), store_dirs));
         let resolution = if best.attr == bare {
             "nix-index-exact".to_string()
         } else {
@@ -286,11 +299,7 @@ fn resolve_existing_store_path(store_path: &str, store_dirs: &[PathBuf]) -> Opti
     None
 }
 
-fn find_local_store_path_for_attr(
-    attr: &str,
-    preferred_bin: Option<&str>,
-    store_dirs: &[PathBuf],
-) -> Option<PathBuf> {
+fn find_local_store_path_for_attr(attr: &str, preferred_bin: Option<&str>, store_dirs: &[PathBuf]) -> Option<PathBuf> {
     let attr_tail = attr.rsplit('.').next().unwrap_or(attr);
     let mut fallback: Option<PathBuf> = None;
 
@@ -329,10 +338,7 @@ fn find_local_store_path_for_attr(
     fallback
 }
 
-fn find_local_store_path_for_spec(
-    bare: &str,
-    store_dirs: &[PathBuf],
-) -> Option<(String, PathBuf, Option<String>)> {
+fn find_local_store_path_for_spec(bare: &str, store_dirs: &[PathBuf]) -> Option<(String, PathBuf, Option<String>)> {
     if let Some(path) = find_local_store_path_for_attr(bare, Some(bare), store_dirs) {
         let bin = if path.join("bin").join(bare).exists() {
             Some(bare.to_string())
@@ -406,8 +412,8 @@ pub fn search_packages(
 
     let mut by_attr: BTreeMap<String, PackageSearchHit> = BTreeMap::new();
 
-    // 1. Scan nix-index DB first (fast Horspool byte-jump scan on canonical index avoids scanning
-    //    ~50k `/nix/store` directory entries on every search).
+    // 1. Scan nix-index DB first (fast Horspool byte-jump scan on canonical index avoids scanning ~50k
+    //    `/nix/store` directory entries on every search).
     let resolved_index = match index_path {
         Some(path) => Some(path.to_path_buf()),
         None => default_nix_index_path(current_nix_system()),
@@ -449,16 +455,13 @@ pub fn search_packages(
                     None
                 };
                 let score = compute_hit_score(base_score, pkg_name, PackageSearchStatus::Local);
-                upsert_search_hit(
-                    &mut by_attr,
-                    PackageSearchHit {
-                        attr: pkg_name.to_string(),
-                        binary,
-                        store_path: Some(path),
-                        status: PackageSearchStatus::Local,
-                        score,
-                    },
-                );
+                upsert_search_hit(&mut by_attr, PackageSearchHit {
+                    attr: pkg_name.to_string(),
+                    binary,
+                    store_path: Some(path),
+                    status: PackageSearchStatus::Local,
+                    score,
+                });
             }
         }
     }
@@ -468,16 +471,13 @@ pub fn search_packages(
         for &(binary, attr) in BUILTIN_SEARCH_ALIASES {
             if let Some(base_score) = best_match_score(attr, Some(binary), &query_lower) {
                 let score = compute_hit_score(base_score, attr, PackageSearchStatus::Indexed);
-                upsert_search_hit(
-                    &mut by_attr,
-                    PackageSearchHit {
-                        attr: attr.to_string(),
-                        binary: Some(binary.to_string()),
-                        store_path: None,
-                        status: PackageSearchStatus::Indexed,
-                        score,
-                    },
-                );
+                upsert_search_hit(&mut by_attr, PackageSearchHit {
+                    attr: attr.to_string(),
+                    binary: Some(binary.to_string()),
+                    store_path: None,
+                    status: PackageSearchStatus::Indexed,
+                    score,
+                });
             }
         }
     }
@@ -501,11 +501,7 @@ pub fn render_search_results(hits: &[PackageSearchHit], query: &str, color: bool
     }
 
     let attr_width = hits.iter().map(|h| h.attr.len()).max().unwrap_or(4).max(4);
-    let bin_width = hits
-        .iter()
-        .map(|h| h.binary.as_deref().map_or(1, |b| b.len() + 4))
-        .max()
-        .unwrap_or(1);
+    let bin_width = hits.iter().map(|h| h.binary.as_deref().map_or(1, |b| b.len() + 4)).max().unwrap_or(1);
 
     let mut out = String::new();
     for hit in hits {
@@ -530,10 +526,7 @@ pub fn render_search_results(hits: &[PackageSearchHit], query: &str, color: bool
         } else {
             hint
         };
-        let _ = writeln!(
-            out,
-            "{badge}  {attr_display}  {bin_label:<bin_width$}  {hint_display}"
-        );
+        let _ = writeln!(out, "{badge}  {attr_display}  {bin_label:<bin_width$}  {hint_display}");
     }
     out
 }
@@ -554,11 +547,7 @@ fn build_horspool_table_ascii_lower(needle_lower: &[u8]) -> [usize; 256] {
     skip
 }
 
-fn find_ascii_case_insensitive_horspool(
-    haystack: &[u8],
-    needle_lower: &[u8],
-    skip: &[usize; 256],
-) -> Option<usize> {
+fn find_ascii_case_insensitive_horspool(haystack: &[u8], needle_lower: &[u8], skip: &[usize; 256]) -> Option<usize> {
     let nlen = needle_lower.len();
     if nlen == 0 {
         return Some(0);
@@ -592,8 +581,8 @@ fn scan_index_for_search(
     store_dirs: &[PathBuf],
     by_attr: &mut BTreeMap<String, PackageSearchHit>,
 ) -> Result<(), RunError> {
-    let meta = fs::metadata(path)
-        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
+    let meta =
+        fs::metadata(path).map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
     if meta.len() > MAX_INDEX_FILE_BYTES {
         return Err(RunError::Internal(format!(
             "nix-index '{}' exceeds {} bytes",
@@ -601,8 +590,7 @@ fn scan_index_for_search(
             MAX_INDEX_FILE_BYTES
         )));
     }
-    let raw_bytes = fs::read(path)
-        .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+    let raw_bytes = fs::read(path).map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
 
     let schema_prefix = format!("{{\"schema\":\"{NIX_INDEX_SCHEMA}\"");
     if raw_bytes.starts_with(schema_prefix.as_bytes()) {
@@ -615,14 +603,9 @@ fn scan_index_for_search(
                 break;
             };
             let hit_idx = pos + rel;
-            let line_start = raw_bytes[..hit_idx]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |nl| nl + 1);
-            let line_end = raw_bytes[hit_idx..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(raw_bytes.len(), |nl| hit_idx + nl);
+            let line_start = raw_bytes[..hit_idx].iter().rposition(|&b| b == b'\n').map_or(0, |nl| nl + 1);
+            let line_end =
+                raw_bytes[hit_idx..].iter().position(|&b| b == b'\n').map_or(raw_bytes.len(), |nl| hit_idx + nl);
             pos = line_end.saturating_add(1);
             let line_bytes = &raw_bytes[line_start..line_end];
             if !line_bytes.starts_with(b"[\"") {
@@ -632,8 +615,7 @@ fn scan_index_for_search(
                 continue;
             };
             let trimmed = line.strip_suffix(',').unwrap_or(line).trim_end();
-            let Ok((binary, attr, store_path)) =
-                serde_json::from_str::<(String, String, Option<String>)>(trimmed)
+            let Ok((binary, attr, store_path)) = serde_json::from_str::<(String, String, Option<String>)>(trimmed)
             else {
                 continue;
             };
@@ -652,20 +634,11 @@ fn scan_index_for_search(
         {
             for item in entries {
                 if let Some(arr) = item.as_array()
-                    && let (Some(binary), Some(attr)) = (
-                        arr.first().and_then(|v| v.as_str()),
-                        arr.get(1).and_then(|v| v.as_str()),
-                    )
+                    && let (Some(binary), Some(attr)) =
+                        (arr.first().and_then(|v| v.as_str()), arr.get(1).and_then(|v| v.as_str()))
                 {
                     let sp = arr.get(2).and_then(|v| v.as_str()).map(str::to_string);
-                    record_indexed_hit(
-                        binary.to_string(),
-                        attr.to_string(),
-                        sp,
-                        query_lower,
-                        store_dirs,
-                        by_attr,
-                    );
+                    record_indexed_hit(binary.to_string(), attr.to_string(), sp, query_lower, store_dirs, by_attr);
                 }
             }
         }
@@ -685,14 +658,7 @@ fn scan_index_for_search(
             continue;
         };
         let sp = fields.next().map(str::to_string);
-        record_indexed_hit(
-            binary.to_string(),
-            attr.to_string(),
-            sp,
-            query_lower,
-            store_dirs,
-            by_attr,
-        );
+        record_indexed_hit(binary.to_string(), attr.to_string(), sp, query_lower, store_dirs, by_attr);
     }
 
     Ok(())
@@ -709,9 +675,7 @@ fn record_indexed_hit(
     let Some(base_score) = best_match_score(&attr, Some(&binary), query_lower) else {
         return;
     };
-    let local_path = store_path
-        .as_deref()
-        .and_then(|sp| resolve_existing_store_path(sp, store_dirs));
+    let local_path = store_path.as_deref().and_then(|sp| resolve_existing_store_path(sp, store_dirs));
     let status = if local_path.is_some() {
         PackageSearchStatus::Local
     } else {
@@ -719,16 +683,13 @@ fn record_indexed_hit(
     };
     let score = compute_hit_score(base_score, &attr, status);
     let resolved_path = local_path.or_else(|| store_path.map(PathBuf::from));
-    upsert_search_hit(
-        by_attr,
-        PackageSearchHit {
-            attr,
-            binary: Some(binary),
-            store_path: resolved_path,
-            status,
-            score,
-        },
-    );
+    upsert_search_hit(by_attr, PackageSearchHit {
+        attr,
+        binary: Some(binary),
+        store_path: resolved_path,
+        status,
+        score,
+    });
 }
 
 fn best_match_score(attr: &str, binary: Option<&str>, query_lower: &str) -> Option<u32> {
@@ -767,8 +728,8 @@ fn compute_hit_score(base: u32, attr: &str, status: PackageSearchStatus) -> u32 
 fn upsert_search_hit(by_attr: &mut BTreeMap<String, PackageSearchHit>, incoming: PackageSearchHit) {
     match by_attr.get_mut(&incoming.attr) {
         Some(existing) => {
-            let status_upgraded = existing.status != PackageSearchStatus::Local
-                && incoming.status == PackageSearchStatus::Local;
+            let status_upgraded =
+                existing.status != PackageSearchStatus::Local && incoming.status == PackageSearchStatus::Local;
             if status_upgraded {
                 existing.status = PackageSearchStatus::Local;
                 if incoming.store_path.is_some() {
@@ -859,15 +820,11 @@ pub fn edit_manifest_packages(
                 packages: final_packages,
             });
         }
-        return Err(RunError::Eval(format!(
-            "manifest '{}' does not exist",
-            manifest_path.display()
-        )));
+        return Err(RunError::Eval(format!("manifest '{}' does not exist", manifest_path.display())));
     }
 
-    let meta = fs::metadata(manifest_path).map_err(|err| {
-        RunError::Internal(format!("inspecting '{}': {err}", manifest_path.display()))
-    })?;
+    let meta = fs::metadata(manifest_path)
+        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", manifest_path.display())))?;
     if meta.len() > MAX_MANIFEST_BYTES {
         return Err(RunError::Eval(format!(
             "manifest '{}' exceeds {} bytes",
@@ -875,9 +832,8 @@ pub fn edit_manifest_packages(
             MAX_MANIFEST_BYTES
         )));
     }
-    let original = fs::read_to_string(manifest_path).map_err(|err| {
-        RunError::Internal(format!("reading '{}': {err}", manifest_path.display()))
-    })?;
+    let original = fs::read_to_string(manifest_path)
+        .map_err(|err| RunError::Internal(format!("reading '{}': {err}", manifest_path.display())))?;
 
     let Some(span) = find_packages_array_span(&original) else {
         if op == ManifestPkgOp::Remove {
@@ -969,9 +925,7 @@ fn normalize_requested_packages(packages: &[String]) -> Result<Vec<String>, RunE
             continue;
         }
         if pkg.contains(['"', '\n', '\r', '\0']) {
-            return Err(RunError::Eval(format!(
-                "invalid package name '{pkg}' for manifest"
-            )));
+            return Err(RunError::Eval(format!("invalid package name '{pkg}' for manifest")));
         }
         if seen.insert(pkg.to_string()) {
             out.push(pkg.to_string());
@@ -985,14 +939,9 @@ fn render_new_manifest(packages: &[String]) -> String {
     format!("{{\n  devShells.default = {{\n    packages = {array},\n  }},\n}}\n")
 }
 
-fn insert_devshell_packages_into_record(
-    original: &str,
-    packages: &[String],
-) -> Result<String, RunError> {
+fn insert_devshell_packages_into_record(original: &str, packages: &[String]) -> Result<String, RunError> {
     let Some(close_brace) = original.rfind('}') else {
-        return Err(RunError::Eval(
-            "manifest does not contain a Nickel record `{ ... }`".to_string(),
-        ));
+        return Err(RunError::Eval("manifest does not contain a Nickel record `{ ... }`".to_string()));
     };
     let array = format_nickel_string_array(packages, "  ", true);
     let prefix = original[..close_brace].trim_end();
@@ -1186,10 +1135,7 @@ fn parse_quoted_strings(slice: &str) -> Vec<String> {
 
 fn line_indent_at(src: &str, byte_offset: usize) -> String {
     let line_start = src[..byte_offset].rfind('\n').map_or(0, |pos| pos + 1);
-    src[line_start..byte_offset]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
+    src[line_start..byte_offset].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
 
 fn format_nickel_string_array(items: &[String], indent: &str, prefer_multiline: bool) -> String {
@@ -1197,11 +1143,7 @@ fn format_nickel_string_array(items: &[String], indent: &str, prefer_multiline: 
         return "[]".to_string();
     }
     if !prefer_multiline && items.len() <= 3 {
-        let joined = items
-            .iter()
-            .map(|item| format!("\"{item}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let joined = items.iter().map(|item| format!("\"{item}\"")).collect::<Vec<_>>().join(", ");
         return format!("[{joined}]");
     }
     let mut out = String::from("[\n");
@@ -1217,33 +1159,22 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|err| {
-            RunError::Internal(format!("creating directory '{}': {err}", parent.display()))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", parent.display())))?;
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("mantle.ncl");
+    let file_name = path.file_name().and_then(OsStr::to_str).unwrap_or("mantle.ncl");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    let mut file = fs::File::create(&tmp_path).map_err(|err| {
-        RunError::Internal(format!("creating temp file '{}': {err}", tmp_path.display()))
-    })?;
-    file.write_all(bytes).map_err(|err| {
-        RunError::Internal(format!("writing '{}': {err}", tmp_path.display()))
-    })?;
-    file.sync_all().map_err(|err| {
-        RunError::Internal(format!("syncing '{}': {err}", tmp_path.display()))
-    })?;
+    let mut file = fs::File::create(&tmp_path)
+        .map_err(|err| RunError::Internal(format!("creating temp file '{}': {err}", tmp_path.display())))?;
+    file.write_all(bytes)
+        .map_err(|err| RunError::Internal(format!("writing '{}': {err}", tmp_path.display())))?;
+    file.sync_all()
+        .map_err(|err| RunError::Internal(format!("syncing '{}': {err}", tmp_path.display())))?;
     drop(file);
     fs::rename(&tmp_path, path).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
-        RunError::Internal(format!(
-            "renaming '{}' to '{}': {err}",
-            tmp_path.display(),
-            path.display()
-        ))
+        RunError::Internal(format!("renaming '{}' to '{}': {err}", tmp_path.display(), path.display()))
     })
 }
 
@@ -1299,15 +1230,9 @@ pub struct ClosureDiffReport {
 
 /// Compute exact recursive sizes, transitive store-path references, unique bytes, and shared
 /// bytes for `root_path` and its transitive closure.
-pub fn build_closure_tree(
-    root_path: &Path,
-    max_depth: usize,
-) -> Result<ClosureTreeReport, RunError> {
+pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureTreeReport, RunError> {
     if fs::symlink_metadata(root_path).is_err() {
-        return Err(RunError::Eval(format!(
-            "closure root '{}' does not exist",
-            root_path.display()
-        )));
+        return Err(RunError::Eval(format!("closure root '{}' does not exist", root_path.display())));
     }
 
     let root = normalize_closure_root(root_path);
@@ -1339,17 +1264,12 @@ pub fn build_closure_tree(
     }
 
     let mut nodes_by_path: HashMap<PathBuf, ClosureNode> = HashMap::with_capacity(raw_nodes.len());
-    let total_closure_bytes: u64 = raw_nodes
-        .values()
-        .map(|(sz, _)| *sz)
-        .fold(0u64, u64::saturating_add);
+    let total_closure_bytes: u64 = raw_nodes.values().map(|(sz, _)| *sz).fold(0u64, u64::saturating_add);
 
     for (path, (self_bytes, direct_refs)) in &raw_nodes {
         let reachable = collect_reachable(path, &raw_nodes, None);
-        let closure_bytes: u64 = reachable
-            .iter()
-            .filter_map(|p| raw_nodes.get(p).map(|(sz, _)| *sz))
-            .fold(0u64, u64::saturating_add);
+        let closure_bytes: u64 =
+            reachable.iter().filter_map(|p| raw_nodes.get(p).map(|(sz, _)| *sz)).fold(0u64, u64::saturating_add);
 
         let unique_bytes = if path == &root {
             closure_bytes
@@ -1363,18 +1283,15 @@ pub fn build_closure_tree(
         };
         let shared_bytes = closure_bytes.saturating_sub(unique_bytes);
 
-        nodes_by_path.insert(
-            path.clone(),
-            ClosureNode {
-                store_path: path.clone(),
-                name: display_store_node_name(path),
-                self_bytes: *self_bytes,
-                closure_bytes,
-                unique_bytes,
-                shared_bytes,
-                direct_refs: direct_refs.clone(),
-            },
-        );
+        nodes_by_path.insert(path.clone(), ClosureNode {
+            store_path: path.clone(),
+            name: display_store_node_name(path),
+            self_bytes: *self_bytes,
+            closure_bytes,
+            unique_bytes,
+            shared_bytes,
+            direct_refs: direct_refs.clone(),
+        });
     }
 
     let tree_lines = build_tree_lines(&root, &nodes_by_path, total_closure_bytes, max_depth, false);
@@ -1411,12 +1328,7 @@ pub fn render_closure_tree(report: &ClosureTreeReport, color: bool) -> String {
             report.total_paths
         );
     } else {
-        let _ = writeln!(
-            out,
-            "{}  {total_str}  ({} paths)",
-            display_store_node_name(&report.root),
-            report.total_paths
-        );
+        let _ = writeln!(out, "{}  {total_str}  ({} paths)", display_store_node_name(&report.root), report.total_paths);
     }
 
     if !color {
@@ -1427,19 +1339,10 @@ pub fn render_closure_tree(report: &ClosureTreeReport, color: bool) -> String {
         return out;
     }
 
-    let nodes_by_path: HashMap<PathBuf, ClosureNode> = report
-        .nodes
-        .iter()
-        .map(|n| (n.store_path.clone(), n.clone()))
-        .collect();
+    let nodes_by_path: HashMap<PathBuf, ClosureNode> =
+        report.nodes.iter().map(|n| (n.store_path.clone(), n.clone())).collect();
     let max_depth = report.tree_lines.len().max(1);
-    let colored_lines = build_tree_lines(
-        &report.root,
-        &nodes_by_path,
-        report.total_closure_bytes,
-        max_depth,
-        true,
-    );
+    let colored_lines = build_tree_lines(&report.root, &nodes_by_path, report.total_closure_bytes, max_depth, true);
     for line in colored_lines {
         out.push_str(&line);
         out.push('\n');
@@ -1498,10 +1401,7 @@ pub fn diff_closure_paths(before: &Path, after: &Path) -> Result<ClosureDiffRepo
         }
     }
 
-    let net_delta_bytes = saturating_i64_delta(
-        before_report.total_closure_bytes,
-        after_report.total_closure_bytes,
-    );
+    let net_delta_bytes = saturating_i64_delta(before_report.total_closure_bytes, after_report.total_closure_bytes);
 
     Ok(ClosureDiffReport {
         before: before_report.root,
@@ -1596,17 +1496,16 @@ fn detect_store_prefixes(root: &Path) -> Vec<Vec<u8>> {
             custom.push('/');
         }
         let custom_bytes = custom.into_bytes();
-        if !prefixes.contains(&custom_bytes) && root.file_name().and_then(OsStr::to_str).is_some_and(|n| split_store_basename(n).is_some()) {
+        if !prefixes.contains(&custom_bytes)
+            && root.file_name().and_then(OsStr::to_str).is_some_and(|n| split_store_basename(n).is_some())
+        {
             prefixes.push(custom_bytes);
         }
     }
     prefixes
 }
 
-fn scan_node_size_and_refs(
-    node_path: &Path,
-    store_prefixes: &[Vec<u8>],
-) -> Result<(u64, Vec<PathBuf>), RunError> {
+fn scan_node_size_and_refs(node_path: &Path, store_prefixes: &[Vec<u8>]) -> Result<(u64, Vec<PathBuf>), RunError> {
     let mut total_bytes: u64 = 0;
     let mut refs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut stack: Vec<PathBuf> = vec![node_path.to_path_buf()];
@@ -1639,12 +1538,8 @@ fn scan_node_size_and_refs(
             total_bytes = total_bytes.saturating_add(meta.len());
             if scanned_bytes < MAX_SCAN_BYTES_PER_NODE {
                 let budget = (MAX_SCAN_BYTES_PER_NODE - scanned_bytes).min(MAX_SCAN_BYTES_PER_FILE);
-                scanned_bytes = scanned_bytes.saturating_add(scan_file_for_refs(
-                    &current,
-                    store_prefixes,
-                    budget,
-                    &mut refs,
-                ));
+                scanned_bytes =
+                    scanned_bytes.saturating_add(scan_file_for_refs(&current, store_prefixes, budget, &mut refs));
             }
         }
     }
@@ -1652,12 +1547,7 @@ fn scan_node_size_and_refs(
     Ok((total_bytes, refs.into_iter().collect()))
 }
 
-fn scan_file_for_refs(
-    path: &Path,
-    store_prefixes: &[Vec<u8>],
-    max_bytes: usize,
-    out: &mut BTreeSet<PathBuf>,
-) -> usize {
+fn scan_file_for_refs(path: &Path, store_prefixes: &[Vec<u8>], max_bytes: usize, out: &mut BTreeSet<PathBuf>) -> usize {
     let Ok(mut file) = fs::File::open(path) else {
         return 0;
     };
@@ -1689,11 +1579,7 @@ fn scan_file_for_refs(
     total_read
 }
 
-fn extract_store_refs_from_slice(
-    data: &[u8],
-    store_prefixes: &[Vec<u8>],
-    out: &mut BTreeSet<PathBuf>,
-) {
+fn extract_store_refs_from_slice(data: &[u8], store_prefixes: &[Vec<u8>], out: &mut BTreeSet<PathBuf>) {
     for prefix in store_prefixes {
         if prefix.is_empty() || data.len() < prefix.len() + NIX_BASE32_HASH_LEN + 2 {
             continue;
@@ -1712,10 +1598,7 @@ fn extract_store_refs_from_slice(
             {
                 let name_start = hash_end + 1;
                 let mut name_end = name_start;
-                while name_end < data.len()
-                    && name_end - name_start < 211
-                    && is_store_name_byte(data[name_end])
-                {
+                while name_end < data.len() && name_end - name_start < 211 && is_store_name_byte(data[name_end]) {
                     name_end += 1;
                 }
                 if name_end > name_start
@@ -1848,10 +1731,7 @@ fn render_tree_branch(
             node.name
         )
     } else {
-        format!(
-            "{prefix}{connector}{}  {size_str} ({pct:4.1}%, self {self_str}){shared_marker}",
-            node.name
-        )
+        format!("{prefix}{connector}{}  {size_str} ({pct:4.1}%, self {self_str}){shared_marker}", node.name)
     };
     lines.push(line);
 
@@ -1878,34 +1758,21 @@ fn render_tree_branch(
     }
 }
 
-fn sorted_children(
-    direct_refs: &[PathBuf],
-    nodes_by_path: &HashMap<PathBuf, ClosureNode>,
-) -> Vec<PathBuf> {
-    let mut children: Vec<PathBuf> = direct_refs
-        .iter()
-        .filter(|p| nodes_by_path.contains_key(*p))
-        .cloned()
-        .collect();
+fn sorted_children(direct_refs: &[PathBuf], nodes_by_path: &HashMap<PathBuf, ClosureNode>) -> Vec<PathBuf> {
+    let mut children: Vec<PathBuf> = direct_refs.iter().filter(|p| nodes_by_path.contains_key(*p)).cloned().collect();
     children.sort_by(|a, b| {
         let na = &nodes_by_path[a];
         let nb = &nodes_by_path[b];
-        nb.closure_bytes
-            .cmp(&na.closure_bytes)
-            .then_with(|| na.name.cmp(&nb.name))
+        nb.closure_bytes.cmp(&na.closure_bytes).then_with(|| na.name.cmp(&nb.name))
     });
     children
 }
 
-fn aggregate_closure_packages(
-    nodes: &[ClosureNode],
-) -> BTreeMap<String, (Option<String>, u64)> {
+fn aggregate_closure_packages(nodes: &[ClosureNode]) -> BTreeMap<String, (Option<String>, u64)> {
     let mut grouped: BTreeMap<String, (BTreeSet<String>, u64)> = BTreeMap::new();
     for node in nodes {
         let (pkg_name, version) = split_package_name_version(&node.name);
-        let entry = grouped
-            .entry(pkg_name.to_string())
-            .or_insert_with(|| (BTreeSet::new(), 0));
+        let entry = grouped.entry(pkg_name.to_string()).or_insert_with(|| (BTreeSet::new(), 0));
         if let Some(ver) = version {
             entry.0.insert(ver.to_string());
         }
@@ -1961,10 +1828,7 @@ fn split_store_basename(basename: &str) -> Option<(&str, &str)> {
     if !bytes[..NIX_BASE32_HASH_LEN].iter().all(|&b| is_nix_base32(b)) {
         return None;
     }
-    Some((
-        &basename[..NIX_BASE32_HASH_LEN],
-        &basename[NIX_BASE32_HASH_LEN + 1..],
-    ))
+    Some((&basename[..NIX_BASE32_HASH_LEN], &basename[NIX_BASE32_HASH_LEN + 1..]))
 }
 
 fn display_store_node_name(path: &Path) -> String {
@@ -2063,18 +1927,17 @@ fn colorize(text: &str, ansi: &str, color: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tempfile::TempDir;
+
+    use super::*;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()
     }
 
     fn write_canonical_index(path: &Path, entries: &[(&str, &str, Option<&str>)]) {
-        let mut out = format!(
-            "{{\"schema\":\"{NIX_INDEX_SCHEMA}\",\"system\":\"{}\",\"entries\":[\n",
-            current_nix_system()
-        );
+        let mut out =
+            format!("{{\"schema\":\"{NIX_INDEX_SCHEMA}\",\"system\":\"{}\",\"entries\":[\n", current_nix_system());
         for (idx, (bin, attr, sp)) in entries.iter().enumerate() {
             let line = serde_json::to_string(&(bin, attr, sp)).expect("serialize entry");
             out.push_str(&line);
@@ -2095,7 +1958,11 @@ mod tests {
         assert!(should_auto_enable_nix_compat(&s(&["mantle", "build", "flake.nix"])));
         assert!(should_auto_enable_nix_compat(&s(&["mantle", "build", "./sub/flake.nix#default"])));
         assert!(should_auto_enable_nix_compat(&s(&["mantle", "build", "/tmp/foo.drv"])));
-        assert!(should_auto_enable_nix_compat(&s(&["mantle", "tree", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"])));
+        assert!(should_auto_enable_nix_compat(&s(&[
+            "mantle",
+            "tree",
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"
+        ])));
         assert!(should_auto_enable_nix_compat(&s(&["mantle", "try", "rg"])));
         assert!(should_auto_enable_nix_compat(&s(&["x", "jq"])));
         assert!(should_auto_enable_nix_compat(&s(&["mantle", "--json", "search", "ripgrep"])));
@@ -2144,15 +2011,12 @@ mod tests {
 
         let idx_path = tmp.path().join("index.json");
         let rg_sp = rg_store.to_string_lossy().into_owned();
-        write_canonical_index(
-            &idx_path,
-            &[
-                ("jq", "jq", None),
-                ("jq", "python3Packages.jq", None),
-                ("rg", "ripgrep", Some(rg_sp.as_str())),
-                ("rg", "pkgsStatic.ripgrep", None),
-            ],
-        );
+        write_canonical_index(&idx_path, &[
+            ("jq", "jq", None),
+            ("jq", "python3Packages.jq", None),
+            ("rg", "ripgrep", Some(rg_sp.as_str())),
+            ("rg", "pkgsStatic.ripgrep", None),
+        ]);
 
         let rg = resolve_try_spec("nixpkgs#rg", Some(&idx_path), std::slice::from_ref(&store_dir));
         assert_eq!(rg.input, "nixpkgs#rg");
@@ -2185,14 +2049,11 @@ mod tests {
         fs::write(rip_store.join("bin/rg"), b"elf").expect("write");
 
         let idx_path = tmp.path().join("index.json");
-        write_canonical_index(
-            &idx_path,
-            &[
-                ("grep-rip", "my-ripgrep-wrapper", None),
-                ("rg", "ripgrep", None),
-                ("rga", "ripgrep-all", None),
-            ],
-        );
+        write_canonical_index(&idx_path, &[
+            ("grep-rip", "my-ripgrep-wrapper", None),
+            ("rg", "ripgrep", None),
+            ("rga", "ripgrep-all", None),
+        ]);
 
         let hits = search_packages("ripgrep", Some(&idx_path), &[store_dir], 10).expect("search");
         assert_eq!(hits.len(), 3);
@@ -2229,13 +2090,8 @@ mod tests {
         assert_eq!(r1.packages, s(&["jq", "ripgrep"]));
 
         // Add again -> idempotent.
-        let r2 = edit_manifest_packages(
-            &manifest,
-            ManifestPkgOp::Add,
-            &s(&["nixpkgs#jq", "fd"]),
-            false,
-        )
-        .expect("add fd");
+        let r2 =
+            edit_manifest_packages(&manifest, ManifestPkgOp::Add, &s(&["nixpkgs#jq", "fd"]), false).expect("add fd");
         assert!(!r2.created);
         assert_eq!(r2.added, s(&["fd"]));
         assert_eq!(r2.unchanged, s(&["jq"]));
@@ -2258,13 +2114,8 @@ mod tests {
         );
         fs::write(&custom, custom_src).expect("write custom");
 
-        let r3 = edit_manifest_packages(
-            &custom,
-            ManifestPkgOp::Remove,
-            &s(&["jq", "missing-pkg"]),
-            false,
-        )
-        .expect("remove jq");
+        let r3 = edit_manifest_packages(&custom, ManifestPkgOp::Remove, &s(&["jq", "missing-pkg"]), false)
+            .expect("remove jq");
         assert_eq!(r3.removed, s(&["jq"]));
         assert_eq!(r3.unchanged, s(&["missing-pkg"]));
         assert_eq!(r3.packages, s(&["ripgrep"]));
@@ -2299,38 +2150,18 @@ mod tests {
 
         fs::write(glibc_old.join("libc.so"), vec![b'x'; 1000]).expect("write");
         fs::write(glibc_new.join("libc.so"), vec![b'y'; 1200]).expect("write");
-        fs::write(
-            liba.join("liba.so"),
-            format!("ref:{}\n", glibc_old.display()),
-        )
-        .expect("write");
-        fs::write(
-            libb.join("libb.so"),
-            format!("ref:{}\n{}", glibc_old.display(), "z".repeat(400)),
-        )
-        .expect("write");
+        fs::write(liba.join("liba.so"), format!("ref:{}\n", glibc_old.display())).expect("write");
+        fs::write(libb.join("libb.so"), format!("ref:{}\n{}", glibc_old.display(), "z".repeat(400))).expect("write");
         fs::write(libc_extra.join("extra.so"), vec![b'e'; 500]).expect("write");
 
         // app_v1 -> liba + libb (both reference glibc_old, so glibc_old is shared!)
-        fs::write(
-            app_v1.join("bin"),
-            format!("{}\n{}\n", liba.display(), libb.display()),
-        )
-        .expect("write");
+        fs::write(app_v1.join("bin"), format!("{}\n{}\n", liba.display(), libb.display())).expect("write");
         // app_v2 -> glibc_new + extra (liba & libb removed, extra added, glibc upgraded)
-        fs::write(
-            app_v2.join("bin"),
-            format!("{}\n{}\n", glibc_new.display(), libc_extra.display()),
-        )
-        .expect("write");
+        fs::write(app_v2.join("bin"), format!("{}\n{}\n", glibc_new.display(), libc_extra.display())).expect("write");
 
         let tree = build_closure_tree(&app_v1, 8).expect("build tree");
         assert_eq!(tree.total_paths, 4);
-        let liba_node = tree
-            .nodes
-            .iter()
-            .find(|n| n.store_path == liba)
-            .expect("liba node");
+        let liba_node = tree.nodes.iter().find(|n| n.store_path == liba).expect("liba node");
         assert_eq!(liba_node.unique_bytes, liba_node.self_bytes);
         assert_eq!(liba_node.shared_bytes, 1000);
         assert_eq!(liba_node.closure_bytes, liba_node.self_bytes + 1000);
@@ -2364,9 +2195,7 @@ mod tests {
             .flatten()
             .map(|e| e.path())
             .find(|p| {
-                p.file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|n| n.contains("-jq-") && !n.ends_with(".drv"))
+                p.file_name().and_then(OsStr::to_str).is_some_and(|n| n.contains("-jq-") && !n.ends_with(".drv"))
                     && p.join("bin/jq").is_file()
             })
             .map(|p| p.join("bin/jq"));

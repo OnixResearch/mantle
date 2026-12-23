@@ -656,6 +656,16 @@ mod tests {
         // Empty file and >256 KiB file to exercise streaming path inside the parallel pipeline.
         std::fs::write(root.join("empty"), b"").unwrap();
         std::fs::write(root.join("large-stream.bin"), vec![0x5Au8; 300 * 1024]).unwrap();
+        // 4-level nested subtrees (like nixpkgs/pkgs/by-name/aa/pkg) to exercise depth-3 parallel walk.
+        for g1 in ["pkgs", "nixos"] {
+            for g2 in ["by-name", "modules"] {
+                for g3 in ["aa", "ab", "ac", "ad", "ae", "af"] {
+                    let leaf_dir = root.join(g1).join(g2).join(g3);
+                    std::fs::create_dir_all(&leaf_dir).unwrap();
+                    std::fs::write(leaf_dir.join("package.nix"), format!("{g1}/{g2}/{g3}\n")).unwrap();
+                }
+            }
+        }
 
         let (expected_size, expected_sha256) = nar::hash_path_with_case_hack(&root, nar::CaseHack::Disabled).unwrap();
         let observed = observe_path(

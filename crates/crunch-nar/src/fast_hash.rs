@@ -19,6 +19,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 use nix_archive::nar;
@@ -35,8 +37,10 @@ const STREAM_READ_BUF_BYTES: usize = 128 * 1024;
 const PREFETCH_FILE_MAX_BYTES: u64 = 256 * 1024;
 const PARALLEL_LEAF_THRESHOLD: usize = 16;
 const PARALLEL_BATCH_SIZE: usize = 64;
-const MAX_WORKERS: usize = 8;
-const MAX_IN_FLIGHT_BATCHES: usize = 16;
+const PARALLEL_WALK_SPLIT_DEPTH: usize = 3;
+const PARALLEL_WALK_MIN_SUBTREES: usize = 4;
+const MAX_WORKERS: usize = 12;
+const MAX_IN_FLIGHT_BATCHES: usize = 24;
 const CASE_HACK_SUFFIX: &[u8] = b"~nix~case~hack~";
 const ZERO_PAD: [u8; 8] = [0u8; 8];
 
@@ -178,6 +182,18 @@ enum NarPlanOp {
     CloseEntry,
     CloseDir,
 }
+
+enum TopPlanOp {
+    Direct(NarPlanOp),
+    SubtreeSlot(usize),
+}
+
+struct PendingSubtree {
+    path: PathBuf,
+    depth: usize,
+}
+
+type SubtreePlanResult = Result<(Vec<NarPlanOp>, Vec<LeafTask>), FilesystemNarError>;
 
 enum LeafTask {
     Regular(PathBuf),
@@ -329,6 +345,191 @@ fn write_prefetched_leaf(
         }
     }
     Ok(())
+}
+
+fn build_dir_plan_shallow(
+    dir_path: &Path,
+    case_hack: CaseHackPolicy,
+    depth: usize,
+    top_ops: &mut Vec<TopPlanOp>,
+    top_leaves: &mut Vec<LeafTask>,
+    pending: &mut Vec<PendingSubtree>,
+) -> Result<(), FilesystemNarError> {
+    if depth >= MAX_DEPTH {
+        return Err(FilesystemNarError::Upstream(nar::Error::MaxDepth(MAX_DEPTH)));
+    }
+    top_ops.push(TopPlanOp::Direct(NarPlanOp::OpenDir));
+
+    let mut entries: Vec<DirEntrySortItem> = Vec::new();
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        let disk = entry.file_name();
+        let bytes = disk.as_bytes();
+        let archive_len = if case_hack == CaseHackPolicy::Enabled {
+            find_subslice(bytes, CASE_HACK_SUFFIX).unwrap_or(bytes.len())
+        } else {
+            bytes.len()
+        };
+        let file_type = entry.file_type().ok();
+        entries.push(DirEntrySortItem {
+            disk,
+            archive_len,
+            child_path: entry.path(),
+            file_type,
+        });
+    }
+    entries.sort_by(|a, b| a.archive_bytes().cmp(b.archive_bytes()));
+
+    if case_hack == CaseHackPolicy::Enabled {
+        for pair in entries.windows(2) {
+            if pair[0].archive_bytes() == pair[1].archive_bytes() {
+                return Err(FilesystemNarError::Upstream(nar::Error::CaseHackEncodeCollision(
+                    pair[0].child_path.clone(),
+                    pair[1].child_path.clone(),
+                )));
+            }
+        }
+    }
+
+    for item in entries {
+        let archive_name: Box<[u8]> = item.archive_bytes().into();
+        let ft = match item.file_type {
+            Some(ft) => ft,
+            None => fs::symlink_metadata(&item.child_path)?.file_type(),
+        };
+        top_ops.push(TopPlanOp::Direct(NarPlanOp::EntryName(archive_name)));
+        if ft.is_symlink() {
+            if depth + 1 >= MAX_DEPTH {
+                return Err(FilesystemNarError::Upstream(nar::Error::MaxDepth(MAX_DEPTH)));
+            }
+            let idx = top_leaves.len();
+            top_leaves.push(LeafTask::Symlink(item.child_path));
+            top_ops.push(TopPlanOp::Direct(NarPlanOp::Leaf(idx)));
+        } else if ft.is_file() {
+            if depth + 1 >= MAX_DEPTH {
+                return Err(FilesystemNarError::Upstream(nar::Error::MaxDepth(MAX_DEPTH)));
+            }
+            let idx = top_leaves.len();
+            top_leaves.push(LeafTask::Regular(item.child_path));
+            top_ops.push(TopPlanOp::Direct(NarPlanOp::Leaf(idx)));
+        } else if ft.is_dir() {
+            if depth + 1 >= PARALLEL_WALK_SPLIT_DEPTH {
+                let slot = pending.len();
+                pending.push(PendingSubtree {
+                    path: item.child_path,
+                    depth: depth + 1,
+                });
+                top_ops.push(TopPlanOp::SubtreeSlot(slot));
+            } else {
+                build_dir_plan_shallow(&item.child_path, case_hack, depth + 1, top_ops, top_leaves, pending)?;
+            }
+        } else {
+            return Err(FilesystemNarError::Upstream(nar::Error::UnsupportedFileType(item.child_path)));
+        }
+        top_ops.push(TopPlanOp::Direct(NarPlanOp::CloseEntry));
+    }
+
+    top_ops.push(TopPlanOp::Direct(NarPlanOp::CloseDir));
+    Ok(())
+}
+
+fn build_root_dir_plan(
+    root_path: &Path,
+    case_hack: CaseHackPolicy,
+) -> Result<(Vec<NarPlanOp>, Vec<LeafTask>), FilesystemNarError> {
+    let mut top_ops = Vec::with_capacity(256);
+    let mut top_leaves = Vec::with_capacity(128);
+    let mut pending = Vec::new();
+    build_dir_plan_shallow(root_path, case_hack, 0, &mut top_ops, &mut top_leaves, &mut pending)?;
+
+    if pending.is_empty() {
+        let ops = top_ops
+            .into_iter()
+            .map(|op| match op {
+                TopPlanOp::Direct(inner) => inner,
+                TopPlanOp::SubtreeSlot(_) => unreachable!("pending is empty"),
+            })
+            .collect();
+        return Ok((ops, top_leaves));
+    }
+
+    let mut completed: Vec<Option<SubtreePlanResult>> = (0..pending.len()).map(|_| None).collect();
+    if pending.len() < PARALLEL_WALK_MIN_SUBTREES {
+        for (slot, sub) in pending.iter().enumerate() {
+            let mut sub_ops = Vec::new();
+            let mut sub_leaves = Vec::new();
+            let res = build_dir_plan(&sub.path, case_hack, sub.depth, &mut sub_ops, &mut sub_leaves)
+                .map(|()| (sub_ops, sub_leaves));
+            completed[slot] = Some(res);
+        }
+    } else {
+        let worker_count = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_WORKERS)
+            .min(pending.len())
+            .max(1);
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<SubtreePlanResult>>> = (0..pending.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let next_ref = &next_idx;
+                let pending_ref = &pending;
+                let slots_ref = &slots;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= pending_ref.len() {
+                            return;
+                        }
+                        let sub = &pending_ref[idx];
+                        let mut sub_ops = Vec::with_capacity(64);
+                        let mut sub_leaves = Vec::with_capacity(32);
+                        let res = build_dir_plan(&sub.path, case_hack, sub.depth, &mut sub_ops, &mut sub_leaves)
+                            .map(|()| (sub_ops, sub_leaves));
+                        if let Ok(mut guard) = slots_ref[idx].lock() {
+                            *guard = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+        for (idx, cell) in slots.into_iter().enumerate() {
+            completed[idx] = cell.into_inner().ok().flatten();
+        }
+    }
+
+    // Stitch subtrees back in exact canonical order with contiguous leaf indices.
+    let mut top_leaf_slots: Vec<Option<LeafTask>> = top_leaves.into_iter().map(Some).collect();
+    let mut ops = Vec::with_capacity(top_ops.len());
+    let mut leaves = Vec::with_capacity(top_leaf_slots.len());
+    for op in top_ops {
+        match op {
+            TopPlanOp::Direct(NarPlanOp::Leaf(orig_idx)) => {
+                if let Some(task) = top_leaf_slots[orig_idx].take() {
+                    let new_idx = leaves.len();
+                    leaves.push(task);
+                    ops.push(NarPlanOp::Leaf(new_idx));
+                }
+            }
+            TopPlanOp::Direct(other) => ops.push(other),
+            TopPlanOp::SubtreeSlot(slot) => {
+                let res = completed[slot]
+                    .take()
+                    .ok_or_else(|| FilesystemNarError::Worker(format!("missing subtree plan slot {slot}")))?;
+                let (sub_ops, sub_leaves) = res?;
+                let base = leaves.len();
+                leaves.extend(sub_leaves);
+                ops.reserve(sub_ops.len());
+                for sub_op in sub_ops {
+                    match sub_op {
+                        NarPlanOp::Leaf(i) => ops.push(NarPlanOp::Leaf(base + i)),
+                        other => ops.push(other),
+                    }
+                }
+            }
+        }
+    }
+    Ok((ops, leaves))
 }
 
 fn build_dir_plan(
@@ -595,9 +796,7 @@ pub(crate) fn observe_path_fast(
         return Err(FilesystemNarError::Upstream(nar::Error::UnsupportedFileType(path.to_path_buf())));
     }
 
-    let mut ops = Vec::with_capacity(256);
-    let mut leaves = Vec::with_capacity(128);
-    build_dir_plan(path, request.case_hack, 0, &mut ops, &mut leaves)?;
+    let (ops, leaves) = build_root_dir_plan(path, request.case_hack)?;
 
     if leaves.len() >= PARALLEL_LEAF_THRESHOLD {
         hash_planned_tree_parallel(&mut writer, &ops, &leaves)?;

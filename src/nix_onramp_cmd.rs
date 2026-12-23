@@ -338,6 +338,7 @@ pub(crate) fn run_compat_nix_why_depends(args: &[OsString]) -> Result<i32, RunEr
     let target_str = target.to_string_lossy().into_owned();
     assert!(!root_str.is_empty());
 
+    let mut daemon = crate::nix_daemon_client::NixDaemonClient::try_connect_default();
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut parent: BTreeMap<String, Option<String>> = BTreeMap::new();
     queue.push_back(root_str.clone());
@@ -348,7 +349,13 @@ pub(crate) fn run_compat_nix_why_depends(args: &[OsString]) -> Result<i32, RunEr
         if parent.len() >= MAX_WHY_DEPENDS_VISITED {
             break;
         }
-        let refs = scan_local_store_references(Path::new(&current)).unwrap_or_default();
+        let refs = if let Some(client) = daemon.as_mut()
+            && let Ok(Some(info)) = client.query_path_info(&current)
+        {
+            info.references
+        } else {
+            scan_local_store_references(Path::new(&current)).unwrap_or_default()
+        };
         for next in refs {
             if parent.contains_key(&next) {
                 continue;

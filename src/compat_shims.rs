@@ -13,11 +13,11 @@
 //!    `nix-shell`, `nix-store`, and `nix-prefetch-url` CLI invocations into structured
 //!    [`NixCompatAction`] / [`NixCompatDispatch`] actions for native Mantle dispatch.
 //! 4. Pure-Rust zero-Nix executors: [`cmd_compat_nix_hash`], [`cmd_compat_nix_flake`],
-//!    [`cmd_compat_nix_store_subcmd`], [`cmd_compat_nix_eval`], [`cmd_compat_nix_store_cli`],
-//!    and [`cmd_compat_nix_prefetch_url`].
-//! 5. [`cmd_compat_install`] — atomically installs guarded `# mantle-compat-shim-v1` POSIX
-//!    shims (`devenv`, `nix`, `nix-shell`, `nix-store`, `nix-prefetch-url`) into a bin directory
-//!    without clobbering real upstream binaries.
+//!    [`cmd_compat_nix_store_subcmd`], [`cmd_compat_nix_eval`], [`cmd_compat_nix_store_cli`], and
+//!    [`cmd_compat_nix_prefetch_url`].
+//! 5. [`cmd_compat_install`] — atomically installs guarded `# mantle-compat-shim-v1` POSIX shims
+//!    (`devenv`, `nix`, `nix-shell`, `nix-store`, `nix-prefetch-url`) into a bin directory without
+//!    clobbering real upstream binaries.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -169,7 +169,8 @@ pub enum NixCompatAction {
     Develop { args: Vec<OsString> },
     /// `nix print-dev-env [--json] [ref]` -> emit shell or JSON dev environment.
     PrintDevEnv { json: bool, flake_ref: Option<String> },
-    /// `nix shell nixpkgs#foo ... [-c ...]` or `nix-shell -p foo bar [--run cmd | --command cmd] [--pure]`.
+    /// `nix shell nixpkgs#foo ... [-c ...]` or `nix-shell -p foo bar [--run cmd | --command cmd]
+    /// [--pure]`.
     AdhocShell {
         packages: Vec<String>,
         command: Vec<OsString>,
@@ -191,7 +192,8 @@ pub enum NixCompatDispatch {
     Develop { args: Vec<OsString> },
     /// `nix print-dev-env [--json] [ref]` -> emit shell or JSON dev environment.
     PrintDevEnv { json: bool, flake_ref: Option<String> },
-    /// `nix shell nixpkgs#foo ... [-c ...]` or `nix-shell -p foo bar [--run cmd | --command cmd] [--pure]`.
+    /// `nix shell nixpkgs#foo ... [-c ...]` or `nix-shell -p foo bar [--run cmd | --command cmd]
+    /// [--pure]`.
     AdhocShell {
         packages: Vec<String>,
         command: Vec<OsString>,
@@ -212,13 +214,12 @@ pub enum NixCompatDispatch {
         args: Vec<OsString>,
     },
     /// `nix store verify|sign|gc ...` -> delegate to `mantle store <subcommand>`.
-    StorePassthrough {
-        subcommand: String,
-        args: Vec<OsString>,
-    },
-    /// `nix store ping|ls|path-info|prefetch-file ...` -> execute via [`cmd_compat_nix_store_subcmd`].
+    StorePassthrough { subcommand: String, args: Vec<OsString> },
+    /// `nix store ping|ls|path-info|prefetch-file ...` -> execute via
+    /// [`cmd_compat_nix_store_subcmd`].
     StoreDirect { args: Vec<OsString> },
-    /// `nix hash file|path|convert|to-sri|to-base32|to-base16 ...` -> execute via [`cmd_compat_nix_hash`].
+    /// `nix hash file|path|convert|to-sri|to-base32|to-base16 ...` -> execute via
+    /// [`cmd_compat_nix_hash`].
     Hash { args: Vec<OsString> },
     /// `nix flake metadata|show ...` -> execute via [`cmd_compat_nix_flake`].
     Flake { args: Vec<OsString> },
@@ -340,11 +341,7 @@ pub fn render_devenv_print_dev_env(cwd: &Path, system: &str, json: bool) -> Resu
     let lock = import_from_devenv_dir(cwd, system)?;
     let host_env = snapshot_host_env();
     let plan = build_activation_plan(&lock, &host_env, &ExecMode::Interactive, false)?;
-    let fmt = if json {
-        PrintEnvFormat::Json
-    } else {
-        PrintEnvFormat::Sh
-    };
+    let fmt = if json { PrintEnvFormat::Json } else { PrintEnvFormat::Sh };
     render_print_env(&plan, fmt, &lock.store_paths)
         .map_err(|err| RunError::Internal(format!("rendering devenv print-dev-env: {err}")))
 }
@@ -450,7 +447,8 @@ fn cmd_devenv_shell(args: &[OsString], cwd: &Path, system: &str) -> Result<i32, 
     }
 
     let mut cmd = if !command_argv.is_empty() {
-        let program = resolve_in_activation_path(&command_argv[0], &plan.path).unwrap_or_else(|| command_argv[0].clone());
+        let program =
+            resolve_in_activation_path(&command_argv[0], &plan.path).unwrap_or_else(|| command_argv[0].clone());
         let mut c = Command::new(program);
         c.args(&command_argv[1..]);
         c
@@ -466,9 +464,7 @@ fn cmd_devenv_shell(args: &[OsString], cwd: &Path, system: &str) -> Result<i32, 
     apply_activation_env(&mut cmd, &plan)
         .map_err(|err| RunError::Internal(format!("applying devenv shell env: {err}")))?;
 
-    let status = cmd
-        .status()
-        .map_err(|err| RunError::Internal(format!("launching devenv shell command: {err}")))?;
+    let status = cmd.status().map_err(|err| RunError::Internal(format!("launching devenv shell command: {err}")))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -579,9 +575,8 @@ fn cmd_devenv_tasks_run(
                         RunError::Internal(format!("creating directory '{}': {err}", parent.display()))
                     })?;
                 }
-                fs::write(&path, dag_ncl.as_bytes()).map_err(|err| {
-                    RunError::Internal(format!("writing Lattice DAG to '{}': {err}", path.display()))
-                })?;
+                fs::write(&path, dag_ncl.as_bytes())
+                    .map_err(|err| RunError::Internal(format!("writing Lattice DAG to '{}': {err}", path.display())))?;
                 println!("wrote Lattice task DAG ({} task(s)) to {}", order.len(), path.display());
             }
             None => {
@@ -608,8 +603,7 @@ fn cmd_devenv_tasks_run(
     let activation_plan = try_load_optional_devenv_plan(cwd, system);
 
     if let Some(lattice_bin) = find_lattice_binary()
-        && let Some(exit_code) =
-            try_run_tasks_via_lattice(&lattice_bin, tasks, &order, cwd, activation_plan.as_ref())?
+        && let Some(exit_code) = try_run_tasks_via_lattice(&lattice_bin, tasks, &order, cwd, activation_plan.as_ref())?
     {
         return Ok(exit_code);
     }
@@ -633,10 +627,7 @@ fn cmd_devenv_up(args: &[OsString], cwd: &Path, system: &str) -> Result<i32, Run
 
     let devenv_nix_path = cwd.join("devenv.nix");
     if !devenv_nix_path.is_file() {
-        return Err(RunError::Internal(format!(
-            "no devenv.nix found in '{}' for `devenv up`",
-            cwd.display()
-        )));
+        return Err(RunError::Internal(format!("no devenv.nix found in '{}' for `devenv up`", cwd.display())));
     }
     let source = read_bounded_text(&devenv_nix_path, MAX_DEVENV_NIX_BYTES)?;
     let processes = parse_devenv_processes(&source)?;
@@ -676,10 +667,7 @@ fn cmd_devenv_processes(args: &[OsString], cwd: &Path, system: &str) -> Result<i
             }
             let plans = plan_devenv_processes_systemd(&processes, cwd);
             for plan in &plans {
-                let exec = processes
-                    .get(&plan.name)
-                    .map(|p| summarize_single_line(&p.exec))
-                    .unwrap_or_default();
+                let exec = processes.get(&plan.name).map(|p| summarize_single_line(&p.exec)).unwrap_or_default();
                 println!("{} (unit={}): {exec}", plan.name, plan.unit_name);
             }
             Ok(0)
@@ -760,11 +748,10 @@ pub fn parse_devenv_tasks_json(json_str: &str) -> Result<BTreeMap<String, Devenv
             for item in items {
                 let mut raw: EvaluatedDevenvTaskJson = serde_json::from_value(item)
                     .map_err(|err| RunError::Internal(format!("decoding evaluated devenv task entry: {err}")))?;
-                let name = raw
-                    .name
-                    .take()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| RunError::Internal("evaluated devenv task entry missing non-empty 'name'".into()))?;
+                let name =
+                    raw.name.take().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                        RunError::Internal("evaluated devenv task entry missing non-empty 'name'".into())
+                    })?;
                 insert_evaluated_task(&mut tasks, name, raw)?;
             }
         }
@@ -784,9 +771,7 @@ pub fn parse_devenv_tasks_json(json_str: &str) -> Result<BTreeMap<String, Devenv
             }
         }
         _ => {
-            return Err(RunError::Internal(
-                "evaluated devenv tasks JSON must be a JSON array or object".into(),
-            ));
+            return Err(RunError::Internal("evaluated devenv tasks JSON must be a JSON array or object".into()));
         }
     }
 
@@ -799,29 +784,21 @@ fn insert_evaluated_task(
     raw: EvaluatedDevenvTaskJson,
 ) -> Result<(), RunError> {
     if !tasks.contains_key(&name) && tasks.len() >= MAX_TASKS_COUNT {
-        return Err(RunError::Internal(format!(
-            "devenv tasks JSON count exceeds limit of {MAX_TASKS_COUNT}"
-        )));
+        return Err(RunError::Internal(format!("devenv tasks JSON count exceeds limit of {MAX_TASKS_COUNT}")));
     }
-    let exec = raw
-        .command
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| raw.exec.filter(|s| !s.trim().is_empty()));
+    let exec = raw.command.filter(|s| !s.trim().is_empty()).or_else(|| raw.exec.filter(|s| !s.trim().is_empty()));
     let description = raw.description.filter(|s| !s.trim().is_empty());
     let status = raw.status.filter(|s| !s.trim().is_empty());
     let cwd = raw.cwd.filter(|s| !s.trim().is_empty());
-    tasks.insert(
-        name.clone(),
-        DevenvTask {
-            name,
-            description,
-            exec,
-            status,
-            before: raw.before,
-            after: raw.after,
-            cwd,
-        },
-    );
+    tasks.insert(name.clone(), DevenvTask {
+        name,
+        description,
+        exec,
+        status,
+        before: raw.before,
+        after: raw.after,
+        cwd,
+    });
     Ok(())
 }
 
@@ -1112,10 +1089,7 @@ impl<'a> NixAttrParser<'a> {
         loop {
             self.skip_ws_and_comments();
             if self.pos >= self.bytes.len() {
-                return Err(RunError::Eval(format!(
-                    "unterminated attrset for devenv task '{}'",
-                    task.name
-                )));
+                return Err(RunError::Eval(format!("unterminated attrset for devenv task '{}'", task.name)));
             }
             if self.peek() == Some(b'}') {
                 self.pos += 1;
@@ -1275,10 +1249,7 @@ impl<'a> NixAttrParser<'a> {
         loop {
             self.skip_ws_and_comments();
             if self.pos >= self.bytes.len() {
-                return Err(RunError::Eval(format!(
-                    "unterminated attrset for devenv process '{}'",
-                    proc_def.name
-                )));
+                return Err(RunError::Eval(format!("unterminated attrset for devenv process '{}'", proc_def.name)));
             }
             if self.peek() == Some(b'}') {
                 self.pos += 1;
@@ -1392,7 +1363,8 @@ impl<'a> NixAttrParser<'a> {
         }
     }
 
-    /// Detect and skip Nix lambda headers: `{ a, b, ... }:`, `{ a, ... }@args:`, `args@{ a, ... }:`, `pkgs:`.
+    /// Detect and skip Nix lambda headers: `{ a, b, ... }:`, `{ a, ... }@args:`, `args@{ a, ...
+    /// }:`, `pkgs:`.
     fn try_skip_lambda_header(&mut self) -> Result<bool, RunError> {
         let saved = self.pos;
 
@@ -1870,10 +1842,7 @@ fn is_nix_ident_continue(b: u8) -> bool {
 
 fn strip_nix_indented_string(raw: &str) -> String {
     // Strip a single immediate newline after opening `''`.
-    let body = raw
-        .strip_prefix("\r\n")
-        .or_else(|| raw.strip_prefix('\n'))
-        .unwrap_or(raw);
+    let body = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
 
     let mut lines: Vec<&str> = body.split('\n').collect();
     // If the final line before closing `''` contains only horizontal spaces/tabs, drop it.
@@ -1907,9 +1876,7 @@ fn get_or_insert_task<'a>(
     name: &str,
 ) -> Result<&'a mut DevenvTask, RunError> {
     if !tasks.contains_key(name) && tasks.len() >= MAX_TASKS_COUNT {
-        return Err(RunError::Internal(format!(
-            "devenv.nix task count exceeds limit of {MAX_TASKS_COUNT}"
-        )));
+        return Err(RunError::Internal(format!("devenv.nix task count exceeds limit of {MAX_TASKS_COUNT}")));
     }
     Ok(tasks.entry(name.to_string()).or_insert_with(|| DevenvTask {
         name: name.to_string(),
@@ -1922,9 +1889,7 @@ fn get_or_insert_process<'a>(
     name: &str,
 ) -> Result<&'a mut DevenvProcess, RunError> {
     if !processes.contains_key(name) && processes.len() >= MAX_PROCESSES_COUNT {
-        return Err(RunError::Internal(format!(
-            "devenv.nix process count exceeds limit of {MAX_PROCESSES_COUNT}"
-        )));
+        return Err(RunError::Internal(format!("devenv.nix process count exceeds limit of {MAX_PROCESSES_COUNT}")));
     }
     Ok(processes.entry(name.to_string()).or_insert_with(|| DevenvProcess {
         name: name.to_string(),
@@ -1945,10 +1910,7 @@ fn get_or_insert_process<'a>(
 ///
 /// Built-in devenv virtual lifecycle hooks (`devenv:*`, `processes:*`) that are not explicitly
 /// declared in `tasks` are ignored gracefully.
-pub fn resolve_task_dag(
-    tasks: &BTreeMap<String, DevenvTask>,
-    targets: &[String],
-) -> Result<Vec<String>, RunError> {
+pub fn resolve_task_dag(tasks: &BTreeMap<String, DevenvTask>, targets: &[String]) -> Result<Vec<String>, RunError> {
     if tasks.is_empty() && targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -2058,10 +2020,8 @@ pub fn resolve_task_dag(
     }
 
     if order.len() != selected.len() {
-        let cycle_nodes: Vec<String> = in_degree
-            .into_iter()
-            .filter_map(|(name, deg)| if deg > 0 { Some(name) } else { None })
-            .collect();
+        let cycle_nodes: Vec<String> =
+            in_degree.into_iter().filter_map(|(name, deg)| if deg > 0 { Some(name) } else { None }).collect();
         return Err(RunError::Internal(format!(
             "dependency cycle detected among devenv tasks: {}",
             cycle_nodes.join(" -> ")
@@ -2081,11 +2041,7 @@ fn is_virtual_devenv_hook(name: &str) -> bool {
 /// `SecretEnvVar`, `NodeConfig`, `Meta`, `Workflow`), a declarative `depends_on` table, and
 /// `nodes`/`edges`/`configs` (`command`) conforming to Lattice's Choregraph & `PortableWorkflow`
 /// contract so it can be directly imported and executed by `lattice import` + `lattice run`.
-pub fn render_tasks_lattice_dag(
-    tasks: &BTreeMap<String, DevenvTask>,
-    order: &[String],
-    project_dir: &Path,
-) -> String {
+pub fn render_tasks_lattice_dag(tasks: &BTreeMap<String, DevenvTask>, order: &[String], project_dir: &Path) -> String {
     let workflow_name = lattice_workflow_name(project_dir, order);
     let cwd_str = project_dir.to_string_lossy();
 
@@ -2119,16 +2075,10 @@ pub fn render_tasks_lattice_dag(
     }
 
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "# Generated by mantle zero-Nix devenv tasks -> Lattice Nickel DAG compiler."
-    );
+    let _ = writeln!(out, "# Generated by mantle zero-Nix devenv tasks -> Lattice Nickel DAG compiler.");
     let _ = writeln!(out, "# Project: {}", cwd_str);
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "let Port = {{ id | Number, label | String, type_tag | String }} in"
-    );
+    let _ = writeln!(out, "let Port = {{ id | Number, label | String, type_tag | String }} in");
     let _ = writeln!(
         out,
         "let Node = {{ id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port }} in"
@@ -2143,10 +2093,8 @@ pub fn render_tasks_lattice_dag(
         out,
         "let NodeConfig = {{ node_id | Number, kind | String, command | String, cwd | Array String, env | Array EnvVar, secret_env | Array SecretEnvVar, http_method | String, url | String, headers | Array EnvVar, body | Array String, file_operation | String, file_path | String, file_content | Array String, overwrite | Bool, allowed_roots | Array String, timeout_secs | Number, pipe_stdin | Bool }} in"
     );
-    let _ = writeln!(
-        out,
-        "let Meta = {{ name | String, description | String, created | String, modified | String }} in"
-    );
+    let _ =
+        writeln!(out, "let Meta = {{ name | String, description | String, created | String, modified | String }} in");
     let _ = writeln!(
         out,
         "let Workflow = {{ meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig }} in"
@@ -2179,12 +2127,7 @@ pub fn render_tasks_lattice_dag(
     for name in order {
         let deps_rendered = deps_by_name
             .get(name.as_str())
-            .map(|set| {
-                set.iter()
-                    .map(|d| nickel_string(d))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
+            .map(|set| set.iter().map(|d| nickel_string(d)).collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
         let _ = writeln!(out, "  {} = [{deps_rendered}],", nickel_string(name));
     }
@@ -2196,11 +2139,7 @@ pub fn render_tasks_lattice_dag(
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "  meta = {{");
     let _ = writeln!(out, "    name = {},", nickel_string(&workflow_name));
-    let _ = writeln!(
-        out,
-        "    description = {},",
-        nickel_string(&format!("devenv tasks DAG ({})", order.join(", ")))
-    );
+    let _ = writeln!(out, "    description = {},", nickel_string(&format!("devenv tasks DAG ({})", order.join(", "))));
     let _ = writeln!(out, "    created = \"{WORKFLOW_EPOCH_TIMESTAMP}\",");
     let _ = writeln!(out, "    modified = \"{WORKFLOW_EPOCH_TIMESTAMP}\",");
     let _ = writeln!(out, "  }},");
@@ -2212,10 +2151,7 @@ pub fn render_tasks_lattice_dag(
         let stdout_port = port_base + 1;
         let stderr_port = port_base + 2;
         let exit_port = port_base + 3;
-        let deps: Vec<&String> = deps_by_name
-            .get(name.as_str())
-            .map(|s| s.iter().collect())
-            .unwrap_or_default();
+        let deps: Vec<&String> = deps_by_name.get(name.as_str()).map(|s| s.iter().collect()).unwrap_or_default();
 
         let _ = writeln!(out, "    {{");
         let _ = writeln!(out, "      id = {node_id},");
@@ -2224,11 +2160,7 @@ pub fn render_tasks_lattice_dag(
         let _ = writeln!(out, "      y = 0,");
         let _ = writeln!(out, "      input_ports = [");
         if deps.is_empty() {
-            let _ = writeln!(
-                out,
-                "        {{ id = {}, label = \"stdin\", type_tag = \"string\" }},",
-                port_base + 10
-            );
+            let _ = writeln!(out, "        {{ id = {}, label = \"stdin\", type_tag = \"string\" }},", port_base + 10);
         } else {
             for (dep_idx, dep_name) in deps.iter().enumerate() {
                 let in_port = port_base + 10 + (dep_idx as u64);
@@ -2245,18 +2177,9 @@ pub fn render_tasks_lattice_dag(
         }
         let _ = writeln!(out, "      ],");
         let _ = writeln!(out, "      output_ports = [");
-        let _ = writeln!(
-            out,
-            "        {{ id = {stdout_port}, label = \"stdout\", type_tag = \"string\" }},"
-        );
-        let _ = writeln!(
-            out,
-            "        {{ id = {stderr_port}, label = \"stderr\", type_tag = \"string\" }},"
-        );
-        let _ = writeln!(
-            out,
-            "        {{ id = {exit_port}, label = \"exit\", type_tag = \"exitcode\" }},"
-        );
+        let _ = writeln!(out, "        {{ id = {stdout_port}, label = \"stdout\", type_tag = \"string\" }},");
+        let _ = writeln!(out, "        {{ id = {stderr_port}, label = \"stderr\", type_tag = \"string\" }},");
+        let _ = writeln!(out, "        {{ id = {exit_port}, label = \"exit\", type_tag = \"exitcode\" }},");
         let _ = writeln!(out, "      ],");
         let _ = writeln!(out, "    }},");
     }
@@ -2304,11 +2227,8 @@ fn render_task_shell_command(task: Option<&DevenvTask>) -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| ":".to_string());
 
-    if let Some(status_cmd) = task
-        .status
-        .as_deref()
-        .map(sanitize_nix_interpolations_for_shell)
-        .filter(|s| !s.trim().is_empty())
+    if let Some(status_cmd) =
+        task.status.as_deref().map(sanitize_nix_interpolations_for_shell).filter(|s| !s.trim().is_empty())
     {
         format!("if ({status_cmd}); then\n  :\nelse\n{exec_body}\nfi")
     } else {
@@ -2361,9 +2281,7 @@ fn looks_like_nix_attr_interpolation(inner: &str) -> bool {
     // Bash parameter expansions use `:`, `-`, `+`, `?`, `=`, `%`, `#`, `/`, `^`, `,` —
     // a pure Nix dotted attrpath like `environment.shellHook` or `config.devenv.state` only
     // contains identifier characters and dots.
-    trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn nickel_string(value: &str) -> String {
@@ -2522,10 +2440,7 @@ fn run_processes_via_systemd(
     for plan in plans {
         let mut cmd = Command::new(&plan.program);
         // Pass `--wait` so each child tracks its transient unit's lifetime cleanly.
-        cmd.arg("--user")
-            .arg("--wait")
-            .arg("--collect")
-            .arg(format!("--unit={}", plan.unit_name));
+        cmd.arg("--user").arg("--wait").arg("--collect").arg(format!("--unit={}", plan.unit_name));
         if let Some(act) = activation_plan {
             if let Ok(joined_path) = std::env::join_paths(&act.path) {
                 cmd.arg(format!("--setenv=PATH={}", joined_path.to_string_lossy()));
@@ -2602,10 +2517,7 @@ fn stop_systemd_user_unit(unit_name: &str) {
 
 /// Translate a `nix` or `nix-shell` CLI invocation into a structured [`NixCompatAction`].
 pub fn translate_nix_compat_args(program: &str, args: &[OsString]) -> Result<NixCompatAction, RunError> {
-    let prog_name = Path::new(program)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(program);
+    let prog_name = Path::new(program).file_name().and_then(OsStr::to_str).unwrap_or(program);
 
     match prog_name {
         "nix-shell" => translate_nix_shell_args(args),
@@ -2711,9 +2623,7 @@ fn translate_nix_shell_args(args: &[OsString]) -> Result<NixCompatAction, RunErr
             pure,
         })
     } else {
-        Ok(NixCompatAction::Develop {
-            args: raw_passthrough,
-        })
+        Ok(NixCompatAction::Develop { args: raw_passthrough })
     }
 }
 
@@ -2923,10 +2833,8 @@ fn nix_unsupported_subcommand_hint(subcommand: &str) -> String {
              (note: `.drv` paths such as `nix build /nix/store/...-foo.drv` are supported directly)"
                 .to_string()
         }
-        "eval" => {
-            "use `mantle eval` instead of `nix eval`, or set `MANTLE_REMOTE_EVAL_HOST` for remote Nix evaluation"
-                .to_string()
-        }
+        "eval" => "use `mantle eval` instead of `nix eval`, or set `MANTLE_REMOTE_EVAL_HOST` for remote Nix evaluation"
+            .to_string(),
         "store" => "use `mantle store` instead of `nix store`".to_string(),
         "profile" => "use `mantle profile` instead of `nix profile`".to_string(),
         "flake" => "use `mantle develop --from-flake-lock` or `mantle project` instead of `nix flake`".to_string(),
@@ -2940,10 +2848,7 @@ fn nix_unsupported_subcommand_hint(subcommand: &str) -> String {
 /// Translate a `nix`, `nix-shell`, `nix-store`, or `nix-prefetch-url` CLI invocation into a
 /// full zero-Nix parity [`NixCompatDispatch`] action.
 pub fn translate_nix_compat_dispatch(program: &str, args: &[OsString]) -> Result<NixCompatDispatch, RunError> {
-    let prog_name = Path::new(program)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(program);
+    let prog_name = Path::new(program).file_name().and_then(OsStr::to_str).unwrap_or(program);
 
     match prog_name {
         "nix-shell" => Ok(nix_action_to_dispatch(translate_nix_shell_args(args)?)),
@@ -3015,9 +2920,7 @@ fn translate_nix_cli_dispatch(args: &[OsString]) -> Result<NixCompatDispatch, Ru
                 }
                 idx += 1;
             }
-            _ if arg.starts_with("--extra-experimental-features=")
-                || arg.starts_with("--experimental-features=") =>
-            {
+            _ if arg.starts_with("--extra-experimental-features=") || arg.starts_with("--experimental-features=") => {
                 idx += 1;
             }
             _ => break,
@@ -3276,8 +3179,16 @@ fn translate_nix_build_args(args: &[OsString]) -> Result<NixCompatDispatch, RunE
     while idx < args.len() {
         let arg = args[idx].to_string_lossy();
         match arg.as_ref() {
-            "-o" | "--out-link" | "--profile" | "--extra-experimental-features" | "--experimental-features"
-            | "--store" | "--eval-store" | "-j" | "--max-jobs" | "--cores" => {
+            "-o"
+            | "--out-link"
+            | "--profile"
+            | "--extra-experimental-features"
+            | "--experimental-features"
+            | "--store"
+            | "--eval-store"
+            | "-j"
+            | "--max-jobs"
+            | "--cores" => {
                 idx += 2;
                 continue;
             }
@@ -3482,10 +3393,7 @@ fn render_nix_hash_file_or_path(args: &[OsString], is_nar_path: bool) -> Result<
     Ok(out)
 }
 
-fn render_nix_hash_convert(
-    args: &[OsString],
-    forced_to: Option<NixHashEncoding>,
-) -> Result<String, RunError> {
+fn render_nix_hash_convert(args: &[OsString], forced_to: Option<NixHashEncoding>) -> Result<String, RunError> {
     let mut algo_override: Option<HashAlgo> = None;
     let mut from_enc: Option<NixHashEncoding> = None;
     let mut to_enc = forced_to.unwrap_or(NixHashEncoding::Sri);
@@ -3696,9 +3604,7 @@ fn decode_hash_digest_bytes(
         return Ok(bytes);
     }
 
-    Err(RunError::Internal(format!(
-        "unable to decode hash '{digest}'; specify `--from` and `--hash-algo`"
-    )))
+    Err(RunError::Internal(format!("unable to decode hash '{digest}'; specify `--from` and `--hash-algo`")))
 }
 
 fn decode_permissive_base64(digest: &str) -> Result<Vec<u8>, data_encoding::DecodeError> {
@@ -3706,10 +3612,7 @@ fn decode_permissive_base64(digest: &str) -> Result<Vec<u8>, data_encoding::Deco
     BASE64_NOPAD.decode(trimmed.as_bytes())
 }
 
-fn observe_path_absolutized(
-    path: &Path,
-    algo: HashAlgo,
-) -> Result<crunch_nar::FilesystemNarObservation, RunError> {
+fn observe_path_absolutized(path: &Path, algo: HashAlgo) -> Result<crunch_nar::FilesystemNarObservation, RunError> {
     let abs = absolutize_without_deref(path)?;
     observe_path(&abs, FilesystemNarRequest::new(algo, CaseHackPolicy::native(), MAX_COMPAT_NAR_BYTES))
         .map_err(|err| RunError::Internal(format!("observing NAR for '{}': {err}", path.display())))
@@ -3719,8 +3622,8 @@ fn absolutize_without_deref(path: &Path) -> Result<PathBuf, RunError> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
-        let cwd = std::env::current_dir()
-            .map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
+        let cwd =
+            std::env::current_dir().map_err(|err| RunError::Internal(format!("resolving current directory: {err}")))?;
         Ok(cwd.join(path))
     }
 }
@@ -3770,9 +3673,8 @@ fn hash_regular_file_streaming(path: &Path, algo: HashAlgo) -> Result<NixHash, R
             Ok(NixHash::Blake3(*hasher.finalize().as_bytes()))
         }
         HashAlgo::Md5 | HashAlgo::Sha1 => {
-            let meta = file
-                .metadata()
-                .map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+            let meta =
+                file.metadata().map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
             if meta.len() > MAX_PREFETCH_BYTES {
                 return Err(RunError::Internal(format!(
                     "'{}' exceeds {MAX_PREFETCH_BYTES}-byte limit for {algo} hashing",
@@ -3794,9 +3696,7 @@ fn hash_regular_file_streaming(path: &Path, algo: HashAlgo) -> Result<NixHash, R
 /// Execute `nix flake <metadata|show> [--json] [path]` completely offline without `nix`.
 pub fn cmd_compat_nix_flake(args: &[OsString], cwd: &Path) -> Result<i32, RunError> {
     let Some(first) = args.first() else {
-        return Err(RunError::Internal(
-            "usage: nix flake <metadata|show> [--json] [path]".into(),
-        ));
+        return Err(RunError::Internal("usage: nix flake <metadata|show> [--json] [path]".into()));
     };
     let subcmd = first.to_string_lossy();
     let rest = &args[1..];
@@ -3883,25 +3783,38 @@ fn resolve_flake_target_dir(raw: Option<&str>, cwd: &Path) -> Result<PathBuf, Ru
     Ok(resolved)
 }
 
-/// Render Nix-compatible `nix flake metadata [--json]` output offline from `<dir>/flake.lock` (v7).
+/// Render Nix-compatible `nix flake metadata [--json]` output offline from `<dir>/flake.lock` (v7),
+/// or synthesize canonical empty v7 lock metadata for input-free flakes (`flake.nix` without
+/// `flake.lock`, such as upstream `NixOS/nixpkgs`).
 pub fn render_nix_flake_metadata(dir: &Path, json: bool) -> Result<String, RunError> {
     let lock_path = dir.join("flake.lock");
-    if !lock_path.is_file() {
+    let flake_nix_path = dir.join("flake.nix");
+    let (lock_val, mtime_source) = if lock_path.is_file() {
+        let lock_text = read_bounded_text(&lock_path, MAX_DEVENV_NIX_BYTES)?;
+        let parsed: serde_json::Value = serde_json::from_str(&lock_text)
+            .map_err(|err| RunError::Internal(format!("parsing '{}': {err}", lock_path.display())))?;
+        (parsed, lock_path)
+    } else if flake_nix_path.is_file() {
+        (
+            serde_json::json!({
+                "nodes": { "root": {} },
+                "root": "root",
+                "version": 7
+            }),
+            flake_nix_path,
+        )
+    } else {
         return Err(RunError::Internal(format!(
-            "no flake.lock found in '{}' for `nix flake metadata`",
+            "no flake.lock or flake.nix found in '{}' for `nix flake metadata`",
             dir.display()
         )));
-    }
-
-    let lock_text = read_bounded_text(&lock_path, MAX_DEVENV_NIX_BYTES)?;
-    let lock_val: serde_json::Value = serde_json::from_str(&lock_text)
-        .map_err(|err| RunError::Internal(format!("parsing '{}': {err}", lock_path.display())))?;
+    };
 
     let version = lock_val.get("version").and_then(serde_json::Value::as_u64).unwrap_or(0);
     if version != 7 {
         return Err(RunError::Internal(format!(
             "unsupported flake.lock version {version} in '{}' (expected version 7)",
-            lock_path.display()
+            mtime_source.display()
         )));
     }
     let root_name = lock_val
@@ -3917,7 +3830,7 @@ pub fn render_nix_flake_metadata(dir: &Path, json: bool) -> Result<String, RunEr
     let path_str = canonical_dir.to_string_lossy().into_owned();
     let url_str = format!("path:{path_str}");
     let description = extract_flake_nix_description(&canonical_dir);
-    let last_modified = dir_mtime_unix_secs(&lock_path);
+    let last_modified = dir_mtime_unix_secs(&mtime_source);
 
     if json {
         let mut obj = serde_json::Map::new();
@@ -3926,16 +3839,10 @@ pub fn render_nix_flake_metadata(dir: &Path, json: bool) -> Result<String, RunEr
         }
         obj.insert("lastModified".to_string(), serde_json::json!(last_modified));
         obj.insert("locks".to_string(), lock_val);
-        obj.insert(
-            "original".to_string(),
-            serde_json::json!({ "path": path_str, "type": "path" }),
-        );
+        obj.insert("original".to_string(), serde_json::json!({ "path": path_str, "type": "path" }));
         obj.insert("originalUrl".to_string(), serde_json::Value::String(url_str.clone()));
         obj.insert("path".to_string(), serde_json::Value::String(path_str.clone()));
-        obj.insert(
-            "resolved".to_string(),
-            serde_json::json!({ "path": path_str, "type": "path" }),
-        );
+        obj.insert("resolved".to_string(), serde_json::json!({ "path": path_str, "type": "path" }));
         obj.insert("resolvedUrl".to_string(), serde_json::Value::String(url_str.clone()));
         obj.insert("url".to_string(), serde_json::Value::String(url_str));
 
@@ -3971,10 +3878,7 @@ fn render_flake_lock_input_tree(
     if depth >= MAX_NIX_NESTING_DEPTH {
         return;
     }
-    let Some(inputs_obj) = nodes
-        .get(node_key)
-        .and_then(|n| n.get("inputs"))
-        .and_then(serde_json::Value::as_object)
+    let Some(inputs_obj) = nodes.get(node_key).and_then(|n| n.get("inputs")).and_then(serde_json::Value::as_object)
     else {
         return;
     };
@@ -4039,11 +3943,7 @@ fn format_flake_locked_node_summary(node: &serde_json::Value) -> String {
             let p = locked.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
             format!("path:{p}")
         }
-        "tarball" => locked
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("tarball")
-            .to_string(),
+        "tarball" => locked.get("url").and_then(serde_json::Value::as_str).unwrap_or("tarball").to_string(),
         other => other.to_string(),
     };
 
@@ -4090,7 +3990,8 @@ fn dir_mtime_unix_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Zero-Nix fallback `nix flake show [--json]` inspecting local `flake.lock` and cached Mantle locks.
+/// Zero-Nix fallback `nix flake show [--json]` inspecting local `flake.lock` and cached Mantle
+/// locks.
 pub fn render_nix_flake_show(dir: &Path, json: bool) -> Result<String, RunError> {
     let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let path_str = canonical_dir.to_string_lossy().into_owned();
@@ -4136,7 +4037,10 @@ pub fn render_nix_flake_show(dir: &Path, json: bool) -> Result<String, RunError>
     let mut out = String::new();
     let _ = writeln!(out, "path:{path_str}");
     if dev_shells.is_empty() {
-        let _ = writeln!(out, "└───(no static flake outputs cached; run `mantle develop` or set `MANTLE_REMOTE_EVAL_HOST`)");
+        let _ = writeln!(
+            out,
+            "└───(no static flake outputs cached; run `mantle develop` or set `MANTLE_REMOTE_EVAL_HOST`)"
+        );
     } else {
         let _ = writeln!(out, "└───devShells");
         for (sys, shells) in &dev_shells {
@@ -4179,9 +4083,7 @@ pub fn cmd_compat_nix_store_subcmd(args: &[OsString]) -> Result<i32, RunError> {
         if subcmd.is_none() {
             match arg.as_ref() {
                 "--store" => {
-                    let val = args
-                        .get(idx + 1)
-                        .ok_or_else(|| RunError::Internal("`--store` requires a URL".into()))?;
+                    let val = args.get(idx + 1).ok_or_else(|| RunError::Internal("`--store` requires a URL".into()))?;
                     store_url = Some(val.to_string_lossy().into_owned());
                     idx += 2;
                     continue;
@@ -4210,9 +4112,7 @@ pub fn cmd_compat_nix_store_subcmd(args: &[OsString]) -> Result<i32, RunError> {
     }
 
     let Some(subcmd) = subcmd else {
-        return Err(RunError::Internal(
-            "usage: nix store <ping|ls|path-info|prefetch-file> [options]".into(),
-        ));
+        return Err(RunError::Internal("usage: nix store <ping|ls|path-info|prefetch-file> [options]".into()));
     };
 
     let out = match subcmd.as_str() {
@@ -4268,8 +4168,8 @@ pub fn render_nix_store_ping(store_url: Option<&str>, json: bool) -> Result<Stri
     if let Some(url) = effective
         && (url.starts_with("http://") || url.starts_with("https://"))
     {
-        let parsed = Url::parse(url)
-            .map_err(|err| RunError::Internal(format!("invalid --store URL '{url}': {err}")))?;
+        let parsed =
+            Url::parse(url).map_err(|err| RunError::Internal(format!("invalid --store URL '{url}': {err}")))?;
         let base = parsed.as_str().trim_end_matches('/');
         let cache_info_url = format!("{base}/nix-cache-info");
         let agent = build_compat_http_agent();
@@ -4280,9 +4180,7 @@ pub fn render_nix_store_ping(store_url: Option<&str>, json: bool) -> Result<Stri
             .map_err(|err| RunError::Internal(format!("fetching '{cache_info_url}': {err}")))?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(RunError::Internal(format!(
-                "store ping '{cache_info_url}' returned HTTP {status}"
-            )));
+            return Err(RunError::Internal(format!("store ping '{cache_info_url}' returned HTTP {status}")));
         }
         let mut body = Vec::new();
         response
@@ -4352,10 +4250,7 @@ pub fn render_nix_store_ping(store_url: Option<&str>, json: bool) -> Result<Stri
     };
 
     if !local_dir.exists() && local_dir != Path::new("/nix/store") {
-        return Err(RunError::Internal(format!(
-            "local store directory '{}' does not exist",
-            local_dir.display()
-        )));
+        return Err(RunError::Internal(format!("local store directory '{}' does not exist", local_dir.display())));
     }
 
     if json {
@@ -4411,9 +4306,7 @@ pub fn render_nix_store_ls(args: &[OsString]) -> Result<String, RunError> {
     }
 
     let Some(path) = target else {
-        return Err(RunError::Internal(
-            "usage: nix store ls [--long|-l] [--recursive|-R] [--json] <path>".into(),
-        ));
+        return Err(RunError::Internal("usage: nix store ls [--long|-l] [--recursive|-R] [--json] <path>".into()));
     };
 
     let meta = fs::symlink_metadata(&path)
@@ -4486,10 +4379,7 @@ fn build_local_ls_json(path: &Path, recursive: bool, depth: usize) -> Result<ser
             "entries": entries,
         }))
     } else {
-        Err(RunError::Internal(format!(
-            "unsupported file type at '{}'",
-            path.display()
-        )))
+        Err(RunError::Internal(format!("unsupported file type at '{}'", path.display())))
     }
 }
 
@@ -4551,8 +4441,8 @@ fn render_local_ls_entry(
 
 fn read_sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, RunError> {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)
-        .map_err(|err| RunError::Internal(format!("reading directory '{}': {err}", dir.display())))?
+    for entry in
+        fs::read_dir(dir).map_err(|err| RunError::Internal(format!("reading directory '{}': {err}", dir.display())))?
     {
         let entry = entry.map_err(|err| RunError::Internal(format!("iterating '{}': {err}", dir.display())))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -4601,9 +4491,7 @@ pub fn render_nix_store_path_info(args: &[OsString]) -> Result<String, RunError>
             "-r" | "--recursive" => recursive = true,
             "-S" | "--closure-size" | "-s" | "--size" => show_size = true,
             _ if s.starts_with('-') => {
-                return Err(RunError::Internal(format!(
-                    "unsupported flag '{s}' for `nix store path-info`"
-                )));
+                return Err(RunError::Internal(format!("unsupported flag '{s}' for `nix store path-info`")));
             }
             _ => paths.push(PathBuf::from(arg)),
         }
@@ -4616,33 +4504,41 @@ pub fn render_nix_store_path_info(args: &[OsString]) -> Result<String, RunError>
     }
 
     let expanded_paths: Vec<PathBuf> = if recursive {
-        compute_store_requisites(&paths)?
-            .into_iter()
-            .map(PathBuf::from)
-            .collect()
+        compute_store_requisites(&paths)?.into_iter().map(PathBuf::from).collect()
     } else {
         paths
     };
 
+    let mut daemon = crate::nix_daemon_client::NixDaemonClient::try_connect_default();
     let mut records: BTreeMap<String, NixStorePathInfoRecord> = BTreeMap::new();
     for path in &expanded_paths {
         let key = path.to_string_lossy().into_owned();
         if !path.exists() && fs::symlink_metadata(path).is_err() {
             return Err(RunError::Internal(format!("store path '{}' does not exist", path.display())));
         }
+        if let Some(client) = daemon.as_mut()
+            && let Ok(Some(info)) = client.query_path_info(&key)
+        {
+            records.insert(key.clone(), NixStorePathInfoRecord {
+                path: key,
+                nar_hash: info.nar_hash_sri,
+                nar_size: info.nar_size,
+                references: info.references,
+                signatures: info.signatures,
+                valid: true,
+            });
+            continue;
+        }
         let obs = observe_path_absolutized(path, HashAlgo::Sha256)?;
         let refs = scan_local_store_references(path)?;
-        records.insert(
-            key.clone(),
-            NixStorePathInfoRecord {
-                path: key,
-                nar_hash: obs.digest.to_sri_string(),
-                nar_size: obs.nar_size,
-                references: refs,
-                signatures: Vec::new(),
-                valid: true,
-            },
-        );
+        records.insert(key.clone(), NixStorePathInfoRecord {
+            path: key,
+            nar_hash: obs.digest.to_sri_string(),
+            nar_size: obs.nar_size,
+            references: refs,
+            signatures: Vec::new(),
+            valid: true,
+        });
     }
 
     if json {
@@ -4678,9 +4574,7 @@ fn render_nix_store_prefetch_file(args: &[OsString]) -> Result<String, RunError>
                 idx += 1;
             }
             "--name" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| RunError::Internal("`--name` requires a filename".into()))?;
+                let val = args.get(idx + 1).ok_or_else(|| RunError::Internal("`--name` requires a filename".into()))?;
                 name = Some(val.to_string_lossy().into_owned());
                 idx += 2;
             }
@@ -4693,9 +4587,8 @@ fn render_nix_store_prefetch_file(args: &[OsString]) -> Result<String, RunError>
                 idx += 2;
             }
             "--expected-hash" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| RunError::Internal("`--expected-hash` requires a hash".into()))?;
+                let val =
+                    args.get(idx + 1).ok_or_else(|| RunError::Internal("`--expected-hash` requires a hash".into()))?;
                 expected_hash = Some(val.to_string_lossy().into_owned());
                 idx += 2;
             }
@@ -4717,9 +4610,7 @@ fn render_nix_store_prefetch_file(args: &[OsString]) -> Result<String, RunError>
                 idx += 1;
             }
             _ if arg.starts_with('-') => {
-                return Err(RunError::Internal(format!(
-                    "unsupported flag '{arg}' for `nix store prefetch-file`"
-                )));
+                return Err(RunError::Internal(format!("unsupported flag '{arg}' for `nix store prefetch-file`")));
             }
             _ => {
                 if url.is_none() {
@@ -4731,9 +4622,7 @@ fn render_nix_store_prefetch_file(args: &[OsString]) -> Result<String, RunError>
     }
 
     let Some(url) = url else {
-        return Err(RunError::Internal(
-            "usage: nix store prefetch-file [--json] [--name <NAME>] <url>".into(),
-        ));
+        return Err(RunError::Internal("usage: nix store prefetch-file [--json] [--name <NAME>] <url>".into()));
     };
 
     let result = prefetch_url_artifact(&url, name.as_deref(), algo, expected_hash.as_deref())?;
@@ -4755,7 +4644,8 @@ fn render_nix_store_prefetch_file(args: &[OsString]) -> Result<String, RunError>
     }
 }
 
-/// Execute classic `nix-prefetch-url [--print-path] [--name <NAME>] [--type <algo>] <url> [expected-hash]`.
+/// Execute classic `nix-prefetch-url [--print-path] [--name <NAME>] [--type <algo>] <url>
+/// [expected-hash]`.
 pub fn cmd_compat_nix_prefetch_url(args: &[OsString]) -> Result<i32, RunError> {
     let out = render_nix_prefetch_url(args)?;
     print!("{out}");
@@ -4781,9 +4671,7 @@ pub fn render_nix_prefetch_url(args: &[OsString]) -> Result<String, RunError> {
                 idx += 1;
             }
             "--name" => {
-                let val = args
-                    .get(idx + 1)
-                    .ok_or_else(|| RunError::Internal("`--name` requires a filename".into()))?;
+                let val = args.get(idx + 1).ok_or_else(|| RunError::Internal("`--name` requires a filename".into()))?;
                 name = Some(val.to_string_lossy().into_owned());
                 idx += 2;
             }
@@ -4809,9 +4697,7 @@ pub fn render_nix_prefetch_url(args: &[OsString]) -> Result<String, RunError> {
                 idx += 1;
             }
             _ if arg.starts_with('-') => {
-                return Err(RunError::Internal(format!(
-                    "unsupported flag '{arg}' for `nix-prefetch-url`"
-                )));
+                return Err(RunError::Internal(format!("unsupported flag '{arg}' for `nix-prefetch-url`")));
             }
             _ => {
                 positionals.push(arg.into_owned());
@@ -4852,13 +4738,11 @@ pub fn prefetch_url_artifact(
 
     let (hash, size_bytes) = if let Some(file_path_str) = url.strip_prefix("file://") {
         let p = Path::new(file_path_str);
-        let meta = fs::metadata(p)
-            .map_err(|err| RunError::Internal(format!("stat '{}': {err}", p.display())))?;
+        let meta = fs::metadata(p).map_err(|err| RunError::Internal(format!("stat '{}': {err}", p.display())))?;
         let hash = hash_regular_file_streaming(p, algo)?;
         (hash, meta.len())
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        let _parsed = Url::parse(url)
-            .map_err(|err| RunError::Internal(format!("invalid URL '{url}': {err}")))?;
+        let _parsed = Url::parse(url).map_err(|err| RunError::Internal(format!("invalid URL '{url}': {err}")))?;
         let agent = build_compat_http_agent();
         let response = agent
             .get(url)
@@ -4900,11 +4784,7 @@ pub fn prefetch_url_artifact(
     })
 }
 
-fn hash_reader_streaming<R: Read>(
-    reader: &mut R,
-    algo: HashAlgo,
-    max_bytes: u64,
-) -> Result<(NixHash, u64), RunError> {
+fn hash_reader_streaming<R: Read>(reader: &mut R, algo: HashAlgo, max_bytes: u64) -> Result<(NixHash, u64), RunError> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     match algo {
@@ -4919,9 +4799,7 @@ fn hash_reader_streaming<R: Read>(
                 }
                 total = total.saturating_add(n as u64);
                 if total > max_bytes {
-                    return Err(RunError::Internal(format!(
-                        "download exceeded {max_bytes}-byte limit"
-                    )));
+                    return Err(RunError::Internal(format!("download exceeded {max_bytes}-byte limit")));
                 }
                 hasher.update(&buf[..n]);
             }
@@ -4938,9 +4816,7 @@ fn hash_reader_streaming<R: Read>(
                 }
                 total = total.saturating_add(n as u64);
                 if total > max_bytes {
-                    return Err(RunError::Internal(format!(
-                        "download exceeded {max_bytes}-byte limit"
-                    )));
+                    return Err(RunError::Internal(format!("download exceeded {max_bytes}-byte limit")));
                 }
                 hasher.update(&buf[..n]);
             }
@@ -4957,9 +4833,7 @@ fn hash_reader_streaming<R: Read>(
                 }
                 total = total.saturating_add(n as u64);
                 if total > max_bytes {
-                    return Err(RunError::Internal(format!(
-                        "download exceeded {max_bytes}-byte limit"
-                    )));
+                    return Err(RunError::Internal(format!("download exceeded {max_bytes}-byte limit")));
                 }
                 hasher.update(&buf[..n]);
             }
@@ -4976,9 +4850,7 @@ fn hash_reader_streaming<R: Read>(
                 }
                 total = total.saturating_add(n as u64);
                 if total > max_bytes {
-                    return Err(RunError::Internal(format!(
-                        "download exceeded {max_bytes}-byte limit"
-                    )));
+                    return Err(RunError::Internal(format!("download exceeded {max_bytes}-byte limit")));
                 }
                 data.extend_from_slice(&buf[..n]);
             }
@@ -5077,14 +4949,7 @@ pub fn cmd_compat_nix_eval(args: &[OsString]) -> Result<i32, RunError> {
                 json = true;
                 idx += 1;
             }
-            "--impure"
-            | "--no-warn-dirty"
-            | "--offline"
-            | "--refresh"
-            | "--quiet"
-            | "-q"
-            | "--verbose"
-            | "-v"
+            "--impure" | "--no-warn-dirty" | "--offline" | "--refresh" | "--quiet" | "-q" | "--verbose" | "-v"
             | "--read-only" => {
                 idx += 1;
             }
@@ -5199,10 +5064,9 @@ pub fn render_nix_eval_expr(expr: &str, raw: bool, json: bool) -> Result<String,
     if raw {
         return match val {
             NixEvalValue::Str(s) => Ok(s),
-            other => Err(RunError::Eval(format!(
-                "cannot coerce {} to a string for `nix eval --raw`",
-                other.type_name()
-            ))),
+            other => {
+                Err(RunError::Eval(format!("cannot coerce {} to a string for `nix eval --raw`", other.type_name())))
+            }
         };
     }
     if json {
@@ -5288,9 +5152,9 @@ impl NixEvalValue {
                 }
                 Ok(serde_json::Value::Object(obj))
             }
-            Self::Builtin { name, .. } => Err(RunError::Eval(format!(
-                "cannot serialize builtin function '{name}' to JSON"
-            ))),
+            Self::Builtin { name, .. } => {
+                Err(RunError::Eval(format!("cannot serialize builtin function '{name}' to JSON")))
+            }
         }
     }
 
@@ -5307,10 +5171,9 @@ impl NixEvalValue {
                 }
                 Ok(parts.join(" "))
             }
-            Self::Attrs(_) | Self::Builtin { .. } => Err(RunError::Eval(format!(
-                "cannot coerce {} to string",
-                self.type_name()
-            ))),
+            Self::Attrs(_) | Self::Builtin { .. } => {
+                Err(RunError::Eval(format!("cannot coerce {} to string", self.type_name())))
+            }
         }
     }
 
@@ -5377,10 +5240,7 @@ fn is_plain_nix_ident(s: &str) -> bool {
 
 fn builtin_attrset() -> NixEvalValue {
     let mut map = BTreeMap::new();
-    map.insert(
-        "currentSystem".to_string(),
-        NixEvalValue::Str(current_compat_host_system().to_string()),
-    );
+    map.insert("currentSystem".to_string(), NixEvalValue::Str(current_compat_host_system().to_string()));
     map.insert("nixVersion".to_string(), NixEvalValue::Str("2.36.0".to_string()));
     map.insert("langVersion".to_string(), NixEvalValue::Int(6));
     map.insert("storeDir".to_string(), NixEvalValue::Str("/nix/store".to_string()));
@@ -5409,14 +5269,11 @@ fn builtin_attrset() -> NixEvalValue {
         ("pathExists", 1),
         ("readFile", 1),
     ] {
-        map.insert(
-            name.to_string(),
-            NixEvalValue::Builtin {
-                name,
-                arity,
-                applied: Vec::new(),
-            },
-        );
+        map.insert(name.to_string(), NixEvalValue::Builtin {
+            name,
+            arity,
+            applied: Vec::new(),
+        });
     }
 
     NixEvalValue::Attrs(map)
@@ -5446,14 +5303,13 @@ fn eval_builtin_call(name: &'static str, args: Vec<NixEvalValue>) -> Result<NixE
         }
         "fromJSON" => {
             let raw = expect_eval_str(&args[0], "builtins.fromJSON")?;
-            let parsed: serde_json::Value = serde_json::from_str(raw)
-                .map_err(|err| RunError::Eval(format!("builtins.fromJSON: {err}")))?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(raw).map_err(|err| RunError::Eval(format!("builtins.fromJSON: {err}")))?;
             NixEvalValue::from_json_value(parsed)
         }
         "toJSON" => {
             let jv = args[0].to_json_value()?;
-            let s = serde_json::to_string(&jv)
-                .map_err(|err| RunError::Eval(format!("builtins.toJSON: {err}")))?;
+            let s = serde_json::to_string(&jv).map_err(|err| RunError::Eval(format!("builtins.toJSON: {err}")))?;
             Ok(NixEvalValue::Str(s))
         }
         "toString" => Ok(NixEvalValue::Str(args[0].coerce_to_string()?)),
@@ -5467,20 +5323,13 @@ fn eval_builtin_call(name: &'static str, args: Vec<NixEvalValue>) -> Result<NixE
                 let len = i64::try_from(items.len()).map_err(|_| RunError::Eval("list length overflow".into()))?;
                 Ok(NixEvalValue::Int(len))
             }
-            other => Err(RunError::Eval(format!(
-                "builtins.length expects a list, got {}",
-                other.type_name()
-            ))),
+            other => Err(RunError::Eval(format!("builtins.length expects a list, got {}", other.type_name()))),
         },
         "head" => match &args[0] {
-            NixEvalValue::List(items) => items
-                .first()
-                .cloned()
-                .ok_or_else(|| RunError::Eval("builtins.head called on empty list".into())),
-            other => Err(RunError::Eval(format!(
-                "builtins.head expects a list, got {}",
-                other.type_name()
-            ))),
+            NixEvalValue::List(items) => {
+                items.first().cloned().ok_or_else(|| RunError::Eval("builtins.head called on empty list".into()))
+            }
+            other => Err(RunError::Eval(format!("builtins.head expects a list, got {}", other.type_name()))),
         },
         "tail" => match &args[0] {
             NixEvalValue::List(items) => {
@@ -5490,41 +5339,26 @@ fn eval_builtin_call(name: &'static str, args: Vec<NixEvalValue>) -> Result<NixE
                     Ok(NixEvalValue::List(items[1..].to_vec()))
                 }
             }
-            other => Err(RunError::Eval(format!(
-                "builtins.tail expects a list, got {}",
-                other.type_name()
-            ))),
+            other => Err(RunError::Eval(format!("builtins.tail expects a list, got {}", other.type_name()))),
         },
         "attrNames" => match &args[0] {
-            NixEvalValue::Attrs(map) => Ok(NixEvalValue::List(
-                map.keys().cloned().map(NixEvalValue::Str).collect(),
-            )),
-            other => Err(RunError::Eval(format!(
-                "builtins.attrNames expects an attrset, got {}",
-                other.type_name()
-            ))),
+            NixEvalValue::Attrs(map) => Ok(NixEvalValue::List(map.keys().cloned().map(NixEvalValue::Str).collect())),
+            other => Err(RunError::Eval(format!("builtins.attrNames expects an attrset, got {}", other.type_name()))),
         },
         "hasAttr" => {
             let key = expect_eval_str(&args[0], "builtins.hasAttr")?;
             match &args[1] {
                 NixEvalValue::Attrs(map) => Ok(NixEvalValue::Bool(map.contains_key(key))),
-                other => Err(RunError::Eval(format!(
-                    "builtins.hasAttr expects an attrset, got {}",
-                    other.type_name()
-                ))),
+                other => Err(RunError::Eval(format!("builtins.hasAttr expects an attrset, got {}", other.type_name()))),
             }
         }
         "getAttr" => {
             let key = expect_eval_str(&args[0], "builtins.getAttr")?;
             match &args[1] {
-                NixEvalValue::Attrs(map) => map
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| RunError::Eval(format!("attribute '{key}' missing"))),
-                other => Err(RunError::Eval(format!(
-                    "builtins.getAttr expects an attrset, got {}",
-                    other.type_name()
-                ))),
+                NixEvalValue::Attrs(map) => {
+                    map.get(key).cloned().ok_or_else(|| RunError::Eval(format!("attribute '{key}' missing")))
+                }
+                other => Err(RunError::Eval(format!("builtins.getAttr expects an attrset, got {}", other.type_name()))),
             }
         }
         "concatStringsSep" => {
@@ -5537,10 +5371,9 @@ fn eval_builtin_call(name: &'static str, args: Vec<NixEvalValue>) -> Result<NixE
                     }
                     Ok(NixEvalValue::Str(parts.join(sep)))
                 }
-                other => Err(RunError::Eval(format!(
-                    "builtins.concatStringsSep expects a list, got {}",
-                    other.type_name()
-                ))),
+                other => {
+                    Err(RunError::Eval(format!("builtins.concatStringsSep expects a list, got {}", other.type_name())))
+                }
             }
         }
         "typeOf" => Ok(NixEvalValue::Str(args[0].type_name().to_string())),
@@ -5570,10 +5403,7 @@ fn eval_builtin_call(name: &'static str, args: Vec<NixEvalValue>) -> Result<NixE
 fn expect_eval_str<'a>(val: &'a NixEvalValue, ctx: &str) -> Result<&'a str, RunError> {
     match val {
         NixEvalValue::Str(s) => Ok(s.as_str()),
-        other => Err(RunError::Eval(format!(
-            "{ctx} expects a string, got {}",
-            other.type_name()
-        ))),
+        other => Err(RunError::Eval(format!("{ctx} expects a string, got {}", other.type_name()))),
     }
 }
 
@@ -5646,10 +5476,7 @@ impl<'a> NixEvalParser<'a> {
         let cond_bool = match cond {
             NixEvalValue::Bool(b) => b,
             other => {
-                return Err(RunError::Eval(format!(
-                    "`if` condition must be bool, got {}",
-                    other.type_name()
-                )));
+                return Err(RunError::Eval(format!("`if` condition must be bool, got {}", other.type_name())));
             }
         };
         self.skip_ws();
@@ -5821,19 +5648,14 @@ impl<'a> NixEvalParser<'a> {
                 let right = self.eval_mul(env, depth + 1)?;
                 left = match (left, right) {
                     (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Int(
-                        a.checked_add(b)
-                            .ok_or_else(|| RunError::Eval("integer overflow in `+`".into()))?,
+                        a.checked_add(b).ok_or_else(|| RunError::Eval("integer overflow in `+`".into()))?,
                     ),
                     (NixEvalValue::Str(mut a), NixEvalValue::Str(b)) => {
                         a.push_str(&b);
                         NixEvalValue::Str(a)
                     }
                     (a, b) => {
-                        return Err(RunError::Eval(format!(
-                            "cannot add {} and {}",
-                            a.type_name(),
-                            b.type_name()
-                        )));
+                        return Err(RunError::Eval(format!("cannot add {} and {}", a.type_name(), b.type_name())));
                     }
                 };
             } else if self.peek() == Some(b'-') && self.peek_at(1) != Some(b'>') {
@@ -5841,15 +5663,10 @@ impl<'a> NixEvalParser<'a> {
                 let right = self.eval_mul(env, depth + 1)?;
                 left = match (left, right) {
                     (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Int(
-                        a.checked_sub(b)
-                            .ok_or_else(|| RunError::Eval("integer overflow in `-`".into()))?,
+                        a.checked_sub(b).ok_or_else(|| RunError::Eval("integer overflow in `-`".into()))?,
                     ),
                     (a, b) => {
-                        return Err(RunError::Eval(format!(
-                            "cannot subtract {} and {}",
-                            a.type_name(),
-                            b.type_name()
-                        )));
+                        return Err(RunError::Eval(format!("cannot subtract {} and {}", a.type_name(), b.type_name())));
                     }
                 };
             } else {
@@ -5868,15 +5685,10 @@ impl<'a> NixEvalParser<'a> {
                 let right = self.eval_unary(env, depth + 1)?;
                 left = match (left, right) {
                     (NixEvalValue::Int(a), NixEvalValue::Int(b)) => NixEvalValue::Int(
-                        a.checked_mul(b)
-                            .ok_or_else(|| RunError::Eval("integer overflow in `*`".into()))?,
+                        a.checked_mul(b).ok_or_else(|| RunError::Eval("integer overflow in `*`".into()))?,
                     ),
                     (a, b) => {
-                        return Err(RunError::Eval(format!(
-                            "cannot multiply {} and {}",
-                            a.type_name(),
-                            b.type_name()
-                        )));
+                        return Err(RunError::Eval(format!("cannot multiply {} and {}", a.type_name(), b.type_name())));
                     }
                 };
             } else if self.peek() == Some(b'/') && self.peek_at(1) != Some(b'/') && self.peek_at(1) != Some(b'*') {
@@ -5888,16 +5700,11 @@ impl<'a> NixEvalParser<'a> {
                             return Err(RunError::Eval("division by zero".into()));
                         }
                         NixEvalValue::Int(
-                            a.checked_div(b)
-                                .ok_or_else(|| RunError::Eval("integer overflow in `/`".into()))?,
+                            a.checked_div(b).ok_or_else(|| RunError::Eval("integer overflow in `/`".into()))?,
                         )
                     }
                     (a, b) => {
-                        return Err(RunError::Eval(format!(
-                            "cannot divide {} and {}",
-                            a.type_name(),
-                            b.type_name()
-                        )));
+                        return Err(RunError::Eval(format!("cannot divide {} and {}", a.type_name(), b.type_name())));
                     }
                 };
             } else {
@@ -5914,10 +5721,7 @@ impl<'a> NixEvalParser<'a> {
             let val = self.eval_unary(env, depth + 1)?;
             return match val {
                 NixEvalValue::Bool(b) => Ok(NixEvalValue::Bool(!b)),
-                other => Err(RunError::Eval(format!(
-                    "cannot apply `!` to {}",
-                    other.type_name()
-                ))),
+                other => Err(RunError::Eval(format!("cannot apply `!` to {}", other.type_name()))),
             };
         }
         if self.peek() == Some(b'-') {
@@ -5925,13 +5729,9 @@ impl<'a> NixEvalParser<'a> {
             let val = self.eval_unary(env, depth + 1)?;
             return match val {
                 NixEvalValue::Int(n) => Ok(NixEvalValue::Int(
-                    n.checked_neg()
-                        .ok_or_else(|| RunError::Eval("integer overflow in unary `-`".into()))?,
+                    n.checked_neg().ok_or_else(|| RunError::Eval("integer overflow in unary `-`".into()))?,
                 )),
-                other => Err(RunError::Eval(format!(
-                    "cannot negate {}",
-                    other.type_name()
-                ))),
+                other => Err(RunError::Eval(format!("cannot negate {}", other.type_name()))),
             };
         }
         self.eval_app(env, depth + 1)
@@ -6216,11 +6016,7 @@ impl<'a> NixEvalParser<'a> {
         Err(RunError::Eval("unterminated double-quoted string".into()))
     }
 
-    fn eval_indented_string(
-        &mut self,
-        env: &BTreeMap<String, NixEvalValue>,
-        depth: usize,
-    ) -> Result<String, RunError> {
+    fn eval_indented_string(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<String, RunError> {
         self.pos += 2; // "''"
         let mut raw = String::new();
         while self.pos < self.bytes.len() {
@@ -6270,11 +6066,7 @@ impl<'a> NixEvalParser<'a> {
         Err(RunError::Eval("unterminated indented string".into()))
     }
 
-    fn parse_attr_segment(
-        &mut self,
-        env: &BTreeMap<String, NixEvalValue>,
-        depth: usize,
-    ) -> Result<String, RunError> {
+    fn parse_attr_segment(&mut self, env: &BTreeMap<String, NixEvalValue>, depth: usize) -> Result<String, RunError> {
         self.skip_ws();
         if self.peek() == Some(b'"') {
             self.eval_double_quoted_string(env, depth + 1)
@@ -6371,10 +6163,7 @@ impl<'a> NixEvalParser<'a> {
         if &self.bytes[self.pos..self.pos + kb.len()] != kb {
             return false;
         }
-        !self
-            .bytes
-            .get(self.pos + kb.len())
-            .is_some_and(|&next| is_nix_ident_continue(next))
+        !self.bytes.get(self.pos + kb.len()).is_some_and(|&next| is_nix_ident_continue(next))
     }
 
     fn consume_kw(&mut self, kw: &str) -> bool {
@@ -6388,9 +6177,7 @@ impl<'a> NixEvalParser<'a> {
 
     fn consume_str(&mut self, s: &str) -> bool {
         let sb = s.as_bytes();
-        if self.bytes.len().saturating_sub(self.pos) >= sb.len()
-            && &self.bytes[self.pos..self.pos + sb.len()] == sb
-        {
+        if self.bytes.len().saturating_sub(self.pos) >= sb.len() && &self.bytes[self.pos..self.pos + sb.len()] == sb {
             self.pos += sb.len();
             true
         } else {
@@ -6411,15 +6198,10 @@ fn insert_nested_attr(
         attrs.insert(first.clone(), val);
         return Ok(());
     }
-    let child = attrs
-        .entry(first.clone())
-        .or_insert_with(|| NixEvalValue::Attrs(BTreeMap::new()));
+    let child = attrs.entry(first.clone()).or_insert_with(|| NixEvalValue::Attrs(BTreeMap::new()));
     match child {
         NixEvalValue::Attrs(sub) => insert_nested_attr(sub, rest, val),
-        other => Err(RunError::Eval(format!(
-            "cannot assign nested attribute under non-attrset {}",
-            other.type_name()
-        ))),
+        other => Err(RunError::Eval(format!("cannot assign nested attribute under non-attrset {}", other.type_name()))),
     }
 }
 
@@ -6429,7 +6211,8 @@ fn insert_nested_attr(
 
 /// Stream a filesystem path (regular file, symlink, or directory tree) into exact Nix NAR bytes.
 ///
-/// Produces 100% byte-identical output to `crunch_nar::observe_path` and upstream `nix-store --dump`.
+/// Produces 100% byte-identical output to `crunch_nar::observe_path` and upstream `nix-store
+/// --dump`.
 pub fn write_path_to_nar<W: Write>(path: &Path, writer: &mut W) -> Result<(), RunError> {
     let node = nar::writer::open(writer)
         .map_err(|err| RunError::Internal(format!("initializing NAR stream for '{}': {err}", path.display())))?;
@@ -6447,8 +6230,8 @@ fn write_nar_node_recursive<W: Write>(
             path.display()
         )));
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
         let target = fs::read_link(path)
@@ -6460,8 +6243,8 @@ fn write_nar_node_recursive<W: Write>(
     } else if ft.is_file() {
         let executable = is_executable_metadata(&meta);
         let size = meta.len();
-        let file = fs::File::open(path)
-            .map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
+        let file =
+            fs::File::open(path).map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
         let mut reader = BufReader::new(file);
         node.file(executable, size, &mut reader)
             .map_err(|err| RunError::Internal(format!("writing NAR file '{}': {err}", path.display())))?;
@@ -6490,10 +6273,7 @@ fn write_nar_node_recursive<W: Write>(
             .map_err(|err| RunError::Internal(format!("closing NAR directory '{}': {err}", path.display())))?;
         Ok(())
     } else {
-        Err(RunError::Internal(format!(
-            "unsupported filesystem entry type in NAR dump at '{}'",
-            path.display()
-        )))
+        Err(RunError::Internal(format!("unsupported filesystem entry type in NAR dump at '{}'", path.display())))
     }
 }
 
@@ -6509,21 +6289,15 @@ pub fn restore_nar_to_path<R: BufRead + Send>(reader: &mut R, dest: &Path) -> Re
         )));
     }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| {
-            RunError::Internal(format!("creating parent directory '{}': {err}", parent.display()))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| RunError::Internal(format!("creating parent directory '{}': {err}", parent.display())))?;
     }
     let dyn_reader: &mut nar::reader::Reader<'_> = reader;
-    let root = nar::reader::open(dyn_reader)
-        .map_err(|err| RunError::Internal(format!("parsing NAR header: {err}")))?;
+    let root = nar::reader::open(dyn_reader).map_err(|err| RunError::Internal(format!("parsing NAR header: {err}")))?;
     restore_nar_node_recursive(root, dest, 0)
 }
 
-fn restore_nar_node_recursive(
-    node: nar::reader::Node<'_, '_>,
-    dest: &Path,
-    depth: usize,
-) -> Result<(), RunError> {
+fn restore_nar_node_recursive(node: nar::reader::Node<'_, '_>, dest: &Path, depth: usize) -> Result<(), RunError> {
     if depth > MAX_COMPAT_NAR_DEPTH {
         return Err(RunError::Internal(format!(
             "NAR restore exceeded max directory depth {MAX_COMPAT_NAR_DEPTH} at '{}'",
@@ -6555,9 +6329,8 @@ fn restore_nar_node_recursive(
         nar::reader::Node::Directory(mut dir) => {
             fs::create_dir(dest)
                 .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", dest.display())))?;
-            while let Some(entry) = dir
-                .next()
-                .map_err(|err| RunError::Internal(format!("reading NAR directory entry: {err}")))?
+            while let Some(entry) =
+                dir.next().map_err(|err| RunError::Internal(format!("reading NAR directory entry: {err}")))?
             {
                 let name_os = bytes_to_os_string(entry.name)?;
                 let child_dest = dest.join(name_os);
@@ -6587,8 +6360,7 @@ fn bytes_to_os_string(bytes: &[u8]) -> Result<OsString, RunError> {
 
 #[cfg(not(unix))]
 fn bytes_to_os_string(bytes: &[u8]) -> Result<OsString, RunError> {
-    let s = std::str::from_utf8(bytes)
-        .map_err(|err| RunError::Internal(format!("non-UTF8 NAR entry name: {err}")))?;
+    let s = std::str::from_utf8(bytes).map_err(|err| RunError::Internal(format!("non-UTF8 NAR entry name: {err}")))?;
     Ok(OsString::from(s))
 }
 
@@ -6600,10 +6372,7 @@ fn create_symlink(target: &OsStr, dest: &Path) -> Result<(), RunError> {
 
 #[cfg(not(unix))]
 fn create_symlink(_target: &OsStr, dest: &Path) -> Result<(), RunError> {
-    Err(RunError::Internal(format!(
-        "symlinks are unsupported on this platform for '{}'",
-        dest.display()
-    )))
+    Err(RunError::Internal(format!("symlinks are unsupported on this platform for '{}'", dest.display())))
 }
 
 /// Scan files and symlinks under `path` for `/nix/store/<32char>-<name>` (and sibling store-dir)
@@ -6632,6 +6401,7 @@ pub fn scan_local_store_references(path: &Path) -> Result<Vec<String>, RunError>
 pub fn compute_store_requisites(roots: &[PathBuf]) -> Result<Vec<String>, RunError> {
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut daemon = crate::nix_daemon_client::NixDaemonClient::try_connect_default();
 
     for root in roots {
         let key = root.to_string_lossy().into_owned();
@@ -6646,10 +6416,17 @@ pub fn compute_store_requisites(roots: &[PathBuf]) -> Result<Vec<String>, RunErr
                 "requisite closure exceeded limit of {MAX_REFSCAN_REQUISITES} paths"
             )));
         }
-        if fs::symlink_metadata(&current).is_err() {
-            continue;
-        }
-        let direct_refs = scan_local_store_references(&current)?;
+        let current_str = current.to_string_lossy();
+        let direct_refs = if let Some(client) = daemon.as_mut()
+            && let Ok(Some(info)) = client.query_path_info(&current_str)
+        {
+            info.references
+        } else {
+            if fs::symlink_metadata(&current).is_err() {
+                continue;
+            }
+            scan_local_store_references(&current)?
+        };
         for reference in direct_refs {
             if visited.insert(reference.clone()) {
                 queue.push_back(PathBuf::from(reference));
@@ -6671,8 +6448,8 @@ fn scan_store_refs_recursive(
     if depth > MAX_COMPAT_NAR_DEPTH {
         return Err(RunError::Internal("reference scan recursion depth exceeded".into()));
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
         let target = fs::read_link(path)
@@ -6683,15 +6460,13 @@ fn scan_store_refs_recursive(
     if ft.is_file() {
         *visited_files = visited_files.saturating_add(1);
         if *visited_files > MAX_REFSCAN_FILES {
-            return Err(RunError::Internal(format!(
-                "reference scan exceeded file limit of {MAX_REFSCAN_FILES}"
-            )));
+            return Err(RunError::Internal(format!("reference scan exceeded file limit of {MAX_REFSCAN_FILES}")));
         }
         if meta.len() > MAX_REFSCAN_FILE_BYTES {
             return Ok(());
         }
-        let mut file = fs::File::open(path)
-            .map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
+        let mut file =
+            fs::File::open(path).map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
         scratch.clear();
         file.read_to_end(scratch)
             .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
@@ -6789,8 +6564,8 @@ fn is_nix_store_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
 }
 
-/// Execute classic `nix-store` compatibility CLI (`--version`, `-q --references|--requisites|--hash|--size`,
-/// `--dump`, `--restore`, `--verify`).
+/// Execute classic `nix-store` compatibility CLI (`--version`, `-q
+/// --references|--requisites|--hash|--size`, `--dump`, `--restore`, `--verify`).
 pub fn cmd_compat_nix_store_cli(args: &[OsString]) -> Result<i32, RunError> {
     if args.is_empty() {
         return Err(RunError::Internal(
@@ -6809,9 +6584,7 @@ pub fn cmd_compat_nix_store_cli(args: &[OsString]) -> Result<i32, RunError> {
         let stdout = std::io::stdout();
         let mut handle = std::io::BufWriter::new(stdout.lock());
         write_path_to_nar(Path::new(path_arg), &mut handle)?;
-        handle
-            .flush()
-            .map_err(|err| RunError::Internal(format!("flushing NAR stdout: {err}")))?;
+        handle.flush().map_err(|err| RunError::Internal(format!("flushing NAR stdout: {err}")))?;
         return Ok(0);
     }
     if first == "--restore" {
@@ -6912,6 +6685,7 @@ pub fn render_nix_store_cli(args: &[OsString]) -> Result<(String, i32), RunError
             return Err(RunError::Internal("`nix-store --query` requires at least one path".into()));
         }
         let mut out = String::new();
+        let mut daemon = crate::nix_daemon_client::NixDaemonClient::try_connect_default();
         match query_op {
             QueryOp::Default => {
                 for p in &paths {
@@ -6921,7 +6695,15 @@ pub fn render_nix_store_cli(args: &[OsString]) -> Result<(String, i32), RunError
             QueryOp::References => {
                 let mut all_refs = BTreeSet::new();
                 for p in &paths {
-                    for r in scan_local_store_references(p)? {
+                    let key = p.to_string_lossy();
+                    let refs = if let Some(client) = daemon.as_mut()
+                        && let Ok(Some(info)) = client.query_path_info(&key)
+                    {
+                        info.references
+                    } else {
+                        scan_local_store_references(p)?
+                    };
+                    for r in refs {
                         all_refs.insert(r);
                     }
                 }
@@ -6936,12 +6718,27 @@ pub fn render_nix_store_cli(args: &[OsString]) -> Result<(String, i32), RunError
             }
             QueryOp::Hash => {
                 for p in &paths {
+                    let key = p.to_string_lossy();
+                    if let Some(client) = daemon.as_mut()
+                        && let Ok(Some(info)) = client.query_path_info(&key)
+                        && let Ok(hash) = NixHash::from_sri(&info.nar_hash_sri)
+                    {
+                        let _ = writeln!(out, "{}", hash.to_nix_nixbase32());
+                        continue;
+                    }
                     let obs = observe_path_absolutized(p, HashAlgo::Sha256)?;
                     let _ = writeln!(out, "{}", obs.digest.to_nix_nixbase32());
                 }
             }
             QueryOp::Size => {
                 for p in &paths {
+                    let key = p.to_string_lossy();
+                    if let Some(client) = daemon.as_mut()
+                        && let Ok(Some(info)) = client.query_path_info(&key)
+                    {
+                        let _ = writeln!(out, "{}", info.nar_size);
+                        continue;
+                    }
                     let obs = observe_path_absolutized(p, HashAlgo::Sha256)?;
                     let _ = writeln!(out, "{}", obs.nar_size);
                 }
@@ -6982,9 +6779,8 @@ pub fn cmd_compat_install(bin_dir: &Path, mantle_bin: &Path, force: bool) -> Res
         return Err(RunError::Internal("compat shim install mantle_bin must not be empty".into()));
     }
 
-    fs::create_dir_all(bin_dir).map_err(|err| {
-        RunError::Internal(format!("creating compat shim directory '{}': {err}", bin_dir.display()))
-    })?;
+    fs::create_dir_all(bin_dir)
+        .map_err(|err| RunError::Internal(format!("creating compat shim directory '{}': {err}", bin_dir.display())))?;
 
     // Phase 1: Pre-flight safety guard across all targets so we never partially install.
     for &shim_name in COMPAT_SHIM_NAMES {
@@ -7015,16 +6811,12 @@ pub fn cmd_compat_install(bin_dir: &Path, mantle_bin: &Path, force: bool) -> Res
         let mut temp = tempfile::Builder::new()
             .prefix(".mantle-compat-shim.tmp.")
             .tempfile_in(bin_dir)
-            .map_err(|err| {
-                RunError::Internal(format!("creating temp shim in '{}': {err}", bin_dir.display()))
-            })?;
+            .map_err(|err| RunError::Internal(format!("creating temp shim in '{}': {err}", bin_dir.display())))?;
 
         temp.as_file_mut()
             .write_all(script.as_bytes())
             .and_then(|()| temp.as_file().sync_all())
-            .map_err(|err| {
-                RunError::Internal(format!("writing compat shim '{}': {err}", target.display()))
-            })?;
+            .map_err(|err| RunError::Internal(format!("writing compat shim '{}': {err}", target.display())))?;
 
         #[cfg(unix)]
         {
@@ -7036,11 +6828,7 @@ pub fn cmd_compat_install(bin_dir: &Path, mantle_bin: &Path, force: bool) -> Res
         }
 
         temp.persist(&target).map_err(|err| {
-            RunError::Internal(format!(
-                "atomically installing compat shim '{}': {}",
-                target.display(),
-                err.error
-            ))
+            RunError::Internal(format!("atomically installing compat shim '{}': {}", target.display(), err.error))
         })?;
 
         installed.push(target);
@@ -7050,8 +6838,8 @@ pub fn cmd_compat_install(bin_dir: &Path, mantle_bin: &Path, force: bool) -> Res
 }
 
 fn file_has_compat_shim_marker(path: &Path) -> Result<bool, RunError> {
-    let file = fs::File::open(path)
-        .map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
+    let file =
+        fs::File::open(path).map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
     let mut buf = Vec::with_capacity(MAX_SHIM_INSPECT_BYTES);
     file.take(MAX_SHIM_INSPECT_BYTES as u64)
         .read_to_end(&mut buf)
@@ -7136,14 +6924,9 @@ fn find_lattice_binary() -> Option<PathBuf> {
 }
 
 fn lattice_supports_flag(lattice_bin: &Path, subcmd: &str, flag: &str) -> bool {
-    Command::new(lattice_bin)
-        .args([subcmd, "--help"])
-        .output()
-        .ok()
-        .is_some_and(|out| {
-            String::from_utf8_lossy(&out.stdout).contains(flag)
-                || String::from_utf8_lossy(&out.stderr).contains(flag)
-        })
+    Command::new(lattice_bin).args([subcmd, "--help"]).output().ok().is_some_and(|out| {
+        String::from_utf8_lossy(&out.stdout).contains(flag) || String::from_utf8_lossy(&out.stderr).contains(flag)
+    })
 }
 
 fn try_run_tasks_via_lattice(
@@ -7223,20 +7006,13 @@ fn execute_tasks_sequentially(
         let task_cwd = match task.cwd.as_deref() {
             Some(rel) if !rel.is_empty() => {
                 let p = Path::new(rel);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    cwd.join(p)
-                }
+                if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
             }
             _ => cwd.to_path_buf(),
         };
 
-        if let Some(status_script) = task
-            .status
-            .as_deref()
-            .map(sanitize_nix_interpolations_for_shell)
-            .filter(|s| !s.trim().is_empty())
+        if let Some(status_script) =
+            task.status.as_deref().map(sanitize_nix_interpolations_for_shell).filter(|s| !s.trim().is_empty())
         {
             let mut status_cmd = Command::new(shell_bin);
             status_cmd.current_dir(&task_cwd).arg("-c").arg(&status_script);
@@ -7248,11 +7024,8 @@ fn execute_tasks_sequentially(
             }
         }
 
-        if let Some(exec_script) = task
-            .exec
-            .as_deref()
-            .map(sanitize_nix_interpolations_for_shell)
-            .filter(|s| !s.trim().is_empty())
+        if let Some(exec_script) =
+            task.exec.as_deref().map(sanitize_nix_interpolations_for_shell).filter(|s| !s.trim().is_empty())
         {
             let mut exec_cmd = Command::new(shell_bin);
             exec_cmd.current_dir(&task_cwd).arg("-c").arg(&exec_script);
@@ -7456,10 +7229,7 @@ in
         assert_eq!(tasks.len(), 3);
 
         let check = tasks.get("lab:check").expect("lab:check");
-        assert_eq!(
-            check.description.as_deref(),
-            Some("Check format, unit tests, and protocols")
-        );
+        assert_eq!(check.description.as_deref(), Some("Check format, unit tests, and protocols"));
         assert_eq!(check.after, vec!["lab:protocols".to_string()]);
         let check_exec = check.exec.as_deref().expect("lab:check exec");
         assert!(check_exec.starts_with("set -euo pipefail\n"));
@@ -7468,10 +7238,7 @@ in
         assert!(check_exec.contains("cargo test --locked"));
 
         let protocols = tasks.get("lab:protocols").expect("lab:protocols");
-        assert_eq!(
-            protocols.description.as_deref(),
-            Some("Check native protocols and captured compiler events")
-        );
+        assert_eq!(protocols.description.as_deref(), Some("Check native protocols and captured compiler events"));
         assert!(protocols.exec.as_deref().unwrap_or("").contains("bash nix/protocols.sh"));
 
         let smoke = tasks.get("lab:smoke").expect("lab:smoke");
@@ -7551,10 +7318,7 @@ in
             "missing depends_on entry for lab:check:\n{ncl}"
         );
         assert!(ncl.contains("command ="), "missing command field");
-        assert!(
-            ncl.contains("{ source = 1001, target = 2010 }"),
-            "missing DAG edge 1001 -> 2010:\n{ncl}"
-        );
+        assert!(ncl.contains("{ source = 1001, target = 2010 }"), "missing DAG edge 1001 -> 2010:\n{ncl}");
         assert!(ncl.contains("bash nix/protocols.sh"), "missing lab:protocols command");
         assert!(ncl.contains("cargo test --locked"), "missing lab:check command");
         assert!(ncl.trim_end().ends_with(") | Workflow"));
@@ -7597,8 +7361,8 @@ in
 
         // Exercise `devenv up --dry-run` end-to-end.
         fs::write(dir.path().join("devenv.nix"), nix).expect("write devenv.nix");
-        let code = cmd_compat_devenv(&os_vec(&["up", "--dry-run"]), dir.path(), "x86_64-linux")
-            .expect("devenv up --dry-run");
+        let code =
+            cmd_compat_devenv(&os_vec(&["up", "--dry-run"]), dir.path(), "x86_64-linux").expect("devenv up --dry-run");
         assert_eq!(code, 0);
     }
 
@@ -7607,26 +7371,26 @@ in
         // 1. nix develop
         let act = translate_nix_compat_args("nix", &os_vec(&["develop", ".#dev", "-c", "cargo", "test"]))
             .expect("nix develop");
-        assert_eq!(
-            act,
-            NixCompatAction::Develop {
-                args: os_vec(&[".#dev", "-c", "cargo", "test"]),
-            }
-        );
+        assert_eq!(act, NixCompatAction::Develop {
+            args: os_vec(&[".#dev", "-c", "cargo", "test"]),
+        });
 
         // 2. nix print-dev-env --json
         let act = translate_nix_compat_args(
             "nix",
-            &os_vec(&["--extra-experimental-features", "nix-command flakes", "print-dev-env", "--json", ".#ci"]),
+            &os_vec(&[
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "print-dev-env",
+                "--json",
+                ".#ci",
+            ]),
         )
         .expect("nix print-dev-env --json");
-        assert_eq!(
-            act,
-            NixCompatAction::PrintDevEnv {
-                json: true,
-                flake_ref: Some(".#ci".to_string()),
-            }
-        );
+        assert_eq!(act, NixCompatAction::PrintDevEnv {
+            json: true,
+            flake_ref: Some(".#ci".to_string()),
+        });
 
         // 3. nix shell nixpkgs#ripgrep nixpkgs#jq -c rg --version
         let act = translate_nix_compat_args(
@@ -7634,40 +7398,29 @@ in
             &os_vec(&["shell", "nixpkgs#ripgrep", "nixpkgs#jq", "-c", "rg", "--version"]),
         )
         .expect("nix shell");
-        assert_eq!(
-            act,
-            NixCompatAction::AdhocShell {
-                packages: vec!["ripgrep".to_string(), "jq".to_string()],
-                command: os_vec(&["rg", "--version"]),
-                pure: false,
-            }
-        );
+        assert_eq!(act, NixCompatAction::AdhocShell {
+            packages: vec!["ripgrep".to_string(), "jq".to_string()],
+            command: os_vec(&["rg", "--version"]),
+            pure: false,
+        });
 
         // 4. nix run nixpkgs#jq -- --version
-        let act = translate_nix_compat_args("nix", &os_vec(&["run", "nixpkgs#jq", "--", "--version"]))
-            .expect("nix run");
-        assert_eq!(
-            act,
-            NixCompatAction::AdhocRun {
-                package: "jq".to_string(),
-                args: os_vec(&["--version"]),
-            }
-        );
+        let act =
+            translate_nix_compat_args("nix", &os_vec(&["run", "nixpkgs#jq", "--", "--version"])).expect("nix run");
+        assert_eq!(act, NixCompatAction::AdhocRun {
+            package: "jq".to_string(),
+            args: os_vec(&["--version"]),
+        });
 
         // 5. nix-shell -p mold sccache --run "echo hi"
-        let act = translate_nix_compat_args(
-            "nix-shell",
-            &os_vec(&["-p", "mold", "sccache", "--pure", "--run", "echo hi"]),
-        )
-        .expect("nix-shell -p");
-        assert_eq!(
-            act,
-            NixCompatAction::AdhocShell {
-                packages: vec!["mold".to_string(), "sccache".to_string()],
-                command: os_vec(&["sh", "-c", "echo hi"]),
-                pure: true,
-            }
-        );
+        let act =
+            translate_nix_compat_args("nix-shell", &os_vec(&["-p", "mold", "sccache", "--pure", "--run", "echo hi"]))
+                .expect("nix-shell -p");
+        assert_eq!(act, NixCompatAction::AdhocShell {
+            packages: vec!["mold".to_string(), "sccache".to_string()],
+            command: os_vec(&["sh", "-c", "echo hi"]),
+            pure: true,
+        });
 
         // 6. nix --version & unsupported subcommand
         assert_eq!(
@@ -7711,8 +7464,8 @@ in
         }
 
         // Idempotent reinstall succeeds without --force when shims carry the marker.
-        let reinstalled = cmd_compat_install(&bin_dir, Path::new("/opt/mantle/bin/mantle"), false)
-            .expect("idempotent reinstall");
+        let reinstalled =
+            cmd_compat_install(&bin_dir, Path::new("/opt/mantle/bin/mantle"), false).expect("idempotent reinstall");
         assert_eq!(reinstalled.len(), 5);
         let updated = fs::read_to_string(bin_dir.join("devenv")).expect("read updated devenv shim");
         assert!(updated.contains("exec \"/opt/mantle/bin/mantle\" compat devenv \"$@\""));
@@ -7721,10 +7474,7 @@ in
         let real_nix = bin_dir.join("nix");
         fs::write(&real_nix, b"#!/bin/sh\necho real-upstream-nix\n").expect("write real binary");
         let err = cmd_compat_install(&bin_dir, mantle_bin, false).expect_err("must refuse clobber");
-        assert!(
-            err.to_string().contains("refusing to clobber"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("refusing to clobber"), "unexpected error: {err}");
         // Verify pre-flight check did NOT partially mutate `devenv` before failing on `nix`.
         let untouched = fs::read_to_string(bin_dir.join("devenv")).expect("read untouched devenv shim");
         assert!(untouched.contains("/opt/mantle/bin/mantle"));
@@ -7762,7 +7512,13 @@ in
 
         let out_ncl = dir.path().join("out").join("tasks.ncl");
         let code = cmd_compat_devenv(
-            &os_vec(&["tasks", "run", "t:second", "--emit-lattice", out_ncl.to_str().expect("utf8")]),
+            &os_vec(&[
+                "tasks",
+                "run",
+                "t:second",
+                "--emit-lattice",
+                out_ncl.to_str().expect("utf8"),
+            ]),
             dir.path(),
             "x86_64-linux",
         )
@@ -7802,29 +7558,19 @@ in
         // `devenv shell -- /bin/sh -c ...` verifies activation env and exit code propagation.
         let marker_out = dir.path().join("shell-marker.txt");
         let cmd_str = format!("printf '%s' \"$SHELL_MARKER\" > '{}'", marker_out.display());
-        let rc = cmd_compat_devenv(
-            &os_vec(&["shell", "--", "/bin/sh", "-c", &cmd_str]),
-            dir.path(),
-            "x86_64-linux",
-        )
-        .expect("devenv shell command");
+        let rc = cmd_compat_devenv(&os_vec(&["shell", "--", "/bin/sh", "-c", &cmd_str]), dir.path(), "x86_64-linux")
+            .expect("devenv shell command");
         assert_eq!(rc, 0);
         assert_eq!(fs::read_to_string(&marker_out).expect("read marker"), "mantle-zero-nix");
 
         // Non-zero exit code propagation from `devenv shell -- ...`.
-        let fail_rc = cmd_compat_devenv(
-            &os_vec(&["shell", "--", "/bin/sh", "-c", "exit 42"]),
-            dir.path(),
-            "x86_64-linux",
-        )
-        .expect("devenv shell nonzero");
+        let fail_rc =
+            cmd_compat_devenv(&os_vec(&["shell", "--", "/bin/sh", "-c", "exit 42"]), dir.path(), "x86_64-linux")
+                .expect("devenv shell nonzero");
         assert_eq!(fail_rc, 42);
 
         // `devenv tasks list`, `devenv tasks run --dry-run`, `devenv processes list`.
-        assert_eq!(
-            cmd_compat_devenv(&os_vec(&["tasks", "list"]), dir.path(), "x86_64-linux").expect("tasks list"),
-            0
-        );
+        assert_eq!(cmd_compat_devenv(&os_vec(&["tasks", "list"]), dir.path(), "x86_64-linux").expect("tasks list"), 0);
         assert_eq!(
             cmd_compat_devenv(&os_vec(&["tasks", "run", "t:two", "--dry-run"]), dir.path(), "x86_64-linux")
                 .expect("tasks dry-run"),
@@ -7841,12 +7587,9 @@ in
         // `nix-shell` without `-p` maps to Develop.
         let dev = translate_nix_compat_args("nix-shell", &os_vec(&["--pure", "--run", "cargo test"]))
             .expect("nix-shell without -p");
-        assert_eq!(
-            dev,
-            NixCompatAction::Develop {
-                args: os_vec(&["--ignore-environment", "--run", "cargo test"]),
-            }
-        );
+        assert_eq!(dev, NixCompatAction::Develop {
+            args: os_vec(&["--ignore-environment", "--run", "cargo test"]),
+        });
 
         // `nix-shell --version` maps to Version.
         assert_eq!(
@@ -7870,7 +7613,8 @@ in
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("mkdir bin");
 
-        // Even if the symlink target had our marker or were a real binary, a symlink is treated as external.
+        // Even if the symlink target had our marker or were a real binary, a symlink is treated as
+        // external.
         let fake_upstream = dir.path().join("upstream-nix");
         fs::write(&fake_upstream, b"#!/bin/sh\necho upstream\n").expect("write upstream");
         std::os::unix::fs::symlink(&fake_upstream, bin_dir.join("nix")).expect("symlink nix");
@@ -7937,10 +7681,7 @@ in
                 let req_str = String::from_utf8_lossy(&req_buf[..n]);
                 let first_line = req_str.lines().next().unwrap_or("");
                 let resp = if first_line.contains(expected_path) {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
                 } else {
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                 };
@@ -7962,21 +7703,18 @@ in
 
         // 1. `nix hash file` SHA-256 (known digest of "abc").
         let hex = render_nix_hash(&os_vec(&["file", "--base16", file.to_str().unwrap()])).expect("hash file hex");
-        assert_eq!(
-            hex.trim(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+        assert_eq!(hex.trim(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let sri = render_nix_hash(&os_vec(&["file", "--sri", file.to_str().unwrap()])).expect("hash file sri");
         assert_eq!(sri.trim(), "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
         let b32 = render_nix_hash(&os_vec(&["file", "--base32", file.to_str().unwrap()])).expect("hash file b32");
         assert_eq!(b32.trim().len(), 52);
 
         // Also test sha512 and blake3.
-        let sri_512 = render_nix_hash(&os_vec(&["file", "--type", "sha512", file.to_str().unwrap()]))
-            .expect("hash file sha512");
+        let sri_512 =
+            render_nix_hash(&os_vec(&["file", "--type", "sha512", file.to_str().unwrap()])).expect("hash file sha512");
         assert!(sri_512.trim().starts_with("sha512-"));
-        let sri_b3 = render_nix_hash(&os_vec(&["file", "--type", "blake3", file.to_str().unwrap()]))
-            .expect("hash file blake3");
+        let sri_b3 =
+            render_nix_hash(&os_vec(&["file", "--type", "blake3", file.to_str().unwrap()])).expect("hash file blake3");
         assert!(sri_b3.trim().starts_with("blake3-"));
 
         // 2. `nix hash path` matches `crunch_nar::observe_path` byte-for-byte.
@@ -7991,20 +7729,12 @@ in
         .expect("crunch_nar observe_path");
         let path_sri = render_nix_hash(&os_vec(&["path", tree.to_str().unwrap()])).expect("hash path sri");
         assert_eq!(path_sri.trim(), expected_obs.digest.to_sri_string());
-        let path_b32 =
-            render_nix_hash(&os_vec(&["path", "--base32", tree.to_str().unwrap()])).expect("hash path b32");
+        let path_b32 = render_nix_hash(&os_vec(&["path", "--base32", tree.to_str().unwrap()])).expect("hash path b32");
         assert_eq!(path_b32.trim(), nixbase32::encode(expected_obs.digest.digest_as_bytes()));
 
         // 3. `nix hash convert` SRI <-> hex <-> nixbase32 <-> base64 roundtrip + legacy subcmds.
-        let to_hex = render_nix_hash(&os_vec(&[
-            "convert",
-            "--from",
-            "sri",
-            "--to",
-            "base16",
-            sri.trim(),
-        ]))
-        .expect("sri->hex");
+        let to_hex =
+            render_nix_hash(&os_vec(&["convert", "--from", "sri", "--to", "base16", sri.trim()])).expect("sri->hex");
         assert_eq!(to_hex.trim(), hex.trim());
 
         let to_nix32 = render_nix_hash(&os_vec(&[
@@ -8208,18 +7938,16 @@ in
         let local_file = dir.path().join("sample.bin");
         fs::write(&local_file, &payload).expect("write sample.bin");
         let file_url = format!("file://{}", local_file.display());
-        let npu = render_nix_prefetch_url(&os_vec(&["--print-path", &file_url, &expected_b32]))
-            .expect("nix-prefetch-url");
+        let npu =
+            render_nix_prefetch_url(&os_vec(&["--print-path", &file_url, &expected_b32])).expect("nix-prefetch-url");
         let lines: Vec<&str> = npu.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], expected_b32);
         assert!(lines[1].starts_with("/nix/store/") && lines[1].ends_with("-sample.bin"));
 
         // Mismatched expected hash fails closed.
-        let mismatch = render_nix_prefetch_url(&os_vec(&[
-            &file_url,
-            "sha256-0000000000000000000000000000000000000000000=",
-        ]));
+        let mismatch =
+            render_nix_prefetch_url(&os_vec(&[&file_url, "sha256-0000000000000000000000000000000000000000000="]));
         assert!(mismatch.is_err());
     }
 
@@ -8239,29 +7967,24 @@ in
             ]),
         )
         .expect("nix copy");
-        assert_eq!(
-            copy,
-            NixCompatDispatch::Copy {
-                from: Some("https://cache.nixos.org".to_string()),
-                to: Some("http://127.0.0.1:7780".to_string()),
-                no_check_sigs: true,
-                paths: vec!["/nix/store/00000000000000000000000000000001-hello".to_string()],
-            }
-        );
+        assert_eq!(copy, NixCompatDispatch::Copy {
+            from: Some("https://cache.nixos.org".to_string()),
+            to: Some("http://127.0.0.1:7780".to_string()),
+            no_check_sigs: true,
+            paths: vec!["/nix/store/00000000000000000000000000000001-hello".to_string()],
+        });
 
-        // 2. `nix build *.drv` -> BuildDrv; non-drv -> PassthroughError mentioning mantle build & MANTLE_REMOTE_EVAL_HOST.
+        // 2. `nix build *.drv` -> BuildDrv; non-drv -> PassthroughError mentioning mantle build &
+        //    MANTLE_REMOTE_EVAL_HOST.
         let drv = translate_nix_compat_dispatch(
             "nix",
             &os_vec(&["build", "/nix/store/00000000000000000000000000000001-foo.drv^*"]),
         )
         .expect("nix build drv");
-        assert_eq!(
-            drv,
-            NixCompatDispatch::BuildDrv {
-                drv_paths: vec!["/nix/store/00000000000000000000000000000001-foo.drv".to_string()],
-                args: os_vec(&["/nix/store/00000000000000000000000000000001-foo.drv^*"]),
-            }
-        );
+        assert_eq!(drv, NixCompatDispatch::BuildDrv {
+            drv_paths: vec!["/nix/store/00000000000000000000000000000001-foo.drv".to_string()],
+            args: os_vec(&["/nix/store/00000000000000000000000000000001-foo.drv^*"]),
+        });
         let non_drv = translate_nix_compat_dispatch("nix", &os_vec(&["build", ".#app"])).expect("nix build flake");
         match non_drv {
             NixCompatDispatch::PassthroughError { subcommand, hint } => {
@@ -8273,25 +7996,20 @@ in
         }
 
         // 3. `nix store` direct vs passthrough.
-        let verify = translate_nix_compat_dispatch("nix", &os_vec(&["store", "verify", "--all"])).expect("store verify");
-        assert_eq!(
-            verify,
-            NixCompatDispatch::StorePassthrough {
-                subcommand: "verify".to_string(),
-                args: os_vec(&["--all"]),
-            }
-        );
+        let verify =
+            translate_nix_compat_dispatch("nix", &os_vec(&["store", "verify", "--all"])).expect("store verify");
+        assert_eq!(verify, NixCompatDispatch::StorePassthrough {
+            subcommand: "verify".to_string(),
+            args: os_vec(&["--all"]),
+        });
         let ping = translate_nix_compat_dispatch(
             "nix",
             &os_vec(&["--store", "https://cache.nixos.org", "store", "ping", "--json"]),
         )
         .expect("store ping");
-        assert_eq!(
-            ping,
-            NixCompatDispatch::StoreDirect {
-                args: os_vec(&["--store", "https://cache.nixos.org", "ping", "--json"]),
-            }
-        );
+        assert_eq!(ping, NixCompatDispatch::StoreDirect {
+            args: os_vec(&["--store", "https://cache.nixos.org", "ping", "--json"]),
+        });
 
         // 4. `nix hash`, `nix flake`, `nix eval`, `nix-store`, `nix-prefetch-url`.
         assert!(matches!(
@@ -8333,12 +8051,8 @@ in
             render_nix_eval_expr("builtins.hashString \"sha256\" \"abc\"", true, false).expect("hashString"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let json_out = render_nix_eval_expr(
-            "builtins.fromJSON \"{\\\"k\\\":42,\\\"arr\\\":[1,2]}\"",
-            false,
-            true,
-        )
-        .expect("fromJSON");
+        let json_out = render_nix_eval_expr("builtins.fromJSON \"{\\\"k\\\":42,\\\"arr\\\":[1,2]}\"", false, true)
+            .expect("fromJSON");
         let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
         assert_eq!(parsed["k"], 42);
         assert_eq!(parsed["arr"], serde_json::json!([1, 2]));
@@ -8408,11 +8122,13 @@ in
         assert_eq!(restored_obs.digest, obs.digest);
 
         // 3. `-q --hash` and `-q --size`.
-        let (hash_out, rc) = render_nix_store_cli(&os_vec(&["-q", "--hash", leaf.to_str().unwrap()])).expect("-q --hash");
+        let (hash_out, rc) =
+            render_nix_store_cli(&os_vec(&["-q", "--hash", leaf.to_str().unwrap()])).expect("-q --hash");
         assert_eq!(rc, 0);
         assert_eq!(hash_out.trim(), obs.digest.to_nix_nixbase32());
 
-        let (size_out, rc) = render_nix_store_cli(&os_vec(&["-q", "--size", leaf.to_str().unwrap()])).expect("-q --size");
+        let (size_out, rc) =
+            render_nix_store_cli(&os_vec(&["-q", "--size", leaf.to_str().unwrap()])).expect("-q --size");
         assert_eq!(rc, 0);
         assert_eq!(size_out.trim(), obs.nar_size.to_string());
 
@@ -8426,14 +8142,11 @@ in
             render_nix_store_cli(&os_vec(&["-q", "--requisites", top.to_str().unwrap()])).expect("-q --requisites");
         assert_eq!(rc, 0);
         let reqs: Vec<&str> = reqs_out.lines().collect();
-        assert_eq!(
-            reqs,
-            vec![
-                leaf.to_string_lossy().as_ref(),
-                mid.to_string_lossy().as_ref(),
-                top.to_string_lossy().as_ref(),
-            ]
-        );
+        assert_eq!(reqs, vec![
+            leaf.to_string_lossy().as_ref(),
+            mid.to_string_lossy().as_ref(),
+            top.to_string_lossy().as_ref(),
+        ]);
 
         // 5. `--verify`.
         let (_, ok_rc) = render_nix_store_cli(&os_vec(&["--verify", leaf.to_str().unwrap()])).expect("--verify ok");
@@ -8485,19 +8198,13 @@ in
         let parsed = parse_devenv_tasks_json(tasks_json).expect("parse tasks.json");
         assert_eq!(parsed.len(), 3);
         let check = parsed.get("lab:check").expect("lab:check");
-        assert_eq!(
-            check.exec.as_deref(),
-            Some("/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check")
-        );
+        assert_eq!(check.exec.as_deref(), Some("/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check"));
         assert_eq!(check.after, vec!["lab:protocols".to_string()]);
-        assert_eq!(
-            check.description.as_deref(),
-            Some("Check format, unit tests, and protocols")
-        );
-        assert_eq!(
-            resolve_task_dag(&parsed, &["lab:check".to_string()]).expect("dag"),
-            vec!["lab:protocols", "lab:check"]
-        );
+        assert_eq!(check.description.as_deref(), Some("Check format, unit tests, and protocols"));
+        assert_eq!(resolve_task_dag(&parsed, &["lab:check".to_string()]).expect("dag"), vec![
+            "lab:protocols",
+            "lab:check"
+        ]);
 
         // Verify `load_devenv_tasks` prefers `.devenv/gc/task-config-*` over static `devenv.nix`.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -8507,14 +8214,12 @@ in
         fs::write(gc_dir.join("task-config-devenv-config-task-config"), tasks_json).expect("write gc json");
 
         let loaded = load_devenv_tasks(dir.path()).expect("load_devenv_tasks");
-        assert_eq!(
-            loaded["lab:check"].exec.as_deref(),
-            Some("/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check")
-        );
+        assert_eq!(loaded["lab:check"].exec.as_deref(), Some("/nix/store/zcg8693lx94jzr5m76bjbvrlaagw7nf7-lab-check"));
         assert!(!loaded["lab:check"].exec.as_deref().unwrap().contains("${environment.shellHook}"));
 
         // If the real compiler-lab task-config JSON exists on this host, verify parsing it too.
-        let real_json = Path::new("/home/brittonr/git/OnixResearch/compiler-lab/.devenv/gc/task-config-devenv-config-task-config");
+        let real_json =
+            Path::new("/home/brittonr/git/OnixResearch/compiler-lab/.devenv/gc/task-config-devenv-config-task-config");
         if real_json.is_file() {
             let content = fs::read_to_string(real_json).expect("read real task-config");
             let real_tasks = parse_devenv_tasks_json(&content).expect("parse real task-config");

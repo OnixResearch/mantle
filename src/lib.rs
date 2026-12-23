@@ -597,6 +597,7 @@ mod nickel_export_core_adapter;
     tigerstyle::numeric_units,
     tigerstyle::unbounded_collection_growth
 )]
+mod nix_daemon_client;
 mod nix_derivation_adapter;
 // Nix evidence keeps compatibility-only typed proofs available even when a selected command does
 // not consume them.

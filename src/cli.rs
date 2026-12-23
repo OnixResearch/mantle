@@ -440,13 +440,15 @@ pub(crate) enum RustCacheAction {
         peers: Vec<String>,
     },
 
-    /// Partially evaluate Rust `build.rs` scripts (`capture` / `replay` / `verify`) with BLAKE3 equivalence witnesses.
+    /// Partially evaluate Rust `build.rs` scripts (`capture` / `replay` / `verify`) with BLAKE3
+    /// equivalence witnesses.
     BuildScriptPe {
         #[command(subcommand)]
         action: BuildScriptPeAction,
     },
 
-    /// Probe all fleet CAS peers concurrently over Ed25519-pinned Iroh QUIC and emit health rankings.
+    /// Probe all fleet CAS peers concurrently over Ed25519-pinned Iroh QUIC and emit health
+    /// rankings.
     MeshProbe {
         /// Path to fleet CAS peer manifest JSON (e.g. `/etc/kiln/mantle-cas-peers.json`)
         #[arg(long)]
@@ -516,7 +518,8 @@ pub(crate) enum AspenMeshAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum BuildScriptPeAction {
-    /// Execute one compiled `build.rs`, freeze its directives + CAS-backed `OUT_DIR`, and seal the entry.
+    /// Execute one compiled `build.rs`, freeze its directives + CAS-backed `OUT_DIR`, and seal the
+    /// entry.
     Capture {
         #[arg(long = "crate-name")]
         crate_name: String,
@@ -563,7 +566,8 @@ pub(crate) enum BuildScriptPeAction {
         peer_host: Option<String>,
     },
 
-    /// Replay a frozen `build.rs` entry into `OUT_DIR` with fail-closed platform/file/env drift verification.
+    /// Replay a frozen `build.rs` entry into `OUT_DIR` with fail-closed platform/file/env drift
+    /// verification.
     Replay {
         #[arg(long)]
         entry: PathBuf,
@@ -590,7 +594,8 @@ pub(crate) enum BuildScriptPeAction {
         emit_stdout: bool,
     },
 
-    /// Run live `build.rs` capture + frozen replay and emit a bit-identical BLAKE3 equivalence witness.
+    /// Run live `build.rs` capture + frozen replay and emit a bit-identical BLAKE3 equivalence
+    /// witness.
     Verify {
         #[arg(long = "crate-name")]
         crate_name: String,
@@ -1207,7 +1212,8 @@ pub(crate) enum Command {
         action: MantlepkgsAction,
     },
 
-    /// Aspen / Molten reactive dataspace, capability-scoped DAG fan-out, and canary rollout admission.
+    /// Aspen / Molten reactive dataspace, capability-scoped DAG fan-out, and canary rollout
+    /// admission.
     #[command(hide = true)]
     AspenMesh {
         #[command(subcommand)]
@@ -2054,7 +2060,8 @@ pub(crate) enum Command {
         #[arg(long)]
         name: Option<String>,
 
-        /// Also write a teammate-safe dual-stack `.envrc` (`mantle direnv` with `use flake` fallback)
+        /// Also write a teammate-safe dual-stack `.envrc` (`mantle direnv` with `use flake`
+        /// fallback)
         #[arg(long = "dual-envrc")]
         dual_envrc: bool,
 
@@ -7051,14 +7058,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             dual_envrc,
             emit_flake_shim,
             force,
-        } => run_migrate_flake_command(
-            ctx,
-            output.as_deref(),
-            name.as_deref(),
-            *dual_envrc,
-            *emit_flake_shim,
-            *force,
-        ),
+        } => run_migrate_flake_command(ctx, output.as_deref(), name.as_deref(), *dual_envrc, *emit_flake_shim, *force),
         Command::Onboard {
             dir,
             rosetta,
@@ -7232,9 +7232,12 @@ fn run_ux_try_command(ctx: &RunContext, packages: &[String], command: &[String])
         PathBuf::from("/nix/store"),
         crate::nixpkgs_adhoc::default_user_store_dir(),
     ];
+    let cmd_hint = command.first().map(String::as_str);
     let resolved: Vec<crate::ux_packages::ResolvedTryPackage> = packages
         .iter()
-        .map(|spec| crate::ux_packages::resolve_try_spec(spec, index_path.as_deref(), &store_dirs))
+        .map(|spec| {
+            crate::ux_packages::resolve_try_spec_with_command_hint(spec, cmd_hint, index_path.as_deref(), &store_dirs)
+        })
         .collect();
     let resolved_store_paths: Vec<PathBuf> = resolved.iter().filter_map(|r| r.local_store_path.clone()).collect();
     if resolved_store_paths.len() == resolved.len() && !resolved_store_paths.is_empty() && !command.is_empty() {
@@ -14376,12 +14379,8 @@ fn run_compat_command(ctx: &RunContext, command: &CompatCommand) -> Result<(), R
                 .map_err(|err| RunError::Build(format!("compat install: {:?}", err.diagnostics)))?;
             let mantle_bin = std::env::current_exe()
                 .map_err(|err| RunError::Internal(format!("resolving current mantle executable: {err}")))?;
-            let installed = crate::nix_onramp_cmd::install_compat_shims_with_mode(
-                &target_dir,
-                &mantle_bin,
-                compat_mode,
-                *force,
-            )?;
+            let installed =
+                crate::nix_onramp_cmd::install_compat_shims_with_mode(&target_dir, &mantle_bin, compat_mode, *force)?;
             for shim_path in &installed {
                 println!("installed compat shim ({}): {}", compat_mode.as_str(), shim_path.display());
             }
@@ -14918,9 +14917,9 @@ fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Re
             println!("{}", compat_shims::NIX_COMPAT_VERSION);
             Ok(())
         }
-        compat_shims::NixCompatDispatch::PassthroughError { subcommand, hint } => exit_if_nonzero(
-            crate::nix_onramp_cmd::try_hybrid_upstream_fallback(program, args, &subcommand, &hint)?,
-        ),
+        compat_shims::NixCompatDispatch::PassthroughError { subcommand, hint } => {
+            exit_if_nonzero(crate::nix_onramp_cmd::try_hybrid_upstream_fallback(program, args, &subcommand, &hint)?)
+        }
         compat_shims::NixCompatDispatch::Search { args: search_args } => exit_if_nonzero(
             crate::nix_onramp_cmd::run_compat_nix_search(&search_args, effective_store_prefix, ctx.json)?,
         ),
