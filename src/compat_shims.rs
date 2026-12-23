@@ -228,6 +228,12 @@ pub enum NixCompatDispatch {
     ClassicNixStore { args: Vec<OsString> },
     /// Classic `nix-prefetch-url ...` -> execute via [`cmd_compat_nix_prefetch_url`].
     PrefetchUrl { args: Vec<OsString> },
+    /// `nix search [<flake_ref>] <query...>` -> delegate to Mantle's local <10ms search.
+    Search { args: Vec<OsString> },
+    /// `nix why-depends <pkg> <dep>` -> pure-Rust local `/nix/store` reference BFS.
+    WhyDepends { args: Vec<OsString> },
+    /// `nix derivation show <*.drv...>` -> pure-Rust ATerm parser emitting Nix JSON.
+    DerivationShow { args: Vec<OsString> },
     /// `nix --version` / `nix-shell --version`.
     Version,
     /// Unsupported `nix` subcommand with crisp actionable remediation hint.
@@ -3038,8 +3044,40 @@ fn translate_nix_cli_dispatch(args: &[OsString]) -> Result<NixCompatDispatch, Ru
         "run" => Ok(nix_action_to_dispatch(translate_nix_adhoc_run(rest)?)),
         "copy" => translate_nix_copy_args(rest),
         "store" => translate_nix_store_subcmd_dispatch(rest, global_store.as_ref()),
+        "path-info" => {
+            let mut store_args = Vec::with_capacity(rest.len() + 1);
+            store_args.push(OsString::from("path-info"));
+            store_args.extend(rest.iter().cloned());
+            Ok(NixCompatDispatch::StoreDirect { args: store_args })
+        }
+        "search" => Ok(NixCompatDispatch::Search { args: rest.to_vec() }),
+        "why-depends" => Ok(NixCompatDispatch::WhyDepends { args: rest.to_vec() }),
+        "derivation" => {
+            if rest.first().is_some_and(|s| s.to_string_lossy() == "show") {
+                Ok(NixCompatDispatch::DerivationShow { args: rest.to_vec() })
+            } else {
+                Ok(NixCompatDispatch::PassthroughError {
+                    subcommand: String::from("derivation"),
+                    hint: nix_unsupported_subcommand_hint("derivation"),
+                })
+            }
+        }
         "hash" => Ok(NixCompatDispatch::Hash { args: rest.to_vec() }),
-        "flake" => Ok(NixCompatDispatch::Flake { args: rest.to_vec() }),
+        "flake" => {
+            let sub = rest.first().map(|s| s.to_string_lossy());
+            if matches!(sub.as_deref(), Some("metadata" | "show")) {
+                Ok(NixCompatDispatch::Flake { args: rest.to_vec() })
+            } else {
+                let label = match sub {
+                    Some(s) => format!("flake {s}"),
+                    None => String::from("flake"),
+                };
+                Ok(NixCompatDispatch::PassthroughError {
+                    subcommand: label,
+                    hint: nix_unsupported_subcommand_hint("flake"),
+                })
+            }
+        }
         "eval" => Ok(NixCompatDispatch::Eval { args: rest.to_vec() }),
         "build" => translate_nix_build_args(rest),
         other => Ok(NixCompatDispatch::PassthroughError {

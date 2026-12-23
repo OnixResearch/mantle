@@ -1,0 +1,709 @@
+//! Imperative shell for full Nix ↔ Mantle interoperability and the graduated Nix-user onramp:
+//!
+//! 1. **Loop-safe Hybrid Upstream Fallback** ([`try_hybrid_upstream_fallback`],
+//!    [`find_upstream_binary_excluding_shims`]): runs Mantle natively on supported `nix` commands
+//!    and transparently delegates legacy/NixOS-only commands to upstream `nix` when
+//!    `MANTLE_COMPAT_MODE=hybrid`, while mathematically preventing shim recursion.
+//! 2. **Expanded Native Zero-Nix Compat Executors**:
+//!    - `nix search [<flake_ref>] <query>` ([`run_compat_nix_search`])
+//!    - `nix why-depends <pkg> <dep>` ([`run_compat_nix_why_depends`])
+//!    - `nix derivation show <*.drv...>` ([`run_compat_nix_derivation_show`])
+//! 3. **Mode-Aware Compat Shim Install & Reversible Uninstall**
+//!    ([`install_compat_shims_with_mode`], [`uninstall_compat_shims`]).
+//! 4. **Guided Graduated Onramp (`mantle onboard`)** ([`run_nix_onramp_command`]) + teammate-safe
+//!    dual-stack `.envrc` ([`write_dual_stack_envrc`]) and bidirectional `flake.nix` compat shim
+//!    ([`write_flake_mantle_compat_shim`]).
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+
+use mantlepkgs_core::CompatMode;
+use mantlepkgs_core::CompatRouteDecision;
+use mantlepkgs_core::NativeSupportStatus;
+use mantlepkgs_core::NixOnrampPlan;
+use mantlepkgs_core::RepoNixFacts;
+use mantlepkgs_core::UpstreamNixPresence;
+use mantlepkgs_core::analyze_nix_onramp;
+use mantlepkgs_core::decide_compat_route;
+use mantlepkgs_core::nix_command_rosetta_stone;
+
+use crate::compat_shims::COMPAT_SHIM_NAMES;
+use crate::compat_shims::MANTLE_COMPAT_SHIM_MARKER;
+use crate::compat_shims::scan_local_store_references;
+use crate::errors::RunError;
+use crate::nix_index_db::default_nix_index_path;
+use crate::ux_packages::render_search_results;
+use crate::ux_packages::search_packages;
+
+pub(crate) const MANTLE_DUAL_ENVRC_MARKER: &str = "# mantle-dual-envrc-v1";
+pub(crate) const MANTLE_FLAKE_SHIM_MARKER: &str = "# mantle-flake-compat-shim-v1";
+
+const MAX_TEXT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SHIM_HEADER_BYTES: usize = 4096;
+const MAX_WHY_DEPENDS_VISITED: usize = 8_192;
+const MAX_DRV_SHOW_PATHS: usize = 64;
+
+const KNOWN_FLAKE_OUTPUT_KINDS: &[&str] = &[
+    "packages",
+    "devShells",
+    "checks",
+    "apps",
+    "formatter",
+    "overlays",
+    "nixosConfigurations",
+    "darwinConfigurations",
+    "homeConfigurations",
+    "nixosModules",
+    "darwinModules",
+    "homeManagerModules",
+];
+
+/// Request for `mantle onboard`.
+pub(crate) struct OnboardRequest<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) show_rosetta: bool,
+    pub(crate) apply: bool,
+    pub(crate) target_stage: Option<u8>,
+    pub(crate) force: bool,
+    pub(crate) is_json: bool,
+}
+
+fn read_bounded_utf8(path: &Path, label: &str) -> Result<String, RunError> {
+    assert!(!label.is_empty(), "label must not be empty");
+    let meta = fs::metadata(path).map_err(|err| RunError::Build(format!("{label}: stat {}: {err}", path.display())))?;
+    if meta.len() > MAX_TEXT_SCAN_BYTES {
+        return Err(RunError::Build(format!(
+            "{label}: {} exceeds maximum scan size ({MAX_TEXT_SCAN_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let text =
+        fs::read_to_string(path).map_err(|err| RunError::Build(format!("{label}: read {}: {err}", path.display())))?;
+    assert!(u64::try_from(text.len()).unwrap_or(u64::MAX) <= MAX_TEXT_SCAN_BYTES);
+    Ok(text)
+}
+
+fn write_file_atomic_text(path: &Path, content: &str, label: &str) -> Result<(), RunError> {
+    assert!(!label.is_empty(), "label must not be empty");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| RunError::Internal(format!("{label}: create {}: {err}", parent.display())))?;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("mantle");
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, content).map_err(|err| RunError::Internal(format!("{label}: write {}: {err}", tmp.display())))?;
+    fs::rename(&tmp, path).map_err(|err| RunError::Internal(format!("{label}: rename {}: {err}", path.display())))?;
+    assert!(path.is_file());
+    Ok(())
+}
+
+fn file_contains_shim_marker(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; MAX_SHIM_HEADER_BYTES];
+    let Ok(bytes_read) = file.read(&mut buf) else {
+        return false;
+    };
+    let header = String::from_utf8_lossy(&buf[..bytes_read]);
+    header.contains(MANTLE_COMPAT_SHIM_MARKER)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Locate a real upstream binary on `$PATH` while excluding Mantle compat shims and
+/// `current_exe()`.
+///
+/// Guarantees hybrid passthrough can never infinitely recurse back into Mantle.
+pub(crate) fn find_upstream_binary_excluding_shims(program: &str) -> Option<PathBuf> {
+    assert!(!program.is_empty(), "program name must not be empty");
+    let path_var = env::var_os("PATH")?;
+    let self_exe = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        if file_contains_shim_marker(&candidate) {
+            continue;
+        }
+        let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if self_exe.as_deref() == Some(canonical.as_path()) {
+            continue;
+        }
+        assert!(!file_contains_shim_marker(&canonical));
+        return Some(canonical);
+    }
+    None
+}
+
+/// Read the active compat mode from `MANTLE_COMPAT_MODE` (defaults to [`CompatMode::Hybrid`]).
+pub(crate) fn resolve_effective_compat_mode() -> CompatMode {
+    match env::var("MANTLE_COMPAT_MODE") {
+        Ok(raw) => CompatMode::parse(&raw).unwrap_or(CompatMode::Hybrid),
+        Err(_) => CompatMode::Hybrid,
+    }
+}
+
+/// Handle a `nix` subcommand not implemented natively by Mantle using the pure compat routing
+/// policy.
+pub(crate) fn try_hybrid_upstream_fallback(
+    program: &str,
+    args: &[OsString],
+    subcommand: &str,
+    hint: &str,
+) -> Result<i32, RunError> {
+    assert!(!program.is_empty(), "program must not be empty");
+    let mode = resolve_effective_compat_mode();
+    let upstream_bin = find_upstream_binary_excluding_shims(program);
+    let presence = if upstream_bin.is_some() {
+        UpstreamNixPresence::Available
+    } else {
+        UpstreamNixPresence::Absent
+    };
+    let decision = decide_compat_route(mode, NativeSupportStatus::RequiresUpstreamNix, presence);
+    match decision {
+        CompatRouteDecision::FallbackToUpstreamNix => {
+            let bin = upstream_bin
+                .ok_or_else(|| RunError::Internal(String::from("compat: upstream binary vanished during fallback")))?;
+            if env::var("MANTLE_ONRAMP_HINTS").is_ok_and(|val| val == "1") {
+                eprintln!("[mantle hybrid] delegating `{program} {subcommand}` -> {} ({hint})", bin.display());
+            }
+            let status = Command::new(&bin)
+                .args(args)
+                .status()
+                .map_err(|err| RunError::Build(format!("compat fallback exec {}: {err}", bin.display())))?;
+            assert!(mode == CompatMode::Hybrid);
+            Ok(status.code().unwrap_or(1))
+        }
+        CompatRouteDecision::FailClosedWithHint | CompatRouteDecision::RunNativeMantle => {
+            let label = if subcommand.is_empty() {
+                String::from(program)
+            } else {
+                format!("{program} {subcommand}")
+            };
+            Err(RunError::Build(format!("{label}: {hint}")))
+        }
+    }
+}
+
+/// Render a guarded `# mantle-compat-shim-v1` POSIX shim with explicit `MANTLE_COMPAT_MODE`.
+pub(crate) fn render_mode_compat_shim(mantle_bin: &Path, shim_name: &str, mode: CompatMode) -> String {
+    assert!(!shim_name.is_empty(), "shim_name must not be empty");
+    let escaped = mantle_bin.to_string_lossy().replace('"', "\\\"");
+    let mode_str = mode.as_str();
+    let script = format!(
+        "#!/bin/sh\n{MANTLE_COMPAT_SHIM_MARKER}\n# mode: {mode_str}\n# Managed by `mantle compat install`. Remove cleanly with `mantle compat uninstall`.\n: \"${{MANTLE_COMPAT_MODE:={mode_str}}}\"\nexport MANTLE_COMPAT_MODE\nexec \"{escaped}\" compat {shim_name} \"$@\"\n"
+    );
+    assert!(script.contains(MANTLE_COMPAT_SHIM_MARKER));
+    script
+}
+
+/// Atomically install guarded compat shims (`devenv`, `nix`, `nix-shell`, `nix-store`,
+/// `nix-prefetch-url`) with explicit `Hybrid` or `Strict` mode without clobbering upstream
+/// binaries.
+pub(crate) fn install_compat_shims_with_mode(
+    bin_dir: &Path,
+    mantle_bin: &Path,
+    mode: CompatMode,
+    force: bool,
+) -> Result<Vec<PathBuf>, RunError> {
+    if bin_dir.as_os_str().is_empty() || mantle_bin.as_os_str().is_empty() {
+        return Err(RunError::Build(String::from("compat install: bin_dir and mantle_bin must not be empty")));
+    }
+    fs::create_dir_all(bin_dir)
+        .map_err(|err| RunError::Internal(format!("compat install: create {}: {err}", bin_dir.display())))?;
+
+    for name in COMPAT_SHIM_NAMES {
+        let target = bin_dir.join(name);
+        if target.exists() && !force && !file_contains_shim_marker(&target) {
+            return Err(RunError::Build(format!(
+                "compat install: refusing to overwrite non-Mantle binary '{}' (re-run with --force or use ~/.local/bin)",
+                target.display()
+            )));
+        }
+    }
+
+    let mut installed = Vec::with_capacity(COMPAT_SHIM_NAMES.len());
+    for name in COMPAT_SHIM_NAMES {
+        let target = bin_dir.join(name);
+        let script = render_mode_compat_shim(mantle_bin, name, mode);
+        write_file_atomic_text(&target, &script, "compat-install")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+                .map_err(|err| RunError::Internal(format!("compat install: chmod {}: {err}", target.display())))?;
+        }
+        installed.push(target);
+    }
+    assert_eq!(installed.len(), COMPAT_SHIM_NAMES.len());
+    Ok(installed)
+}
+
+/// Safely uninstall ONLY Mantle-managed `# mantle-compat-shim-v1` shims from `bin_dir`.
+pub(crate) fn uninstall_compat_shims(bin_dir: &Path) -> Result<Vec<PathBuf>, RunError> {
+    if bin_dir.as_os_str().is_empty() {
+        return Err(RunError::Build(String::from("compat uninstall: bin_dir must not be empty")));
+    }
+    let mut removed = Vec::new();
+    for name in COMPAT_SHIM_NAMES {
+        let target = bin_dir.join(name);
+        if target.is_file() && file_contains_shim_marker(&target) {
+            fs::remove_file(&target)
+                .map_err(|err| RunError::Internal(format!("compat uninstall: remove {}: {err}", target.display())))?;
+            removed.push(target);
+        }
+    }
+    assert!(removed.len() <= COMPAT_SHIM_NAMES.len());
+    Ok(removed)
+}
+
+/// Native zero-Nix `nix search [<flake_ref>] <query...>` executor backed by Mantle's <10ms search.
+pub(crate) fn run_compat_nix_search(args: &[OsString], store_prefix: &str, is_json: bool) -> Result<i32, RunError> {
+    assert!(!store_prefix.is_empty(), "store_prefix must not be empty");
+    let mut positional: Vec<String> = Vec::new();
+    let mut wants_json = is_json;
+    for arg in args {
+        let s = arg.to_string_lossy();
+        if s == "--json" {
+            wants_json = true;
+        } else if !s.starts_with('-') {
+            positional.push(s.into_owned());
+        }
+    }
+    let query = match positional.as_slice() {
+        [] => {
+            return Err(RunError::Build(String::from(
+                "nix search: provide a search query (e.g. `nix search nixpkgs ripgrep`)",
+            )));
+        }
+        [only] => only.clone(),
+        [_installable, rest @ ..] => rest.join(" "),
+    };
+    let system = crate::shell_cmd::current_host_system();
+    let index_path = default_nix_index_path(&system).filter(|p| p.is_file());
+    let store_dirs = [PathBuf::from(store_prefix)];
+    let hits = search_packages(&query, index_path.as_deref(), &store_dirs, 25)?;
+    if wants_json {
+        let encoded = serde_json::to_string_pretty(&hits)
+            .map_err(|err| RunError::Internal(format!("nix search: json: {err}")))?;
+        println!("{encoded}");
+    } else {
+        print!("{}", render_search_results(&hits, &query, false));
+    }
+    assert!(!query.is_empty());
+    Ok(0)
+}
+
+/// Native zero-Nix `nix why-depends <package-store-path> <dependency-store-path>` BFS over
+/// `/nix/store`.
+pub(crate) fn run_compat_nix_why_depends(args: &[OsString]) -> Result<i32, RunError> {
+    let paths: Vec<String> =
+        args.iter().map(|a| a.to_string_lossy().into_owned()).filter(|s| !s.starts_with('-')).collect();
+    if paths.len() < 2 {
+        return Err(RunError::Build(String::from(
+            "nix why-depends: usage: `nix why-depends </nix/store/pkg> </nix/store/dep>`",
+        )));
+    }
+    let root = fs::canonicalize(&paths[0]).unwrap_or_else(|_| PathBuf::from(&paths[0]));
+    let target = fs::canonicalize(&paths[1]).unwrap_or_else(|_| PathBuf::from(&paths[1]));
+    let root_str = root.to_string_lossy().into_owned();
+    let target_str = target.to_string_lossy().into_owned();
+    assert!(!root_str.is_empty());
+
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut parent: BTreeMap<String, Option<String>> = BTreeMap::new();
+    queue.push_back(root_str.clone());
+    parent.insert(root_str.clone(), None);
+
+    let mut found = root_str == target_str;
+    while !found && let Some(current) = queue.pop_front() {
+        if parent.len() >= MAX_WHY_DEPENDS_VISITED {
+            break;
+        }
+        let refs = scan_local_store_references(Path::new(&current)).unwrap_or_default();
+        for next in refs {
+            if parent.contains_key(&next) {
+                continue;
+            }
+            parent.insert(next.clone(), Some(current.clone()));
+            if next == target_str {
+                found = true;
+                break;
+            }
+            queue.push_back(next);
+        }
+    }
+
+    if !found {
+        println!("'{root_str}' does not depend on '{target_str}'");
+        return Ok(0);
+    }
+    let mut chain = Vec::new();
+    let mut cursor = Some(target_str);
+    while let Some(node) = cursor {
+        chain.push(node.clone());
+        cursor = parent.get(&node).cloned().flatten();
+    }
+    chain.reverse();
+    for (idx, step) in chain.iter().enumerate() {
+        let prefix = if idx == 0 { "" } else { "└───" };
+        println!("{prefix}{step}");
+    }
+    assert!(!chain.is_empty());
+    Ok(0)
+}
+
+/// Native zero-Nix `nix derivation show <*.drv...>` pure-Rust ATerm parser.
+pub(crate) fn run_compat_nix_derivation_show(args: &[OsString]) -> Result<i32, RunError> {
+    let drv_paths: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .filter(|s| !s.starts_with('-') && s != "show")
+        .collect();
+    if drv_paths.is_empty() {
+        return Err(RunError::Build(String::from(
+            "nix derivation show: provide at least one `/nix/store/...drv` path",
+        )));
+    }
+    if drv_paths.len() > MAX_DRV_SHOW_PATHS {
+        return Err(RunError::Build(format!(
+            "nix derivation show: too many derivation paths (max {MAX_DRV_SHOW_PATHS})"
+        )));
+    }
+    let mut out_map = serde_json::Map::new();
+    for raw_path in &drv_paths {
+        let bytes = fs::read(raw_path)
+            .map_err(|err| RunError::Build(format!("nix derivation show: read {raw_path}: {err}")))?;
+        let drv = nix_compat::derivation::Derivation::from_aterm_bytes(&bytes)
+            .map_err(|err| RunError::Build(format!("nix derivation show: invalid ATerm {raw_path}: {err:?}")))?;
+        let mut outputs_json = serde_json::Map::new();
+        for (name, output) in &drv.outputs {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) = &output.path {
+                obj.insert(String::from("path"), serde_json::Value::String(path.to_absolute_path()));
+            }
+            outputs_json.insert(name.clone(), serde_json::Value::Object(obj));
+        }
+        let mut input_drvs = serde_json::Map::new();
+        for (path, outs) in &drv.input_derivations {
+            let list: Vec<serde_json::Value> = outs.iter().cloned().map(serde_json::Value::String).collect();
+            input_drvs.insert(path.to_absolute_path(), serde_json::Value::Array(list));
+        }
+        let input_srcs: Vec<serde_json::Value> =
+            drv.input_sources.iter().map(|p| serde_json::Value::String(p.to_absolute_path())).collect();
+        let mut env_json = serde_json::Map::new();
+        for (k, v) in &drv.environment {
+            env_json.insert(k.clone(), serde_json::Value::String(String::from_utf8_lossy(v).into_owned()));
+        }
+        let entry = serde_json::json!({
+            "outputs": outputs_json,
+            "inputSrcs": input_srcs,
+            "inputDrvs": input_drvs,
+            "system": drv.system,
+            "builder": drv.builder,
+            "args": drv.arguments,
+            "env": env_json,
+        });
+        out_map.insert(raw_path.clone(), entry);
+    }
+    let out_count = out_map.len();
+    let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(out_map))
+        .map_err(|err| RunError::Internal(format!("nix derivation show: json: {err}")))?;
+    println!("{rendered}");
+    assert_eq!(out_count, drv_paths.len());
+    Ok(0)
+}
+
+/// Write a teammate-safe dual-stack `.envrc` that uses Mantle (<20ms) when installed and falls
+/// back transparently to `use flake` for Nix-only teammates.
+pub(crate) fn write_dual_stack_envrc(repo_dir: &Path, force: bool) -> Result<PathBuf, RunError> {
+    assert!(!repo_dir.as_os_str().is_empty(), "repo_dir must not be empty");
+    let envrc_path = repo_dir.join(".envrc");
+    if envrc_path.is_file() && !force {
+        let existing = read_bounded_utf8(&envrc_path, "dual-envrc")?;
+        if !existing.contains(MANTLE_DUAL_ENVRC_MARKER) {
+            return Err(RunError::Build(format!(
+                "dual-envrc: refusing to overwrite existing '{}' (pass --force to replace)",
+                envrc_path.display()
+            )));
+        }
+    }
+    let content = format!(
+        "{MANTLE_DUAL_ENVRC_MARKER}\n# Teammate-safe Nix <-> Mantle devShell activation.\n# Uses Mantle (<20ms cached activation) when available; falls back to `use flake` on Nix-only hosts.\nif command -v mantle >/dev/null 2>&1; then\n  eval \"$(mantle direnv export bash)\"\nelse\n  use flake\nfi\n"
+    );
+    write_file_atomic_text(&envrc_path, &content, "dual-envrc")?;
+    assert!(envrc_path.is_file());
+    Ok(envrc_path)
+}
+
+/// Emit a bidirectional `flake.mantle-compat.nix` shim so Nix-only teammates or CI can inspect
+/// and shell into a Mantle-migrated repository without breaking existing Nix workflows.
+pub(crate) fn write_flake_mantle_compat_shim(
+    repo_dir: &Path,
+    mantle_ncl_rel: &str,
+    force: bool,
+) -> Result<PathBuf, RunError> {
+    assert!(!mantle_ncl_rel.is_empty(), "mantle_ncl_rel must not be empty");
+    let shim_path = repo_dir.join("flake.mantle-compat.nix");
+    if shim_path.is_file() && !force {
+        let existing = read_bounded_utf8(&shim_path, "flake-shim")?;
+        if !existing.contains(MANTLE_FLAKE_SHIM_MARKER) {
+            return Err(RunError::Build(format!(
+                "flake-shim: refusing to overwrite existing '{}' (pass --force)",
+                shim_path.display()
+            )));
+        }
+    }
+    let content = format!(
+        "{MANTLE_FLAKE_SHIM_MARKER}\n# Bidirectional Nix <-> Mantle coexistence helper for `{mantle_ncl_rel}`.\n# Import this from flake.nix or run `mantle develop` / `mantle build` directly.\n{{ pkgs }}:\n{{\n  mantleManifest = ./{mantle_ncl_rel};\n  mantleDevShellHook = ''\n    if command -v mantle >/dev/null 2>&1; then\n      echo \"[mantle] Tip: run \\`mantle develop\\` or \\`mantle onboard\\` for <20ms shells and shared Rust/Iroh CAS.\"\n    fi\n  '';\n  mantleShell = pkgs.mkShell {{\n    name = \"mantle-compat-shell\";\n    shellHook = ''\n      export MANTLE_MANIFEST=\"${{toString ./{mantle_ncl_rel}}}\"\n    '';\n  }};\n}}\n"
+    );
+    write_file_atomic_text(&shim_path, &content, "flake-shim")?;
+    assert!(shim_path.is_file());
+    Ok(shim_path)
+}
+
+fn inspect_flake_lock_inputs(repo_dir: &Path) -> Vec<String> {
+    let lock_path = repo_dir.join("flake.lock");
+    let Ok(text) = read_bounded_utf8(&lock_path, "onboard-flake-lock") else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let mut names = BTreeSet::new();
+    if let Some(root_inputs) = json
+        .get("nodes")
+        .and_then(|n| n.get("root"))
+        .and_then(|r| r.get("inputs"))
+        .and_then(|i| i.as_object())
+    {
+        for key in root_inputs.keys() {
+            names.insert(key.clone());
+        }
+    }
+    names.into_iter().take(mantlepkgs_core::MAX_FLAKE_INPUTS).collect()
+}
+
+fn inspect_flake_nix_output_kinds(repo_dir: &Path) -> Vec<String> {
+    let flake_path = repo_dir.join("flake.nix");
+    let Ok(text) = read_bounded_utf8(&flake_path, "onboard-flake-nix") else {
+        return Vec::new();
+    };
+    let mut kinds = Vec::new();
+    for kind in KNOWN_FLAKE_OUTPUT_KINDS {
+        if text.contains(kind) {
+            kinds.push(String::from(*kind));
+        }
+    }
+    kinds
+}
+
+fn detect_installed_shim_mode() -> (bool, Option<CompatMode>) {
+    let Ok(home) = env::var("HOME") else {
+        return (false, None);
+    };
+    let nix_shim = PathBuf::from(home).join(".local").join("bin").join("nix");
+    if !nix_shim.is_file() || !file_contains_shim_marker(&nix_shim) {
+        return (false, None);
+    }
+    let header = read_bounded_utf8(&nix_shim, "onboard-shim").unwrap_or_default();
+    if header.contains("mode: strict") {
+        (true, Some(CompatMode::Strict))
+    } else {
+        (true, Some(CompatMode::Hybrid))
+    }
+}
+
+fn collect_repo_nix_facts(repo_dir: &Path) -> RepoNixFacts {
+    assert!(!repo_dir.as_os_str().is_empty(), "repo_dir must not be empty");
+    let canonical = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let repo_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| String::from("workspace"), String::from);
+    let envrc_text = read_bounded_utf8(&canonical.join(".envrc"), "onboard-envrc").unwrap_or_default();
+    let (compat_shims_installed, compat_mode) = detect_installed_shim_mode();
+    let has_rust_cache_daemon = Path::new("/run/mantle-rust-cache/daemon.sock").exists();
+    let has_eval_daemon = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 7782)),
+        std::time::Duration::from_millis(60),
+    )
+    .is_ok();
+
+    let facts = RepoNixFacts {
+        repo_name,
+        has_flake_nix: canonical.join("flake.nix").is_file(),
+        has_flake_lock: canonical.join("flake.lock").is_file(),
+        has_devenv_nix: canonical.join("devenv.nix").is_file(),
+        has_shell_nix: canonical.join("shell.nix").is_file(),
+        has_default_nix: canonical.join("default.nix").is_file(),
+        has_envrc: canonical.join(".envrc").is_file(),
+        has_dual_mantle_envrc: envrc_text.contains(MANTLE_DUAL_ENVRC_MARKER) || envrc_text.contains("mantle direnv"),
+        has_cargo_toml: canonical.join("Cargo.toml").is_file(),
+        has_mantle_ncl: canonical.join("mantle.ncl").is_file() || canonical.join("crunch.ncl").is_file(),
+        has_devshell_lock: canonical.join(".mantle").join("devshell-lock").is_dir(),
+        has_upstream_nix: find_upstream_binary_excluding_shims("nix").is_some(),
+        compat_shims_installed,
+        compat_mode,
+        has_rust_cache_daemon,
+        has_eval_daemon,
+        flake_input_names: inspect_flake_lock_inputs(&canonical),
+        flake_output_kinds: inspect_flake_nix_output_kinds(&canonical),
+    };
+    assert!(!facts.repo_name.is_empty());
+    facts
+}
+
+fn print_rosetta_stone(is_json: bool) -> Result<(), RunError> {
+    let entries = nix_command_rosetta_stone();
+    if is_json {
+        let encoded = serde_json::to_string_pretty(entries)
+            .map_err(|err| RunError::Internal(format!("onboard rosetta json: {err}")))?;
+        println!("{encoded}");
+        return Ok(());
+    }
+    println!("Nix -> Mantle Command Rosetta Stone:");
+    println!("  {:<12} {:<36} {:<44} MODE", "CATEGORY", "NIX", "MANTLE");
+    println!("  {}", "-".repeat(108));
+    for entry in entries {
+        println!(
+            "  {:<12} {:<36} {:<44} {}",
+            entry.category, entry.nix_command, entry.mantle_command, entry.compat_mode
+        );
+    }
+    assert!(!entries.is_empty());
+    Ok(())
+}
+
+fn print_onramp_plan_human(plan: &NixOnrampPlan) {
+    println!("Mantle Nix Onramp Report for '{}' (plan {}):", plan.repo_name, &plan.plan_digest_blake3[..12]);
+    println!("  Current stage:       {}", plan.current_stage.label());
+    println!("  Recommended next:    {}", plan.recommended_next_stage.label());
+    println!("  Compat shim mode:    {}", plan.recommended_compat_mode.as_str());
+    println!("  Native readiness:    {}%", plan.readiness_score_pct);
+    if !plan.capabilities_ready.is_empty() {
+        println!("  Ready natively today:");
+        for cap in &plan.capabilities_ready {
+            println!("    + {cap}");
+        }
+    }
+    if !plan.hybrid_passthrough_items.is_empty() {
+        println!("  Hybrid passthrough (stays seamlessly on upstream nix):");
+        for item in &plan.hybrid_passthrough_items {
+            println!("    ~ {item}");
+        }
+    }
+    println!("  Next steps:");
+    for (idx, step) in plan.migration_steps.iter().enumerate() {
+        println!("    {}. [Stage {}] {}", idx + 1, step.stage.number(), step.title);
+        println!("       $ {}", step.command);
+    }
+}
+
+/// Execute `mantle onboard`.
+pub(crate) fn run_nix_onramp_command(request: OnboardRequest<'_>) -> Result<NixOnrampPlan, RunError> {
+    if request.show_rosetta {
+        print_rosetta_stone(request.is_json)?;
+    }
+    let facts = collect_repo_nix_facts(request.dir);
+    let plan = analyze_nix_onramp(&facts)
+        .map_err(|err| RunError::Build(format!("onboard: analyze failed: {:?}", err.diagnostics)))?;
+
+    if request.apply {
+        let mode = match request.target_stage {
+            Some(3) => CompatMode::Strict,
+            _ => plan.recommended_compat_mode,
+        };
+        let home = env::var("HOME").map_err(|_| RunError::Build(String::from("onboard --apply: HOME not set")))?;
+        let bin_dir = PathBuf::from(home).join(".local").join("bin");
+        let mantle_bin =
+            env::current_exe().map_err(|err| RunError::Internal(format!("onboard --apply: current_exe: {err}")))?;
+        let _ = install_compat_shims_with_mode(&bin_dir, &mantle_bin, mode, request.force)?;
+        if facts.has_flake_nix {
+            let _ = write_dual_stack_envrc(request.dir, request.force)?;
+        }
+    }
+
+    if !request.show_rosetta {
+        if request.is_json {
+            let encoded = serde_json::to_string_pretty(&plan)
+                .map_err(|err| RunError::Internal(format!("onboard json: {err}")))?;
+            println!("{encoded}");
+        } else {
+            print_onramp_plan_human(&plan);
+        }
+    }
+    assert!(plan.readiness_score_pct <= 100);
+    assert_eq!(plan.plan_digest_blake3.len(), 64);
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_and_uninstall_shims_respects_marker_and_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_mantle = dir.path().join("mantle-bin");
+        fs::write(&fake_mantle, "#!/bin/sh\n").expect("write fake mantle");
+
+        let installed =
+            install_compat_shims_with_mode(dir.path(), &fake_mantle, CompatMode::Hybrid, false).expect("install");
+        assert_eq!(installed.len(), COMPAT_SHIM_NAMES.len());
+        let nix_shim = fs::read_to_string(dir.path().join("nix")).expect("read shim");
+        assert!(nix_shim.contains(MANTLE_COMPAT_SHIM_MARKER));
+        assert!(nix_shim.contains("MANTLE_COMPAT_MODE:=hybrid"));
+
+        let removed = uninstall_compat_shims(dir.path()).expect("uninstall");
+        assert_eq!(removed.len(), COMPAT_SHIM_NAMES.len());
+        assert!(!dir.path().join("nix").exists());
+    }
+
+    #[test]
+    fn dual_envrc_and_flake_shim_are_idempotent_and_refuse_clobber() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".envrc"), "use flake\n").expect("seed envrc");
+        assert!(write_dual_stack_envrc(dir.path(), false).is_err());
+
+        let envrc = write_dual_stack_envrc(dir.path(), true).expect("force write");
+        let text = fs::read_to_string(&envrc).expect("read envrc");
+        assert!(text.contains(MANTLE_DUAL_ENVRC_MARKER));
+        assert!(text.contains("use flake"));
+        // Re-running without --force succeeds because it has our marker!
+        assert!(write_dual_stack_envrc(dir.path(), false).is_ok());
+
+        let shim = write_flake_mantle_compat_shim(dir.path(), "mantle.ncl", false).expect("write shim");
+        let shim_text = fs::read_to_string(&shim).expect("read shim");
+        assert!(shim_text.contains(MANTLE_FLAKE_SHIM_MARKER));
+        assert!(shim_text.contains("./mantle.ncl"));
+    }
+}

@@ -681,9 +681,21 @@ pub(crate) enum CompatCommand {
         #[arg(long)]
         bin_dir: Option<PathBuf>,
 
+        /// Compat mode embedded into installed shims (`hybrid` falls back to upstream `nix`;
+        /// `strict` enforces zero-Nix mode)
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+
         /// Overwrite existing non-Mantle binaries at target paths
         #[arg(long)]
         force: bool,
+    },
+
+    /// Safely remove ONLY Mantle-managed `# mantle-compat-shim-v1` shims from a bin directory
+    Uninstall {
+        /// Target bin directory (default: `$HOME/.local/bin`)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
     },
 }
 
@@ -2031,7 +2043,7 @@ pub(crate) enum Command {
     },
 
     /// Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix
-    /// `crunch.ncl`
+    /// `mantle.ncl` / `crunch.ncl` with optional dual-stack `.envrc` and `flake.nix` compat shim
     #[command(name = "migrate-flake", hide = true)]
     MigrateFlake {
         /// Output Nickel file path (default: `crunch.ncl` in the current directory)
@@ -2042,7 +2054,38 @@ pub(crate) enum Command {
         #[arg(long)]
         name: Option<String>,
 
+        /// Also write a teammate-safe dual-stack `.envrc` (`mantle direnv` with `use flake` fallback)
+        #[arg(long = "dual-envrc")]
+        dual_envrc: bool,
+
+        /// Also emit a bidirectional `flake.mantle-compat.nix` helper for Nix-only teammates
+        #[arg(long = "emit-flake-shim")]
+        emit_flake_shim: bool,
+
         /// Overwrite an existing output file
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Guided Nix -> Mantle readiness audit, command Rosetta Stone, and graduated onramp
+    Onboard {
+        /// Target repository directory to inspect (default: current working directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Print the complete Nix -> Mantle command Rosetta Stone equivalence table
+        #[arg(long)]
+        rosetta: bool,
+
+        /// Apply recommended safe coexistence setup (hybrid shims + dual-stack `.envrc`)
+        #[arg(long)]
+        apply: bool,
+
+        /// Target onramp stage when applying (`0`..=`3`)
+        #[arg(long)]
+        stage: Option<u8>,
+
+        /// Overwrite existing `.envrc` or non-Mantle shims when `--apply` is set
         #[arg(long)]
         force: bool,
     },
@@ -5744,6 +5787,7 @@ fn enforce_portable_command_admission(
             | Command::NixpkgsIndex { .. }
             | Command::NixIndex { .. }
             | Command::MigrateFlake { .. }
+            | Command::Onboard { .. }
             | Command::Try { .. }
             | Command::Search { .. }
             | Command::Add { .. }
@@ -5870,6 +5914,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::NixpkgsIndex { .. } => "nixpkgs-index",
         Command::NixIndex { .. } => "nix-index",
         Command::MigrateFlake { .. } => "migrate-flake",
+        Command::Onboard { .. } => "onboard",
         Command::Try { .. } => "try",
         Command::Search { .. } => "search",
         Command::Add { .. } => "add",
@@ -5963,6 +6008,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::NixpkgsIndex { .. }
         | Command::NixIndex { .. }
         | Command::MigrateFlake { .. }
+        | Command::Onboard { .. }
         | Command::Try { .. }
         | Command::Search { .. }
         | Command::Add { .. }
@@ -6107,6 +6153,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::NixpkgsIndex { .. } => "nixpkgs-index",
         Command::NixIndex { .. } => "nix-index",
         Command::MigrateFlake { .. } => "migrate-flake",
+        Command::Onboard { .. } => "onboard",
         Command::Try { .. } => "try",
         Command::Search { .. } => "search",
         Command::Add { .. } => "add",
@@ -6998,8 +7045,40 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         Command::Direnv { command } => run_direnv_command(args, command),
         Command::NixpkgsIndex { command } => run_nixpkgs_index_command(ctx, command),
         Command::NixIndex { command } => run_nix_index_command(ctx, command),
-        Command::MigrateFlake { output, name, force } => {
-            run_migrate_flake_command(ctx, output.as_deref(), name.as_deref(), *force)
+        Command::MigrateFlake {
+            output,
+            name,
+            dual_envrc,
+            emit_flake_shim,
+            force,
+        } => run_migrate_flake_command(
+            ctx,
+            output.as_deref(),
+            name.as_deref(),
+            *dual_envrc,
+            *emit_flake_shim,
+            *force,
+        ),
+        Command::Onboard {
+            dir,
+            rosetta,
+            apply,
+            stage,
+            force,
+        } => {
+            let target_dir = match dir {
+                Some(path) => path.clone(),
+                None => current_dir_or_error()?,
+            };
+            crate::nix_onramp_cmd::run_nix_onramp_command(crate::nix_onramp_cmd::OnboardRequest {
+                dir: &target_dir,
+                show_rosetta: *rosetta,
+                apply: *apply,
+                target_stage: *stage,
+                force: *force,
+                is_json: ctx.json,
+            })
+            .map(|_| ())
         }
         Command::Try { packages, command } => run_ux_try_command(ctx, packages, command),
         Command::Search { query, limit } => run_ux_search_command(ctx, query, *limit),
@@ -14188,12 +14267,25 @@ fn run_migrate_flake_command(
     ctx: &RunContext,
     output: Option<&Path>,
     name: Option<&str>,
+    dual_envrc: bool,
+    emit_flake_shim: bool,
     force: bool,
 ) -> Result<(), RunError> {
     let cwd = current_dir_or_error()?;
     let lock = shell_cmd::resolve_project_devshell_lock_for_migration(&cwd, name, ctx.verbose)?;
     let out_path = output.unwrap_or_else(|| Path::new("crunch.ncl"));
     let written = mantle_ux::migrate_devshell_to_crunch_ncl(&cwd, &lock, out_path, force)?;
+    let envrc_written = if dual_envrc {
+        Some(crate::nix_onramp_cmd::write_dual_stack_envrc(&cwd, force)?)
+    } else {
+        None
+    };
+    let flake_shim_written = if emit_flake_shim {
+        let rel = out_path.to_string_lossy();
+        Some(crate::nix_onramp_cmd::write_flake_mantle_compat_shim(&cwd, &rel, force)?)
+    } else {
+        None
+    };
     if ctx.json {
         let payload = serde_json::json!({
             "output": written,
@@ -14202,6 +14294,8 @@ fn run_migrate_flake_command(
             "store_paths": lock.store_paths.len(),
             "env_vars": lock.sidecar.env.len(),
             "path_entries": lock.sidecar.path_entries.len(),
+            "dual_envrc": envrc_written,
+            "flake_shim": flake_shim_written,
         });
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|err| RunError::Internal(format!("serializing migrate-flake report: {err}")))?;
@@ -14214,8 +14308,28 @@ fn run_migrate_flake_command(
             lock.sidecar.env.len(),
             written.display(),
         );
+        if let Some(path) = envrc_written {
+            println!("wrote dual-stack .envrc: {}", path.display());
+        }
+        if let Some(path) = flake_shim_written {
+            println!("wrote bidirectional flake compat shim: {}", path.display());
+        }
     }
     Ok(())
+}
+
+fn resolve_compat_bin_dir(bin_dir: Option<&Path>) -> Result<PathBuf, RunError> {
+    match bin_dir {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => {
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                RunError::Internal(
+                    "cannot determine default compat shim directory: HOME is not set; pass --bin-dir <DIR>".to_string(),
+                )
+            })?;
+            Ok(PathBuf::from(home).join(".local").join("bin"))
+        }
+    }
 }
 
 fn run_compat_command(ctx: &RunContext, command: &CompatCommand) -> Result<(), RunError> {
@@ -14229,24 +14343,32 @@ fn run_compat_command(ctx: &RunContext, command: &CompatCommand) -> Result<(), R
         CompatCommand::NixShell { args } => dispatch_nix_compat(ctx, "nix-shell", args),
         CompatCommand::NixStore { args } => dispatch_nix_compat(ctx, "nix-store", args),
         CompatCommand::NixPrefetchUrl { args } => dispatch_nix_compat(ctx, "nix-prefetch-url", args),
-        CompatCommand::Install { bin_dir, force } => {
-            let target_dir = match bin_dir {
-                Some(dir) => dir.clone(),
-                None => {
-                    let home = std::env::var_os("HOME").ok_or_else(|| {
-                        RunError::Internal(
-                            "cannot determine default compat shim directory: HOME is not set; pass --bin-dir <DIR>"
-                                .to_string(),
-                        )
-                    })?;
-                    PathBuf::from(home).join(".local").join("bin")
-                }
-            };
+        CompatCommand::Install { bin_dir, mode, force } => {
+            let target_dir = resolve_compat_bin_dir(bin_dir.as_deref())?;
+            let compat_mode = mantlepkgs_core::CompatMode::parse(mode)
+                .map_err(|err| RunError::Build(format!("compat install: {:?}", err.diagnostics)))?;
             let mantle_bin = std::env::current_exe()
                 .map_err(|err| RunError::Internal(format!("resolving current mantle executable: {err}")))?;
-            let installed = compat_shims::cmd_compat_install(&target_dir, &mantle_bin, *force)?;
+            let installed = crate::nix_onramp_cmd::install_compat_shims_with_mode(
+                &target_dir,
+                &mantle_bin,
+                compat_mode,
+                *force,
+            )?;
             for shim_path in &installed {
-                println!("installed compat shim: {}", shim_path.display());
+                println!("installed compat shim ({}): {}", compat_mode.as_str(), shim_path.display());
+            }
+            Ok(())
+        }
+        CompatCommand::Uninstall { bin_dir } => {
+            let target_dir = resolve_compat_bin_dir(bin_dir.as_deref())?;
+            let removed = crate::nix_onramp_cmd::uninstall_compat_shims(&target_dir)?;
+            if removed.is_empty() {
+                println!("no Mantle-managed compat shims found in {}", target_dir.display());
+            } else {
+                for shim_path in &removed {
+                    println!("removed compat shim: {}", shim_path.display());
+                }
             }
             Ok(())
         }
@@ -14769,12 +14891,17 @@ fn dispatch_nix_compat(ctx: &RunContext, program: &str, args: &[OsString]) -> Re
             println!("{}", compat_shims::NIX_COMPAT_VERSION);
             Ok(())
         }
-        compat_shims::NixCompatDispatch::PassthroughError { subcommand, hint } => {
-            if subcommand.is_empty() {
-                Err(RunError::Internal(hint))
-            } else {
-                Err(RunError::Internal(format!("nix {subcommand}: {hint}")))
-            }
+        compat_shims::NixCompatDispatch::PassthroughError { subcommand, hint } => exit_if_nonzero(
+            crate::nix_onramp_cmd::try_hybrid_upstream_fallback(program, args, &subcommand, &hint)?,
+        ),
+        compat_shims::NixCompatDispatch::Search { args: search_args } => exit_if_nonzero(
+            crate::nix_onramp_cmd::run_compat_nix_search(&search_args, effective_store_prefix, ctx.json)?,
+        ),
+        compat_shims::NixCompatDispatch::WhyDepends { args: why_args } => {
+            exit_if_nonzero(crate::nix_onramp_cmd::run_compat_nix_why_depends(&why_args)?)
+        }
+        compat_shims::NixCompatDispatch::DerivationShow { args: drv_args } => {
+            exit_if_nonzero(crate::nix_onramp_cmd::run_compat_nix_derivation_show(&drv_args)?)
         }
         compat_shims::NixCompatDispatch::Hash { args: hash_args } => {
             exit_if_nonzero(compat_shims::cmd_compat_nix_hash(&hash_args)?)
@@ -19230,7 +19357,7 @@ mod eval_cache_cli_tests {
         let install_default = parse_eval_args(&["mantle", "compat", "install"]).expect("compat install must parse");
         match install_default.command {
             Command::Compat {
-                command: CompatCommand::Install { bin_dir, force },
+                command: CompatCommand::Install { bin_dir, force, .. },
             } => {
                 assert_eq!(bin_dir, None);
                 assert!(!force);
@@ -19242,7 +19369,7 @@ mod eval_cache_cli_tests {
             .expect("compat install with flags must parse");
         match install_custom.command {
             Command::Compat {
-                command: CompatCommand::Install { bin_dir, force },
+                command: CompatCommand::Install { bin_dir, force, .. },
             } => {
                 assert_eq!(bin_dir, Some(PathBuf::from("/tmp/shims")));
                 assert!(force);
@@ -20070,7 +20197,9 @@ mod eval_cache_cli_tests {
     fn migrate_flake_and_build_fix_hashes_parse_cleanly() {
         let migrate_default = parse_eval_args(&["mantle", "migrate-flake"]).expect("migrate-flake defaults must parse");
         match migrate_default.command {
-            Command::MigrateFlake { output, name, force } => {
+            Command::MigrateFlake {
+                output, name, force, ..
+            } => {
                 assert_eq!(output, None);
                 assert_eq!(name, None);
                 assert!(!force);
@@ -20089,7 +20218,9 @@ mod eval_cache_cli_tests {
         ])
         .expect("migrate-flake with flags must parse");
         match migrate_full.command {
-            Command::MigrateFlake { output, name, force } => {
+            Command::MigrateFlake {
+                output, name, force, ..
+            } => {
                 assert_eq!(output, Some(PathBuf::from("custom.ncl")));
                 assert_eq!(name.as_deref(), Some("dev"));
                 assert!(force);
