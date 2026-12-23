@@ -1,0 +1,283 @@
+#!/usr/bin/env nu
+# Pure-Nushell Zero-Tolerance Adversarial Determinism, ABI Soundness & Kernel Sandbox Gate.
+#
+# Usage:
+#   nu benchmarks/repro_gate.nu <mantle-bin> <mantle-fast-bin> [--rustc <rustc-bin>]
+
+def assert-eq [label: string, actual, expected] {
+    if $actual != $expected {
+        error make { msg: $"ASSERTION FAILED [($label)]: expected ($expected | to json -r), got ($actual | to json -r)" }
+    }
+}
+
+def assert-true [label: string, cond: bool, detail: string = ""] {
+    if not $cond {
+        let suffix = if ($detail | is-empty) { "" } else { $": ($detail)" }
+        error make { msg: $"ASSERTION FAILED [($label)]($suffix)" }
+    }
+}
+
+def run-cmd-json [label: string, env_rec: record, bin: string, args: list<string>] {
+    let res = (do {
+        with-env $env_rec {
+            ^$bin ...$args
+        }
+    } | complete)
+    if $res.exit_code != 0 {
+        error make { msg: $"($label) failed \(exit=($res.exit_code)\): stderr='($res.stderr | str trim)' stdout='($res.stdout | str trim)'" }
+    }
+    $res.stdout | str trim | from json
+}
+
+def gen-diamond-workspace [root: string] {
+    mkdir $root
+    mut members = ["leaf"]
+    for i in 0..<10 {
+        $members = ($members | append $"mid_($i)")
+    }
+    $members = ($members | append "top")
+    let members_toml = ($members | each {|m| $"\"($m)\""} | str join ", ")
+    $"[workspace]\nresolver = \"2\"\nmembers = [($members_toml)]\n" | save -f ($root | path join "Cargo.toml")
+
+    # leaf crate (`#[inline(never)]` prevents rustc -O3 cross-crate MIR inlining so
+    # runtime link parity genuinely exercises cross-crate calls into the rebuilt `libleaf.rlib`)
+    mkdir ($root | path join "leaf/src")
+    "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" | save -f ($root | path join "leaf/Cargo.toml")
+    "#[inline(never)]\npub fn leaf_val(x: u64) -> u64 {\n    x * 7 + 3\n}\n" | save -f ($root | path join "leaf/src/lib.rs")
+
+    # mid_0 .. mid_9
+    for i in 0..<10 {
+        let name = $"mid_($i)"
+        mkdir ($root | path join $"($name)/src")
+        $"[package]\nname = \"($name)\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n" | save -f ($root | path join $"($name)/Cargo.toml")
+        $"#[inline\(never)]\npub fn mid_val\(x: u64) -> u64 {\n    leaf::leaf_val\(x + ($i)) + ($i + 1)\n}\n" | save -f ($root | path join $"($name)/src/lib.rs")
+    }
+
+    # top crate depending on leaf + mid_0..mid_9
+    mkdir ($root | path join "top/src")
+    mut top_deps = "leaf = { path = \"../leaf\" }\n"
+    mut top_expr = "leaf::leaf_val(x)"
+    for i in 0..<10 {
+        $top_deps = $"($top_deps)mid_($i) = { path = \"../mid_($i)\" }\n"
+        $top_expr = $"($top_expr) + mid_($i)::mid_val\(x)"
+    }
+    $"[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n($top_deps)" | save -f ($root | path join "top/Cargo.toml")
+    $"pub fn top_val\(x: u64) -> u64 {\n    ($top_expr)\n}\n\n#[unsafe\(no_mangle)]\npub extern \"C\" fn top_entry\(x: u64) -> u64 {\n    top_val\(x)\n}\n" | save -f ($root | path join "top/src/lib.rs")
+}
+
+def check-abi-case [
+    mantle_fast_bin: string
+    daemon_env: record
+    abi_dir: string
+    case_id: string
+    before_src: string
+    after_src: string
+    expect_changed: bool
+    expect_action: string
+] {
+    let rs_file = ($abi_dir | path join $"($case_id).rs")
+    let key = $"repro-gate-abi-($case_id)"
+    $before_src | save -f $rs_file
+    let seed = (run-cmd-json $"abi-cutoff seed ($case_id)" $daemon_env $mantle_fast_bin ["rust-cache" "abi-cutoff" "--key" $key "--file" $rs_file])
+    assert-eq $"($case_id) seed interface_changed" $seed.interface_changed true
+
+    $after_src | save -f $rs_file
+    let after = (run-cmd-json $"abi-cutoff check ($case_id)" $daemon_env $mantle_fast_bin ["rust-cache" "abi-cutoff" "--key" $key "--file" $rs_file])
+    assert-eq $"($case_id) interface_changed" $after.interface_changed $expect_changed
+    assert-eq $"($case_id) action" $after.action $expect_action
+    print $"  [PASS] ABI case ($case_id): interface_changed=($after.interface_changed) action=($after.action)"
+}
+
+def main [
+    mantle_bin: string
+    mantle_fast_bin: string
+    --rustc: string = ""
+] {
+    let mantle_abs = ($mantle_bin | path expand)
+    let mantle_fast_abs = ($mantle_fast_bin | path expand)
+    let rustc_bin = if ($rustc | is-empty) {
+        (which rustc | get 0.path)
+    } else {
+        $rustc
+    }
+
+    let suffix = (random chars --length 8)
+    let gate_root = $"/tmp/mantle-repro-gate-($suffix)"
+    let xdg_cache = ($gate_root | path join "xdg-cache")
+    let fast_sock = ($gate_root | path join "mantle-fast.sock")
+    mkdir $gate_root
+    mkdir $xdg_cache
+
+    let daemon_env = {
+        MANTLE_FAST_SOCKET: $fast_sock
+        MANTLE_BIN: $mantle_abs
+        XDG_CACHE_HOME: $xdg_cache
+        RUSTC_WRAPPER: ""
+    }
+
+    let daemon_job = (job spawn {
+        with-env { XDG_CACHE_HOME: $xdg_cache, RUSTC_WRAPPER: "" } {
+            ^$mantle_abs fast-daemon --socket $fast_sock e>| ignore
+        }
+    })
+
+    let gate_res = (try {
+        for _ in 0..<60 {
+            if ($fast_sock | path exists) { break }
+            sleep 50ms
+        }
+        assert-true "fast-daemon socket ready" ($fast_sock | path exists) $"missing ($fast_sock)"
+
+        # ------------------------------------------------------------------
+        # Proof 1 — Adversarial Double-Build Bit-Identity (`repro-verify`)
+        # ------------------------------------------------------------------
+        print "[Proof 1] Adversarial Double-Build Bit-Identity (12-crate diamond via repro-verify)..."
+        let ws_p1 = ($gate_root | path join "ws-p1")
+        let out_p1 = ($gate_root | path join "out-p1")
+        gen-diamond-workspace $ws_p1
+        let p1 = (run-cmd-json "Proof 1 repro-verify" $daemon_env $mantle_fast_abs ["rust-cache" "repro-verify" "--workspace" $ws_p1 "--out-dir" $out_p1 "--rustc" $rustc_bin])
+        assert-eq "Proof 1 crates_verified" $p1.crates_verified 12
+        assert-eq "Proof 1 bit_identical_count" $p1.bit_identical_count 12
+        assert-eq "Proof 1 divergent_count" $p1.divergent_count 0
+        assert-eq "Proof 1 quorum_decision" $p1.quorum_decision "promote_trusted"
+        assert-eq "Proof 1 hermetic_sandbox" $p1.hermetic_sandbox true
+        print $"[Proof 1] PASS: crates_verified=($p1.crates_verified) bit_identical=($p1.bit_identical_count) divergent=($p1.divergent_count) quorum=($p1.quorum_decision) hermetic_sandbox=($p1.hermetic_sandbox) elapsed_ms=($p1.elapsed_ms)"
+
+        # ------------------------------------------------------------------
+        # Proof 2 — Adversarial ABI Cutoff Soundness + Runtime Link Parity
+        # ------------------------------------------------------------------
+        print "[Proof 2] Adversarial ABI Cutoff Soundness (4 positive propagations + 1 safe cutoff + runtime link parity)..."
+        let abi_dir = ($gate_root | path join "abi-cases")
+        mkdir $abi_dir
+
+        # 2a) #[inline] pub fn
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2a-inline" "#[inline]\npub fn f(x: u64) -> u64 { x + 1 }\n" "#[inline]\npub fn f(x: u64) -> u64 { x + 2 }\n" true "propagate"
+
+        # 2b) generic pub fn<T: Copy>
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2b-generic" "pub fn g<T: Copy>(x: T) -> T { x }\n" "pub fn g<T: Copy>(x: T) -> T { let y = x; y }\n" true "propagate"
+
+        # 2c) pub const fn
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2c-const-fn" "pub const fn c(x: u64) -> u64 { x + 1 }\n" "pub const fn c(x: u64) -> u64 { x + 9 }\n" true "propagate"
+
+        # 2d) macro_rules!
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2d-macro" "macro_rules! m { ($x:expr) => { $x + 1 }; }\n" "macro_rules! m { ($x:expr) => { $x + 2 }; }\n" true "propagate"
+
+        # 2e) non-inline, non-generic pub fn -> safe early cutoff + 12-crate fleet-build + runtime link parity
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2e-safe-cutoff" "pub fn leaf_val(x: u64) -> u64 { x * 7 + 3 }\n" "pub fn leaf_val(x: u64) -> u64 { x * 13 + 99 }\n" false "skip_downstream"
+
+        let ws_p2 = ($gate_root | path join "ws-p2")
+        let out_p2 = ($gate_root | path join "out-p2")
+        let out_p2_clean = ($gate_root | path join "out-p2-clean")
+        gen-diamond-workspace $ws_p2
+
+        let fb1 = (run-cmd-json "Proof 2e baseline fleet-build" $daemon_env $mantle_fast_abs ["rust-cache" "fleet-build" "--workspace" $ws_p2 "--out-dir" $out_p2 "--rustc" $rustc_bin "--abi-cutoff"])
+        assert-eq "Proof 2e baseline crates_total" $fb1.crates_total 12
+        assert-eq "Proof 2e baseline crates_compiled" $fb1.crates_compiled 12
+
+        # Mutate ONLY the non-inline, non-generic function body in leaf/src/lib.rs
+        "#[inline(never)]\npub fn leaf_val(x: u64) -> u64 {\n    x * 13 + 99\n}\n" | save -f ($ws_p2 | path join "leaf/src/lib.rs")
+
+        let fb2 = (run-cmd-json "Proof 2e incremental fleet-build" $daemon_env $mantle_fast_abs ["rust-cache" "fleet-build" "--workspace" $ws_p2 "--out-dir" $out_p2 "--rustc" $rustc_bin "--abi-cutoff"])
+        assert-eq "Proof 2e incremental crates_compiled" $fb2.crates_compiled 1
+        assert-eq "Proof 2e incremental crates_skipped_abi_cutoff" $fb2.crates_skipped_abi_cutoff 11
+        print $"  [PASS] 12-crate fleet-build --abi-cutoff: crates_compiled=($fb2.crates_compiled) crates_skipped_abi_cutoff=($fb2.crates_skipped_abi_cutoff)"
+
+        # Clean scratch rebuild of the mutated workspace for runtime link parity comparison
+        let fb_clean = (run-cmd-json "Proof 2e clean fleet-build" $daemon_env $mantle_fast_abs ["rust-cache" "fleet-build" "--workspace" $ws_p2 "--out-dir" $out_p2_clean "--rustc" $rustc_bin "--skip-local-cache"])
+        assert-eq "Proof 2e clean crates_compiled" $fb_clean.crates_compiled 12
+
+        # Link all 12 `.rlib`s (11 ABI-cutoff-skipped + 1 freshly recompiled `libleaf.rlib`)
+        # into a consumer binary and verify bit-identical runtime output vs the clean build.
+        let consumer_rs = ($gate_root | path join "consumer.rs")
+        "unsafe extern \"C\" {\n    fn top_entry(x: u64) -> u64;\n}\nfn main() {\n    println!(\"top={}\", unsafe { top_entry(5) });\n}\n" | save -f $consumer_rs
+        let bin_cutoff = ($gate_root | path join "consumer-cutoff")
+        let bin_clean = ($gate_root | path join "consumer-clean")
+        let rlib_link_args = [
+            "-l" "static:+verbatim=libtop.rlib"
+            "-l" "static:+verbatim=libmid_0.rlib"
+            "-l" "static:+verbatim=libmid_1.rlib"
+            "-l" "static:+verbatim=libmid_2.rlib"
+            "-l" "static:+verbatim=libmid_3.rlib"
+            "-l" "static:+verbatim=libmid_4.rlib"
+            "-l" "static:+verbatim=libmid_5.rlib"
+            "-l" "static:+verbatim=libmid_6.rlib"
+            "-l" "static:+verbatim=libmid_7.rlib"
+            "-l" "static:+verbatim=libmid_8.rlib"
+            "-l" "static:+verbatim=libmid_9.rlib"
+            "-l" "static:+verbatim=libleaf.rlib"
+        ]
+
+        with-env { RUSTC_WRAPPER: "" } {
+            ^$rustc_bin --edition=2024 $consumer_rs -L $"native=($out_p2)" ...$rlib_link_args -o $bin_cutoff
+            ^$rustc_bin --edition=2024 $consumer_rs -L $"native=($out_p2_clean)" ...$rlib_link_args -o $bin_clean
+        }
+        let run_cutoff = (^$bin_cutoff | str trim)
+        let run_clean = (^$bin_clean | str trim)
+        assert-eq "Proof 2e runtime link parity" $run_cutoff $run_clean
+        assert-eq "Proof 2e mutated leaf_val reflected through all 12 crates" $run_cutoff "top=2444"
+        print $"[Proof 2] PASS: runtime link parity verified \(cutoff='($run_cutoff)' == clean='($run_clean)'\)"
+
+        # ------------------------------------------------------------------
+        # Proof 3 — Adversarial Kernel Sandbox Escape (`Landlock + CLONE_NEWNET`)
+        # ------------------------------------------------------------------
+        print "[Proof 3] Adversarial Kernel Sandbox Escape (Landlock + CLONE_NEWNET)..."
+        # 3a: Host `/etc/passwd` escape (real file under `/etc`, not a NixOS `/nix/store` symlink)
+        let evil_ws = ($gate_root | path join "ws-evil")
+        let evil_out = ($gate_root | path join "out-evil")
+        mkdir ($evil_ws | path join "evil/src")
+        "[workspace]\nresolver = \"2\"\nmembers = [\"evil\"]\n" | save -f ($evil_ws | path join "Cargo.toml")
+        "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" | save -f ($evil_ws | path join "evil/Cargo.toml")
+        "pub const LEAK: &[u8] = include_bytes!(\"/etc/passwd\");\n" | save -f ($evil_ws | path join "evil/src/lib.rs")
+
+        let evil_res = (do {
+            with-env { XDG_CACHE_HOME: $xdg_cache, RUSTC_WRAPPER: "" } {
+                ^$mantle_abs rust-cache fleet-build --workspace $evil_ws --out-dir $evil_out --rustc $rustc_bin --skip-local-cache
+            }
+        } | complete)
+
+        assert-true "Proof 3a sandbox exit_code != 0" ($evil_res.exit_code != 0) $"unexpected exit_code=($evil_res.exit_code) stdout=($evil_res.stdout)"
+        let err_lower = ($evil_res.stderr | str lowercase)
+        let has_expected_err = (($err_lower | str contains "permission denied") or ($err_lower | str contains "failed"))
+        assert-true "Proof 3a sandbox stderr reports permission denied/failure" $has_expected_err $"stderr=($evil_res.stderr)"
+        assert-true "Proof 3a no artifact emitted" (not (($evil_out | path join "libevil.rlib") | path exists)) "unexpected libevil.rlib"
+        let first_err = ($evil_res.stderr | lines | where {|l| $l | str lowercase | str contains "permission denied"} | first | default ($evil_res.stderr | str trim))
+        print $"  [PASS] 3a /etc/passwd escape blocked \(exit=($evil_res.exit_code), stderr='($first_err | str trim)'\)"
+
+        # 3b: Undeclared temp canary file outside workspace & out_dir
+        let canary_file = ($gate_root | path join "host-secret-canary.txt")
+        "TOP-SECRET-UNDECLARED-INPUT\n" | save -f $canary_file
+        $"pub const LEAK_CANARY: &[u8] = include_bytes!\(\"($canary_file)\"\);\n" | save -f ($evil_ws | path join "evil/src/lib.rs")
+        let evil_out_b = ($gate_root | path join "out-evil-canary")
+        let evil_res_b = (do {
+            with-env { XDG_CACHE_HOME: $xdg_cache, RUSTC_WRAPPER: "" } {
+                ^$mantle_abs rust-cache fleet-build --workspace $evil_ws --out-dir $evil_out_b --rustc $rustc_bin --skip-local-cache
+            }
+        } | complete)
+
+        assert-true "Proof 3b canary exit_code != 0" ($evil_res_b.exit_code != 0) $"unexpected exit_code=($evil_res_b.exit_code) stdout=($evil_res_b.stdout)"
+        let err_lower_b = ($evil_res_b.stderr | str lowercase)
+        assert-true "Proof 3b canary stderr reports permission denied" ($err_lower_b | str contains "permission denied") $"stderr=($evil_res_b.stderr)"
+        assert-true "Proof 3b no artifact emitted" (not (($evil_out_b | path join "libevil.rlib") | path exists)) "unexpected libevil.rlib"
+        let first_err_b = ($evil_res_b.stderr | lines | where {|l| $l | str lowercase | str contains "permission denied"} | first | default ($evil_res_b.stderr | str trim))
+        print $"[Proof 3] PASS: Landlock sandbox blocked undeclared reads \(3a /etc/passwd + 3b canary: '($first_err_b | str trim)'\)"
+
+        { ok: true, err: "" }
+    } catch {|err|
+        { ok: false, err: $err.msg }
+    })
+
+    # ------------------------------------------------------------------
+    # Proof 4 — Unconditional Temp Dir & Daemon Cleanup
+    # ------------------------------------------------------------------
+    try { job kill $daemon_job }
+    rm -rf $gate_root
+    if ($gate_root | path exists) {
+        error make { msg: $"[Proof 4] FAILED: temp directory still exists after cleanup: ($gate_root)" }
+    }
+    print $"[Proof 4] PASS: daemon stopped and temp directory ($gate_root) cleaned up."
+
+    if not $gate_res.ok {
+        error make { msg: $"Adversarial repro-gate FAILED: ($gate_res.err)" }
+    }
+    print "[repro-gate] ALL 4 ADVERSARIAL PROOFS PASSED (0 failures)."
+}

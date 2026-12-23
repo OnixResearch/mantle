@@ -1132,7 +1132,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             }
         }
         // 22. `rust-cache fleet-build --workspace <dir> --out-dir <dir> [--rustc <bin>] [--peers <p>] [--host <h>]
-        //     [--skip-local-cache] [--abi-cutoff] [--pipelined]`
+        //     [--skip-local-cache] [--abi-cutoff] [--pipelined] [--no-sandbox]`
         ["rust-cache", "fleet-build", rest @ ..] => {
             let mut workspace: Option<&str> = None;
             let mut out_dir: Option<&str> = None;
@@ -1142,6 +1142,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut skip_local_cache = false;
             let mut abi_cutoff = false;
             let mut pipelined = false;
+            let mut no_sandbox = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1177,6 +1178,10 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         pipelined = true;
                         i += 1;
                     }
+                    "--no-sandbox" => {
+                        no_sandbox = true;
+                        i += 1;
+                    }
                     _ => return Response::Fallback,
                 }
             }
@@ -1200,7 +1205,49 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 abi_cutoff,
                 pipelined,
                 &out_path,
+                !no_sandbox,
             ) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 23. `rust-cache repro-verify --workspace <dir> --out-dir <dir> [--rustc <bin>] [--no-sandbox]`
+        ["rust-cache", "repro-verify", rest @ ..] => {
+            let mut workspace: Option<&str> = None;
+            let mut out_dir: Option<&str> = None;
+            let mut rustc_bin = "rustc";
+            let mut no_sandbox = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--workspace" if i + 1 < rest.len() => {
+                        workspace = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--out-dir" if i + 1 < rest.len() => {
+                        out_dir = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--rustc" if i + 1 < rest.len() => {
+                        rustc_bin = rest[i + 1];
+                        i += 2;
+                    }
+                    "--no-sandbox" => {
+                        no_sandbox = true;
+                        i += 1;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(workspace), Some(out_dir)) = (workspace, out_dir) else {
+                return Response::Fallback;
+            };
+            let ws_path = resolve_path(&req.cwd, workspace);
+            let out_path = resolve_path(&req.cwd, out_dir);
+            match crate::fleet_exec_cmd::run_repro_verify(&ws_path, rustc_bin, &out_path, !no_sandbox) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
                     Err(err) => err_text(err.to_string()),

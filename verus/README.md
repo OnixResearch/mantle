@@ -2,8 +2,8 @@
 
 This directory and single-source verified crate modules define machine-checked
 [Verus](https://verus-lang.github.io/verus/guide/) formal proofs verified with
-`--no-cheating` (zero `assume`, zero `admit`, zero `external_body`, zero
-`assume_specification`).
+`--no-cheating --rlimit 30` (zero `assume`, zero `admit`, zero `external_body`,
+zero `assume_specification`, deterministic Z3 resource limit).
 
 ## Verified Modules
 
@@ -64,11 +64,29 @@ This directory and single-source verified crate modules define machine-checked
    - `.rmeta`-first fleet pipelining fail-closed readiness
      (`RmetaPipelineAction`, `decide_rmeta_pipeline_action`,
      `theorem_rmeta_pipeline_exact_partition_and_fail_closed`).
-5. `verus/midx_lookup_spec.rs`:
+5. `crates/crunch-rust-cache-core/src/determinism_proof.rs` (single-source
+   dual-compiled with `vstd` into `crunch-rust-cache-core` and verified under
+   `--no-cheating --rlimit 30`, shared across Mantle's ABI canonicalizer, kernel
+   sandbox admission gate, GNU `ar` walker, reproducibility quorum, and
+   deterministic Verus proof cache):
+   - Rust ABI body-retention soundness (`AbiItemFlags`, `BodyRetentionDecision`,
+     `decide_abi_body_retention`, `theorem_abi_body_retention_soundness`).
+   - Kernel sandbox admission fail-closed gate (`SandboxFacts`, `SandboxDecision`,
+     `decide_sandbox_admission`, `theorem_sandbox_admission_fail_closed`).
+   - Pure-Rust GNU `ar` / `.rlib` deterministic header walker bounds & strict-progress
+     termination (`AR_MAGIC_LEN`, `AR_HEADER_LEN`, `validate_ar_member_span`,
+     `theorem_ar_member_span_bounds_and_termination`).
+   - Cross-builder bit-for-bit reproducibility quorum soundness & symmetry
+     (`ReproAttestation`, `ReproQuorumDecision`, `decide_repro_quorum`,
+     `theorem_repro_quorum_soundness_and_symmetry`).
+   - Deterministic Verus `--rlimit` proof cache soundness (`VerusDetReceiptFacts`,
+     `VerusDetCacheAction`, `decide_deterministic_verus_cache`,
+     `theorem_deterministic_verus_cache_soundness`).
+6. `verus/midx_lookup_spec.rs`:
    - Overflow-free terminating `lower_bound` / `upper_bound` / `lookup_equal_range`
      soundness and completeness on sorted `.midx` key tables.
    - Fail-closed string-table offset bounds validation (`validate_midx_string_slice`).
-6. `verus/aterm_stream_spec.rs`:
+7. `verus/aterm_stream_spec.rs`:
    - Terminating single-pass ATerm `.drv` quoted string unescape & RFC 8259 JSON
      body escape state machine (`is_json_safe_body`, zero unescaped control bytes /
      quotes / backslashes, bounded `<= 6×` output expansion).

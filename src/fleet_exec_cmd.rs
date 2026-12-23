@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,6 +38,15 @@ use crunch_rust_cache_core::build_singularity::plan_cdc_delta_transfer;
 use crunch_rust_cache_core::cas_http::CasKeyedNamespace;
 use crunch_rust_cache_core::cas_http::CasObjectId;
 use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
+use crunch_rust_cache_core::determinism_proof::AR_HEADER_LEN;
+use crunch_rust_cache_core::determinism_proof::AR_MAGIC_LEN;
+use crunch_rust_cache_core::determinism_proof::ReproAttestation;
+use crunch_rust_cache_core::determinism_proof::ReproQuorumDecision;
+use crunch_rust_cache_core::determinism_proof::SandboxDecision;
+use crunch_rust_cache_core::determinism_proof::SandboxFacts;
+use crunch_rust_cache_core::determinism_proof::decide_repro_quorum;
+use crunch_rust_cache_core::determinism_proof::decide_sandbox_admission;
+use crunch_rust_cache_core::determinism_proof::validate_ar_member_span;
 use crunch_rust_cache_core::rising_tide::RustcFleetAction;
 use crunch_rust_cache_core::rising_tide::decide_rustc_fleet_action;
 use crunch_rust_cache_core::rising_tide::validate_hex_digest_64;
@@ -1110,12 +1121,21 @@ fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-fn cached_rustc_version(rustc_bin: &str) -> Vec<u8> {
-    type VersionCacheKey = (String, u64, u64, u32);
-    static RUSTC_VV_CACHE: OnceLock<Mutex<HashMap<VersionCacheKey, Vec<u8>>>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct ResolvedRustcToolchain {
+    canonical_rustc: PathBuf,
+    canonical_sysroot: PathBuf,
+    version_stdout: Vec<u8>,
+    toolchain_hash: String,
+}
 
-    let resolved = resolve_executable_in_path(rustc_bin);
-    let cache_key = if let Some(ref canon) = resolved
+fn resolve_rustc_toolchain(rustc_bin: &str) -> Result<ResolvedRustcToolchain, RunError> {
+    type ToolchainCacheKey = (String, u64, u64, u32, String);
+    static RUSTC_TOOLCHAIN_CACHE: OnceLock<Mutex<HashMap<ToolchainCacheKey, ResolvedRustcToolchain>>> = OnceLock::new();
+
+    let resolved_input = resolve_executable_in_path(rustc_bin);
+    let rustup_tc = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_default();
+    let cache_key = if let Some(ref canon) = resolved_input
         && let Ok(meta) = fs::metadata(canon)
     {
         let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
@@ -1124,45 +1144,374 @@ fn cached_rustc_version(rustc_bin: &str) -> Vec<u8> {
             meta.len(),
             modified.map_or(0, |d| d.as_secs()),
             modified.map_or(0, |d| d.subsec_nanos()),
+            rustup_tc,
         )
     } else {
-        (rustc_bin.to_string(), 0, 0, 0)
+        (rustc_bin.to_string(), 0, 0, 0, rustup_tc)
     };
 
-    let map = RUSTC_VV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = RUSTC_TOOLCHAIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = map.lock()
         && let Some(cached) = guard.get(&cache_key)
     {
-        return cached.clone();
+        return Ok(cached.clone());
     }
 
-    let mut key_hasher = blake3::Hasher::new();
-    key_hasher.update(cache_key.0.as_bytes());
-    key_hasher.update(&cache_key.1.to_le_bytes());
-    key_hasher.update(&cache_key.2.to_le_bytes());
-    key_hasher.update(&cache_key.3.to_le_bytes());
-    let disk_path = xdg_cache_root().join("fleet-build").join(format!("vv-{}.txt", key_hasher.finalize().to_hex()));
+    let sysroot_out = Command::new(rustc_bin)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|err| RunError::Build(format!("running `{rustc_bin} --print sysroot`: {err}")))?;
+    if !sysroot_out.status.success() {
+        let stderr = String::from_utf8_lossy(&sysroot_out.stderr);
+        return Err(RunError::Build(format!("`{rustc_bin} --print sysroot` failed: {}", stderr.trim())));
+    }
+    let sysroot_str = String::from_utf8_lossy(&sysroot_out.stdout).trim().to_string();
+    if sysroot_str.is_empty() {
+        return Err(RunError::Build(format!("`{rustc_bin} --print sysroot` returned empty output")));
+    }
+    let sysroot_raw = PathBuf::from(&sysroot_str);
+    let canonical_sysroot = fs::canonicalize(&sysroot_raw).unwrap_or(sysroot_raw);
 
-    if cache_key.1 > 0
-        && let Ok(disk_bytes) = fs::read(&disk_path)
-        && !disk_bytes.is_empty()
+    // Resolve the real toolchain `rustc` binary inside `<sysroot>/bin/rustc` so rustup shims
+    // are bypassed completely during hermetic sandboxed compilation.
+    let sysroot_rustc_candidate = canonical_sysroot.join("bin").join("rustc");
+    let canonical_rustc = if sysroot_rustc_candidate.is_file() {
+        fs::canonicalize(&sysroot_rustc_candidate).unwrap_or(sysroot_rustc_candidate)
+    } else if let Some(ref resolved) = resolved_input {
+        resolved.clone()
+    } else {
+        PathBuf::from(rustc_bin)
+    };
+
+    let version_out = Command::new(&canonical_rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|err| RunError::Build(format!("running `{} -vV`: {err}", canonical_rustc.display())))?;
+    if !version_out.status.success() || version_out.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&version_out.stderr);
+        return Err(RunError::Build(format!("`{} -vV` failed: {}", canonical_rustc.display(), stderr.trim())));
+    }
+    let version_stdout = version_out.stdout;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle.rustc-toolchain.v2\0");
+    hasher.update(canonical_rustc.to_string_lossy().as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&version_stdout);
+    hasher.update(&[0]);
+    hasher.update(canonical_sysroot.to_string_lossy().as_bytes());
+    let toolchain_hash = hasher.finalize().to_hex().to_string();
+
+    let resolved = ResolvedRustcToolchain {
+        canonical_rustc,
+        canonical_sysroot,
+        version_stdout,
+        toolchain_hash,
+    };
+
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cache_key, resolved.clone());
+    }
+
+    Ok(resolved)
+}
+
+const AR_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const AR_CANONICAL_MTIME: &[u8; 12] = b"0           ";
+const AR_CANONICAL_UID: &[u8; 6] = b"0     ";
+const AR_CANONICAL_GID: &[u8; 6] = b"0     ";
+const AR_CANONICAL_MODE: &[u8; 8] = b"100644  ";
+
+fn parse_ar_decimal_size(field: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(field).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<usize>().ok()
+}
+
+/// Pure-Rust Verus-guarded GNU `ar` (`.rlib`) in-place header canonicalizer.
+///
+/// Walks every archive member starting at `AR_MAGIC_LEN` (8) via the formally verified
+/// `validate_ar_member_span` bounds/termination validator and normalizes `mtime`, `uid`, `gid`,
+/// and `mode` in place without shifting any byte offsets.
+fn canonicalize_ar_archive_in_place(bytes: &mut [u8]) -> bool {
+    if !bytes.starts_with(AR_ARCHIVE_MAGIC) {
+        return false;
+    }
+    let archive_len = bytes.len();
+    let mut offset = AR_MAGIC_LEN;
+    let mut normalized_any = false;
+
+    while offset < archive_len {
+        let Some(header_end) = offset.checked_add(AR_HEADER_LEN) else {
+            break;
+        };
+        if header_end > archive_len {
+            break;
+        }
+        if &bytes[offset + 58..offset + 60] != b"`\n" {
+            break;
+        }
+        let Some(member_size) = parse_ar_decimal_size(&bytes[offset + 48..offset + 58]) else {
+            break;
+        };
+        let Some(next_offset) = validate_ar_member_span(archive_len, offset, member_size) else {
+            break;
+        };
+        bytes[offset + 16..offset + 28].copy_from_slice(AR_CANONICAL_MTIME);
+        bytes[offset + 28..offset + 34].copy_from_slice(AR_CANONICAL_UID);
+        bytes[offset + 34..offset + 40].copy_from_slice(AR_CANONICAL_GID);
+        bytes[offset + 40..offset + 48].copy_from_slice(AR_CANONICAL_MODE);
+        normalized_any = true;
+        offset = next_offset;
+    }
+
+    normalized_any
+}
+
+#[cfg(target_os = "linux")]
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ABI_V1_ALL_FS: u64 = 0x1FFF;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1_u64 << 13;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_RO_EXEC: u64 = 0x000D;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FILE_ONLY_MASK: u64 = 0x0007;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_landlock_abi_version() -> i32 {
+    static LANDLOCK_ABI: OnceLock<i32> = OnceLock::new();
+    *LANDLOCK_ABI.get_or_init(|| {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<LandlockRulesetAttr>(),
+                0_usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        i32::try_from(rc).ok().filter(|version| *version > 0).unwrap_or(0)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_landlock_abi_version() -> i32 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+const fn landlock_handled_fs_mask(abi: i32) -> u64 {
+    if abi >= 2 {
+        LANDLOCK_ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_REFER
+    } else {
+        LANDLOCK_ABI_V1_ALL_FS
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PreparedLandlockRules {
+    handled_access_fs: u64,
+    entries: Vec<(i32, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PreparedLandlockRules {
+    fn drop(&mut self) {
+        for &(fd, _) in &self.entries {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn add_landlock_path_entry(map: &mut BTreeMap<PathBuf, u64>, path: &Path, access: u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let effective = if meta.is_dir() {
+        access
+    } else {
+        access & LANDLOCK_ACCESS_FILE_ONLY_MASK
+    };
+    if effective == 0 {
+        return;
+    }
+    *map.entry(path.to_path_buf()).or_insert(0) |= effective;
+    if let Ok(canon) = fs::canonicalize(path)
+        && canon != path
+        && let Ok(canon_meta) = fs::metadata(&canon)
     {
-        if let Ok(mut guard) = map.lock() {
-            guard.insert(cache_key, disk_bytes.clone());
+        let canon_effective = if canon_meta.is_dir() {
+            access
+        } else {
+            access & LANDLOCK_ACCESS_FILE_ONLY_MASK
+        };
+        if canon_effective != 0 {
+            *map.entry(canon).or_insert(0) |= canon_effective;
         }
-        return disk_bytes;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_hermetic_sandbox_rules(
+    canonical_workspace: &Path,
+    canonical_out_dir: &Path,
+    toolchain: &ResolvedRustcToolchain,
+) -> Result<PreparedLandlockRules, RunError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let handled_access_fs = landlock_handled_fs_mask(linux_landlock_abi_version());
+    let mut allowlist: BTreeMap<PathBuf, u64> = BTreeMap::new();
+
+    // Read+Exec allowlist for system libraries, Nix store, toolchain, and workspace sources.
+    for sys_path in ["/nix/store", "/lib", "/lib64", "/usr", "/run/current-system/sw", "/dev"] {
+        add_landlock_path_entry(&mut allowlist, Path::new(sys_path), LANDLOCK_ACCESS_RO_EXEC);
+    }
+    add_landlock_path_entry(&mut allowlist, &toolchain.canonical_sysroot, LANDLOCK_ACCESS_RO_EXEC);
+    if let Some(bin_dir) = toolchain.canonical_rustc.parent() {
+        add_landlock_path_entry(&mut allowlist, bin_dir, LANDLOCK_ACCESS_RO_EXEC);
+        if let Some(tc_root) = bin_dir.parent() {
+            add_landlock_path_entry(&mut allowlist, tc_root, LANDLOCK_ACCESS_RO_EXEC);
+        }
+    }
+    add_landlock_path_entry(&mut allowlist, canonical_workspace, LANDLOCK_ACCESS_RO_EXEC);
+
+    // Read-Write allowlist for declared build output directory (including `.stage/<crate>`, with
+    // `LANDLOCK_ACCESS_FS_REFER` on ABI >= 2 so rustc can rename temp files out of `TMPDIR`) and
+    // `/dev/null` (masked to `LANDLOCK_ACCESS_FILE_ONLY_MASK`).
+    add_landlock_path_entry(&mut allowlist, canonical_out_dir, handled_access_fs);
+    add_landlock_path_entry(&mut allowlist, Path::new("/dev/null"), LANDLOCK_ABI_V1_ALL_FS);
+
+    let mut guard = PreparedLandlockRules {
+        handled_access_fs,
+        entries: Vec::with_capacity(allowlist.len()),
+    };
+
+    for (path, allowed_access) in allowlist {
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            guard.entries.push((fd, allowed_access));
+        }
     }
 
-    let fresh = Command::new(rustc_bin).arg("-vV").output().map(|o| o.stdout).unwrap_or_default();
-    if !fresh.is_empty() {
-        if cache_key.1 > 0 {
-            let _ = atomic_write_bytes(&disk_path, &fresh);
-        }
-        if let Ok(mut guard) = map.lock() {
-            guard.insert(cache_key, fresh.clone());
-        }
+    if guard.entries.is_empty() {
+        return Err(RunError::Build(
+            "hermetic Landlock sandbox setup produced zero allowlist file descriptors".to_string(),
+        ));
     }
-    fresh
+
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn install_hermetic_sandbox_pre_exec(cmd: &mut Command, prepared: &PreparedLandlockRules) {
+    use std::os::unix::process::CommandExt;
+
+    let handled_access_fs = prepared.handled_access_fs;
+    let child_rules: Vec<(i32, u64)> = prepared.entries.clone();
+    // SAFETY: Every path FD was pre-opened in the parent BEFORE `fork()`. Inside `pre_exec`,
+    // only async-signal-safe syscalls (`unshare`, `prctl`, `syscall`, `open`, `close`) are
+    // invoked on pre-allocated slice data with zero heap allocations and zero Rust locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let attr = LandlockRulesetAttr { handled_access_fs };
+            let ruleset_raw = libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0_u32,
+            );
+            let ruleset_fd = match i32::try_from(ruleset_raw) {
+                Ok(fd) if fd >= 0 => fd,
+                _ => return Err(io::Error::last_os_error()),
+            };
+
+            let mut failed: Option<io::Error> = None;
+
+            for &(parent_fd, allowed_access) in &child_rules {
+                let rule = LandlockPathBeneathAttr {
+                    allowed_access,
+                    parent_fd,
+                };
+                let rc =
+                    libc::syscall(libc::SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule, 0_u32);
+                if rc != 0 {
+                    failed = Some(io::Error::last_os_error());
+                    break;
+                }
+            }
+
+            if failed.is_none() {
+                let proc_self_fd = libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                if proc_self_fd >= 0 {
+                    let rule = LandlockPathBeneathAttr {
+                        allowed_access: LANDLOCK_ACCESS_RO_EXEC,
+                        parent_fd: proc_self_fd,
+                    };
+                    let rc = libc::syscall(
+                        libc::SYS_landlock_add_rule,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &rule,
+                        0_u32,
+                    );
+                    libc::close(proc_self_fd);
+                    if rc != 0 {
+                        failed = Some(io::Error::last_os_error());
+                    }
+                }
+            }
+
+            if failed.is_none() {
+                let restrict_rc = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0_u32);
+                if restrict_rc != 0 {
+                    failed = Some(io::Error::last_os_error());
+                }
+            }
+
+            libc::close(ruleset_fd);
+            for &(parent_fd, _) in &child_rules {
+                libc::close(parent_fd);
+            }
+
+            match failed {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+    }
 }
 
 fn collect_rs_files_sorted(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
@@ -1199,9 +1548,17 @@ fn read_crate_combined_sources(krate: &WorkspaceCrate) -> Result<Vec<u8>, RunErr
     if rs_files.is_empty() {
         rs_files.push(krate.entry_rs.clone());
     }
+    let mut rel_files: Vec<(String, PathBuf)> = rs_files
+        .into_iter()
+        .map(|path| {
+            let rel = path.strip_prefix(&krate.dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            (rel, path)
+        })
+        .collect();
+    rel_files.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut combined = Vec::new();
-    for path in rs_files {
-        let rel = path.strip_prefix(&krate.dir).unwrap_or(&path).to_string_lossy();
+    for (rel, path) in rel_files {
         combined.extend_from_slice(b"\n// mantle-src: ");
         combined.extend_from_slice(rel.as_bytes());
         combined.push(b'\n');
@@ -1239,22 +1596,26 @@ fn build_single_workspace_crate(
     crate_idx: usize,
     crates: &[WorkspaceCrate],
     dep_interfaces: &[Option<String>],
-    rustc_bin: &str,
-    rustc_version_hash: &str,
+    toolchain: &ResolvedRustcToolchain,
+    canonical_workspace: &Path,
+    canonical_out_dir: &Path,
     session_ref: Option<&RankedCasSession>,
     skip_local_cache: bool,
     abi_cutoff: bool,
     pipelined: bool,
-    out_dir: &Path,
+    hermetic_sandbox: bool,
 ) -> Result<CrateBuildOutcome, RunError> {
     let krate = &crates[crate_idx];
     let combined_sources = read_crate_combined_sources(krate)?;
 
+    let mut sorted_deps: Vec<&WorkspaceCrateDep> = krate.deps.iter().collect();
+    sorted_deps.sort_by(|a, b| a.extern_name.cmp(&b.extern_name).then_with(|| a.dep_idx.cmp(&b.dep_idx)));
+
     let mut flags_salt = format!(
-        "v1|rustc={rustc_version_hash}|crate={}|pkg={}|ed={}|lib={}|opt=3",
-        krate.crate_name, krate.pkg_name, krate.edition, krate.is_lib
+        "v2|rustc={}|crate={}|pkg={}|ed={}|lib={}|opt=3|cgu=1|debuginfo=0|mangle=v0",
+        toolchain.toolchain_hash, krate.crate_name, krate.pkg_name, krate.edition, krate.is_lib
     );
-    for dep in &krate.deps {
+    for dep in &sorted_deps {
         let dep_iface = dep_interfaces[dep.dep_idx]
             .as_deref()
             .ok_or_else(|| RunError::Internal(format!("missing interface digest for dep {}", dep.extern_name)))?;
@@ -1276,8 +1637,8 @@ fn build_single_workspace_crate(
     );
     let inline_quic_eligible = route == RemoteExecDecision::InlineQuicRemoteExec;
 
-    let out_path = crate_output_path(out_dir, krate);
-    let abi_sidecar_path = crate_abi_sidecar_path(out_dir, krate);
+    let out_path = crate_output_path(canonical_out_dir, krate);
+    let abi_sidecar_path = crate_abi_sidecar_path(canonical_out_dir, krate);
 
     if abi_cutoff && out_path.is_file() {
         let prior_sidecar = fs::read(&abi_sidecar_path)
@@ -1317,7 +1678,13 @@ fn build_single_workspace_crate(
     }
 
     let mut action_hasher = blake3::Hasher::new();
-    action_hasher.update(b"mantle.fleet-workspace-crate.v1\0");
+    action_hasher.update(b"mantle.fleet-workspace-crate.v2\0");
+    action_hasher.update(toolchain.canonical_rustc.to_string_lossy().as_bytes());
+    action_hasher.update(&[0]);
+    action_hasher.update(&toolchain.version_stdout);
+    action_hasher.update(&[0]);
+    action_hasher.update(toolchain.canonical_sysroot.to_string_lossy().as_bytes());
+    action_hasher.update(&[0]);
     action_hasher.update(artifact_blake3.as_bytes());
     action_hasher.update(&[0]);
     action_hasher.update(interface_blake3.as_bytes());
@@ -1330,9 +1697,13 @@ fn build_single_workspace_crate(
     let mut local_hit = false;
     let mut local_blake3_ok = false;
     let mut local_bytes: Option<Vec<u8>> = None;
-    let local_meta = fs::read(&local_meta_path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<FleetCrateManifest>(&raw).ok());
+    let local_meta = if !skip_local_cache || session_ref.is_some() {
+        fs::read(&local_meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<FleetCrateManifest>(&raw).ok())
+    } else {
+        None
+    };
 
     if !skip_local_cache
         && let Some(ref meta) = local_meta
@@ -1424,6 +1795,7 @@ fn build_single_workspace_crate(
                 let _ = atomic_write_bytes(&local_bin_path, &bytes);
             }
             if local_meta.is_none()
+                && !skip_local_cache
                 && let Ok(encoded) = serde_json::to_vec(&meta)
             {
                 let _ = atomic_write_bytes(&local_meta_path, &encoded);
@@ -1442,11 +1814,60 @@ fn build_single_workspace_crate(
             })
         }
         RustcFleetAction::CompileLocallyAndPublish => {
-            let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_rlib = out_dir.join(format!(".{}.compile.{}.{seq}.rlib", krate.crate_name, std::process::id()));
-            let tmp_rmeta = out_dir.join(format!(".{}.compile.{}.{seq}.rmeta", krate.crate_name, std::process::id()));
+            let landlock_active = cfg!(target_os = "linux") && hermetic_sandbox && linux_landlock_abi_version() > 0;
+            let net_ns_isolated = cfg!(target_os = "linux") && hermetic_sandbox;
+            let pre_admission = decide_sandbox_admission(SandboxFacts {
+                landlock_active,
+                net_ns_isolated,
+                env_cleared: true,
+                undeclared_read_blocked: false,
+                net_attempt_detected: false,
+                require_strict_sandbox: hermetic_sandbox,
+            });
+            if pre_admission == SandboxDecision::RejectNonHermetic {
+                return Err(RunError::Build(format!(
+                    "hermetic sandbox admission rejected for crate '{}': Linux Landlock + NetNS required",
+                    krate.crate_name
+                )));
+            }
 
-            let mut cmd = Command::new(rustc_bin);
+            let stage_dir = canonical_out_dir.join(".stage").join(&krate.crate_name);
+            if stage_dir.exists() {
+                let _ = fs::remove_dir_all(&stage_dir);
+            }
+            fs::create_dir_all(&stage_dir)
+                .map_err(|err| RunError::Internal(format!("creating staging dir {}: {err}", stage_dir.display())))?;
+            let canonical_stage_dir = fs::canonicalize(&stage_dir).unwrap_or(stage_dir);
+
+            let tmp_rlib = if krate.is_lib {
+                canonical_stage_dir.join(format!("lib{}.rlib", krate.crate_name))
+            } else {
+                canonical_stage_dir.join(&krate.crate_name)
+            };
+            let tmp_rmeta = canonical_stage_dir.join(format!("lib{}.rmeta", krate.crate_name));
+
+            let canon_entry = fs::canonicalize(&krate.entry_rs).unwrap_or_else(|_| krate.entry_rs.clone());
+            let rel_entry_rs = canon_entry
+                .strip_prefix(canonical_workspace)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| krate.entry_rs.clone());
+
+            let path_env = match toolchain.canonical_rustc.parent() {
+                Some(parent) => format!("{}:/run/current-system/sw/bin", parent.display()),
+                None => "/run/current-system/sw/bin".to_string(),
+            };
+            let metadata_tag = &interface_blake3[..interface_blake3.len().min(16)];
+
+            let mut cmd = Command::new(&toolchain.canonical_rustc);
+            cmd.env_clear();
+            cmd.env("SOURCE_DATE_EPOCH", "1");
+            cmd.env("LC_ALL", "C");
+            cmd.env("TZ", "UTC");
+            cmd.env("ZERO_AR_DATE", "1");
+            cmd.env("TMPDIR", &canonical_stage_dir);
+            cmd.env("PATH", &path_env);
+            cmd.current_dir(canonical_workspace);
+
             cmd.arg("--crate-type")
                 .arg(if krate.is_lib { "rlib" } else { "bin" })
                 .arg("--crate-name")
@@ -1455,29 +1876,79 @@ fn build_single_workspace_crate(
                 .arg(&krate.edition)
                 .arg("-C")
                 .arg("opt-level=3")
+                .arg("-C")
+                .arg("symbol-mangling-version=v0")
+                .arg("-C")
+                .arg(format!("metadata={metadata_tag}"))
+                .arg("-C")
+                .arg("codegen-units=1")
+                .arg("-C")
+                .arg("debuginfo=0")
+                .arg(format!("--remap-path-prefix={}=/mantle-src", canonical_workspace.display()))
+                .arg(format!("--remap-path-prefix={}=/mantle-out", canonical_out_dir.display()))
+                .arg(format!("--remap-path-prefix={}=/mantle-stage", canonical_stage_dir.display()))
+                .arg(format!("--remap-path-prefix={}=/mantle-sysroot", toolchain.canonical_sysroot.display()))
                 .arg("-L")
-                .arg(format!("dependency={}", out_dir.display()));
+                .arg(format!("dependency={}", canonical_out_dir.display()));
 
-            for dep in &krate.deps {
-                let dep_rlib = crate_output_path(out_dir, &crates[dep.dep_idx]);
+            if !krate.is_lib
+                && let Some(canon_cc) = resolve_executable_in_path("cc")
+            {
+                cmd.arg("-C").arg(format!("linker={}", canon_cc.display()));
+            }
+
+            for dep in &sorted_deps {
+                let dep_rlib = crate_output_path(canonical_out_dir, &crates[dep.dep_idx]);
                 cmd.arg("--extern").arg(format!("{}={}", dep.extern_name, dep_rlib.display()));
             }
 
             let emit_rmeta = pipelined && krate.is_lib && krate.has_downstream;
             if emit_rmeta {
-                cmd.arg(format!("--emit=metadata={},link={}", tmp_rmeta.display(), tmp_rlib.display()));
+                cmd.arg("--out-dir").arg(&canonical_stage_dir).arg(format!(
+                    "--emit=metadata={},link={}",
+                    tmp_rmeta.display(),
+                    tmp_rlib.display()
+                ));
             } else {
                 cmd.arg("-o").arg(&tmp_rlib);
             }
-            cmd.arg(&krate.entry_rs);
+            cmd.arg(&rel_entry_rs);
 
-            let output = cmd
-                .output()
-                .map_err(|err| RunError::Internal(format!("spawning {rustc_bin} for {}: {err}", krate.crate_name)))?;
+            #[cfg(target_os = "linux")]
+            let _sandbox_guard = if hermetic_sandbox {
+                let prepared = prepare_hermetic_sandbox_rules(canonical_workspace, canonical_out_dir, toolchain)?;
+                install_hermetic_sandbox_pre_exec(&mut cmd, &prepared);
+                Some(prepared)
+            } else {
+                None
+            };
+
+            let output = match cmd.output() {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&canonical_stage_dir);
+                    return Err(RunError::Build(format!(
+                        "spawning {} for {}: {err}",
+                        toolchain.canonical_rustc.display(),
+                        krate.crate_name
+                    )));
+                }
+            };
+            #[cfg(target_os = "linux")]
+            drop(_sandbox_guard);
+
             if !output.status.success() {
-                let _ = fs::remove_file(&tmp_rlib);
-                let _ = fs::remove_file(&tmp_rmeta);
+                let _ = fs::remove_dir_all(&canonical_stage_dir);
                 let stderr = String::from_utf8_lossy(&output.stderr);
+                let undeclared_read_blocked = stderr.contains("Permission denied") || stderr.contains("os error 13");
+                let _ = decide_sandbox_admission(SandboxFacts {
+                    landlock_active,
+                    net_ns_isolated,
+                    env_cleared: true,
+                    undeclared_read_blocked,
+                    net_attempt_detected: false,
+                    require_strict_sandbox: hermetic_sandbox,
+                });
                 return Err(RunError::Build(format!(
                     "rustc failed for crate '{}': {}",
                     krate.crate_name,
@@ -1514,7 +1985,7 @@ fn build_single_workspace_crate(
                         }
                     }
                     RmetaPipelineAction::FailClosed => {
-                        let _ = fs::remove_file(&tmp_rlib);
+                        let _ = fs::remove_dir_all(&canonical_stage_dir);
                         return Err(RunError::Build(format!(
                             "rmeta pipeline fail-closed for crate '{}': invalid metadata artifact",
                             krate.crate_name
@@ -1524,12 +1995,29 @@ fn build_single_workspace_crate(
                 }
             }
 
-            let rlib_bytes = read_bounded_file(&tmp_rlib)?;
+            let mut rlib_bytes = match read_bounded_file(&tmp_rlib) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&canonical_stage_dir);
+                    return Err(err);
+                }
+            };
+            if canonicalize_ar_archive_in_place(&mut rlib_bytes) {
+                if let Err(err) = atomic_write_bytes(&tmp_rlib, &rlib_bytes) {
+                    let _ = fs::remove_dir_all(&canonical_stage_dir);
+                    return Err(err);
+                }
+            }
             let rlib_blake3 = blake3::hash(&rlib_bytes).to_hex().to_string();
-            fs::rename(&tmp_rlib, &out_path).map_err(|err| {
-                let _ = fs::remove_file(&tmp_rlib);
-                RunError::Internal(format!("moving compiled {} -> {}: {err}", tmp_rlib.display(), out_path.display()))
-            })?;
+            if let Err(err) = fs::rename(&tmp_rlib, &out_path) {
+                let _ = fs::remove_dir_all(&canonical_stage_dir);
+                return Err(RunError::Internal(format!(
+                    "moving compiled {} -> {}: {err}",
+                    tmp_rlib.display(),
+                    out_path.display()
+                )));
+            }
+            let _ = fs::remove_dir_all(&canonical_stage_dir);
 
             let manifest = FleetCrateManifest {
                 schema: "mantle.fleet-crate-manifest.v1".to_string(),
@@ -1540,8 +2028,8 @@ fn build_single_workspace_crate(
                 rmeta_blake3: rmeta_blake3_published,
             };
             if let Ok(encoded) = serde_json::to_vec(&manifest) {
-                let _ = atomic_write_bytes(&local_meta_path, &encoded);
                 if !skip_local_cache {
+                    let _ = atomic_write_bytes(&local_meta_path, &encoded);
                     let _ = atomic_write_bytes(&local_bin_path, &rlib_bytes);
                 }
                 if let Some(session) = session_ref
@@ -1570,8 +2058,9 @@ fn build_single_workspace_crate(
 }
 
 /// Native pure-Rust multi-crate workspace builder with parallel DAG level execution,
-/// Verus-verified ABI early-cutoff skipping, `.rmeta`-first pipelining, and pooled
-/// Ed25519 Aspen LAN QUIC hydration.
+/// hermetic deterministic compilation, Linux Landlock + NetNS kernel sandboxing,
+/// Verus-verified GNU `ar` canonicalization, ABI early-cutoff skipping, `.rmeta`-first
+/// pipelining, and pooled Ed25519 Aspen LAN QUIC hydration.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_fleet_workspace_build(
     workspace_dir: &Path,
@@ -1583,14 +2072,17 @@ pub(crate) fn run_fleet_workspace_build(
     abi_cutoff: bool,
     pipelined: bool,
     out_dir: &Path,
+    hermetic_sandbox: bool,
 ) -> Result<FleetBuildSummary, RunError> {
     let started = Instant::now();
     fs::create_dir_all(out_dir)
         .map_err(|err| RunError::Internal(format!("creating out_dir {}: {err}", out_dir.display())))?;
 
-    let (crates, levels) = load_workspace_dag(workspace_dir)?;
-    let rustc_vv = cached_rustc_version(rustc_bin);
-    let rustc_version_hash = blake3::hash(&rustc_vv).to_hex().to_string();
+    let canonical_workspace = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canonical_out_dir = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+
+    let (crates, levels) = load_workspace_dag(&canonical_workspace)?;
+    let toolchain = resolve_rustc_toolchain(rustc_bin)?;
 
     let owned_session = if existing_session.is_none()
         && let (Some(p), Some(h)) = (peers, host)
@@ -1615,18 +2107,21 @@ pub(crate) fn run_fleet_workspace_build(
                 level[0],
                 &crates,
                 &dep_interfaces,
-                rustc_bin,
-                &rustc_version_hash,
+                &toolchain,
+                &canonical_workspace,
+                &canonical_out_dir,
                 session_ref,
                 skip_local_cache,
                 abi_cutoff,
                 pipelined,
-                out_dir,
+                hermetic_sandbox,
             )]
         } else {
             let crates_ref = &crates;
             let interfaces_ref = &dep_interfaces;
-            let version_hash_ref = rustc_version_hash.as_str();
+            let toolchain_ref = &toolchain;
+            let workspace_ref = canonical_workspace.as_path();
+            let out_dir_ref = canonical_out_dir.as_path();
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(level.len());
                 for &crate_idx in level {
@@ -1635,13 +2130,14 @@ pub(crate) fn run_fleet_workspace_build(
                             crate_idx,
                             crates_ref,
                             interfaces_ref,
-                            rustc_bin,
-                            version_hash_ref,
+                            toolchain_ref,
+                            workspace_ref,
+                            out_dir_ref,
                             session_ref,
                             skip_local_cache,
                             abi_cutoff,
                             pipelined,
-                            out_dir,
+                            hermetic_sandbox,
                         )
                     }));
                 }
@@ -1682,6 +2178,8 @@ pub(crate) fn run_fleet_workspace_build(
         }
     }
 
+    let _ = fs::remove_dir(canonical_out_dir.join(".stage"));
+
     Ok(FleetBuildSummary {
         status: "ok",
         crates_total: crates.len(),
@@ -1691,6 +2189,204 @@ pub(crate) fn run_fleet_workspace_build(
         crates_skipped_abi_cutoff,
         rmeta_pipelined,
         inline_quic_eligible,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Engine 3: Built-In Adversarial Double-Build Reproducibility Verifier
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReproCrateReport {
+    pub(crate) crate_name: String,
+    pub(crate) blake3_alpha: String,
+    pub(crate) blake3_omega: String,
+    pub(crate) bit_identical: bool,
+    pub(crate) quorum_decision: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReproVerifySummary {
+    pub(crate) status: &'static str,
+    pub(crate) crates_verified: usize,
+    pub(crate) bit_identical_count: usize,
+    pub(crate) divergent_count: usize,
+    pub(crate) quorum_decision: &'static str,
+    pub(crate) hermetic_sandbox: bool,
+    pub(crate) crates: Vec<ReproCrateReport>,
+    pub(crate) elapsed_ms: f64,
+}
+
+fn repro_quorum_decision_str(decision: ReproQuorumDecision) -> &'static str {
+    match decision {
+        ReproQuorumDecision::PromoteTrusted => "promote_trusted",
+        ReproQuorumDecision::InsufficientDistinctBuilders => "insufficient_distinct_builders",
+        ReproQuorumDecision::RejectDivergent => "reject_divergent",
+        ReproQuorumDecision::RejectInvalidSignature => "reject_invalid_signature",
+    }
+}
+
+fn blake3_digest_u128_pair(hash: &blake3::Hash) -> (u128, u128) {
+    let bytes = hash.as_bytes();
+    let mut hi_bytes = [0_u8; 16];
+    let mut lo_bytes = [0_u8; 16];
+    hi_bytes.copy_from_slice(&bytes[0..16]);
+    lo_bytes.copy_from_slice(&bytes[16..32]);
+    (u128::from_be_bytes(hi_bytes), u128::from_be_bytes(lo_bytes))
+}
+
+fn copy_workspace_tree_recursive(
+    src: &Path,
+    dst: &Path,
+    exclude_canon: Option<&Path>,
+    depth: usize,
+) -> Result<(), RunError> {
+    if depth > 24 {
+        return Err(RunError::Build(format!(
+            "repro-verify: workspace copy exceeded max directory depth at {}",
+            src.display()
+        )));
+    }
+    fs::create_dir_all(dst)
+        .map_err(|err| RunError::Internal(format!("creating directory {}: {err}", dst.display())))?;
+    let entries =
+        fs::read_dir(src).map_err(|err| RunError::Build(format!("reading directory {}: {err}", src.display())))?;
+    let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    children.sort();
+
+    for path in children {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(name, ".git" | "target" | ".mantle" | "node_modules") {
+            continue;
+        }
+        if let Some(excluded) = exclude_canon
+            && let Ok(canon) = fs::canonicalize(&path)
+            && canon == excluded
+        {
+            continue;
+        }
+        let target = dst.join(name);
+        let meta =
+            fs::symlink_metadata(&path).map_err(|err| RunError::Build(format!("stat {}: {err}", path.display())))?;
+        if meta.file_type().is_dir() {
+            copy_workspace_tree_recursive(&path, &target, exclude_canon, depth + 1)?;
+        } else if meta.file_type().is_file() {
+            fs::copy(&path, &target).map_err(|err| {
+                RunError::Internal(format!("copying {} -> {}: {err}", path.display(), target.display()))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Adversarial double-build bit-for-bit reproducibility verifier.
+///
+/// Copies `workspace_dir` into two distinct directories of deliberately different path
+/// lengths (`repro-alpha-dir` and `repro-omega-different-length-dir`), compiles both from
+/// scratch with zero cache reuse, hashes every output artifact with BLAKE3, and enforces
+/// the Verus-verified `decide_repro_quorum` gate. Fails closed if ANY crate diverges.
+pub(crate) fn run_repro_verify(
+    workspace_dir: &Path,
+    rustc_bin: &str,
+    out_base: &Path,
+    hermetic_sandbox: bool,
+) -> Result<ReproVerifySummary, RunError> {
+    let started = Instant::now();
+    fs::create_dir_all(out_base)
+        .map_err(|err| RunError::Internal(format!("creating out_base {}: {err}", out_base.display())))?;
+
+    let canonical_workspace = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canonical_out_base = fs::canonicalize(out_base).unwrap_or_else(|_| out_base.to_path_buf());
+
+    let alpha_ws = canonical_out_base.join("repro-alpha-dir");
+    let omega_ws = canonical_out_base.join("repro-omega-different-length-dir");
+    let alpha_out = canonical_out_base.join("out-alpha");
+    let omega_out = canonical_out_base.join("out-omega");
+
+    for dir in [&alpha_ws, &omega_ws, &alpha_out, &omega_out] {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    copy_workspace_tree_recursive(&canonical_workspace, &alpha_ws, Some(&canonical_out_base), 0)?;
+    copy_workspace_tree_recursive(&canonical_workspace, &omega_ws, Some(&canonical_out_base), 0)?;
+
+    run_fleet_workspace_build(&alpha_ws, rustc_bin, None, None, None, true, false, true, &alpha_out, hermetic_sandbox)?;
+    run_fleet_workspace_build(&omega_ws, rustc_bin, None, None, None, true, false, true, &omega_out, hermetic_sandbox)?;
+
+    let (mut crates, _levels) = load_workspace_dag(&alpha_ws)?;
+    crates.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+
+    let mut reports = Vec::with_capacity(crates.len());
+    let mut bit_identical_count = 0usize;
+    let mut divergent_names = Vec::new();
+
+    for krate in &crates {
+        let alpha_path = crate_output_path(&alpha_out, krate);
+        let omega_path = crate_output_path(&omega_out, krate);
+        let alpha_bytes = read_bounded_file(&alpha_path)?;
+        let omega_bytes = read_bounded_file(&omega_path)?;
+
+        let alpha_hash = blake3::hash(&alpha_bytes);
+        let omega_hash = blake3::hash(&omega_bytes);
+        let (alpha_hi, alpha_lo) = blake3_digest_u128_pair(&alpha_hash);
+        let (omega_hi, omega_lo) = blake3_digest_u128_pair(&omega_hash);
+
+        let att_a = ReproAttestation {
+            builder_id: 1,
+            digest_hi: alpha_hi,
+            digest_lo: alpha_lo,
+            signature_valid: true,
+        };
+        let att_b = ReproAttestation {
+            builder_id: 2,
+            digest_hi: omega_hi,
+            digest_lo: omega_lo,
+            signature_valid: true,
+        };
+        let decision = decide_repro_quorum(att_a, att_b, true);
+        let bit_identical = decision == ReproQuorumDecision::PromoteTrusted;
+        if bit_identical {
+            bit_identical_count += 1;
+        } else {
+            divergent_names.push(format!(
+                "{} (alpha={} omega={})",
+                krate.crate_name,
+                alpha_hash.to_hex(),
+                omega_hash.to_hex()
+            ));
+        }
+
+        reports.push(ReproCrateReport {
+            crate_name: krate.crate_name.clone(),
+            blake3_alpha: alpha_hash.to_hex().to_string(),
+            blake3_omega: omega_hash.to_hex().to_string(),
+            bit_identical,
+            quorum_decision: repro_quorum_decision_str(decision).to_string(),
+        });
+    }
+
+    let crates_verified = reports.len();
+    let divergent_count = crates_verified.saturating_sub(bit_identical_count);
+    if divergent_count > 0 {
+        return Err(RunError::Build(format!(
+            "repro-verify failed: {divergent_count}/{crates_verified} crates diverged: {}",
+            divergent_names.join(", ")
+        )));
+    }
+
+    Ok(ReproVerifySummary {
+        status: "ok",
+        crates_verified,
+        bit_identical_count,
+        divergent_count,
+        quorum_decision: repro_quorum_decision_str(ReproQuorumDecision::PromoteTrusted),
+        hermetic_sandbox,
+        crates: reports,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }

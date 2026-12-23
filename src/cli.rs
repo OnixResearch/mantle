@@ -623,6 +623,30 @@ pub(crate) enum RustCacheAction {
         /// Enable `.rmeta`-first metadata pipelining and Aspen `Rmeta` publication
         #[arg(long)]
         pipelined: bool,
+
+        /// Disable Linux Landlock + CLONE_NEWNET kernel sandbox (enabled by default)
+        #[arg(long = "no-sandbox")]
+        no_sandbox: bool,
+    },
+
+    /// Adversarial double-build reproducibility verifier (builds workspace twice from distinct
+    /// paths and enforces Verus-verified BLAKE3 bit-identity quorum).
+    ReproVerify {
+        /// Path to the Rust workspace directory containing `Cargo.toml`
+        #[arg(long)]
+        workspace: PathBuf,
+
+        /// Output base directory for the alpha/omega reproducibility build trees
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+
+        /// Optional path to `rustc` binary (defaults to `rustc`)
+        #[arg(long)]
+        rustc: Option<String>,
+
+        /// Disable Linux Landlock + CLONE_NEWNET kernel sandbox (enabled by default)
+        #[arg(long = "no-sandbox")]
+        no_sandbox: bool,
     },
 }
 
@@ -9378,6 +9402,7 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             skip_local_cache,
             abi_cutoff,
             pipelined,
+            no_sandbox,
         } => {
             let summary = crate::fleet_exec_cmd::run_fleet_workspace_build(
                 workspace,
@@ -9389,9 +9414,27 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                 *abi_cutoff,
                 *pipelined,
                 out_dir,
+                !*no_sandbox,
             )?;
             let line = serde_json::to_string(&summary)
                 .map_err(|err| RunError::Internal(format!("serializing fleet-build summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
+        RustCacheAction::ReproVerify {
+            workspace,
+            out_dir,
+            rustc,
+            no_sandbox,
+        } => {
+            let summary = crate::fleet_exec_cmd::run_repro_verify(
+                workspace,
+                rustc.as_deref().unwrap_or("rustc"),
+                out_dir,
+                !*no_sandbox,
+            )?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing repro-verify summary: {err}")))?;
             println!("{line}");
             Ok(())
         }

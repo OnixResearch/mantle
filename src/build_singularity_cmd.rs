@@ -33,6 +33,9 @@ use crunch_rust_cache_core::build_singularity::WatchDagState;
 use crunch_rust_cache_core::build_singularity::decide_abi_early_cutoff;
 use crunch_rust_cache_core::build_singularity::decide_materialize_strategy;
 use crunch_rust_cache_core::build_singularity::decide_watch_dag_action;
+use crunch_rust_cache_core::determinism_proof::AbiItemFlags;
+use crunch_rust_cache_core::determinism_proof::BodyRetentionDecision;
+use crunch_rust_cache_core::determinism_proof::decide_abi_body_retention;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -109,18 +112,259 @@ fn is_skipped_dir_name(name: &str) -> bool {
 // 1. ABI Early-Cutoff Engine
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PendingItemFlags {
+    is_pub: bool,
+    is_inline: bool,
+    is_const_fn: bool,
+    is_macro: bool,
+}
+
+impl PendingItemFlags {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FnBodyState {
-    Normal,
+enum BlockKind {
+    Other,
+    Trait,
+    GenericImpl,
+    NonGenericImpl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    Normal {
+        at_item_boundary: bool,
+        after_pub: bool,
+        after_extern: bool,
+        pub_vis_paren_depth: usize,
+    },
+    InAttr {
+        bracket_depth: usize,
+        out_start: usize,
+        is_inner: bool,
+        prev_at_item_boundary: bool,
+    },
     AfterFnKeyword,
-    InHeader {
+    InFnHeader {
         paren_depth: usize,
         bracket_depth: usize,
+        angle_depth: usize,
+        saw_open_paren: bool,
         saw_params: bool,
+        is_generic: bool,
     },
+    InTraitHeader {
+        paren_depth: usize,
+        bracket_depth: usize,
+        angle_depth: usize,
+    },
+    InImplHeader {
+        saw_first_token: bool,
+        is_generic: bool,
+        paren_depth: usize,
+        bracket_depth: usize,
+        angle_depth: usize,
+    },
+    AfterMacroRules,
+    AfterMacroRulesBang,
+    BeforeMacroBody,
     SkippingBody {
         brace_depth: usize,
     },
+    PreservingBody {
+        open_delim: u8,
+        close_delim: u8,
+        depth: usize,
+    },
+}
+
+impl ScanState {
+    fn normal(at_item_boundary: bool) -> Self {
+        Self::Normal {
+            at_item_boundary,
+            after_pub: false,
+            after_extern: false,
+            pub_vis_paren_depth: 0,
+        }
+    }
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Splits `bytes` by top-level `,` delimiters while respecting nested `(...)`, `[...]`, `{...}`,
+/// and string/char literals, invoking `f` on each trimmed non-empty segment.
+fn for_each_top_level_comma_part(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut part_start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if (b == b'b' || b == b'c')
+            && i + 1 < len
+            && bytes[i + 1] == b'r'
+            && let Some(end) = try_scan_raw_string(bytes, i + 1)
+        {
+            i = end;
+            continue;
+        }
+        if b == b'r'
+            && let Some(end) = try_scan_raw_string(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+            i = scan_string_literal(bytes, i + 1);
+            continue;
+        }
+        if b == b'"' {
+            i = scan_string_literal(bytes, i);
+            continue;
+        }
+        if b == b'b'
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && let Some(end) = try_scan_char_literal(bytes, i + 1)
+        {
+            i = end;
+            continue;
+        }
+        if b == b'\''
+            && let Some(end) = try_scan_char_literal(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                let seg = trim_ascii_bytes(&bytes[part_start..i]);
+                if !seg.is_empty() {
+                    f(seg);
+                }
+                part_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let tail = trim_ascii_bytes(&bytes[part_start..]);
+    if !tail.is_empty() {
+        f(tail);
+    }
+}
+
+/// Classifies a normalized attribute meta item (the inside of `#[...]`, or a sub-item of
+/// `#[cfg_attr(pred, ...)]`) into ABI-relevant pending item flags.
+fn classify_attr_meta(meta: &[u8], pending: &mut PendingItemFlags, allow_clear_inline: bool) {
+    let meta = trim_ascii_bytes(meta);
+    if meta.is_empty() {
+        return;
+    }
+
+    let mut i = 0usize;
+    let len = meta.len();
+    let mut last_seg: &[u8] = b"";
+
+    loop {
+        while i < len && meta[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && meta[i] == b':' && meta[i + 1] == b':' {
+            i += 2;
+            continue;
+        }
+        if i >= len || !is_ident_start(meta[i]) {
+            break;
+        }
+        let seg_start = i;
+        i += 1;
+        while i < len && is_ident_continue(meta[i]) {
+            i += 1;
+        }
+        last_seg = &meta[seg_start..i];
+        while i < len && meta[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && meta[i] == b':' && meta[i + 1] == b':' {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+
+    let rest = trim_ascii_bytes(&meta[i..]);
+    if last_seg == b"inline" {
+        if rest.is_empty() {
+            pending.is_inline = true;
+        } else if rest.first() == Some(&b'(') && rest.last() == Some(&b')') {
+            let arg = trim_ascii_bytes(&rest[1..rest.len() - 1]);
+            if arg == b"never" {
+                if allow_clear_inline {
+                    pending.is_inline = false;
+                }
+            } else {
+                pending.is_inline = true;
+            }
+        } else {
+            pending.is_inline = true;
+        }
+    } else if last_seg == b"macro_export" {
+        pending.is_macro = true;
+    } else if last_seg == b"cfg_attr" && rest.len() >= 2 && rest.first() == Some(&b'(') && rest.last() == Some(&b')') {
+        let inner = &rest[1..rest.len() - 1];
+        let mut idx = 0usize;
+        for_each_top_level_comma_part(inner, |part| {
+            if idx > 0 {
+                classify_attr_meta(part, pending, false);
+            }
+            idx += 1;
+        });
+    }
+}
+
+/// Inspects a normalized outer attribute slice (`#[...]`) emitted into the interface buffer
+/// and updates `pending` with ABI body-retention flags (`#[inline]`, `#[inline(always)]`,
+/// `#[inline(never)]`, `#[macro_export]`, `#[cfg_attr(..., inline)]`).
+fn classify_outer_attribute(attr: &[u8], pending: &mut PendingItemFlags) {
+    let trimmed = trim_ascii_bytes(attr);
+    let Some(without_prefix) = trimmed.strip_prefix(b"#[") else {
+        return;
+    };
+    let Some(inner) = without_prefix.strip_suffix(b"]") else {
+        return;
+    };
+    classify_attr_meta(inner, pending, true);
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -257,16 +501,24 @@ fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
 /// Extracts canonical ABI-relevant interface bytes from Rust source code:
 /// - Strips `//` line comments and arbitrarily nested `/* ... */` block comments.
 /// - Preserves string/raw-string/char literals safely in interface declarations and skips them
-///   safely inside function bodies.
-/// - Replaces every `fn <ident> ... { ... }` body (balancing braces) with `{}` while preserving all
-///   `pub` items, signatures, `pub struct`/`pub enum`/`pub trait`/`pub type`/`pub const`,
-///   `#[repr(...)]`, `#[derive(...)]`, and `mod`/`use` exports, whitespace-normalized.
+///   safely inside stripped function bodies.
+/// - Tracks pending outer attributes (`#[inline]`, `#[inline(always)]`, `#[inline(never)]`,
+///   `#[macro_export]`, `#[cfg_attr(..., inline)]`), enclosing block context (`trait ... { ... }`
+///   and generic `impl<...> { ... }`), and item qualifiers (`pub`, `const fn`, generic `fn
+///   ident<...>`, `impl Trait` params/returns, `macro_rules!`).
+/// - Consults Verus-verified `decide_abi_body_retention(flags)` for every function and macro body:
+///   * `PreserveBodyInInterface`: emits the full whitespace-normalized body (preserving nested
+///     items verbatim).
+///   * `StripBodyFromInterface`: replaces the body with `{}` so private implementation edits on
+///     non-inline, non-generic, non-const, non-macro, non-trait-default functions hit early cutoff.
 fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
     let len = source_bytes.len();
     let mut out = Vec::with_capacity(len / 2);
     let mut i = 0usize;
     let mut pending_space = false;
-    let mut state = FnBodyState::Normal;
+    let mut state = ScanState::normal(true);
+    let mut pending = PendingItemFlags::default();
+    let mut block_stack: Vec<BlockKind> = Vec::new();
 
     let push_slice = |out: &mut Vec<u8>, pending_space: &mut bool, slice: &[u8]| {
         if *pending_space && !out.is_empty() {
@@ -274,6 +526,41 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         }
         *pending_space = false;
         out.extend_from_slice(slice);
+    };
+
+    let on_literal = |state: &mut ScanState, pending: &mut PendingItemFlags, is_plain_string: bool| match state {
+        ScanState::Normal {
+            at_item_boundary,
+            after_pub,
+            after_extern,
+            pub_vis_paren_depth,
+        } => {
+            if *pub_vis_paren_depth == 0 {
+                if is_plain_string && *after_extern {
+                    *after_pub = false;
+                    *after_extern = false;
+                } else {
+                    *at_item_boundary = false;
+                    *after_pub = false;
+                    *after_extern = false;
+                }
+            }
+        }
+        ScanState::AfterFnKeyword
+        | ScanState::AfterMacroRules
+        | ScanState::AfterMacroRulesBang
+        | ScanState::BeforeMacroBody => {
+            pending.clear();
+            *state = ScanState::normal(false);
+        }
+        ScanState::InImplHeader { saw_first_token, .. } => {
+            *saw_first_token = true;
+        }
+        ScanState::InAttr { .. }
+        | ScanState::InFnHeader { .. }
+        | ScanState::InTraitHeader { .. }
+        | ScanState::PreservingBody { .. }
+        | ScanState::SkippingBody { .. } => {}
     };
 
     while i < len {
@@ -285,7 +572,7 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
             while i < len && source_bytes[i] != b'\n' {
                 i += 1;
             }
-            if !matches!(state, FnBodyState::SkippingBody { .. }) && !out.is_empty() {
+            if !matches!(state, ScanState::SkippingBody { .. }) && !out.is_empty() {
                 pending_space = true;
             }
             continue;
@@ -294,7 +581,7 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         // Nested block comments: `/* ... */`
         if b == b'/' && i + 1 < len && source_bytes[i + 1] == b'*' {
             i = scan_block_comment(source_bytes, i);
-            if !matches!(state, FnBodyState::SkippingBody { .. }) && !out.is_empty() {
+            if !matches!(state, ScanState::SkippingBody { .. }) && !out.is_empty() {
                 pending_space = true;
             }
             continue;
@@ -305,7 +592,7 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
             while i < len && source_bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if !matches!(state, FnBodyState::SkippingBody { .. }) && !out.is_empty() {
+            if !matches!(state, ScanState::SkippingBody { .. }) && !out.is_empty() {
                 pending_space = true;
             }
             continue;
@@ -317,10 +604,8 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
             && source_bytes[i + 1] == b'r'
             && let Some(end) = try_scan_raw_string(source_bytes, i + 1)
         {
-            if !matches!(state, FnBodyState::SkippingBody { .. }) {
-                if matches!(state, FnBodyState::AfterFnKeyword) {
-                    state = FnBodyState::Normal;
-                }
+            if !matches!(state, ScanState::SkippingBody { .. }) {
+                on_literal(&mut state, &mut pending, false);
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..end]);
             }
             i = end;
@@ -331,10 +616,8 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         if b == b'r'
             && let Some(end) = try_scan_raw_string(source_bytes, i)
         {
-            if !matches!(state, FnBodyState::SkippingBody { .. }) {
-                if matches!(state, FnBodyState::AfterFnKeyword) {
-                    state = FnBodyState::Normal;
-                }
+            if !matches!(state, ScanState::SkippingBody { .. }) {
+                on_literal(&mut state, &mut pending, false);
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..end]);
             }
             i = end;
@@ -344,10 +627,8 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         // Byte / c-string literals: `b"..."`, `c"..."`
         if (b == b'b' || b == b'c') && i + 1 < len && source_bytes[i + 1] == b'"' {
             let end = scan_string_literal(source_bytes, i + 1);
-            if !matches!(state, FnBodyState::SkippingBody { .. }) {
-                if matches!(state, FnBodyState::AfterFnKeyword) {
-                    state = FnBodyState::Normal;
-                }
+            if !matches!(state, ScanState::SkippingBody { .. }) {
+                on_literal(&mut state, &mut pending, false);
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..end]);
             }
             i = end;
@@ -357,10 +638,8 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         // Normal string literals: `"..."`
         if b == b'"' {
             let end = scan_string_literal(source_bytes, i);
-            if !matches!(state, FnBodyState::SkippingBody { .. }) {
-                if matches!(state, FnBodyState::AfterFnKeyword) {
-                    state = FnBodyState::Normal;
-                }
+            if !matches!(state, ScanState::SkippingBody { .. }) {
+                on_literal(&mut state, &mut pending, true);
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..end]);
             }
             i = end;
@@ -373,10 +652,8 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
             && source_bytes[i + 1] == b'\''
             && let Some(end) = try_scan_char_literal(source_bytes, i + 1)
         {
-            if !matches!(state, FnBodyState::SkippingBody { .. }) {
-                if matches!(state, FnBodyState::AfterFnKeyword) {
-                    state = FnBodyState::Normal;
-                }
+            if !matches!(state, ScanState::SkippingBody { .. }) {
+                on_literal(&mut state, &mut pending, false);
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..end]);
             }
             i = end;
@@ -387,10 +664,8 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         if b == b'\''
             && let Some(end) = try_scan_char_literal(source_bytes, i)
         {
-            if !matches!(state, FnBodyState::SkippingBody { .. }) {
-                if matches!(state, FnBodyState::AfterFnKeyword) {
-                    state = FnBodyState::Normal;
-                }
+            if !matches!(state, ScanState::SkippingBody { .. }) {
+                on_literal(&mut state, &mut pending, false);
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..end]);
             }
             i = end;
@@ -398,13 +673,14 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
         }
 
         // Inside a skipped function body: only balance `{` and `}`
-        if let FnBodyState::SkippingBody { ref mut brace_depth } = state {
+        if let ScanState::SkippingBody { ref mut brace_depth } = state {
             if b == b'{' {
                 *brace_depth += 1;
             } else if b == b'}' {
                 *brace_depth -= 1;
                 if *brace_depth == 0 {
-                    state = FnBodyState::Normal;
+                    pending.clear();
+                    state = ScanState::normal(true);
                 }
             }
             i += 1;
@@ -418,12 +694,37 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
             while i < len && is_ident_continue(source_bytes[i]) {
                 i += 1;
             }
-            if matches!(state, FnBodyState::AfterFnKeyword) {
-                state = FnBodyState::InHeader {
-                    paren_depth: 0,
-                    bracket_depth: 0,
-                    saw_params: false,
-                };
+            match state {
+                ScanState::AfterFnKeyword => {
+                    state = ScanState::InFnHeader {
+                        paren_depth: 0,
+                        bracket_depth: 0,
+                        angle_depth: 0,
+                        saw_open_paren: false,
+                        saw_params: false,
+                        is_generic: false,
+                    };
+                }
+                ScanState::AfterMacroRulesBang => {
+                    state = ScanState::BeforeMacroBody;
+                }
+                ScanState::AfterMacroRules | ScanState::BeforeMacroBody => {
+                    pending.clear();
+                    state = ScanState::normal(false);
+                }
+                ScanState::Normal {
+                    pub_vis_paren_depth, ..
+                } if pub_vis_paren_depth == 0 => {
+                    pending.is_const_fn = false;
+                    state = ScanState::normal(false);
+                }
+                ScanState::InImplHeader {
+                    ref mut saw_first_token,
+                    ..
+                } => {
+                    *saw_first_token = true;
+                }
+                _ => {}
             }
             push_slice(&mut out, &mut pending_space, &source_bytes[start..i]);
             continue;
@@ -438,41 +739,267 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
             }
             let ident = &source_bytes[start..i];
             match state {
-                FnBodyState::Normal if ident == b"fn" => {
-                    state = FnBodyState::AfterFnKeyword;
+                ScanState::Normal {
+                    at_item_boundary,
+                    pub_vis_paren_depth,
+                    ..
+                } => {
+                    if pub_vis_paren_depth == 0 {
+                        if ident == b"fn" {
+                            state = ScanState::AfterFnKeyword;
+                        } else if ident == b"macro_rules" {
+                            state = ScanState::AfterMacroRules;
+                        } else if at_item_boundary && ident == b"trait" {
+                            state = ScanState::InTraitHeader {
+                                paren_depth: 0,
+                                bracket_depth: 0,
+                                angle_depth: 0,
+                            };
+                        } else if at_item_boundary && ident == b"impl" {
+                            state = ScanState::InImplHeader {
+                                saw_first_token: false,
+                                is_generic: false,
+                                paren_depth: 0,
+                                bracket_depth: 0,
+                                angle_depth: 0,
+                            };
+                        } else if at_item_boundary && ident == b"pub" {
+                            pending.is_pub = true;
+                            state = ScanState::Normal {
+                                at_item_boundary: true,
+                                after_pub: true,
+                                after_extern: false,
+                                pub_vis_paren_depth: 0,
+                            };
+                        } else if at_item_boundary && ident == b"const" {
+                            pending.is_const_fn = true;
+                            state = ScanState::Normal {
+                                at_item_boundary: true,
+                                after_pub: false,
+                                after_extern: false,
+                                pub_vis_paren_depth: 0,
+                            };
+                        } else if at_item_boundary && ident == b"extern" {
+                            state = ScanState::Normal {
+                                at_item_boundary: true,
+                                after_pub: false,
+                                after_extern: true,
+                                pub_vis_paren_depth: 0,
+                            };
+                        } else if at_item_boundary && matches!(ident, b"unsafe" | b"async" | b"default" | b"auto") {
+                            state = ScanState::Normal {
+                                at_item_boundary: true,
+                                after_pub: false,
+                                after_extern: false,
+                                pub_vis_paren_depth: 0,
+                            };
+                        } else {
+                            pending.is_const_fn = false;
+                            state = ScanState::normal(false);
+                        }
+                    }
                 }
-                FnBodyState::AfterFnKeyword => {
-                    state = FnBodyState::InHeader {
+                ScanState::AfterFnKeyword => {
+                    state = ScanState::InFnHeader {
                         paren_depth: 0,
                         bracket_depth: 0,
+                        angle_depth: 0,
+                        saw_open_paren: false,
                         saw_params: false,
+                        is_generic: false,
                     };
                 }
-                _ => {}
+                ScanState::InFnHeader { ref mut is_generic, .. } => {
+                    // Argument-position or return-position `impl Trait` creates a generic/opaque
+                    // cross-crate contract whose body must be retained.
+                    if ident == b"impl" {
+                        *is_generic = true;
+                    }
+                }
+                ScanState::InImplHeader {
+                    ref mut saw_first_token,
+                    ..
+                } => {
+                    *saw_first_token = true;
+                }
+                ScanState::AfterMacroRulesBang => {
+                    state = ScanState::BeforeMacroBody;
+                }
+                ScanState::AfterMacroRules | ScanState::BeforeMacroBody => {
+                    pending.clear();
+                    state = ScanState::normal(false);
+                }
+                ScanState::InAttr { .. }
+                | ScanState::InTraitHeader { .. }
+                | ScanState::PreservingBody { .. }
+                | ScanState::SkippingBody { .. } => {}
             }
             push_slice(&mut out, &mut pending_space, ident);
             continue;
         }
 
+        // Preserve `->` and `=>` as atomic 2-byte arrows inside headers so `>` never decrements
+        // `angle_depth` (e.g., `fn foo<F: Fn() -> u64>(f: F) -> u64`).
+        if matches!(
+            state,
+            ScanState::InFnHeader { .. } | ScanState::InTraitHeader { .. } | ScanState::InImplHeader { .. }
+        ) && (b == b'-' || b == b'=')
+            && i + 1 < len
+            && source_bytes[i + 1] == b'>'
+        {
+            if let ScanState::InImplHeader {
+                ref mut saw_first_token,
+                ..
+            } = state
+            {
+                *saw_first_token = true;
+            }
+            push_slice(&mut out, &mut pending_space, &source_bytes[i..i + 2]);
+            i += 2;
+            continue;
+        }
+
         // Punctuation and single bytes
         match state {
-            FnBodyState::AfterFnKeyword => {
-                // Function pointer type (`fn(...) -> ...`) has `(` instead of an identifier.
-                state = FnBodyState::Normal;
+            ScanState::PreservingBody {
+                open_delim,
+                close_delim,
+                ref mut depth,
+            } => {
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                if b == open_delim {
+                    *depth += 1;
+                } else if b == close_delim {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        pending.clear();
+                        state = ScanState::normal(true);
+                    }
+                }
             }
-            FnBodyState::InHeader {
+            ScanState::InAttr {
+                ref mut bracket_depth,
+                out_start,
+                is_inner,
+                prev_at_item_boundary,
+            } => {
+                push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                if b == b'[' {
+                    *bracket_depth += 1;
+                } else if b == b']' {
+                    *bracket_depth = bracket_depth.saturating_sub(1);
+                    if *bracket_depth == 0 {
+                        if !is_inner {
+                            classify_outer_attribute(&out[out_start..], &mut pending);
+                        }
+                        state = ScanState::normal(prev_at_item_boundary);
+                    }
+                }
+            }
+            ScanState::AfterFnKeyword => {
+                // Function pointer type (`fn(...) -> ...`) has `(` instead of an identifier.
+                push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                pending.clear();
+                if b == b'{' {
+                    block_stack.push(BlockKind::Other);
+                    state = ScanState::normal(true);
+                } else if b == b'}' {
+                    block_stack.pop();
+                    state = ScanState::normal(true);
+                } else {
+                    state = ScanState::normal(b == b';');
+                }
+            }
+            ScanState::AfterMacroRules => {
+                push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                if b == b'!' {
+                    state = ScanState::AfterMacroRulesBang;
+                } else if b == b'{' {
+                    block_stack.push(BlockKind::Other);
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else if b == b'}' {
+                    block_stack.pop();
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else {
+                    pending.clear();
+                    state = ScanState::normal(b == b';');
+                }
+            }
+            ScanState::AfterMacroRulesBang => {
+                push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                pending.clear();
+                if b == b'{' {
+                    block_stack.push(BlockKind::Other);
+                    state = ScanState::normal(true);
+                } else if b == b'}' {
+                    block_stack.pop();
+                    state = ScanState::normal(true);
+                } else {
+                    state = ScanState::normal(b == b';');
+                }
+            }
+            ScanState::BeforeMacroBody => {
+                if b == b'{' || b == b'(' || b == b'[' {
+                    let close_delim = match b {
+                        b'{' => b'}',
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => unreachable!(),
+                    };
+                    let flags = AbiItemFlags {
+                        is_pub: pending.is_pub,
+                        is_generic: false,
+                        is_inline: pending.is_inline,
+                        is_const_fn: false,
+                        is_macro: true,
+                        is_trait_default: false,
+                    };
+                    pending.clear();
+                    match decide_abi_body_retention(flags) {
+                        BodyRetentionDecision::PreserveBodyInInterface => {
+                            push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                            state = ScanState::PreservingBody {
+                                open_delim: b,
+                                close_delim,
+                                depth: 1,
+                            };
+                        }
+                        BodyRetentionDecision::StripBodyFromInterface => {
+                            push_slice(&mut out, &mut pending_space, b"{}");
+                            state = ScanState::SkippingBody { brace_depth: 1 };
+                        }
+                    }
+                } else {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    pending.clear();
+                    if b == b'}' {
+                        block_stack.pop();
+                        state = ScanState::normal(true);
+                    } else {
+                        state = ScanState::normal(b == b';');
+                    }
+                }
+            }
+            ScanState::InFnHeader {
                 ref mut paren_depth,
                 ref mut bracket_depth,
+                ref mut angle_depth,
+                ref mut saw_open_paren,
                 ref mut saw_params,
+                ref mut is_generic,
             } => {
                 if b == b'(' {
+                    if *angle_depth == 0 && *bracket_depth == 0 && *paren_depth == 0 {
+                        *saw_open_paren = true;
+                    }
                     *paren_depth += 1;
                     push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
                 } else if b == b')' {
                     if *paren_depth > 0 {
                         *paren_depth -= 1;
-                        if *paren_depth == 0 {
+                        if *paren_depth == 0 && *angle_depth == 0 && *bracket_depth == 0 {
                             *saw_params = true;
                         }
                     }
@@ -483,20 +1010,184 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
                 } else if b == b']' {
                     *bracket_depth = bracket_depth.saturating_sub(1);
                     push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
-                } else if b == b';' && *paren_depth == 0 && *bracket_depth == 0 {
-                    state = FnBodyState::Normal;
+                } else if b == b'<' && *paren_depth == 0 && *bracket_depth == 0 {
+                    if !*saw_open_paren {
+                        *is_generic = true;
+                    }
+                    *angle_depth += 1;
                     push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
-                } else if b == b'{' && *saw_params && *paren_depth == 0 && *bracket_depth == 0 {
-                    push_slice(&mut out, &mut pending_space, b"{}");
-                    state = FnBodyState::SkippingBody { brace_depth: 1 };
+                } else if b == b'>' && *paren_depth == 0 && *bracket_depth == 0 {
+                    *angle_depth = angle_depth.saturating_sub(1);
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                } else if b == b';' && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else if b == b'{' && *saw_params && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
+                    let in_generic_impl = block_stack.iter().any(|&k| k == BlockKind::GenericImpl);
+                    let in_trait = block_stack.last() == Some(&BlockKind::Trait);
+                    let flags = AbiItemFlags {
+                        is_pub: pending.is_pub,
+                        is_generic: *is_generic || in_generic_impl,
+                        is_inline: pending.is_inline,
+                        is_const_fn: pending.is_const_fn,
+                        is_macro: pending.is_macro,
+                        is_trait_default: in_trait,
+                    };
+                    pending.clear();
+                    match decide_abi_body_retention(flags) {
+                        BodyRetentionDecision::PreserveBodyInInterface => {
+                            push_slice(&mut out, &mut pending_space, b"{");
+                            state = ScanState::PreservingBody {
+                                open_delim: b'{',
+                                close_delim: b'}',
+                                depth: 1,
+                            };
+                        }
+                        BodyRetentionDecision::StripBodyFromInterface => {
+                            push_slice(&mut out, &mut pending_space, b"{}");
+                            state = ScanState::SkippingBody { brace_depth: 1 };
+                        }
+                    }
                 } else {
                     push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
                 }
             }
-            FnBodyState::Normal => {
+            ScanState::InTraitHeader {
+                ref mut paren_depth,
+                ref mut bracket_depth,
+                ref mut angle_depth,
+            } => {
                 push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                if b == b'(' {
+                    *paren_depth += 1;
+                } else if b == b')' {
+                    *paren_depth = paren_depth.saturating_sub(1);
+                } else if b == b'[' {
+                    *bracket_depth += 1;
+                } else if b == b']' {
+                    *bracket_depth = bracket_depth.saturating_sub(1);
+                } else if b == b'<' && *paren_depth == 0 && *bracket_depth == 0 {
+                    *angle_depth += 1;
+                } else if b == b'>' && *paren_depth == 0 && *bracket_depth == 0 {
+                    *angle_depth = angle_depth.saturating_sub(1);
+                } else if b == b';' && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else if b == b'{' && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
+                    block_stack.push(BlockKind::Trait);
+                    pending.clear();
+                    state = ScanState::normal(true);
+                }
             }
-            FnBodyState::SkippingBody { .. } => unreachable!(),
+            ScanState::InImplHeader {
+                ref mut saw_first_token,
+                ref mut is_generic,
+                ref mut paren_depth,
+                ref mut bracket_depth,
+                ref mut angle_depth,
+            } => {
+                push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                if b == b'(' {
+                    *saw_first_token = true;
+                    *paren_depth += 1;
+                } else if b == b')' {
+                    *saw_first_token = true;
+                    *paren_depth = paren_depth.saturating_sub(1);
+                } else if b == b'[' {
+                    *saw_first_token = true;
+                    *bracket_depth += 1;
+                } else if b == b']' {
+                    *saw_first_token = true;
+                    *bracket_depth = bracket_depth.saturating_sub(1);
+                } else if b == b'<' && *paren_depth == 0 && *bracket_depth == 0 {
+                    if !*saw_first_token {
+                        *is_generic = true;
+                    }
+                    *saw_first_token = true;
+                    *angle_depth += 1;
+                } else if b == b'>' && *paren_depth == 0 && *bracket_depth == 0 {
+                    *saw_first_token = true;
+                    *angle_depth = angle_depth.saturating_sub(1);
+                } else if b == b';' && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else if b == b'{' && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
+                    let kind = if *is_generic {
+                        BlockKind::GenericImpl
+                    } else {
+                        BlockKind::NonGenericImpl
+                    };
+                    block_stack.push(kind);
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else {
+                    *saw_first_token = true;
+                }
+            }
+            ScanState::Normal {
+                at_item_boundary,
+                after_pub,
+                ref mut pub_vis_paren_depth,
+                ..
+            } => {
+                if *pub_vis_paren_depth > 0 {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    if b == b'(' {
+                        *pub_vis_paren_depth += 1;
+                    } else if b == b')' {
+                        *pub_vis_paren_depth -= 1;
+                    }
+                } else if b == b'#' && i + 1 < len && source_bytes[i + 1] == b'[' {
+                    let out_start = out.len();
+                    push_slice(&mut out, &mut pending_space, b"#[");
+                    state = ScanState::InAttr {
+                        bracket_depth: 1,
+                        out_start,
+                        is_inner: false,
+                        prev_at_item_boundary: at_item_boundary,
+                    };
+                    i += 2;
+                    continue;
+                } else if b == b'#' && i + 2 < len && source_bytes[i + 1] == b'!' && source_bytes[i + 2] == b'[' {
+                    let out_start = out.len();
+                    push_slice(&mut out, &mut pending_space, b"#![");
+                    state = ScanState::InAttr {
+                        bracket_depth: 1,
+                        out_start,
+                        is_inner: true,
+                        prev_at_item_boundary: at_item_boundary,
+                    };
+                    i += 3;
+                    continue;
+                } else if b == b'(' && after_pub {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    state = ScanState::Normal {
+                        at_item_boundary: true,
+                        after_pub: false,
+                        after_extern: false,
+                        pub_vis_paren_depth: 1,
+                    };
+                } else if b == b'{' {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    block_stack.push(BlockKind::Other);
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else if b == b'}' {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    block_stack.pop();
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else if b == b';' {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    pending.clear();
+                    state = ScanState::normal(true);
+                } else {
+                    push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
+                    state = ScanState::normal(false);
+                }
+            }
+            ScanState::SkippingBody { .. } => unreachable!(),
         }
         i += 1;
     }
@@ -802,14 +1493,15 @@ impl RootWatcher {
         if self.overflowed {
             return Ok(());
         }
-        let entries = match fs::read_dir(abs_dir) {
-            Ok(rd) => rd,
+        let mut entries: Vec<fs::DirEntry> = match fs::read_dir(abs_dir) {
+            Ok(rd) => rd.flatten().collect(),
             Err(_) if !rel_dir.as_os_str().is_empty() => return Ok(()),
             Err(err) => {
                 return Err(RunError::Internal(format!("reading directory {}: {err}", abs_dir.display())));
             }
         };
-        for entry in entries.flatten() {
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             let file_name = entry.file_name();
             if let Some(name_str) = file_name.to_str()
                 && is_skipped_dir_name(name_str)
@@ -933,6 +1625,7 @@ impl RootWatcher {
             }
         }
 
+        newly_created_dirs.sort_by(|a, b| a.1.cmp(&b.1));
         for (abs_dir, rel_dir) in newly_created_dirs {
             if abs_dir.is_dir() {
                 let _ = self.walk_and_watch(&abs_dir, &rel_dir, 1, true);
@@ -1051,9 +1744,12 @@ fn walk_count_cold(dir: &Path, depth: usize, files: &mut usize, dirs: &mut usize
         return Ok(());
     }
     *dirs = dirs.saturating_add(1);
-    let entries =
-        fs::read_dir(dir).map_err(|err| RunError::Internal(format!("reading directory {}: {err}", dir.display())))?;
-    for entry in entries.flatten() {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+        .map_err(|err| RunError::Internal(format!("reading directory {}: {err}", dir.display())))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         if let Some(name) = entry.file_name().to_str()
             && is_skipped_dir_name(name)
         {
@@ -1212,9 +1908,14 @@ fn collect_deferred_entries(
     }
     let rd = fs::read_dir(cur_dir)
         .map_err(|err| RunError::Internal(format!("reading directory {}: {err}", cur_dir.display())))?;
+    let mut dir_entries = Vec::new();
     for entry in rd {
         let entry =
             entry.map_err(|err| RunError::Internal(format!("reading entry in {}: {err}", cur_dir.display())))?;
+        dir_entries.push(entry);
+    }
+    dir_entries.sort_by_key(|e| e.file_name());
+    for entry in dir_entries {
         let ft = entry
             .file_type()
             .map_err(|err| RunError::Internal(format!("file_type for {}: {err}", entry.path().display())))?;
@@ -1313,9 +2014,14 @@ fn materialize_dir_recursive(
     }
     let rd = fs::read_dir(src_dir)
         .map_err(|err| RunError::Internal(format!("reading source directory {}: {err}", src_dir.display())))?;
+    let mut dir_entries = Vec::new();
     for entry in rd {
         let entry =
             entry.map_err(|err| RunError::Internal(format!("reading entry in {}: {err}", src_dir.display())))?;
+        dir_entries.push(entry);
+    }
+    dir_entries.sort_by_key(|e| e.file_name());
+    for entry in dir_entries {
         let ft = entry
             .file_type()
             .map_err(|err| RunError::Internal(format!("reading file type {}: {err}", entry.path().display())))?;
@@ -1383,6 +2089,7 @@ pub(crate) fn materialize_tree_zero_copy(
         let mut entries = Vec::new();
         let mut total_bytes = 0_u64;
         collect_deferred_entries(src_dir, src_dir, 0, &mut entries, &mut total_bytes)?;
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
         let files = entries.len();
         let manifest = DeferredManifest {
             schema: DEFERRED_MANIFEST_SCHEMA.to_string(),

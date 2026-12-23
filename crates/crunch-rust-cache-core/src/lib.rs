@@ -18,6 +18,7 @@ pub mod canonical_tar;
 pub mod canonical_zip;
 pub mod cas_http;
 pub mod cc;
+pub mod determinism_proof;
 pub mod early_cutoff;
 pub mod error;
 pub mod fleet_peers;
