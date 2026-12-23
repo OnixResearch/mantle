@@ -85,6 +85,7 @@ struct DaemonState {
     immutable_nar_cache: Mutex<HashMap<PathBuf, CachedNarDigest>>,
     cas_sessions: Mutex<HashMap<CasSessionKey, Arc<RankedCasSession>>>,
     direnv_cache: Mutex<HashMap<(PathBuf, PathBuf, String), (u64, i64, String)>>,
+    eval_cache: Mutex<crate::nix_accel_cmd::InMemoryEvalCache>,
     system: String,
 }
 
@@ -105,6 +106,7 @@ impl DaemonState {
             immutable_nar_cache: Mutex::new(HashMap::new()),
             cas_sessions: Mutex::new(HashMap::new()),
             direnv_cache: Mutex::new(HashMap::new()),
+            eval_cache: Mutex::new(crate::nix_accel_cmd::InMemoryEvalCache::new()),
             system,
         }
     }
@@ -559,6 +561,101 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 },
                 Err(err) => err_text(err.to_string()),
             }
+        }
+        // 13. `compat nix eval ...` (Verus-verified content-addressed Nix-eval cache)
+        ["compat", "nix", "eval", rest @ ..] => {
+            let owned: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+            match crate::nix_accel_cmd::eval_nix_cached(&req.cwd, &owned, Some(&state.eval_cache), None) {
+                Ok(res) => Response::Handled {
+                    exit_code: res.exit_code,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 14. `rust-cache cas-pull-through --store-hash <h> --peers <p> --host <host> ...`
+        ["rust-cache", "cas-pull-through", rest @ ..] => {
+            let mut store_hash: Option<&str> = None;
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
+            let mut upstream: &str = crate::nix_accel_cmd::DEFAULT_UPSTREAM_NIX_CACHE;
+            let mut out: Option<&str> = None;
+            let mut skip_local_store = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--store-hash" if i + 1 < rest.len() => {
+                        store_hash = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--upstream" if i + 1 < rest.len() => {
+                        upstream = rest[i + 1];
+                        i += 2;
+                    }
+                    "--out" if i + 1 < rest.len() => {
+                        out = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--skip-local-store" => {
+                        skip_local_store = true;
+                        i += 1;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(store_hash), Some(peers), Some(host)) = (store_hash, peers, host) else {
+                return Response::Fallback;
+            };
+            let peers_path = resolve_path(&req.cwd, peers);
+            let out_path = out.map(|p| resolve_path(&req.cwd, p));
+            let session = state.get_or_open_cas_session(&peers_path, host, Some("rust-cache")).ok();
+            match crate::nix_accel_cmd::pull_through_nix_cache_to_aspen(
+                store_hash,
+                upstream,
+                &peers_path,
+                host,
+                out_path.as_deref(),
+                skip_local_store,
+                session.as_deref(),
+            ) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 15. `direnv export --format <fmt>` (cold-flake auto-lock + instant cached replay)
+        ["direnv", "export", "--format", fmt_str] => {
+            if let Ok(fmt) = fmt_str.parse::<direnv_fast::DirenvShellFormat>() {
+                let cfg = direnv_fast::DirenvFastCacheConfig::from_env();
+                let res = direnv_fast::direnv_export_cached(&req.cwd, fmt, None, &[], &cfg, || {
+                    let Some(lock) = crate::nix_accel_cmd::ensure_cold_flake_devshell_autolock(
+                        &req.cwd,
+                        None,
+                        &state.system,
+                        false,
+                    )?
+                    else {
+                        return Err(RunError::Internal("no cold flake devshell found".into()));
+                    };
+                    let host_env = crate::shell_cmd::snapshot_host_env_fast();
+                    direnv_fast::render_sidecar_for_shell(&lock.sidecar, &host_env, fmt)
+                });
+                if let Ok(exported) = res {
+                    return ok_text(exported.output);
+                }
+            }
+            Response::Fallback
         }
         _ => Response::Fallback,
     }

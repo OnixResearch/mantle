@@ -49,11 +49,13 @@ def run-verus-proofs [repo_root: string] {
 
     print $"[proofs] Running Verus --no-cheating suite via ($verus_bin)..."
     let proof_ok = (try {
-        print "  1/3 crates/crunch-rust-cache-core/src/quic_pool.rs"
+        print "  1/4 crates/crunch-rust-cache-core/src/quic_pool.rs"
         ^$verus_bin --crate-type=lib --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "libquic_pool.rlib") ($repo_root | path join "crates/crunch-rust-cache-core/src/quic_pool.rs")
-        print "  2/3 verus/midx_lookup_spec.rs"
+        print "  2/4 crates/crunch-rust-cache-core/src/nix_accel.rs"
+        ^$verus_bin --crate-type=lib --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "libnix_accel.rlib") ($repo_root | path join "crates/crunch-rust-cache-core/src/nix_accel.rs")
+        print "  3/4 verus/midx_lookup_spec.rs"
         ^$verus_bin --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "midx_lookup_spec") ($repo_root | path join "verus/midx_lookup_spec.rs")
-        print "  3/3 verus/aterm_stream_spec.rs"
+        print "  4/4 verus/aterm_stream_spec.rs"
         ^$verus_bin --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "aterm_stream_spec") ($repo_root | path join "verus/aterm_stream_spec.rs")
         true
     } catch { false })

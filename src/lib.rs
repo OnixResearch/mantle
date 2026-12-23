@@ -634,6 +634,7 @@ mod nix_free_demo_cmd;
     tigerstyle::unbounded_loop
 )]
 mod nix_gateway;
+mod nix_accel_cmd;
 mod nix_onramp_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.

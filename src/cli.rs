@@ -315,6 +315,34 @@ pub(crate) enum RustCacheAction {
         capability: Option<String>,
     },
 
+    /// Transparent `cache.nixos.org` -> Aspen LAN QUIC CAS pull-through (Verus-verified
+    /// fail-closed).
+    CasPullThrough {
+        /// 32-char nixbase32 Nix store hash or full `/nix/store/<hash>-<name>` path.
+        #[arg(long = "store-hash")]
+        store_hash: String,
+
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
+        #[arg(long)]
+        peers: PathBuf,
+
+        /// Local host name (excluded from remote peer lookup).
+        #[arg(long)]
+        host: String,
+
+        /// Upstream Nix binary cache base URL (defaults to `https://cache.nixos.org`).
+        #[arg(long, default_value = crate::nix_accel_cmd::DEFAULT_UPSTREAM_NIX_CACHE)]
+        upstream: String,
+
+        /// Optional output path to write the verified decompressed NAR bytes.
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Bypass local `/nix/store` check to force Aspen LAN QUIC / upstream pull-through.
+        #[arg(long = "skip-local-store")]
+        skip_local_store: bool,
+    },
+
     /// Push a local file (BLAKE3-addressed) to a ranked or explicit fleet CAS peer.
     CasPush {
         /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
@@ -8964,6 +8992,28 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             out,
             capability: capability.as_deref(),
         }),
+        RustCacheAction::CasPullThrough {
+            store_hash,
+            peers,
+            host,
+            upstream,
+            out,
+            skip_local_store,
+        } => {
+            let summary = crate::nix_accel_cmd::pull_through_nix_cache_to_aspen(
+                store_hash,
+                upstream,
+                peers,
+                host,
+                out.as_deref(),
+                *skip_local_store,
+                None,
+            )?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing cas-pull-through summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
         RustCacheAction::CasPush {
             peers,
             host,
@@ -14485,16 +14535,18 @@ fn dispatch_compat_nix_eval(args: &[OsString]) -> Result<(), RunError> {
     if let Some(expr_src) = expr.as_deref()
         && installables.is_empty()
         && !has_file
+        && let Ok(rendered) = compat_shims::render_nix_eval_expr(expr_src, raw, json)
     {
-        if let Ok(rendered) = compat_shims::render_nix_eval_expr(expr_src, raw, json) {
-            print!("{rendered}");
-            return Ok(());
-        }
-        if iets_available && let Ok(out) = iets_bridge::eval_expr_via_iets(expr_src, json, raw, &cwd) {
-            print!("{out}");
-            return Ok(());
-        }
-        return exit_if_nonzero(compat_shims::cmd_compat_nix_eval(args)?);
+        print!("{rendered}");
+        return Ok(());
+    }
+
+    let str_args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Ok(cached) = crate::nix_accel_cmd::eval_nix_cached(&cwd, &str_args, None, None) {
+        use std::io::Write as _;
+        let _ = std::io::stdout().write_all(&cached.stdout);
+        let _ = std::io::stderr().write_all(&cached.stderr);
+        return exit_if_nonzero(cached.exit_code);
     }
 
     if iets_available

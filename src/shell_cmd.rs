@@ -254,22 +254,19 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
         return Ok(lock.sidecar);
     }
 
-    let out_path = build_shell_target_in_dir(
-        request.project_dir,
-        BuildShellTargetRequest {
-            name: request.selector,
-            import_paths: &[],
-            jobs: None,
-            signing_key: None,
-            is_unsigned_trusted: false,
-            output_dir: request.output_dir,
-            state_dir: request.state_dir,
-            store_prefix: request.store_prefix,
-            backend: request.backend,
-            is_verbose: request.is_verbose,
-            source_admission: request.source_admission,
-        },
-    )?;
+    let out_path = build_shell_target_in_dir(request.project_dir, BuildShellTargetRequest {
+        name: request.selector,
+        import_paths: &[],
+        jobs: None,
+        signing_key: None,
+        is_unsigned_trusted: false,
+        output_dir: request.output_dir,
+        state_dir: request.state_dir,
+        store_prefix: request.store_prefix,
+        backend: request.backend,
+        is_verbose: request.is_verbose,
+        source_admission: request.source_admission,
+    })?;
     load_shell_sidecar(&out_path)
 }
 
@@ -334,34 +331,25 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
         None => None,
     };
 
-    let (sidecar, output_str, physical_target, mut tracked_store_paths, overlay_exec) = if !request.packages.is_empty() {
-        let adhoc = resolve_adhoc_packages_and_materialize(
-            request.packages,
-            None,
-            &AdhocResolveContext {
-                store_prefix: request.store_prefix,
-                output_dir: request.output_dir,
-                is_unsigned_trusted: request.is_unsigned_trusted,
-                is_verbose: request.is_verbose,
-            },
-        )?;
+    let (sidecar, output_str, physical_target, mut tracked_store_paths, overlay_exec) = if !request.packages.is_empty()
+    {
+        let adhoc = resolve_adhoc_packages_and_materialize(request.packages, None, &AdhocResolveContext {
+            store_prefix: request.store_prefix,
+            output_dir: request.output_dir,
+            is_unsigned_trusted: request.is_unsigned_trusted,
+            is_verbose: request.is_verbose,
+        })?;
         let sidecar = crate::nixpkgs_adhoc::build_adhoc_shell_sidecar(&adhoc.pkgs);
-        let store_paths: Vec<String> = adhoc
-            .pkgs
-            .iter()
-            .map(|pkg| pkg.store_path.to_string_lossy().into_owned())
-            .collect();
+        let store_paths: Vec<String> =
+            adhoc.pkgs.iter().map(|pkg| pkg.store_path.to_string_lossy().into_owned()).collect();
         let primary = store_paths
             .first()
             .cloned()
             .unwrap_or_else(|| format!("{}/adhoc-shell", adhoc.store_prefix.trim_end_matches('/')));
         let target = PathBuf::from(&primary);
         let overlay = if adhoc.report.used_user_store_overlay || adhoc.pkgs.iter().any(|p| p.needs_overlay) {
-            let user_store = adhoc
-                .pkgs
-                .iter()
-                .find_map(|p| p.overlay_store_dir.clone())
-                .unwrap_or(adhoc.user_store_dir);
+            let user_store =
+                adhoc.pkgs.iter().find_map(|p| p.overlay_store_dir.clone()).unwrap_or(adhoc.user_store_dir);
             Some((user_store, adhoc.store_prefix))
         } else {
             None
@@ -431,15 +419,9 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
             EnvIsolationMode::Impure
         },
     };
-    let plan = compute_activation_with_options(
-        &sidecar,
-        &host_env,
-        &output_str,
-        request.with_paths,
-        &exec_mode,
-        &env_options,
-    )
-    .map_err(|e| RunError::Internal(format!("activation: {e}")))?;
+    let plan =
+        compute_activation_with_options(&sidecar, &host_env, &output_str, request.with_paths, &exec_mode, &env_options)
+            .map_err(|e| RunError::Internal(format!("activation: {e}")))?;
     debug_assert_eq!(
         matches!(&exec_mode, ExecMode::Interactive),
         matches!(&plan.exec_target, ExecTarget::Interactive { .. })
@@ -458,14 +440,7 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
 
     if let Some((ref user_store_dir, ref overlay_prefix)) = overlay_exec {
         if let Some(hook) = select_executable_hook(request.hook_execution, plan.hook.as_deref()) {
-            exec_hook_in_overlay(
-                hook,
-                &plan,
-                &host_env.shell,
-                request.strict_hooks,
-                user_store_dir,
-                overlay_prefix,
-            )?;
+            exec_hook_in_overlay(hook, &plan, &host_env.shell, request.strict_hooks, user_store_dir, overlay_prefix)?;
         }
         return exec_plan_in_overlay(&plan, user_store_dir, overlay_prefix);
     }
@@ -503,10 +478,7 @@ fn resolve_direnv_install_path(raw_path: Option<&Path>) -> Result<PathBuf, RunEr
 fn install_direnv_stdlib(target_path: &Path) -> Result<(), RunError> {
     use std::io::Write;
 
-    let parent_dir = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent_dir = target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent_dir)
         .map_err(|e| RunError::Internal(format!("creating direnv lib directory '{}': {e}", parent_dir.display())))?;
 
@@ -521,8 +493,9 @@ fn install_direnv_stdlib(target_path: &Path) -> Result<(), RunError> {
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|e| RunError::Internal(format!("writing direnv stdlib temp file: {e}")))?;
 
-    temp.persist(target_path)
-        .map_err(|e| RunError::Internal(format!("atomically installing direnv stdlib to '{}': {}", target_path.display(), e.error)))?;
+    temp.persist(target_path).map_err(|e| {
+        RunError::Internal(format!("atomically installing direnv stdlib to '{}': {}", target_path.display(), e.error))
+    })?;
     debug_assert!(target_path.is_file());
     Ok(())
 }
@@ -569,7 +542,23 @@ fn resolve_optional_bridged_devshell_in_dir(
         let has_native_project_in_cwd = cwd.join("crunch.ncl").is_file() || cwd.join("mantle-project.ncl").is_file();
         let is_explicit_ncl_file = request.name.is_some_and(|raw| raw.ends_with(".ncl") && Path::new(raw).is_file());
         if !has_native_project_in_cwd && !is_explicit_ncl_file {
-            if let Some(local_lock) =
+            let shell_name = request
+                .name
+                .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let fp_sidecar = cwd.join(".mantle/devshell-lock").join(format!("{shell_name}.fp.json"));
+            if cwd.join("flake.nix").is_file()
+                && fp_sidecar.is_file()
+                && let Ok(Some(auto_lock)) = crate::nix_accel_cmd::ensure_cold_flake_devshell_autolock(
+                    cwd,
+                    request.name,
+                    &system,
+                    request.is_verbose,
+                )
+            {
+                Some((auto_lock, true))
+            } else if let Some(local_lock) =
                 crate::devenv_bridge::try_fallback_devshell_without_crunch_ncl(cwd, request.name, &system)?
             {
                 Some((local_lock, true))
@@ -607,10 +596,8 @@ fn try_accelerate_bridged_devshell(
         return Ok(Some((inherited, true)));
     }
 
-    let shell_name = name
-        .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
+    let shell_name =
+        name.map(|raw| raw.strip_prefix(".#").unwrap_or(raw)).filter(|s| !s.is_empty()).unwrap_or("default");
     if crate::flake_devshell_bridge::validate_devshell_name(shell_name).is_err() {
         return Ok(None);
     }
@@ -676,13 +663,21 @@ fn try_accelerate_bridged_devshell(
     if has_remote_eval_surface
         && cas_opts.remote_eval_host.is_some()
         && !cas_opts.offline
-        && let Some(remote_lock) =
-            crate::devshell_realise::remote_eval_devshell(cwd, shell_name, system, &cas_opts)?
+        && let Some(remote_lock) = crate::devshell_realise::remote_eval_devshell(cwd, shell_name, system, &cas_opts)?
     {
         if is_verbose {
             eprintln!("mantle: devShell '{}' evaluated remotely and cached", remote_lock.name);
         }
         return Ok(Some((remote_lock, false)));
+    }
+
+    // 5. Verus-verified cold-flake auto-locking via upstream `nix print-dev-env --json` (zero manual
+    //    `mantle devshell lock` step on fresh flake clones).
+    if cwd.join("flake.nix").is_file()
+        && let Ok(Some(auto_locked)) =
+            crate::nix_accel_cmd::ensure_cold_flake_devshell_autolock(cwd, name, system, is_verbose)
+    {
+        return Ok(Some((auto_locked, true)));
     }
 
     Ok(None)
@@ -721,13 +716,15 @@ fn best_effort_realise_and_pin_devshell(
                     report.already_present,
                     report.newly_realised.len(),
                     report.missing_unresolved.len(),
-                    if report.used_user_store { " (user-store overlay)" } else { "" },
+                    if report.used_user_store {
+                        " (user-store overlay)"
+                    } else {
+                        ""
+                    },
                 );
             }
             if report.used_user_store {
-                let user_store = report
-                    .user_store_dir
-                    .unwrap_or_else(crate::nixpkgs_adhoc::default_user_store_dir);
+                let user_store = report.user_store_dir.unwrap_or_else(crate::nixpkgs_adhoc::default_user_store_dir);
                 Some((user_store, effective_prefix.to_string()))
             } else {
                 None
@@ -814,10 +811,8 @@ fn resolve_bridged_flake_devshell_in_dir(
     }
     if let Some(devenv_path) = request.from_devenv {
         let mut lock = crate::devenv_bridge::import_from_devenv_path(devenv_path, cwd, &system)?;
-        if let Some(explicit_name) = request
-            .name
-            .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
-            .filter(|s| !s.is_empty())
+        if let Some(explicit_name) =
+            request.name.map(|raw| raw.strip_prefix(".#").unwrap_or(raw)).filter(|s| !s.is_empty())
         {
             crate::flake_devshell_bridge::validate_devshell_name(explicit_name)?;
             lock.name = explicit_name.to_string();
@@ -1363,11 +1358,7 @@ fn exec_hook_in_overlay(
     Ok(())
 }
 
-fn exec_plan_in_overlay(
-    plan: &ActivationPlan,
-    user_store_dir: &Path,
-    overlay_prefix: &str,
-) -> Result<(), RunError> {
+fn exec_plan_in_overlay(plan: &ActivationPlan, user_store_dir: &Path, overlay_prefix: &str) -> Result<(), RunError> {
     let env_map = build_activation_env_map(plan)?;
     let prepared =
         prepare_exec_command(&plan.exec_target, &plan.path, plan.env.get("CRUNCH_SHELL").map(String::as_str))?;

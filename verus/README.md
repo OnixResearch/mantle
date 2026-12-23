@@ -20,11 +20,21 @@ This directory and single-source verified crate modules define machine-checked
      `theorem_rpc_bounded_termination_and_zero_handshake_warm_hit`: 0 handshakes on
      warm pool hit, fail-closed + quarantine on integrity error, at most 2 attempts
      and at most 1 QUIC handshake dial per logical RPC).
-2. `verus/midx_lookup_spec.rs`:
+2. `crates/crunch-rust-cache-core/src/nix_accel.rs` (single-source dual-compiled
+   with `vstd` into `crunch-rust-cache-core` and executed directly by `src/nix_accel_cmd.rs`):
+   - Content-addressed Nix-eval cache LRU (`EvalCacheIndex` bounded `<= 256`,
+     unique 512-bit input+expr keys, exact LRU minimality, fail-closed `decide_eval_cache_action`).
+   - Transparent `cache.nixos.org` -> Aspen LAN QUIC pull-through (`decide_pull_through_action`,
+     `theorem_never_publish_unverified_to_aspen`: zero unverified/unsigned/SHA-256-mismatched
+     bytes can ever enter Aspen CAS).
+   - Cold-flake auto-locking devShell freshness (`decide_devshell_autolock`,
+     `theorem_autolock_never_serves_stale`: any bit change in `flake.nix`, `flake.lock`,
+     `attr`, or `system` forces atomic re-lock).
+3. `verus/midx_lookup_spec.rs`:
    - Overflow-free terminating `lower_bound` / `upper_bound` / `lookup_equal_range`
      soundness and completeness on sorted `.midx` key tables.
    - Fail-closed string-table offset bounds validation (`validate_midx_string_slice`).
-3. `verus/aterm_stream_spec.rs`:
+4. `verus/aterm_stream_spec.rs`:
    - Terminating single-pass ATerm `.drv` quoted string unescape & RFC 8259 JSON
      body escape state machine (`is_json_safe_body`, zero unescaped control bytes /
      quotes / backslashes, bounded `<= 6×` output expansion).
@@ -32,7 +42,10 @@ This directory and single-source verified crate modules define machine-checked
 ## Running Verification
 
 ```bash
+nix run .#proofs
+# or directly:
 verus --crate-type=lib --no-cheating crates/crunch-rust-cache-core/src/quic_pool.rs
+verus --crate-type=lib --no-cheating crates/crunch-rust-cache-core/src/nix_accel.rs
 verus --no-cheating verus/midx_lookup_spec.rs
 verus --no-cheating verus/aterm_stream_spec.rs
 ```

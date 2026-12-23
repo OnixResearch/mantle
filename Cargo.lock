@@ -6777,6 +6777,7 @@ dependencies = [
  "ureq",
  "url",
  "valence-core",
+ "xz2",
  "zeroize",
  "zstd",
 ]

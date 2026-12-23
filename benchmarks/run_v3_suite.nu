@@ -27,6 +27,8 @@ def main [
     --check-baseline: string = ""
     --max-regression-pct: float = 15.0
 ] {
+    let out_json_abs = ($out_json | path expand)
+    let check_baseline_abs = if ($check_baseline | is-empty) { "" } else { ($check_baseline | path expand) }
     cd /tmp
     rm -rf $BENCH_ROOT
     mkdir ($BENCH_ROOT | path join "nix-index-db")
@@ -146,6 +148,56 @@ fn main() {
     if (open --raw $fetched_daemon) != $payload {
         try { job kill $daemon_job }
         error make { msg: "daemon Iroh QUIC cas-fetch payload mismatch" }
+    }
+
+    # 6b. Prepare & verify B21 (real Nix-eval cache), B22 (cache.nixos.org -> Aspen pull-through),
+    #     and B23 (zero-manual-lock cold-flake direnv auto-locking).
+    let eval_target = $"path:($NIXPKGS_SRC)#legacyPackages.x86_64-linux.ripgrep.meta.description"
+    let eval_nix = (^$NIX eval --no-eval-cache --json $eval_target | str trim)
+    let eval_cold = (^$mantle_bin compat nix eval --json $eval_target | str trim)
+    let eval_fast = (with-env $daemon_env { ^$mantle_fast_bin compat nix eval --json $eval_target | str trim })
+    if $eval_nix != $eval_cold or $eval_nix != $eval_fast {
+        try { job kill $daemon_job }
+        error make { msg: $"B21 Nix eval parity mismatch: nix=($eval_nix) cold=($eval_cold) fast=($eval_fast)" }
+    }
+
+    let pt_hash = "08kxrd768k24nbwb23i4yw56ir5hl6j4"
+    let pt_cold = ($BENCH_ROOT | path join "pt-cold.nar")
+    let pt_daemon = ($BENCH_ROOT | path join "pt-daemon.nar")
+    # First pull-through fetches signed narinfo + zstd NAR from cache.nixos.org and publishes to Aspen LAN peer
+    let pt_seed = (with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache cas-pull-through --store-hash $pt_hash --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop --skip-local-store --out $pt_daemon | from json
+    })
+    let pt_hit = (with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache cas-pull-through --store-hash $pt_hash --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop --skip-local-store --out $pt_daemon | from json
+    })
+    if $pt_hit.tier != "aspen-lan-quic" {
+        try { job kill $daemon_job }
+        error make { msg: $"B22 pull-through expected aspen-lan-quic hit on 2nd call, got ($pt_hit.tier)" }
+    }
+
+    let cold_flake_dir = ($BENCH_ROOT | path join "cold-flake-autolock")
+    mkdir $cold_flake_dir
+    let cold_flake_nix = $"{\n  inputs.nixpkgs.url = \"path:($NIXPKGS_SRC)\";\n  outputs = { self, nixpkgs }: {\n    devShells.x86_64-linux.default = let pkgs = import nixpkgs { system = \"x86_64-linux\"; }; in pkgs.mkShell {\n      packages = [ pkgs.hello ];\n      MANTLE_B23_COLD_AUTOLOCK = \"verified-1\";\n    };\n  };\n}\n"
+    $cold_flake_nix | save -f ($cold_flake_dir | path join "flake.nix")
+    # Zero manual `mantle devshell lock` step — first `direnv export` must auto-lock cleanly!
+    let autolock_env_cold = (do { cd $cold_flake_dir; ^$mantle_bin direnv export --format sh })
+    if not (($cold_flake_dir | path join ".mantle/devshell-lock/default.json") | path exists) {
+        try { job kill $daemon_job }
+        error make { msg: "B23 cold-flake auto-lock did not create .mantle/devshell-lock/default.json" }
+    }
+    if not (($cold_flake_dir | path join ".mantle/devshell-lock/default.fp.json") | path exists) {
+        try { job kill $daemon_job }
+        error make { msg: "B23 cold-flake auto-lock did not create .mantle/devshell-lock/default.fp.json" }
+    }
+    if not ($autolock_env_cold | str contains "MANTLE_B23_COLD_AUTOLOCK") {
+        try { job kill $daemon_job }
+        error make { msg: "B23 cold-flake auto-lock output missing MANTLE_B23_COLD_AUTOLOCK" }
+    }
+    let autolock_env_fast = (with-env $daemon_env { cd $cold_flake_dir; ^$mantle_fast_bin direnv export --format sh })
+    if $autolock_env_cold != $autolock_env_fast {
+        try { job kill $daemon_job }
+        error make { msg: "B23 cold-flake autolock direnv parity mismatch" }
     }
 
     let cases = [
@@ -307,6 +359,30 @@ fn main() {
             mantle_daemon: { program: $mantle_fast_bin, args: ["rust-cache", "cas-fetch", "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--object", $push_json.object, "--out", $fetched_daemon], env: $daemon_env, remove_before: [$fetched_daemon] },
             notes: "Fresh --out deleted before EVERY run: compares per-CLI QUIC handshake vs pooled persistent QUIC in fast-daemon"
         },
+        {
+            id: "B21", category: "Nix-Eval-Cache", workload: "True nixpkgs Nix-language eval (ripgrep.meta.description --json)",
+            runs: 7, warmup: 1, baseline_label: "nix 2.36.0 eval",
+            baseline: { program: $NIX, args: ["eval", "--no-eval-cache", "--json", $eval_target] },
+            mantle_cold: { program: $mantle_bin, args: ["compat", "nix", "eval", "--json", $eval_target] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["compat", "nix", "eval", "--json", $eval_target], env: $daemon_env },
+            notes: "Real Nix-language evaluation of nixpkgs vs Verus-verified content-addressed eval cache (local + fast-daemon LRU)"
+        },
+        {
+            id: "B22", category: "Pull-Through", workload: $"cache.nixos.org -> Aspen LAN QUIC pull-through [($pt_hit.peer)] which-2.25-man",
+            runs: 9, warmup: 1, baseline_label: "cache.nixos.org narinfo",
+            baseline: { program: (which curl | get 0.path), args: ["-fsS", $"https://cache.nixos.org/($pt_hash).narinfo"] },
+            mantle_cold: { program: $mantle_bin, args: ["rust-cache", "cas-pull-through", "--store-hash", $pt_hash, "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-store", "--out", $pt_cold], remove_before: [$pt_cold] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["rust-cache", "cas-pull-through", "--store-hash", $pt_hash, "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-store", "--out", $pt_daemon], env: $daemon_env, remove_before: [$pt_daemon] },
+            notes: "Signed cache.nixos.org artifact pulled once & published to Aspen LAN QUIC; subsequent fleet fetches verify BLAKE3 over pooled QUIC"
+        },
+        {
+            id: "B23", category: "Auto-Lock", workload: "Zero-manual-lock cold-flake direnv export (auto-locked flake.nix)",
+            runs: 11, warmup: 2, baseline_label: "nix 2.36.0 print-dev-env",
+            baseline: { program: $NIX, args: ["print-dev-env"], cwd: $cold_flake_dir },
+            mantle_cold: { program: $mantle_bin, args: ["direnv", "export", "--format", "sh"], cwd: $cold_flake_dir },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["direnv", "export", "--format", "sh"], cwd: $cold_flake_dir, env: $daemon_env },
+            notes: "Zero manual lock step: Verus-verified 768-bit fingerprint auto-locks cold flakes on first direnv export"
+        },
     ]
 
     let spec = {
@@ -325,9 +401,9 @@ fn main() {
     let spec_path = ($BENCH_ROOT | path join "spec.json")
     $spec | to json --indent 2 | save -f $spec_path
 
-    mut bench_args = ["--spec", $spec_path, "--out", $out_json]
-    if not ($check_baseline | is-empty) {
-        $bench_args = ($bench_args | append ["--check-baseline", $check_baseline, "--max-regression-pct", ($max_regression_pct | into string)])
+    mut bench_args = ["--spec", $spec_path, "--out", $out_json_abs]
+    if not ($check_baseline_abs | is-empty) {
+        $bench_args = ($bench_args | append ["--check-baseline", $check_baseline_abs, "--max-regression-pct", ($max_regression_pct | into string)])
     }
     let bench_res = (try { ^$mantle_bench_bin ...$bench_args; true } catch { false })
 
@@ -338,5 +414,5 @@ fn main() {
     if not $bench_res {
         error make { msg: "mantle-bench failed" }
     }
-    print $"Completed v3 benchmark -> ($out_json)"
+    print $"Completed v3 benchmark -> ($out_json_abs)"
 }
