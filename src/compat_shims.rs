@@ -6622,7 +6622,8 @@ pub fn scan_local_store_references(path: &Path) -> Result<Vec<String>, RunError>
 
     let mut refs = BTreeSet::new();
     let mut visited_files = 0usize;
-    scan_store_refs_recursive(path, &prefixes, &mut refs, &mut visited_files, 0)?;
+    let mut scratch = Vec::new();
+    scan_store_refs_recursive(path, &prefixes, &mut refs, &mut visited_files, 0, &mut scratch)?;
     Ok(refs.into_iter().collect())
 }
 
@@ -6665,6 +6666,7 @@ fn scan_store_refs_recursive(
     refs: &mut BTreeSet<String>,
     visited_files: &mut usize,
     depth: usize,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), RunError> {
     if depth > MAX_COMPAT_NAR_DEPTH {
         return Err(RunError::Internal("reference scan recursion depth exceeded".into()));
@@ -6690,18 +6692,49 @@ fn scan_store_refs_recursive(
         }
         let mut file = fs::File::open(path)
             .map_err(|err| RunError::Internal(format!("opening '{}': {err}", path.display())))?;
-        let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.read_to_end(&mut buf)
+        scratch.clear();
+        file.read_to_end(scratch)
             .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
-        extract_store_refs_from_bytes(&buf, prefixes, refs);
+        extract_store_refs_from_bytes(scratch, prefixes, refs);
         return Ok(());
     }
     if ft.is_dir() {
         for (_, child_path) in read_sorted_dir_entries(path)? {
-            scan_store_refs_recursive(&child_path, prefixes, refs, visited_files, depth + 1)?;
+            scan_store_refs_recursive(&child_path, prefixes, refs, visited_files, depth + 1, scratch)?;
         }
     }
     Ok(())
+}
+
+fn build_horspool_skip(needle: &[u8]) -> [usize; 256] {
+    let nlen = needle.len();
+    let mut skip = [nlen; 256];
+    if nlen <= 1 {
+        return skip;
+    }
+    for (i, &b) in needle[..nlen - 1].iter().enumerate() {
+        skip[usize::from(b)] = nlen - 1 - i;
+    }
+    skip
+}
+
+fn find_subslice_horspool(haystack: &[u8], needle: &[u8], skip: &[usize; 256]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 || haystack.len() < nlen {
+        return None;
+    }
+    let last = nlen - 1;
+    let last_ch = needle[last];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        let tail = haystack[i + last];
+        if tail == last_ch && haystack[i..i + last] == needle[..last] {
+            return Some(i);
+        }
+        i += skip[usize::from(tail)];
+    }
+    None
 }
 
 fn extract_store_refs_from_bytes(haystack: &[u8], prefixes: &[String], out: &mut BTreeSet<String>) {
@@ -6710,9 +6743,10 @@ fn extract_store_refs_from_bytes(haystack: &[u8], prefixes: &[String], out: &mut
         if haystack.len() < pbytes.len() + NIX_STORE_HASH_LEN + 2 {
             continue;
         }
+        let skip = build_horspool_skip(pbytes);
         let mut pos = 0usize;
         while pos + pbytes.len() + NIX_STORE_HASH_LEN + 2 <= haystack.len() {
-            let Some(rel) = find_subslice(&haystack[pos..], pbytes) else {
+            let Some(rel) = find_subslice_horspool(&haystack[pos..], pbytes, &skip) else {
                 break;
             };
             let start = pos + rel;
@@ -6735,13 +6769,6 @@ fn extract_store_refs_from_bytes(haystack: &[u8], prefixes: &[String], out: &mut
             pos = start + 1;
         }
     }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn looks_like_nix_store_entry_name(name: &str) -> bool {

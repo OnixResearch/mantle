@@ -34,6 +34,61 @@ use crunch_rust_cache_core::cas_http::CasObjectId;
 use crate::errors::RunError;
 
 const MAX_DIR_DEPTH: u32 = 64;
+const MAX_TOOLCHAIN_CACHE_ENTRIES: usize = 256;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CachedToolDigest {
+    size_bytes: u64,
+    mtime_nanos: u128,
+    digest_blake3: String,
+}
+
+fn stat_key(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), mtime))
+}
+
+fn blake3_tool_cached(path: &Path, cas_dir: &Path) -> Result<String, RunError> {
+    assert!(!path.as_os_str().is_empty(), "tool path must not be empty");
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = canonical.to_string_lossy().into_owned();
+    let cache_path = cas_dir.join("toolchain-digests.json");
+    let mut cache: BTreeMap<String, CachedToolDigest> =
+        fs::read(&cache_path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+
+    if let Some((size_bytes, mtime_nanos)) = stat_key(&canonical)
+        && let Some(hit) = cache.get(&key)
+        && hit.size_bytes == size_bytes
+        && hit.mtime_nanos == mtime_nanos
+        && hit.digest_blake3.len() == 64
+    {
+        return Ok(hit.digest_blake3.clone());
+    }
+
+    let digest = blake3_file_hex(&canonical)?;
+    if let Some((size_bytes, mtime_nanos)) = stat_key(&canonical) {
+        if cache.len() >= MAX_TOOLCHAIN_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, CachedToolDigest {
+            size_bytes,
+            mtime_nanos,
+            digest_blake3: digest.clone(),
+        });
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(encoded) = serde_json::to_vec(&cache) {
+            let tmp = cache_path.with_file_name(format!(".toolchain-digests.tmp.{}", std::process::id()));
+            if fs::write(&tmp, encoded).is_ok() {
+                let _ = fs::rename(&tmp, &cache_path);
+            }
+        }
+    }
+    assert_eq!(digest.len(), 64);
+    Ok(digest)
+}
 
 /// Request for `mantle rust-cache build-script-pe capture`.
 pub(crate) struct BuildScriptCaptureRequest<'a> {
@@ -102,15 +157,16 @@ fn find_program_in_path(program: &str) -> Option<PathBuf> {
     None
 }
 
-fn hash_optional_tool(program: &str) -> Option<String> {
+fn hash_optional_tool(program: &str, cas_dir: &Path) -> Option<String> {
     let resolved = find_program_in_path(program)?;
-    blake3_file_hex(&resolved).ok()
+    blake3_tool_cached(&resolved, cas_dir).ok()
 }
 
 struct PlatformSpec<'a> {
     crate_name: &'a str,
     crate_version: &'a str,
     manifest_dir: &'a Path,
+    cas_dir: &'a Path,
     target_triple: &'a str,
     host_triple: &'a str,
     profile: &'a str,
@@ -126,12 +182,12 @@ fn build_platform_identity(spec: &PlatformSpec<'_>) -> Result<BuildScriptPlatfor
         .map(PathBuf::from)
         .or_else(|| find_program_in_path("rustc"))
         .ok_or_else(|| RunError::Build(String::from("build-script-pe: rustc not found in PATH")))?;
-    let rustc_digest_blake3 = blake3_file_hex(&fs::canonicalize(&rustc_bin).unwrap_or(rustc_bin))?;
+    let rustc_digest_blake3 = blake3_tool_cached(&rustc_bin, spec.cas_dir)?;
     let cc_digest_blake3 = env::var_os("CC")
         .map(PathBuf::from)
-        .and_then(|p| blake3_file_hex(&fs::canonicalize(&p).unwrap_or(p)).ok())
-        .or_else(|| hash_optional_tool("cc"));
-    let pkg_config_digest_blake3 = hash_optional_tool("pkg-config");
+        .and_then(|p| blake3_tool_cached(&p, spec.cas_dir).ok())
+        .or_else(|| hash_optional_tool("cc", spec.cas_dir));
+    let pkg_config_digest_blake3 = hash_optional_tool("pkg-config", spec.cas_dir);
 
     let build_rs_path = spec.manifest_dir.join("build.rs");
     let cargo_toml_path = spec.manifest_dir.join("Cargo.toml");
@@ -504,6 +560,7 @@ fn replay_entry_to_out_dir(
         crate_name: &entry.platform.crate_name,
         crate_version: &entry.platform.crate_version,
         manifest_dir,
+        cas_dir,
         target_triple: &entry.platform.target_triple,
         host_triple: &entry.platform.host_triple,
         profile: &entry.platform.profile,
@@ -563,6 +620,7 @@ pub(crate) fn run_build_script_capture(request: BuildScriptCaptureRequest<'_>) -
         crate_name: request.crate_name,
         crate_version: request.crate_version,
         manifest_dir: request.manifest_dir,
+        cas_dir: request.cas_dir,
         target_triple: request.target_triple,
         host_triple: request.host_triple,
         profile: request.profile,
@@ -729,6 +787,7 @@ pub(crate) fn run_build_script_verify(request: BuildScriptVerifyRequest<'_>) -> 
         crate_name: request.crate_name,
         crate_version: request.crate_version,
         manifest_dir: request.manifest_dir,
+        cas_dir: request.cas_dir,
         target_triple: request.target_triple,
         host_triple: request.host_triple,
         profile: request.profile,

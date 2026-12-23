@@ -406,8 +406,26 @@ pub fn search_packages(
 
     let mut by_attr: BTreeMap<String, PackageSearchHit> = BTreeMap::new();
 
-    // 1. Scan local store directories by store-path basename.
+    // 1. Scan nix-index DB first (fast Horspool byte-jump scan on canonical index avoids scanning
+    //    ~50k `/nix/store` directory entries on every search).
+    let resolved_index = match index_path {
+        Some(path) => Some(path.to_path_buf()),
+        None => default_nix_index_path(current_nix_system()),
+    };
+    let mut had_index = false;
+    if let Some(ref path) = resolved_index
+        && path.is_file()
+    {
+        had_index = true;
+        scan_index_for_search(path, &query_lower, store_dirs, &mut by_attr)?;
+    }
+
+    // 2. Scan local store directories by store-path basename, skipping the giant `/nix/store`
+    //    `read_dir` when a populated local nix-index already produced hits.
     for dir in store_dirs {
+        if had_index && !by_attr.is_empty() && dir == Path::new("/nix/store") {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -443,19 +461,6 @@ pub fn search_packages(
                 );
             }
         }
-    }
-
-    // 2. Scan nix-index DB (fast line scan for canonical format, fallback for JSON/TSV).
-    let resolved_index = match index_path {
-        Some(path) => Some(path.to_path_buf()),
-        None => default_nix_index_path(current_nix_system()),
-    };
-    let mut had_index = false;
-    if let Some(ref path) = resolved_index
-        && path.is_file()
-    {
-        had_index = true;
-        scan_index_for_search(path, &query_lower, store_dirs, &mut by_attr)?;
     }
 
     // 3. Include matching built-in aliases when no index file is available.
@@ -533,6 +538,54 @@ pub fn render_search_results(hits: &[PackageSearchHit], query: &str, color: bool
     out
 }
 
+fn build_horspool_table_ascii_lower(needle_lower: &[u8]) -> [usize; 256] {
+    let nlen = needle_lower.len();
+    let mut skip = [nlen; 256];
+    if nlen <= 1 {
+        return skip;
+    }
+    for (i, &b) in needle_lower[..nlen - 1].iter().enumerate() {
+        let shift = nlen - 1 - i;
+        skip[usize::from(b)] = shift;
+        if b.is_ascii_lowercase() {
+            skip[usize::from(b.to_ascii_uppercase())] = shift;
+        }
+    }
+    skip
+}
+
+fn find_ascii_case_insensitive_horspool(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    skip: &[usize; 256],
+) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let last = nlen - 1;
+    let last_ch = needle_lower[last];
+    let mut i = 0usize;
+    let limit = haystack.len() - nlen;
+    while i <= limit {
+        let tail = haystack[i + last];
+        if tail.to_ascii_lowercase() == last_ch {
+            let mut j = last;
+            while j > 0 && haystack[i + j - 1].to_ascii_lowercase() == needle_lower[j - 1] {
+                j -= 1;
+            }
+            if j == 0 {
+                return Some(i);
+            }
+        }
+        i += skip[usize::from(tail)];
+    }
+    None
+}
+
 fn scan_index_for_search(
     path: &Path,
     query_lower: &str,
@@ -548,23 +601,37 @@ fn scan_index_for_search(
             MAX_INDEX_FILE_BYTES
         )));
     }
-    let raw = fs::read_to_string(path)
+    let raw_bytes = fs::read(path)
         .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
 
-    let mut lines = raw.lines();
-    let Some(first_line) = lines.next() else {
-        return Ok(());
-    };
     let schema_prefix = format!("{{\"schema\":\"{NIX_INDEX_SCHEMA}\"");
-    if first_line.starts_with(&schema_prefix) {
-        for line in lines {
-            if !line.starts_with("[\"") {
+    if raw_bytes.starts_with(schema_prefix.as_bytes()) {
+        let needle = query_lower.as_bytes();
+        let skip = build_horspool_table_ascii_lower(needle);
+        let first_nl = raw_bytes.iter().position(|&b| b == b'\n').unwrap_or(raw_bytes.len());
+        let mut pos = first_nl.saturating_add(1);
+        while pos < raw_bytes.len() {
+            let Some(rel) = find_ascii_case_insensitive_horspool(&raw_bytes[pos..], needle, &skip) else {
+                break;
+            };
+            let hit_idx = pos + rel;
+            let line_start = raw_bytes[..hit_idx]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |nl| nl + 1);
+            let line_end = raw_bytes[hit_idx..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(raw_bytes.len(), |nl| hit_idx + nl);
+            pos = line_end.saturating_add(1);
+            let line_bytes = &raw_bytes[line_start..line_end];
+            if !line_bytes.starts_with(b"[\"") {
                 continue;
             }
-            if !contains_ascii_case_insensitive(line.as_bytes(), query_lower.as_bytes()) {
+            let Ok(line) = std::str::from_utf8(line_bytes) else {
                 continue;
-            }
-            let trimmed = line.strip_suffix(',').unwrap_or(line);
+            };
+            let trimmed = line.strip_suffix(',').unwrap_or(line).trim_end();
             let Ok((binary, attr, store_path)) =
                 serde_json::from_str::<(String, String, Option<String>)>(trimmed)
             else {
@@ -574,6 +641,9 @@ fn scan_index_for_search(
         }
         return Ok(());
     }
+
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|err| RunError::Internal(format!("decoding '{}': {err}", path.display())))?;
 
     // Fallback: non-canonical JSON map or line-delimited `<bin>\t<attr>[\t<store_path>]`.
     if raw.trim_start().starts_with('{') {

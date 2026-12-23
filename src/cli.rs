@@ -7232,13 +7232,40 @@ fn run_ux_try_command(ctx: &RunContext, packages: &[String], command: &[String])
         PathBuf::from("/nix/store"),
         crate::nixpkgs_adhoc::default_user_store_dir(),
     ];
-    let resolved_attrs: Vec<String> = packages
+    let resolved: Vec<crate::ux_packages::ResolvedTryPackage> = packages
         .iter()
-        .map(|spec| {
-            let res = crate::ux_packages::resolve_try_spec(spec, index_path.as_deref(), &store_dirs);
-            res.attr
-        })
+        .map(|spec| crate::ux_packages::resolve_try_spec(spec, index_path.as_deref(), &store_dirs))
         .collect();
+    let resolved_store_paths: Vec<PathBuf> = resolved.iter().filter_map(|r| r.local_store_path.clone()).collect();
+    if resolved_store_paths.len() == resolved.len() && !resolved_store_paths.is_empty() && !command.is_empty() {
+        let mut path_entries: Vec<PathBuf> = Vec::with_capacity(resolved_store_paths.len() + 1);
+        for store_path in &resolved_store_paths {
+            let bin_dir = store_path.join("bin");
+            if bin_dir.is_dir() {
+                path_entries.push(bin_dir);
+            } else {
+                path_entries.push(store_path.clone());
+            }
+        }
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        let joined_path = std::env::join_paths(&path_entries)
+            .map_err(|err| RunError::Internal(format!("mantle try: joining PATH: {err}")))?;
+        let status = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .env("PATH", joined_path)
+            .status()
+            .map_err(|err| RunError::Build(format!("mantle try: exec '{}': {err}", command[0])))?;
+        return exit_if_nonzero(status.code().unwrap_or(1));
+    }
+
+    let (resolved_attrs, with_paths): (Vec<String>, Vec<PathBuf>) =
+        if resolved_store_paths.len() == resolved.len() && !resolved_store_paths.is_empty() {
+            (Vec::new(), resolved_store_paths)
+        } else {
+            (resolved.into_iter().map(|r| r.attr).collect(), Vec::new())
+        };
     let empty_paths: Vec<PathBuf> = Vec::new();
     let empty_strings: Vec<String> = Vec::new();
     let cmd_os: Vec<OsString> = command.iter().map(OsString::from).collect();
@@ -7251,7 +7278,7 @@ fn run_ux_try_command(ctx: &RunContext, packages: &[String], command: &[String])
         is_unsigned_trusted: false,
         command_argv: &cmd_os,
         run_script: None,
-        with_paths: &empty_paths,
+        with_paths: &with_paths,
         hook_execution: shell_cmd::HookExecutionMode::from(false),
         strict_hooks: shell_cmd::StrictHookMode::from(false),
         ignore_environment: false,
