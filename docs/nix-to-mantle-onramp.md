@@ -49,7 +49,7 @@ mantle migrate-flake --output mantle.ncl --dual-envrc --emit-flake-shim
 
 This generates:
 1. `mantle.ncl` — self-contained zero-Nix Nickel devShell manifest.
-2. `.envrc` (`# mantle-dual-envrc-v1`) — activates via `mantle direnv export bash` (<20 ms) when `mantle` is installed, and falls back to `use flake` on Nix-only machines.
+2. `.envrc` (`# mantle-dual-envrc-v1`) — activates via `mantle direnv export --format bash` (<20 ms) when `mantle` is installed, and falls back to `use flake` on Nix-only machines.
 3. `flake.mantle-compat.nix` (`# mantle-flake-compat-shim-v1`) — bidirectional bridge helper for existing `flake.nix` consumers.
 
 ---

@@ -457,7 +457,7 @@ pub(crate) fn write_dual_stack_envrc(repo_dir: &Path, force: bool) -> Result<Pat
         }
     }
     let content = format!(
-        "{MANTLE_DUAL_ENVRC_MARKER}\n# Teammate-safe Nix <-> Mantle devShell activation.\n# Uses Mantle (<20ms cached activation) when available; falls back to `use flake` on Nix-only hosts.\nif command -v mantle >/dev/null 2>&1; then\n  eval \"$(mantle direnv export bash)\"\nelse\n  use flake\nfi\n"
+        "{MANTLE_DUAL_ENVRC_MARKER}\n# Teammate-safe Nix <-> Mantle devShell activation.\n# Uses Mantle (<20ms cached activation) when available; falls back to `use flake` on Nix-only hosts.\nif command -v mantle >/dev/null 2>&1; then\n  eval \"$(mantle direnv export --format bash)\"\nelse\n  use flake\nfi\n"
     );
     write_file_atomic_text(&envrc_path, &content, "dual-envrc")?;
     assert!(envrc_path.is_file());
