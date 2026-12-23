@@ -22,6 +22,7 @@ pub mod error;
 pub mod fleet_peers;
 pub mod hyperstore_commit;
 pub mod mesh_health;
+pub mod quic_pool;
 pub mod quorum;
 pub mod repro_diff;
 pub mod rustc_argv;

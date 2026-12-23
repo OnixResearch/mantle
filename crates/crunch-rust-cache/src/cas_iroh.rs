@@ -25,6 +25,7 @@ use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -67,6 +68,16 @@ use crunch_rust_cache_core::cas_http::validate_iroh_cas_bind_addr;
 use crunch_rust_cache_core::cas_http::validate_payload_size;
 use crunch_rust_cache_core::cas_http::verify_object_digest;
 use crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest;
+use crunch_rust_cache_core::quic_pool::ALPN_TAG_IROH_CAS_V1;
+use crunch_rust_cache_core::quic_pool::MAX_POOLED_QUIC_CONNECTIONS;
+use crunch_rust_cache_core::quic_pool::PoolInsertOutcome;
+use crunch_rust_cache_core::quic_pool::PoolKey;
+use crunch_rust_cache_core::quic_pool::PoolLookupDecision;
+use crunch_rust_cache_core::quic_pool::QuicPoolIndex;
+use crunch_rust_cache_core::quic_pool::RpcAttemptState;
+use crunch_rust_cache_core::quic_pool::RpcNextAction;
+use crunch_rust_cache_core::quic_pool::RpcOutcomeClass;
+use crunch_rust_cache_core::quic_pool::decide_next_rpc_action;
 use ed25519_dalek::Signature;
 use ed25519_dalek::Signer;
 use ed25519_dalek::SigningKey;
@@ -463,36 +474,178 @@ impl Drop for CasIrohServerHandle {
     }
 }
 
+/// Live QUIC connection pool shell synchronized in strict 1:1 slot order with the
+/// Verus-verified [`QuicPoolIndex`] pure state machine.
+struct QuicConnectionPool {
+    index: Option<QuicPoolIndex>,
+    conns: Vec<quinn::Connection>,
+}
+
+impl QuicConnectionPool {
+    fn new(capacity: usize) -> Self {
+        Self {
+            index: Some(QuicPoolIndex::new(capacity)),
+            conns: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.conns.len()
+    }
+
+    fn take_live(&mut self, key: PoolKey) -> Option<(quinn::Connection, u64)> {
+        let index = self.index.take().expect("quic pool index must be present");
+        let (next_index, decision) = index.lookup_and_touch(key);
+        self.index = Some(next_index);
+        match decision {
+            PoolLookupDecision::DialFresh => None,
+            PoolLookupDecision::Reuse { slot_idx, conn_id } => {
+                debug_assert_eq!(self.conns.len(), self.index.as_ref().map_or(0, QuicPoolIndex::len));
+                let conn = self.conns[slot_idx].clone();
+                if conn.close_reason().is_some() {
+                    self.evict_matching(key, conn_id);
+                    None
+                } else {
+                    Some((conn, conn_id))
+                }
+            }
+        }
+    }
+
+    fn insert_or_replace(&mut self, key: PoolKey, conn: quinn::Connection) -> u64 {
+        let conn_id = u64::try_from(conn.stable_id()).unwrap_or(u64::MAX);
+        let index = self.index.take().expect("quic pool index must be present");
+        let (next_index, outcome) = index.insert_or_replace(key, conn_id);
+        self.index = Some(next_index);
+        match outcome {
+            PoolInsertOutcome::DuplicateConnIdRejected => {}
+            PoolInsertOutcome::Inserted { slot_idx } => {
+                debug_assert_eq!(slot_idx, self.conns.len());
+                self.conns.push(conn);
+            }
+            PoolInsertOutcome::Replaced { slot_idx, .. }
+            | PoolInsertOutcome::EvictedLruAndInserted { slot_idx, .. } => {
+                let evicted = std::mem::replace(&mut self.conns[slot_idx], conn);
+                evicted.close(0u32.into(), b"pool-evicted");
+            }
+        }
+        debug_assert_eq!(self.conns.len(), self.index.as_ref().map_or(0, QuicPoolIndex::len));
+        conn_id
+    }
+
+    fn evict_matching(&mut self, key: PoolKey, conn_id: u64) {
+        let index = self.index.take().expect("quic pool index must be present");
+        let (next_index, removed_idx) = index.evict_matching(key, conn_id);
+        self.index = Some(next_index);
+        if let Some(idx) = removed_idx {
+            let evicted = self.conns.remove(idx);
+            evicted.close(0u32.into(), b"pool-evict-matching");
+        }
+        debug_assert_eq!(self.conns.len(), self.index.as_ref().map_or(0, QuicPoolIndex::len));
+    }
+
+    fn evict_endpoint_mismatch(&mut self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES], new_addr: SocketAddrV4) {
+        let (hi, lo) = split_endpoint_id_u128(endpoint_id);
+        let ipv4_bits = u32::from(*new_addr.ip());
+        let port = new_addr.port();
+        let index = self.index.take().expect("quic pool index must be present");
+        let (next_index, removed_indices) = index.evict_endpoint_mismatch(hi, lo, ipv4_bits, port);
+        self.index = Some(next_index);
+        for idx in removed_indices {
+            let evicted = self.conns.remove(idx);
+            evicted.close(0u32.into(), b"peer-addr-changed");
+        }
+        debug_assert_eq!(self.conns.len(), self.index.as_ref().map_or(0, QuicPoolIndex::len));
+    }
+
+    fn close_all(&mut self) {
+        for conn in self.conns.drain(..) {
+            conn.close(0u32.into(), b"client-drop");
+        }
+        if let Some(index) = self.index.take() {
+            self.index = Some(index.clear());
+        }
+        debug_assert_eq!(self.conns.len(), 0);
+    }
+}
+
+fn split_endpoint_id_u128(endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> (u128, u128) {
+    let mut hi_bytes = [0_u8; 16];
+    let mut lo_bytes = [0_u8; 16];
+    hi_bytes.copy_from_slice(&endpoint_id[..16]);
+    lo_bytes.copy_from_slice(&endpoint_id[16..]);
+    (u128::from_be_bytes(hi_bytes), u128::from_be_bytes(lo_bytes))
+}
+
+fn build_pool_key(endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES], peer_addr: SocketAddrV4, alpn_tag: u8) -> PoolKey {
+    let (hi, lo) = split_endpoint_id_u128(endpoint_id);
+    PoolKey::new(hi, lo, u32::from(*peer_addr.ip()), peer_addr.port(), alpn_tag)
+}
+
 /// Real QUIC/TLS 1.3 CAS client authenticating peers by 32-byte Ed25519 endpoint ID
-/// over ALPN `/onix/mantle-cas/1`.
+/// over ALPN `/onix/mantle-cas/1`, pooling live handshaked connections via the
+/// Verus-verified [`QuicPoolIndex`] state machine.
 pub struct CasIrohClient {
     timeout: Duration,
     peers: RwLock<BTreeMap<[u8; IROH_ENDPOINT_ID_BYTES], SocketAddrV4>>,
+    pool: Mutex<QuicConnectionPool>,
+    endpoint: Endpoint,
+    handshakes_total: AtomicU64,
+    pool_hits_total: AtomicU64,
     runtime: tokio::runtime::Runtime,
 }
 
 impl fmt::Debug for CasIrohClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let peer_count = self.peers.read().map(|map| map.len()).unwrap_or(0);
+        let pooled_count = self.pool.lock().map(|pool| pool.len()).unwrap_or(0);
         f.debug_struct("CasIrohClient")
             .field("timeout", &self.timeout)
             .field("peer_count", &peer_count)
+            .field("pooled_count", &pooled_count)
+            .field("handshakes_total", &self.handshake_count())
+            .field("pool_hits_total", &self.pool_hit_count())
             .finish()
     }
 }
 
+impl Drop for CasIrohClient {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.close_all();
+        }
+        self.endpoint.close(0u32.into(), b"client-drop");
+    }
+}
+
 impl CasIrohClient {
-    /// Create a new QUIC CAS client with the given connect and I/O timeout.
+    /// Create a new QUIC CAS client with a persistent UDP endpoint and a 1-worker
+    /// background Tokio reactor keeping pooled connections alive across requests.
     pub fn new(timeout: Duration) -> Result<Self, CasServerError> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|source| {
-            CasServerError::Io {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("mantle-iroh-client")
+            .enable_all()
+            .build()
+            .map_err(|source| CasServerError::Io {
                 context: "create-iroh-client-runtime".to_string(),
                 source,
-            }
-        })?;
+            })?;
+        let endpoint = {
+            let _guard = runtime.enter();
+            let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+            Endpoint::client(bind_addr).map_err(|source| CasServerError::Io {
+                context: "bind-iroh-client-udp".to_string(),
+                source,
+            })?
+        };
         Ok(Self {
             timeout,
             peers: RwLock::new(BTreeMap::new()),
+            pool: Mutex::new(QuicConnectionPool::new(MAX_POOLED_QUIC_CONNECTIONS)),
+            endpoint,
+            handshakes_total: AtomicU64::new(0),
+            pool_hits_total: AtomicU64::new(0),
             runtime,
         })
     }
@@ -502,19 +655,36 @@ impl CasIrohClient {
         Self::new(DEFAULT_IROH_TIMEOUT)
     }
 
+    /// Return the total number of TLS 1.3 / Ed25519 QUIC handshakes dialed by this client.
+    #[must_use]
+    pub fn handshake_count(&self) -> u64 {
+        self.handshakes_total.load(Ordering::Relaxed)
+    }
+
+    /// Return the total number of warm pooled connection reuses (0-handshake hits).
+    #[must_use]
+    pub fn pool_hit_count(&self) -> u64 {
+        self.pool_hits_total.load(Ordering::Relaxed)
+    }
+
     /// Register a peer's 32-byte Ed25519 endpoint ID and private LAN / Tailscale / loopback
-    /// UDP socket address.
+    /// UDP socket address. Evicts any stale pooled connection pinned to a prior address.
     pub fn register_peer(
         &self,
         endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
         addr: SocketAddr,
     ) -> Result<(), CasServerError> {
         let validated = validate_iroh_cas_bind_addr(addr)?;
-        let mut guard = self.peers.write().map_err(|_| CasServerError::Io {
-            context: "iroh-peer-map-lock-poisoned".to_string(),
-            source: std::io::Error::other("peer map lock poisoned"),
-        })?;
-        guard.insert(endpoint_id, validated);
+        {
+            let mut guard = self.peers.write().map_err(|_| CasServerError::Io {
+                context: "iroh-peer-map-lock-poisoned".to_string(),
+                source: std::io::Error::other("peer map lock poisoned"),
+            })?;
+            guard.insert(endpoint_id, validated);
+        }
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.evict_endpoint_mismatch(&endpoint_id, validated);
+        }
         Ok(())
     }
 
@@ -628,45 +798,66 @@ impl CasIrohClient {
     {
         let expected_root = parse_object_id_hash(object_id).map_err(map_bao_error)?;
         let peer_addr = self.resolve_peer(endpoint_id)?;
-        let client_config = build_quinn_client_config(*endpoint_id, IROH_CAS_ALPN)?;
+        let pool_key = build_pool_key(endpoint_id, peer_addr, ALPN_TAG_IROH_CAS_V1);
         let timeout = self.timeout;
         let request_line = format_bao_request_line(object_id, chunk_range);
 
-        self.runtime.block_on(async move {
-            tokio::time::timeout(timeout, async move {
-                let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-                let mut endpoint = Endpoint::client(bind_addr).map_err(|source| CasServerError::Io {
-                    context: "bind-iroh-client-udp".to_string(),
-                    source,
-                })?;
-                endpoint.set_default_client_config(client_config);
+        self.runtime.block_on(async {
+            tokio::time::timeout(timeout, async {
+                let (mut conn, mut conn_id, mut state) =
+                    self.acquire_pooled_connection(endpoint_id, peer_addr, IROH_CAS_ALPN, pool_key).await?;
 
-                let connecting =
-                    endpoint.connect(SocketAddr::V4(peer_addr), IROH_SNI_HOST).map_err(|err| CasServerError::Io {
-                        context: format!("iroh-quic-connect-init:{peer_addr}"),
-                        source: std::io::Error::other(err.to_string()),
-                    })?;
-                let connection = connecting.await.map_err(|err| CasServerError::Io {
-                    context: format!("iroh-quic-handshake:{peer_addr}"),
-                    source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string()),
-                })?;
+                loop {
+                    let mut emitted_any_chunk = false;
+                    let attempt_result: Result<Option<u64>, CasServerError> = async {
+                        let (mut send, mut recv) = conn.open_bi().await.map_err(|err| CasServerError::Io {
+                            context: format!("iroh-quic-open-bi:{peer_addr}"),
+                            source: std::io::Error::other(err.to_string()),
+                        })?;
 
-                let (mut send, mut recv) = connection.open_bi().await.map_err(|err| CasServerError::Io {
-                    context: format!("iroh-quic-open-bi:{peer_addr}"),
-                    source: std::io::Error::other(err.to_string()),
-                })?;
+                        write_framed_request(&mut send, request_line.as_bytes(), &[]).await?;
+                        let res = read_bao_verified_response(&mut recv, expected_root, chunk_range, &mut |chunk| {
+                            emitted_any_chunk = true;
+                            on_chunk(chunk)
+                        })
+                        .await;
+                        if res.is_err() {
+                            let _ = recv.stop(1u32.into());
+                        }
+                        res
+                    }
+                    .await;
 
-                write_framed_request(&mut send, request_line.as_bytes(), &[]).await?;
-                let result = read_bao_verified_response(&mut recv, expected_root, chunk_range, &mut on_chunk).await;
+                    let outcome_class = match &attempt_result {
+                        Ok(Some(_)) => RpcOutcomeClass::Success,
+                        Ok(None) => RpcOutcomeClass::NotFound,
+                        Err(CasServerError::Protocol(_)) => RpcOutcomeClass::ProtocolOrIntegrityFailure,
+                        Err(CasServerError::RemoteStatus { .. }) => RpcOutcomeClass::ServerApplicationError,
+                        Err(CasServerError::Io { .. }) if emitted_any_chunk => {
+                            RpcOutcomeClass::ProtocolOrIntegrityFailure
+                        }
+                        Err(CasServerError::Io { .. }) => RpcOutcomeClass::TransportFailure,
+                    };
 
-                if result.is_err() {
-                    let _ = recv.stop(1u32.into());
-                    connection.close(1u32.into(), b"bao-verify-failed");
-                } else {
-                    connection.close(0u32.into(), b"done");
+                    match decide_next_rpc_action(state, outcome_class) {
+                        RpcNextAction::Finish => return attempt_result,
+                        RpcNextAction::FailClosed => return attempt_result,
+                        RpcNextAction::FailClosedAndEvict => {
+                            conn.close(1u32.into(), b"bao-verify-failed");
+                            self.evict_pooled_connection(pool_key, conn_id);
+                            return attempt_result;
+                        }
+                        RpcNextAction::EvictAndDialRetry => {
+                            conn.close(0u32.into(), b"stale-evict");
+                            self.evict_pooled_connection(pool_key, conn_id);
+                            let (fresh_conn, fresh_id) =
+                                self.dial_and_pool_connection(endpoint_id, peer_addr, IROH_CAS_ALPN, pool_key).await?;
+                            conn = fresh_conn;
+                            conn_id = fresh_id;
+                            state = RpcAttemptState::after_stale_retry_dial();
+                        }
+                    }
                 }
-                endpoint.wait_idle().await;
-                result
             })
             .await
             .map_err(|_| CasServerError::Io {
@@ -687,6 +878,64 @@ impl CasIrohClient {
         })
     }
 
+    fn evict_pooled_connection(&self, key: PoolKey, conn_id: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.evict_matching(key, conn_id);
+        }
+    }
+
+    async fn dial_and_pool_connection(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        peer_addr: SocketAddrV4,
+        alpn: &str,
+        key: PoolKey,
+    ) -> Result<(quinn::Connection, u64), CasServerError> {
+        let client_config = build_quinn_client_config(*endpoint_id, alpn)?;
+        let connecting =
+            self.endpoint.connect_with(client_config, SocketAddr::V4(peer_addr), IROH_SNI_HOST).map_err(|err| {
+                CasServerError::Io {
+                    context: format!("iroh-quic-connect-init:{peer_addr}"),
+                    source: std::io::Error::other(err.to_string()),
+                }
+            })?;
+        let connection = connecting.await.map_err(|err| CasServerError::Io {
+            context: format!("iroh-quic-handshake:{peer_addr}"),
+            source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string()),
+        })?;
+        self.handshakes_total.fetch_add(1, Ordering::Relaxed);
+        let conn_id = {
+            let mut pool = self.pool.lock().map_err(|_| CasServerError::Io {
+                context: "iroh-pool-lock-poisoned".to_string(),
+                source: std::io::Error::other("quic pool lock poisoned"),
+            })?;
+            pool.insert_or_replace(key, connection.clone())
+        };
+        Ok((connection, conn_id))
+    }
+
+    async fn acquire_pooled_connection(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        peer_addr: SocketAddrV4,
+        alpn: &str,
+        key: PoolKey,
+    ) -> Result<(quinn::Connection, u64, RpcAttemptState), CasServerError> {
+        let cached = {
+            let mut pool = self.pool.lock().map_err(|_| CasServerError::Io {
+                context: "iroh-pool-lock-poisoned".to_string(),
+                source: std::io::Error::other("quic pool lock poisoned"),
+            })?;
+            pool.take_live(key)
+        };
+        if let Some((conn, conn_id)) = cached {
+            self.pool_hits_total.fetch_add(1, Ordering::Relaxed);
+            return Ok((conn, conn_id, RpcAttemptState::start_pool_hit()));
+        }
+        let (conn, conn_id) = self.dial_and_pool_connection(endpoint_id, peer_addr, alpn, key).await?;
+        Ok((conn, conn_id, RpcAttemptState::start_cold_dial()))
+    }
+
     fn send_quic_request(
         &self,
         endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
@@ -701,41 +950,53 @@ impl CasIrohClient {
             ))));
         }
         let peer_addr = self.resolve_peer(endpoint_id)?;
-        let client_config = build_quinn_client_config(*endpoint_id, alpn)?;
+        let pool_key = build_pool_key(endpoint_id, peer_addr, ALPN_TAG_IROH_CAS_V1);
         let timeout = self.timeout;
         let request_line = format!("{method} {path} HTTP/1.1\r\n");
-        let payload = body.to_vec();
 
-        self.runtime.block_on(async move {
-            tokio::time::timeout(timeout, async move {
-                let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-                let mut endpoint = Endpoint::client(bind_addr).map_err(|source| CasServerError::Io {
-                    context: "bind-iroh-client-udp".to_string(),
-                    source,
-                })?;
-                endpoint.set_default_client_config(client_config);
+        self.runtime.block_on(async {
+            tokio::time::timeout(timeout, async {
+                let (mut conn, mut conn_id, mut state) =
+                    self.acquire_pooled_connection(endpoint_id, peer_addr, alpn, pool_key).await?;
 
-                let connecting =
-                    endpoint.connect(SocketAddr::V4(peer_addr), IROH_SNI_HOST).map_err(|err| CasServerError::Io {
-                        context: format!("iroh-quic-connect-init:{peer_addr}"),
-                        source: std::io::Error::other(err.to_string()),
-                    })?;
-                let connection = connecting.await.map_err(|err| CasServerError::Io {
-                    context: format!("iroh-quic-handshake:{peer_addr}"),
-                    source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string()),
-                })?;
+                loop {
+                    let attempt_result: Result<(u16, Vec<u8>), CasServerError> = async {
+                        let (mut send, mut recv) = conn.open_bi().await.map_err(|err| CasServerError::Io {
+                            context: format!("iroh-quic-open-bi:{peer_addr}"),
+                            source: std::io::Error::other(err.to_string()),
+                        })?;
+                        write_framed_request(&mut send, request_line.as_bytes(), body).await?;
+                        read_framed_response(&mut recv).await
+                    }
+                    .await;
 
-                let (mut send, mut recv) = connection.open_bi().await.map_err(|err| CasServerError::Io {
-                    context: format!("iroh-quic-open-bi:{peer_addr}"),
-                    source: std::io::Error::other(err.to_string()),
-                })?;
+                    let outcome_class = match &attempt_result {
+                        Ok((status, _)) if (200..300).contains(status) => RpcOutcomeClass::Success,
+                        Ok((404, _)) => RpcOutcomeClass::NotFound,
+                        Ok(_) => RpcOutcomeClass::ServerApplicationError,
+                        Err(CasServerError::Protocol(_)) => RpcOutcomeClass::ProtocolOrIntegrityFailure,
+                        Err(CasServerError::RemoteStatus { .. }) => RpcOutcomeClass::ServerApplicationError,
+                        Err(CasServerError::Io { .. }) => RpcOutcomeClass::TransportFailure,
+                    };
 
-                write_framed_request(&mut send, request_line.as_bytes(), &payload).await?;
-                let response = read_framed_response(&mut recv).await?;
-
-                connection.close(0u32.into(), b"done");
-                endpoint.wait_idle().await;
-                Ok(response)
+                    match decide_next_rpc_action(state, outcome_class) {
+                        RpcNextAction::Finish | RpcNextAction::FailClosed => return attempt_result,
+                        RpcNextAction::FailClosedAndEvict => {
+                            conn.close(1u32.into(), b"rpc-fail-closed");
+                            self.evict_pooled_connection(pool_key, conn_id);
+                            return attempt_result;
+                        }
+                        RpcNextAction::EvictAndDialRetry => {
+                            conn.close(0u32.into(), b"stale-evict");
+                            self.evict_pooled_connection(pool_key, conn_id);
+                            let (fresh_conn, fresh_id) =
+                                self.dial_and_pool_connection(endpoint_id, peer_addr, alpn, pool_key).await?;
+                            conn = fresh_conn;
+                            conn_id = fresh_id;
+                            state = RpcAttemptState::after_stale_retry_dial();
+                        }
+                    }
+                }
             })
             .await
             .map_err(|_| CasServerError::Io {
@@ -2109,7 +2370,14 @@ fn build_quinn_client_config(
         context: "iroh-quic-client-crypto".to_string(),
         source: std::io::Error::other(err.to_string()),
     })?;
-    Ok(quinn::ClientConfig::new(Arc::new(quic_crypto)))
+    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
+        transport.max_idle_timeout(Some(idle_timeout));
+    }
+    client_config.transport_config(Arc::new(transport));
+    Ok(client_config)
 }
 
 #[derive(Debug)]
