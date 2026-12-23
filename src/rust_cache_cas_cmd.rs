@@ -469,9 +469,14 @@ fn put_bytes_to_endpoint(
     }
 }
 
-/// Health-ranked multi-peer CAS session that probes peers once, caches the Iroh QUIC
-/// client across requests, and fails over cleanly across live endpoints.
+/// Health-ranked multi-peer CAS session that probes peers once (with a short-lived local
+/// peer-health cache and self-healing failover), caches the Iroh QUIC client across
+/// requests, and fails over cleanly across live endpoints.
 pub(crate) struct RankedCasSession {
+    peers_path: PathBuf,
+    host: String,
+    capability: Option<String>,
+    used_cached_health: bool,
     iroh_client: Option<std::sync::Arc<CasIrohClient>>,
     http_client: CasHttpClient,
     candidates: Vec<(String, CasPeerEndpoint)>,
@@ -479,14 +484,20 @@ pub(crate) struct RankedCasSession {
 
 impl RankedCasSession {
     pub(crate) fn open(peers: &Path, host: &str, capability: Option<&str>) -> Result<Self, RunError> {
+        Self::open_with_cache(peers, host, capability, true)
+    }
+
+    fn open_with_cache(
+        peers: &Path,
+        host: &str,
+        capability: Option<&str>,
+        allow_cache: bool,
+    ) -> Result<Self, RunError> {
         assert!(!host.is_empty(), "host must not be empty");
         let manifest = load_fleet_cas_peers(peers).map_err(|error| RunError::Build(error.to_string()))?;
         let mode = transport_mode_for_manifest(&manifest);
-        let probe = crate::aspen_mesh_cmd::probe_fleet_peers_parallel(
-            &manifest,
-            host,
-            crate::aspen_mesh_cmd::DEFAULT_PROBE_TIMEOUT_MS,
-        );
+        let (probe, used_cached_health) =
+            crate::aspen_mesh_cmd::probe_fleet_peers_for_session(&manifest, host, allow_cache);
         let ranked = rank_peers_with_health(&manifest, host, capability, &probe.samples, probe.observed_epoch_ms);
         let mut candidates = Vec::with_capacity(ranked.len());
         for peer in ranked {
@@ -502,10 +513,21 @@ impl RankedCasSession {
         let http_client = CasHttpClient::default().with_transport_mode(mode);
         assert!(candidates.len() <= manifest.peers.len());
         Ok(Self {
+            peers_path: peers.to_path_buf(),
+            host: host.to_string(),
+            capability: capability.map(str::to_string),
+            used_cached_health,
             iroh_client,
             http_client,
             candidates,
         })
+    }
+
+    fn reopen_fresh(&self) -> Result<Self, RunError> {
+        if let Ok(manifest) = load_fleet_cas_peers(&self.peers_path) {
+            crate::aspen_mesh_cmd::invalidate_cached_mesh_health(&manifest, &self.host);
+        }
+        Self::open_with_cache(&self.peers_path, &self.host, self.capability.as_deref(), false)
     }
 
     pub(crate) fn push_object(&self, object_id: &CasObjectId, bytes: &[u8]) -> Result<String, RunError> {
@@ -534,27 +556,41 @@ impl RankedCasSession {
                 Err(error) => last_error = Some(error),
             }
         }
+        if self.used_cached_health {
+            let refreshed = self.reopen_fresh()?;
+            return refreshed.push_object(object_id, bytes);
+        }
         Err(last_error.unwrap_or_else(|| RunError::Build("cas-push: no eligible remote peer in manifest".to_string())))
     }
 
     pub(crate) fn fetch_object(&self, object_id: &CasObjectId) -> Result<(String, Vec<u8>), RunError> {
         assert_eq!(object_id.as_str().len(), 64, "object_id must be 64-char hex");
+        let mut any_transport_error = false;
         for (peer_host, endpoint) in &self.candidates {
-            let fetched = match endpoint {
-                CasPeerEndpoint::Iroh { endpoint_id, alpn } => self
-                    .iroh_client
-                    .as_ref()
-                    .and_then(|client| client.get_object(endpoint_id, alpn, object_id).ok())
-                    .flatten(),
-                CasPeerEndpoint::HttpTailnet { url } => parse_peer_http_endpoint(url)
-                    .ok()
-                    .and_then(|(addr, _)| self.http_client.get_object(SocketAddr::V4(addr), object_id).ok())
-                    .flatten(),
+            let outcome: Result<Option<Vec<u8>>, ()> = match endpoint {
+                CasPeerEndpoint::Iroh { endpoint_id, alpn } => match self.iroh_client.as_ref() {
+                    Some(client) => client.get_object(endpoint_id, alpn, object_id).map_err(|_| ()),
+                    None => Err(()),
+                },
+                CasPeerEndpoint::HttpTailnet { url } => match parse_peer_http_endpoint(url) {
+                    Ok((addr, _)) => self.http_client.get_object(SocketAddr::V4(addr), object_id).map_err(|_| ()),
+                    Err(_) => Err(()),
+                },
             };
-            if let Some(bytes) = fetched {
-                assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES);
-                return Ok((peer_host.clone(), bytes));
+            match outcome {
+                Ok(Some(bytes)) => {
+                    assert!(bytes.len() <= MAX_CAS_OBJECT_BYTES);
+                    return Ok((peer_host.clone(), bytes));
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    any_transport_error = true;
+                }
             }
+        }
+        if self.used_cached_health && (any_transport_error || self.candidates.is_empty()) {
+            let refreshed = self.reopen_fresh()?;
+            return refreshed.fetch_object(object_id);
         }
         Err(RunError::Build(format!("cas-http-not-found:{object_id}")))
     }
@@ -1928,5 +1964,134 @@ mod tests {
         .expect("identical local file must verify via Identical fast-path without peer network I/O");
         assert_eq!(identical_summary.status, "fetched");
         assert_eq!(identical_summary.bytes, HALF_MIB);
+    }
+
+    #[test]
+    fn ranked_cas_session_uses_health_cache_and_self_heals_when_cached_peer_drops() {
+        use crunch_rust_cache::fleet_peers::FLEET_CAS_TRANSPORT_IROH_ONLY;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_a = temp.path().join("store-a");
+        let store_b = temp.path().join("store-b");
+        let key_a_path = temp.path().join("host-a.key");
+        let key_b_path = temp.path().join("host-b.key");
+        let key_c_path = temp.path().join("host-client.key");
+        let key_dead_path = temp.path().join("host-dead.key");
+
+        let payload_1 = b"mantle-cached-health-iroh-quic-payload-1";
+        let payload_2 = b"mantle-cached-health-failover-payload-2";
+        let obj_1 = CasObjectId::from_bytes(payload_1);
+        let obj_2 = CasObjectId::from_bytes(payload_2);
+
+        CasDirectoryStore::open(store_a.clone()).expect("store a").put(&obj_1, payload_1).expect("put a");
+        CasDirectoryStore::open(store_b.clone()).expect("store b").put(&obj_2, payload_2).expect("put b");
+
+        let mut ready_a = Vec::new();
+        let server_a = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &store_a,
+                iroh_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                iroh_secret_key: Some(&key_a_path),
+                peers: None,
+                host: None,
+            },
+            &mut ready_a,
+        )
+        .expect("start server a");
+        let mut ready_b = Vec::new();
+        let server_b = start_cas_server_with_options(
+            CasServeInput {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                store: &store_b,
+                iroh_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                iroh_secret_key: Some(&key_b_path),
+                peers: None,
+                host: None,
+            },
+            &mut ready_b,
+        )
+        .expect("start server b");
+
+        let iroh_a = server_a.iroh.as_ref().expect("iroh a");
+        let iroh_b = server_b.iroh.as_ref().expect("iroh b");
+        let key_c = load_or_generate_iroh_signing_key(Some(&key_c_path)).expect("key c");
+        let key_dead = load_or_generate_iroh_signing_key(Some(&key_dead_path)).expect("key dead");
+
+        // Reserve an unused loopback port for the offline peer.
+        let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind dead udp");
+        let dead_port = dead_sock.local_addr().expect("dead addr").port();
+        drop(dead_sock);
+
+        let manifest = FleetCasPeerManifest {
+            schema: FLEET_CAS_PEERS_SCHEMA.to_string(),
+            store_prefix: FLEET_CAS_STORE_PREFIX.to_string(),
+            transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+            peers: vec![
+                FleetCasPeer {
+                    host: "host-a".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: iroh_a.iroh_uri(),
+                    role: "builder".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(iroh_a.local_addr().port()),
+                },
+                FleetCasPeer {
+                    host: "host-b".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: iroh_b.iroh_uri(),
+                    role: "builder".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(iroh_b.local_addr().port()),
+                },
+                FleetCasPeer {
+                    host: "host-dead".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: crunch_rust_cache::cas_iroh::format_iroh_uri(&key_dead.verifying_key().to_bytes()),
+                    role: "builder".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(dead_port),
+                },
+                FleetCasPeer {
+                    host: "host-client".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    cache_endpoint: crunch_rust_cache::cas_iroh::format_iroh_uri(&key_c.verifying_key().to_bytes()),
+                    role: "workstation".to_string(),
+                    capabilities: vec!["rust-cache".to_string()],
+                    transport: FLEET_CAS_TRANSPORT_IROH_ONLY.to_string(),
+                    iroh_port: Some(7789),
+                },
+            ],
+        };
+        let peers_path = temp.path().join("peers-cache-test.json");
+        fs::write(&peers_path, serde_json::to_vec(&manifest).expect("json")).expect("write peers");
+
+        // 1. Cold open probes with grace window (does not wait full 1200ms on host-dead) and populates
+        //    cache.
+        let session_cold = RankedCasSession::open(&peers_path, "host-client", Some("rust-cache")).expect("cold open");
+        assert!(!session_cold.used_cached_health, "first open for fresh manifest must probe live");
+        let (peer1, bytes1) = session_cold.fetch_object(&obj_1).expect("fetch obj_1");
+        assert_eq!(peer1, "host-a");
+        assert_eq!(bytes1, payload_1);
+
+        // 2. Warm open reuses the local health cache without re-probing.
+        let session_warm = RankedCasSession::open(&peers_path, "host-client", Some("rust-cache")).expect("warm open");
+        assert!(session_warm.used_cached_health, "second open must hit peer-health cache");
+
+        // 3. Drop host-a; warm session must fail over cleanly to host-b for obj_2 and push!
+        server_a.shutdown();
+        let (peer2, bytes2) = session_warm.fetch_object(&obj_2).expect("failover fetch obj_2 from host-b");
+        assert_eq!(peer2, "host-b");
+        assert_eq!(bytes2, payload_2);
+
+        let pushed_payload = b"mantle-failover-push-after-host-a-dropped";
+        let pushed_id = CasObjectId::from_bytes(pushed_payload);
+        let pushed_peer = session_warm.push_object(&pushed_id, pushed_payload).expect("failover push to host-b");
+        assert_eq!(pushed_peer, "host-b");
+
+        server_b.shutdown();
     }
 }

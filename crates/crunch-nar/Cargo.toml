@@ -8,6 +8,7 @@ license.workspace = true
 blake3 = "=1.8.5"
 data-encoding = "2.6"
 digest = "=0.10.7"
+libc = "0.2"
 md-5 = "0.10.6"
 nix-archive = "=0.1.0"
 nix-compat = { path = "../../vendor/nix-compat", features = ["serde"] }

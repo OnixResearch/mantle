@@ -2239,6 +2239,7 @@ dependencies = [
  "blake3",
  "data-encoding",
  "digest 0.10.7",
+ "libc",
  "md-5 0.10.6",
  "nix-archive 0.1.0",
  "nix-compat",

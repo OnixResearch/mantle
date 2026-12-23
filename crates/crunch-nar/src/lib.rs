@@ -4,9 +4,12 @@
 #[cfg(not(unix))]
 compile_error!("crunch-nar requires Unix byte-safe filesystem APIs");
 
+mod fast_hash;
+
 use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::io;
+#[cfg(test)]
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -44,6 +47,7 @@ impl CaseHackPolicy {
         }
     }
 
+    #[cfg(test)]
     const fn upstream(self) -> nar::CaseHack {
         match self {
             Self::Disabled => nar::CaseHack::Disabled,
@@ -224,7 +228,7 @@ impl RootIdentity {
     }
 }
 
-enum DigestState {
+pub(crate) enum DigestState {
     Md5(md5::Md5),
     Sha1(sha1::Sha1),
     Sha256(sha2::Sha256),
@@ -233,7 +237,7 @@ enum DigestState {
 }
 
 impl DigestState {
-    fn new(algorithm: HashAlgo) -> Self {
+    pub(crate) fn new(algorithm: HashAlgo) -> Self {
         match algorithm {
             HashAlgo::Md5 => Self::Md5(md5::Md5::new()),
             HashAlgo::Sha1 => Self::Sha1(sha1::Sha1::new()),
@@ -243,7 +247,7 @@ impl DigestState {
         }
     }
 
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Md5(hasher) => hasher.update(bytes),
             Self::Sha1(hasher) => hasher.update(bytes),
@@ -255,7 +259,7 @@ impl DigestState {
         }
     }
 
-    fn finish(self) -> NixHash {
+    pub(crate) fn finish(self) -> NixHash {
         match self {
             Self::Md5(hasher) => NixHash::Md5(hasher.finalize().into()),
             Self::Sha1(hasher) => NixHash::Sha1(hasher.finalize().into()),
@@ -263,53 +267,6 @@ impl DigestState {
             Self::Sha512(hasher) => NixHash::Sha512(Box::new(hasher.finalize().into())),
             Self::Blake3(hasher) => NixHash::Blake3(*blake3::Hasher::finalize(hasher.as_ref()).as_bytes()),
         }
-    }
-}
-
-struct BoundedDigestWriter {
-    state: DigestState,
-    bytes_written: u64,
-    bytes_max: u64,
-    limit_exceeded: bool,
-}
-
-impl BoundedDigestWriter {
-    fn new(algorithm: HashAlgo, bytes_max: u64) -> Self {
-        assert!(bytes_max > 0, "digest writer limit must be positive");
-        Self {
-            state: DigestState::new(algorithm),
-            bytes_written: 0,
-            bytes_max,
-            limit_exceeded: false,
-        }
-    }
-
-    fn finish(self) -> (u64, NixHash) {
-        assert!(!self.limit_exceeded, "a limited writer cannot finish after limit failure");
-        assert!(self.bytes_written <= self.bytes_max, "writer byte count must stay within the limit");
-        (self.bytes_written, self.state.finish())
-    }
-}
-
-impl Write for BoundedDigestWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let bytes_len =
-            u64::try_from(bytes.len()).map_err(|_| io::Error::other("NAR write length does not fit u64"))?;
-        let next = self
-            .bytes_written
-            .checked_add(bytes_len)
-            .ok_or_else(|| io::Error::other("NAR byte count overflowed u64"))?;
-        if next > self.bytes_max {
-            self.limit_exceeded = true;
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "filesystem NAR byte limit exceeded"));
-        }
-        self.state.update(bytes);
-        self.bytes_written = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -482,24 +439,7 @@ fn observe_path_with_hook(
 fn observe_path_inner(path: &Path, request: FilesystemNarRequest) -> Result<(u64, NixHash), FilesystemNarError> {
     debug_assert!(request.nar_bytes_max > 0);
     debug_assert!(path.is_absolute());
-    if request.algorithm == HashAlgo::Sha256 {
-        let (nar_size, digest) = nar::hash_path_with_case_hack(path, request.case_hack.upstream())?;
-        if nar_size > request.nar_bytes_max {
-            return Err(FilesystemNarError::NarBytesLimitExceeded {
-                limit_bytes: request.nar_bytes_max,
-            });
-        }
-        return Ok((nar_size, NixHash::Sha256(digest)));
-    }
-    let mut writer = BoundedDigestWriter::new(request.algorithm, request.nar_bytes_max);
-    let encoded = nar::encode_path_with_case_hack(&mut writer, path, request.case_hack.upstream());
-    if writer.limit_exceeded {
-        return Err(FilesystemNarError::NarBytesLimitExceeded {
-            limit_bytes: request.nar_bytes_max,
-        });
-    }
-    encoded?;
-    Ok(writer.finish())
+    fast_hash::observe_path_fast(path, request)
 }
 
 fn validate_request(path: &Path, request: FilesystemNarRequest) -> Result<(), FilesystemNarError> {
@@ -691,5 +631,44 @@ mod tests {
         assert!(!rejected.accepted);
         assert!(rejected.rejections.contains(&"stale-upstream-commit".to_string()));
         assert!(rejected.rejections.contains(&"missing-parity-case:symlink".to_string()));
+    }
+
+    #[test]
+    fn fast_parallel_nar_matches_upstream_across_large_mixed_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("large-tree");
+        std::fs::create_dir(&root).unwrap();
+        for bucket in 0..12 {
+            let dir = root.join(format!("bucket-{bucket:02}"));
+            std::fs::create_dir(&dir).unwrap();
+            for i in 0..50 {
+                let file = dir.join(format!("item-{i:03}.dat"));
+                let body = format!("bucket={bucket} index={i} payload=0123456789abcdef\n").repeat(8);
+                std::fs::write(&file, body.as_bytes()).unwrap();
+                if i % 7 == 0 {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            std::os::unix::fs::symlink(format!("item-000.dat"), dir.join("sym-link")).unwrap();
+        }
+        // Empty file and >256 KiB file to exercise streaming path inside the parallel pipeline.
+        std::fs::write(root.join("empty"), b"").unwrap();
+        std::fs::write(root.join("large-stream.bin"), vec![0x5Au8; 300 * 1024]).unwrap();
+
+        let (expected_size, expected_sha256) = nar::hash_path_with_case_hack(&root, nar::CaseHack::Disabled).unwrap();
+        let observed = observe_path(
+            &root,
+            FilesystemNarRequest::new(HashAlgo::Sha256, CaseHackPolicy::Disabled, 64 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(observed.nar_size, expected_size);
+        assert_eq!(observed.digest, NixHash::Sha256(expected_sha256));
+
+        // Verify byte-limit enforcement triggers cleanly even mid-parallel-pipeline.
+        let too_small =
+            observe_path(&root, FilesystemNarRequest::new(HashAlgo::Sha256, CaseHackPolicy::Disabled, 4096));
+        assert!(matches!(too_small, Err(FilesystemNarError::NarBytesLimitExceeded { limit_bytes: 4096 })));
     }
 }

@@ -2,11 +2,13 @@
 //! and Aspen / Molten dataspace, capability-scoped DAG fan-out, and canary admission
 //! (`mantle aspen-mesh {dataspace-emit, dag-plan, canary-admit}`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -41,8 +43,20 @@ use mantlepkgs_core::seal_dataspace_snapshot;
 use crate::errors::RunError;
 
 pub(crate) const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1_200;
+const DEFAULT_HEALTH_CACHE_TTL_MS: u64 = 30_000;
+const FAST_PROBE_GRACE_AFTER_HEALTHY_MS: u64 = 120;
+const MAX_HEALTH_CACHE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
 const MAX_JSON_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+const ENV_HEALTH_CACHE_DIR: &str = "MANTLE_MESH_HEALTH_CACHE_DIR";
+const ENV_HEALTH_CACHE_TTL_MS: &str = "MANTLE_MESH_HEALTH_CACHE_TTL_MS";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedMeshHealth {
+    schema: String,
+    manifest_blake3: String,
+    snapshot: MeshHealthSnapshot,
+}
 
 /// Request for `mantle rust-cache mesh-probe`.
 pub(crate) struct MeshProbeRequest<'a> {
@@ -176,6 +190,240 @@ pub(crate) fn probe_fleet_peers_parallel(
     }
 }
 
+fn manifest_fingerprint_blake3(manifest: &FleetCasPeerManifest, local_host: &str) -> String {
+    assert!(!local_host.is_empty(), "local_host must not be empty");
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle-mesh-health-cache-v1\0");
+    hasher.update(local_host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(manifest.transport.as_bytes());
+    for peer in &manifest.peers {
+        hasher.update(b"\x1f");
+        hasher.update(peer.host.as_bytes());
+        hasher.update(b"|");
+        hasher.update(peer.address.as_bytes());
+        hasher.update(b"|");
+        hasher.update(&peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT).to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(peer.cache_endpoint.as_bytes());
+        hasher.update(b"|");
+        hasher.update(peer.role.as_bytes());
+        for cap in &peer.capabilities {
+            hasher.update(b",");
+            hasher.update(cap.as_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn mesh_health_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os(ENV_HEALTH_CACHE_DIR)
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("mantle").join("mesh-health");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("mantle").join("mesh-health");
+    }
+    std::env::temp_dir().join("mantle-mesh-health")
+}
+
+fn mesh_health_cache_ttl_ms() -> u64 {
+    std::env::var(ENV_HEALTH_CACHE_TTL_MS)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HEALTH_CACHE_TTL_MS)
+}
+
+fn mesh_health_cache_path(cache_dir: &Path, fingerprint: &str) -> PathBuf {
+    assert!(fingerprint.len() >= 32, "fingerprint must be 64-char BLAKE3 hex");
+    cache_dir.join(format!("{}.json", &fingerprint[..32]))
+}
+
+fn load_cached_mesh_health_from_dir(
+    cache_dir: &Path,
+    manifest: &FleetCasPeerManifest,
+    local_host: &str,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> Option<MeshHealthSnapshot> {
+    if ttl_ms == 0 {
+        return None;
+    }
+    let fingerprint = manifest_fingerprint_blake3(manifest, local_host);
+    let path = mesh_health_cache_path(cache_dir, &fingerprint);
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > MAX_HEALTH_CACHE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let cached: CachedMeshHealth = serde_json::from_slice(&bytes).ok()?;
+    if cached.schema != MESH_HEALTH_SCHEMA
+        || cached.manifest_blake3 != fingerprint
+        || cached.snapshot.local_host != local_host
+    {
+        return None;
+    }
+    if now_ms.saturating_sub(cached.snapshot.observed_epoch_ms) > ttl_ms {
+        return None;
+    }
+    Some(cached.snapshot)
+}
+
+fn save_cached_mesh_health_to_dir(
+    cache_dir: &Path,
+    manifest: &FleetCasPeerManifest,
+    local_host: &str,
+    snapshot: &MeshHealthSnapshot,
+    ttl_ms: u64,
+) {
+    if ttl_ms == 0 {
+        return;
+    }
+    let fingerprint = manifest_fingerprint_blake3(manifest, local_host);
+    let path = mesh_health_cache_path(cache_dir, &fingerprint);
+    let payload = CachedMeshHealth {
+        schema: String::from(MESH_HEALTH_SCHEMA),
+        manifest_blake3: fingerprint,
+        snapshot: snapshot.clone(),
+    };
+    let _ = write_json_atomic(&payload, Some(&path), "mesh-health-cache");
+}
+
+pub(crate) fn invalidate_cached_mesh_health(manifest: &FleetCasPeerManifest, local_host: &str) {
+    let fingerprint = manifest_fingerprint_blake3(manifest, local_host);
+    let path = mesh_health_cache_path(&mesh_health_cache_dir(), &fingerprint);
+    let _ = fs::remove_file(path);
+}
+
+/// Probe remote peers concurrently, shortening the remaining wait to `grace_after_healthy_ms`
+/// once the first live peer replies so offline peers never stall a CAS transfer for a full timeout.
+pub(crate) fn probe_fleet_peers_fast(
+    manifest: &FleetCasPeerManifest,
+    local_host: &str,
+    timeout_ms: u64,
+    grace_after_healthy_ms: u64,
+) -> MeshHealthSnapshot {
+    assert!(!local_host.is_empty(), "local_host must not be empty");
+    let bounded_timeout = timeout_ms.clamp(100, 15_000);
+    let bounded_grace = grace_after_healthy_ms.clamp(20, bounded_timeout);
+    let observed_ms = now_epoch_ms();
+    let started = Instant::now();
+    let remote_peers: Vec<FleetCasPeer> = manifest.peers.iter().filter(|p| p.host != local_host).cloned().collect();
+
+    let (tx, rx) = mpsc::channel::<PeerHealthSample>();
+    for peer in &remote_peers {
+        let tx_peer = tx.clone();
+        let peer_owned = peer.clone();
+        let _ = std::thread::Builder::new().name(format!("mantle-probe-{}", peer_owned.host)).spawn(move || {
+            let sample = probe_single_iroh_peer(&peer_owned, bounded_timeout, observed_ms);
+            let _ = tx_peer.send(sample);
+        });
+    }
+    drop(tx);
+
+    let mut received: HashMap<String, PeerHealthSample> = HashMap::with_capacity(remote_peers.len());
+    let mut deadline = started + Duration::from_millis(bounded_timeout);
+    let mut healthy_seen = false;
+    while received.len() < remote_peers.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(sample) => {
+                if sample.is_reachable && !healthy_seen {
+                    healthy_seen = true;
+                    let grace_deadline = Instant::now() + Duration::from_millis(bounded_grace);
+                    if grace_deadline < deadline {
+                        deadline = grace_deadline;
+                    }
+                }
+                received.insert(sample.host.clone(), sample);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut samples: Vec<PeerHealthSample> = Vec::with_capacity(remote_peers.len());
+    for peer in &remote_peers {
+        if let Some(sample) = received.remove(&peer.host) {
+            samples.push(sample);
+        } else {
+            let port = peer.iroh_port.unwrap_or(DEFAULT_CAS_IROH_PORT);
+            let circuit = classify_peer_circuit(
+                PeerReachability::Unreachable,
+                elapsed_ms,
+                1,
+                observed_ms,
+                DEFAULT_CIRCUIT_COOLDOWN_MS,
+            );
+            samples.push(PeerHealthSample {
+                host: peer.host.clone(),
+                address: peer.address.clone(),
+                iroh_port: port,
+                is_reachable: false,
+                rtt_ms: elapsed_ms,
+                consecutive_failures: 1,
+                observed_epoch_ms: observed_ms,
+                circuit,
+                error_detail: Some(String::from("probe timed out after healthy peer quorum")),
+            });
+        }
+    }
+
+    samples.sort_by(|left, right| {
+        right
+            .is_reachable
+            .cmp(&left.is_reachable)
+            .then_with(|| left.rtt_ms.cmp(&right.rtt_ms))
+            .then_with(|| left.host.cmp(&right.host))
+    });
+    let healthy_peer_count = u32::try_from(samples.iter().filter(|s| s.is_reachable).count()).unwrap_or(u32::MAX);
+    let open_circuit_peer_count =
+        u32::try_from(samples.iter().filter(|s| matches!(s.circuit, PeerCircuitState::OpenCircuit { .. })).count())
+            .unwrap_or(u32::MAX);
+    assert_eq!(
+        healthy_peer_count.saturating_add(open_circuit_peer_count),
+        u32::try_from(samples.len()).unwrap_or(u32::MAX)
+    );
+    MeshHealthSnapshot {
+        schema: String::from(MESH_HEALTH_SCHEMA),
+        local_host: String::from(local_host),
+        observed_epoch_ms: observed_ms,
+        healthy_peer_count,
+        open_circuit_peer_count,
+        samples,
+    }
+}
+
+/// Obtain a health snapshot for `RankedCasSession`: returns a fresh cached snapshot in <0.2ms
+/// when available, or runs a fast grace-window probe and updates the local health cache.
+pub(crate) fn probe_fleet_peers_for_session(
+    manifest: &FleetCasPeerManifest,
+    local_host: &str,
+    allow_cache: bool,
+) -> (MeshHealthSnapshot, bool) {
+    let cache_dir = mesh_health_cache_dir();
+    let ttl_ms = mesh_health_cache_ttl_ms();
+    if allow_cache
+        && let Some(cached) = load_cached_mesh_health_from_dir(&cache_dir, manifest, local_host, ttl_ms, now_epoch_ms())
+    {
+        return (cached, true);
+    }
+    let snapshot =
+        probe_fleet_peers_fast(manifest, local_host, DEFAULT_PROBE_TIMEOUT_MS, FAST_PROBE_GRACE_AFTER_HEALTHY_MS);
+    save_cached_mesh_health_to_dir(&cache_dir, manifest, local_host, &snapshot, ttl_ms);
+    (snapshot, false)
+}
+
 fn write_json_atomic<T: serde::Serialize>(value: &T, out: Option<&Path>, label: &str) -> Result<(), RunError> {
     assert!(!label.is_empty(), "label must not be empty");
     let Some(path) = out else {
@@ -217,6 +465,13 @@ pub(crate) fn run_mesh_probe(request: MeshProbeRequest<'_>) -> Result<MeshHealth
     }
     let manifest = load_fleet_cas_peers(request.peers_path).map_err(|err| RunError::Build(err.to_string()))?;
     let snapshot = probe_fleet_peers_parallel(&manifest, request.local_host, request.timeout_ms);
+    save_cached_mesh_health_to_dir(
+        &mesh_health_cache_dir(),
+        &manifest,
+        request.local_host,
+        &snapshot,
+        mesh_health_cache_ttl_ms(),
+    );
     write_json_atomic(&snapshot, request.out, "mesh-probe")?;
     if request.is_json {
         let compact =
@@ -277,6 +532,13 @@ pub(crate) fn run_aspen_dataspace_emit(request: DataspaceEmitRequest<'_>) -> Res
     }
     let manifest = load_fleet_cas_peers(request.peers_path).map_err(|err| RunError::Build(err.to_string()))?;
     let probe = probe_fleet_peers_parallel(&manifest, request.local_host, request.timeout_ms);
+    save_cached_mesh_health_to_dir(
+        &mesh_health_cache_dir(),
+        &manifest,
+        request.local_host,
+        &probe,
+        mesh_health_cache_ttl_ms(),
+    );
     let mut assertions = Vec::new();
     let mut offline_hosts = Vec::new();
 
@@ -413,5 +675,96 @@ pub(crate) fn run_aspen_canary_admit(request: CanaryAdmitRequest<'_>) -> Result<
         CanaryAdmissionDecision::Denied { reasons, .. } => {
             Err(RunError::Build(format!("aspen-canary-denied:{}", reasons.join(","))))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest(port: u16) -> FleetCasPeerManifest {
+        FleetCasPeerManifest {
+            schema: String::from("mantle-cas-peers-v2"),
+            store_prefix: String::from("/nix/store"),
+            transport: String::from("iroh"),
+            peers: vec![
+                FleetCasPeer {
+                    host: String::from("local-host"),
+                    address: String::from("127.0.0.1"),
+                    cache_endpoint: String::from(
+                        "iroh://0000000000000000000000000000000000000000000000000000000000000001",
+                    ),
+                    role: String::from("workstation"),
+                    capabilities: vec![String::from("rust-cache")],
+                    transport: String::from("iroh"),
+                    iroh_port: Some(port),
+                },
+                FleetCasPeer {
+                    host: String::from("peer-a"),
+                    address: String::from("127.0.0.1"),
+                    cache_endpoint: String::from(
+                        "iroh://0000000000000000000000000000000000000000000000000000000000000002",
+                    ),
+                    role: String::from("builder"),
+                    capabilities: vec![String::from("rust-cache")],
+                    transport: String::from("iroh"),
+                    iroh_port: Some(port.saturating_add(1)),
+                },
+            ],
+        }
+    }
+
+    fn sample_snapshot(observed_ms: u64) -> MeshHealthSnapshot {
+        MeshHealthSnapshot {
+            schema: String::from(MESH_HEALTH_SCHEMA),
+            local_host: String::from("local-host"),
+            observed_epoch_ms: observed_ms,
+            healthy_peer_count: 1,
+            open_circuit_peer_count: 0,
+            samples: vec![PeerHealthSample {
+                host: String::from("peer-a"),
+                address: String::from("127.0.0.1"),
+                iroh_port: 19002,
+                is_reachable: true,
+                rtt_ms: 4,
+                consecutive_failures: 0,
+                observed_epoch_ms: observed_ms,
+                circuit: classify_peer_circuit(
+                    PeerReachability::Reachable,
+                    4,
+                    0,
+                    observed_ms,
+                    DEFAULT_CIRCUIT_COOLDOWN_MS,
+                ),
+                error_detail: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn health_cache_roundtrip_respects_ttl_and_manifest_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest(19001);
+        let snapshot = sample_snapshot(100_000);
+        save_cached_mesh_health_to_dir(tmp.path(), &manifest, "local-host", &snapshot, 30_000);
+
+        // Fresh hit within TTL.
+        let hit = load_cached_mesh_health_from_dir(tmp.path(), &manifest, "local-host", 30_000, 110_000)
+            .expect("expected fresh cache hit");
+        assert_eq!(hit.healthy_peer_count, 1);
+        assert_eq!(hit.samples[0].host, "peer-a");
+
+        // Expired past TTL.
+        let expired = load_cached_mesh_health_from_dir(tmp.path(), &manifest, "local-host", 30_000, 130_001);
+        assert!(expired.is_none(), "expired cache entry must be rejected");
+
+        // Disabled when TTL is 0.
+        let disabled = load_cached_mesh_health_from_dir(tmp.path(), &manifest, "local-host", 0, 100_001);
+        assert!(disabled.is_none(), "ttl=0 must disable cache");
+
+        // Changed manifest fingerprint misses cleanly.
+        let changed = sample_manifest(19999);
+        let miss = load_cached_mesh_health_from_dir(tmp.path(), &changed, "local-host", 30_000, 100_001);
+        assert!(miss.is_none(), "modified manifest must not reuse stale peer health");
     }
 }
