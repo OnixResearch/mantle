@@ -325,6 +325,13 @@ pub(crate) fn run_compat_nix_search(args: &[OsString], store_prefix: &str, is_js
 /// Native zero-Nix `nix why-depends <package-store-path> <dependency-store-path>` BFS over
 /// `/nix/store`.
 pub(crate) fn run_compat_nix_why_depends(args: &[OsString]) -> Result<i32, RunError> {
+    let rendered = render_compat_nix_why_depends(args)?;
+    print!("{rendered}");
+    Ok(0)
+}
+
+/// Render `nix why-depends` output string (used by both CLI and `mantle fast-daemon`).
+pub(crate) fn render_compat_nix_why_depends(args: &[OsString]) -> Result<String, RunError> {
     let paths: Vec<String> =
         args.iter().map(|a| a.to_string_lossy().into_owned()).filter(|s| !s.starts_with('-')).collect();
     if paths.len() < 2 {
@@ -370,8 +377,7 @@ pub(crate) fn run_compat_nix_why_depends(args: &[OsString]) -> Result<i32, RunEr
     }
 
     if !found {
-        println!("'{root_str}' does not depend on '{target_str}'");
-        return Ok(0);
+        return Ok(format!("'{root_str}' does not depend on '{target_str}'\n"));
     }
     let mut chain = Vec::new();
     let mut cursor = Some(target_str);
@@ -380,16 +386,29 @@ pub(crate) fn run_compat_nix_why_depends(args: &[OsString]) -> Result<i32, RunEr
         cursor = parent.get(&node).cloned().flatten();
     }
     chain.reverse();
+    let mut out = String::new();
     for (idx, step) in chain.iter().enumerate() {
         let prefix = if idx == 0 { "" } else { "└───" };
-        println!("{prefix}{step}");
+        out.push_str(prefix);
+        out.push_str(step);
+        out.push('\n');
     }
     assert!(!chain.is_empty());
+    Ok(out)
+}
+
+/// Native zero-Nix `nix derivation show <*.drv...>` pure-Rust streaming ATerm parser.
+pub(crate) fn run_compat_nix_derivation_show(args: &[OsString]) -> Result<i32, RunError> {
+    let rendered = render_compat_nix_derivation_show(args)?;
+    let mut stdout = std::io::stdout().lock();
+    std::io::Write::write_all(&mut stdout, rendered.as_bytes())
+        .map_err(|err| RunError::Internal(format!("writing derivation show stdout: {err}")))?;
     Ok(0)
 }
 
-/// Native zero-Nix `nix derivation show <*.drv...>` pure-Rust ATerm parser.
-pub(crate) fn run_compat_nix_derivation_show(args: &[OsString]) -> Result<i32, RunError> {
+/// Render `nix derivation show <*.drv...>` JSON using a zero-copy single-pass ATerm streamer
+/// (falls back to `nix_compat::derivation::Derivation::from_aterm_bytes` for non-standard inputs).
+pub(crate) fn render_compat_nix_derivation_show(args: &[OsString]) -> Result<String, RunError> {
     let drv_paths: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -405,6 +424,34 @@ pub(crate) fn run_compat_nix_derivation_show(args: &[OsString]) -> Result<i32, R
             "nix derivation show: too many derivation paths (max {MAX_DRV_SHOW_PATHS})"
         )));
     }
+
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    out.push(b'{');
+    let mut all_streamed = true;
+    for (idx, raw_path) in drv_paths.iter().enumerate() {
+        let bytes = fs::read(raw_path)
+            .map_err(|err| RunError::Build(format!("nix derivation show: read {raw_path}: {err}")))?;
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_json_escaped_str(&mut out, raw_path.as_bytes());
+        out.push(b':');
+        let start_len = out.len();
+        out.reserve(bytes.len() + 256);
+        if stream_aterm_drv_to_json(&bytes, &mut out).is_err() {
+            out.truncate(start_len);
+            all_streamed = false;
+            break;
+        }
+    }
+    if all_streamed {
+        out.extend_from_slice(b"}\n");
+        if let Ok(text) = String::from_utf8(out) {
+            return Ok(text);
+        }
+    }
+
+    // Fallback for non-standard ATerm variants.
     let mut out_map = serde_json::Map::new();
     for raw_path in &drv_paths {
         let bytes = fs::read(raw_path)
@@ -441,12 +488,338 @@ pub(crate) fn run_compat_nix_derivation_show(args: &[OsString]) -> Result<i32, R
         });
         out_map.insert(raw_path.clone(), entry);
     }
-    let out_count = out_map.len();
-    let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(out_map))
+    let rendered = serde_json::to_string(&serde_json::Value::Object(out_map))
         .map_err(|err| RunError::Internal(format!("nix derivation show: json: {err}")))?;
-    println!("{rendered}");
-    assert_eq!(out_count, drv_paths.len());
-    Ok(0)
+    Ok(format!("{rendered}\n"))
+}
+
+struct AtermCursor<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AtermCursor<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    #[inline]
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), ()> {
+        if self.src.len().saturating_sub(self.pos) >= lit.len() && &self.src[self.pos..self.pos + lit.len()] == lit {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    #[inline]
+    fn expect_byte(&mut self, b: u8) -> Result<(), ()> {
+        if self.src.get(self.pos) == Some(&b) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    /// Stream an ATerm quoted string directly into `out` as a valid JSON string literal,
+    /// returning `true` if the decoded string was non-empty.
+    fn stream_string_to_json(&mut self, out: &mut Vec<u8>) -> Result<bool, ()> {
+        self.expect_byte(b'"')?;
+        out.push(b'"');
+        let content_start = out.len();
+        let src = self.src;
+        let len = src.len();
+        let mut p = self.pos;
+        let mut span_start = p;
+        while p < len {
+            let b = src[p];
+            if b == b'"' {
+                if p > span_start {
+                    out.extend_from_slice(&src[span_start..p]);
+                }
+                out.push(b'"');
+                self.pos = p + 1;
+                return Ok(out.len() > content_start + 1);
+            }
+            if b == b'\\' {
+                if p > span_start {
+                    out.extend_from_slice(&src[span_start..p]);
+                }
+                p += 1;
+                if p >= len {
+                    return Err(());
+                }
+                match src[p] {
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'n' => out.extend_from_slice(b"\\n"),
+                    b'r' => out.extend_from_slice(b"\\r"),
+                    b't' => out.extend_from_slice(b"\\t"),
+                    other => write_json_escaped_byte(out, other),
+                }
+                p += 1;
+                span_start = p;
+                continue;
+            }
+            if b < 0x20 || b >= 0x80 {
+                if p > span_start {
+                    out.extend_from_slice(&src[span_start..p]);
+                }
+                if b < 0x20 {
+                    write_json_escaped_byte(out, b);
+                    p += 1;
+                } else {
+                    // Copy valid UTF-8 sequence or fall back to replacement char.
+                    let rem = &src[p..];
+                    match std::str::from_utf8(rem) {
+                        Ok(valid) => {
+                            let ch = valid.chars().next().ok_or(())?;
+                            let clen = ch.len_utf8();
+                            out.extend_from_slice(&src[p..p + clen]);
+                            p += clen;
+                        }
+                        Err(e) => {
+                            if e.valid_up_to() > 0 {
+                                let valid_n = e.valid_up_to();
+                                out.extend_from_slice(&src[p..p + valid_n]);
+                                p += valid_n;
+                            } else {
+                                out.extend_from_slice("\u{FFFD}".as_bytes());
+                                p += e.error_len().unwrap_or(1);
+                            }
+                        }
+                    }
+                }
+                span_start = p;
+                continue;
+            }
+            p += 1;
+        }
+        Err(())
+    }
+
+    fn read_raw_string_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ()> {
+        buf.clear();
+        self.expect_byte(b'"')?;
+        let src = self.src;
+        let len = src.len();
+        let mut p = self.pos;
+        let mut span_start = p;
+        while p < len {
+            let b = src[p];
+            if b == b'"' {
+                if p > span_start {
+                    buf.extend_from_slice(&src[span_start..p]);
+                }
+                self.pos = p + 1;
+                return Ok(());
+            }
+            if b == b'\\' {
+                if p > span_start {
+                    buf.extend_from_slice(&src[span_start..p]);
+                }
+                p += 1;
+                if p >= len {
+                    return Err(());
+                }
+                match src[p] {
+                    b'n' => buf.push(b'\n'),
+                    b'r' => buf.push(b'\r'),
+                    b't' => buf.push(b'\t'),
+                    other => buf.push(other),
+                }
+                p += 1;
+                span_start = p;
+                continue;
+            }
+            p += 1;
+        }
+        Err(())
+    }
+}
+
+#[inline]
+fn write_json_escaped_byte(out: &mut Vec<u8>, b: u8) {
+    match b {
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        b'\t' => out.extend_from_slice(b"\\t"),
+        0x00..=0x1f => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]);
+        }
+        _ => out.push(b),
+    }
+}
+
+fn write_json_escaped_str(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    for &b in bytes {
+        write_json_escaped_byte(out, b);
+    }
+    out.push(b'"');
+}
+
+/// Zero-copy single-pass streamer for Nix ATerm `Derive(...)` -> JSON object.
+fn stream_aterm_drv_to_json(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+    let mut cur = AtermCursor::new(src);
+    cur.expect_bytes(b"Derive(")?;
+    out.push(b'{');
+
+    // 1. outputs: [("out","path","hashAlgo","hash"),...]
+    out.extend_from_slice(b"\"outputs\":{");
+    cur.expect_byte(b'[')?;
+    let mut scratch_path = Vec::new();
+    let mut scratch_algo = Vec::new();
+    let mut scratch_hash = Vec::new();
+    let mut first = true;
+    while cur.peek() != Some(b']') {
+        if !first {
+            cur.expect_byte(b',')?;
+            out.push(b',');
+        }
+        first = false;
+        cur.expect_byte(b'(')?;
+        cur.stream_string_to_json(out)?;
+        cur.expect_byte(b',')?;
+        cur.read_raw_string_into(&mut scratch_path)?;
+        cur.expect_byte(b',')?;
+        cur.read_raw_string_into(&mut scratch_algo)?;
+        cur.expect_byte(b',')?;
+        cur.read_raw_string_into(&mut scratch_hash)?;
+        cur.expect_byte(b')')?;
+        out.extend_from_slice(b":{");
+        let mut field_written = false;
+        if !scratch_path.is_empty() {
+            out.extend_from_slice(b"\"path\":");
+            write_json_escaped_str(out, &scratch_path);
+            field_written = true;
+        }
+        if !scratch_algo.is_empty() {
+            if field_written {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"hashAlgo\":");
+            write_json_escaped_str(out, &scratch_algo);
+            field_written = true;
+        }
+        if !scratch_hash.is_empty() {
+            if field_written {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"hash\":");
+            write_json_escaped_str(out, &scratch_hash);
+        }
+        out.push(b'}');
+    }
+    cur.expect_byte(b']')?;
+    out.push(b'}');
+    cur.expect_byte(b',')?;
+
+    // 2. inputDrvs: [("drvPath",["out",...]),...]
+    out.extend_from_slice(b",\"inputDrvs\":{");
+    cur.expect_byte(b'[')?;
+    first = true;
+    while cur.peek() != Some(b']') {
+        if !first {
+            cur.expect_byte(b',')?;
+            out.push(b',');
+        }
+        first = false;
+        cur.expect_byte(b'(')?;
+        cur.stream_string_to_json(out)?;
+        cur.expect_byte(b',')?;
+        cur.expect_byte(b'[')?;
+        out.extend_from_slice(b":[");
+        let mut first_out = true;
+        while cur.peek() != Some(b']') {
+            if !first_out {
+                cur.expect_byte(b',')?;
+                out.push(b',');
+            }
+            first_out = false;
+            cur.stream_string_to_json(out)?;
+        }
+        cur.expect_byte(b']')?;
+        cur.expect_byte(b')')?;
+        out.push(b']');
+    }
+    cur.expect_byte(b']')?;
+    out.push(b'}');
+    cur.expect_byte(b',')?;
+
+    // 3. inputSrcs: ["src",...]
+    out.extend_from_slice(b",\"inputSrcs\":[");
+    cur.expect_byte(b'[')?;
+    first = true;
+    while cur.peek() != Some(b']') {
+        if !first {
+            cur.expect_byte(b',')?;
+            out.push(b',');
+        }
+        first = false;
+        cur.stream_string_to_json(out)?;
+    }
+    cur.expect_byte(b']')?;
+    out.push(b']');
+    cur.expect_byte(b',')?;
+
+    // 4. system
+    out.extend_from_slice(b",\"system\":");
+    cur.stream_string_to_json(out)?;
+    cur.expect_byte(b',')?;
+
+    // 5. builder
+    out.extend_from_slice(b",\"builder\":");
+    cur.stream_string_to_json(out)?;
+    cur.expect_byte(b',')?;
+
+    // 6. args: ["arg",...]
+    out.extend_from_slice(b",\"args\":[");
+    cur.expect_byte(b'[')?;
+    first = true;
+    while cur.peek() != Some(b']') {
+        if !first {
+            cur.expect_byte(b',')?;
+            out.push(b',');
+        }
+        first = false;
+        cur.stream_string_to_json(out)?;
+    }
+    cur.expect_byte(b']')?;
+    out.push(b']');
+    cur.expect_byte(b',')?;
+
+    // 7. env: [("key","val"),...]
+    out.extend_from_slice(b",\"env\":{");
+    cur.expect_byte(b'[')?;
+    first = true;
+    while cur.peek() != Some(b']') {
+        if !first {
+            cur.expect_byte(b',')?;
+            out.push(b',');
+        }
+        first = false;
+        cur.expect_byte(b'(')?;
+        cur.stream_string_to_json(out)?;
+        cur.expect_byte(b',')?;
+        out.push(b':');
+        cur.stream_string_to_json(out)?;
+        cur.expect_byte(b')')?;
+    }
+    cur.expect_byte(b']')?;
+    cur.expect_byte(b')')?;
+    out.extend_from_slice(b"}}");
+    Ok(())
 }
 
 /// Write a teammate-safe dual-stack `.envrc` that uses Mantle (<20ms) when installed and falls
@@ -712,5 +1085,23 @@ mod tests {
         let shim_text = fs::read_to_string(&shim).expect("read shim");
         assert!(shim_text.contains(MANTLE_FLAKE_SHIM_MARKER));
         assert!(shim_text.contains("./mantle.ncl"));
+    }
+
+    #[test]
+    fn streaming_aterm_drv_to_json_matches_derivation_parser() {
+        let sample = br#"Derive([("out","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0","","")],[("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep.drv",["out","dev"])],["/nix/store/cccccccccccccccccccccccccccccccc-src"],"x86_64-linux","/bin/sh",["-c","echo \"hi\"\nline2"],[("builder","/bin/sh"),("name","demo-1.0"),("out","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0"),("quoted","a\"b\\c\nd\te")])"#;
+        let mut streamed = Vec::new();
+        stream_aterm_drv_to_json(sample, &mut streamed).expect("stream aterm");
+        let parsed_stream: serde_json::Value = serde_json::from_slice(&streamed).expect("valid json");
+        let drv = nix_compat::derivation::Derivation::from_aterm_bytes(sample).expect("upstream parse");
+        assert_eq!(parsed_stream["system"], drv.system);
+        assert_eq!(parsed_stream["builder"], drv.builder);
+        assert_eq!(parsed_stream["args"][1], "echo \"hi\"\nline2");
+        assert_eq!(parsed_stream["env"]["quoted"], "a\"b\\c\nd\te");
+        assert_eq!(parsed_stream["outputs"]["out"]["path"], "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0");
+        assert_eq!(
+            parsed_stream["inputDrvs"]["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep.drv"],
+            serde_json::json!(["out", "dev"])
+        );
     }
 }

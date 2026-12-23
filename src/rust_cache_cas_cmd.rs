@@ -359,6 +359,62 @@ pub(crate) fn fetch_cas_object_to_path(input: &CasFetchInput<'_>) -> Result<CasF
     })
 }
 
+/// Fetch, BLAKE3-verify, and atomically write a CAS object using a pre-warmed persistent
+/// [`RankedCasSession`] (used by `mantle fast-daemon` to reuse live Ed25519-pinned Iroh QUIC
+/// connections across CLI invocations).
+pub(crate) fn fetch_cas_object_with_session(
+    session: &RankedCasSession,
+    object: &str,
+    out: &Path,
+) -> Result<CasFetchSummary, RunError> {
+    let object_id = CasObjectId::parse(object).map_err(|error| RunError::Build(error.to_string()))?;
+    let target_digest = decode_cas_object_digest(&object_id)?;
+    let max_payload_bytes = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
+    let negotiator = FastCdcPeerDeltaNegotiator::default_16k()
+        .with_max_payload_bytes(max_payload_bytes)
+        .map_err(|error| RunError::Internal(format!("configuring peer delta negotiator: {error}")))?;
+
+    let local_base = try_read_existing_local_base(out);
+    let local_base_digest = local_base.as_deref().map(|bytes| *blake3::hash(bytes).as_bytes());
+    let request = PeerDeltaPullRequest::new(target_digest, local_base_digest).with_max_payload_bytes(max_payload_bytes);
+
+    if local_base_digest == Some(target_digest) {
+        let verified = negotiator
+            .receive_frame(&request, local_base.as_deref(), &PeerDeltaWireFrame::Identical)
+            .map_err(|error| RunError::Build(format!("verifying local CAS base object: {error}")))?;
+        assert!(out.is_file());
+        return Ok(CasFetchSummary {
+            status: "fetched",
+            object: object_id.to_string(),
+            bytes: verified.payload.len(),
+            out: out.display().to_string(),
+        });
+    }
+
+    let (_peer, bytes) = session.fetch_object(&object_id)?;
+    let fallback_reason = if local_base_digest.is_some() {
+        PeerDeltaFallbackReason::BaseUnavailable
+    } else {
+        PeerDeltaFallbackReason::NoLocalBase
+    };
+    let verified = negotiator
+        .receive_frame(&request, local_base.as_deref(), &PeerDeltaWireFrame::FullBlob {
+            target_blake3: target_digest,
+            fallback_reason,
+            payload: bytes,
+        })
+        .map_err(|error| RunError::Build(format!("verifying fetched CAS object: {error}")))?;
+
+    write_file_atomic(out, &verified.payload)?;
+    assert!(out.is_file());
+    Ok(CasFetchSummary {
+        status: "fetched",
+        object: object_id.to_string(),
+        bytes: verified.payload.len(),
+        out: out.display().to_string(),
+    })
+}
+
 fn decode_cas_object_digest(object_id: &CasObjectId) -> Result<[u8; 32], RunError> {
     let raw = data_encoding::HEXLOWER
         .decode(object_id.as_str().as_bytes())

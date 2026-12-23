@@ -1,0 +1,9 @@
+[package]
+name = "mantle-fast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mantle-fast"
+path = "src/main.rs"

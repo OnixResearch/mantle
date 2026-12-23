@@ -195,6 +195,14 @@ pub fn lookup_attr_in_nix_index(
         return Ok(Vec::new());
     };
 
+    // Fast path 0: zero-copy memory-mapped `.midx` O(log n) attribute lookup (<5 us).
+    if let Ok(midx) = crate::nix_index_midx::MidxIndex::open_or_build(&path) {
+        let found = midx.lookup_attr(attr);
+        if !found.is_empty() {
+            return Ok(rank_matches(found));
+        }
+    }
+
     // Fast path: if a built-in alias maps a binary to this attribute (e.g. rg -> ripgrep),
     // do an O(log n) positioned binary search instead of scanning the file.
     for &(alias_bin, alias_attr) in BUILTIN_BINARY_ALIASES {
@@ -443,6 +451,9 @@ end
 // ---------------------------------------------------------------------------
 
 fn lookup_in_index_file(path: &Path, binary: &str, system: &str) -> Result<Vec<NixIndexMatch>, RunError> {
+    if let Ok(midx) = crate::nix_index_midx::MidxIndex::open_or_build(path) {
+        return Ok(midx.lookup_binary(binary));
+    }
     if let Some(index) = CanonicalIndexFile::open(path)? {
         return index.lookup(binary);
     }

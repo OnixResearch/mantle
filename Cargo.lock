@@ -6789,6 +6789,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mantle-bench"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mantle-build-contract"
 version = "0.1.0"
 dependencies = [
@@ -6862,6 +6871,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "mantle-fast"
+version = "0.1.0"
 
 [[package]]
 name = "mantle-iroh-mesh"

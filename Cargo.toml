@@ -38,6 +38,8 @@ members = [
   "crates/mantle-drvcs-core",
   "crates/mantle-drvcs",
   "crates/mantle-iroh-mesh",
+  "crates/mantle-bench",
+  "crates/mantle-fast",
   "crates/mantle-dice",
   "crates/mantle-platform",
   "crates/crunch-composition-core",

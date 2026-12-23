@@ -581,6 +581,12 @@ fn scan_index_for_search(
     store_dirs: &[PathBuf],
     by_attr: &mut BTreeMap<String, PackageSearchHit>,
 ) -> Result<(), RunError> {
+    if let Ok(midx) = crate::nix_index_midx::MidxIndex::open_or_build(path) {
+        for m in midx.search(query_lower, 64) {
+            record_indexed_hit(m.binary, m.attr, m.store_path, query_lower, store_dirs, by_attr);
+        }
+        return Ok(());
+    }
     let meta =
         fs::metadata(path).map_err(|err| RunError::Internal(format!("inspecting '{}': {err}", path.display())))?;
     if meta.len() > MAX_INDEX_FILE_BYTES {

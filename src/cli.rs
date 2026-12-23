@@ -2097,6 +2097,13 @@ pub(crate) enum Command {
         force: bool,
     },
 
+    /// Persistent local Unix-socket daemon for sub-millisecond `mantle-fast` thin-client dispatch
+    FastDaemon {
+        /// Unix socket path (default: `$MANTLE_FAST_SOCKET` or `$XDG_RUNTIME_DIR/mantle-fast.sock`)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
     /// Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves
     /// e.g. `rg` -> `ripgrep`)
     #[command(alias = "x")]
@@ -5795,6 +5802,7 @@ fn enforce_portable_command_admission(
             | Command::NixIndex { .. }
             | Command::MigrateFlake { .. }
             | Command::Onboard { .. }
+            | Command::FastDaemon { .. }
             | Command::Try { .. }
             | Command::Search { .. }
             | Command::Add { .. }
@@ -5922,6 +5930,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::NixIndex { .. } => "nix-index",
         Command::MigrateFlake { .. } => "migrate-flake",
         Command::Onboard { .. } => "onboard",
+        Command::FastDaemon { .. } => "fast-daemon",
         Command::Try { .. } => "try",
         Command::Search { .. } => "search",
         Command::Add { .. } => "add",
@@ -6016,6 +6025,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::NixIndex { .. }
         | Command::MigrateFlake { .. }
         | Command::Onboard { .. }
+        | Command::FastDaemon { .. }
         | Command::Try { .. }
         | Command::Search { .. }
         | Command::Add { .. }
@@ -6161,6 +6171,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::NixIndex { .. } => "nix-index",
         Command::MigrateFlake { .. } => "migrate-flake",
         Command::Onboard { .. } => "onboard",
+        Command::FastDaemon { .. } => "fast-daemon",
         Command::Try { .. } => "try",
         Command::Search { .. } => "search",
         Command::Add { .. } => "add",
@@ -7080,6 +7091,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             })
             .map(|_| ())
         }
+        Command::FastDaemon { socket } => crate::fast_daemon_cmd::run_fast_daemon(socket.as_deref()),
         Command::Try { packages, command } => run_ux_try_command(ctx, packages, command),
         Command::Search { query, limit } => run_ux_search_command(ctx, query, *limit),
         Command::Add { packages, file, init } => {
