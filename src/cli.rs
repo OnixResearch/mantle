@@ -343,6 +343,25 @@ pub(crate) enum RustCacheAction {
         skip_local_store: bool,
     },
 
+    /// Pooled-QUIC fleet `RUSTC_WRAPPER` governed by Verus-verified BLAKE3 admission.
+    RustcWrap {
+        /// Optional path to `kiln.mantle-cas-peers.json` for fleet QUIC sharing.
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Optional local host name (required when `--peers` is set).
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Bypass local disk cache (forces pooled Aspen LAN QUIC or local `rustc`).
+        #[arg(long = "skip-local-cache")]
+        skip_local_cache: bool,
+
+        /// Compiler binary followed by compiler arguments (`-- rustc ...`).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
     /// Push a local file (BLAKE3-addressed) to a ranked or explicit fleet CAS peer.
     CasPush {
         /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON.
@@ -2130,6 +2149,20 @@ pub(crate) enum Command {
         /// Unix socket path (default: `$MANTLE_FAST_SOCKET` or `$XDG_RUNTIME_DIR/mantle-fast.sock`)
         #[arg(long)]
         socket: Option<PathBuf>,
+
+        /// Optional loopback HTTP port (`127.0.0.1:<port>`) exposing a Nix binary-cache substituter
+        /// backed by `fast-daemon`'s pooled Ed25519 QUIC mesh + `cache.nixos.org` pull-through
+        #[arg(long = "substituter-port")]
+        substituter_port: Option<u16>,
+
+        /// Optional fleet peers manifest JSON for the loopback substituter (default:
+        /// `/etc/kiln/mantle-cas-peers.json`)
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Local host name for the loopback substituter
+        #[arg(long)]
+        host: Option<String>,
     },
 
     /// Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves
@@ -7119,7 +7152,17 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             })
             .map(|_| ())
         }
-        Command::FastDaemon { socket } => crate::fast_daemon_cmd::run_fast_daemon(socket.as_deref()),
+        Command::FastDaemon {
+            socket,
+            substituter_port,
+            peers,
+            host,
+        } => crate::fast_daemon_cmd::run_fast_daemon_with_options(
+            socket.as_deref(),
+            *substituter_port,
+            peers.as_deref(),
+            host.as_deref(),
+        ),
         Command::Try { packages, command } => run_ux_try_command(ctx, packages, command),
         Command::Search { query, limit } => run_ux_search_command(ctx, query, *limit),
         Command::Add { packages, file, init } => {
@@ -9013,6 +9056,30 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                 .map_err(|err| RunError::Internal(format!("serializing cas-pull-through summary: {err}")))?;
             println!("{line}");
             Ok(())
+        }
+        RustCacheAction::RustcWrap {
+            peers,
+            host,
+            skip_local_cache,
+            command,
+        } => {
+            let cwd = current_dir_or_error()?;
+            let Some((rustc_bin, rest)) = command.split_first() else {
+                return Err(RunError::Internal("rustc-wrap requires compiler binary".to_string()));
+            };
+            let res = crate::nix_accel_cmd::run_rustc_fleet_wrap(
+                &cwd,
+                rustc_bin,
+                rest,
+                peers.as_deref(),
+                host.as_deref(),
+                None,
+                *skip_local_cache,
+            )?;
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(&res.stdout);
+            let _ = std::io::stderr().write_all(&res.stderr);
+            exit_if_nonzero(res.exit_code)
         }
         RustCacheAction::CasPush {
             peers,

@@ -392,6 +392,67 @@ impl CasDirectoryStore {
         }
     }
 
+    /// Read a Verus-validated keyed fleet metadata JSON record (`narinfo`, `eval-cache`,
+    /// `rustc-cache`).
+    pub fn get_keyed(
+        &self,
+        namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        let shard = &key[..2.min(key.len())];
+        let path = self.root.join("keyed").join(namespace.dir_name()).join(shard).join(format!("{key}.json"));
+        match fs::read(&path) {
+            Ok(bytes) => {
+                if bytes.len() > 1024 * 1024 {
+                    return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+                        size: bytes.len(),
+                        max: 1024 * 1024,
+                    }));
+                }
+                Ok(Some(bytes))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(CasServerError::Io {
+                context: format!("read-cas-keyed:{}", path.display()),
+                source,
+            }),
+        }
+    }
+
+    /// Atomically persist a bounded Verus-validated keyed fleet metadata JSON record (<= 1 MiB).
+    pub fn put_keyed(
+        &self,
+        namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(), CasServerError> {
+        if bytes.len() > 1024 * 1024 {
+            return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+                size: bytes.len(),
+                max: 1024 * 1024,
+            }));
+        }
+        let shard = &key[..2.min(key.len())];
+        let dir = self.root.join("keyed").join(namespace.dir_name()).join(shard);
+        fs::create_dir_all(&dir).map_err(|source| CasServerError::Io {
+            context: format!("create-cas-keyed-dir:{}", dir.display()),
+            source,
+        })?;
+        let final_path = dir.join(format!("{key}.json"));
+        let tmp_path = dir.join(format!("{key}.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, bytes).map_err(|source| CasServerError::Io {
+            context: format!("write-cas-keyed-tmp:{}", tmp_path.display()),
+            source,
+        })?;
+        fs::rename(&tmp_path, &final_path).map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            CasServerError::Io {
+                context: format!("rename-cas-keyed:{}", final_path.display()),
+                source,
+            }
+        })
+    }
+
     /// Read a shared Rust cache entry from `<root>/mantle-rust-shared-v1/...`.
     ///
     /// For `SharedRustCasRoute::Object`, verifies BLAKE3 digest fail-closed.
@@ -1720,6 +1781,62 @@ fn handle_connection_with_timeout(
                     }
                     write_error_response(&mut stream, &error)
                 }
+                Err(error) => write_internal_error(&mut stream, &error.to_string()),
+            }
+        }
+        CasRequest::GetKeyed { namespace, key } => match store.get_keyed(namespace, &key) {
+            Ok(Some(bytes)) => {
+                metrics.record_local_hit(bytes.len() as u64);
+                write_http_response(&mut stream, 200, "OK", "application/json", &bytes)
+            }
+            Ok(None) => {
+                metrics.record_miss();
+                write_error_response(&mut stream, &CasHttpError::NotFound(namespace.canonical_path(&key)))
+            }
+            Err(CasServerError::Protocol(error)) => write_error_response(&mut stream, &error),
+            Err(error) => write_internal_error(&mut stream, &error.to_string()),
+        },
+        CasRequest::PutKeyed { namespace, key } => {
+            if let Err((status, reason, detail)) =
+                authorize_put_request(&header_lines, local_addr, peer_is_loopback, put_bearer_token)
+            {
+                let body = serde_json::to_vec(&ErrorBody {
+                    error: "auth-rejected".to_string(),
+                    detail: detail.to_string(),
+                })
+                .unwrap_or_default();
+                return write_http_response(&mut stream, status, reason, "application/json", &body);
+            }
+            let Some(expected_len) = content_length else {
+                write_error_response(
+                    &mut stream,
+                    &CasHttpError::MalformedRequest("missing-content-length".to_string()),
+                )?;
+                return Ok(());
+            };
+            if let Err(error) = validate_payload_size(expected_len) {
+                write_error_response(&mut stream, &error)?;
+                return Ok(());
+            }
+            let body = match read_exact_body(&mut stream, body_prefix, expected_len, deadline) {
+                Ok(body) => body,
+                Err(CasServerError::Protocol(error)) => {
+                    write_error_response(&mut stream, &error)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            match store.put_keyed(namespace, &key, &body) {
+                Ok(()) => {
+                    let response_body = serde_json::to_vec(&StoredBody {
+                        status: "stored",
+                        id: namespace.canonical_path(&key),
+                        bytes: body.len(),
+                    })
+                    .unwrap_or_default();
+                    write_http_response(&mut stream, 200, "OK", "application/json", &response_body)
+                }
+                Err(CasServerError::Protocol(error)) => write_error_response(&mut stream, &error),
                 Err(error) => write_internal_error(&mut stream, &error.to_string()),
             }
         }

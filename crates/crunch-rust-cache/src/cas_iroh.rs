@@ -710,6 +710,44 @@ impl CasIrohClient {
         Err(map_error_status(status, &body))
     }
 
+    /// Fetch a Verus-validated keyed metadata JSON record (`narinfo`, `eval-cache`, `rustc-cache`)
+    /// over the pooled Ed25519-pinned QUIC connection. Returns `Ok(None)` on 404.
+    pub fn get_keyed_json(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        alpn: &str,
+        namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, CasServerError> {
+        let path = namespace.canonical_path(key);
+        let (status, body) = self.send_quic_request(endpoint_id, alpn, "GET", &path, &[])?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(map_error_status(status, &body));
+        }
+        Ok(Some(body))
+    }
+
+    /// Store a Verus-validated keyed metadata JSON record (`narinfo`, `eval-cache`, `rustc-cache`)
+    /// over the pooled Ed25519-pinned QUIC connection.
+    pub fn put_keyed_json(
+        &self,
+        endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+        alpn: &str,
+        namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(), CasServerError> {
+        let path = namespace.canonical_path(key);
+        let (status, body) = self.send_quic_request(endpoint_id, alpn, "PUT", &path, bytes)?;
+        if status == 200 || status == 201 {
+            return Ok(());
+        }
+        Err(map_error_status(status, &body))
+    }
+
     /// Fetch an entire object over Ed25519-pinned Iroh QUIC (`/onix/mantle-cas/1`)
     /// using Bao-tree 16 KiB verified streaming.
     ///
@@ -1332,6 +1370,36 @@ fn process_legacy_quic_request(
                     }
                     encode_error_response(&err)
                 }
+                Err(err) => encode_internal_error(&err.to_string()),
+            }
+        }
+        CasRequest::GetKeyed { namespace, key } => match store.get_keyed(namespace, &key) {
+            Ok(Some(bytes)) => {
+                metrics.record_local_hit(bytes.len() as u64);
+                (200, bytes)
+            }
+            Ok(None) => {
+                metrics.record_miss();
+                encode_error_response(&CasHttpError::NotFound(namespace.canonical_path(&key)))
+            }
+            Err(CasServerError::Protocol(err)) => encode_error_response(&err),
+            Err(err) => encode_internal_error(&err.to_string()),
+        },
+        CasRequest::PutKeyed { namespace, key } => {
+            if let Err(err) = validate_payload_size(payload.len()) {
+                return encode_error_response(&err);
+            }
+            match store.put_keyed(namespace, &key, payload) {
+                Ok(()) => {
+                    let body = serde_json::to_vec(&StoredBody {
+                        status: "stored",
+                        id: namespace.canonical_path(&key),
+                        bytes: payload.len(),
+                    })
+                    .unwrap_or_default();
+                    (200, body)
+                }
+                Err(CasServerError::Protocol(err)) => encode_error_response(&err),
                 Err(err) => encode_internal_error(&err.to_string()),
             }
         }

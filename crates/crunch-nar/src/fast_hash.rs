@@ -32,15 +32,15 @@ use crate::FilesystemNarError;
 use crate::FilesystemNarRequest;
 
 const MAX_DEPTH: usize = 64;
-const HASH_BUF_CAPACITY: usize = 64 * 1024;
-const STREAM_READ_BUF_BYTES: usize = 128 * 1024;
-const PREFETCH_FILE_MAX_BYTES: u64 = 256 * 1024;
+const HASH_BUF_CAPACITY: usize = 256 * 1024;
+const STREAM_READ_BUF_BYTES: usize = 256 * 1024;
+const PREFETCH_FILE_MAX_BYTES: u64 = 512 * 1024;
 const PARALLEL_LEAF_THRESHOLD: usize = 16;
-const PARALLEL_BATCH_SIZE: usize = 64;
-const PARALLEL_WALK_SPLIT_DEPTH: usize = 3;
+const PARALLEL_BATCH_SIZE: usize = 96;
+const PARALLEL_WALK_SPLIT_DEPTH: usize = 4;
 const PARALLEL_WALK_MIN_SUBTREES: usize = 4;
-const MAX_WORKERS: usize = 12;
-const MAX_IN_FLIGHT_BATCHES: usize = 24;
+const MAX_WORKERS: usize = 24;
+const MAX_IN_FLIGHT_BATCHES: usize = 48;
 const CASE_HACK_SUFFIX: &[u8] = b"~nix~case~hack~";
 const ZERO_PAD: [u8; 8] = [0u8; 8];
 
@@ -266,13 +266,30 @@ fn prefetch_leaf(task: &LeafTask) -> Result<PrefetchedLeaf, FilesystemNarError> 
             let expected_len = meta.len();
             let executable = (meta.mode() & 0o100) != 0;
             if expected_len <= PREFETCH_FILE_MAX_BYTES {
-                let cap = usize::try_from(expected_len).unwrap_or(0).saturating_add(1);
-                let mut bytes = Vec::with_capacity(cap);
-                file.take(expected_len.saturating_add(1)).read_to_end(&mut bytes)?;
+                let expected_usize = usize::try_from(expected_len).unwrap_or(0);
+                let mut file = file;
+                let mut bytes = if path.as_os_str().as_bytes().starts_with(b"/nix/store/") {
+                    let mut buf = vec![0u8; expected_usize];
+                    if expected_usize > 0 {
+                        file.read_exact(&mut buf).map_err(|err| {
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                FilesystemNarError::Upstream(nar::Error::FileChanged(path.clone()))
+                            } else {
+                                FilesystemNarError::Io(err)
+                            }
+                        })?;
+                    }
+                    buf
+                } else {
+                    let mut buf = Vec::with_capacity(expected_usize.saturating_add(1));
+                    file.take(expected_len.saturating_add(1)).read_to_end(&mut buf)?;
+                    buf
+                };
                 let observed_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if observed_len != expected_len {
                     return Err(FilesystemNarError::Upstream(nar::Error::FileChanged(path.clone())));
                 }
+                bytes.truncate(expected_usize);
                 Ok(PrefetchedLeaf::RegularBuffered { executable, bytes })
             } else {
                 Ok(PrefetchedLeaf::RegularStreaming {

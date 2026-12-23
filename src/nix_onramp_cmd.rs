@@ -528,6 +528,43 @@ impl<'a> AtermCursor<'a> {
         self.src.get(self.pos).copied()
     }
 
+    /// Advance `p` past contiguous printable ASCII bytes excluding `"` and `\` using 8-byte SWAR.
+    #[inline]
+    fn scan_clean_ascii_swar(src: &[u8], mut p: usize) -> usize {
+        const LO_MASK: u64 = 0x0101_0101_0101_0101;
+        const HI_MASK: u64 = 0x8080_8080_8080_8080;
+        const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+        const BSLASH_MASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+        const CTRL_BIAS: u64 = 0x2020_2020_2020_2020;
+
+        let len = src.len();
+        while p + 8 <= len {
+            let chunk = u64::from_ne_bytes([
+                src[p],
+                src[p + 1],
+                src[p + 2],
+                src[p + 3],
+                src[p + 4],
+                src[p + 5],
+                src[p + 6],
+                src[p + 7],
+            ]);
+            // Any byte >= 0x80 sets its high bit.
+            let has_high = chunk & HI_MASK;
+            // For bytes < 0x80, (chunk - 0x20) sets high bit iff byte < 0x20.
+            let has_ctrl = chunk.wrapping_sub(CTRL_BIAS) & HI_MASK;
+            let qx = chunk ^ QUOTE_MASK;
+            let has_quote = qx.wrapping_sub(LO_MASK) & !qx & HI_MASK;
+            let bx = chunk ^ BSLASH_MASK;
+            let has_bslash = bx.wrapping_sub(LO_MASK) & !bx & HI_MASK;
+            if (has_high | has_ctrl | has_quote | has_bslash) != 0 {
+                break;
+            }
+            p += 8;
+        }
+        p
+    }
+
     /// Stream an ATerm quoted string directly into `out` as a valid JSON string literal,
     /// returning `true` if the decoded string was non-empty.
     fn stream_string_to_json(&mut self, out: &mut Vec<u8>) -> Result<bool, ()> {
@@ -539,6 +576,10 @@ impl<'a> AtermCursor<'a> {
         let mut p = self.pos;
         let mut span_start = p;
         while p < len {
+            p = Self::scan_clean_ascii_swar(src, p);
+            if p >= len {
+                break;
+            }
             let b = src[p];
             if b == b'"' {
                 if p > span_start {

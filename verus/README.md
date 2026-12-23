@@ -30,11 +30,23 @@ This directory and single-source verified crate modules define machine-checked
    - Cold-flake auto-locking devShell freshness (`decide_devshell_autolock`,
      `theorem_autolock_never_serves_stale`: any bit change in `flake.nix`, `flake.lock`,
      `attr`, or `system` forces atomic re-lock).
-3. `verus/midx_lookup_spec.rs`:
+3. `crates/crunch-rust-cache-core/src/rising_tide.rs` (single-source dual-compiled
+   with `vstd` into `crunch-rust-cache-core` and shared across Mantle, Aspen CAS,
+   `fast-daemon`, and `mantle-fast`):
+   - Sound, complete, strictly increasing sorted `u32` posting-list intersection
+     (`intersect_sorted_u32`) powering `.midx` v2 trigram search.
+   - Bounded immutable `.drv` JSON LRU cache (`DrvCacheIndex`, `len <= 64`).
+   - Path-traversal-proof Aspen QUIC keyed route validators (`validate_nixbase32_hash_32`,
+     `validate_hex_digest_64`).
+   - Zero-spawn persistent-socket batch RPC budget (`BatchFrameBudget`).
+   - Pooled-QUIC fleet `RUSTC_WRAPPER` fail-closed admission (`decide_rustc_fleet_action`).
+   - Content-addressed Verus `--no-cheating` proof cache invalidation
+     (`theorem_verus_proof_cache_invalidates_on_any_mutation`).
+4. `verus/midx_lookup_spec.rs`:
    - Overflow-free terminating `lower_bound` / `upper_bound` / `lookup_equal_range`
      soundness and completeness on sorted `.midx` key tables.
    - Fail-closed string-table offset bounds validation (`validate_midx_string_slice`).
-4. `verus/aterm_stream_spec.rs`:
+5. `verus/aterm_stream_spec.rs`:
    - Terminating single-pass ATerm `.drv` quoted string unescape & RFC 8259 JSON
      body escape state machine (`is_json_safe_body`, zero unescaped control bytes /
      quotes / backslashes, bounded `<= 6×` output expansion).
@@ -43,9 +55,6 @@ This directory and single-source verified crate modules define machine-checked
 
 ```bash
 nix run .#proofs
-# or directly:
-verus --crate-type=lib --no-cheating crates/crunch-rust-cache-core/src/quic_pool.rs
-verus --crate-type=lib --no-cheating crates/crunch-rust-cache-core/src/nix_accel.rs
-verus --no-cheating verus/midx_lookup_spec.rs
-verus --no-cheating verus/aterm_stream_spec.rs
+# or directly (force fresh Z3 check):
+nu benchmarks/bench.nu --proofs-only --no-proof-cache
 ```

@@ -79,6 +79,62 @@ struct CachedNarDigest {
 
 type CasSessionKey = (PathBuf, String, Option<String>);
 
+struct InMemoryDrvCache {
+    index: Option<crunch_rust_cache_core::rising_tide::DrvCacheIndex>,
+    payloads: Vec<String>,
+}
+
+impl InMemoryDrvCache {
+    fn new() -> Self {
+        Self {
+            index: Some(crunch_rust_cache_core::rising_tide::DrvCacheIndex::new(
+                crunch_rust_cache_core::rising_tide::MAX_DRV_CACHE_ENTRIES,
+            )),
+            payloads: Vec::new(),
+        }
+    }
+
+    fn key_for(path: &Path, meta: &fs::Metadata) -> crunch_rust_cache_core::rising_tide::DrvStatKey {
+        let h = blake3::hash(path.as_os_str().as_encoded_bytes());
+        let bytes = h.as_bytes();
+        let mut hi = [0_u8; 16];
+        let mut lo = [0_u8; 16];
+        hi.copy_from_slice(&bytes[..16]);
+        lo.copy_from_slice(&bytes[16..]);
+        crunch_rust_cache_core::rising_tide::DrvStatKey::new(
+            u128::from_be_bytes(hi),
+            u128::from_be_bytes(lo),
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.len(),
+        )
+    }
+
+    fn get(&mut self, key: crunch_rust_cache_core::rising_tide::DrvStatKey) -> Option<String> {
+        let index = self.index.take().expect("drv cache index present");
+        let (next, hit) = index.lookup_and_touch(key);
+        self.index = Some(next);
+        hit.map(|idx| self.payloads[idx].clone())
+    }
+
+    fn put(&mut self, key: crunch_rust_cache_core::rising_tide::DrvStatKey, rendered: String) {
+        let index = self.index.take().expect("drv cache index present");
+        let (next, outcome) = index.insert_or_replace(key);
+        self.index = Some(next);
+        match outcome {
+            crunch_rust_cache_core::rising_tide::DrvInsertOutcome::Inserted { slot_idx } => {
+                debug_assert_eq!(slot_idx, self.payloads.len());
+                self.payloads.push(rendered);
+            }
+            crunch_rust_cache_core::rising_tide::DrvInsertOutcome::Replaced { slot_idx }
+            | crunch_rust_cache_core::rising_tide::DrvInsertOutcome::EvictedLruAndInserted { slot_idx } => {
+                self.payloads[slot_idx] = rendered;
+            }
+        }
+    }
+}
+
 struct DaemonState {
     midx: Mutex<Option<(PathBuf, Arc<MidxIndex>)>>,
     nix_daemon: Mutex<Option<NixDaemonClient>>,
@@ -86,6 +142,7 @@ struct DaemonState {
     cas_sessions: Mutex<HashMap<CasSessionKey, Arc<RankedCasSession>>>,
     direnv_cache: Mutex<HashMap<(PathBuf, PathBuf, String), (u64, i64, String)>>,
     eval_cache: Mutex<crate::nix_accel_cmd::InMemoryEvalCache>,
+    drv_cache: Mutex<InMemoryDrvCache>,
     system: String,
 }
 
@@ -107,6 +164,7 @@ impl DaemonState {
             cas_sessions: Mutex::new(HashMap::new()),
             direnv_cache: Mutex::new(HashMap::new()),
             eval_cache: Mutex::new(crate::nix_accel_cmd::InMemoryEvalCache::new()),
+            drv_cache: Mutex::new(InMemoryDrvCache::new()),
             system,
         }
     }
@@ -236,8 +294,14 @@ pub(crate) fn default_fast_socket_path() -> PathBuf {
     PathBuf::from("/tmp/mantle-fast.sock")
 }
 
-/// Start the blocking `mantle fast-daemon` Unix socket server.
-pub(crate) fn run_fast_daemon(socket: Option<&Path>) -> Result<(), RunError> {
+/// Start the blocking `mantle fast-daemon` Unix socket server with optional loopback
+/// Nix binary-cache HTTP substituter backed by the pooled Ed25519 QUIC mesh.
+pub(crate) fn run_fast_daemon_with_options(
+    socket: Option<&Path>,
+    substituter_port: Option<u16>,
+    peers: Option<&Path>,
+    host: Option<&str>,
+) -> Result<(), RunError> {
     let sock_path = socket.map(Path::to_path_buf).unwrap_or_else(default_fast_socket_path);
     if let Some(parent) = sock_path.parent()
         && !parent.as_os_str().is_empty()
@@ -254,6 +318,16 @@ pub(crate) fn run_fast_daemon(socket: Option<&Path>) -> Result<(), RunError> {
     let state = Arc::new(DaemonState::new(system));
     eprintln!("mantle fast-daemon listening on {}", sock_path.display());
 
+    if let Some(port) = substituter_port {
+        let sub_state = Arc::clone(&state);
+        let peers_path =
+            peers.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/etc/kiln/mantle-cas-peers.json"));
+        let host_name = host.map(str::to_string).unwrap_or_else(|| hostname_best_effort());
+        let _ = std::thread::Builder::new().name("mantle-substituter".to_string()).spawn(move || {
+            let _ = serve_loopback_nix_substituter(port, peers_path, host_name, sub_state);
+        });
+    }
+
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
             continue;
@@ -266,13 +340,139 @@ pub(crate) fn run_fast_daemon(socket: Option<&Path>) -> Result<(), RunError> {
     Ok(())
 }
 
-fn handle_connection(mut stream: UnixStream, state: &DaemonState) -> io::Result<()> {
+fn hostname_best_effort() -> String {
+    fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+fn serve_loopback_nix_substituter(
+    port: u16,
+    peers_path: PathBuf,
+    host_name: String,
+    state: Arc<DaemonState>,
+) -> io::Result<()> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+    eprintln!("mantle loopback Nix substituter listening on http://127.0.0.1:{port}");
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else {
+            continue;
+        };
+        let state_ref = Arc::clone(&state);
+        let peers_ref = peers_path.clone();
+        let host_ref = host_name.clone();
+        let _ = std::thread::Builder::new().name("mantle-sub-req".to_string()).spawn(move || {
+            let _ = handle_substituter_http(&mut stream, &peers_ref, &host_ref, &state_ref);
+        });
+    }
+    Ok(())
+}
+
+fn handle_substituter_http(
+    stream: &mut std::net::TcpStream,
+    peers_path: &Path,
+    host_name: &str,
+    state: &DaemonState,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let req = read_request(&mut stream)?;
-    let resp = dispatch_request(&req, state);
-    write_response(&mut stream, &resp)?;
+    let mut req_buf = [0_u8; 4096];
+    let n = stream.read(&mut req_buf)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if method != "GET" && method != "HEAD" {
+        return write_http_simple(
+            stream,
+            405,
+            "Method Not Allowed",
+            "text/plain",
+            b"method not allowed\n",
+            method == "HEAD",
+        );
+    }
+    if path == "/nix-cache-info" {
+        let info = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n";
+        return write_http_simple(stream, 200, "OK", "text/x-nix-cache-info", info, method == "HEAD");
+    }
+    if let Some(hash) = path.strip_prefix('/').and_then(|s| s.strip_suffix(".narinfo"))
+        && crunch_rust_cache_core::rising_tide::validate_nixbase32_hash_32(hash.as_bytes())
+    {
+        let session = state.get_or_open_cas_session(peers_path, host_name, Some("rust-cache")).ok();
+        if let Ok(summary) = crate::nix_accel_cmd::pull_through_nix_cache_to_aspen(
+            hash,
+            crate::nix_accel_cmd::DEFAULT_UPSTREAM_NIX_CACHE,
+            peers_path,
+            host_name,
+            None,
+            true,
+            session.as_deref(),
+        ) && let (Some(obj_id), Some(sha256_hex)) = (summary.blake3_object_id, summary.nar_sha256_hex)
+        {
+            let body = format!(
+                "StorePath: {}\nURL: nar/{obj_id}.nar\nCompression: none\nNarHash: sha256:{sha256_hex}\nNarSize: {}\n",
+                summary.store_path, summary.bytes
+            );
+            return write_http_simple(stream, 200, "OK", "text/x-nix-narinfo", body.as_bytes(), method == "HEAD");
+        }
+        return write_http_simple(stream, 404, "Not Found", "text/plain", b"not found\n", method == "HEAD");
+    }
+    if let Some(obj_hex) = path.strip_prefix("/nar/").and_then(|s| s.strip_suffix(".nar"))
+        && crunch_rust_cache_core::rising_tide::validate_hex_digest_64(obj_hex.as_bytes())
+        && let Ok(obj_id) = crunch_rust_cache_core::cas_http::CasObjectId::parse(obj_hex)
+        && let Ok(session) = state.get_or_open_cas_session(peers_path, host_name, Some("rust-cache"))
+        && let Ok((_peer, bytes)) = session.fetch_object(&obj_id)
+    {
+        return write_http_simple(stream, 200, "OK", "application/x-nix-archive", &bytes, method == "HEAD");
+    }
+    write_http_simple(stream, 404, "Not Found", "text/plain", b"not found\n", method == "HEAD")
+}
+
+fn write_http_simple(
+    stream: &mut std::net::TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
     stream.flush()
+}
+
+fn handle_connection(mut stream: UnixStream, state: &DaemonState) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut budget = crunch_rust_cache_core::rising_tide::BatchFrameBudget::new();
+    loop {
+        let req = match read_request(&mut stream) {
+            Ok(req) => req,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let approx_bytes: usize = req.args.iter().map(String::len).sum::<usize>().saturating_add(64);
+        let Some(next_budget) = budget.try_admit(approx_bytes) else {
+            return Ok(());
+        };
+        budget = next_budget;
+        let resp = dispatch_request(&req, state);
+        write_response(&mut stream, &resp)?;
+        stream.flush()?;
+    }
 }
 
 fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
@@ -476,8 +676,29 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             }
             ok_text(out)
         }
-        // 10. `compat nix derivation show <drv...>`
+        // 10. `compat nix derivation show <drv...>` (Verus-verified `DrvCacheIndex` for immutable `/nix/store/*.drv`)
         ["compat", "nix", "derivation", "show", rest @ ..] if !rest.is_empty() => {
+            if rest.len() == 1 && rest[0].starts_with("/nix/store/") && rest[0].ends_with(".drv") {
+                let drv_path = Path::new(rest[0]);
+                if let Ok(meta) = fs::metadata(drv_path) {
+                    let key = InMemoryDrvCache::key_for(drv_path, &meta);
+                    if let Ok(mut cache) = state.drv_cache.lock()
+                        && let Some(hit) = cache.get(key)
+                    {
+                        return ok_text(hit);
+                    }
+                    let os_args: Vec<OsString> = rest.iter().map(OsString::from).collect();
+                    return match nix_onramp_cmd::render_compat_nix_derivation_show(&os_args) {
+                        Ok(out) => {
+                            if let Ok(mut cache) = state.drv_cache.lock() {
+                                cache.put(key, out.clone());
+                            }
+                            ok_text(out)
+                        }
+                        Err(err) => err_text(err.to_string()),
+                    };
+                }
+            }
             let os_args: Vec<OsString> = rest.iter().map(OsString::from).collect();
             match nix_onramp_cmd::render_compat_nix_derivation_show(&os_args) {
                 Ok(out) => ok_text(out),
@@ -656,6 +877,67 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 }
             }
             Response::Fallback
+        }
+        // 16. `rust-cache rustc-wrap [--peers <p>] [--host <h>] [--skip-local-cache] -- <rustc> <args...>`
+        ["rust-cache", "rustc-wrap", rest @ ..] => {
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
+            let mut skip_local_cache = false;
+            let mut i = 0usize;
+            let mut cmd_start: Option<usize> = None;
+            while i < rest.len() {
+                match rest[i] {
+                    "--" => {
+                        cmd_start = Some(i + 1);
+                        break;
+                    }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--skip-local-cache" => {
+                        skip_local_cache = true;
+                        i += 1;
+                    }
+                    _ => {
+                        cmd_start = Some(i);
+                        break;
+                    }
+                }
+            }
+            let Some(start) = cmd_start else {
+                return Response::Fallback;
+            };
+            let cmd_slice = &rest[start..];
+            let Some((rustc_bin, rustc_args)) = cmd_slice.split_first() else {
+                return Response::Fallback;
+            };
+            let owned_args: Vec<String> = rustc_args.iter().map(|s| (*s).to_string()).collect();
+            let peers_path = peers.map(|p| resolve_path(&req.cwd, p));
+            let session = peers_path
+                .as_deref()
+                .zip(host)
+                .and_then(|(p, h)| state.get_or_open_cas_session(p, h, Some("rust-cache")).ok());
+            match crate::nix_accel_cmd::run_rustc_fleet_wrap(
+                &req.cwd,
+                rustc_bin,
+                &owned_args,
+                peers_path.as_deref(),
+                host,
+                session.as_deref(),
+                skip_local_cache,
+            ) {
+                Ok(res) => Response::Handled {
+                    exit_code: res.exit_code,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                },
+                Err(err) => err_text(err.to_string()),
+            }
         }
         _ => Response::Fallback,
     }

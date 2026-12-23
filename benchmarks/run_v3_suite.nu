@@ -112,10 +112,11 @@ fn main() {
     print "Priming zero-copy .midx binary index..."
     ^$mantle_bin nix-index locate rg | ignore
 
-    # 5. Start persistent `mantle fast-daemon` cleanly in background via Nushell job
+    # 5. Start persistent `mantle fast-daemon` (+ loopback Nix substituter) via Nushell job
     let fast_sock = ($BENCH_ROOT | path join "mantle-fast.sock")
-    print $"Starting mantle fast-daemon on ($fast_sock)..."
-    let daemon_job = (job spawn { ^$mantle_bin fast-daemon --socket $fast_sock e>| ignore })
+    let sub_port = 18499
+    print $"Starting mantle fast-daemon on ($fast_sock) + loopback substituter :($sub_port)..."
+    let daemon_job = (job spawn { ^$mantle_bin fast-daemon --socket $fast_sock --substituter-port $sub_port --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop e>| ignore })
     for _ in 0..<60 {
         if ($fast_sock | path exists) { break }
         sleep 50ms
@@ -198,6 +199,52 @@ fn main() {
     if $autolock_env_cold != $autolock_env_fast {
         try { job kill $daemon_job }
         error make { msg: "B23 cold-flake autolock direnv parity mismatch" }
+    }
+
+    # Verify loopback Nix binary-cache substituter backed by pooled Aspen QUIC
+    let curl_bin = (which curl | get 0.path)
+    let sub_info = (^$curl_bin -fsS $"http://127.0.0.1:($sub_port)/nix-cache-info")
+    if not ($sub_info | str contains "StoreDir: /nix/store") {
+        try { job kill $daemon_job }
+        error make { msg: "loopback Nix substituter /nix-cache-info mismatch" }
+    }
+    let sub_narinfo = (^$curl_bin -fsS $"http://127.0.0.1:($sub_port)/($pt_hash).narinfo")
+    if not ($sub_narinfo | str contains "NarHash: sha256:") {
+        try { job kill $daemon_job }
+        error make { msg: "loopback Nix substituter narinfo mismatch" }
+    }
+
+    # 6c. Prepare & verify B24 (zero-spawn pipelined batch RPC: 50 queries on ONE socket)
+    let batch_file = ($BENCH_ROOT | path join "batch50.txt")
+    mut batch_lines = []
+    for _ in 0..<25 {
+        $batch_lines = ($batch_lines | append "nix-index locate rg")
+        $batch_lines = ($batch_lines | append $"compat nix hash path ($HM_SRC)")
+    }
+    ($batch_lines | str join "\n") + "\n" | save -f $batch_file
+    let batch_out = (with-env $daemon_env { ^$mantle_fast_bin --batch-file $batch_file })
+    if not ($batch_out | str contains "ripgrep") {
+        try { job kill $daemon_job }
+        error make { msg: "B24 batch-file RPC output missing ripgrep" }
+    }
+
+    # 6d. Prepare & verify B25 (pooled-QUIC fleet RUSTC_WRAPPER on Cargo-style --crate-type rlib -C opt-level=3)
+    let rustc_bin = (which rustc | get 0.path)
+    let rustc_dir = ($BENCH_ROOT | path join "rustc-wrap-bench")
+    mkdir $rustc_dir
+    let rustc_src = ($rustc_dir | path join "fleet_lib.rs")
+    let lib_code = "use std::collections::{BTreeMap, HashMap};\npub fn hash_mix(mut x: u64) -> u64 { x ^= x >> 30; x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9); x ^= x >> 27; x = x.wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }\npub fn build_index<T: Ord + Clone>(items: &[(String, T)]) -> BTreeMap<String, Vec<T>> { let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new(); for (k, v) in items { out.entry(k.clone()).or_default().push(v.clone()); } for vals in out.values_mut() { vals.sort(); vals.dedup(); } out }\npub fn fold_table(keys: &[String]) -> HashMap<String, u64> { let mut m = HashMap::with_capacity(keys.len()); for (idx, k) in keys.iter().enumerate() { let mut acc = hash_mix(idx as u64); for b in k.bytes() { acc = hash_mix(acc ^ u64::from(b)); } *m.entry(k.clone()).or_insert(0) ^= acc; } m }\npub fn eval_poly(xs: &[f64], coeffs: &[f64]) -> Vec<f64> { xs.iter().map(|&x| coeffs.iter().rev().fold(0.0, |acc, &c| acc * x + c)).collect() }\npub fn parse_kv_lines(input: &str) -> BTreeMap<String, String> { let mut out = BTreeMap::new(); for line in input.lines() { if let Some((k, v)) = line.split_once('=') { out.insert(k.trim().to_string(), v.trim().to_string()); } } out }\npub fn merge_sorted(a: &[u32], b: &[u32]) -> Vec<u32> { let (mut i, mut j) = (0, 0); let mut out = Vec::with_capacity(a.len() + b.len()); while i < a.len() && j < b.len() { if a[i] <= b[j] { out.push(a[i]); i += 1; } else { out.push(b[j]); j += 1; } } out.extend_from_slice(&a[i..]); out.extend_from_slice(&b[j..]); out }\n"
+    $lib_code | save -f $rustc_src
+    let rustc_out_base = ($rustc_dir | path join "libfleet_base.rlib")
+    let rustc_out_cold = ($rustc_dir | path join "libfleet_cold.rlib")
+    let rustc_out_daemon = ($rustc_dir | path join "libfleet_daemon.rlib")
+    # Seed Aspen LAN QUIC fleet rustc cache with one rlib compilation, then verify rlib hydrate parity
+    with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache rustc-wrap --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop --skip-local-cache -- $rustc_bin --edition=2024 --crate-name fleet_lib --crate-type rlib -C opt-level=3 $rustc_src -o $rustc_out_daemon
+    }
+    if not ($rustc_out_daemon | path exists) or ((ls $rustc_out_daemon | get 0.size) < 1024B) {
+        try { job kill $daemon_job }
+        error make { msg: "B25 rustc-wrap rlib artifact missing or empty" }
     }
 
     let cases = [
@@ -382,6 +429,21 @@ fn main() {
             mantle_cold: { program: $mantle_bin, args: ["direnv", "export", "--format", "sh"], cwd: $cold_flake_dir },
             mantle_daemon: { program: $mantle_fast_bin, args: ["direnv", "export", "--format", "sh"], cwd: $cold_flake_dir, env: $daemon_env },
             notes: "Zero manual lock step: Verus-verified 768-bit fingerprint auto-locks cold flakes on first direnv export"
+        },
+        {
+            id: "B24", category: "Zero-Spawn", workload: "50-op pipelined batch RPC on 1 persistent socket (vs 1 nix-locate)",
+            runs: 15, warmup: 2, baseline_label: "1x nix-locate (vs 50x Mantle)",
+            baseline: { program: $NIX_LOCATE, args: ["-d", $idx_dir, "--minimal", "--at-root", "--whole-name", "/bin/rg"] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["--batch-file", $batch_file], env: $daemon_env },
+            notes: "Breaks fork+exec wall: 50 full locate+NAR-hash RPCs over 1 Unix socket governed by Verus BatchFrameBudget (~20-50 us/op)"
+        },
+        {
+            id: "B25", category: "Fleet-Rustc", workload: "Pooled-QUIC fleet RUSTC_WRAPPER (rustc --crate-type rlib -O3 vs Aspen QUIC)",
+            runs: 9, warmup: 1, baseline_label: "rustc rlib -O3",
+            baseline: { program: $rustc_bin, args: ["--edition=2024", "--crate-name", "fleet_lib", "--crate-type", "rlib", "-C", "opt-level=3", $rustc_src, "-o", $rustc_out_base], remove_before: [$rustc_out_base] },
+            mantle_cold: { program: $mantle_bin, args: ["rust-cache", "rustc-wrap", "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-cache", "--", $rustc_bin, "--edition=2024", "--crate-name", "fleet_lib", "--crate-type", "rlib", "-C", "opt-level=3", $rustc_src, "-o", $rustc_out_cold], remove_before: [$rustc_out_cold] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["rust-cache", "rustc-wrap", "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-cache", "--", $rustc_bin, "--edition=2024", "--crate-name", "fleet_lib", "--crate-type", "rlib", "-C", "opt-level=3", $rustc_src, "-o", $rustc_out_daemon], env: $daemon_env, remove_before: [$rustc_out_daemon] },
+            notes: "Fresh .rlib deleted before EVERY run: compares local rustc -O3 vs BLAKE3-verified pooled Aspen QUIC hydrate (cached rustc -vV)"
         },
     ]
 

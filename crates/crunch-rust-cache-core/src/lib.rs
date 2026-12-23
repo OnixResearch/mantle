@@ -26,6 +26,7 @@ pub mod nix_accel;
 pub mod quic_pool;
 pub mod quorum;
 pub mod repro_diff;
+pub mod rising_tide;
 pub mod rustc_argv;
 pub mod slots;
 use std::collections::BTreeMap;

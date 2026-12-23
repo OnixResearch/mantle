@@ -650,6 +650,39 @@ impl RankedCasSession {
         }
         Err(RunError::Build(format!("cas-http-not-found:{object_id}")))
     }
+
+    pub(crate) fn get_keyed_json(
+        &self,
+        namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
+        key: &str,
+    ) -> Option<(String, Vec<u8>)> {
+        for (peer_host, endpoint) in &self.candidates {
+            if let CasPeerEndpoint::Iroh { endpoint_id, alpn } = endpoint
+                && let Some(client) = self.iroh_client.as_ref()
+                && let Ok(Some(bytes)) = client.get_keyed_json(endpoint_id, alpn, namespace, key)
+            {
+                return Some((peer_host.clone(), bytes));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn put_keyed_json(
+        &self,
+        namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
+        key: &str,
+        bytes: &[u8],
+    ) -> Option<String> {
+        for (peer_host, endpoint) in &self.candidates {
+            if let CasPeerEndpoint::Iroh { endpoint_id, alpn } = endpoint
+                && let Some(client) = self.iroh_client.as_ref()
+                && client.put_keyed_json(endpoint_id, alpn, namespace, key, bytes).is_ok()
+            {
+                return Some(peer_host.clone());
+            }
+        }
+        None
+    }
 }
 
 pub(crate) fn push_bytes_to_manifest_peer(

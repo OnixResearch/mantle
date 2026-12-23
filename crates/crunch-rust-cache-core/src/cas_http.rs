@@ -48,7 +48,8 @@ pub const SHARED_RUST_V1_PREFIX: &str = "/mantle-rust-shared-v1/";
 /// Shared Rust cache HTTP client protocol directory prefix (`HttpRustResultSource` default root).
 pub const SHARED_RUST_UNIT_V1_PREFIX: &str = "/rust-unit-v1/";
 
-/// Shared Rust cache combined prefix when `HttpRustResultSource` base URL ends with `/mantle-rust-shared-v1`.
+/// Shared Rust cache combined prefix when `HttpRustResultSource` base URL ends with
+/// `/mantle-rust-shared-v1`.
 pub const SHARED_RUST_COMBINED_PREFIX: &str = "/mantle-rust-shared-v1/rust-unit-v1/";
 
 /// Iroh ALPN identifier for Mantle peer CAS mesh transport.
@@ -171,7 +172,8 @@ impl From<CasObjectId> for String {
 pub enum SharedRustCasRoute {
     /// `GET .../actions/<action_digest>.json` -> `SharedSourceLookup` JSON.
     ActionLookup { action_id: CasObjectId },
-    /// `GET|PUT .../actions/<action_digest>/<envelope_digest>.json` -> immutable candidate claim JSON.
+    /// `GET|PUT .../actions/<action_digest>/<envelope_digest>.json` -> immutable candidate claim
+    /// JSON.
     ActionCandidate {
         action_id: CasObjectId,
         envelope_id: CasObjectId,
@@ -206,6 +208,35 @@ impl SharedRustCasRoute {
     }
 }
 
+/// Fleet-wide keyed metadata namespaces backed by Verus-verified path-safe keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasKeyedNamespace {
+    /// `/v1/cas/narinfo/<32-nixbase32>.json` — signed `cache.nixos.org` -> Aspen pull-through
+    /// index.
+    Narinfo,
+    /// `/v1/cas/eval-cache/<64-hex>.json` — BLAKE3-verified Nix-eval cache envelope.
+    EvalCache,
+    /// `/v1/cas/rustc-cache/<64-hex>.json` — BLAKE3-verified `rustc-wrap` action -> object
+    /// manifest.
+    RustcCache,
+}
+
+impl CasKeyedNamespace {
+    #[must_use]
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Narinfo => "narinfo",
+            Self::EvalCache => "eval-cache",
+            Self::RustcCache => "rustc-cache",
+        }
+    }
+
+    #[must_use]
+    pub fn canonical_path(self, key: &str) -> String {
+        format!("/v1/cas/{}/{key}.json", self.dir_name())
+    }
+}
+
 /// Pure parsed CAS HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasRequest {
@@ -215,6 +246,8 @@ pub enum CasRequest {
     PutObject(CasObjectId),
     GetSharedRust(SharedRustCasRoute),
     PutSharedRust(SharedRustCasRoute),
+    GetKeyed { namespace: CasKeyedNamespace, key: String },
+    PutKeyed { namespace: CasKeyedNamespace, key: String },
 }
 
 /// Pure CAS HTTP response model.
@@ -493,7 +526,42 @@ pub fn parse_cas_request(method: &str, path: &str) -> Result<CasRequest, CasHttp
         return parse_shared_rust_request(method, shared_rest);
     }
 
+    if let Some(keyed) = parse_keyed_fleet_request(method, path) {
+        return keyed;
+    }
+
     Err(CasHttpError::NotFound(path.to_string()))
+}
+
+fn parse_keyed_fleet_request(method: &str, path: &str) -> Option<Result<CasRequest, CasHttpError>> {
+    let (namespace, raw_key, valid) = if let Some(rest) = path.strip_prefix("/v1/cas/narinfo/") {
+        let Some(key) = rest.strip_suffix(".json") else {
+            return Some(Err(CasHttpError::MalformedRequest(format!("invalid-narinfo-key:{rest}"))));
+        };
+        (CasKeyedNamespace::Narinfo, key, crate::rising_tide::validate_nixbase32_hash_32(key.as_bytes()))
+    } else if let Some(rest) = path.strip_prefix("/v1/cas/eval-cache/") {
+        let Some(key) = rest.strip_suffix(".json") else {
+            return Some(Err(CasHttpError::MalformedRequest(format!("invalid-eval-cache-key:{rest}"))));
+        };
+        (CasKeyedNamespace::EvalCache, key, crate::rising_tide::validate_hex_digest_64(key.as_bytes()))
+    } else if let Some(rest) = path.strip_prefix("/v1/cas/rustc-cache/") {
+        let Some(key) = rest.strip_suffix(".json") else {
+            return Some(Err(CasHttpError::MalformedRequest(format!("invalid-rustc-cache-key:{rest}"))));
+        };
+        (CasKeyedNamespace::RustcCache, key, crate::rising_tide::validate_hex_digest_64(key.as_bytes()))
+    } else {
+        return None;
+    };
+
+    if !valid {
+        return Some(Err(CasHttpError::InvalidObjectId(raw_key.to_string())));
+    }
+    let key = raw_key.to_string();
+    Some(match method {
+        "GET" => Ok(CasRequest::GetKeyed { namespace, key }),
+        "PUT" => Ok(CasRequest::PutKeyed { namespace, key }),
+        other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
+    })
 }
 
 fn parse_shared_rust_request(method: &str, rest: &str) -> Result<CasRequest, CasHttpError> {
@@ -1725,7 +1793,11 @@ mantle_cas_peer_hit_rate_permille 750\n";
         let envelope = CasObjectId::parse(&"b".repeat(64)).unwrap();
         let object = CasObjectId::parse(&"c".repeat(64)).unwrap();
 
-        for prefix in [SHARED_RUST_V1_PREFIX, SHARED_RUST_UNIT_V1_PREFIX, SHARED_RUST_COMBINED_PREFIX] {
+        for prefix in [
+            SHARED_RUST_V1_PREFIX,
+            SHARED_RUST_UNIT_V1_PREFIX,
+            SHARED_RUST_COMBINED_PREFIX,
+        ] {
             assert_eq!(
                 parse_cas_request("GET", &format!("{prefix}actions/{action}.json")).unwrap(),
                 CasRequest::GetSharedRust(SharedRustCasRoute::ActionLookup {

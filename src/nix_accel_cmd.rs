@@ -591,7 +591,18 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
 
     let idx_dir = xdg_cache_root().join("pull-through-index");
     let idx_path = idx_dir.join(format!("{store_hash}.json"));
-    let idx_rec = fs::read(&idx_path).ok().and_then(|raw| serde_json::from_slice::<PullThroughIndexRecord>(&raw).ok());
+    let mut idx_rec =
+        fs::read(&idx_path).ok().and_then(|raw| serde_json::from_slice::<PullThroughIndexRecord>(&raw).ok());
+    if idx_rec.is_none()
+        && !local_present
+        && let Some(session) = session_ref
+        && let Some((_peer, raw)) =
+            session.get_keyed_json(crunch_rust_cache_core::cas_http::CasKeyedNamespace::Narinfo, &store_hash)
+        && let Ok(remote_rec) = serde_json::from_slice::<PullThroughIndexRecord>(&raw)
+    {
+        let _ = atomic_write_bytes(&idx_path, &raw);
+        idx_rec = Some(remote_rec);
+    }
 
     let mut aspen_hit = false;
     let mut aspen_blake3_ok = false;
@@ -708,6 +719,11 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
             let encoded = serde_json::to_vec(&record)
                 .map_err(|err| RunError::Internal(format!("serializing pull-through index: {err}")))?;
             atomic_write_bytes(&idx_path, &encoded)?;
+            let _ = session.put_keyed_json(
+                crunch_rust_cache_core::cas_http::CasKeyedNamespace::Narinfo,
+                &store_hash,
+                &encoded,
+            );
             if let Some(out) = out_nar {
                 atomic_write_bytes(out, &nar_bytes)?;
             }
@@ -860,6 +876,306 @@ pub(crate) fn ensure_cold_flake_devshell_autolock(
                 .map_err(|err| RunError::Internal(format!("serializing devshell fingerprint: {err}")))?;
             atomic_write_bytes(&fp_path, &fp_bytes)?;
             Ok(Some(lock))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 4: Pooled-QUIC Fleet `RUSTC_WRAPPER` (`mantle rust-cache rustc-wrap`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RustcFleetManifest {
+    schema: String,
+    action_key: String,
+    artifact_blake3: String,
+    is_executable: bool,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct RustcWrapResult {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+fn find_rustc_output_path(cwd: &Path, args: &[String]) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "-o"
+            && let Some(out) = args.get(i + 1)
+        {
+            let p = Path::new(out);
+            return Some(if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) });
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cached_rustc_version(rustc_bin: &str) -> Vec<u8> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use std::time::UNIX_EPOCH;
+
+    type VersionCacheKey = (PathBuf, u64, u64, u32);
+    static RUSTC_VV_CACHE: OnceLock<Mutex<HashMap<VersionCacheKey, Vec<u8>>>> = OnceLock::new();
+
+    let canon = fs::canonicalize(rustc_bin).unwrap_or_else(|_| PathBuf::from(rustc_bin));
+    let key = fs::metadata(&canon).ok().map(|meta| {
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        (
+            canon.clone(),
+            meta.len(),
+            modified.map_or(0, |d| d.as_secs()),
+            modified.map_or(0, |d| d.subsec_nanos()),
+        )
+    });
+
+    if let Some(ref k) = key {
+        let map = RUSTC_VV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = map.lock()
+            && let Some(cached) = guard.get(k)
+        {
+            return cached.clone();
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(k.0.as_os_str().as_encoded_bytes());
+        h.update(&k.1.to_le_bytes());
+        h.update(&k.2.to_le_bytes());
+        h.update(&k.3.to_le_bytes());
+        let disk_path = xdg_cache_root().join("rustc-fleet-cache").join(format!("vv-{}.txt", h.finalize().to_hex()));
+        if let Ok(disk_bytes) = fs::read(&disk_path)
+            && !disk_bytes.is_empty()
+        {
+            if let Ok(mut guard) = map.lock() {
+                guard.insert(k.clone(), disk_bytes.clone());
+            }
+            return disk_bytes;
+        }
+        let fresh = Command::new(rustc_bin).arg("-vV").output().map(|o| o.stdout).unwrap_or_default();
+        if !fresh.is_empty() {
+            let _ = atomic_write_bytes(&disk_path, &fresh);
+            if let Ok(mut guard) = map.lock() {
+                guard.insert(k.clone(), fresh.clone());
+            }
+        }
+        return fresh;
+    }
+
+    Command::new(rustc_bin).arg("-vV").output().map(|o| o.stdout).unwrap_or_default()
+}
+
+fn compute_rustc_action_key(cwd: &Path, rustc_bin: &str, args: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle.rustc-fleet-action.v1\0");
+    hasher.update(rustc_bin.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&cached_rustc_version(rustc_bin));
+    hasher.update(&[0]);
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-o" {
+            i += 2;
+            continue;
+        }
+        hasher.update(arg.as_bytes());
+        hasher.update(&[0]);
+        if !arg.starts_with('-') && arg.ends_with(".rs") {
+            let p = if Path::new(arg).is_absolute() {
+                PathBuf::from(arg)
+            } else {
+                cwd.join(arg)
+            };
+            hash_bounded_file(&mut hasher, arg, &p);
+        }
+        if let Some((_, extern_path)) = arg.split_once('=')
+            && (extern_path.ends_with(".rlib") || extern_path.ends_with(".rmeta") || extern_path.ends_with(".so"))
+        {
+            let p = if Path::new(extern_path).is_absolute() {
+                PathBuf::from(extern_path)
+            } else {
+                cwd.join(extern_path)
+            };
+            hash_bounded_file(&mut hasher, extern_path, &p);
+        }
+        i += 1;
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn write_artifact_with_mode(path: &Path, bytes: &[u8], executable: bool) -> Result<(), RunError> {
+    atomic_write_bytes(path, bytes)?;
+    if executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+/// Pooled-QUIC fleet `RUSTC_WRAPPER` governed by Verus-verified `decide_rustc_fleet_action`.
+pub(crate) fn run_rustc_fleet_wrap(
+    cwd: &Path,
+    rustc_bin: &str,
+    args: &[String],
+    peers: Option<&Path>,
+    host: Option<&str>,
+    existing_session: Option<&RankedCasSession>,
+    skip_local_cache: bool,
+) -> Result<RustcWrapResult, RunError> {
+    let Some(out_path) = find_rustc_output_path(cwd, args) else {
+        let output = Command::new(rustc_bin)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|err| RunError::Internal(format!("spawning {rustc_bin}: {err}")))?;
+        return Ok(RustcWrapResult {
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        });
+    };
+
+    let action_key = compute_rustc_action_key(cwd, rustc_bin, args);
+    let cache_dir = xdg_cache_root().join("rustc-fleet-cache");
+    let meta_path = cache_dir.join(format!("{action_key}.meta.json"));
+    let bin_path = cache_dir.join(format!("{action_key}.bin"));
+
+    let mut local_hit = false;
+    let mut local_blake3_ok = false;
+    let mut local_bytes: Option<Vec<u8>> = None;
+    let mut local_meta =
+        fs::read(&meta_path).ok().and_then(|raw| serde_json::from_slice::<RustcFleetManifest>(&raw).ok());
+
+    if !skip_local_cache
+        && let Some(ref meta) = local_meta
+        && let Ok(bytes) = fs::read(&bin_path)
+    {
+        local_hit = true;
+        local_blake3_ok = blake3::hash(&bytes).to_hex().as_str() == meta.artifact_blake3;
+        if local_blake3_ok {
+            local_bytes = Some(bytes);
+        }
+    }
+
+    let owned_session = if !(local_hit && local_blake3_ok)
+        && existing_session.is_none()
+        && let (Some(p), Some(h)) = (peers, host)
+    {
+        RankedCasSession::open(p, h, Some("rust-cache")).ok()
+    } else {
+        None
+    };
+    let session_ref = existing_session.or(owned_session.as_ref());
+
+    let mut aspen_hit = false;
+    let mut aspen_blake3_ok = false;
+    let mut aspen_bytes: Option<Vec<u8>> = None;
+    let mut aspen_meta: Option<RustcFleetManifest> = None;
+
+    if !(local_hit && local_blake3_ok)
+        && let Some(session) = session_ref
+    {
+        let meta_candidate = local_meta.clone().or_else(|| {
+            session
+                .get_keyed_json(crunch_rust_cache_core::cas_http::CasKeyedNamespace::RustcCache, &action_key)
+                .and_then(|(_, raw)| serde_json::from_slice::<RustcFleetManifest>(&raw).ok())
+        });
+        if let Some(meta) = meta_candidate
+            && let Ok(obj_id) = CasObjectId::parse(&meta.artifact_blake3)
+            && let Ok((_peer, bytes)) = session.fetch_object(&obj_id)
+        {
+            aspen_hit = true;
+            aspen_blake3_ok = blake3::hash(&bytes).to_hex().as_str() == meta.artifact_blake3;
+            if aspen_blake3_ok {
+                aspen_bytes = Some(bytes);
+                aspen_meta = Some(meta);
+            }
+        }
+    }
+
+    match crunch_rust_cache_core::rising_tide::decide_rustc_fleet_action(
+        local_hit,
+        local_blake3_ok,
+        aspen_hit,
+        aspen_blake3_ok,
+    ) {
+        crunch_rust_cache_core::rising_tide::RustcFleetAction::RestoreFromLocal => {
+            let bytes = local_bytes.unwrap_or_default();
+            let exec = local_meta.as_ref().is_some_and(|m| m.is_executable);
+            write_artifact_with_mode(&out_path, &bytes, exec)?;
+            Ok(RustcWrapResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+        crunch_rust_cache_core::rising_tide::RustcFleetAction::RestoreFromAspenAndSaveLocal => {
+            let bytes = aspen_bytes.unwrap_or_default();
+            let meta = aspen_meta.expect("aspen manifest present on verified hit");
+            if !skip_local_cache {
+                let _ = atomic_write_bytes(&bin_path, &bytes);
+            }
+            if local_meta.is_none()
+                && let Ok(encoded) = serde_json::to_vec(&meta)
+            {
+                let _ = atomic_write_bytes(&meta_path, &encoded);
+            }
+            write_artifact_with_mode(&out_path, &bytes, meta.is_executable)?;
+            Ok(RustcWrapResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+        crunch_rust_cache_core::rising_tide::RustcFleetAction::CompileLocallyAndPublish => {
+            let output = Command::new(rustc_bin)
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .map_err(|err| RunError::Internal(format!("spawning {rustc_bin}: {err}")))?;
+            let exit_code = output.status.code().unwrap_or(1);
+            if exit_code == 0
+                && let Ok(bytes) = fs::read(&out_path)
+                && bytes.len() <= MAX_CAS_OBJECT_BYTES
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let is_executable = fs::metadata(&out_path).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0);
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                let manifest = RustcFleetManifest {
+                    schema: "mantle.rustc-fleet-manifest.v1".to_string(),
+                    action_key: action_key.clone(),
+                    artifact_blake3: digest.clone(),
+                    is_executable,
+                    bytes: bytes.len(),
+                };
+                if let Ok(encoded) = serde_json::to_vec(&manifest) {
+                    let _ = atomic_write_bytes(&meta_path, &encoded);
+                    if !skip_local_cache {
+                        let _ = atomic_write_bytes(&bin_path, &bytes);
+                    }
+                    if let Some(session) = session_ref
+                        && let Ok(obj_id) = CasObjectId::parse(&digest)
+                        && session.push_object(&obj_id, &bytes).is_ok()
+                    {
+                        let _ = session.put_keyed_json(
+                            crunch_rust_cache_core::cas_http::CasKeyedNamespace::RustcCache,
+                            &action_key,
+                            &encoded,
+                        );
+                    }
+                }
+                local_meta = Some(manifest);
+            }
+            let _ = local_meta;
+            Ok(RustcWrapResult {
+                exit_code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })
         }
     }
 }

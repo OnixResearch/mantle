@@ -177,8 +177,100 @@ fn try_dispatch(args: &[std::ffi::OsString]) -> io::Result<Option<ExitCode>> {
     }
 }
 
+fn encode_request_frame(req: &mut Vec<u8>, cwd: &[u8], args: &[&[u8]], env_pairs: &[(&str, std::ffi::OsString)]) {
+    req.clear();
+    req.extend_from_slice(MAGIC);
+    put_bytes(req, cwd);
+    put_u32(req, u32::try_from(args.len()).unwrap_or(0));
+    for a in args {
+        put_bytes(req, a);
+    }
+    put_u32(req, u32::try_from(env_pairs.len()).unwrap_or(0));
+    for (k, v) in env_pairs {
+        put_bytes(req, k.as_bytes());
+        put_bytes(req, v.as_bytes());
+    }
+}
+
+fn run_batch(input: &str) -> io::Result<ExitCode> {
+    let sock = socket_path();
+    let mut stream = UnixStream::connect(&sock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let cwd_bytes = cwd.as_os_str().as_bytes();
+    let mut env_pairs: Vec<(&str, std::ffi::OsString)> = Vec::new();
+    for &k in FORWARD_ENV_KEYS {
+        if let Some(v) = env::var_os(k) {
+            env_pairs.push((k, v));
+        }
+    }
+
+    let mut req = Vec::with_capacity(512);
+    let mut out = io::stdout().lock();
+    let mut err = io::stderr().lock();
+    let mut worst_code: u8 = 0;
+
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&[u8]> = trimmed.split_whitespace().map(str::as_bytes).collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        encode_request_frame(&mut req, cwd_bytes, &tokens, &env_pairs);
+        stream.write_all(&req)?;
+        stream.flush()?;
+
+        let kind = read_u8(&mut stream)?;
+        match kind {
+            RESP_HANDLED => {
+                let code = read_i32(&mut stream)?;
+                let stdout_bytes = read_vec(&mut stream)?;
+                let stderr_bytes = read_vec(&mut stream)?;
+                if !stdout_bytes.is_empty() {
+                    out.write_all(&stdout_bytes)?;
+                }
+                if !stderr_bytes.is_empty() {
+                    err.write_all(&stderr_bytes)?;
+                }
+                if code != 0 && worst_code == 0 {
+                    worst_code = u8::try_from(code).unwrap_or(1);
+                }
+            }
+            RESP_FALLBACK => {
+                worst_code = 1;
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported batch response tag")),
+        }
+    }
+    out.flush()?;
+    err.flush()?;
+    Ok(ExitCode::from(worst_code))
+}
+
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--batch" {
+        let mut input = String::new();
+        if io::stdin().read_to_string(&mut input).is_ok()
+            && let Ok(code) = run_batch(&input)
+        {
+            return code;
+        }
+        return ExitCode::from(1);
+    }
+    if args.len() == 2 && args[0] == "--batch-file" {
+        if let Ok(input) = std::fs::read_to_string(&args[1])
+            && let Ok(code) = run_batch(&input)
+        {
+            return code;
+        }
+        return ExitCode::from(1);
+    }
     match try_dispatch(&args) {
         Ok(Some(code)) => code,
         Ok(None) | Err(_) => fallback_exec(&args),

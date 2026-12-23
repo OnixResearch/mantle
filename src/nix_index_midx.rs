@@ -63,13 +63,14 @@ impl Drop for ReadOnlyMmap {
     }
 }
 
-const MIDX_MAGIC: &[u8; 12] = b"MANTLEMIDX01";
-const HEADER_SIZE: usize = 64;
+const MIDX_MAGIC: &[u8; 12] = b"MANTLEMIDX02";
+const HEADER_SIZE: usize = 84;
 const RECORD_SIZE: usize = 24;
+const TRIGRAM_ENTRY_SIZE: usize = 12;
 const MAX_MIDX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MIDX_ENTRIES: u32 = 4_000_000;
 
-/// Validated, read-only memory-mapped `.midx` binary index.
+/// Validated, read-only memory-mapped `.midx` binary index (v2 with trigram inverted index).
 pub(crate) struct MidxIndex {
     mmap: ReadOnlyMmap,
     entry_count: usize,
@@ -77,6 +78,9 @@ pub(crate) struct MidxIndex {
     bin_order_off: usize,
     attr_order_off: usize,
     str_pool_off: usize,
+    trigram_count: usize,
+    trigram_table_off: usize,
+    postings_off: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -142,14 +146,20 @@ impl MidxIndex {
         let bin_order_off = read_u64_le(bytes, 44) as usize;
         let attr_order_off = read_u64_le(bytes, 52) as usize;
         let str_pool_off = read_u32_le(bytes, 60) as usize;
+        let trigram_count = read_u32_le(bytes, 64) as usize;
+        let trigram_table_off = read_u64_le(bytes, 68) as usize;
+        let postings_off = read_u64_le(bytes, 76) as usize;
 
         let records_bytes = entry_count.saturating_mul(RECORD_SIZE);
         let order_bytes = entry_count.saturating_mul(4);
+        let trigram_bytes = trigram_count.saturating_mul(TRIGRAM_ENTRY_SIZE);
         if entries_off < HEADER_SIZE
             || entries_off.saturating_add(records_bytes) > bin_order_off
             || bin_order_off.saturating_add(order_bytes) > attr_order_off
             || attr_order_off.saturating_add(order_bytes) > str_pool_off
-            || str_pool_off > bytes.len()
+            || str_pool_off > trigram_table_off
+            || trigram_table_off.saturating_add(trigram_bytes) > postings_off
+            || postings_off > bytes.len()
         {
             return Err(RunError::Internal("midx section bounds invalid".into()));
         }
@@ -161,6 +171,9 @@ impl MidxIndex {
             bin_order_off,
             attr_order_off,
             str_pool_off,
+            trigram_count,
+            trigram_table_off,
+            postings_off,
         })
     }
 
@@ -329,30 +342,57 @@ impl MidxIndex {
             }
         }
 
-        // Fast path 3: if still below `max_results`, scan attr_order linearly (zero allocation,
-        // skips duplicate attr runs in O(1) since attr_order is sorted!).
+        // Fast path 3: O(matches) trigram posting-list intersection via Verus-verified
+        // `intersect_sorted_u32` (for queries >= 3 bytes), falling back to linear scan
+        // only for 1-2 byte queries or empty trigram tables.
         if exact.len() + prefix.len() < max_results {
             let need = max_results - (exact.len() + prefix.len());
-            let mut last_attr: &str = "";
-            for pos in 0..self.entry_count {
-                let idx = self.attr_order_at(pos);
-                let rec = self.record(idx);
-                let attr = self.pool_str(rec.attr_off, rec.attr_len);
-                if attr == last_attr {
-                    continue;
+            if q.len() >= 3 && self.trigram_count > 0 {
+                if let Some(candidates) = self.trigram_candidates(q.as_bytes()) {
+                    for idx_u32 in candidates {
+                        let idx = idx_u32 as usize;
+                        if idx >= self.entry_count {
+                            continue;
+                        }
+                        let rec = self.record(idx);
+                        let attr = self.pool_str(rec.attr_off, rec.attr_len);
+                        if seen_attrs.contains_key(attr) {
+                            continue;
+                        }
+                        let bin = self.pool_str(rec.bin_off, rec.bin_len);
+                        if contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
+                            || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes())
+                        {
+                            seen_attrs.insert(attr, ());
+                            substr.push(self.materialize_match(idx));
+                            if substr.len() >= need {
+                                break;
+                            }
+                        }
+                    }
                 }
-                last_attr = attr;
-                if seen_attrs.contains_key(attr) {
-                    continue;
-                }
-                let bin = self.pool_str(rec.bin_off, rec.bin_len);
-                if contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
-                    || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes())
-                {
-                    seen_attrs.insert(attr, ());
-                    substr.push(self.materialize_match(idx));
-                    if substr.len() >= need {
-                        break;
+            } else {
+                let mut last_attr: &str = "";
+                for pos in 0..self.entry_count {
+                    let idx = self.attr_order_at(pos);
+                    let rec = self.record(idx);
+                    let attr = self.pool_str(rec.attr_off, rec.attr_len);
+                    if attr == last_attr {
+                        continue;
+                    }
+                    last_attr = attr;
+                    if seen_attrs.contains_key(attr) {
+                        continue;
+                    }
+                    let bin = self.pool_str(rec.bin_off, rec.bin_len);
+                    if contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
+                        || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes())
+                    {
+                        seen_attrs.insert(attr, ());
+                        substr.push(self.materialize_match(idx));
+                        if substr.len() >= need {
+                            break;
+                        }
                     }
                 }
             }
@@ -363,6 +403,76 @@ impl MidxIndex {
         exact.truncate(max_results);
         exact
     }
+
+    fn lookup_trigram_postings(&self, tri: u32) -> Option<(usize, usize)> {
+        let b: &[u8] = &self.mmap;
+        let mut lo = 0usize;
+        let mut hi = self.trigram_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = self.trigram_table_off + mid * TRIGRAM_ENTRY_SIZE;
+            let key = read_u32_le(b, off);
+            if key < tri {
+                lo = mid + 1;
+            } else if key > tri {
+                hi = mid;
+            } else {
+                let start = read_u32_le(b, off + 4) as usize;
+                let len = read_u32_le(b, off + 8) as usize;
+                return Some((start, len));
+            }
+        }
+        None
+    }
+
+    fn read_posting_vec(&self, start: usize, len: usize) -> Vec<u32> {
+        let b: &[u8] = &self.mmap;
+        let byte_start = self.postings_off.saturating_add(start.saturating_mul(4));
+        let byte_end = byte_start.saturating_add(len.saturating_mul(4));
+        if byte_end > b.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(read_u32_le(b, byte_start + i * 4));
+        }
+        out
+    }
+
+    fn trigram_candidates(&self, lower_q: &[u8]) -> Option<Vec<u32>> {
+        if lower_q.len() < 3 {
+            return None;
+        }
+        let mut trigrams: Vec<u32> = Vec::with_capacity(lower_q.len() - 2);
+        for w in lower_q.windows(3) {
+            let tri = encode_trigram(w[0], w[1], w[2]);
+            if !trigrams.contains(&tri) {
+                trigrams.push(tri);
+            }
+        }
+        let mut lists: Vec<(usize, usize)> = Vec::with_capacity(trigrams.len());
+        for tri in trigrams {
+            match self.lookup_trigram_postings(tri) {
+                Some((start, len)) if len > 0 => lists.push((start, len)),
+                _ => return Some(Vec::new()),
+            }
+        }
+        lists.sort_unstable_by_key(|&(_, len)| len);
+        let mut acc = self.read_posting_vec(lists[0].0, lists[0].1);
+        for &(start, len) in lists.iter().skip(1) {
+            if acc.is_empty() {
+                break;
+            }
+            let rhs = self.read_posting_vec(start, len);
+            acc = crunch_rust_cache_core::rising_tide::intersect_sorted_u32(&acc, &rhs);
+        }
+        Some(acc)
+    }
+}
+
+#[inline]
+const fn encode_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32)
 }
 
 #[inline]
@@ -482,6 +592,43 @@ fn build_midx_from_json(
         ri.1.cmp(&rj.1).then_with(|| ri.0.cmp(&rj.0)).then_with(|| ri.2.cmp(&rj.2))
     });
 
+    // Build compact case-folded ASCII trigram inverted index over deduplicated attrs + binaries.
+    let mut trigram_map: HashMap<u32, Vec<u32>> = HashMap::with_capacity(8192);
+    let mut last_attr_seen: &str = "";
+    for &idx in &attr_order {
+        let (bin, attr, _) = &rows[idx as usize];
+        if attr.as_str() == last_attr_seen {
+            continue;
+        }
+        last_attr_seen = attr.as_str();
+        for text in [attr.as_bytes(), bin.as_bytes()] {
+            if text.len() < 3 {
+                continue;
+            }
+            for w in text.windows(3) {
+                let tri =
+                    encode_trigram(w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase(), w[2].to_ascii_lowercase());
+                trigram_map.entry(tri).or_default().push(idx);
+            }
+        }
+    }
+    let mut trigram_entries: Vec<(u32, Vec<u32>)> = trigram_map.into_iter().collect();
+    trigram_entries.sort_unstable_by_key(|(tri, _)| *tri);
+    let mut postings_pool: Vec<u32> = Vec::new();
+    let mut trigram_table: Vec<(u32, u32, u32)> = Vec::with_capacity(trigram_entries.len());
+    for (tri, mut docs) in trigram_entries {
+        docs.sort_unstable();
+        docs.dedup();
+        let Ok(start) = u32::try_from(postings_pool.len()) else {
+            break;
+        };
+        let Ok(len) = u32::try_from(docs.len()) else {
+            break;
+        };
+        postings_pool.extend_from_slice(&docs);
+        trigram_table.push((tri, start, len));
+    }
+
     let entry_count = records.len();
     let entries_off = HEADER_SIZE as u64;
     let bin_order_off = entries_off + (entry_count as u64) * (RECORD_SIZE as u64);
@@ -489,8 +636,13 @@ fn build_midx_from_json(
     let str_pool_off = attr_order_off + (entry_count as u64) * 4;
     let str_pool_off_u32 =
         u32::try_from(str_pool_off).map_err(|_| RunError::Internal("midx header offset overflow".into()))?;
+    let trigram_count_u32 =
+        u32::try_from(trigram_table.len()).map_err(|_| RunError::Internal("midx trigram count overflow".into()))?;
+    let trigram_table_off = str_pool_off + (str_pool.len() as u64);
+    let postings_off = trigram_table_off + (trigram_table.len() as u64) * (TRIGRAM_ENTRY_SIZE as u64);
 
-    let mut buf = Vec::with_capacity((str_pool_off as usize) + str_pool.len());
+    let total_bytes = (postings_off as usize) + postings_pool.len() * 4;
+    let mut buf = Vec::with_capacity(total_bytes);
     buf.extend_from_slice(MIDX_MAGIC); // 0..12
     buf.extend_from_slice(&src_len.to_le_bytes()); // 12..20
     buf.extend_from_slice(&src_mtime_secs.to_le_bytes()); // 20..28
@@ -500,6 +652,9 @@ fn build_midx_from_json(
     buf.extend_from_slice(&bin_order_off.to_le_bytes()); // 44..52
     buf.extend_from_slice(&attr_order_off.to_le_bytes()); // 52..60
     buf.extend_from_slice(&str_pool_off_u32.to_le_bytes()); // 60..64
+    buf.extend_from_slice(&trigram_count_u32.to_le_bytes()); // 64..68
+    buf.extend_from_slice(&trigram_table_off.to_le_bytes()); // 68..76
+    buf.extend_from_slice(&postings_off.to_le_bytes()); // 76..84
     assert_eq!(buf.len(), HEADER_SIZE);
 
     for rec in &records {
@@ -519,6 +674,14 @@ fn build_midx_from_json(
         buf.extend_from_slice(&idx.to_le_bytes());
     }
     buf.extend_from_slice(&str_pool);
+    for (tri, start, len) in &trigram_table {
+        buf.extend_from_slice(&tri.to_le_bytes());
+        buf.extend_from_slice(&start.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+    }
+    for &doc in &postings_pool {
+        buf.extend_from_slice(&doc.to_le_bytes());
+    }
 
     if let Some(parent) = midx_path.parent()
         && !parent.as_os_str().is_empty()

@@ -2,9 +2,10 @@
 # One-command Mantle benchmark + Verus --no-cheating formal proof runner.
 #
 # Usage:
-#   nu benchmarks/bench.nu                  # Run 62 Verus proofs + build + 20-workload suite
+#   nu benchmarks/bench.nu                  # Run 129 Verus proofs (cached) + build + 25-workload suite
 #   nu benchmarks/bench.nu --gate           # Same, failing if any p50 regresses vs baseline_v3.json
-#   nu benchmarks/bench.nu --proofs-only    # Run only the 62 Verus --no-cheating proofs (~2s)
+#   nu benchmarks/bench.nu --proofs-only    # Run only the 129 Verus --no-cheating proofs
+#   nu benchmarks/bench.nu --no-proof-cache # Force fresh Z3 verification of all 129 proofs
 #   nu benchmarks/bench.nu --update-baseline
 #   nix run .#bench                         # Same via Nix flake app
 #   nix run .#proofs                        # Same (--proofs-only) via Nix flake app
@@ -38,25 +39,73 @@ def find-linker-dirs []: nothing -> list<string> {
     $extra
 }
 
-def run-verus-proofs [repo_root: string] {
+def proof-cache-dir []: nothing -> string {
+    let xdg = ($env.XDG_CACHE_HOME? | default "")
+    if not ($xdg | is-empty) {
+        return ($xdg | path join "mantle/verus-proof-cache")
+    }
+    let home = ($env.HOME? | default "/tmp")
+    ($home | path join ".cache/mantle/verus-proof-cache")
+}
+
+def run-verus-proofs [repo_root: string, use_cache: bool] {
     let verus_bin = (find-verus)
     if ($verus_bin | is-empty) {
         error make { msg: "verus binary not found on PATH or in /nix/store/*-octet-production-verus*/bin/verus" }
     }
+    let verus_ver = (^$verus_bin --version | str trim)
+    let cache_dir = (proof-cache-dir)
+    mkdir $cache_dir
     let tmp_proofs = "/tmp/mantle-verus-proofs-out"
     rm -rf $tmp_proofs
     mkdir $tmp_proofs
 
+    let specs = [
+        { rel: "crates/crunch-rust-cache-core/src/quic_pool.rs", crate_type: "lib", out: "libquic_pool.rlib" }
+        { rel: "crates/crunch-rust-cache-core/src/nix_accel.rs", crate_type: "lib", out: "libnix_accel.rlib" }
+        { rel: "crates/crunch-rust-cache-core/src/rising_tide.rs", crate_type: "lib", out: "librising_tide.rlib" }
+        { rel: "verus/midx_lookup_spec.rs", crate_type: "", out: "midx_lookup_spec" }
+        { rel: "verus/aterm_stream_spec.rs", crate_type: "", out: "aterm_stream_spec" }
+    ]
+
     print $"[proofs] Running Verus --no-cheating suite via ($verus_bin)..."
+    let total = ($specs | length)
     let proof_ok = (try {
-        print "  1/4 crates/crunch-rust-cache-core/src/quic_pool.rs"
-        ^$verus_bin --crate-type=lib --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "libquic_pool.rlib") ($repo_root | path join "crates/crunch-rust-cache-core/src/quic_pool.rs")
-        print "  2/4 crates/crunch-rust-cache-core/src/nix_accel.rs"
-        ^$verus_bin --crate-type=lib --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "libnix_accel.rlib") ($repo_root | path join "crates/crunch-rust-cache-core/src/nix_accel.rs")
-        print "  3/4 verus/midx_lookup_spec.rs"
-        ^$verus_bin --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "midx_lookup_spec") ($repo_root | path join "verus/midx_lookup_spec.rs")
-        print "  4/4 verus/aterm_stream_spec.rs"
-        ^$verus_bin --no-cheating --triggers-mode silent -o ($tmp_proofs | path join "aterm_stream_spec") ($repo_root | path join "verus/aterm_stream_spec.rs")
+        for idx in 0..<$total {
+            let item = ($specs | get $idx)
+            let abs_path = ($repo_root | path join $item.rel)
+            let src_hash = (open --raw $abs_path | hash sha256)
+            let flags_tag = $"($verus_ver)|($item.crate_type)|--no-cheating"
+            let key = ($"($src_hash)|($flags_tag)" | hash sha256)
+            let receipt_path = ($cache_dir | path join $"($key).json")
+
+            if $use_cache and ($receipt_path | path exists) {
+                let rec = (try { open $receipt_path } catch { null })
+                if ($rec != null) and (($rec.errors? | default 1) == 0) and (($rec.key? | default "") == $key) {
+                    print $"  ($idx + 1)/($total) ($item.rel) -> ($rec.summary) [cached]"
+                    continue
+                }
+            }
+
+            print $"  ($idx + 1)/($total) ($item.rel)"
+            mut vargs = ["--no-cheating" "--triggers-mode" "silent" "-o" ($tmp_proofs | path join $item.out) $abs_path]
+            if not ($item.crate_type | is-empty) {
+                $vargs = (["--crate-type=lib"] | append $vargs)
+            }
+            let out_text = (^$verus_bin ...$vargs | str trim)
+            print $out_text
+            if not ($out_text | str contains "0 errors") {
+                error make { msg: $"Verus proof failed for ($item.rel)" }
+            }
+            let summary_line = ($out_text | lines | where { |l| $l | str contains "verification results::" } | last | default $out_text)
+            {
+                schema: "mantle.verus-proof-receipt.v1"
+                key: $key
+                file: $item.rel
+                errors: 0
+                summary: $summary_line
+            } | to json | save -f $receipt_path
+        }
         true
     } catch { false })
 
@@ -70,7 +119,8 @@ def run-verus-proofs [repo_root: string] {
 def main [
     --gate                         # Fail non-zero if p50 regresses vs benchmarks/baseline_v3.json
     --max-regression-pct: float = 15.0  # Allowed p50 regression percentage when --gate is set
-    --proofs-only                  # Only run the Verus --no-cheating formal proofs (~2s)
+    --proofs-only                  # Only run the Verus --no-cheating formal proofs
+    --no-proof-cache               # Force fresh Z3 verification (bypass content-addressed proof cache)
     --skip-proofs                  # Skip Verus proofs and run only build + benchmarks
     --update-baseline              # Overwrite benchmarks/baseline_v3.json with this run's results
     --keep-target                  # Preserve /tmp/mantle-bench-target for faster repeated runs
@@ -85,7 +135,7 @@ def main [
     }
 
     if not $skip_proofs {
-        run-verus-proofs $repo_root
+        run-verus-proofs $repo_root (not $no_proof_cache)
     }
 
     if $proofs_only {
