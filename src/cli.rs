@@ -513,6 +513,131 @@ pub(crate) enum RustCacheAction {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+
+    /// Check whether a Rust source file's public ABI changed since the prior build (Verus-verified
+    /// early cutoff).
+    AbiCutoff {
+        /// Logical cache key for the target crate/file
+        #[arg(long)]
+        key: String,
+
+        /// Path to the Rust source file to analyze
+        #[arg(long)]
+        file: PathBuf,
+
+        /// Optional compiler/flags salt mixed into the ABI digest
+        #[arg(long, default_value = "")]
+        salt: String,
+    },
+
+    /// Materialize a directory tree using Verus-governed zero-copy strategy (FICLONE / hardlink /
+    /// deferred).
+    Materialize {
+        /// Source directory tree
+        #[arg(long)]
+        src: PathBuf,
+
+        /// Destination directory tree
+        #[arg(long)]
+        dst: PathBuf,
+
+        /// Target tree is immutable (allows zero-copy hardlinks when FICLONE is unavailable)
+        #[arg(long)]
+        immutable: bool,
+
+        /// Emit a deferred CAS handle manifest without copying bytes locally
+        #[arg(long)]
+        deferred: bool,
+    },
+
+    /// FastCDC content-defined delta sync of a file over pooled Ed25519 Aspen LAN QUIC.
+    CdcSync {
+        /// Local file to chunk and delta-sync
+        #[arg(long)]
+        file: PathBuf,
+
+        /// Logical base key identifying the artifact lineage
+        #[arg(long)]
+        key: String,
+
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON
+        #[arg(long)]
+        peers: PathBuf,
+
+        /// Local host name (excluded from remote peer selection)
+        #[arg(long)]
+        host: String,
+    },
+
+    /// Reconstruct a local file from a FastCDC manifest by fetching only missing delta chunks over
+    /// Aspen LAN QUIC.
+    CdcHydrate {
+        /// Logical base key identifying the artifact lineage
+        #[arg(long)]
+        key: String,
+
+        /// Destination file path to reconstruct atomically
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON
+        #[arg(long)]
+        peers: PathBuf,
+
+        /// Local host name (excluded from remote peer selection)
+        #[arg(long)]
+        host: String,
+    },
+
+    /// Multi-crate parallel Rust workspace build with Verus ABI early cutoff, `.rmeta` pipelining,
+    /// and pooled Aspen QUIC hydration.
+    FleetBuild {
+        /// Path to the Rust workspace directory containing `Cargo.toml`
+        #[arg(long)]
+        workspace: PathBuf,
+
+        /// Output directory for compiled/hydrated `.rlib` artifacts
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+
+        /// Optional path to `rustc` binary (defaults to `rustc`)
+        #[arg(long, default_value = "rustc")]
+        rustc: String,
+
+        /// Optional path to the `kiln.mantle-cas-peers.v1` fleet peer manifest JSON
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Optional local host name (used with `--peers`)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Bypass local disk cache (force Aspen LAN QUIC or local `rustc`)
+        #[arg(long = "skip-local-cache")]
+        skip_local_cache: bool,
+
+        /// Enable Verus-verified ABI early cutoff to skip downstream rebuilds on private edits
+        #[arg(long = "abi-cutoff")]
+        abi_cutoff: bool,
+
+        /// Enable `.rmeta`-first metadata pipelining and Aspen `Rmeta` publication
+        #[arg(long)]
+        pipelined: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum WatchAction {
+    /// Query the in-memory `inotify` watch DAG for a workspace root (zero-stat null build in
+    /// `fast-daemon`, cold scan fallback in `mantle`).
+    Query {
+        /// Workspace root directory to watch/query
+        root: PathBuf,
+
+        /// Force a full rescan instead of using the incremental dirty frontier
+        #[arg(long = "force-full")]
+        force_full: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2163,6 +2288,12 @@ pub(crate) enum Command {
         /// Local host name for the loopback substituter
         #[arg(long)]
         host: Option<String>,
+    },
+
+    /// In-memory `inotify` watch DAG commands (`query`) for zero-stat null builds
+    Watch {
+        #[command(subcommand)]
+        action: WatchAction,
     },
 
     /// Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves
@@ -5864,6 +5995,7 @@ fn enforce_portable_command_admission(
             | Command::MigrateFlake { .. }
             | Command::Onboard { .. }
             | Command::FastDaemon { .. }
+            | Command::Watch { .. }
             | Command::Try { .. }
             | Command::Search { .. }
             | Command::Add { .. }
@@ -5992,6 +6124,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::MigrateFlake { .. } => "migrate-flake",
         Command::Onboard { .. } => "onboard",
         Command::FastDaemon { .. } => "fast-daemon",
+        Command::Watch { .. } => "watch",
         Command::Try { .. } => "try",
         Command::Search { .. } => "search",
         Command::Add { .. } => "add",
@@ -6087,6 +6220,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::MigrateFlake { .. }
         | Command::Onboard { .. }
         | Command::FastDaemon { .. }
+        | Command::Watch { .. }
         | Command::Try { .. }
         | Command::Search { .. }
         | Command::Add { .. }
@@ -6233,6 +6367,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::MigrateFlake { .. } => "migrate-flake",
         Command::Onboard { .. } => "onboard",
         Command::FastDaemon { .. } => "fast-daemon",
+        Command::Watch { .. } => "watch",
         Command::Try { .. } => "try",
         Command::Search { .. } => "search",
         Command::Add { .. } => "add",
@@ -7163,6 +7298,15 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             peers.as_deref(),
             host.as_deref(),
         ),
+        Command::Watch { action } => match action {
+            WatchAction::Query { root, force_full: _ } => {
+                let summary = crate::build_singularity_cmd::run_watch_query_cold(root)?;
+                let line = serde_json::to_string(&summary)
+                    .map_err(|err| RunError::Internal(format!("serializing watch query summary: {err}")))?;
+                println!("{line}");
+                Ok(())
+            }
+        },
         Command::Try { packages, command } => run_ux_try_command(ctx, packages, command),
         Command::Search { query, limit } => run_ux_search_command(ctx, query, *limit),
         Command::Add { packages, file, init } => {
@@ -9192,6 +9336,65 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             is_json: ctx.json,
         })
         .map(|_| ()),
+        RustCacheAction::AbiCutoff { key, file, salt } => {
+            let summary = crate::build_singularity_cmd::run_abi_cutoff_check(key, file, salt, None)?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing abi-cutoff summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
+        RustCacheAction::Materialize {
+            src,
+            dst,
+            immutable,
+            deferred,
+        } => {
+            let summary = crate::build_singularity_cmd::materialize_tree_zero_copy(src, dst, *immutable, *deferred)?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing materialize summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
+        RustCacheAction::CdcSync { file, key, peers, host } => {
+            let summary = crate::fleet_exec_cmd::run_cdc_delta_sync(file, key, peers, host, None)?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing cdc-sync summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
+        RustCacheAction::CdcHydrate { key, out, peers, host } => {
+            let summary = crate::fleet_exec_cmd::run_cdc_delta_hydrate(key, out, peers, host, None)?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing cdc-hydrate summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
+        RustCacheAction::FleetBuild {
+            workspace,
+            out_dir,
+            rustc,
+            peers,
+            host,
+            skip_local_cache,
+            abi_cutoff,
+            pipelined,
+        } => {
+            let summary = crate::fleet_exec_cmd::run_fleet_workspace_build(
+                workspace,
+                rustc,
+                peers.as_deref(),
+                host.as_deref(),
+                None,
+                *skip_local_cache,
+                *abi_cutoff,
+                *pipelined,
+                out_dir,
+            )?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing fleet-build summary: {err}")))?;
+            println!("{line}");
+            Ok(())
+        }
         RustCacheAction::BuildScriptPe { action } => match action {
             BuildScriptPeAction::Capture {
                 crate_name,

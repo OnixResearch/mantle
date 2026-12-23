@@ -2,10 +2,10 @@
 # One-command Mantle benchmark + Verus --no-cheating formal proof runner.
 #
 # Usage:
-#   nu benchmarks/bench.nu                  # Run 129 Verus proofs (cached) + build + 25-workload suite
+#   nu benchmarks/bench.nu                  # Run 153 Verus proofs (cached) + build + 31-workload suite
 #   nu benchmarks/bench.nu --gate           # Same, failing if any p50 regresses vs baseline_v3.json
-#   nu benchmarks/bench.nu --proofs-only    # Run only the 129 Verus --no-cheating proofs
-#   nu benchmarks/bench.nu --no-proof-cache # Force fresh Z3 verification of all 129 proofs
+#   nu benchmarks/bench.nu --proofs-only    # Run only the 153 Verus --no-cheating proofs
+#   nu benchmarks/bench.nu --no-proof-cache # Force fresh Z3 verification of all 153 proofs
 #   nu benchmarks/bench.nu --update-baseline
 #   nix run .#bench                         # Same via Nix flake app
 #   nix run .#proofs                        # Same (--proofs-only) via Nix flake app
@@ -64,6 +64,7 @@ def run-verus-proofs [repo_root: string, use_cache: bool] {
         { rel: "crates/crunch-rust-cache-core/src/quic_pool.rs", crate_type: "lib", out: "libquic_pool.rlib" }
         { rel: "crates/crunch-rust-cache-core/src/nix_accel.rs", crate_type: "lib", out: "libnix_accel.rlib" }
         { rel: "crates/crunch-rust-cache-core/src/rising_tide.rs", crate_type: "lib", out: "librising_tide.rlib" }
+        { rel: "crates/crunch-rust-cache-core/src/build_singularity.rs", crate_type: "lib", out: "libbuild_singularity.rlib" }
         { rel: "verus/midx_lookup_spec.rs", crate_type: "", out: "midx_lookup_spec" }
         { rel: "verus/aterm_stream_spec.rs", crate_type: "", out: "aterm_stream_spec" }
     ]

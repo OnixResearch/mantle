@@ -143,6 +143,8 @@ struct DaemonState {
     direnv_cache: Mutex<HashMap<(PathBuf, PathBuf, String), (u64, i64, String)>>,
     eval_cache: Mutex<crate::nix_accel_cmd::InMemoryEvalCache>,
     drv_cache: Mutex<InMemoryDrvCache>,
+    watch_dag: crate::build_singularity_cmd::WatchDagEngine,
+    abi_cutoff_cache: crate::build_singularity_cmd::AbiCutoffCache,
     system: String,
 }
 
@@ -165,6 +167,8 @@ impl DaemonState {
             direnv_cache: Mutex::new(HashMap::new()),
             eval_cache: Mutex::new(crate::nix_accel_cmd::InMemoryEvalCache::new()),
             drv_cache: Mutex::new(InMemoryDrvCache::new()),
+            watch_dag: crate::build_singularity_cmd::WatchDagEngine::new(),
+            abi_cutoff_cache: crate::build_singularity_cmd::AbiCutoffCache::new(),
             system,
         }
     }
@@ -935,6 +939,271 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                     exit_code: res.exit_code,
                     stdout: res.stdout,
                     stderr: res.stderr,
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 17. `watch query <root> [--force-full]` (in-memory Linux inotify zero-stat DAG)
+        ["watch", "query", rest @ ..] => {
+            let mut root: Option<&str> = None;
+            let mut force_full = false;
+            for a in rest {
+                match *a {
+                    "--force-full" => force_full = true,
+                    s if !s.starts_with('-') && root.is_none() => root = Some(s),
+                    _ => return Response::Fallback,
+                }
+            }
+            let Some(root_raw) = root else {
+                return Response::Fallback;
+            };
+            let root_path = resolve_path(&req.cwd, root_raw);
+            match state.watch_dag.query_root(&root_path, force_full) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 18. `rust-cache abi-cutoff --key <k> --file <path> [--salt <s>]`
+        ["rust-cache", "abi-cutoff", rest @ ..] => {
+            let mut key: Option<&str> = None;
+            let mut file: Option<&str> = None;
+            let mut salt = "";
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--key" if i + 1 < rest.len() => {
+                        key = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--file" if i + 1 < rest.len() => {
+                        file = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--salt" if i + 1 < rest.len() => {
+                        salt = rest[i + 1];
+                        i += 2;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(key), Some(file)) = (key, file) else {
+                return Response::Fallback;
+            };
+            let file_path = resolve_path(&req.cwd, file);
+            match crate::build_singularity_cmd::run_abi_cutoff_check(
+                key,
+                &file_path,
+                salt,
+                Some(&state.abi_cutoff_cache.entries),
+            ) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 19. `rust-cache materialize --src <dir> --dst <dir> [--immutable] [--deferred]`
+        ["rust-cache", "materialize", rest @ ..] => {
+            let mut src: Option<&str> = None;
+            let mut dst: Option<&str> = None;
+            let mut immutable = false;
+            let mut deferred = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--src" if i + 1 < rest.len() => {
+                        src = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--dst" if i + 1 < rest.len() => {
+                        dst = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--immutable" => {
+                        immutable = true;
+                        i += 1;
+                    }
+                    "--deferred" => {
+                        deferred = true;
+                        i += 1;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(src), Some(dst)) = (src, dst) else {
+                return Response::Fallback;
+            };
+            let src_path = resolve_path(&req.cwd, src);
+            let dst_path = resolve_path(&req.cwd, dst);
+            match crate::build_singularity_cmd::materialize_tree_zero_copy(&src_path, &dst_path, immutable, deferred) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 20. `rust-cache cdc-sync --file <path> --key <k> --peers <p> --host <h>`
+        ["rust-cache", "cdc-sync", rest @ ..] => {
+            let mut file: Option<&str> = None;
+            let mut key: Option<&str> = None;
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--file" if i + 1 < rest.len() => {
+                        file = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--key" if i + 1 < rest.len() => {
+                        key = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(file), Some(key), Some(peers), Some(host)) = (file, key, peers, host) else {
+                return Response::Fallback;
+            };
+            let file_path = resolve_path(&req.cwd, file);
+            let peers_path = resolve_path(&req.cwd, peers);
+            let session = state.get_or_open_cas_session(&peers_path, host, Some("rust-cache")).ok();
+            match crate::fleet_exec_cmd::run_cdc_delta_sync(&file_path, key, &peers_path, host, session.as_deref()) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 21. `rust-cache cdc-hydrate --key <k> --out <path> --peers <p> --host <h>`
+        ["rust-cache", "cdc-hydrate", rest @ ..] => {
+            let mut key: Option<&str> = None;
+            let mut out: Option<&str> = None;
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--key" if i + 1 < rest.len() => {
+                        key = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--out" if i + 1 < rest.len() => {
+                        out = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(key), Some(out), Some(peers), Some(host)) = (key, out, peers, host) else {
+                return Response::Fallback;
+            };
+            let out_path = resolve_path(&req.cwd, out);
+            let peers_path = resolve_path(&req.cwd, peers);
+            let session = state.get_or_open_cas_session(&peers_path, host, Some("rust-cache")).ok();
+            match crate::fleet_exec_cmd::run_cdc_delta_hydrate(key, &out_path, &peers_path, host, session.as_deref()) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 22. `rust-cache fleet-build --workspace <dir> --out-dir <dir> [--rustc <bin>] [--peers <p>] [--host <h>]
+        //     [--skip-local-cache] [--abi-cutoff] [--pipelined]`
+        ["rust-cache", "fleet-build", rest @ ..] => {
+            let mut workspace: Option<&str> = None;
+            let mut out_dir: Option<&str> = None;
+            let mut rustc_bin = "rustc";
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
+            let mut skip_local_cache = false;
+            let mut abi_cutoff = false;
+            let mut pipelined = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--workspace" if i + 1 < rest.len() => {
+                        workspace = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--out-dir" if i + 1 < rest.len() => {
+                        out_dir = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--rustc" if i + 1 < rest.len() => {
+                        rustc_bin = rest[i + 1];
+                        i += 2;
+                    }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--skip-local-cache" => {
+                        skip_local_cache = true;
+                        i += 1;
+                    }
+                    "--abi-cutoff" => {
+                        abi_cutoff = true;
+                        i += 1;
+                    }
+                    "--pipelined" => {
+                        pipelined = true;
+                        i += 1;
+                    }
+                    _ => return Response::Fallback,
+                }
+            }
+            let (Some(workspace), Some(out_dir)) = (workspace, out_dir) else {
+                return Response::Fallback;
+            };
+            let ws_path = resolve_path(&req.cwd, workspace);
+            let out_path = resolve_path(&req.cwd, out_dir);
+            let peers_path = peers.map(|p| resolve_path(&req.cwd, p));
+            let session = peers_path
+                .as_deref()
+                .zip(host)
+                .and_then(|(p, h)| state.get_or_open_cas_session(p, h, Some("rust-cache")).ok());
+            match crate::fleet_exec_cmd::run_fleet_workspace_build(
+                &ws_path,
+                rustc_bin,
+                peers_path.as_deref(),
+                host,
+                session.as_deref(),
+                skip_local_cache,
+                abi_cutoff,
+                pipelined,
+                &out_path,
+            ) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
                 },
                 Err(err) => err_text(err.to_string()),
             }

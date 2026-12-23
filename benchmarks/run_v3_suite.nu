@@ -7,6 +7,8 @@ const NIX = "/run/current-system/sw/bin/nix"
 const NIX_STORE = "/run/current-system/sw/bin/nix-store"
 const NIX_LOCATE = "/etc/profiles/per-user/brittonr/bin/nix-locate"
 const NIX_EVAL_JOBS = "/nix/store/sridvbqmfgyh1f2gk3pwf9n4zs98bqjw-nix-eval-jobs-2.35.4/bin/nix-eval-jobs"
+const NINJA = "/nix/store/4nsdla28c4177ssp0hlyv5l2yzj8wcba-ninja-1.13.2/bin/ninja"
+const CP_BIN = "/run/current-system/sw/bin/cp"
 const FULL_NIX_INDEX_FILE = "/nix/store/6vf2pd8kkpap3434h1752dcbmp6bxbsr-index-x86_64-linux"
 const NIXPKGS_SRC = "/nix/store/22wgynxys0wkin1s3g38y9fghidikm0w-source"
 const HM_SRC = "/nix/store/8sp96qrpjlzhmfvhr94z8k0yq03mszk8-source"
@@ -247,6 +249,397 @@ fn main() {
         error make { msg: "B25 rustc-wrap rlib artifact missing or empty" }
     }
 
+    # 6e. Prepare & verify Build-System Arena fixtures (B26-B31) using pure-Rust helpers (zero Python/POSIX)
+    print "Preparing Build-System Arena fixtures (B26-B31)..."
+    let cargo_bin = (which cargo | get 0.path)
+    let arena_dir = ($BENCH_ROOT | path join "arena")
+    mkdir $arena_dir
+
+    let fixture_gen_rs = '
+use std::fs;
+use std::path::Path;
+
+fn write_file(p: &Path, data: &[u8]) {
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(p, data).expect("write");
+}
+
+fn gen_diamond_workspace(root: &Path, extra_mods: usize, heavy_downstream: bool) {
+    let mut members = vec!["leaf".to_string()];
+    for i in 0..10 {
+        members.push(format!("mid_{i}"));
+    }
+    members.push("top".to_string());
+    let members_toml: Vec<String> = members.iter().map(|m| format!("\"{m}\"")).collect();
+    write_file(
+        &root.join("Cargo.toml"),
+        format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n", members_toml.join(", ")).as_bytes(),
+    );
+
+    // leaf crate
+    write_file(
+        &root.join("leaf/Cargo.toml"),
+        b"[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let mut leaf_mods = String::new();
+    let mut leaf_calls = String::from("0u64");
+    for m in 1..=extra_mods {
+        leaf_mods.push_str(&format!("pub mod m{m:02};\n"));
+        leaf_calls = format!("({leaf_calls}).wrapping_add(m{m:02}::step(x))");
+        write_file(
+            &root.join(format!("leaf/src/m{m:02}.rs")),
+            format!("pub fn step(x: u64) -> u64 {{ x.wrapping_mul({}).wrapping_add({}) }}\n", m * 131 + 7, m * 17 + 3).as_bytes(),
+        );
+    }
+    let leaf_lib = format!(
+        "{leaf_mods}\nfn private_kernel(x: u64) -> u64 {{\n    let mut a = x.wrapping_add(1000);\n    a ^= a >> 30;\n    a = a.wrapping_mul(0xbf58_476d_1ce4_e5b9);\n    a ^ 1000\n}}\n\npub fn leaf_compute(x: u64) -> u64 {{\n    private_kernel(x).wrapping_add({leaf_calls})\n}}\n"
+    );
+    write_file(&root.join("leaf/src/lib.rs"), leaf_lib.as_bytes());
+
+    let heavy_block = |tag: usize| -> String {
+        if !heavy_downstream {
+            return String::new();
+        }
+        format!(
+            "use std::collections::{{BTreeMap, HashMap}};\n\
+             pub fn build_map_{tag}(items: &[(String, u64)]) -> BTreeMap<String, Vec<u64>> {{\n\
+                 let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();\n\
+                 for (k, v) in items {{ out.entry(k.clone()).or_default().push(leaf::leaf_compute(*v)); }}\n\
+                 for vals in out.values_mut() {{ vals.sort_unstable(); vals.dedup(); }}\n\
+                 out\n\
+             }}\n\
+             pub fn fold_keys_{tag}(keys: &[String]) -> HashMap<String, u64> {{\n\
+                 let mut m = HashMap::with_capacity(keys.len());\n\
+                 for (idx, k) in keys.iter().enumerate() {{\n\
+                     let mut acc = leaf::leaf_compute(idx as u64 ^ {tag});\n\
+                     for b in k.bytes() {{ acc = leaf::leaf_compute(acc ^ u64::from(b)); }}\n\
+                     *m.entry(k.clone()).or_insert(0) ^= acc;\n\
+                 }}\n\
+                 m\n\
+             }}\n\
+             pub fn eval_poly_{tag}(xs: &[f64], coeffs: &[f64]) -> Vec<f64> {{\n\
+                 xs.iter().map(|&x| coeffs.iter().rev().fold(0.0, |acc, &c| acc * x + c)).collect()\n\
+             }}\n"
+        )
+    };
+
+    // mid_0 .. mid_9
+    for i in 0..10 {
+        let name = format!("mid_{i}");
+        write_file(
+            &root.join(format!("{name}/Cargo.toml")),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nleaf = {{ path = \"../leaf\" }}\n").as_bytes(),
+        );
+        let mut mods = String::new();
+        let mut calls = format!("leaf::leaf_compute(x.wrapping_add({i}))");
+        for m in 1..=extra_mods {
+            mods.push_str(&format!("pub mod m{m:02};\n"));
+            calls = format!("({calls}).wrapping_add(m{m:02}::step(x))");
+            write_file(
+                &root.join(format!("{name}/src/m{m:02}.rs")),
+                format!("pub fn step(x: u64) -> u64 {{ x.wrapping_mul({}).wrapping_add({}) }}\n", (i + 1) * 97 + m, m + i).as_bytes(),
+            );
+        }
+        let body = format!("{mods}{}\npub fn mid_compute(x: u64) -> u64 {{ {calls} }}\n", heavy_block(i));
+        write_file(&root.join(format!("{name}/src/lib.rs")), body.as_bytes());
+    }
+
+    // top crate depending on leaf + mid_0..mid_9
+    let mut top_deps = String::from("leaf = { path = \"../leaf\" }\n");
+    let mut top_sum = String::from("leaf::leaf_compute(x)");
+    for i in 0..10 {
+        top_deps.push_str(&format!("mid_{i} = {{ path = \"../mid_{i}\" }}\n"));
+        top_sum = format!("({top_sum}).wrapping_add(mid_{i}::mid_compute(x))");
+    }
+    write_file(
+        &root.join("top/Cargo.toml"),
+        format!("[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{top_deps}").as_bytes(),
+    );
+    let mut top_mods = String::new();
+    for m in 1..=extra_mods {
+        top_mods.push_str(&format!("pub mod m{m:02};\n"));
+        top_sum = format!("({top_sum}).wrapping_add(m{m:02}::step(x))");
+        write_file(
+            &root.join(format!("top/src/m{m:02}.rs")),
+            format!("pub fn step(x: u64) -> u64 {{ x.wrapping_mul({}).wrapping_add({}) }}\n", 211 + m, m * 5).as_bytes(),
+        );
+    }
+    let top_body = format!("{top_mods}{}\npub fn top_compute(x: u64) -> u64 {{ {top_sum} }}\n", heavy_block(99));
+    write_file(&root.join("top/src/lib.rs"), top_body.as_bytes());
+}
+
+fn gen_ninja_500(root: &Path) {
+    fs::create_dir_all(root).expect("mkdir ninja");
+    let mut ninja = String::from("rule cp_file\n  command = /run/current-system/sw/bin/cp $in $out\n\n");
+    for i in 0..500 {
+        let inp = format!("in_{i:03}.txt");
+        let out = format!("out_{i:03}.txt");
+        write_file(&root.join(&inp), format!("ninja-bench-target-{i:03}-payload-0123456789\n").as_bytes());
+        ninja.push_str(&format!("build {out}: cp_file {inp}\n"));
+    }
+    write_file(&root.join("build.ninja"), ninja.as_bytes());
+}
+
+fn gen_sandbox_2000(root: &Path) {
+    let mut chunk = vec![0u8; 4096];
+    for (i, b) in chunk.iter_mut().enumerate() {
+        *b = ((i * 31 + 17) & 0xff) as u8;
+    }
+    for d in 0..20 {
+        let dir = root.join(format!("pkg_{d:02}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        for f in 0..100 {
+            chunk[0] = d as u8;
+            chunk[1] = f as u8;
+            fs::write(dir.join(format!("file_{f:03}.bin")), &chunk).expect("write");
+        }
+    }
+}
+
+fn gen_cdc_4mb(root: &Path) {
+    fs::create_dir_all(root).expect("mkdir cdc");
+    let total = 4 * 1024 * 1024;
+    let mut data = vec![0u8; total];
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for chunk in data.chunks_exact_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    write_file(&root.join("v1.bin"), &data);
+    // Modify final 1% (40 KiB) for v2.bin
+    let tail_start = total - 40_960;
+    let mut s2: u64 = 0xfeed_face_cafe_beef;
+    for chunk in data[tail_start..].chunks_exact_mut(8) {
+        s2 = s2.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s2;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^= z >> 27;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    write_file(&root.join("v2.bin"), &data);
+    write_file(&root.join("v2_push.bin"), &data);
+    write_file(&root.join("v2_cdc_cold.bin"), &data);
+    write_file(&root.join("v2_cdc_daemon.bin"), &data);
+}
+
+fn main() {
+    let root = std::env::args().nth(1).expect("arena root");
+    let base = Path::new(&root);
+    // B26: 12-crate workspace with 20 .rs files/crate = 240 .rs files
+    gen_diamond_workspace(&base.join("b26-ws"), 19, false);
+    // B27: 500-target build.ninja
+    gen_ninja_500(&base.join("b27-ninja"));
+    // B28: 12-crate diamond workspaces for Cargo and Mantle ABI early cutoff
+    gen_diamond_workspace(&base.join("b28-ws-cargo"), 0, true);
+    gen_diamond_workspace(&base.join("b28-ws-mantle-cold"), 0, true);
+    gen_diamond_workspace(&base.join("b28-ws-mantle-daemon"), 0, true);
+    // B29: 12-crate diamond workspace for clean build vs pooled Aspen QUIC hydrate
+    gen_diamond_workspace(&base.join("b29-ws"), 0, true);
+    // B30: 2,000-file sandbox tree (8 MiB)
+    gen_sandbox_2000(&base.join("b30-src"));
+    // B31: 4 MiB incompressible artifact + 1% modified tail
+    gen_cdc_4mb(&base.join("b31-cdc"));
+}
+'
+    $fixture_gen_rs | save -f ($arena_dir | path join "fixture_gen.rs")
+    ^$rustc_bin -O ($arena_dir | path join "fixture_gen.rs") -o ($arena_dir | path join "fixture_gen")
+    ^($arena_dir | path join "fixture_gen") $arena_dir
+
+    # Pure-Rust zero-overhead exec toggle helper for B28 (1-line private edit) and B31 (1% tail edit)
+    let toggle_rs = '
+use std::fs;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+fn next_counter(counter_file: &Path) -> u64 {
+    let cur = fs::read_to_string(counter_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(2000);
+    let next = cur.wrapping_add(1);
+    let _ = fs::write(counter_file, next.to_string());
+    next
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = &args[0];
+    let target = Path::new(&args[1]);
+    let sep = args.iter().position(|a| a == "--").expect("missing --");
+    let prog = &args[sep + 1];
+    let rest = &args[sep + 2..];
+
+    let counter_file = target.with_extension("toggle_counter");
+    let seq = next_counter(&counter_file);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let salt = seq.wrapping_mul(6364136223846793005).wrapping_add(nanos & 0xffff);
+
+    if mode == "abi" {
+        let body = format!(
+            "fn private_kernel(x: u64) -> u64 {{\n    let mut a = x.wrapping_add({seq});\n    a ^= a >> 30;\n    a = a.wrapping_mul(0xbf58_476d_1ce4_e5b9);\n    a ^ {salt}\n}}\n\npub fn leaf_compute(x: u64) -> u64 {{\n    private_kernel(x).wrapping_add(0u64)\n}}\n"
+        );
+        fs::write(target, body).expect("write leaf lib.rs");
+    } else if mode == "cdc" {
+        let mut f = fs::OpenOptions::new().write(true).open(target).expect("open cdc file");
+        let len = f.metadata().expect("stat").len();
+        let tail_start = len.saturating_sub(40_960);
+        let mut tail = vec![0u8; 40_960];
+        let mut st = salt ^ 0xfeed_face_cafe_beef;
+        for chunk in tail.chunks_exact_mut(8) {
+            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z ^= z >> 27;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+        f.seek(SeekFrom::Start(tail_start)).expect("seek");
+        f.write_all(&tail).expect("write tail");
+        f.flush().expect("flush");
+    } else {
+        panic!("unknown toggle mode: {}", mode);
+    }
+
+    let err = Command::new(prog).args(rest).exec();
+    eprintln!("exec {prog} failed: {err}");
+    std::process::exit(127);
+}
+'
+    $toggle_rs | save -f ($arena_dir | path join "b_toggle.rs")
+    let toggle_bin = ($arena_dir | path join "b_toggle")
+    ^$rustc_bin -O ($arena_dir | path join "b_toggle.rs") -o $toggle_bin
+
+    # B26 setup & parity verification: warm Cargo 12-crate 240-file workspace + warm inotify watch DAG
+    let b26_ws = ($arena_dir | path join "b26-ws")
+    let b26_target = ($arena_dir | path join "b26-target")
+    do { cd $b26_ws; ^$cargo_bin check --offline --target-dir $b26_target | ignore }
+    # Prime WatchDagEngine in fast-daemon (1st call installs watches, 2nd call must be zero_stat!)
+    with-env $daemon_env { ^$mantle_fast_bin watch query $b26_ws | ignore }
+    let b26_check = (with-env $daemon_env { ^$mantle_fast_bin watch query $b26_ws | from json })
+    if (not $b26_check.zero_stat) or (not ($b26_check.dirty_files | is-empty)) or ($b26_check.watched_files < 240) {
+        try { job kill $daemon_job }
+        error make { msg: $"B26 watch query parity failed: ($b26_check | to json)" }
+    }
+
+    # B27 setup & parity verification: build 500-target ninja once + verify warm no-op + warm watch DAG
+    let b27_dir = ($arena_dir | path join "b27-ninja")
+    ^$NINJA -C $b27_dir | ignore
+    let ninja_noop = (^$NINJA -C $b27_dir | str trim)
+    if not ($ninja_noop | str contains "no work to do") {
+        try { job kill $daemon_job }
+        error make { msg: $"B27 ninja warm check expected no work to do, got: ($ninja_noop)" }
+    }
+    with-env $daemon_env { ^$mantle_fast_bin watch query $b27_dir | ignore }
+    let b27_check = (with-env $daemon_env { ^$mantle_fast_bin watch query $b27_dir | from json })
+    if (not $b27_check.zero_stat) or (not ($b27_check.dirty_files | is-empty)) or ($b27_check.watched_files < 500) {
+        try { job kill $daemon_job }
+        error make { msg: $"B27 watch query parity failed: ($b27_check | to json)" }
+    }
+
+    # B28 setup & parity verification: warm Cargo + warm Mantle ABI early cutoff, then verify 1-line private edit skips >=10 downstream crates!
+    let b28_ws_cargo = ($arena_dir | path join "b28-ws-cargo")
+    let b28_target_cargo = ($arena_dir | path join "b28-target-cargo")
+    let b28_ws_cold = ($arena_dir | path join "b28-ws-mantle-cold")
+    let b28_ws_daemon = ($arena_dir | path join "b28-ws-mantle-daemon")
+    let b28_out_cold = ($arena_dir | path join "b28-out-cold")
+    let b28_out_daemon = ($arena_dir | path join "b28-out-daemon")
+    do { cd $b28_ws_cargo; ^$cargo_bin build --release --offline --target-dir $b28_target_cargo | ignore }
+    ^$mantle_bin rust-cache fleet-build --workspace $b28_ws_cold --out-dir $b28_out_cold --rustc $rustc_bin --abi-cutoff | ignore
+    with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache fleet-build --workspace $b28_ws_daemon --out-dir $b28_out_daemon --rustc $rustc_bin --abi-cutoff | ignore
+    }
+    # Verify 1-line private body edit rebuilds ONLY leaf and skips >= 10 downstream crates via Verus decide_abi_early_cutoff
+    let b28_verify = (with-env $daemon_env {
+        ^$toggle_bin abi ($b28_ws_daemon | path join "leaf/src/lib.rs") -- $mantle_fast_bin rust-cache fleet-build --workspace $b28_ws_daemon --out-dir $b28_out_daemon --rustc $rustc_bin --abi-cutoff | from json
+    })
+    if ($b28_verify.crates_compiled != 1) or ($b28_verify.crates_skipped_abi_cutoff < 10) {
+        try { job kill $daemon_job }
+        error make { msg: $"B28 ABI cutoff parity failed: ($b28_verify | to json)" }
+    }
+    let b28_rlibs = (glob ($b28_out_daemon | path join "*.rlib") | length)
+    if $b28_rlibs < 12 {
+        try { job kill $daemon_job }
+        error make { msg: $"B28 expected 12 .rlib outputs, found ($b28_rlibs)" }
+    }
+
+    # B29 setup & parity verification: seed Aspen LAN QUIC with 12-crate workspace, clear out-dir, verify 12/12 Aspen QUIC hydrate
+    let b29_ws = ($arena_dir | path join "b29-ws")
+    let b29_target_base = ($arena_dir | path join "b29-target-cargo")
+    let b29_out_cold = ($arena_dir | path join "b29-out-cold")
+    let b29_out_daemon = ($arena_dir | path join "b29-out-daemon")
+    with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache fleet-build --workspace $b29_ws --out-dir $b29_out_daemon --rustc $rustc_bin --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop --skip-local-cache --pipelined | ignore
+    }
+    rm -rf $b29_out_daemon
+    let b29_verify = (with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache fleet-build --workspace $b29_ws --out-dir $b29_out_daemon --rustc $rustc_bin --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop --skip-local-cache --pipelined | from json
+    })
+    let b29_rlibs = (glob ($b29_out_daemon | path join "*.rlib") | length)
+    if ($b29_verify.crates_hydrated_aspen != 12) or ($b29_rlibs != 12) {
+        try { job kill $daemon_job }
+        error make { msg: $"B29 Aspen QUIC fleet hydrate parity failed: ($b29_verify | to json), rlibs=($b29_rlibs)" }
+    }
+
+    # B30 setup & parity verification: 2,000-file zero-copy materialization
+    let b30_src = ($arena_dir | path join "b30-src")
+    let b30_dst_base = ($arena_dir | path join "b30-dst-cp")
+    let b30_dst_cold = ($arena_dir | path join "b30-dst-cold")
+    let b30_dst_daemon = ($arena_dir | path join "b30-dst-daemon")
+    let b30_verify = (with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache materialize --src $b30_src --dst $b30_dst_daemon --immutable | from json
+    })
+    let b30_count = (glob ($b30_dst_daemon | path join "**" "*.bin") | length)
+    if ($b30_verify.files != 2000) or ($b30_count != 2000) {
+        try { job kill $daemon_job }
+        error make { msg: $"B30 materialize parity failed: summary=($b30_verify | to json), actual_files=($b30_count)" }
+    }
+
+    # B31 setup & parity verification: 4 MB FastCDC delta sync (1% tail edit) over Aspen LAN QUIC + hydrate verification
+    let b31_dir = ($arena_dir | path join "b31-cdc")
+    let b31_v1 = ($b31_dir | path join "v1.bin")
+    let b31_v2 = ($b31_dir | path join "v2.bin")
+    let b31_v2_push = ($b31_dir | path join "v2_push.bin")
+    let b31_v2_cold = ($b31_dir | path join "v2_cdc_cold.bin")
+    let b31_v2_daemon = ($b31_dir | path join "v2_cdc_daemon.bin")
+    let b31_run_tag = (date now | format date "%Y%m%d%H%M%S")
+    let b31_key_verify = $"mantle-v3-b31-verify-($b31_run_tag)"
+    let b31_key_cold = $"mantle-v3-b31-cold-($b31_run_tag)"
+    let b31_key_daemon = $"mantle-v3-b31-daemon-($b31_run_tag)"
+    # Seed base v1.bin for verify, cold, and daemon keys
+    with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache cdc-sync --file $b31_v1 --key $b31_key_verify --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop | ignore
+        ^$mantle_fast_bin rust-cache cdc-sync --file $b31_v1 --key $b31_key_cold --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop | ignore
+        ^$mantle_fast_bin rust-cache cdc-sync --file $b31_v1 --key $b31_key_daemon --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop | ignore
+    }
+    let b31_verify = (with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache cdc-sync --file $b31_v2 --key $b31_key_verify --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop | from json
+    })
+    if $b31_verify.savings_pct < 90.0 {
+        try { job kill $daemon_job }
+        error make { msg: $"B31 FastCDC delta sync savings_pct < 90.0: ($b31_verify | to json)" }
+    }
+    # Also verify cdc-hydrate reconstructs v2.bin bit-identically from v1.bin + missing 1% chunks
+    let b31_hydrated = ($b31_dir | path join "hydrated.bin")
+    ^$CP_BIN $b31_v1 $b31_hydrated
+    let b31_hyd = (with-env $daemon_env {
+        ^$mantle_fast_bin rust-cache cdc-hydrate --key $b31_key_verify --out $b31_hydrated --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop | from json
+    })
+    if ($b31_hyd.savings_pct < 90.0) or ((open --raw $b31_hydrated | hash sha256) != (open --raw $b31_v2 | hash sha256)) {
+        try { job kill $daemon_job }
+        error make { msg: $"B31 FastCDC hydrate parity failed: ($b31_hyd | to json)" }
+    }
+
     let cases = [
         {
             id: "B01", category: "NAR-Hash", workload: "Full NixOS/nixpkgs NAR hash (55,469 files, 332 MB)",
@@ -444,6 +837,54 @@ fn main() {
             mantle_cold: { program: $mantle_bin, args: ["rust-cache", "rustc-wrap", "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-cache", "--", $rustc_bin, "--edition=2024", "--crate-name", "fleet_lib", "--crate-type", "rlib", "-C", "opt-level=3", $rustc_src, "-o", $rustc_out_cold], remove_before: [$rustc_out_cold] },
             mantle_daemon: { program: $mantle_fast_bin, args: ["rust-cache", "rustc-wrap", "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-cache", "--", $rustc_bin, "--edition=2024", "--crate-name", "fleet_lib", "--crate-type", "rlib", "-C", "opt-level=3", $rustc_src, "-o", $rustc_out_daemon], env: $daemon_env, remove_before: [$rustc_out_daemon] },
             notes: "Fresh .rlib deleted before EVERY run: compares local rustc -O3 vs BLAKE3-verified pooled Aspen QUIC hydrate (cached rustc -vV)"
+        },
+        {
+            id: "B26", category: "Build-Arena", workload: "Null build vs Cargo (12-crate Rust workspace, 240 files)",
+            runs: 11, warmup: 2, baseline_label: "cargo check --offline",
+            baseline: { program: $cargo_bin, args: ["check", "--offline", "--target-dir", $b26_target], cwd: $b26_ws },
+            mantle_cold: { program: $mantle_bin, args: ["watch", "query", $b26_ws] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["watch", "query", $b26_ws], env: $daemon_env },
+            notes: "Real warm 12-crate 240-file Cargo workspace vs Verus-verified in-memory Linux inotify zero-stat DAG"
+        },
+        {
+            id: "B27", category: "Build-Arena", workload: "Null build vs Ninja 1.13.2 (500-target build.ninja)",
+            runs: 15, warmup: 2, baseline_label: "ninja 1.13.2",
+            baseline: { program: $NINJA, args: ["-C", $b27_dir] },
+            mantle_cold: { program: $mantle_bin, args: ["watch", "query", $b27_dir] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["watch", "query", $b27_dir], env: $daemon_env },
+            notes: "Real warm 500-target build.ninja vs Verus-verified in-memory Linux inotify zero-stat DAG"
+        },
+        {
+            id: "B28", category: "Build-Arena", workload: "1-line private body edit in leaf crate (12-crate diamond ABI early cutoff)",
+            runs: 7, warmup: 1, baseline_label: "cargo build --release",
+            baseline: { program: $toggle_bin, args: ["abi", ($b28_ws_cargo | path join "leaf/src/lib.rs"), "--", $cargo_bin, "build", "--release", "--offline", "--target-dir", $b28_target_cargo], cwd: $b28_ws_cargo },
+            mantle_cold: { program: $toggle_bin, args: ["abi", ($b28_ws_cold | path join "leaf/src/lib.rs"), "--", $mantle_bin, "rust-cache", "fleet-build", "--workspace", $b28_ws_cold, "--out-dir", $b28_out_cold, "--rustc", $rustc_bin, "--abi-cutoff"] },
+            mantle_daemon: { program: $toggle_bin, args: ["abi", ($b28_ws_daemon | path join "leaf/src/lib.rs"), "--", $mantle_fast_bin, "rust-cache", "fleet-build", "--workspace", $b28_ws_daemon, "--out-dir", $b28_out_daemon, "--rustc", $rustc_bin, "--abi-cutoff"], env: $daemon_env },
+            notes: "Pure-Rust exec toggle mutates leaf private body on EVERY run: Cargo cascades all 12 crates vs Mantle Verus decide_abi_early_cutoff skipping all 11 downstream crates"
+        },
+        {
+            id: "B29", category: "Build-Arena", workload: "Cold clean 12-crate workspace build vs pooled Aspen QUIC fleet hydrate",
+            runs: 7, warmup: 1, baseline_label: "cargo build --release (clean)",
+            baseline: { program: $cargo_bin, args: ["build", "--release", "--offline", "--target-dir", $b29_target_base], cwd: $b29_ws, remove_before: [$b29_target_base] },
+            mantle_cold: { program: $mantle_bin, args: ["rust-cache", "fleet-build", "--workspace", $b29_ws, "--out-dir", $b29_out_cold, "--rustc", $rustc_bin, "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-cache", "--pipelined"], remove_before: [$b29_out_cold] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["rust-cache", "fleet-build", "--workspace", $b29_ws, "--out-dir", $b29_out_daemon, "--rustc", $rustc_bin, "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--skip-local-cache", "--pipelined"], env: $daemon_env, remove_before: [$b29_out_daemon] },
+            notes: "Clean target/out cleared before EVERY run: full 12-crate cargo release build vs parallel BLAKE3-verified pooled Aspen QUIC hydrate"
+        },
+        {
+            id: "B30", category: "Build-Arena", workload: "Zero-copy 2,000-file (8 MiB) sandbox materialization vs cp -a",
+            runs: 11, warmup: 2, baseline_label: "cp -a (2,000 files)",
+            baseline: { program: $CP_BIN, args: ["-a", $b30_src, $b30_dst_base], remove_before: [$b30_dst_base] },
+            mantle_cold: { program: $mantle_bin, args: ["rust-cache", "materialize", "--src", $b30_src, "--dst", $b30_dst_cold, "--immutable"], remove_before: [$b30_dst_cold] },
+            mantle_daemon: { program: $mantle_fast_bin, args: ["rust-cache", "materialize", "--src", $b30_src, "--dst", $b30_dst_daemon, "--immutable"], env: $daemon_env, remove_before: [$b30_dst_daemon] },
+            notes: "Destination tree removed before EVERY run: compares cp -a vs Verus-governed zero-copy FICLONE / hardlink materializer"
+        },
+        {
+            id: "B31", category: "Build-Arena", workload: "FastCDC delta sync (1% tail edit to 4 MiB artifact over Aspen LAN QUIC)",
+            runs: 7, warmup: 1, baseline_label: "full 4 MiB Aspen QUIC push",
+            baseline: { program: $toggle_bin, args: ["cdc", $b31_v2_push, "--", $mantle_bin, "rust-cache", "cas-push", "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop", "--file", $b31_v2_push] },
+            mantle_cold: { program: $toggle_bin, args: ["cdc", $b31_v2_cold, "--", $mantle_bin, "rust-cache", "cdc-sync", "--file", $b31_v2_cold, "--key", $b31_key_cold, "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop"] },
+            mantle_daemon: { program: $toggle_bin, args: ["cdc", $b31_v2_daemon, "--", $mantle_fast_bin, "rust-cache", "cdc-sync", "--file", $b31_v2_daemon, "--key", $b31_key_daemon, "--peers", "/etc/kiln/mantle-cas-peers.json", "--host", "britton-desktop"], env: $daemon_env },
+            notes: "Pure-Rust exec toggle mutates final 40 KiB (1%) on EVERY run: full 4 MiB push vs Gear-hash FastCDC delta sync over pooled Aspen QUIC (>=90% wire savings)"
         },
     ]
 

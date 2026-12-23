@@ -7,6 +7,7 @@
 extern crate alloc;
 pub mod bao_stream;
 pub mod build_script_pe;
+pub mod build_singularity;
 pub mod canonical_ar;
 pub mod canonical_archive;
 pub mod canonical_elf;

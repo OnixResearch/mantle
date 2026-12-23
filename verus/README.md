@@ -42,11 +42,33 @@ This directory and single-source verified crate modules define machine-checked
    - Pooled-QUIC fleet `RUSTC_WRAPPER` fail-closed admission (`decide_rustc_fleet_action`).
    - Content-addressed Verus `--no-cheating` proof cache invalidation
      (`theorem_verus_proof_cache_invalidates_on_any_mutation`).
-4. `verus/midx_lookup_spec.rs`:
+4. `crates/crunch-rust-cache-core/src/build_singularity.rs` (single-source dual-compiled
+   with `vstd` into `crunch-rust-cache-core` and shared across Mantle's local watch
+   daemon, ABI early-cutoff engine, zero-copy materializer, QUIC remote-exec router,
+   FastCDC delta planner, and `.rmeta`-first fleet pipeliner):
+   - ABI early-cutoff soundness & fail-closed invalidation (`AbiCutoffDigest`,
+     `decide_abi_early_cutoff`, `theorem_abi_early_cutoff_fail_closed`,
+     `theorem_abi_early_cutoff_artifact_independence`).
+   - In-memory watch DAG dirty-frontier exact 3-way partition (`MAX_WATCH_NODES`,
+     `WatchDagState`, `decide_watch_dag_action`,
+     `theorem_watch_dag_action_exact_partition`).
+   - Zero-copy materialization fail-closed BLAKE3 gate & priority order
+     (`MaterializeStrategy`, `decide_materialize_strategy`,
+     `theorem_materialize_strategy_soundness_and_priority`).
+   - 0-RTT inline QUIC vs CDC remote vs local execution profitability & payload cap
+     (`MAX_INLINE_QUIC_PAYLOAD_BYTES`, `decide_inline_quic_exec`,
+     `theorem_inline_quic_exec_profitability_and_bounds`).
+   - Overflow/underflow-free FastCDC delta transfer chunk conservation
+     (`CdcPlanSummary`, `plan_cdc_delta_transfer`,
+     `theorem_cdc_delta_transfer_conservation_and_extremes`).
+   - `.rmeta`-first fleet pipelining fail-closed readiness
+     (`RmetaPipelineAction`, `decide_rmeta_pipeline_action`,
+     `theorem_rmeta_pipeline_exact_partition_and_fail_closed`).
+5. `verus/midx_lookup_spec.rs`:
    - Overflow-free terminating `lower_bound` / `upper_bound` / `lookup_equal_range`
      soundness and completeness on sorted `.midx` key tables.
    - Fail-closed string-table offset bounds validation (`validate_midx_string_slice`).
-5. `verus/aterm_stream_spec.rs`:
+6. `verus/aterm_stream_spec.rs`:
    - Terminating single-pass ATerm `.drv` quoted string unescape & RFC 8259 JSON
      body escape state machine (`is_json_safe_body`, zero unescaped control bytes /
      quotes / backslashes, bounded `<= 6×` output expansion).

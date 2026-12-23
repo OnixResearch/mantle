@@ -219,21 +219,62 @@ pub enum CasKeyedNamespace {
     /// `/v1/cas/rustc-cache/<64-hex>.json` — BLAKE3-verified `rustc-wrap` action -> object
     /// manifest.
     RustcCache,
+    /// `/v1/cas/abi-meta/<64-hex>.json` — BLAKE3-verified Rust crate ABI early-cutoff digest
+    /// record.
+    AbiMeta,
+    /// `/v1/cas/cdc-manifest/<64-hex>.json` — BLAKE3-verified FastCDC chunk manifest.
+    CdcManifest,
+    /// `/v1/cas/rmeta/<64-hex>.json` — BLAKE3-verified `.rmeta` pipeline metadata manifest.
+    Rmeta,
 }
 
 impl CasKeyedNamespace {
     #[must_use]
-    pub const fn dir_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Narinfo => "narinfo",
             Self::EvalCache => "eval-cache",
             Self::RustcCache => "rustc-cache",
+            Self::AbiMeta => "abi-meta",
+            Self::CdcManifest => "cdc-manifest",
+            Self::Rmeta => "rmeta",
+        }
+    }
+
+    #[must_use]
+    pub const fn dir_name(self) -> &'static str {
+        self.as_str()
+    }
+
+    #[must_use]
+    pub fn validate_key(self, key: &str) -> bool {
+        match self {
+            Self::Narinfo => crate::rising_tide::validate_nixbase32_hash_32(key.as_bytes()),
+            Self::EvalCache | Self::RustcCache | Self::AbiMeta | Self::CdcManifest | Self::Rmeta => {
+                crate::rising_tide::validate_hex_digest_64(key.as_bytes())
+            }
         }
     }
 
     #[must_use]
     pub fn canonical_path(self, key: &str) -> String {
-        format!("/v1/cas/{}/{key}.json", self.dir_name())
+        format!("/v1/cas/{}/{key}.json", self.as_str())
+    }
+}
+
+impl FromStr for CasKeyedNamespace {
+    type Err = CasHttpError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "narinfo" => Ok(Self::Narinfo),
+            "eval-cache" => Ok(Self::EvalCache),
+            "rustc-cache" => Ok(Self::RustcCache),
+            "abi-meta" => Ok(Self::AbiMeta),
+            "cdc-manifest" => Ok(Self::CdcManifest),
+            "rmeta" => Ok(Self::Rmeta),
+            other => Err(CasHttpError::NotFound(format!("unknown-keyed-namespace:{other}"))),
+        }
     }
 }
 
@@ -534,26 +575,14 @@ pub fn parse_cas_request(method: &str, path: &str) -> Result<CasRequest, CasHttp
 }
 
 fn parse_keyed_fleet_request(method: &str, path: &str) -> Option<Result<CasRequest, CasHttpError>> {
-    let (namespace, raw_key, valid) = if let Some(rest) = path.strip_prefix("/v1/cas/narinfo/") {
-        let Some(key) = rest.strip_suffix(".json") else {
-            return Some(Err(CasHttpError::MalformedRequest(format!("invalid-narinfo-key:{rest}"))));
-        };
-        (CasKeyedNamespace::Narinfo, key, crate::rising_tide::validate_nixbase32_hash_32(key.as_bytes()))
-    } else if let Some(rest) = path.strip_prefix("/v1/cas/eval-cache/") {
-        let Some(key) = rest.strip_suffix(".json") else {
-            return Some(Err(CasHttpError::MalformedRequest(format!("invalid-eval-cache-key:{rest}"))));
-        };
-        (CasKeyedNamespace::EvalCache, key, crate::rising_tide::validate_hex_digest_64(key.as_bytes()))
-    } else if let Some(rest) = path.strip_prefix("/v1/cas/rustc-cache/") {
-        let Some(key) = rest.strip_suffix(".json") else {
-            return Some(Err(CasHttpError::MalformedRequest(format!("invalid-rustc-cache-key:{rest}"))));
-        };
-        (CasKeyedNamespace::RustcCache, key, crate::rising_tide::validate_hex_digest_64(key.as_bytes()))
-    } else {
-        return None;
+    let rest = path.strip_prefix("/v1/cas/")?;
+    let (ns_raw, key_with_ext) = rest.split_once('/')?;
+    let namespace = CasKeyedNamespace::from_str(ns_raw).ok()?;
+    let Some(raw_key) = key_with_ext.strip_suffix(".json") else {
+        return Some(Err(CasHttpError::MalformedRequest(format!("invalid-{}-key:{key_with_ext}", namespace.as_str()))));
     };
 
-    if !valid {
+    if !namespace.validate_key(raw_key) {
         return Some(Err(CasHttpError::InvalidObjectId(raw_key.to_string())));
     }
     let key = raw_key.to_string();
@@ -1272,10 +1301,13 @@ mod tests {
     fn negative_payload_too_large_rejected() {
         validate_payload_size(MAX_CAS_OBJECT_BYTES).expect("exact limit must pass");
         let err = validate_payload_size(MAX_CAS_OBJECT_BYTES + 1).expect_err("over limit must fail");
-        assert_eq!(err, CasHttpError::PayloadTooLarge {
-            size: MAX_CAS_OBJECT_BYTES + 1,
-            max: MAX_CAS_OBJECT_BYTES,
-        });
+        assert_eq!(
+            err,
+            CasHttpError::PayloadTooLarge {
+                size: MAX_CAS_OBJECT_BYTES + 1,
+                max: MAX_CAS_OBJECT_BYTES,
+            }
+        );
         assert_eq!(err.status_code(), 413);
     }
 
@@ -1461,12 +1493,18 @@ mantle_cas_peer_hit_rate_permille 750\n";
             expected: "a".repeat(64),
             actual: "b".repeat(64),
         };
-        assert_eq!(decide_peer_failover(&mismatch, true), CasFailoverDecision::FailoverToNextPeer {
-            record_blake3_rejection: true,
-        });
-        assert_eq!(decide_peer_failover(&mismatch, false), CasFailoverDecision::ExhaustedMiss {
-            record_blake3_rejection: true,
-        });
+        assert_eq!(
+            decide_peer_failover(&mismatch, true),
+            CasFailoverDecision::FailoverToNextPeer {
+                record_blake3_rejection: true,
+            }
+        );
+        assert_eq!(
+            decide_peer_failover(&mismatch, false),
+            CasFailoverDecision::ExhaustedMiss {
+                record_blake3_rejection: true,
+            }
+        );
         assert_eq!(
             decide_peer_failover(&CasPeerAttemptOutcome::Hit { bytes_len: 128 }, true),
             CasFailoverDecision::AcceptHit

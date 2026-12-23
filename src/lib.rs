@@ -116,6 +116,7 @@ mod build_plan;
 // consolidation; scheduled for standalone hardening pass.
 #[allow(tigerstyle::assertion_density, tigerstyle::bool_naming, tigerstyle::function_length)]
 mod build_report;
+mod build_singularity_cmd;
 // Compatibility-only cache substitution surface retained for `.cairn` specs.
 #[allow(dead_code)]
 mod cache_substitution;
@@ -320,6 +321,7 @@ mod filegen_cmd;
 mod final_native_row_receipt_shell;
 mod fix;
 pub mod flake_devshell_bridge;
+mod fleet_exec_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
 #[allow(
@@ -610,6 +612,7 @@ mod nix_evidence_core;
 mod nix_free_demo_bundle;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
+mod nix_accel_cmd;
 #[allow(tigerstyle::explicit_defaults, tigerstyle::numeric_units)]
 mod nix_free_demo_cmd;
 #[cfg(target_os = "linux")]
@@ -634,7 +637,6 @@ mod nix_free_demo_cmd;
     tigerstyle::unbounded_loop
 )]
 mod nix_gateway;
-mod nix_accel_cmd;
 mod nix_onramp_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
