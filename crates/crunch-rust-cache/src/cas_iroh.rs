@@ -2055,8 +2055,13 @@ fn handle_exec_rustc_action(
         cmd.arg("--extern").arg(format!("{extern_name}={}", dep_rlib.display()));
     }
 
+    let tmp_dep = stage_root.join(format!("{}.d", validated.crate_name));
     cmd.arg("--out-dir").arg(&stage_root);
-    cmd.arg(format!("--emit=link={}", tmp_out.display()));
+    cmd.arg(format!(
+        "--emit=dep-info={},link={}",
+        tmp_dep.display(),
+        tmp_out.display()
+    ));
     cmd.arg(&req.entry_rel_path);
 
     #[cfg(target_os = "linux")]
