@@ -1480,7 +1480,7 @@ pub fn cas_http_put_object(
     }
     let path = format!("/v1/cas/objects/{digest_hex}");
     let resp = send_cas_http_request(cas_url, "PUT", &path, bytes, Some("application/octet-stream"), timeout)?;
-    if resp.status == 200 || resp.status == 201 {
+    if matches!(resp.status, 200 | 201 | 204) {
         return Ok(());
     }
     Err(DistributedCaStoreError::HttpStatus {
@@ -1549,7 +1549,8 @@ pub fn cas_http_put_narinfo(
 /// Publish a local store path into Aspen CAS:
 /// 1. Deterministically serializes `store_path` to canonical NAR bytes.
 /// 2. Chunks the archive with FastCDC (`crunch_delta_core::fastcdc`).
-/// 3. Deduplicates and PUTs each missing chunk to `<cas-url>/v1/cas/objects/<b3>`.
+/// 3. Deduplicates intra-closure chunks and idempotently PUTs each unique chunk to
+///    `<cas-url>/v1/cas/objects/<b3>` without triggering read-through pre-GETs.
 /// 4. PUTs the `StoreClosureManifest` to `<cas-url>/v1/cas/objects/<manifest_b3>` AND indexes it at
 ///    `<cas-url>/v1/cas/narinfo/<store_hash32>.json`.
 pub fn publish_store_path_to_cas(
@@ -1582,11 +1583,9 @@ pub fn publish_store_path_to_cas(
             .get(start..end)
             .ok_or_else(|| DistributedCaStoreError::InvalidArchive("chunk slice out of bounds".to_string()))?;
 
-        if cas_http_get_object(cas_url, &chunk.blake3, timeout)?.is_some() {
-            dedup_reused_chunks = dedup_reused_chunks.saturating_add(1);
-        } else {
-            cas_http_put_object(cas_url, &chunk.blake3, chunk_slice, timeout)?;
-        }
+        // Content-addressed PUT is idempotent on CasHttpServer; skip any pre-GET so missing chunks
+        // never trigger slow peer read-through fanout.
+        cas_http_put_object(cas_url, &chunk.blake3, chunk_slice, timeout)?;
         let _ = seen_digests.insert(chunk.blake3.clone());
     }
 
@@ -1750,6 +1749,10 @@ mod tests {
     struct MockCasHttpState {
         objects: HashMap<String, Vec<u8>>,
         narinfo: HashMap<String, Vec<u8>>,
+        object_get_requests: u64,
+        object_put_requests: u64,
+        fail_object_get: bool,
+        object_put_status: u16,
     }
 
     struct MockCasHttpServer {
@@ -1767,6 +1770,10 @@ mod tests {
             let state = Arc::new(Mutex::new(MockCasHttpState {
                 objects: HashMap::new(),
                 narinfo: HashMap::new(),
+                object_get_requests: 0,
+                object_put_requests: 0,
+                fail_object_get: false,
+                object_put_status: 200,
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let state_bg = Arc::clone(&state);
@@ -1850,13 +1857,33 @@ mod tests {
         if let Some(digest) = path.strip_prefix("/v1/cas/objects/") {
             let mut guard = state.lock().expect("lock mock CAS");
             match method {
-                "GET" => match guard.objects.get(digest) {
-                    Some(bytes) => write_mock_response(stream, 200, "OK", "application/octet-stream", bytes),
-                    None => write_mock_response(stream, 404, "Not Found", "application/json", b"{}"),
-                },
+                "GET" => {
+                    guard.object_get_requests = guard.object_get_requests.saturating_add(1);
+                    if guard.fail_object_get {
+                        write_mock_response(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            "application/json",
+                            br#"{"error":"peer-read-through-timeout"}"#,
+                        );
+                    } else {
+                        match guard.objects.get(digest) {
+                            Some(bytes) => write_mock_response(stream, 200, "OK", "application/octet-stream", bytes),
+                            None => write_mock_response(stream, 404, "Not Found", "application/json", b"{}"),
+                        }
+                    }
+                }
                 "PUT" => {
+                    guard.object_put_requests = guard.object_put_requests.saturating_add(1);
                     let _ = guard.objects.insert(digest.to_string(), body);
-                    write_mock_response(stream, 200, "OK", "application/json", br#"{"status":"stored"}"#);
+                    match guard.object_put_status {
+                        201 => {
+                            write_mock_response(stream, 201, "Created", "application/json", br#"{"status":"stored"}"#)
+                        }
+                        204 => write_mock_response(stream, 204, "No Content", "application/json", b""),
+                        _ => write_mock_response(stream, 200, "OK", "application/json", br#"{"status":"stored"}"#),
+                    }
                 }
                 _ => write_mock_response(stream, 405, "Method Not Allowed", "application/json", b"{}"),
             }
@@ -1958,9 +1985,16 @@ mod tests {
         assert!(pub_receipt.chunk_count >= 2, "40 KiB payload should span multiple FastCDC chunks");
         assert_eq!(pub_receipt.dedup_reused_chunks, 0);
 
-        let pub_again = publish_store_path_to_cas(&pkg_dir, &server.url, timeout).expect("re-publish dedup");
+        let pub_again = publish_store_path_to_cas(&pkg_dir, &server.url, timeout).expect("re-publish idempotent");
         assert_eq!(pub_again.nar_blake3, pub_receipt.nar_blake3);
-        assert_eq!(pub_again.dedup_reused_chunks, pub_receipt.chunk_count);
+        assert_eq!(pub_again.manifest_blake3, pub_receipt.manifest_blake3);
+        assert_eq!(pub_again.chunk_count, pub_receipt.chunk_count);
+        assert_eq!(pub_again.dedup_reused_chunks, 0);
+        assert_eq!(
+            server.state.lock().expect("lock mock CAS").object_get_requests,
+            0,
+            "publish must PUT chunks directly without issuing pre-GET requests"
+        );
 
         fs::remove_dir_all(&pkg_dir).expect("remove original dest");
         assert!(!pkg_dir.exists());
@@ -1990,6 +2024,56 @@ mod tests {
         assert!(idempotent.already_present);
         assert_eq!(idempotent.fetched_chunks, 0);
         assert_eq!(idempotent.source, "local-idempotent");
+    }
+
+    #[test]
+    fn publish_republish_is_idempotent_without_pre_get_and_accepts_201_204() {
+        let server = MockCasHttpServer::spawn();
+        {
+            let mut guard = server.state.lock().expect("lock mock CAS");
+            guard.fail_object_get = true;
+            guard.object_put_status = 201;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_dir = temp.path().join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+
+        let pkg_name = "2123456789abcdfghijklmnpqrsvwxyz-idempotent-put-test";
+        let pkg_dir = store_dir.join(pkg_name);
+        fs::create_dir_all(&pkg_dir).expect("create pkg dir");
+        // Uniform 256 KiB payload spans multiple identical FastCDC chunks to exercise intra-closure dedup.
+        let repeated_payload = vec![0x5a_u8; 256 * 1024];
+        fs::write(pkg_dir.join("repeated.bin"), &repeated_payload).expect("write repeated payload");
+
+        let timeout = Duration::from_secs(5);
+        let first = publish_store_path_to_cas(&pkg_dir, &server.url, timeout)
+            .expect("first publish must succeed without issuing object GETs");
+        assert!(first.chunk_count >= 2, "expected multiple FastCDC chunks");
+        assert!(first.dedup_reused_chunks >= 1, "expected intra-closure duplicate chunks to be counted");
+        let expected_puts_per_publish = first.chunk_count - first.dedup_reused_chunks + 1;
+        {
+            let mut guard = server.state.lock().expect("lock mock CAS");
+            assert_eq!(guard.object_get_requests, 0, "first publish must not issue any object GET");
+            assert_eq!(guard.object_put_requests, expected_puts_per_publish);
+            guard.object_put_status = 204;
+        }
+
+        let second = publish_store_path_to_cas(&pkg_dir, &server.url, timeout)
+            .expect("re-publish must be idempotent without pre-GET and accept 204");
+        assert_eq!(second, first);
+        {
+            let mut guard = server.state.lock().expect("lock mock CAS");
+            assert_eq!(guard.object_get_requests, 0, "re-publish must not issue any object GET");
+            assert_eq!(guard.object_put_requests, expected_puts_per_publish * 2);
+            guard.fail_object_get = false;
+        }
+
+        fs::remove_dir_all(&pkg_dir).expect("remove local pkg");
+        let fetched = fetch_store_path_from_cas(&first.store_hash32, &server.url, &store_dir, timeout)
+            .expect("fetch after idempotent re-publish");
+        assert_eq!(fetched.nar_blake3, first.nar_blake3);
+        assert_eq!(fs::read(pkg_dir.join("repeated.bin")).expect("read fetched payload"), repeated_payload);
     }
 
     #[test]
