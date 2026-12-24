@@ -89,8 +89,9 @@ pub const DEFAULT_LARGE_BLOB_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum permitted chunk size for large-blob CAS manifests (4 KiB).
 pub const MIN_LARGE_BLOB_CHUNK_BYTES: usize = 4 * 1024;
 
-/// Maximum permitted chunk size for large-blob CAS manifests (32 MiB).
-pub const MAX_LARGE_BLOB_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum permitted chunk size for large-blob CAS manifests (64 MiB, aligned with
+/// `CasHttpServer::MAX_CAS_OBJECT_BYTES`).
+pub const MAX_LARGE_BLOB_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum chunk count permitted in a [`VerifiedChunkedBlobManifest`] (65,536 * 4 MiB = 256 GiB).
 pub const MAX_LARGE_BLOB_CHUNKS: usize = 65_536;
@@ -2497,19 +2498,26 @@ pub fn put_large_blob_to_cas(
             dedup_reused_chunks = dedup_reused_chunks.saturating_add(1);
         } else {
             if let Some(cas_dir) = hardlink_cas_dir {
-                let single_chunk_exact = offset == 0 && len_u64 == file_len_hint;
-                let mut linked = false;
-                if single_chunk_exact {
-                    let target = local_cas_object_path(cas_dir, &chunk_digest)?;
-                    if let Some(shard_dir) = target.parent() {
-                        let _ = fs::create_dir_all(shard_dir);
+                let target = local_cas_object_path(cas_dir, &chunk_digest)?;
+                if let Ok(existing_meta) = fs::metadata(&target)
+                    && existing_meta.is_file()
+                    && existing_meta.len() == len_u64
+                {
+                    dedup_reused_chunks = dedup_reused_chunks.saturating_add(1);
+                } else {
+                    let single_chunk_exact = offset == 0 && len_u64 == file_len_hint;
+                    let mut linked = false;
+                    if single_chunk_exact {
+                        if let Some(shard_dir) = target.parent() {
+                            let _ = fs::create_dir_all(shard_dir);
+                        }
+                        if !target.exists() && fs::hard_link(file_path, &target).is_ok() {
+                            linked = true;
+                        }
                     }
-                    if !target.exists() && fs::hard_link(file_path, &target).is_ok() {
-                        linked = true;
+                    if !linked {
+                        write_local_cas_object_atomic(cas_dir, &chunk_digest, slice)?;
                     }
-                }
-                if !linked {
-                    write_local_cas_object_atomic(cas_dir, &chunk_digest, slice)?;
                 }
             } else {
                 cas_http_put_object(cas_url, &chunk_digest, slice, timeout)?;
@@ -2829,9 +2837,21 @@ fn copy_file_to_cas_atomic(src_path: &Path, target_path: &Path) -> Result<(), Di
     }
 }
 
+/// Return `true` iff `rel_path` (relative to `<state_dir>/blobs`) is a Snix-encoded
+/// blob metadata (`blobs/b3/...`) or zstd-compressed chunk (`chunks/b3/...`) entry whose
+/// filename is the *uncompressed* BLAKE3 digest rather than the on-disk bytes' BLAKE3 digest.
+#[must_use]
+pub fn is_snix_encoded_blob_rel_path(rel_path: &str) -> bool {
+    rel_path.starts_with("blobs/b3/") || rel_path.starts_with("chunks/b3/")
+}
+
 /// Unify local blobs under `<state_dir>/blobs` into the sharded Aspen CAS directory
 /// `<cas_dir>/objects/<aa>/<64-hex>` using BLAKE3 verification and hardlinks (falling
 /// back to atomic streaming copy only across filesystems) for zero double storage.
+///
+/// Snix-encoded `blobs/b3/...` and `chunks/b3/...` entries are keyed in CAS by their
+/// on-disk BLAKE3 digest (with an O(1) `nlink() >= 2` stat fast-path on Unix), while
+/// non-Snix raw 64-hex blobs retain strict fail-closed filename `DigestMismatch` checking.
 pub fn unify_local_blobs_into_cas(
     permit: &UnifiedCasBlobPermit,
 ) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
@@ -2875,20 +2895,32 @@ pub fn unify_local_blobs_into_cas(
     let mut blobs_already_in_cas: u64 = 0;
     let mut bytes_unified: u64 = 0;
 
-    for (_, blob_path) in files {
+    for (rel_path, blob_path) in files {
         blobs_scanned = blobs_scanned.saturating_add(1);
+        let is_snix_encoded = is_snix_encoded_blob_rel_path(&rel_path);
 
-        // O(1) fast-path for already-unified hardlinked blobs: if the blob filename is a
-        // valid 64-hex BLAKE3 digest and already shares the exact inode with the CAS object,
-        // avoid re-hashing hundreds of thousands of previously unified blobs on repeat ticks.
+        // O(1) stat fast-path for already-unified hardlinked blobs:
+        // - Snix `blobs/b3/` & `chunks/b3/`: `nlink() >= 2` proves the inode is already hardlinked into CAS
+        //   without re-reading or re-hashing hundreds of thousands of blobs.
+        // - Raw/flat 64-hex blobs: exact `(dev, ino)` match against `<cas_dir>/objects/<aa>/<fname>`.
         #[cfg(unix)]
-        if let Some(fname) = blob_path.file_name().and_then(OsStr::to_str)
-            && validate_blake3_hex(fname).is_ok()
-            && let Ok(candidate) = local_cas_object_path(cas_dir, fname)
-            && let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(&blob_path), fs::metadata(&candidate))
         {
             use std::os::unix::fs::MetadataExt;
-            if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+            if is_snix_encoded {
+                if let Ok(src_meta) = fs::metadata(&blob_path)
+                    && src_meta.nlink() >= 2
+                {
+                    blobs_already_in_cas = blobs_already_in_cas.saturating_add(1);
+                    bytes_unified = bytes_unified.saturating_add(src_meta.len());
+                    continue;
+                }
+            } else if let Some(fname) = blob_path.file_name().and_then(OsStr::to_str)
+                && validate_blake3_hex(fname).is_ok()
+                && let Ok(candidate) = local_cas_object_path(cas_dir, fname)
+                && let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(&blob_path), fs::metadata(&candidate))
+                && src_meta.dev() == dst_meta.dev()
+                && src_meta.ino() == dst_meta.ino()
+            {
                 blobs_already_in_cas = blobs_already_in_cas.saturating_add(1);
                 bytes_unified = bytes_unified.saturating_add(src_meta.len());
                 continue;
@@ -2897,8 +2929,12 @@ pub fn unify_local_blobs_into_cas(
 
         let (digest, file_bytes) = hash_file_streaming(&blob_path)?;
 
-        // If the blob filename itself is a 64-hex BLAKE3 digest, fail closed on corruption.
-        if let Some(fname) = blob_path.file_name().and_then(OsStr::to_str)
+        // For non-Snix (raw/flat) blobs, if the filename itself is a 64-hex BLAKE3 digest,
+        // fail closed on corruption. Snix `blobs/b3/` and `chunks/b3/` filenames store the
+        // *uncompressed* BLAKE3 digest while on-disk bytes are encoded (protobuf/zstd), so
+        // they are keyed in CAS by their on-disk BLAKE3 (`digest`).
+        if !is_snix_encoded
+            && let Some(fname) = blob_path.file_name().and_then(OsStr::to_str)
             && validate_blake3_hex(fname).is_ok()
             && !constant_time_eq(fname.as_bytes(), digest.as_bytes())
         {
@@ -3848,6 +3884,166 @@ mod tests {
         let corrupt_digest = blake3::hash(b"expected").to_hex().to_string();
         fs::write(blobs_dir.join(&corrupt_digest), b"tampered").expect("write corrupt blob");
         assert!(matches!(unify_local_blobs_into_cas(&permit), Err(DistributedCaStoreError::DigestMismatch { .. })));
+    }
+
+    #[test]
+    fn unify_local_blobs_into_cas_handles_snix_b3_nlink_fast_path_and_rejects_raw_corruption() {
+        assert!(is_snix_encoded_blob_rel_path(
+            "blobs/b3/0000/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(is_snix_encoded_blob_rel_path(
+            "chunks/b3/0000/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_snix_encoded_blob_rel_path("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        assert!(!is_snix_encoded_blob_rel_path("nested/chunks/b3/0000/abc"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let cas_dir = temp.path().join("cas");
+        let blobs_dir = state_dir.join("blobs");
+        fs::create_dir_all(blobs_dir.join("chunks/b3/0000")).expect("create snix chunks dir");
+        fs::create_dir_all(blobs_dir.join("blobs/b3/0000")).expect("create snix blobs dir");
+        fs::create_dir_all(&cas_dir).expect("create cas");
+
+        // Snix chunk filename is the *uncompressed* BLAKE3, while on-disk bytes carry zstd magic.
+        let zstd_chunk_bytes = b"\x28\xb5\x2f\xfd\x20\x05\x29\x00\x00hello";
+        let uncompressed_chunk_hex = blake3::hash(b"hello").to_hex().to_string();
+        let disk_chunk_b3 = blake3::hash(zstd_chunk_bytes).to_hex().to_string();
+        assert_ne!(uncompressed_chunk_hex, disk_chunk_b3);
+        let chunk_path = blobs_dir.join("chunks/b3/0000").join(&uncompressed_chunk_hex);
+        fs::write(&chunk_path, zstd_chunk_bytes).expect("write snix zstd chunk");
+
+        // Snix BlobMeta protobuf filename is the *uncompressed* BLAKE3, while on-disk bytes are protobuf.
+        let blob_meta_bytes = b"\x00\x00";
+        let uncompressed_blob_hex = blake3::hash(b"uncompressed-snix-blob").to_hex().to_string();
+        let disk_blob_b3 = blake3::hash(blob_meta_bytes).to_hex().to_string();
+        assert_ne!(uncompressed_blob_hex, disk_blob_b3);
+        let blob_meta_path = blobs_dir.join("blobs/b3/0000").join(&uncompressed_blob_hex);
+        fs::write(&blob_meta_path, blob_meta_bytes).expect("write snix blob meta");
+
+        let expected_total_bytes = u64::try_from(zstd_chunk_bytes.len() + blob_meta_bytes.len()).expect("len");
+        let permit = UnifiedCasBlobPermit::admit(&state_dir, &cas_dir).expect("admit permit");
+
+        // First call hashes on-disk bytes and hardlinks directly into <cas_dir>/objects/<aa>/<disk_blake3>.
+        let first = unify_local_blobs_into_cas(&permit).expect("first snix unify");
+        assert_eq!(first.blobs_scanned, 2);
+        assert_eq!(first.blobs_hardlinked, 2);
+        assert_eq!(first.blobs_copied_fallback, 0);
+        assert_eq!(first.blobs_already_in_cas, 0);
+        assert_eq!(first.bytes_unified, expected_total_bytes);
+        assert!(first.zero_double_storage);
+
+        let cas_chunk_path = local_cas_object_path(&cas_dir, &disk_chunk_b3).expect("chunk cas path");
+        let cas_blob_path = local_cas_object_path(&cas_dir, &disk_blob_b3).expect("blob cas path");
+        assert_eq!(fs::read(&cas_chunk_path).expect("read cas chunk"), zstd_chunk_bytes);
+        assert_eq!(fs::read(&cas_blob_path).expect("read cas blob meta"), blob_meta_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_chunk_meta = fs::metadata(&chunk_path).expect("stat src chunk");
+            let dst_chunk_meta = fs::metadata(&cas_chunk_path).expect("stat cas chunk");
+            assert_eq!(src_chunk_meta.ino(), dst_chunk_meta.ino(), "snix chunk must share inode with CAS object");
+            assert!(src_chunk_meta.nlink() >= 2, "hardlinked snix chunk must have nlink >= 2");
+
+            let src_blob_meta = fs::metadata(&blob_meta_path).expect("stat src blob meta");
+            let dst_blob_meta = fs::metadata(&cas_blob_path).expect("stat cas blob meta");
+            assert_eq!(src_blob_meta.ino(), dst_blob_meta.ino(), "snix blob meta must share inode with CAS object");
+            assert!(src_blob_meta.nlink() >= 2, "hardlinked snix blob meta must have nlink >= 2");
+        }
+
+        // Second call hits the O(1) `nlink >= 2` fast-path for both Snix entries.
+        let second = unify_local_blobs_into_cas(&permit).expect("second snix unify");
+        assert_eq!(second.blobs_scanned, 2);
+        assert_eq!(second.blobs_hardlinked, 0);
+        assert_eq!(second.blobs_copied_fallback, 0);
+        assert_eq!(second.blobs_already_in_cas, 2);
+        assert_eq!(second.bytes_unified, expected_total_bytes);
+        assert!(second.zero_double_storage);
+
+        // Raw/flat 64-hex corrupted blob MUST still fail closed with DigestMismatch.
+        let raw_expected_hex = blake3::hash(b"authentic-raw-blob").to_hex().to_string();
+        fs::write(blobs_dir.join(&raw_expected_hex), b"corrupted-raw-bytes").expect("write corrupted raw blob");
+        assert!(matches!(unify_local_blobs_into_cas(&permit), Err(DistributedCaStoreError::DigestMismatch { .. })));
+    }
+
+    #[test]
+    fn put_large_blob_to_cas_hardlink_cas_dir_deduplicates_on_rerun_and_allows_64mib_chunks() {
+        assert_eq!(MAX_LARGE_BLOB_CHUNK_BYTES, 64 * 1024 * 1024);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local_cas = temp.path().join("local-cas");
+        fs::create_dir_all(&local_cas).expect("create local cas");
+
+        // Build a 20 KiB deterministic payload spanning three distinct 8 KiB chunks (8 + 8 + 4 KiB).
+        let mut payload = vec![0_u8; 20 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17) ^ (i >> 5) ^ (i >> 13)) & 0xff) as u8;
+        }
+        let src_file = temp.path().join("model-shard.gguf");
+        fs::write(&src_file, &payload).expect("write multi-chunk model");
+
+        let timeout = Duration::from_secs(5);
+        let chunk_size = 8 * 1024;
+        let first = put_large_blob_to_cas(&src_file, None, chunk_size, "http://127.0.0.1:1", Some(&local_cas), timeout)
+            .expect("first local-cas put-large");
+        assert_eq!(first.transport, "local-cas-dir");
+        assert_eq!(first.chunk_count, 3);
+        assert_eq!(first.dedup_reused_chunks, 0);
+
+        let manifest_raw = read_local_cas_object_verified(&local_cas, &first.manifest_blake3)
+            .expect("read manifest")
+            .expect("manifest exists");
+        let verified_manifest =
+            VerifiedChunkedBlobManifest::from_json_bytes_verified(&manifest_raw).expect("parse manifest");
+        #[cfg(unix)]
+        let chunk_inodes_before: Vec<u64> = {
+            use std::os::unix::fs::MetadataExt;
+            verified_manifest
+                .chunks()
+                .iter()
+                .map(|c| {
+                    let p = local_cas_object_path(&local_cas, &c.blake3).expect("chunk path");
+                    fs::metadata(&p).expect("stat chunk before").ino()
+                })
+                .collect()
+        };
+
+        // Re-running with the same local CAS dir skips rewriting existing chunks and reports full dedup.
+        let second =
+            put_large_blob_to_cas(&src_file, None, chunk_size, "http://127.0.0.1:1", Some(&local_cas), timeout)
+                .expect("second local-cas put-large");
+        assert_eq!(second.transport, "local-cas-dir");
+        assert_eq!(second.manifest_blake3, first.manifest_blake3);
+        assert_eq!(second.chunk_count, 3);
+        assert_eq!(second.dedup_reused_chunks, second.chunk_count);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let chunk_inodes_after: Vec<u64> = verified_manifest
+                .chunks()
+                .iter()
+                .map(|c| {
+                    let p = local_cas_object_path(&local_cas, &c.blake3).expect("chunk path");
+                    fs::metadata(&p).expect("stat chunk after").ino()
+                })
+                .collect();
+            assert_eq!(chunk_inodes_before, chunk_inodes_after, "existing chunks must not be rewritten");
+        }
+
+        // Chunk sizes above 64 MiB still fail closed with BoundExceeded.
+        assert!(matches!(
+            put_large_blob_to_cas(
+                &src_file,
+                None,
+                MAX_LARGE_BLOB_CHUNK_BYTES + 1,
+                "http://127.0.0.1:1",
+                Some(&local_cas),
+                timeout,
+            ),
+            Err(DistributedCaStoreError::BoundExceeded { .. })
+        ));
     }
 
     #[test]

@@ -242,5 +242,28 @@ def main [repo_root: string = "."] {
     }
     print "  [PASS] src/ca_root_cmd.rs routes Iroh peer sync through bounded CasIrohClient::with_default_timeout"
 
-    print "[tcb-ratchet] ALL 16 MONOTONIC TCB RATCHETS PASSED."
+    # 17. distributed_ca_store.rs retains Snix b3/ helper, O(1) nlink() fast-path, and fail-closed DigestMismatch for raw 64-hex blobs
+    if not ($dist_code | str contains "fn is_snix_encoded_blob_rel_path(") {
+        error make { msg: "[tcb-ratchet] FAIL: distributed_ca_store.rs missing is_snix_encoded_blob_rel_path helper" }
+    }
+    if not (($dist_code | str contains '"blobs/b3/"') and ($dist_code | str contains '"chunks/b3/"')) {
+        error make { msg: '[tcb-ratchet] FAIL: distributed_ca_store.rs is_snix_encoded_blob_rel_path must classify "blobs/b3/" and "chunks/b3/"' }
+    }
+    let unify_matches = ($dist_code | parse --regex '(?s)pub fn unify_local_blobs_into_cas\((?P<body>.*?)\n\}')
+    if ($unify_matches | is-empty) {
+        error make { msg: "[tcb-ratchet] FAIL: could not locate unify_local_blobs_into_cas in distributed_ca_store.rs" }
+    }
+    let unify_body = ($unify_matches | get 0.body)
+    if not ($unify_body | str contains "is_snix_encoded_blob_rel_path(") {
+        error make { msg: "[tcb-ratchet] FAIL: unify_local_blobs_into_cas must call is_snix_encoded_blob_rel_path(" }
+    }
+    if not ($unify_body | str contains ".nlink() >= 2") {
+        error make { msg: "[tcb-ratchet] FAIL: unify_local_blobs_into_cas must retain O(1) nlink() >= 2 fast-path" }
+    }
+    if not (($unify_body | str contains "validate_blake3_hex(") and ($unify_body | str contains "DistributedCaStoreError::DigestMismatch")) {
+        error make { msg: "[tcb-ratchet] FAIL: unify_local_blobs_into_cas must retain fail-closed DigestMismatch for raw 64-hex blobs" }
+    }
+    print '  [PASS] distributed_ca_store.rs retains is_snix_encoded_blob_rel_path (blobs/b3/ & chunks/b3/), O(1) nlink() fast-path, and fail-closed raw DigestMismatch'
+
+    print "[tcb-ratchet] ALL 17 MONOTONIC TCB RATCHETS PASSED."
 }
