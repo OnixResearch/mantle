@@ -1242,6 +1242,55 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
+const MAX_UCAN_TOKEN_FILE_BYTES: u64 = 32_768;
+
+fn load_optional_ucan_token_from_env() -> Result<Option<String>, DistributedCaStoreError> {
+    let raw = match std::env::var("MANTLE_CAS_UCAN_TOKEN") {
+        Ok(val) if !val.trim().is_empty() => val,
+        Ok(_) | Err(std::env::VarError::NotPresent) => match std::env::var("MANTLE_CAS_UCAN_TOKEN_FILE") {
+            Ok(path) if !path.trim().is_empty() => {
+                let file = File::open(path.trim()).map_err(|err| {
+                    DistributedCaStoreError::HttpTransport(format!("open MANTLE_CAS_UCAN_TOKEN_FILE: {err}"))
+                })?;
+                let mut buf = Vec::new();
+                file.take(MAX_UCAN_TOKEN_FILE_BYTES.saturating_add(1)).read_to_end(&mut buf).map_err(|err| {
+                    DistributedCaStoreError::HttpTransport(format!("read MANTLE_CAS_UCAN_TOKEN_FILE: {err}"))
+                })?;
+                if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_UCAN_TOKEN_FILE_BYTES {
+                    return Err(DistributedCaStoreError::HttpTransport(
+                        "MANTLE_CAS_UCAN_TOKEN_FILE exceeds 32 KiB limit".to_string(),
+                    ));
+                }
+                let text = String::from_utf8(buf).map_err(|_| {
+                    DistributedCaStoreError::HttpTransport("MANTLE_CAS_UCAN_TOKEN_FILE is not valid UTF-8".to_string())
+                })?;
+                if text.trim().is_empty() {
+                    return Err(DistributedCaStoreError::HttpTransport(
+                        "MANTLE_CAS_UCAN_TOKEN_FILE is empty".to_string(),
+                    ));
+                }
+                text
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(DistributedCaStoreError::HttpTransport(
+                    "MANTLE_CAS_UCAN_TOKEN_FILE is not valid UTF-8".to_string(),
+                ));
+            }
+        },
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(DistributedCaStoreError::HttpTransport("MANTLE_CAS_UCAN_TOKEN is not valid UTF-8".to_string()));
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(DistributedCaStoreError::HttpTransport(
+            "MANTLE_CAS_UCAN_TOKEN contains forbidden CR/LF/NUL byte".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn send_cas_http_request(
     cas_url: &str,
     method: &str,
@@ -1274,11 +1323,14 @@ fn send_cas_http_request(
     if method == "PUT" || !body.is_empty() {
         header.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
-    if method == "PUT"
-        && let Ok(token) = std::env::var("MANTLE_CAS_PUT_TOKEN")
-        && !token.trim().is_empty()
-    {
-        header.push_str(&format!("Authorization: Bearer {}\r\n", token.trim()));
+    if method == "PUT" {
+        if let Some(ucan) = load_optional_ucan_token_from_env()? {
+            header.push_str(&format!("Authorization: Ucan {ucan}\r\n"));
+        } else if let Ok(token) = std::env::var("MANTLE_CAS_PUT_TOKEN")
+            && !token.trim().is_empty()
+        {
+            header.push_str(&format!("Authorization: Bearer {}\r\n", token.trim()));
+        }
     }
     header.push_str("\r\n");
 

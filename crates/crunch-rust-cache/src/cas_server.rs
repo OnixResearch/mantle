@@ -89,6 +89,102 @@ const CAS_HTTP_PENDING_QUEUE_CAP: usize = 128;
 /// for `Authorization: Ucan <token>` enforcement on `CasHttpServer` `PUT` routes.
 pub const MANTLE_CAS_UCAN_VERIFYING_KEY_ENV: &str = "MANTLE_CAS_UCAN_VERIFYING_KEY";
 
+/// Optional environment variable pointing to a file containing a 64-hex Ed25519
+/// verifying key for `Authorization: Ucan <token>` enforcement on `CasHttpServer` `PUT` routes.
+pub const MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV: &str = "MANTLE_CAS_UCAN_VERIFYING_KEY_FILE";
+
+/// Optional environment variable supplying a serialized Ed25519 UCAN token sent as
+/// `Authorization: Ucan <token>` on CAS HTTP `PUT` requests.
+pub const MANTLE_CAS_UCAN_TOKEN_ENV: &str = "MANTLE_CAS_UCAN_TOKEN";
+
+/// Optional environment variable pointing to a file containing a serialized Ed25519
+/// UCAN token sent as `Authorization: Ucan <token>` on CAS HTTP `PUT` requests.
+pub const MANTLE_CAS_UCAN_TOKEN_FILE_ENV: &str = "MANTLE_CAS_UCAN_TOKEN_FILE";
+
+const MAX_UCAN_ENV_FILE_BYTES: u64 = 32_768;
+
+#[cfg(test)]
+static CAS_UCAN_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+thread_local! {
+    static OWNS_CAS_UCAN_ENV_WRITE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn read_bounded_ucan_env_file(path: &Path, label: &str) -> Result<String, CasServerError> {
+    let file = File::open(path).map_err(|source| CasServerError::Io {
+        context: format!("open-{label}:{}", path.display()),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_UCAN_ENV_FILE_BYTES.saturating_add(1)).read_to_end(&mut bytes).map_err(|source| {
+        CasServerError::Io {
+            context: format!("read-{label}:{}", path.display()),
+            source,
+        }
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UCAN_ENV_FILE_BYTES {
+        return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge {
+            size: bytes.len(),
+            max: usize::try_from(MAX_UCAN_ENV_FILE_BYTES).unwrap_or(MAX_CAS_OBJECT_BYTES),
+        }));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| CasServerError::Protocol(CasHttpError::MalformedRequest(format!("invalid-{label}:non-utf8"))))
+}
+
+fn validate_ucan_header_token(raw: &str, label: &str) -> Result<String, CasServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(format!("invalid-{label}:empty"))));
+    }
+    if trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(format!(
+            "invalid-{label}:forbidden-control-byte"
+        ))));
+    }
+    assert!(!trimmed.is_empty());
+    assert!(!trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')));
+    Ok(trimmed.to_string())
+}
+
+/// Load an optional Ed25519 UCAN token from `MANTLE_CAS_UCAN_TOKEN` or, if unset,
+/// from the file path in `MANTLE_CAS_UCAN_TOKEN_FILE`.
+///
+/// Trims leading/trailing whitespace and fails closed if a configured file is
+/// unreadable/empty/oversized or if the token contains embedded CR, LF, or NUL bytes.
+pub fn load_ucan_token_from_env() -> Result<Option<String>, CasServerError> {
+    match std::env::var(MANTLE_CAS_UCAN_TOKEN_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => return Ok(Some(validate_ucan_header_token(&raw, "ucan-token")?)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                "invalid-ucan-token:non-utf8-env".to_string(),
+            )));
+        }
+    }
+
+    match std::env::var(MANTLE_CAS_UCAN_TOKEN_FILE_ENV) {
+        Ok(path_raw) => {
+            let path_trimmed = path_raw.trim();
+            if path_trimmed.is_empty() {
+                return Ok(None);
+            }
+            if path_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+                return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                    "invalid-ucan-token-file:forbidden-control-byte".to_string(),
+                )));
+            }
+            let contents = read_bounded_ucan_env_file(Path::new(path_trimmed), "ucan-token-file")?;
+            Ok(Some(validate_ucan_header_token(&contents, "ucan-token-file")?))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+            "invalid-ucan-token-file:non-utf8-env".to_string(),
+        ))),
+    }
+}
+
 fn constant_time_eq_bytes(provided: &[u8], expected: &[u8]) -> bool {
     if provided.len() != expected.len() {
         return false;
@@ -748,14 +844,39 @@ impl CasHttpServer {
         Ok(self)
     }
 
-    /// Optionally configure the UCAN verifying key from `MANTLE_CAS_UCAN_VERIFYING_KEY`
-    /// when the environment variable is set and non-empty.
+    /// Optionally configure the UCAN verifying key from `MANTLE_CAS_UCAN_VERIFYING_KEY`,
+    /// or if unset from the file path in `MANTLE_CAS_UCAN_VERIFYING_KEY_FILE`.
+    ///
+    /// Fails closed if either variable is non-UTF-8, if the referenced file is
+    /// unreadable/oversized, or if the contents are not a valid 64-hex Ed25519 public key.
     pub fn with_ucan_verifying_key_from_env(self) -> Result<Self, CasServerError> {
         match std::env::var(MANTLE_CAS_UCAN_VERIFYING_KEY_ENV) {
-            Ok(raw) if !raw.trim().is_empty() => self.with_ucan_verifying_key(raw),
-            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(self),
+            Ok(raw) if !raw.trim().is_empty() => return self.with_ucan_verifying_key(raw),
+            Ok(_) | Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                    "invalid-ucan-verifying-key:non-utf8-env".to_string(),
+                )));
+            }
+        }
+
+        match std::env::var(MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV) {
+            Ok(path_raw) => {
+                let path_trimmed = path_raw.trim();
+                if path_trimmed.is_empty() {
+                    return Ok(self);
+                }
+                if path_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+                    return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                        "invalid-ucan-verifying-key-file:forbidden-control-byte".to_string(),
+                    )));
+                }
+                let contents = read_bounded_ucan_env_file(Path::new(path_trimmed), "ucan-verifying-key-file")?;
+                self.with_ucan_verifying_key(contents)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(self),
             Err(std::env::VarError::NotUnicode(_)) => Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-                "invalid-ucan-verifying-key:non-utf8-env".to_string(),
+                "invalid-ucan-verifying-key-file:non-utf8-env".to_string(),
             ))),
         }
     }
@@ -1041,8 +1162,9 @@ impl CasHttpClient {
     #[must_use]
     pub fn with_ucan_token(mut self, token: impl Into<String>) -> Self {
         let tok = token.into();
-        if !tok.trim().is_empty() {
-            self.ucan_token = Some(tok);
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            self.ucan_token = Some(trimmed.to_string());
         }
         self
     }
@@ -1488,8 +1610,23 @@ impl CasHttpClient {
         } else {
             ""
         };
-        let auth_hdr = match (method, self.ucan_token.as_deref()) {
-            ("PUT", Some(token)) => format!("Authorization: Ucan {token}\r\n"),
+        #[cfg(test)]
+        let _cas_ucan_env_read_guard = if method == "PUT" && !OWNS_CAS_UCAN_ENV_WRITE_LOCK.with(std::cell::Cell::get) {
+            Some(CAS_UCAN_ENV_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
+        let env_ucan_token = if method == "PUT" && self.ucan_token.is_none() {
+            load_ucan_token_from_env()?
+        } else {
+            None
+        };
+        let effective_ucan = self.ucan_token.as_deref().or(env_ucan_token.as_deref());
+        let auth_hdr = match (method, effective_ucan) {
+            ("PUT", Some(token)) => {
+                let sanitized = validate_ucan_header_token(token, "ucan-token")?;
+                format!("Authorization: Ucan {sanitized}\r\n")
+            }
             _ => String::new(),
         };
         let head = format!(
@@ -3833,6 +3970,169 @@ mod tests {
         let (status, _) =
             send_put_with_auth(&eval_path, br#"{"cached":true}"#, Some(&format!("Ucan {eval_only_token}")));
         assert_eq!(status, 200);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn ucan_env_and_file_loaders_enforce_fail_closed_invariants() {
+        use crunch_rust_cache_core::ucan::UCAN_SCHEMA_V1;
+        use crunch_rust_cache_core::ucan::UcanCapability;
+        use crunch_rust_cache_core::ucan::UcanPayload;
+        use crunch_rust_cache_core::ucan::encode_ed25519_key_hex;
+        use crunch_rust_cache_core::ucan::mint_ucan_token;
+        use ed25519_dalek::SigningKey;
+
+        let _write_guard = CAS_UCAN_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        OWNS_CAS_UCAN_ENV_WRITE_LOCK.with(|flag| flag.set(true));
+
+        struct EnvRestore {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl EnvRestore {
+            fn capture(keys: &[&'static str]) -> Self {
+                let saved = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+                for &k in keys {
+                    // SAFETY: Serialized under CAS_UCAN_ENV_LOCK write guard inside unit test.
+                    unsafe {
+                        std::env::remove_var(k);
+                    }
+                }
+                Self { saved }
+            }
+            fn set(&self, key: &'static str, val: &str) {
+                // SAFETY: Serialized under CAS_UCAN_ENV_LOCK write guard inside unit test.
+                unsafe {
+                    std::env::set_var(key, val);
+                }
+            }
+            fn remove(&self, key: &'static str) {
+                // SAFETY: Serialized under CAS_UCAN_ENV_LOCK write guard inside unit test.
+                unsafe {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (key, prev) in &self.saved {
+                    // SAFETY: Serialized under CAS_UCAN_ENV_LOCK write guard inside unit test.
+                    unsafe {
+                        match prev {
+                            Some(val) => std::env::set_var(key, val),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+                OWNS_CAS_UCAN_ENV_WRITE_LOCK.with(|flag| flag.set(false));
+            }
+        }
+
+        let env = EnvRestore::capture(&[
+            MANTLE_CAS_UCAN_VERIFYING_KEY_ENV,
+            MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV,
+            MANTLE_CAS_UCAN_TOKEN_ENV,
+            MANTLE_CAS_UCAN_TOKEN_FILE_ENV,
+        ]);
+
+        let root = TempDir::new().expect("tempdir");
+        let seed = [77_u8; 32];
+        let vk_bytes = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let vk_hex = encode_ed25519_key_hex(&vk_bytes);
+
+        // 1. Unset env returns None for token.
+        assert_eq!(load_ucan_token_from_env().expect("unset token"), None);
+
+        // 2. Embedded CR/LF in MANTLE_CAS_UCAN_TOKEN and CR/LF/NUL in MANTLE_CAS_UCAN_TOKEN_FILE rejected
+        //    fail-closed.
+        for bad in ["tok\r\nX-Inject: 1", "tok\nnext", "tok\rnext"] {
+            env.set(MANTLE_CAS_UCAN_TOKEN_ENV, bad);
+            assert!(load_ucan_token_from_env().is_err(), "must reject control byte in env {bad:?}");
+        }
+        env.remove(MANTLE_CAS_UCAN_TOKEN_ENV);
+
+        let nul_tok_file = root.path().join("nul.ucan");
+        fs::write(&nul_tok_file, b"tok\0nul\n").expect("write nul token file");
+        env.set(MANTLE_CAS_UCAN_TOKEN_FILE_ENV, nul_tok_file.to_str().unwrap());
+        assert!(load_ucan_token_from_env().is_err(), "must reject NUL byte in token file");
+        assert!(validate_ucan_header_token("tok\0nul", "ucan-token").is_err());
+
+        let crlf_tok_file = root.path().join("crlf.ucan");
+        fs::write(&crlf_tok_file, b"tok\r\nX-Inject: 1\n").expect("write crlf token file");
+        env.set(MANTLE_CAS_UCAN_TOKEN_FILE_ENV, crlf_tok_file.to_str().unwrap());
+        assert!(load_ucan_token_from_env().is_err(), "must reject embedded CRLF in token file");
+
+        // 3. Missing or empty MANTLE_CAS_UCAN_TOKEN_FILE rejected fail-closed.
+        let missing_tok = root.path().join("does-not-exist.ucan");
+        env.set(MANTLE_CAS_UCAN_TOKEN_FILE_ENV, missing_tok.to_str().unwrap());
+        assert!(load_ucan_token_from_env().is_err());
+
+        let empty_tok = root.path().join("empty.ucan");
+        fs::write(&empty_tok, "   \n").expect("write empty token file");
+        env.set(MANTLE_CAS_UCAN_TOKEN_FILE_ENV, empty_tok.to_str().unwrap());
+        assert!(load_ucan_token_from_env().is_err());
+
+        // 4. Missing or invalid MANTLE_CAS_UCAN_VERIFYING_KEY_FILE rejected fail-closed.
+        let missing_vk = root.path().join("missing-vk.pub");
+        env.set(MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV, missing_vk.to_str().unwrap());
+        let missing_vk_res =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), root.path().join("store-missing-vk"))
+                .expect("bind")
+                .with_ucan_verifying_key_from_env();
+        assert!(missing_vk_res.is_err());
+
+        let bad_vk_file = root.path().join("bad-vk.pub");
+        fs::write(&bad_vk_file, "not-64-hex\n").expect("write bad vk");
+        env.set(MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV, bad_vk_file.to_str().unwrap());
+        let bad_vk_res =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), root.path().join("store-bad-vk"))
+                .expect("bind")
+                .with_ucan_verifying_key_from_env();
+        assert!(bad_vk_res.is_err());
+
+        // 5. Valid MANTLE_CAS_UCAN_VERIFYING_KEY_FILE + MANTLE_CAS_UCAN_TOKEN_FILE end-to-end with
+        //    CasHttpClient::default().
+        let vk_file = root.path().join("ucan-verifying.pub");
+        fs::write(&vk_file, format!("  {vk_hex}\n")).expect("write vk file");
+        env.set(MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV, vk_file.to_str().unwrap());
+
+        let handle =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), root.path().join("store-file-env"))
+                .expect("bind")
+                .with_ucan_verifying_key_from_env()
+                .expect("load vk from file env")
+                .spawn()
+                .expect("spawn");
+        let addr = SocketAddr::V4(handle.local_addr());
+
+        // Unauthenticated client fails with 401.
+        env.remove(MANTLE_CAS_UCAN_TOKEN_FILE_ENV);
+        let obj = b"ucan-file-env-payload";
+        let obj_id = CasObjectId::from_bytes(obj);
+        let err = CasHttpClient::default().put_object(addr, &obj_id, obj).unwrap_err();
+        assert!(matches!(err, CasServerError::RemoteStatus { status: 401, .. }));
+
+        // Mint valid token, write to file with trailing newline, set MANTLE_CAS_UCAN_TOKEN_FILE.
+        let now = current_unix_secs();
+        let token = mint_ucan_token(&seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: vk_hex,
+            audience: "aspen2".to_string(),
+            capabilities: vec![UcanCapability::CasPut],
+            resource_prefix: "/v1/cas/".to_string(),
+            issued_at_secs: now.saturating_sub(30),
+            expires_at_secs: now.saturating_add(300),
+            nonce_hex: "5123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint");
+        let tok_file = root.path().join("token.ucan");
+        fs::write(&tok_file, format!("{token}\n")).expect("write token file");
+        env.set(MANTLE_CAS_UCAN_TOKEN_FILE_ENV, tok_file.to_str().unwrap());
+
+        assert_eq!(load_ucan_token_from_env().expect("load token file").as_deref(), Some(token.as_str()));
+        CasHttpClient::default()
+            .put_object(addr, &obj_id, obj)
+            .expect("CasHttpClient::default() must auto-load MANTLE_CAS_UCAN_TOKEN_FILE");
 
         handle.shutdown();
     }

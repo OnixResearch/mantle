@@ -184,6 +184,83 @@ pub struct HyperstoreEntryEnvelope {
     pub quorum_attestation: Option<HyperstoreQuorumCertificate>,
 }
 
+/// Compile-time sealed witness proving that a `trusted` [`HyperstoreEntryEnvelope`]
+/// passed strict schema, domain, `input_key`, `derived_key`, and N-of-N distinct-host
+/// Ed25519 quorum verification.
+///
+/// All fields are strictly private; this type exposes no `pub fn new(...)`, implements
+/// neither `Default` nor `serde::Deserialize`, and has no `#[cfg(test)]` bypass. It can
+/// only be constructed inside this module by [`verify_trusted_envelope`].
+///
+/// # Security Invariant
+/// External callers cannot construct, default-initialize, or deserialize a forged
+/// trusted Hyperstore witness:
+///
+/// ```compile_fail
+/// use crunch_rust_cache_core::hyperstore_plane::{
+///     HYPERSTORE_ENTRY_SCHEMA, HyperstoreDomain, HyperstoreEntryEnvelope, HyperstoreTier,
+///     VerifiedTrustedHyperstoreEnvelope,
+/// };
+/// let forged = HyperstoreEntryEnvelope {
+///     schema: HYPERSTORE_ENTRY_SCHEMA.to_string(),
+///     domain: HyperstoreDomain::RustRlib,
+///     tier: HyperstoreTier::Trusted,
+///     input_key: "crate-a".to_string(),
+///     derived_key: "0".repeat(64),
+///     payload_blake3: "1".repeat(64),
+///     payload_bytes: 16,
+///     producer_host: "aspen2".to_string(),
+///     quorum_attestation: None,
+/// };
+/// let _witness = VerifiedTrustedHyperstoreEnvelope { envelope: forged };
+/// ```
+///
+/// ```compile_fail
+/// use crunch_rust_cache_core::hyperstore_plane::VerifiedTrustedHyperstoreEnvelope;
+/// let _witness: VerifiedTrustedHyperstoreEnvelope = serde_json::from_str("{}").unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use crunch_rust_cache_core::hyperstore_plane::VerifiedTrustedHyperstoreEnvelope;
+/// let _witness = VerifiedTrustedHyperstoreEnvelope::default();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedTrustedHyperstoreEnvelope {
+    envelope: HyperstoreEntryEnvelope,
+}
+
+impl VerifiedTrustedHyperstoreEnvelope {
+    /// Borrow the cryptographically verified `trusted` envelope.
+    #[must_use]
+    pub const fn envelope(&self) -> &HyperstoreEntryEnvelope {
+        &self.envelope
+    }
+
+    /// Consume the witness and return the verified `trusted` [`HyperstoreEntryEnvelope`].
+    #[must_use]
+    pub fn into_envelope(self) -> HyperstoreEntryEnvelope {
+        self.envelope
+    }
+
+    /// Borrow the verified 64-hex BLAKE3 digest of the entry payload.
+    #[must_use]
+    pub fn payload_blake3(&self) -> &str {
+        &self.envelope.payload_blake3
+    }
+
+    /// Return the verified payload byte length.
+    #[must_use]
+    pub const fn payload_bytes(&self) -> u64 {
+        self.envelope.payload_bytes
+    }
+
+    /// Borrow the verified 64-hex domain- and tier-separated derived key.
+    #[must_use]
+    pub fn derived_key(&self) -> &str {
+        &self.envelope.derived_key
+    }
+}
+
 /// Fail-closed validation and cryptographic verification errors for the Hyperstore plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HyperstorePlaneError {
@@ -612,6 +689,24 @@ pub fn validate_hyperstore_envelope(
     Ok(())
 }
 
+/// Strictly verify a `trusted` [`HyperstoreEntryEnvelope`] against `(expected_domain,
+/// expected_input_key, min_quorum)` and seal it inside an unforgeable
+/// [`VerifiedTrustedHyperstoreEnvelope`] witness.
+///
+/// Fails closed if the envelope is not `HyperstoreTier::Trusted`, lacks a valid
+/// N-of-N distinct-host Ed25519 quorum certificate, or fails any schema/key/signature check.
+pub fn verify_trusted_envelope(
+    envelope: HyperstoreEntryEnvelope,
+    expected_domain: HyperstoreDomain,
+    expected_input_key: &str,
+    min_quorum: usize,
+) -> Result<VerifiedTrustedHyperstoreEnvelope, HyperstorePlaneError> {
+    validate_hyperstore_envelope(&envelope, expected_domain, HyperstoreTier::Trusted, expected_input_key, min_quorum)?;
+    assert_eq!(envelope.tier, HyperstoreTier::Trusted);
+    assert!(envelope.quorum_attestation.is_some());
+    Ok(VerifiedTrustedHyperstoreEnvelope { envelope })
+}
+
 fn verify_signature_set(
     signatures: &[QuorumHostSignature],
     digest: &[u8; 32],
@@ -974,5 +1069,35 @@ mod tests {
             verify_quorum_promotion(&valid_cert, HyperstoreDomain::NickelEval, key, &sample_payload_digest(), 1)
                 .unwrap_err();
         assert_eq!(threshold_err.code(), "hyperstore-invalid-quorum-threshold");
+    }
+
+    #[test]
+    fn verify_trusted_envelope_seals_verified_witness_and_rejects_unverified() {
+        let digest = sample_payload_digest();
+        let key = "crate:mantle-sealed-witness";
+        let sig_a =
+            sign_quorum_host_attestation(HyperstoreDomain::RustRlib, key, &digest, "aspen1", &[0x41; 32]).unwrap();
+        let sig_b =
+            sign_quorum_host_attestation(HyperstoreDomain::RustRlib, key, &digest, "aspen2", &[0x42; 32]).unwrap();
+        let cert = build_quorum_certificate(HyperstoreDomain::RustRlib, key, &digest, vec![sig_a, sig_b], 2).unwrap();
+
+        let trusted = build_trusted_envelope(HyperstoreDomain::RustRlib, key, &digest, 512, "aspen1", cert, 2).unwrap();
+        let witness = verify_trusted_envelope(trusted.clone(), HyperstoreDomain::RustRlib, key, 2).unwrap();
+        assert_eq!(witness.envelope(), &trusted);
+        assert_eq!(witness.payload_blake3(), digest);
+        assert_eq!(witness.payload_bytes(), 512);
+        assert_eq!(witness.derived_key(), trusted.derived_key);
+        assert_eq!(witness.into_envelope(), trusted);
+
+        // Staging envelope cannot be sealed as trusted.
+        let staging = build_staging_envelope(HyperstoreDomain::RustRlib, key, &digest, 512, "aspen1").unwrap();
+        let staging_err = verify_trusted_envelope(staging, HyperstoreDomain::RustRlib, key, 2).unwrap_err();
+        assert_eq!(staging_err.code(), "hyperstore-envelope-mismatch");
+
+        // Trusted envelope stripped of quorum certificate fails closed.
+        let mut stripped = trusted;
+        stripped.quorum_attestation = None;
+        let stripped_err = verify_trusted_envelope(stripped, HyperstoreDomain::RustRlib, key, 2).unwrap_err();
+        assert_eq!(stripped_err.code(), "hyperstore-missing-quorum-certificate");
     }
 }

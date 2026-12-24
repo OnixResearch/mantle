@@ -16,6 +16,7 @@ use crunch_rust_cache::cas_http::CasObjectId;
 use crunch_rust_cache::cas_http::parse_peer_http_endpoint;
 use crunch_rust_cache::cas_server::CasHttpClient;
 use crunch_rust_cache::cas_server::CasServerError;
+use crunch_rust_cache::load_ucan_token_from_env;
 use crunch_store::ca_tree::CA_TREE_MANIFEST_SCHEMA;
 use crunch_store::ca_tree::CaTreeError;
 use crunch_store::ca_tree::CaTreeManifest;
@@ -561,7 +562,12 @@ pub fn run_tree_snapshot(req: &TreeSnapshotRequest) -> Result<TreeSnapshotOutput
     if req.push {
         let cas_url = req.cas_url.clone().unwrap_or_else(resolve_default_cas_url);
         let addr = parse_cas_http_addr(&cas_url)?;
-        let client = CasHttpClient::default();
+        let mut client = CasHttpClient::default();
+        if let Some(ucan_token) =
+            load_ucan_token_from_env().map_err(|err| RunError::Build(format!("loading UCAN token from env: {err}")))?
+        {
+            client = client.with_ucan_token(ucan_token);
+        }
 
         // Push every unique file blob before publishing the root manifest so readers
         // never observe a dangling manifest reference.
@@ -829,6 +835,7 @@ mod tests {
 
     #[test]
     fn cas_roundtrip_snapshot_push_materialize_and_verify() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (_store_dir, handle, cas_url) = start_loopback_cas();
 
         let src_dir = tempfile::tempdir().expect("src tempdir");
@@ -897,6 +904,7 @@ mod tests {
 
     #[test]
     fn cas_tampered_blob_fails_materialization_with_digest_mismatch() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (store_dir, handle, cas_url) = start_loopback_cas();
 
         let src_dir = tempfile::tempdir().expect("src tempdir");
@@ -942,6 +950,7 @@ mod tests {
 
     #[test]
     fn cas_path_traversal_manifest_is_rejected_fail_closed() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (_store_dir, handle, cas_url) = start_loopback_cas();
         let addr = parse_cas_http_addr(&cas_url).expect("parse cas url");
         let client = CasHttpClient::default();
@@ -987,6 +996,7 @@ mod tests {
 
     #[test]
     fn cas_tree_eval_evaluates_nickel_with_zero_source_checkout_and_cache_hit() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (_store_dir, handle, cas_url) = start_loopback_cas();
 
         // Build a Nickel project with a relative import, snapshot + push it, then DELETE source!

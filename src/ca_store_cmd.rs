@@ -415,6 +415,7 @@ mod tests {
 
     #[test]
     fn loopback_cas_http_server_publish_remove_fetch_and_status() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let temp = tempfile::tempdir().expect("tempdir");
         let cas_root = temp.path().join("cas-data");
         let store_dir = temp.path().join("store");

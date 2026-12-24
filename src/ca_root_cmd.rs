@@ -22,6 +22,7 @@ use std::time::UNIX_EPOCH;
 use crunch_rust_cache::cas_iroh::CasIrohClient;
 use crunch_rust_cache::cas_iroh::IrohCasTransport;
 use crunch_rust_cache::load_fleet_cas_peers;
+use crunch_rust_cache::load_ucan_token_from_env;
 use crunch_rust_cache_core::ca_roots::CA_ROOT_POINTER_SCHEMA;
 use crunch_rust_cache_core::ca_roots::CaRootAdvanceInput;
 use crunch_rust_cache_core::ca_roots::CaRootPointer;
@@ -239,7 +240,7 @@ impl CasRootEndpoint {
 
         match self {
             Self::Http { addr, prefix, .. } => {
-                let auth_header = resolve_optional_http_auth_header();
+                let auth_header = resolve_optional_http_auth_header()?;
                 let obj_path = join_http_prefix(prefix, &object_id.object_path());
                 let (obj_status, obj_body) =
                     send_http_request(*addr, "PUT", &obj_path, &payload_bytes, auth_header.as_deref(), timeout)?;
@@ -646,20 +647,19 @@ fn join_http_prefix(prefix: &str, path: &str) -> String {
     }
 }
 
-fn resolve_optional_http_auth_header() -> Option<String> {
-    if let Ok(ucan) = std::env::var("MANTLE_CAS_UCAN_TOKEN") {
-        let trimmed = ucan.trim();
-        if !trimmed.is_empty() {
-            return Some(format!("Authorization: Ucan {trimmed}\r\n"));
-        }
+fn resolve_optional_http_auth_header() -> Result<Option<String>, RunError> {
+    if let Some(ucan) =
+        load_ucan_token_from_env().map_err(|err| RunError::Build(format!("ca-root-ucan-token:{err}")))?
+    {
+        return Ok(Some(format!("Authorization: Ucan {ucan}\r\n")));
     }
     if let Ok(bearer) = std::env::var("MANTLE_CAS_BEARER_TOKEN") {
         let trimmed = bearer.trim();
         if !trimmed.is_empty() {
-            return Some(format!("Authorization: Bearer {trimmed}\r\n"));
+            return Ok(Some(format!("Authorization: Bearer {trimmed}\r\n")));
         }
     }
-    None
+    Ok(None)
 }
 
 fn send_http_request(
@@ -1019,6 +1019,7 @@ mod tests {
 
     #[test]
     fn monotonic_set_gen1_gen2_gen3_and_immutable_history_objects() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (_dir, server, cas_url) = spawn_loopback_cas();
         let client = CasHttpClient::new(Duration::from_secs(5));
         let server_addr = SocketAddr::V4(server.local_addr());
@@ -1079,6 +1080,7 @@ mod tests {
 
     #[test]
     fn set_rejects_fence_regression_and_forged_slot_fail_closed() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (dir, server, cas_url) = spawn_loopback_cas();
 
         let r1 = run_ca_root_set(&CaRootSetRequest {
@@ -1131,6 +1133,7 @@ mod tests {
 
     #[test]
     fn multi_server_sync_converges_aspen3_gen1_to_aspen2_gen2() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (_dir_a, aspen2, aspen2_url) = spawn_loopback_cas();
         let (_dir_b, aspen3, aspen3_url) = spawn_loopback_cas();
 
@@ -1245,6 +1248,7 @@ mod tests {
 
     #[test]
     fn multi_server_sync_rejects_split_brain_fail_closed() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let (_dir_a, aspen2, aspen2_url) = spawn_loopback_cas();
         let (_dir_b, aspen3, aspen3_url) = spawn_loopback_cas();
 

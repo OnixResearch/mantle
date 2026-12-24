@@ -20,6 +20,7 @@ use clap::Parser;
 use clap::Subcommand;
 use crunch_rust_cache::cas_server::CasHealthStatus;
 use crunch_rust_cache::load_fleet_cas_peers;
+use crunch_rust_cache::load_ucan_token_from_env;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
 use crunch_rust_cache_core::cas_http::CAS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::CAS_OBJECTS_PREFIX;
@@ -33,12 +34,14 @@ use crunch_rust_cache_core::hyperstore_plane::HyperstoreQuorumCertificate;
 use crunch_rust_cache_core::hyperstore_plane::HyperstoreTier;
 use crunch_rust_cache_core::hyperstore_plane::MIN_HYPERSTORE_QUORUM;
 use crunch_rust_cache_core::hyperstore_plane::QuorumHostSignature;
+use crunch_rust_cache_core::hyperstore_plane::VerifiedTrustedHyperstoreEnvelope;
 use crunch_rust_cache_core::hyperstore_plane::build_quorum_certificate;
 use crunch_rust_cache_core::hyperstore_plane::build_staging_envelope;
 use crunch_rust_cache_core::hyperstore_plane::build_trusted_envelope;
 use crunch_rust_cache_core::hyperstore_plane::derive_hyperstore_key;
 use crunch_rust_cache_core::hyperstore_plane::sign_quorum_host_attestation;
 use crunch_rust_cache_core::hyperstore_plane::validate_hyperstore_envelope;
+use crunch_rust_cache_core::hyperstore_plane::verify_trusted_envelope;
 use data_encoding::HEXLOWER;
 use serde::Deserialize;
 use serde::Serialize;
@@ -422,7 +425,7 @@ pub fn run_hyperstore_put(request: &HyperstorePutRequest) -> Result<HyperstorePu
             let cert_bytes = read_bounded_file(cert_path, MAX_ENVELOPE_BYTES, "quorum-cert")?;
             let cert: HyperstoreQuorumCertificate = serde_json::from_slice(&cert_bytes)
                 .map_err(|err| RunError::Build(format!("hyperstore put: invalid quorum-cert JSON: {err}")))?;
-            build_trusted_envelope(
+            let raw_trusted = build_trusted_envelope(
                 request.domain,
                 &request.key,
                 &payload_blake3,
@@ -431,7 +434,11 @@ pub fn run_hyperstore_put(request: &HyperstorePutRequest) -> Result<HyperstorePu
                 cert,
                 request.min_quorum,
             )
-            .map_err(|err| RunError::Build(format!("hyperstore put: quorum verification failed: {err}")))?
+            .map_err(|err| RunError::Build(format!("hyperstore put: quorum verification failed: {err}")))?;
+            let verified: VerifiedTrustedHyperstoreEnvelope =
+                verify_trusted_envelope(raw_trusted, request.domain, &request.key, request.min_quorum)
+                    .map_err(|err| RunError::Build(format!("hyperstore put: trusted envelope seal failed: {err}")))?;
+            verified.into_envelope()
         }
     };
 
@@ -469,10 +476,28 @@ pub fn run_hyperstore_get(request: &HyperstoreGetRequest) -> Result<HyperstoreGe
             ))
         })?;
 
-    let envelope: HyperstoreEntryEnvelope = serde_json::from_slice(&envelope_bytes)
+    let raw_envelope: HyperstoreEntryEnvelope = serde_json::from_slice(&envelope_bytes)
         .map_err(|err| RunError::Build(format!("hyperstore get: malformed envelope JSON: {err}")))?;
-    validate_hyperstore_envelope(&envelope, request.domain, request.tier, &request.key, request.min_quorum)
-        .map_err(|err| RunError::Build(format!("hyperstore get: envelope verification failed: {err}")))?;
+    let envelope = match request.tier {
+        HyperstoreTier::Trusted => {
+            let verified: VerifiedTrustedHyperstoreEnvelope =
+                verify_trusted_envelope(raw_envelope, request.domain, &request.key, request.min_quorum).map_err(
+                    |err| RunError::Build(format!("hyperstore get: trusted envelope verification failed: {err}")),
+                )?;
+            verified.into_envelope()
+        }
+        HyperstoreTier::Staging => {
+            validate_hyperstore_envelope(
+                &raw_envelope,
+                request.domain,
+                HyperstoreTier::Staging,
+                &request.key,
+                request.min_quorum,
+            )
+            .map_err(|err| RunError::Build(format!("hyperstore get: envelope verification failed: {err}")))?;
+            raw_envelope
+        }
+    };
 
     let object_path = format!("{CAS_OBJECTS_PREFIX}{}", envelope.payload_blake3);
     let max_obj = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
@@ -559,7 +584,7 @@ pub fn run_hyperstore_promote(request: &HyperstorePromoteRequest) -> Result<Hype
 
     let distinct_hosts = cert.distinct_hosts.clone();
     let quorum_threshold = cert.quorum_threshold;
-    let trusted_env = build_trusted_envelope(
+    let raw_trusted_env = build_trusted_envelope(
         request.domain,
         &request.key,
         &staging_env.payload_blake3,
@@ -569,6 +594,10 @@ pub fn run_hyperstore_promote(request: &HyperstorePromoteRequest) -> Result<Hype
         request.min_quorum,
     )
     .map_err(|err| RunError::Build(format!("hyperstore promote: build trusted envelope failed: {err}")))?;
+    let verified_trusted: VerifiedTrustedHyperstoreEnvelope =
+        verify_trusted_envelope(raw_trusted_env, request.domain, &request.key, request.min_quorum)
+            .map_err(|err| RunError::Build(format!("hyperstore promote: trusted envelope seal failed: {err}")))?;
+    let trusted_env = verified_trusted.into_envelope();
 
     let trusted_bytes = serde_json::to_vec(&trusted_env)
         .map_err(|err| RunError::Internal(format!("hyperstore promote: encode trusted envelope: {err}")))?;
@@ -797,9 +826,12 @@ fn http_get_optional(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<O
 }
 
 fn http_put_bytes(agent: &ureq::Agent, url: &str, content_type: &str, bytes: &[u8]) -> Result<(), RunError> {
-    let put_token = std::env::var(ENV_CAS_PUT_TOKEN).ok().filter(|tok| !tok.trim().is_empty());
+    let ucan_token = load_ucan_token_from_env()
+        .map_err(|err| RunError::Build(format!("HTTP PUT {url}: load UCAN token from env: {err}")))?;
     let req = agent.put(url).header("user-agent", "mantle-hyperstore/0.1").content_type(content_type);
-    let response = if let Some(token) = put_token {
+    let response = if let Some(ucan) = ucan_token {
+        req.header("authorization", format!("Ucan {ucan}")).send(bytes)
+    } else if let Some(token) = std::env::var(ENV_CAS_PUT_TOKEN).ok().filter(|tok| !tok.trim().is_empty()) {
         req.header("authorization", format!("Bearer {}", token.trim())).send(bytes)
     } else {
         req.send(bytes)
@@ -958,6 +990,7 @@ mod tests {
 
     #[test]
     fn staging_put_get_roundtrip_across_all_four_domains_and_stats() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let (handle, cas_url) = spawn_loopback_cas(tmp.path().join("cas-store"));
 
@@ -1023,6 +1056,7 @@ mod tests {
 
     #[test]
     fn two_of_two_distinct_host_attest_promote_and_trusted_get_roundtrip() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let (handle, cas_url) = spawn_loopback_cas(tmp.path().join("cas-store"));
 
@@ -1105,6 +1139,7 @@ mod tests {
 
     #[test]
     fn fail_closed_rejects_forged_trusted_duplicate_host_single_host_tampered_sig_and_wrong_digest() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let (handle, cas_url) = spawn_loopback_cas(tmp.path().join("cas-store"));
 
@@ -1221,6 +1256,7 @@ mod tests {
 
     #[test]
     fn get_falls_back_to_peers_file_when_primary_misses() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let (primary_handle, primary_url) = spawn_loopback_cas(tmp.path().join("primary"));
         let (peer_handle, peer_url) = spawn_loopback_cas(tmp.path().join("peer"));
@@ -1281,6 +1317,7 @@ mod tests {
 
     #[test]
     fn cli_dispatch_roundtrip_and_direct_trusted_put_with_quorum_cert() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let (handle, cas_url) = spawn_loopback_cas(tmp.path().join("cas-store"));
 

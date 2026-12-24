@@ -524,6 +524,14 @@ fn emit_cli_error(error: &RunError, is_json: bool) -> ExitCode {
 }
 
 #[cfg(test)]
+static UCAN_ENV_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+pub(crate) fn ucan_env_test_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    UCAN_ENV_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -598,5 +606,347 @@ mod tests {
         // Zero TTL rejected fail-closed.
         let zero_ttl = execute_ucan_mint(&signing_path, "aspen2", &[String::from("cas:put")], 0, "*");
         assert!(zero_ttl.is_err());
+    }
+
+    #[test]
+    fn loopback_ucan_enforces_401_and_admits_all_five_ca_clients_via_env_and_file() {
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        use crunch_rust_cache::MANTLE_CAS_UCAN_TOKEN_ENV;
+        use crunch_rust_cache::MANTLE_CAS_UCAN_TOKEN_FILE_ENV;
+        use crunch_rust_cache::cas_server::CasHttpServer;
+        use crunch_rust_cache_core::hyperstore_plane::HyperstoreDomain;
+        use crunch_rust_cache_core::hyperstore_plane::HyperstoreTier;
+        use crunch_store::ca_receipt_log::CaReceiptKind;
+        use crunch_store::distributed_ca_store::DistributedCaStoreError;
+
+        use crate::ca_hyperstore_cmd::HyperstoreAttestRequest;
+        use crate::ca_hyperstore_cmd::HyperstoreGetRequest;
+        use crate::ca_hyperstore_cmd::HyperstorePromoteRequest;
+        use crate::ca_hyperstore_cmd::HyperstorePutRequest;
+        use crate::ca_hyperstore_cmd::run_hyperstore_attest;
+        use crate::ca_hyperstore_cmd::run_hyperstore_get;
+        use crate::ca_hyperstore_cmd::run_hyperstore_promote;
+        use crate::ca_hyperstore_cmd::run_hyperstore_put;
+        use crate::ca_receipt_cmd::AppendReceiptRequest;
+        use crate::ca_receipt_cmd::execute_append_receipt;
+        use crate::ca_root_cmd::CaRootSetRequest;
+        use crate::ca_root_cmd::CaRootSyncRequest;
+        use crate::ca_root_cmd::run_ca_root_set;
+        use crate::ca_root_cmd::run_ca_root_sync;
+        use crate::ca_store_cmd::run_publish;
+        use crate::ca_tree_cmd::TreeSnapshotRequest;
+        use crate::ca_tree_cmd::run_tree_snapshot;
+
+        let _env_write_guard = UCAN_ENV_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+
+        struct EnvRestore {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl EnvRestore {
+            fn capture(keys: &[&'static str]) -> Self {
+                let saved = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+                for &k in keys {
+                    // SAFETY: Serialized under UCAN_ENV_TEST_LOCK write guard inside unit test.
+                    unsafe {
+                        std::env::remove_var(k);
+                    }
+                }
+                Self { saved }
+            }
+            fn set(&self, key: &'static str, val: &str) {
+                // SAFETY: Serialized under UCAN_ENV_TEST_LOCK write guard inside unit test.
+                unsafe {
+                    std::env::set_var(key, val);
+                }
+            }
+            fn remove(&self, key: &'static str) {
+                // SAFETY: Serialized under UCAN_ENV_TEST_LOCK write guard inside unit test.
+                unsafe {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (key, prev) in &self.saved {
+                    // SAFETY: Serialized under UCAN_ENV_TEST_LOCK write guard inside unit test.
+                    unsafe {
+                        match prev {
+                            Some(val) => std::env::set_var(key, val),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+
+        let env = EnvRestore::capture(&[
+            MANTLE_CAS_UCAN_TOKEN_ENV,
+            MANTLE_CAS_UCAN_TOKEN_FILE_ENV,
+            "MANTLE_CAS_PUT_TOKEN",
+            "MANTLE_CAS_BEARER_TOKEN",
+        ]);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let key_dir = tmp.path().join("ucan-keys");
+        let keygen = execute_ucan_keygen(&key_dir).expect("keygen");
+        let minted = execute_ucan_mint(
+            Path::new(&keygen.signing_key_path),
+            "aspen2",
+            &[String::from("cas:put")],
+            300,
+            "/v1/cas/",
+        )
+        .expect("mint cas:put /v1/cas/ token");
+
+        let primary_server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), tmp.path().join("cas-primary"))
+            .expect("bind primary CAS")
+            .with_ucan_verifying_key(&keygen.verifying_key_hex)
+            .expect("configure primary UCAN key")
+            .spawn()
+            .expect("spawn primary CAS");
+        let primary_url = format!("http://{}", primary_server.local_addr());
+
+        let peer_server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), tmp.path().join("cas-peer"))
+            .expect("bind peer CAS")
+            .with_ucan_verifying_key(&keygen.verifying_key_hex)
+            .expect("configure peer UCAN key")
+            .spawn()
+            .expect("spawn peer CAS");
+        let peer_url = format!("http://{}", peer_server.local_addr());
+
+        // Fixture paths for all 5 CA clients.
+        let store_pkg_1 = tmp.path().join("2123456789abcdfghijklmnpqrsvwxyz-ucan-pkg1");
+        fs::create_dir_all(&store_pkg_1).expect("pkg1 dir");
+        fs::write(store_pkg_1.join("hello.txt"), b"ucan-ca-store-payload-1").expect("pkg1 file");
+
+        let store_pkg_2 = tmp.path().join("3123456789abcdfghijklmnpqrsvwxyz-ucan-pkg2");
+        fs::create_dir_all(&store_pkg_2).expect("pkg2 dir");
+        fs::write(store_pkg_2.join("hello.txt"), b"ucan-ca-store-payload-2").expect("pkg2 file");
+
+        let tree_dir_1 = tmp.path().join("tree-src-1");
+        fs::create_dir_all(&tree_dir_1).expect("tree1 dir");
+        fs::write(tree_dir_1.join("a.txt"), b"ucan-ca-tree-1").expect("tree1 file");
+
+        let tree_dir_2 = tmp.path().join("tree-src-2");
+        fs::create_dir_all(&tree_dir_2).expect("tree2 dir");
+        fs::write(tree_dir_2.join("b.txt"), b"ucan-ca-tree-2").expect("tree2 file");
+
+        let hyper_file = tmp.path().join("hyper-payload.bin");
+        fs::write(&hyper_file, b"ucan-hyperstore-payload").expect("hyper file");
+
+        let receipt_payload = tmp.path().join("receipt-payload.json");
+        fs::write(&receipt_payload, br#"{"event":"ucan-e2e"}"#).expect("receipt payload");
+        let receipt_chain = tmp.path().join("receipt-chain.json");
+
+        let root_digest_1 = blake3::hash(b"ucan-root-v1").to_hex().to_string();
+        let root_digest_2 = blake3::hash(b"ucan-root-v2").to_hex().to_string();
+        let timeout = Duration::from_secs(5);
+
+        // Phase 1: Unauthenticated PUT MUST fail closed with 401 across ALL 5 CA clients.
+        let ca_store_unauth = run_publish(&store_pkg_1, &primary_url, timeout).expect_err("ca_store unauth must fail");
+        assert!(
+            matches!(ca_store_unauth, DistributedCaStoreError::HttpStatus { status: 401, .. }),
+            "expected 401 from ca_store, got {ca_store_unauth:?}"
+        );
+
+        let ca_tree_unauth = run_tree_snapshot(&TreeSnapshotRequest {
+            dir: tree_dir_1.clone(),
+            cas_url: Some(primary_url.clone()),
+            push: true,
+            exclude_vcs: true,
+        })
+        .expect_err("ca_tree unauth must fail");
+        assert!(ca_tree_unauth.message().contains("401"), "expected 401 from ca_tree, got {ca_tree_unauth}");
+
+        let ca_hyper_unauth = run_hyperstore_put(&HyperstorePutRequest {
+            domain: HyperstoreDomain::RustRlib,
+            key: "ucan-e2e-unit".to_string(),
+            file: hyper_file.clone(),
+            cas_url: primary_url.clone(),
+            tier: HyperstoreTier::Staging,
+            host: "aspen2".to_string(),
+            quorum_cert: None,
+            min_quorum: 2,
+        })
+        .expect_err("ca_hyperstore unauth must fail");
+        assert!(ca_hyper_unauth.message().contains("401"), "expected 401 from ca_hyperstore, got {ca_hyper_unauth}");
+
+        let ca_receipt_unauth = execute_append_receipt(&AppendReceiptRequest {
+            kind: CaReceiptKind::Deploy,
+            host: "aspen2",
+            payload_file: &receipt_payload,
+            summary: "unauth-attempt",
+            chain_file: Some(&receipt_chain),
+            cas_url: Some(&primary_url),
+            timestamp_ms: 1_700_000_001_000,
+        })
+        .expect_err("ca_receipt unauth must fail");
+        assert!(ca_receipt_unauth.message().contains("401"), "expected 401 from ca_receipt, got {ca_receipt_unauth}");
+
+        let ca_root_unauth = run_ca_root_set(&CaRootSetRequest {
+            name: "ucan-e2e-root".to_string(),
+            root_blake3: root_digest_1.clone(),
+            host: "aspen2".to_string(),
+            kiln_fence: 1,
+            cas_url: primary_url.clone(),
+            timestamp_ms: Some(10_000),
+        })
+        .expect_err("ca_root unauth must fail");
+        assert!(ca_root_unauth.message().contains("401"), "expected 401 from ca_root, got {ca_root_unauth}");
+
+        // Phase 2: Supply valid cas:put /v1/cas/ UCAN via MANTLE_CAS_UCAN_TOKEN env -> ALL 5 succeed!
+        env.set(MANTLE_CAS_UCAN_TOKEN_ENV, &minted.token);
+
+        let pub1 = run_publish(&store_pkg_1, &primary_url, timeout).expect("ca_store with UCAN env");
+        assert_eq!(pub1.store_hash32, "2123456789abcdfghijklmnpqrsvwxyz");
+
+        let snap1 = run_tree_snapshot(&TreeSnapshotRequest {
+            dir: tree_dir_1,
+            cas_url: Some(primary_url.clone()),
+            push: true,
+            exclude_vcs: true,
+        })
+        .expect("ca_tree with UCAN env");
+        assert_eq!(snap1.pushed_objects, 2);
+
+        let hyper_put = run_hyperstore_put(&HyperstorePutRequest {
+            domain: HyperstoreDomain::RustRlib,
+            key: "ucan-e2e-unit".to_string(),
+            file: hyper_file,
+            cas_url: primary_url.clone(),
+            tier: HyperstoreTier::Staging,
+            host: "aspen2".to_string(),
+            quorum_cert: None,
+            min_quorum: 2,
+        })
+        .expect("ca_hyperstore put with UCAN env");
+
+        let rcpt1 = execute_append_receipt(&AppendReceiptRequest {
+            kind: CaReceiptKind::Deploy,
+            host: "aspen2",
+            payload_file: &receipt_payload,
+            summary: "ucan-env-receipt",
+            chain_file: Some(&receipt_chain),
+            cas_url: Some(&primary_url),
+            timestamp_ms: 1_700_000_002_000,
+        })
+        .expect("ca_receipt append with UCAN env");
+        assert!(rcpt1.cas_pushed);
+        assert_eq!(rcpt1.seq, 1);
+
+        let root1 = run_ca_root_set(&CaRootSetRequest {
+            name: "ucan-e2e-root".to_string(),
+            root_blake3: root_digest_1,
+            host: "aspen2".to_string(),
+            kiln_fence: 1,
+            cas_url: primary_url.clone(),
+            timestamp_ms: Some(10_000),
+        })
+        .expect("ca_root set with UCAN env");
+        assert_eq!(root1.pointer.generation, 1);
+
+        // Phase 3: Switch to MANTLE_CAS_UCAN_TOKEN_FILE (with trailing newline) -> ALL 5 succeed,
+        // including hyperstore promote + trusted get (sealed witness) and root sync across 2 servers!
+        env.remove(MANTLE_CAS_UCAN_TOKEN_ENV);
+        let token_file = tmp.path().join("cas-put.ucan");
+        fs::write(&token_file, format!("{}\n", minted.token)).expect("write token file");
+        env.set(MANTLE_CAS_UCAN_TOKEN_FILE_ENV, token_file.to_str().expect("utf8 token file path"));
+
+        let pub2 = run_publish(&store_pkg_2, &primary_url, timeout).expect("ca_store with UCAN file");
+        assert_eq!(pub2.store_hash32, "3123456789abcdfghijklmnpqrsvwxyz");
+
+        let snap2 = run_tree_snapshot(&TreeSnapshotRequest {
+            dir: tree_dir_2,
+            cas_url: Some(primary_url.clone()),
+            push: true,
+            exclude_vcs: true,
+        })
+        .expect("ca_tree with UCAN file");
+        assert_eq!(snap2.pushed_objects, 2);
+
+        let sig1 = run_hyperstore_attest(&HyperstoreAttestRequest {
+            domain: HyperstoreDomain::RustRlib,
+            key: "ucan-e2e-unit".to_string(),
+            payload_blake3: hyper_put.envelope.payload_blake3.clone(),
+            host: "aspen1".to_string(),
+            signing_key: "11".repeat(32),
+            out: None,
+        })
+        .expect("attest host1");
+        let sig2 = run_hyperstore_attest(&HyperstoreAttestRequest {
+            domain: HyperstoreDomain::RustRlib,
+            key: "ucan-e2e-unit".to_string(),
+            payload_blake3: hyper_put.envelope.payload_blake3.clone(),
+            host: "aspen2".to_string(),
+            signing_key: "22".repeat(32),
+            out: None,
+        })
+        .expect("attest host2");
+        let att_file = tmp.path().join("attestations.json");
+        fs::write(&att_file, serde_json::to_vec(&vec![sig1, sig2]).expect("encode sigs")).expect("write att");
+
+        let promoted = run_hyperstore_promote(&HyperstorePromoteRequest {
+            domain: HyperstoreDomain::RustRlib,
+            key: "ucan-e2e-unit".to_string(),
+            attestations: att_file,
+            cas_url: primary_url.clone(),
+            min_quorum: 2,
+        })
+        .expect("ca_hyperstore promote with UCAN file");
+        assert_eq!(promoted.envelope.tier, HyperstoreTier::Trusted);
+
+        let trusted_out = tmp.path().join("trusted-out.bin");
+        let trusted_get = run_hyperstore_get(&HyperstoreGetRequest {
+            domain: HyperstoreDomain::RustRlib,
+            key: "ucan-e2e-unit".to_string(),
+            out: trusted_out.clone(),
+            cas_url: primary_url.clone(),
+            tier: HyperstoreTier::Trusted,
+            peers_file: None,
+            min_quorum: 2,
+        })
+        .expect("ca_hyperstore trusted get via VerifiedTrustedHyperstoreEnvelope");
+        assert_eq!(trusted_get.envelope.tier, HyperstoreTier::Trusted);
+        assert_eq!(fs::read(&trusted_out).expect("read trusted out"), b"ucan-hyperstore-payload");
+
+        let rcpt2 = execute_append_receipt(&AppendReceiptRequest {
+            kind: CaReceiptKind::Ratchet,
+            host: "aspen2",
+            payload_file: &receipt_payload,
+            summary: "ucan-file-receipt",
+            chain_file: Some(&receipt_chain),
+            cas_url: Some(&primary_url),
+            timestamp_ms: 1_700_000_003_000,
+        })
+        .expect("ca_receipt append with UCAN file");
+        assert!(rcpt2.cas_pushed);
+        assert_eq!(rcpt2.seq, 2);
+
+        let root2 = run_ca_root_set(&CaRootSetRequest {
+            name: "ucan-e2e-root".to_string(),
+            root_blake3: root_digest_2,
+            host: "aspen2".to_string(),
+            kiln_fence: 2,
+            cas_url: primary_url.clone(),
+            timestamp_ms: Some(20_000),
+        })
+        .expect("ca_root set gen2 with UCAN file");
+        assert_eq!(root2.pointer.generation, 2);
+
+        let sync_report = run_ca_root_sync(&CaRootSyncRequest {
+            name: "ucan-e2e-root".to_string(),
+            cas_url: primary_url,
+            peer_urls: vec![peer_url],
+            peers_file: None,
+        })
+        .expect("ca_root sync to UCAN-enforcing peer with UCAN file");
+        assert!(sync_report.converged);
+        assert_eq!(sync_report.peers_updated, 1);
+
+        primary_server.shutdown();
+        peer_server.shutdown();
     }
 }

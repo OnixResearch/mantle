@@ -7,6 +7,81 @@ const MAX_FLEET_REMOVE_DIR_ALL = 1
 const MAX_FLEET_ALLOW_ATTRS = 0
 const MAX_NIXBASE32_VALIDATOR_SITES = 1
 
+def check_sealed_witness [file_path: string, struct_name: string, label: string] {
+    let code_lines = (open --raw $file_path | lines | where {|l| not (($l | str trim) | str starts-with "//") })
+    let code = ($code_lines | str join "\n")
+
+    # Struct must exist with strictly private fields (no `pub ` fields inside struct body).
+    let struct_re = ('(?s)pub struct ' + $struct_name + ' \{(?P<body>[^}]*)\}')
+    let struct_matches = ($code | parse --regex $struct_re)
+    if ($struct_matches | is-empty) {
+        error make { msg: $"[tcb-ratchet] FAIL: ($label) missing `pub struct ($struct_name)`" }
+    }
+    let struct_body = ($struct_matches | get 0.body)
+    if ($struct_body | str contains "pub ") {
+        error make { msg: $"[tcb-ratchet] FAIL: ($label) `($struct_name)` exposes a public field" }
+    }
+
+    # Attributes directly preceding `pub struct <Name>` must not derive Default or Deserialize.
+    mut struct_idx = -1
+    for i in 0..<($code_lines | length) {
+        if (($code_lines | get $i | str trim) | str starts-with $"pub struct ($struct_name)") {
+            $struct_idx = $i
+            break
+        }
+    }
+    if $struct_idx < 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: ($label) could not locate `pub struct ($struct_name)` line" }
+    }
+    mut attr_lines = []
+    mut cur = ($struct_idx - 1)
+    while $cur >= 0 {
+        let trimmed = ($code_lines | get $cur | str trim)
+        if ($trimmed | is-empty) {
+            $cur = ($cur - 1)
+            continue
+        }
+        if ($trimmed | str starts-with "#[") {
+            $attr_lines = ($attr_lines | append $trimmed)
+            $cur = ($cur - 1)
+        } else {
+            break
+        }
+    }
+    let struct_attrs = ($attr_lines | str join "\n")
+    for banned_derive in ["Default" "Deserialize"] {
+        if ($struct_attrs | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: ($label) `($struct_name)` must not derive `($banned_derive)`" }
+        }
+    }
+
+    # Ban explicit `impl Default for <Name>` or `impl Deserialize for <Name>`.
+    let impl_default_re = ('(?s)impl\b[^{]*\bDefault\b[^{]*\bfor\s+' + $struct_name + '\b')
+    if ($code =~ $impl_default_re) {
+        error make { msg: $"[tcb-ratchet] FAIL: ($label) implements Default for `($struct_name)`" }
+    }
+    let impl_de_re = ('(?s)impl\b[^{]*\bDeserialize\b[^{]*\bfor\s+' + $struct_name + '\b')
+    if ($code =~ $impl_de_re) {
+        error make { msg: $"[tcb-ratchet] FAIL: ($label) implements Deserialize for `($struct_name)`" }
+    }
+
+    # Ban any forgeable `pub fn new(` constructor in the module.
+    if ($code | str contains "pub fn new(") {
+        error make { msg: $"[tcb-ratchet] FAIL: ($label) contains forgeable `pub fn new` constructor" }
+    }
+
+    # Ban any `#[cfg(test)]` bypass constructor: `#[cfg(test)]` may only guard private `mod tests`.
+    for i in 0..<($code_lines | length) {
+        let trimmed = ($code_lines | get $i | str trim)
+        if ($trimmed | str contains "#[cfg(test)]") {
+            let next_non_empty = ($code_lines | skip ($i + 1) | where {|l| not (($l | str trim) | is-empty) } | first | str trim)
+            if not ($next_non_empty | str starts-with "mod tests") {
+                error make { msg: $"[tcb-ratchet] FAIL: ($label) has `#[cfg(test)]` bypass outside `mod tests`: ($next_non_empty)" }
+            }
+        }
+    }
+}
+
 def main [repo_root: string = "."] {
     let root = ($repo_root | path expand)
     let fleet_rs = ($root | path join "src/fleet_exec_cmd.rs")
@@ -14,8 +89,11 @@ def main [repo_root: string = "."] {
     let sealed_rs = ($root | path join "crates/crunch-rust-cache-core/src/sealed_crate_name.rs")
     let sealed_hash_rs = ($root | path join "crates/crunch-rust-cache-core/src/sealed_store_hash.rs")
     let singularity_rs = ($root | path join "src/build_singularity_cmd.rs")
+    let ucan_rs = ($root | path join "crates/crunch-rust-cache-core/src/ucan.rs")
+    let hyperstore_rs = ($root | path join "crates/crunch-rust-cache-core/src/hyperstore_plane.rs")
+    let distributed_ca_rs = ($root | path join "crates/crunch-store/src/distributed_ca_store.rs")
 
-    for p in [$fleet_rs $det_rs $sealed_rs $sealed_hash_rs $singularity_rs] {
+    for p in [$fleet_rs $det_rs $sealed_rs $sealed_hash_rs $singularity_rs $ucan_rs $hyperstore_rs $distributed_ca_rs] {
         if not ($p | path exists) {
             error make { msg: $"[tcb-ratchet] missing required TCB file: ($p)" }
         }
@@ -99,6 +177,29 @@ def main [repo_root: string = "."] {
         error make { msg: "[tcb-ratchet] FAIL: src/build_singularity_cmd.rs must use syn::parse_file AST canonicalizer" }
     }
     print "  [PASS] build_singularity_cmd.rs uses syn::parse_file AST canonicalizer"
+
+    # 9. Sealed VerifiedUcan witness unforgeability invariants in ucan.rs
+    check_sealed_witness $ucan_rs "VerifiedUcan" "ucan.rs"
+    print "  [PASS] ucan.rs VerifiedUcan has zero forgeable pub fn new, Default, Deserialize, or #[cfg(test)] bypasses"
+
+    # 10. Sealed VerifiedTrustedHyperstoreEnvelope witness unforgeability invariants in hyperstore_plane.rs
+    check_sealed_witness $hyperstore_rs "VerifiedTrustedHyperstoreEnvelope" "hyperstore_plane.rs"
+    print "  [PASS] hyperstore_plane.rs VerifiedTrustedHyperstoreEnvelope has zero forgeable pub fn new, Default, Deserialize, or #[cfg(test)] bypasses"
+
+    # 11. Zero cas_http_get_object pre-checks before cas_http_put_object in publish_store_path_to_cas
+    let dist_code = (open --raw $distributed_ca_rs | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    let publish_matches = ($dist_code | parse --regex '(?s)pub fn publish_store_path_to_cas\((?P<body>.*?)\n\}')
+    if ($publish_matches | is-empty) {
+        error make { msg: "[tcb-ratchet] FAIL: could not locate publish_store_path_to_cas in distributed_ca_store.rs" }
+    }
+    let publish_body = ($publish_matches | get 0.body)
+    if not ($publish_body | str contains "cas_http_put_object(") {
+        error make { msg: "[tcb-ratchet] FAIL: publish_store_path_to_cas must call cas_http_put_object" }
+    }
+    if ($publish_body | str contains "cas_http_get_object") {
+        error make { msg: "[tcb-ratchet] FAIL: publish_store_path_to_cas must have zero cas_http_get_object pre-checks before cas_http_put_object" }
+    }
+    print "  [PASS] distributed_ca_store.rs publish_store_path_to_cas has zero cas_http_get_object pre-checks"
 
     print "[tcb-ratchet] ALL MONOTONIC TCB RATCHETS PASSED."
 }
