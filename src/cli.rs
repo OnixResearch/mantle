@@ -9404,18 +9404,18 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             pipelined,
             no_sandbox,
         } => {
-            let summary = crate::fleet_exec_cmd::run_fleet_workspace_build(
-                workspace,
-                rustc,
-                peers.as_deref(),
-                host.as_deref(),
-                None,
-                *skip_local_cache,
-                *abi_cutoff,
-                *pipelined,
+            let summary = crate::fleet_exec_cmd::run_fleet_workspace_build(crate::fleet_exec_cmd::FleetBuildOptions {
+                workspace_dir: workspace,
+                rustc_bin: rustc,
+                peers: peers.as_deref(),
+                host: host.as_deref(),
+                existing_session: None,
+                skip_local_cache: *skip_local_cache,
+                abi_cutoff: *abi_cutoff,
+                pipelined: *pipelined,
                 out_dir,
-                !*no_sandbox,
-            )?;
+                hermetic_sandbox: !*no_sandbox,
+            })?;
             let line = serde_json::to_string(&summary)
                 .map_err(|err| RunError::Internal(format!("serializing fleet-build summary: {err}")))?;
             println!("{line}");

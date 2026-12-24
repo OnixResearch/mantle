@@ -1363,18 +1363,18 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 .as_deref()
                 .zip(host)
                 .and_then(|(p, h)| state.get_or_open_cas_session(p, h, Some("rust-cache")).ok());
-            match crate::fleet_exec_cmd::run_fleet_workspace_build(
-                &ws_path,
+            match crate::fleet_exec_cmd::run_fleet_workspace_build(crate::fleet_exec_cmd::FleetBuildOptions {
+                workspace_dir: &ws_path,
                 rustc_bin,
-                peers_path.as_deref(),
+                peers: peers_path.as_deref(),
                 host,
-                session.as_deref(),
+                existing_session: session.as_deref(),
                 skip_local_cache,
                 abi_cutoff,
                 pipelined,
-                &out_path,
-                !no_sandbox,
-            ) {
+                out_dir: &out_path,
+                hermetic_sandbox: !no_sandbox,
+            }) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
                     Err(err) => err_text(err.to_string()),

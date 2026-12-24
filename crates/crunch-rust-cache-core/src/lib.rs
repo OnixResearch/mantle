@@ -30,6 +30,7 @@ pub mod quorum;
 pub mod repro_diff;
 pub mod rising_tide;
 pub mod rustc_argv;
+pub mod sealed_crate_name;
 pub mod slots;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

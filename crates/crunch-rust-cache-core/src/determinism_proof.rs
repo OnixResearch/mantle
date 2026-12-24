@@ -3,8 +3,8 @@
 //! sandbox admission gate, pure-Rust GNU `ar` / `.rlib` deterministic walker,
 //! cross-builder bit-for-bit reproducibility quorum, and deterministic Verus
 //! `--rlimit` proof receipt cache:
-//! 1. Rust ABI Body-Retention Soundness (`AbiItemFlags`, `BodyRetentionDecision`,
-//!    `decide_abi_body_retention`).
+//! 1. Strict `-O3` Rust ABI Body-Retention Soundness (`AbiItemFlags`, `BodyRetentionDecision`,
+//!    `decide_abi_body_retention_strict`).
 //! 2. Kernel Sandbox Admission Fail-Closed (`SandboxFacts`, `SandboxDecision`,
 //!    `decide_sandbox_admission`).
 //! 3. Pure-Rust GNU `ar` / `.rlib` Deterministic Header Walker Bounds & Termination
@@ -21,8 +21,6 @@
 //!    `theorem_ar_exhausted_fail_closed`).
 //! 9. Strict Watch-Overflow / Depth Guard (`should_mark_watch_overflow`,
 //!    `theorem_watch_overflow_fail_closed`).
-//! 10. Strict `-O3` ABI Body-Retention Soundness (`decide_abi_body_retention_strict`,
-//!     `theorem_strict_abi_pub_without_inline_never_preserved`).
 //!
 //! Single-source dual-compiled under both `verus --crate-type=lib --no-cheating --rlimit 30`
 //! and `cargo`/`rustc` via `vstd`.
@@ -67,72 +65,6 @@ pub open spec fn is_cross_crate_inlinable_spec(flags: AbiItemFlags) -> bool {
         || flags.is_const_fn
         || flags.is_macro
         || flags.is_trait_default
-}
-
-/// Pure specification of `decide_abi_body_retention`.
-pub open spec fn decide_abi_body_retention_spec(flags: AbiItemFlags) -> BodyRetentionDecision {
-    if is_cross_crate_inlinable_spec(flags) {
-        BodyRetentionDecision::PreserveBodyInInterface
-    } else {
-        BodyRetentionDecision::StripBodyFromInterface
-    }
-}
-
-/// Formally verified Rust ABI body-retention gate.
-///
-/// Proves:
-/// - Returns `StripBodyFromInterface` iff `!flags.is_generic && !flags.is_inline
-///   && !flags.is_const_fn && !flags.is_macro && !flags.is_trait_default`.
-/// - Any cross-crate-inlinable item (`is_generic || is_inline || is_const_fn
-///   || is_macro || is_trait_default`) deterministically returns
-///   `PreserveBodyInInterface`.
-pub const fn decide_abi_body_retention(flags: AbiItemFlags) -> (decision: BodyRetentionDecision)
-    ensures
-        decision == decide_abi_body_retention_spec(flags),
-        (decision == BodyRetentionDecision::StripBodyFromInterface)
-            <==> (!flags.is_generic
-                && !flags.is_inline
-                && !flags.is_const_fn
-                && !flags.is_macro
-                && !flags.is_trait_default),
-        (decision == BodyRetentionDecision::PreserveBodyInInterface)
-            <==> (flags.is_generic
-                || flags.is_inline
-                || flags.is_const_fn
-                || flags.is_macro
-                || flags.is_trait_default),
-{
-    if flags.is_generic
-        || flags.is_inline
-        || flags.is_const_fn
-        || flags.is_macro
-        || flags.is_trait_default
-    {
-        BodyRetentionDecision::PreserveBodyInInterface
-    } else {
-        BodyRetentionDecision::StripBodyFromInterface
-    }
-}
-
-/// Formal theorem: Rust ABI body stripping is sound — every cross-crate-inlinable
-/// item preserves its body in the interface digest, and stripping occurs iff none
-/// of the 5 cross-crate body-leakage flags are set.
-pub proof fn theorem_abi_body_retention_soundness(flags: AbiItemFlags)
-    ensures
-        (decide_abi_body_retention_spec(flags) == BodyRetentionDecision::StripBodyFromInterface)
-            <==> (!flags.is_generic
-                && !flags.is_inline
-                && !flags.is_const_fn
-                && !flags.is_macro
-                && !flags.is_trait_default),
-        (flags.is_generic
-            || flags.is_inline
-            || flags.is_const_fn
-            || flags.is_macro
-            || flags.is_trait_default)
-            ==> (decide_abi_body_retention_spec(flags)
-                == BodyRetentionDecision::PreserveBodyInInterface),
-{
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,14 +980,17 @@ pub const fn decide_abi_body_retention_strict(
 }
 
 /// Formal theorem: under strict `-O3` ABI body retention, ANY `pub` function
-/// without explicit `#[inline(never)]` MUST preserve its body in the canonical
-/// interface digest, and stripping is strictly stronger than legacy body retention.
+/// without explicit `#[inline(never)]` or any cross-crate-inlinable item MUST
+/// preserve its body in the canonical interface digest.
 pub proof fn theorem_strict_abi_pub_without_inline_never_preserved(
     flags: AbiItemFlags,
     is_explicit_inline_never: bool,
 )
     ensures
         (flags.is_pub && !is_explicit_inline_never)
+            ==> (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
+                == BodyRetentionDecision::PreserveBodyInInterface),
+        is_cross_crate_inlinable_spec(flags)
             ==> (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
                 == BodyRetentionDecision::PreserveBodyInInterface),
         (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
@@ -1066,10 +1001,6 @@ pub proof fn theorem_strict_abi_pub_without_inline_never_preserved(
                 && !flags.is_macro
                 && !flags.is_trait_default
                 && (!flags.is_pub || is_explicit_inline_never)),
-        (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
-            == BodyRetentionDecision::StripBodyFromInterface)
-            ==> (decide_abi_body_retention_spec(flags)
-                == BodyRetentionDecision::StripBodyFromInterface),
 {
 }
 

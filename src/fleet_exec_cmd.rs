@@ -48,10 +48,10 @@ use crunch_rust_cache_core::determinism_proof::decide_repro_quorum;
 use crunch_rust_cache_core::determinism_proof::decide_sandbox_admission;
 use crunch_rust_cache_core::determinism_proof::validate_ar_exhausted;
 use crunch_rust_cache_core::determinism_proof::validate_ar_member_span;
-use crunch_rust_cache_core::determinism_proof::validate_safe_crate_name;
 use crunch_rust_cache_core::rising_tide::RustcFleetAction;
 use crunch_rust_cache_core::rising_tide::decide_rustc_fleet_action;
 use crunch_rust_cache_core::rising_tide::validate_hex_digest_64;
+use crunch_rust_cache_core::sealed_crate_name::SafeCrateName;
 use ed25519_dalek::Signer as _;
 use ed25519_dalek::SigningKey;
 use rand::RngCore as _;
@@ -651,10 +651,76 @@ struct WorkspaceCrateDep {
     dep_idx: usize,
 }
 
+/// Single reference-monitor module owning the ONLY recursive directory removal sink
+/// (`fs::remove_dir_all`) in `fleet_exec_cmd.rs`.
+///
+/// Every managed directory path MUST be constructed from a canonical base directory
+/// plus a sealed [`SafeCrateName`] witness, making path traversal unrepresentable at
+/// compile time. `ScopedWorkDir` is linear (non-`Clone`, non-`Copy`, non-`Default`)
+/// and removes its owned directory automatically on `Drop` when `auto_cleanup` is set.
+mod stage_monitor {
+    use std::fs;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use crunch_rust_cache_core::sealed_crate_name::SafeCrateName;
+
+    use crate::errors::RunError;
+
+    pub(super) struct ScopedWorkDir {
+        path: PathBuf,
+        auto_cleanup: bool,
+    }
+
+    fn remove_dir_all_confined(path: &Path) {
+        if path.exists() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+
+    impl ScopedWorkDir {
+        /// Create a fresh per-crate staging directory `<canonical_out_dir>/.stage/<crate_name>`
+        /// that is automatically removed on `Drop`.
+        pub(super) fn create_crate_stage(
+            canonical_out_dir: &Path,
+            crate_name: &SafeCrateName,
+        ) -> Result<Self, RunError> {
+            let stage_dir = canonical_out_dir.join(".stage").join(crate_name.as_str());
+            remove_dir_all_confined(&stage_dir);
+            fs::create_dir_all(&stage_dir)
+                .map_err(|err| RunError::Internal(format!("creating staging dir {}: {err}", stage_dir.display())))?;
+            let canonical_stage_dir = fs::canonicalize(&stage_dir).unwrap_or(stage_dir);
+            Ok(Self {
+                path: canonical_stage_dir,
+                auto_cleanup: true,
+            })
+        }
+
+        /// Reset a named child directory `<canonical_parent>/<child>` to an empty state.
+        pub(super) fn reset_named_child(canonical_parent: &Path, child: &SafeCrateName) -> PathBuf {
+            let target = canonical_parent.join(child.as_str());
+            remove_dir_all_confined(&target);
+            target
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScopedWorkDir {
+        fn drop(&mut self) {
+            if self.auto_cleanup {
+                remove_dir_all_confined(&self.path);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WorkspaceCrate {
     pkg_name: String,
-    crate_name: String,
+    crate_name: SafeCrateName,
     edition: String,
     dir: PathBuf,
     entry_rs: PathBuf,
@@ -889,7 +955,7 @@ struct RawMemberDep {
 
 struct RawMemberManifest {
     pkg_name: String,
-    crate_name: String,
+    crate_name: SafeCrateName,
     edition: String,
     dir: PathBuf,
     canon_dir: PathBuf,
@@ -982,10 +1048,9 @@ fn parse_member_cargo_toml(member_dir: &Path, workspace_edition: &str) -> Result
 
     let pkg_name =
         pkg_name.ok_or_else(|| RunError::Build(format!("missing [package] name in {}", cargo_toml.display())))?;
-    let crate_name = lib_name.unwrap_or_else(|| pkg_name.clone()).replace('-', "_");
-    if !validate_safe_crate_name(crate_name.as_bytes()) {
-        return Err(RunError::Build(format!("unsafe crate name '{crate_name}' rejected")));
-    }
+    let raw_crate_name = lib_name.unwrap_or_else(|| pkg_name.clone()).replace('-', "_");
+    let crate_name = SafeCrateName::parse(&raw_crate_name)
+        .ok_or_else(|| RunError::Build(format!("unsafe crate name '{raw_crate_name}' rejected")))?;
     let edition = edition.unwrap_or_else(|| workspace_edition.to_string());
     let canon_dir = fs::canonicalize(member_dir).unwrap_or_else(|_| member_dir.to_path_buf());
 
@@ -1756,20 +1821,47 @@ struct CrateBuildOutcome {
     inline_quic_eligible: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_single_workspace_crate(
-    crate_idx: usize,
-    crates: &[WorkspaceCrate],
-    dep_interfaces: &[Option<String>],
-    toolchain: &ResolvedRustcToolchain,
-    canonical_workspace: &Path,
-    canonical_out_dir: &Path,
-    session_ref: Option<&RankedCasSession>,
+/// Configuration for [`run_fleet_workspace_build`].
+pub(crate) struct FleetBuildOptions<'a> {
+    pub(crate) workspace_dir: &'a Path,
+    pub(crate) rustc_bin: &'a str,
+    pub(crate) peers: Option<&'a Path>,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) existing_session: Option<&'a RankedCasSession>,
+    pub(crate) skip_local_cache: bool,
+    pub(crate) abi_cutoff: bool,
+    pub(crate) pipelined: bool,
+    pub(crate) out_dir: &'a Path,
+    pub(crate) hermetic_sandbox: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CrateBuildContext<'a> {
+    crates: &'a [WorkspaceCrate],
+    dep_interfaces: &'a [Option<String>],
+    toolchain: &'a ResolvedRustcToolchain,
+    canonical_workspace: &'a Path,
+    canonical_out_dir: &'a Path,
+    session_ref: Option<&'a RankedCasSession>,
     skip_local_cache: bool,
     abi_cutoff: bool,
     pipelined: bool,
     hermetic_sandbox: bool,
-) -> Result<CrateBuildOutcome, RunError> {
+}
+
+fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) -> Result<CrateBuildOutcome, RunError> {
+    let CrateBuildContext {
+        crates,
+        dep_interfaces,
+        toolchain,
+        canonical_workspace,
+        canonical_out_dir,
+        session_ref,
+        skip_local_cache,
+        abi_cutoff,
+        pipelined,
+        hermetic_sandbox,
+    } = ctx;
     let krate = &crates[crate_idx];
     let combined_sources = read_crate_combined_sources(krate)?;
 
@@ -1924,7 +2016,7 @@ fn build_single_workspace_crate(
     let save_abi_sidecar = |rlib_blake3: &str, extra_inputs: &BTreeMap<String, String>, publish_aspen: bool| {
         let sidecar = CrateAbiSidecar {
             schema: "mantle.crate-abi-cutoff.v1".to_string(),
-            crate_name: krate.crate_name.clone(),
+            crate_name: krate.crate_name.as_str().to_string(),
             interface_hi: current_digest.interface_hi,
             interface_lo: current_digest.interface_lo,
             artifact_hi: current_digest.artifact_hi,
@@ -2015,18 +2107,13 @@ fn build_single_workspace_crate(
                 )));
             }
 
-            let stage_dir = canonical_out_dir.join(".stage").join(&krate.crate_name);
-            if stage_dir.exists() {
-                let _ = fs::remove_dir_all(&stage_dir);
-            }
-            fs::create_dir_all(&stage_dir)
-                .map_err(|err| RunError::Internal(format!("creating staging dir {}: {err}", stage_dir.display())))?;
-            let canonical_stage_dir = fs::canonicalize(&stage_dir).unwrap_or(stage_dir);
+            let stage_guard = stage_monitor::ScopedWorkDir::create_crate_stage(canonical_out_dir, &krate.crate_name)?;
+            let canonical_stage_dir = stage_guard.path();
 
             let tmp_rlib = if krate.is_lib {
                 canonical_stage_dir.join(format!("lib{}.rlib", krate.crate_name))
             } else {
-                canonical_stage_dir.join(&krate.crate_name)
+                canonical_stage_dir.join(krate.crate_name.as_str())
             };
             let tmp_rmeta = canonical_stage_dir.join(format!("lib{}.rmeta", krate.crate_name));
             let tmp_dep = canonical_stage_dir.join(format!("{}.d", krate.crate_name));
@@ -2049,14 +2136,14 @@ fn build_single_workspace_crate(
             cmd.env("LC_ALL", "C");
             cmd.env("TZ", "UTC");
             cmd.env("ZERO_AR_DATE", "1");
-            cmd.env("TMPDIR", &canonical_stage_dir);
+            cmd.env("TMPDIR", canonical_stage_dir);
             cmd.env("PATH", &path_env);
             cmd.current_dir(canonical_workspace);
 
             cmd.arg("--crate-type")
                 .arg(if krate.is_lib { "rlib" } else { "bin" })
                 .arg("--crate-name")
-                .arg(&krate.crate_name)
+                .arg(krate.crate_name.as_str())
                 .arg("--edition")
                 .arg(&krate.edition)
                 .arg("-C")
@@ -2088,7 +2175,7 @@ fn build_single_workspace_crate(
             }
 
             let emit_rmeta = pipelined && krate.is_lib && krate.has_downstream;
-            cmd.arg("--out-dir").arg(&canonical_stage_dir);
+            cmd.arg("--out-dir").arg(canonical_stage_dir);
             if emit_rmeta {
                 cmd.arg(format!(
                     "--emit=dep-info={},metadata={},link={}",
@@ -2110,17 +2197,13 @@ fn build_single_workspace_crate(
                 None
             };
 
-            let output = match cmd.output() {
-                Ok(out) => out,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&canonical_stage_dir);
-                    return Err(RunError::Build(format!(
-                        "spawning {} for {}: {err}",
-                        toolchain.canonical_rustc.display(),
-                        krate.crate_name
-                    )));
-                }
-            };
+            let output = cmd.output().map_err(|err| {
+                RunError::Build(format!(
+                    "spawning {} for {}: {err}",
+                    toolchain.canonical_rustc.display(),
+                    krate.crate_name
+                ))
+            })?;
             #[cfg(target_os = "linux")]
             drop(_sandbox_guard);
 
@@ -2145,7 +2228,6 @@ fn build_single_workspace_crate(
             let post_admission = decide_sandbox_admission(post_facts);
 
             if !output.status.success() {
-                let _ = fs::remove_dir_all(&canonical_stage_dir);
                 if post_admission == SandboxDecision::RejectNonHermetic {
                     return Err(RunError::Build(format!(
                         "hermetic sandbox rejected non-hermetic build for crate '{}': {}",
@@ -2161,7 +2243,6 @@ fn build_single_workspace_crate(
             }
 
             if post_admission == SandboxDecision::RejectNonHermetic {
-                let _ = fs::remove_dir_all(&canonical_stage_dir);
                 return Err(RunError::Build(format!(
                     "hermetic sandbox post-build admission rejected output for crate '{}': {}",
                     krate.crate_name,
@@ -2169,13 +2250,7 @@ fn build_single_workspace_crate(
                 )));
             }
 
-            let extra_inputs = match parse_dep_info_extra_inputs(&tmp_dep, canonical_workspace) {
-                Ok(inputs) => inputs,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&canonical_stage_dir);
-                    return Err(err);
-                }
-            };
+            let extra_inputs = parse_dep_info_extra_inputs(&tmp_dep, canonical_workspace)?;
 
             let mut rmeta_blake3_published: Option<String> = None;
             let mut rmeta_pipelined = false;
@@ -2196,7 +2271,7 @@ fn build_single_workspace_crate(
                             let rmeta_rec = RmetaManifestRecord {
                                 schema: "mantle.rmeta-manifest.v1".to_string(),
                                 action_key: action_key.clone(),
-                                crate_name: krate.crate_name.clone(),
+                                crate_name: krate.crate_name.as_str().to_string(),
                                 rmeta_blake3: rmeta_hash,
                                 bytes: rmeta_bytes.len(),
                             };
@@ -2206,7 +2281,6 @@ fn build_single_workspace_crate(
                         }
                     }
                     RmetaPipelineAction::FailClosed => {
-                        let _ = fs::remove_dir_all(&canonical_stage_dir);
                         return Err(RunError::Build(format!(
                             "rmeta pipeline fail-closed for crate '{}': invalid metadata artifact",
                             krate.crate_name
@@ -2216,45 +2290,23 @@ fn build_single_workspace_crate(
                 }
             }
 
-            let mut rlib_bytes = match read_bounded_file(&tmp_rlib) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&canonical_stage_dir);
-                    return Err(err);
-                }
-            };
+            let mut rlib_bytes = read_bounded_file(&tmp_rlib)?;
             if krate.is_lib && !rlib_bytes.starts_with(AR_ARCHIVE_MAGIC) {
-                let _ = fs::remove_dir_all(&canonical_stage_dir);
                 return Err(RunError::Build("malformed or truncated GNU ar archive rejected".to_string()));
             }
-            match canonicalize_ar_archive_in_place(&mut rlib_bytes) {
-                Ok(true) => {
-                    if let Err(err) = atomic_write_bytes(&tmp_rlib, &rlib_bytes) {
-                        let _ = fs::remove_dir_all(&canonical_stage_dir);
-                        return Err(err);
-                    }
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&canonical_stage_dir);
-                    return Err(err);
-                }
+            if canonicalize_ar_archive_in_place(&mut rlib_bytes)? {
+                atomic_write_bytes(&tmp_rlib, &rlib_bytes)?;
             }
             let rlib_blake3 = blake3::hash(&rlib_bytes).to_hex().to_string();
-            if let Err(err) = fs::rename(&tmp_rlib, &out_path) {
-                let _ = fs::remove_dir_all(&canonical_stage_dir);
-                return Err(RunError::Internal(format!(
-                    "moving compiled {} -> {}: {err}",
-                    tmp_rlib.display(),
-                    out_path.display()
-                )));
-            }
-            let _ = fs::remove_dir_all(&canonical_stage_dir);
+            fs::rename(&tmp_rlib, &out_path).map_err(|err| {
+                RunError::Internal(format!("moving compiled {} -> {}: {err}", tmp_rlib.display(), out_path.display()))
+            })?;
+            drop(stage_guard);
 
             let manifest = FleetCrateManifest {
                 schema: "mantle.fleet-crate-manifest.v1".to_string(),
                 action_key: action_key.clone(),
-                crate_name: krate.crate_name.clone(),
+                crate_name: krate.crate_name.as_str().to_string(),
                 artifact_blake3: rlib_blake3.clone(),
                 bytes: rlib_bytes.len(),
                 rmeta_blake3: rmeta_blake3_published,
@@ -2295,19 +2347,19 @@ fn build_single_workspace_crate(
 /// hermetic deterministic compilation, Linux Landlock + NetNS kernel sandboxing,
 /// Verus-verified GNU `ar` canonicalization, ABI early-cutoff skipping, `.rmeta`-first
 /// pipelining, and pooled Ed25519 Aspen LAN QUIC hydration.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_fleet_workspace_build(
-    workspace_dir: &Path,
-    rustc_bin: &str,
-    peers: Option<&Path>,
-    host: Option<&str>,
-    existing_session: Option<&RankedCasSession>,
-    skip_local_cache: bool,
-    abi_cutoff: bool,
-    pipelined: bool,
-    out_dir: &Path,
-    hermetic_sandbox: bool,
-) -> Result<FleetBuildSummary, RunError> {
+pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<FleetBuildSummary, RunError> {
+    let FleetBuildOptions {
+        workspace_dir,
+        rustc_bin,
+        peers,
+        host,
+        existing_session,
+        skip_local_cache,
+        abi_cutoff,
+        pipelined,
+        out_dir,
+        hermetic_sandbox,
+    } = opts;
     let started = Instant::now();
     fs::create_dir_all(out_dir)
         .map_err(|err| RunError::Internal(format!("creating out_dir {}: {err}", out_dir.display())))?;
@@ -2336,44 +2388,25 @@ pub(crate) fn run_fleet_workspace_build(
     let mut inline_quic_eligible = 0usize;
 
     for level in &levels {
+        let ctx = CrateBuildContext {
+            crates: &crates,
+            dep_interfaces: &dep_interfaces,
+            toolchain: &toolchain,
+            canonical_workspace: &canonical_workspace,
+            canonical_out_dir: &canonical_out_dir,
+            session_ref,
+            skip_local_cache,
+            abi_cutoff,
+            pipelined,
+            hermetic_sandbox,
+        };
         let level_results: Vec<Result<CrateBuildOutcome, RunError>> = if level.len() == 1 {
-            vec![build_single_workspace_crate(
-                level[0],
-                &crates,
-                &dep_interfaces,
-                &toolchain,
-                &canonical_workspace,
-                &canonical_out_dir,
-                session_ref,
-                skip_local_cache,
-                abi_cutoff,
-                pipelined,
-                hermetic_sandbox,
-            )]
+            vec![build_single_workspace_crate(level[0], ctx)]
         } else {
-            let crates_ref = &crates;
-            let interfaces_ref = &dep_interfaces;
-            let toolchain_ref = &toolchain;
-            let workspace_ref = canonical_workspace.as_path();
-            let out_dir_ref = canonical_out_dir.as_path();
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(level.len());
                 for &crate_idx in level {
-                    handles.push(scope.spawn(move || {
-                        build_single_workspace_crate(
-                            crate_idx,
-                            crates_ref,
-                            interfaces_ref,
-                            toolchain_ref,
-                            workspace_ref,
-                            out_dir_ref,
-                            session_ref,
-                            skip_local_cache,
-                            abi_cutoff,
-                            pipelined,
-                            hermetic_sandbox,
-                        )
-                    }));
+                    handles.push(scope.spawn(move || build_single_workspace_crate(crate_idx, ctx)));
                 }
                 let mut collected = Vec::with_capacity(handles.len());
                 for handle in handles {
@@ -2547,22 +2580,47 @@ pub(crate) fn run_repro_verify(
     let canonical_workspace = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let canonical_out_base = fs::canonicalize(out_base).unwrap_or_else(|_| out_base.to_path_buf());
 
-    let alpha_ws = canonical_out_base.join("repro-alpha-dir");
-    let omega_ws = canonical_out_base.join("repro-omega-different-length-dir");
-    let alpha_out = canonical_out_base.join("out-alpha");
-    let omega_out = canonical_out_base.join("out-omega");
+    let alpha_ws_name =
+        SafeCrateName::parse("repro_alpha_dir").ok_or_else(|| RunError::Internal("invalid repro dir".into()))?;
+    let omega_ws_name = SafeCrateName::parse("repro_omega_different_length_dir")
+        .ok_or_else(|| RunError::Internal("invalid repro dir".into()))?;
+    let alpha_out_name =
+        SafeCrateName::parse("out_alpha").ok_or_else(|| RunError::Internal("invalid repro dir".into()))?;
+    let omega_out_name =
+        SafeCrateName::parse("out_omega").ok_or_else(|| RunError::Internal("invalid repro dir".into()))?;
 
-    for dir in [&alpha_ws, &omega_ws, &alpha_out, &omega_out] {
-        if dir.exists() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
+    let alpha_ws = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &alpha_ws_name);
+    let omega_ws = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &omega_ws_name);
+    let alpha_out = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &alpha_out_name);
+    let omega_out = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &omega_out_name);
 
     copy_workspace_tree_recursive(&canonical_workspace, &alpha_ws, Some(&canonical_out_base), 0)?;
     copy_workspace_tree_recursive(&canonical_workspace, &omega_ws, Some(&canonical_out_base), 0)?;
 
-    run_fleet_workspace_build(&alpha_ws, rustc_bin, None, None, None, true, false, true, &alpha_out, hermetic_sandbox)?;
-    run_fleet_workspace_build(&omega_ws, rustc_bin, None, None, None, true, false, true, &omega_out, hermetic_sandbox)?;
+    run_fleet_workspace_build(FleetBuildOptions {
+        workspace_dir: &alpha_ws,
+        rustc_bin,
+        peers: None,
+        host: None,
+        existing_session: None,
+        skip_local_cache: true,
+        abi_cutoff: false,
+        pipelined: true,
+        out_dir: &alpha_out,
+        hermetic_sandbox,
+    })?;
+    run_fleet_workspace_build(FleetBuildOptions {
+        workspace_dir: &omega_ws,
+        rustc_bin,
+        peers: None,
+        host: None,
+        existing_session: None,
+        skip_local_cache: true,
+        abi_cutoff: false,
+        pipelined: true,
+        out_dir: &omega_out,
+        hermetic_sandbox,
+    })?;
 
     let (mut crates, _levels) = load_workspace_dag(&alpha_ws)?;
     crates.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
@@ -2617,7 +2675,7 @@ pub(crate) fn run_repro_verify(
         }
 
         reports.push(ReproCrateReport {
-            crate_name: krate.crate_name.clone(),
+            crate_name: krate.crate_name.as_str().to_string(),
             blake3_alpha: alpha_hex,
             blake3_omega: omega_hex,
             bit_identical,

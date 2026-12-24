@@ -173,6 +173,7 @@ def run-verus-proofs [repo_root: string, use_cache: bool] {
 def main [
     --gate                         # Fail non-zero if p50 regresses vs benchmarks/baseline_v3.json
     --repro-gate                   # Run adversarial determinism, ABI soundness, and kernel sandbox gate
+    --tcb-ratchet                  # Run monotonic subtractive TCB ratchet gate only
     --max-regression-pct: float = 15.0  # Allowed p50 regression percentage when --gate is set
     --proofs-only                  # Only run the Verus --no-cheating --rlimit 30 formal proofs
     --no-proof-cache               # Force fresh Z3 verification (bypass content-addressed proof cache)
@@ -184,6 +185,7 @@ def main [
     let repo_root = (pwd)
     let suite_script = ($repo_root | path join "benchmarks/run_v3_suite.nu")
     let repro_gate_script = ($repo_root | path join "benchmarks/repro_gate.nu")
+    let tcb_ratchet_script = ($repo_root | path join "benchmarks/tcb_ratchet.nu")
     let baseline_file = ($repo_root | path join "benchmarks/baseline_v3.json")
 
     if not ($suite_script | path exists) {
@@ -191,6 +193,17 @@ def main [
     }
     if $repro_gate and (not ($repro_gate_script | path exists)) {
         error make { msg: $"Missing adversarial repro gate script: ($repro_gate_script)" }
+    }
+    if ($tcb_ratchet or $repro_gate) and (not ($tcb_ratchet_script | path exists)) {
+        error make { msg: $"Missing TCB ratchet gate script: ($tcb_ratchet_script)" }
+    }
+
+    if $tcb_ratchet or $repro_gate {
+        print "[tcb-ratchet] Running monotonic subtractive TCB ratchet gate..."
+        ^nu $tcb_ratchet_script $repo_root
+        if $tcb_ratchet and (not $repro_gate) and (not $gate) and (not $update_baseline) {
+            return
+        }
     }
 
     if not $skip_proofs {
