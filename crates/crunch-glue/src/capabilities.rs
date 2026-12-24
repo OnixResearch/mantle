@@ -1200,7 +1200,12 @@ fn validate_catalog_store_path(path: &str) -> Result<(), CatalogError> {
             reason: "store_path must not contain '..'".to_string(),
         });
     }
-    StorePathRef::from_absolute_path(path.as_bytes()).map_err(|err| CatalogError::InvalidStorePath {
+    let parsed = if path.starts_with("/mantle/store/") {
+        StorePathRef::from_absolute_path_with_prefix(path.as_bytes(), "/mantle/store")
+    } else {
+        StorePathRef::from_absolute_path(path.as_bytes())
+    };
+    parsed.map_err(|err| CatalogError::InvalidStorePath {
         path: path.to_string(),
         reason: err.to_string(),
     })?;

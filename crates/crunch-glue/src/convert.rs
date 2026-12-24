@@ -667,10 +667,18 @@ fn finalize_and_register(
 }
 
 /// Parse a store path string into a `StorePath` using the configured store prefix.
+/// On hybrid `/nix/store` targets, `/mantle/store/<hash>-<name>` paths are also admitted
+/// alongside `/nix/store/<hash>-<name>` so graduated `/mantle/store` packages participate
+/// directly in OnixOS system closures without falling back to `/nix/store`.
 fn parse_store_path(path: StorePathText<'_>) -> Result<StorePath<String>, Error> {
     assert!(!path.path_text.is_empty(), "store path string must not be empty");
     assert!(path.store_dir.starts_with('/'), "store_dir must be absolute");
-    StorePath::from_absolute_path_with_prefix(path.path_text.as_bytes(), path.store_dir)
+    let effective_prefix = if path.store_dir == "/nix/store" && path.path_text.starts_with("/mantle/store/") {
+        "/mantle/store"
+    } else {
+        path.store_dir
+    };
+    StorePath::from_absolute_path_with_prefix(path.path_text.as_bytes(), effective_prefix)
         .map_err(|_| Error::InvalidStorePath(path.path_text.to_string()))
 }
 

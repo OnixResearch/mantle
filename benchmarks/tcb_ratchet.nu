@@ -321,5 +321,64 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] elf_relocate.rs VerifiedRelocatableElf sealed (no Clone/Copy/Default/Deserialize) + pure-Rust $ORIGIN relocator (zero patchelf/readelf) + storeld_codegen.rs O(store paths) codegen'
 
-    print "[tcb-ratchet] ALL 18 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 19: Pillar 1/2/3 Future-Stack Sealed Witnesses (elf_provenance, composefs_store, closure_minify)
+    print "[tcb-ratchet] Gate 19: Future-Stack Sealed Witnesses (VerifiedProvenanceElf, VerifiedComposefsImage, VerifiedMinifiedClosure)"
+    let gate19_specs = [
+        { file: ($repo_root | path join "src/elf_provenance.rs"), witness: "VerifiedProvenanceElf", req_tokens: ["MANTLEPROV01" "verify_elf_provenance(" "stamp_elf_provenance("] }
+        { file: ($repo_root | path join "src/composefs_store.rs"), witness: "VerifiedComposefsImage", req_tokens: ["compute_fsverity_sha256_merkle_root(" "emit_composefs_manifest(" "verify_composefs_manifest("] }
+        { file: ($repo_root | path join "src/closure_minify.rs"), witness: "VerifiedMinifiedClosure", req_tokens: ["analyze_closure(" "minify_and_origin_seal(" "StoreldLinkPlan"] }
+    ]
+    for spec in $gate19_specs {
+        if not ($spec.file | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 19 module: ($spec.file)" }
+        }
+        let raw_text = (open --raw $spec.file)
+        let prod_text = ($raw_text | split row "#[cfg(test)]" | first)
+        let prod_code = ($prod_text | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+        for banned in ["#[allow(" "#![allow(" "Command::new" "patchelf" "readelf"] {
+            if ($prod_code | str contains $banned) {
+                error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in production code of ($spec.file)" }
+            }
+        }
+        for req in $spec.req_tokens {
+            if not ($prod_code | str contains $req) {
+                error make { msg: $"[tcb-ratchet] FAIL: missing required token `($req)` in ($spec.file)" }
+            }
+        }
+        let f_lines = ($prod_text | lines)
+        mut struct_idx = -1
+        for i in 0..(($f_lines | length) - 1) {
+            if (($f_lines | get $i) | str contains $"pub struct ($spec.witness)") {
+                $struct_idx = $i
+                break
+            }
+        }
+        if $struct_idx < 0 {
+            error make { msg: $"[tcb-ratchet] FAIL: ($spec.file) missing sealed witness `pub struct ($spec.witness)`" }
+        }
+        mut w_attrs = []
+        mut cur = ($struct_idx - 1)
+        while $cur >= 0 {
+            let t = ($f_lines | get $cur | str trim)
+            if ($t | is-empty) {
+                $cur = ($cur - 1)
+                continue
+            }
+            if ($t | str starts-with "#[") {
+                $w_attrs = ($w_attrs | append $t)
+                $cur = ($cur - 1)
+            } else {
+                break
+            }
+        }
+        let attr_str = ($w_attrs | str join "\n")
+        for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+            if ($attr_str | str contains $banned_derive) {
+                error make { msg: $"[tcb-ratchet] FAIL: ($spec.witness) in ($spec.file) must not derive `($banned_derive)`" }
+            }
+        }
+    }
+    print '  [PASS] Gate 19: VerifiedProvenanceElf + VerifiedComposefsImage + VerifiedMinifiedClosure sealed (zero #[allow], zero Clone/Copy/Default/Deserialize, zero patchelf/readelf/Command::new)'
+
+    print "[tcb-ratchet] ALL 19 MONOTONIC TCB RATCHETS PASSED."
 }

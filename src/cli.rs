@@ -3052,6 +3052,74 @@ pub(crate) enum ElfAction {
         #[arg(long = "run-live")]
         run_live: bool,
     },
+    /// Stamp signed `.note.mantle.provenance` + O(1) `MANTLEPROV01` EOF trailer for Linux 7.3 BPF-LSM
+    #[command(name = "stamp-provenance")]
+    StampProvenance {
+        /// Target ELF64 binary to stamp (in place unless `--out` is passed)
+        elf_path: PathBuf,
+        /// Optional output path (writes atomically in place if omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Canonical store path bound into the signature (e.g. `/mantle/store/...`)
+        #[arg(long = "store-path")]
+        store_path: String,
+        /// Hardware attestation root kind (`tpm2`, `apple_m1n1`, `software_ephemeral`)
+        #[arg(long = "hw-kind", default_value = "software_ephemeral", value_parser = ["tpm2", "apple_m1n1", "software_ephemeral"])]
+        hw_kind: String,
+        /// Lowercase 64-hex BLAKE3 hardware attestation digest (defaults to BLAKE3 of store_path if omitted)
+        #[arg(long = "hw-digest")]
+        hw_digest: Option<String>,
+        /// Optional 64-hex Ed25519 seed file (32 raw bytes or 64 hex chars); generates an ephemeral signing key if omitted
+        #[arg(long = "signing-key-file")]
+        signing_key_file: Option<PathBuf>,
+        /// Mark binary as `$ORIGIN`-relocatable in provenance note
+        #[arg(long = "origin-relocatable")]
+        origin_relocatable: bool,
+    },
+    /// Cryptographically verify `.note.mantle.provenance` + `MANTLEPROV01` EOF trailer against trusted Ed25519 pubkey(s)
+    #[command(name = "verify-provenance")]
+    VerifyProvenance {
+        /// Target stamped ELF64 binary to verify
+        elf_path: PathBuf,
+        /// Trusted 64-hex Ed25519 verifying key (repeatable; required)
+        #[arg(long = "trusted-pubkey", required = true)]
+        trusted_pubkeys: Vec<String>,
+    },
+    /// Minify an ELF64 closure by pruning dead `.so` libs, sealing `$ORIGIN` headers, and emitting a `storeld` link plan
+    #[command(name = "minify-closure")]
+    MinifyClosure {
+        /// Source closure root directory
+        source_dir: PathBuf,
+        /// Destination (non-existent or empty) directory for the minified closure
+        dest_dir: PathBuf,
+        /// Entry binary path(s) relative to `source_dir` (repeatable, required)
+        #[arg(long = "entry", required = true)]
+        entries: Vec<PathBuf>,
+        /// Store prefix to eliminate (default `/nix/store`)
+        #[arg(long = "source-prefix", default_value = "/nix/store")]
+        source_prefix: String,
+    },
+    /// Emit deterministic `mantle.composefs-image.v1` manifest + `fs-verity` SHA-256 Merkle roots backed by Aspen CAS
+    #[command(name = "composefs-emit")]
+    ComposefsEmit {
+        /// Source directory to index into Aspen CAS
+        source_dir: PathBuf,
+        /// Aspen CAS directory containing `objects/`
+        #[arg(long = "cas-dir", default_value = "/var/lib/kiln-mantle/cas")]
+        cas_dir: PathBuf,
+        /// Output path for `composefs-manifest.json`
+        #[arg(long = "out")]
+        out_manifest: PathBuf,
+    },
+    /// Verify a `mantle.composefs-image.v1` manifest + every CAS object BLAKE3 and `fs-verity` SHA-256 Merkle root
+    #[command(name = "composefs-verify")]
+    ComposefsVerify {
+        /// Path to `composefs-manifest.json`
+        manifest: PathBuf,
+        /// Aspen CAS directory containing `objects/`
+        #[arg(long = "cas-dir", default_value = "/var/lib/kiln-mantle/cas")]
+        cas_dir: PathBuf,
+    },
     /// Stamp `.note.mantle.provenance` into an ELF64 binary in O(1) constant memory
     Stamp {
         elf_path: PathBuf,
@@ -8652,6 +8720,258 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
                         live.speedup_ratio,
                     );
                 }
+            }
+            return Ok(());
+        }
+        ElfAction::StampProvenance {
+            elf_path,
+            out,
+            store_path,
+            hw_kind,
+            hw_digest,
+            signing_key_file,
+            origin_relocatable,
+        } => {
+            use crate::elf_provenance::{HwAttestationKind, StampProvenanceRequest, stamp_elf_provenance};
+            use ed25519_dalek::SigningKey;
+            let raw_bytes = std::fs::read(elf_path)
+                .map_err(|err| RunError::Internal(format!("failed to read {}: {err}", elf_path.display())))?;
+            let hw_attestation_kind = match hw_kind.as_str() {
+                "tpm2" => HwAttestationKind::Tpm2,
+                "apple_m1n1" => HwAttestationKind::AppleM1n1,
+                _ => HwAttestationKind::SoftwareEphemeral,
+            };
+            let hw_attestation_digest = hw_digest
+                .clone()
+                .unwrap_or_else(|| blake3::hash(store_path.as_bytes()).to_hex().to_string());
+            let signing_key = if let Some(key_path) = signing_key_file {
+                let raw = std::fs::read(key_path).map_err(|err| {
+                    RunError::Internal(format!("failed to read signing key {}: {err}", key_path.display()))
+                })?;
+                if raw.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    SigningKey::from_bytes(&arr)
+                } else {
+                    let trimmed = std::str::from_utf8(&raw)
+                        .map_err(|err| RunError::Internal(format!("signing key utf8 error: {err}")))?
+                        .trim();
+                    if trimmed.len() != 64 {
+                        return Err(RunError::Internal(
+                            "signing key file must be 32 raw bytes or 64 hex chars".to_string(),
+                        ));
+                    }
+                    let mut arr = [0u8; 32];
+                    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+                        let s = std::str::from_utf8(chunk)
+                            .map_err(|err| RunError::Internal(format!("signing key hex utf8: {err}")))?;
+                        arr[idx] = u8::from_str_radix(s, 16)
+                            .map_err(|err| RunError::Internal(format!("signing key hex decode: {err}")))?;
+                    }
+                    SigningKey::from_bytes(&arr)
+                }
+            } else {
+                let seed = *blake3::hash(format!("mantle-ephemeral-provenance-key:{store_path}").as_bytes()).as_bytes();
+                SigningKey::from_bytes(&seed)
+            };
+            let req = StampProvenanceRequest {
+                signing_key: &signing_key,
+                hw_attestation_kind,
+                hw_attestation_digest: &hw_attestation_digest,
+                store_path,
+                origin_relocatable: *origin_relocatable,
+            };
+            let (stamped_bytes, verified) = stamp_elf_provenance(&raw_bytes, &req)
+                .map_err(|err| RunError::Internal(format!("stamp-provenance failed: {err}")))?;
+            let target_out = out.as_deref().unwrap_or(elf_path.as_path());
+            let tmp_out = target_out.with_extension("mantle-prov.tmp");
+            std::fs::write(&tmp_out, &stamped_bytes)
+                .map_err(|err| RunError::Internal(format!("failed to write {}: {err}", tmp_out.display())))?;
+            if let Ok(meta) = std::fs::metadata(elf_path) {
+                let _ = std::fs::set_permissions(&tmp_out, meta.permissions());
+            }
+            std::fs::rename(&tmp_out, target_out)
+                .map_err(|err| RunError::Internal(format!("failed to rename {}: {err}", target_out.display())))?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "schema": verified.note().schema,
+                    "path": target_out.display().to_string(),
+                    "arch": verified.arch().as_str(),
+                    "code_size_bytes": verified.code_size_bytes(),
+                    "stamped_size_bytes": verified.stamped_size_bytes(),
+                    "blake3_code_digest": verified.note().blake3_code_digest,
+                    "signer_pubkey_hex": verified.note().signer_pubkey_hex,
+                    "hw_attestation_kind": verified.note().hw_attestation_kind.as_str(),
+                    "hw_attestation_digest": verified.note().hw_attestation_digest,
+                    "store_path": verified.note().store_path,
+                    "origin_relocatable": verified.note().origin_relocatable,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "stamped={} arch={} blake3={} signer={} hw={}",
+                    target_out.display(),
+                    verified.arch().as_str(),
+                    verified.note().blake3_code_digest,
+                    verified.note().signer_pubkey_hex,
+                    verified.note().hw_attestation_kind.as_str(),
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::VerifyProvenance {
+            elf_path,
+            trusted_pubkeys,
+        } => {
+            use crate::elf_provenance::verify_elf_provenance;
+            use ed25519_dalek::VerifyingKey;
+            let raw_bytes = std::fs::read(elf_path)
+                .map_err(|err| RunError::Internal(format!("failed to read {}: {err}", elf_path.display())))?;
+            let mut keys = Vec::with_capacity(trusted_pubkeys.len());
+            for hex_key in trusted_pubkeys {
+                let trimmed = hex_key.trim();
+                if trimmed.len() != 64 {
+                    return Err(RunError::Internal(format!(
+                        "trusted pubkey must be 64 lowercase hex chars, got len={}",
+                        trimmed.len()
+                    )));
+                }
+                let mut arr = [0u8; 32];
+                for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+                    let s = std::str::from_utf8(chunk)
+                        .map_err(|err| RunError::Internal(format!("pubkey utf8: {err}")))?;
+                    arr[idx] = u8::from_str_radix(s, 16)
+                        .map_err(|err| RunError::Internal(format!("pubkey hex decode: {err}")))?;
+                }
+                let vk = VerifyingKey::from_bytes(&arr)
+                    .map_err(|err| RunError::Internal(format!("invalid Ed25519 verifying key: {err}")))?;
+                keys.push(vk);
+            }
+            let verified = verify_elf_provenance(&raw_bytes, &keys)
+                .map_err(|err| RunError::Internal(format!("verify-provenance failed: {err}")))?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "verified": true,
+                    "schema": verified.note().schema,
+                    "arch": verified.arch().as_str(),
+                    "blake3_code_digest": verified.note().blake3_code_digest,
+                    "signer_pubkey_hex": verified.note().signer_pubkey_hex,
+                    "hw_attestation_kind": verified.note().hw_attestation_kind.as_str(),
+                    "hw_attestation_digest": verified.note().hw_attestation_digest,
+                    "store_path": verified.note().store_path,
+                    "origin_relocatable": verified.note().origin_relocatable,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "verified=true arch={} blake3={} signer={} hw={}",
+                    verified.arch().as_str(),
+                    verified.note().blake3_code_digest,
+                    verified.note().signer_pubkey_hex,
+                    verified.note().hw_attestation_kind.as_str(),
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::MinifyClosure {
+            source_dir,
+            dest_dir,
+            entries,
+            source_prefix,
+        } => {
+            let witness =
+                crate::closure_minify::minify_and_origin_seal(source_dir, dest_dir, entries, source_prefix)?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "schema": "mantle.minified-closure-receipt.v1",
+                    "dest_dir": witness.dest_closure_dir().display().to_string(),
+                    "source_prefix_eliminated": witness.source_prefix(),
+                    "relocated_elfs": witness.relocated_elfs().len(),
+                    "hardlinked_files": witness.hardlinked_files(),
+                    "rewritten_files": witness.rewritten_files(),
+                    "pruned_dead_libraries": witness.pruned_dead_libraries().len(),
+                    "pruned_dead_files": witness.pruned_dead_files(),
+                    "source_bytes": witness.source_bytes(),
+                    "minified_bytes": witness.minified_bytes(),
+                    "bytes_saved": witness.bytes_saved(),
+                    "closure_blake3": witness.closure_blake3_hex(),
+                    "storeld_link_plan": witness.storeld_link_plan(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "dest={} relocated_elfs={} pruned_libs={} bytes_saved={} blake3={}",
+                    witness.dest_closure_dir().display(),
+                    witness.relocated_elfs().len(),
+                    witness.pruned_dead_libraries().len(),
+                    witness.bytes_saved(),
+                    witness.closure_blake3_hex(),
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::ComposefsEmit {
+            source_dir,
+            cas_dir,
+            out_manifest,
+        } => {
+            let witness = crate::composefs_store::emit_composefs_manifest(source_dir, cas_dir, out_manifest)?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "schema": witness.manifest().schema,
+                    "manifest_path": witness.manifest_path().display().to_string(),
+                    "manifest_blake3": witness.manifest_blake3(),
+                    "erofs_image_blake3": witness.erofs_image_blake3(),
+                    "verified_file_count": witness.verified_file_count(),
+                    "fsverity_enabled": witness.manifest().fsverity_enabled,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "manifest={} files={} manifest_blake3={} erofs_blake3={} fsverity={}",
+                    witness.manifest_path().display(),
+                    witness.verified_file_count(),
+                    witness.manifest_blake3(),
+                    witness.erofs_image_blake3(),
+                    witness.manifest().fsverity_enabled,
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::ComposefsVerify { manifest, cas_dir } => {
+            let witness = crate::composefs_store::verify_composefs_manifest(manifest, cas_dir)?;
+            if ctx.json {
+                let payload = serde_json::json!({
+                    "verified": true,
+                    "schema": witness.manifest().schema,
+                    "manifest_blake3": witness.manifest_blake3(),
+                    "erofs_image_blake3": witness.erofs_image_blake3(),
+                    "verified_file_count": witness.verified_file_count(),
+                    "fsverity_enabled": witness.manifest().fsverity_enabled,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "verified=true files={} manifest_blake3={} erofs_blake3={}",
+                    witness.verified_file_count(),
+                    witness.manifest_blake3(),
+                    witness.erofs_image_blake3(),
+                );
             }
             return Ok(());
         }
