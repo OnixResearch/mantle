@@ -561,7 +561,7 @@ fn handle_substituter_http(
         return write_http_simple(stream, 200, "OK", "text/x-nix-cache-info", info, method == "HEAD");
     }
     if let Some(hash) = path.strip_prefix('/').and_then(|s| s.strip_suffix(".narinfo"))
-        && crunch_rust_cache_core::rising_tide::validate_nixbase32_hash_32(hash.as_bytes())
+        && crunch_rust_cache_core::sealed_store_hash::NixStoreHash32::parse(hash).is_some()
     {
         let session = state.get_or_open_cas_session(peers_path, host_name, Some("rust-cache")).ok();
         if let Ok(summary) = crate::nix_accel_cmd::pull_through_nix_cache_to_aspen(
@@ -1300,7 +1300,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             }
         }
         // 22. `rust-cache fleet-build --workspace <dir> --out-dir <dir> [--rustc <bin>] [--peers <p>] [--host <h>]
-        //     [--skip-local-cache] [--abi-cutoff] [--pipelined] [--no-sandbox]`
+        //     [--skip-local-cache] [--abi-cutoff] [--pipelined] [--no-sandbox] [--remote-exec]`
         ["rust-cache", "fleet-build", rest @ ..] => {
             let mut workspace: Option<&str> = None;
             let mut out_dir: Option<&str> = None;
@@ -1311,6 +1311,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut abi_cutoff = false;
             let mut pipelined = false;
             let mut no_sandbox = false;
+            let mut remote_exec = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1350,6 +1351,10 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         no_sandbox = true;
                         i += 1;
                     }
+                    "--remote-exec" => {
+                        remote_exec = true;
+                        i += 1;
+                    }
                     _ => return Response::Fallback,
                 }
             }
@@ -1374,6 +1379,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 pipelined,
                 out_dir: &out_path,
                 hermetic_sandbox: !no_sandbox,
+                remote_exec,
             }) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
@@ -1382,12 +1388,15 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 Err(err) => err_text(err.to_string()),
             }
         }
-        // 23. `rust-cache repro-verify --workspace <dir> --out-dir <dir> [--rustc <bin>] [--no-sandbox]`
+        // 23. `rust-cache repro-verify --workspace <dir> --out-dir <dir> [--rustc <bin>] [--no-sandbox] [--peers <p>]
+        //     [--host <h>]`
         ["rust-cache", "repro-verify", rest @ ..] => {
             let mut workspace: Option<&str> = None;
             let mut out_dir: Option<&str> = None;
             let mut rustc_bin = "rustc";
             let mut no_sandbox = false;
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1407,6 +1416,14 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         no_sandbox = true;
                         i += 1;
                     }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
                     _ => return Response::Fallback,
                 }
             }
@@ -1415,9 +1432,94 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             };
             let ws_path = resolve_path(&req.cwd, workspace);
             let out_path = resolve_path(&req.cwd, out_dir);
-            match crate::fleet_exec_cmd::run_repro_verify(&ws_path, rustc_bin, &out_path, !no_sandbox) {
+            let peers_path = peers.map(|p| resolve_path(&req.cwd, p));
+            let session = peers_path
+                .as_deref()
+                .zip(host)
+                .and_then(|(p, h)| state.get_or_open_cas_session(p, h, Some("rust-cache")).ok());
+            match crate::fleet_exec_cmd::run_repro_verify(
+                &ws_path,
+                rustc_bin,
+                &out_path,
+                !no_sandbox,
+                peers_path.as_deref(),
+                host,
+                session.as_deref(),
+            ) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
+                    Err(err) => err_text(err.to_string()),
+                },
+                Err(err) => err_text(err.to_string()),
+            }
+        }
+        // 24. `rust-cache cargo-accel --workspace <dir> [--peers <p>] [--host <h>] [--skip-local-cache] --
+        //     <cargo_args...>`
+        ["rust-cache", "cargo-accel", rest @ ..] => {
+            let mut workspace: Option<&str> = None;
+            let mut peers: Option<&str> = None;
+            let mut host: Option<&str> = None;
+            let mut skip_local_cache = false;
+            let mut i = 0usize;
+            let mut cmd_start: Option<usize> = None;
+            while i < rest.len() {
+                match rest[i] {
+                    "--" => {
+                        cmd_start = Some(i + 1);
+                        break;
+                    }
+                    "--workspace" if i + 1 < rest.len() => {
+                        workspace = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--peers" if i + 1 < rest.len() => {
+                        peers = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < rest.len() => {
+                        host = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--skip-local-cache" => {
+                        skip_local_cache = true;
+                        i += 1;
+                    }
+                    _ => {
+                        cmd_start = Some(i);
+                        break;
+                    }
+                }
+            }
+            let (Some(workspace), Some(start)) = (workspace, cmd_start) else {
+                return Response::Fallback;
+            };
+            let cargo_args: Vec<String> = rest[start..].iter().map(|s| (*s).to_string()).collect();
+            if cargo_args.is_empty() {
+                return Response::Fallback;
+            }
+            let ws_path = resolve_path(&req.cwd, workspace);
+            let peers_path = peers.map(|p| resolve_path(&req.cwd, p));
+            let mantle_bin = req
+                .env
+                .get("MANTLE_BIN")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| PathBuf::from("mantle"));
+            match crate::fleet_exec_cmd::run_cargo_accel(
+                &ws_path,
+                &cargo_args,
+                peers_path.as_deref(),
+                host,
+                skip_local_cache,
+                &mantle_bin,
+            ) {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(line) => Response::Handled {
+                        exit_code: summary.exit_code,
+                        stdout: format!("{line}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    },
                     Err(err) => err_text(err.to_string()),
                 },
                 Err(err) => err_text(err.to_string()),

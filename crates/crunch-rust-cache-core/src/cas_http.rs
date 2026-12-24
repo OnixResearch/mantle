@@ -15,14 +15,20 @@ use core::net::SocketAddr;
 use core::net::SocketAddrV4;
 use core::str::FromStr;
 
+use data_encoding::BASE64;
+use data_encoding::HEXLOWER;
+use ed25519_dalek::Signature;
+use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::BLAKE3_HEX_CHARS;
+use crate::build_singularity::MAX_INLINE_QUIC_PAYLOAD_BYTES;
 use crate::fleet_peers::FleetCasPeerManifest;
 use crate::fleet_peers::is_allowed_private_iroh_ipv4;
 use crate::fleet_peers::is_allowed_tailscale_ipv4;
 use crate::fleet_peers::rank_peers_for_host;
+use crate::sealed_crate_name::SafeCrateName;
 
 /// Default Tailscale-only HTTP CAS listener port.
 pub const DEFAULT_CAS_HTTP_PORT: u16 = 7780;
@@ -41,6 +47,18 @@ pub const PROMETHEUS_METRICS_PATH: &str = "/metrics";
 
 /// Object endpoint path prefix.
 pub const CAS_OBJECTS_PREFIX: &str = "/v1/cas/objects/";
+
+/// 0-RTT inline QUIC remote `rustc` execution endpoint path (`POST /v1/exec/rustc`).
+pub const EXEC_RUSTC_PATH: &str = "/v1/exec/rustc";
+
+/// Canonical domain-separation prefix for Ed25519 remote execution attestations.
+pub const REMOTE_EXEC_ATTESTATION_DOMAIN: &str = "mantle.remote-exec-attestation.v1";
+
+/// Maximum number of inline source files permitted in a single [`RemoteRustcRequest`].
+pub const MAX_REMOTE_RUSTC_SOURCE_FILES: usize = 256;
+
+/// Maximum number of CAS-referenced dependency `.rlib` entries in a [`RemoteRustcRequest`].
+pub const MAX_REMOTE_RUSTC_DEPS: usize = 128;
 
 /// Shared P2P Rust cache canonical prefix.
 pub const SHARED_RUST_V1_PREFIX: &str = "/mantle-rust-shared-v1/";
@@ -249,7 +267,7 @@ impl CasKeyedNamespace {
     #[must_use]
     pub fn validate_key(self, key: &str) -> bool {
         match self {
-            Self::Narinfo => crate::rising_tide::validate_nixbase32_hash_32(key.as_bytes()),
+            Self::Narinfo => crate::sealed_store_hash::NixStoreHash32::parse(key).is_some(),
             Self::EvalCache | Self::RustcCache | Self::AbiMeta | Self::CdcManifest | Self::Rmeta => {
                 crate::rising_tide::validate_hex_digest_64(key.as_bytes())
             }
@@ -289,6 +307,7 @@ pub enum CasRequest {
     PutSharedRust(SharedRustCasRoute),
     GetKeyed { namespace: CasKeyedNamespace, key: String },
     PutKeyed { namespace: CasKeyedNamespace, key: String },
+    ExecRustcAction,
 }
 
 /// Pure CAS HTTP response model.
@@ -543,6 +562,13 @@ pub fn parse_cas_request(method: &str, path: &str) -> Result<CasRequest, CasHttp
     if path == CAS_METRICS_PATH || path == PROMETHEUS_METRICS_PATH {
         return match method {
             "GET" => Ok(CasRequest::Metrics),
+            other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
+        };
+    }
+
+    if path == EXEC_RUSTC_PATH {
+        return match method {
+            "POST" => Ok(CasRequest::ExecRustcAction),
             other => Err(CasHttpError::MethodNotAllowed(other.to_string())),
         };
     }
@@ -1189,6 +1215,261 @@ impl CasPeerLookupPlan {
     }
 }
 
+/// Inline source file payload carried in a [`RemoteRustcRequest`] (Base64-encoded bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRustcFile {
+    pub rel_path: String,
+    pub content_b64: String,
+}
+
+impl RemoteRustcFile {
+    /// Construct a wire source file entry by Base64-encoding raw source bytes.
+    #[must_use]
+    pub fn from_bytes(rel_path: String, bytes: &[u8]) -> Self {
+        Self {
+            rel_path,
+            content_b64: BASE64.encode(bytes),
+        }
+    }
+
+    /// Decode the Base64 source bytes, failing closed on malformed encoding.
+    pub fn decode_content(&self) -> Result<Vec<u8>, CasHttpError> {
+        BASE64
+            .decode(self.content_b64.as_bytes())
+            .map_err(|_| CasHttpError::MalformedRequest(format!("invalid-source-base64:{}", self.rel_path)))
+    }
+}
+
+/// Dependency `.rlib` reference resolved directly from the remote peer's local CAS by BLAKE3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRustcDep {
+    pub extern_name: String,
+    pub rlib_name: String,
+    pub blake3_hex: String,
+}
+
+/// 0-RTT inline QUIC remote `rustc` compilation request (`POST /v1/exec/rustc`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRustcRequest {
+    pub crate_name: String,
+    pub edition: String,
+    pub is_lib: bool,
+    pub metadata_tag: String,
+    pub entry_rel_path: String,
+    pub source_files: Vec<RemoteRustcFile>,
+    pub dep_rlibs: Vec<RemoteRustcDep>,
+}
+
+/// Validated, decoded components of a [`RemoteRustcRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRemoteRustcRequest {
+    pub crate_name: SafeCrateName,
+    pub source_files: Vec<(String, Vec<u8>)>,
+    pub dep_rlibs: Vec<(SafeCrateName, String, CasObjectId)>,
+}
+
+impl RemoteRustcRequest {
+    /// Strictly validate every path, identifier, edition, metadata tag, dependency digest,
+    /// and cumulative inline source payload bound (`<= MAX_INLINE_QUIC_PAYLOAD_BYTES`).
+    pub fn validate_and_decode(&self) -> Result<ValidatedRemoteRustcRequest, CasHttpError> {
+        let crate_name = SafeCrateName::parse(&self.crate_name)
+            .ok_or_else(|| CasHttpError::MalformedRequest(format!("invalid-crate-name:{}", self.crate_name)))?;
+        validate_remote_edition(&self.edition)?;
+        validate_remote_metadata_tag(&self.metadata_tag)?;
+        validate_remote_rel_path(&self.entry_rel_path)?;
+
+        if self.source_files.is_empty() || self.source_files.len() > MAX_REMOTE_RUSTC_SOURCE_FILES {
+            return Err(CasHttpError::MalformedRequest(format!(
+                "invalid-source-file-count:{}",
+                self.source_files.len()
+            )));
+        }
+        if self.dep_rlibs.len() > MAX_REMOTE_RUSTC_DEPS {
+            return Err(CasHttpError::MalformedRequest(format!("invalid-dep-count:{}", self.dep_rlibs.len())));
+        }
+
+        let mut total_source_bytes: usize = 0;
+        let mut decoded_sources = Vec::with_capacity(self.source_files.len());
+        let mut seen_paths = alloc::collections::BTreeSet::new();
+        let mut has_entry = false;
+        for file in &self.source_files {
+            validate_remote_rel_path(&file.rel_path)?;
+            if !seen_paths.insert(file.rel_path.as_str()) {
+                return Err(CasHttpError::MalformedRequest(format!("duplicate-source-path:{}", file.rel_path)));
+            }
+            if file.rel_path == self.entry_rel_path {
+                has_entry = true;
+            }
+            let bytes = file.decode_content()?;
+            total_source_bytes = total_source_bytes.saturating_add(bytes.len());
+            if total_source_bytes > MAX_INLINE_QUIC_PAYLOAD_BYTES {
+                return Err(CasHttpError::PayloadTooLarge {
+                    size: total_source_bytes,
+                    max: MAX_INLINE_QUIC_PAYLOAD_BYTES,
+                });
+            }
+            decoded_sources.push((file.rel_path.clone(), bytes));
+        }
+        if !has_entry {
+            return Err(CasHttpError::MalformedRequest(format!("entry-source-missing:{}", self.entry_rel_path)));
+        }
+
+        let mut validated_deps = Vec::with_capacity(self.dep_rlibs.len());
+        let mut seen_rlib_names = alloc::collections::BTreeSet::new();
+        for dep in &self.dep_rlibs {
+            let extern_name = SafeCrateName::parse(&dep.extern_name).ok_or_else(|| {
+                CasHttpError::MalformedRequest(format!("invalid-dep-extern-name:{}", dep.extern_name))
+            })?;
+            validate_remote_rlib_name(&dep.rlib_name)?;
+            if !seen_rlib_names.insert(dep.rlib_name.as_str()) {
+                return Err(CasHttpError::MalformedRequest(format!("duplicate-dep-rlib:{}", dep.rlib_name)));
+            }
+            let object_id = CasObjectId::parse(&dep.blake3_hex)?;
+            validated_deps.push((extern_name, dep.rlib_name.clone(), object_id));
+        }
+
+        Ok(ValidatedRemoteRustcRequest {
+            crate_name,
+            source_files: decoded_sources,
+            dep_rlibs: validated_deps,
+        })
+    }
+}
+
+/// Signed remote `rustc` compilation response attested by the peer's persistent Ed25519 key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteRustcResponse {
+    pub status: String,
+    pub crate_name: String,
+    pub artifact_blake3: String,
+    pub peer_node_id: String,
+    pub ed25519_sig_hex: String,
+    pub artifact_bytes_hex: String,
+    pub elapsed_ms: f64,
+}
+
+impl RemoteRustcResponse {
+    /// Decode the lowercase hex-encoded compiled artifact bytes.
+    pub fn decode_artifact_bytes(&self) -> Result<Vec<u8>, CasHttpError> {
+        let max_hex_len = MAX_CAS_OBJECT_BYTES.saturating_mul(2);
+        if self.artifact_bytes_hex.len() > max_hex_len {
+            return Err(CasHttpError::PayloadTooLarge {
+                size: self.artifact_bytes_hex.len() / 2,
+                max: MAX_CAS_OBJECT_BYTES,
+            });
+        }
+        HEXLOWER
+            .decode(self.artifact_bytes_hex.as_bytes())
+            .map_err(|_| CasHttpError::MalformedRequest("invalid-artifact-bytes-hex".to_string()))
+    }
+}
+
+/// Canonical domain-separated message signed by a remote execution peer's persistent Ed25519 key.
+#[must_use]
+pub fn remote_exec_attestation_message(crate_name: &str, artifact_blake3: &str, peer_node_id: &str) -> String {
+    format!("{REMOTE_EXEC_ATTESTATION_DOMAIN}|{crate_name}|{artifact_blake3}|{peer_node_id}")
+}
+
+/// Strictly validate a relative source path for remote execution: rejects empty paths,
+/// leading/trailing `/`, backslashes, NUL bytes, `.` / `..` segments, and oversized paths.
+pub fn validate_remote_rel_path(rel_path: &str) -> Result<(), CasHttpError> {
+    if rel_path.is_empty()
+        || rel_path.len() > 512
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || rel_path.contains("..")
+        || rel_path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(CasHttpError::MalformedRequest(format!("invalid-remote-rel-path:{rel_path}")));
+    }
+    Ok(())
+}
+
+/// Validate that a Rust edition string is one of the known canonical editions.
+pub fn validate_remote_edition(edition: &str) -> Result<(), CasHttpError> {
+    match edition {
+        "2015" | "2018" | "2021" | "2024" => Ok(()),
+        other => Err(CasHttpError::MalformedRequest(format!("invalid-remote-edition:{other}"))),
+    }
+}
+
+/// Validate a deterministic `-C metadata=<tag>` value against flag-injection characters.
+pub fn validate_remote_metadata_tag(tag: &str) -> Result<(), CasHttpError> {
+    if tag.is_empty() || tag.len() > 64 || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(CasHttpError::MalformedRequest(format!("invalid-remote-metadata-tag:{tag}")));
+    }
+    Ok(())
+}
+
+/// Validate a dependency `.rlib` file name (flat basename only, no path separators or traversal).
+pub fn validate_remote_rlib_name(name: &str) -> Result<(), CasHttpError> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name.ends_with(".rlib")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(CasHttpError::MalformedRequest(format!("invalid-remote-rlib-name:{name}")));
+    }
+    Ok(())
+}
+
+/// Cryptographically verify a [`RemoteRustcResponse`] against a pinned 32-byte Ed25519 peer
+/// public key (`expected_endpoint_id`):
+/// 1. Verifies `resp.status == "ok"`, valid `crate_name`, and `resp.peer_node_id` matches the
+///    pinned endpoint ID.
+/// 2. Decodes `resp.artifact_bytes_hex` and verifies `blake3::hash(&bytes) ==
+///    resp.artifact_blake3`.
+/// 3. Strictly verifies the Ed25519 signature (`resp.ed25519_sig_hex`) over
+///    [`remote_exec_attestation_message`] using `VerifyingKey::verify_strict`.
+///
+/// Fails closed on any single-bit digest, peer ID, or Ed25519 signature mismatch.
+pub fn verify_remote_rustc_attestation(
+    expected_endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES],
+    resp: &RemoteRustcResponse,
+) -> Result<Vec<u8>, CasHttpError> {
+    if resp.status != "ok" {
+        return Err(CasHttpError::MalformedRequest(format!("remote-exec-status:{}", resp.status)));
+    }
+    if SafeCrateName::parse(&resp.crate_name).is_none() {
+        return Err(CasHttpError::MalformedRequest(format!("invalid-remote-response-crate:{}", resp.crate_name)));
+    }
+    let expected_peer_hex = encode_hex_lower(expected_endpoint_id);
+    if resp.peer_node_id != expected_peer_hex {
+        return Err(CasHttpError::TransportPolicyRejected(format!(
+            "remote-exec-peer-id-mismatch:expected={expected_peer_hex}:actual={}",
+            resp.peer_node_id
+        )));
+    }
+
+    let artifact_bytes = resp.decode_artifact_bytes()?;
+    validate_payload_size(artifact_bytes.len())?;
+    let expected_id = CasObjectId::parse(&resp.artifact_blake3)?;
+    verify_object_digest(&expected_id, &artifact_bytes)?;
+
+    let sig_raw = HEXLOWER
+        .decode(resp.ed25519_sig_hex.as_bytes())
+        .map_err(|_| CasHttpError::TransportPolicyRejected("remote-exec-invalid-signature-hex".to_string()))?;
+    let sig_bytes: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| CasHttpError::TransportPolicyRejected("remote-exec-invalid-signature-length".to_string()))?;
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    let verifying_key = VerifyingKey::from_bytes(expected_endpoint_id)
+        .map_err(|_| CasHttpError::InvalidIrohEndpoint(expected_peer_hex.clone()))?;
+    let message = remote_exec_attestation_message(&resp.crate_name, &resp.artifact_blake3, &resp.peer_node_id);
+    verifying_key
+        .verify_strict(message.as_bytes(), &signature)
+        .map_err(|_| CasHttpError::TransportPolicyRejected("remote-exec-ed25519-signature-invalid".to_string()))?;
+
+    Ok(artifact_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,13 +1582,10 @@ mod tests {
     fn negative_payload_too_large_rejected() {
         validate_payload_size(MAX_CAS_OBJECT_BYTES).expect("exact limit must pass");
         let err = validate_payload_size(MAX_CAS_OBJECT_BYTES + 1).expect_err("over limit must fail");
-        assert_eq!(
-            err,
-            CasHttpError::PayloadTooLarge {
-                size: MAX_CAS_OBJECT_BYTES + 1,
-                max: MAX_CAS_OBJECT_BYTES,
-            }
-        );
+        assert_eq!(err, CasHttpError::PayloadTooLarge {
+            size: MAX_CAS_OBJECT_BYTES + 1,
+            max: MAX_CAS_OBJECT_BYTES,
+        });
         assert_eq!(err.status_code(), 413);
     }
 
@@ -1493,18 +1771,12 @@ mantle_cas_peer_hit_rate_permille 750\n";
             expected: "a".repeat(64),
             actual: "b".repeat(64),
         };
-        assert_eq!(
-            decide_peer_failover(&mismatch, true),
-            CasFailoverDecision::FailoverToNextPeer {
-                record_blake3_rejection: true,
-            }
-        );
-        assert_eq!(
-            decide_peer_failover(&mismatch, false),
-            CasFailoverDecision::ExhaustedMiss {
-                record_blake3_rejection: true,
-            }
-        );
+        assert_eq!(decide_peer_failover(&mismatch, true), CasFailoverDecision::FailoverToNextPeer {
+            record_blake3_rejection: true,
+        });
+        assert_eq!(decide_peer_failover(&mismatch, false), CasFailoverDecision::ExhaustedMiss {
+            record_blake3_rejection: true,
+        });
         assert_eq!(
             decide_peer_failover(&CasPeerAttemptOutcome::Hit { bytes_len: 128 }, true),
             CasFailoverDecision::AcceptHit

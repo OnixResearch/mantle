@@ -369,6 +369,67 @@ def main [
         assert-true "Proof 3f DNS rebinding Host rejected with 403 Forbidden" ($rebind_first_line | str contains "403") $"unexpected response line='($rebind_first_line)' body='($rebind_res.stdout)'"
         print $"[Proof 3] PASS: 3a-3f Landlock + H1/H2/M4 security hardening verified \(3f Host: evil.example.com -> '($rebind_first_line | str trim)'\)"
 
+        # ------------------------------------------------------------------
+        # Proof 5 — Real 2-Crate Cargo Workspace `cargo-accel` + Clean Rebuild Parity
+        # ------------------------------------------------------------------
+        print "[Proof 5] Real 2-Crate Cargo Workspace cargo-accel (build.rs + path dep + clean rebuild parity)..."
+        let ws_p5 = ($gate_root | path join "ws-p5")
+        mkdir ($ws_p5 | path join "mylib/src")
+        mkdir ($ws_p5 | path join "myapp/src")
+        "[workspace]\nresolver = \"2\"\nmembers = [\"mylib\", \"myapp\"]\n" | save -f ($ws_p5 | path join "Cargo.toml")
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" | save -f ($ws_p5 | path join "mylib/Cargo.toml")
+        "fn main() {\n    println!(\"cargo:rustc-env=MYLIB_MAGIC=42\");\n}\n" | save -f ($ws_p5 | path join "mylib/build.rs")
+        "pub fn answer(x: u64) -> u64 {\n    let m: u64 = env!(\"MYLIB_MAGIC\").parse().unwrap_or(0);\n    x * m + 7\n}\n" | save -f ($ws_p5 | path join "mylib/src/lib.rs")
+        "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmylib = { path = \"../mylib\" }\n" | save -f ($ws_p5 | path join "myapp/Cargo.toml")
+        "fn main() {\n    println!(\"cargo-accel={}\", mylib::answer(10));\n}\n" | save -f ($ws_p5 | path join "myapp/src/main.rs")
+
+        let p5_target = ($ws_p5 | path join "target")
+        let p5_env = ($daemon_env | merge { CARGO_TARGET_DIR: $p5_target, CARGO_INCREMENTAL: "0" })
+        let ca1 = (run-cmd-json "Proof 5a cargo-accel build 1" $p5_env $mantle_abs ["rust-cache" "cargo-accel" "--workspace" $ws_p5 "--peers" "/etc/kiln/mantle-cas-peers.json" "--host" "britton-desktop" "--" "build" "--release" "--offline" "--target-dir" $p5_target])
+        assert-eq "Proof 5a exit_code" $ca1.exit_code 0
+        assert-eq "Proof 5a workspace_packages" $ca1.workspace_packages 2
+        let bin_p5 = ($p5_target | path join "release/myapp")
+        assert-true "Proof 5a binary emitted" ($bin_p5 | path exists) $"missing ($bin_p5)"
+        let out_p5_1 = (^$bin_p5 | str trim)
+        let sha_p5_1 = (open --raw $bin_p5 | hash sha256)
+        assert-eq "Proof 5a runtime output" $out_p5_1 "cargo-accel=427"
+
+        rm -rf $p5_target
+        assert-true "Proof 5 target cleaned" (not ($p5_target | path exists)) "target dir not removed"
+
+        let ca2 = (run-cmd-json "Proof 5b cargo-accel build 2" $p5_env $mantle_abs ["rust-cache" "cargo-accel" "--workspace" $ws_p5 "--peers" "/etc/kiln/mantle-cas-peers.json" "--host" "britton-desktop" "--" "build" "--release" "--offline" "--target-dir" $p5_target])
+        assert-eq "Proof 5b exit_code" $ca2.exit_code 0
+        assert-eq "Proof 5b workspace_packages" $ca2.workspace_packages 2
+        assert-true "Proof 5b binary emitted" ($bin_p5 | path exists) $"missing ($bin_p5)"
+        let out_p5_2 = (^$bin_p5 | str trim)
+        let sha_p5_2 = (open --raw $bin_p5 | hash sha256)
+        assert-eq "Proof 5b runtime parity" $out_p5_2 $out_p5_1
+        assert-eq "Proof 5b binary SHA256 parity" $sha_p5_2 $sha_p5_1
+        print $"[Proof 5] PASS: cargo-accel 2-crate workspace \(build.rs + path dep\) run1=($ca1.elapsed_ms)ms run2=($ca2.elapsed_ms)ms binary_sha256_parity=true output='($out_p5_2)'"
+
+        # ------------------------------------------------------------------
+        # Proof 6 — Sealed Witness Forgery Compile-Fail Doctests (`SafeCrateName` + `NixStoreHash32`)
+        # ------------------------------------------------------------------
+        print "[Proof 6] Sealed Witness Compile-Fail Forgery Doctests (crunch-rust-cache-core)..."
+        let doc_target = ($gate_root | path join "doc-test-target")
+        let doc_res = (do {
+            with-env {
+                CARGO_TARGET_DIR: $doc_target
+                CARGO_INCREMENTAL: "0"
+                TMPDIR: "/tmp"
+                RUSTC_WRAPPER: ""
+            } {
+                ^cargo test --doc -p crunch-rust-cache-core --offline
+            }
+        } | complete)
+        assert-eq "Proof 6 doctest exit_code" $doc_res.exit_code 0
+        let cf_passed = ($doc_res.stdout | lines | where {|l| ($l | str contains "- compile fail ... ok") } | length)
+        assert-eq "Proof 6 compile_fail forgery doctests passed" $cf_passed 6
+        assert-true "Proof 6 SafeCrateName doctests present" ($doc_res.stdout | str contains "sealed_crate_name.rs") "missing sealed_crate_name doctests"
+        assert-true "Proof 6 NixStoreHash32 doctests present" ($doc_res.stdout | str contains "sealed_store_hash.rs") "missing sealed_store_hash doctests"
+        assert-true "Proof 6 zero failed doctests" (not ($doc_res.stdout | str contains "FAILED")) $"unexpected failure in ($doc_res.stdout)"
+        print $"[Proof 6] PASS: ($cf_passed)/6 compile_fail forgery doctests verified \(SafeCrateName + NixStoreHash32\)"
+
         { ok: true, err: "" }
     } catch {|err|
         { ok: false, err: $err.msg }
@@ -387,5 +448,5 @@ def main [
     if not $gate_res.ok {
         error make { msg: $"Adversarial repro-gate FAILED: ($gate_res.err)" }
     }
-    print "[repro-gate] ALL 4 ADVERSARIAL PROOFS PASSED (0 failures)."
+    print "[repro-gate] ALL 6 ADVERSARIAL PROOFS PASSED (0 failures)."
 }

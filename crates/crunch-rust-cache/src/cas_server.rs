@@ -1840,6 +1840,10 @@ fn handle_connection_with_timeout(
                 Err(error) => write_internal_error(&mut stream, &error.to_string()),
             }
         }
+        CasRequest::ExecRustcAction => write_error_response(
+            &mut stream,
+            &CasHttpError::TransportPolicyRejected("exec-rustc-requires-iroh-quic".to_string()),
+        ),
     }
 }
 

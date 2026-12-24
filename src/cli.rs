@@ -627,6 +627,11 @@ pub(crate) enum RustCacheAction {
         /// Disable Linux Landlock + CLONE_NEWNET kernel sandbox (enabled by default)
         #[arg(long = "no-sandbox")]
         no_sandbox: bool,
+
+        /// Dispatch eligible inline-QUIC library crates to a remote Aspen peer (`POST
+        /// /v1/exec/rustc`)
+        #[arg(long = "remote-exec")]
+        remote_exec: bool,
     },
 
     /// Adversarial double-build reproducibility verifier (builds workspace twice from distinct
@@ -647,6 +652,38 @@ pub(crate) enum RustCacheAction {
         /// Disable Linux Landlock + CLONE_NEWNET kernel sandbox (enabled by default)
         #[arg(long = "no-sandbox")]
         no_sandbox: bool,
+
+        /// Optional path to `kiln.mantle-cas-peers.v1` fleet peer manifest JSON for 2-host
+        /// cross-builder Ed25519 quorum verification
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Optional local host name (used with `--peers`)
+        #[arg(long)]
+        host: Option<String>,
+    },
+
+    /// Drop-in Cargo accelerator using pure-Rust `RUSTC_WRAPPER` pooled-QUIC fleet caching.
+    CargoAccel {
+        /// Path to the Cargo workspace directory containing `Cargo.toml`
+        #[arg(long)]
+        workspace: PathBuf,
+
+        /// Optional path to `kiln.mantle-cas-peers.v1` fleet peer manifest JSON
+        #[arg(long)]
+        peers: Option<PathBuf>,
+
+        /// Optional local host name (used with `--peers`)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Bypass local disk cache (force Aspen LAN QUIC or local `rustc`)
+        #[arg(long = "skip-local-cache")]
+        skip_local_cache: bool,
+
+        /// Arguments passed to `cargo` (e.g. `-- build --release --offline`)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cargo_args: Vec<String>,
     },
 }
 
@@ -5547,7 +5584,48 @@ pub(crate) fn unix_time_now_s() -> Result<u64, RunError> {
     host_environment::unix_time_now_s()
 }
 
+fn try_rustc_wrapper_fast_path() -> Option<ExitCode> {
+    if std::env::var_os("MANTLE_RUSTC_WRAP_ACTIVE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.len() < 2 {
+        return None;
+    }
+    let rustc_bin = &raw_args[1];
+    let rustc_args = &raw_args[2..];
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let peers = std::env::var_os("MANTLE_RUSTC_WRAP_PEERS").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let host = std::env::var("MANTLE_RUSTC_WRAP_HOST").ok().filter(|v| !v.is_empty());
+    let skip_local_cache = std::env::var_os("MANTLE_RUSTC_WRAP_SKIP_LOCAL")
+        .as_deref()
+        .is_some_and(|v| v == std::ffi::OsStr::new("1") || v == std::ffi::OsStr::new("true"));
+    match crate::nix_accel_cmd::run_rustc_fleet_wrap(
+        &cwd,
+        rustc_bin,
+        rustc_args,
+        peers.as_deref(),
+        host.as_deref(),
+        None,
+        skip_local_cache,
+    ) {
+        Ok(res) => {
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(&res.stdout);
+            let _ = std::io::stderr().write_all(&res.stderr);
+            Some(ExitCode::from(u8::try_from(res.exit_code).unwrap_or(1)))
+        }
+        Err(err) => {
+            eprintln!("mantle rustc wrapper error: {err}");
+            Some(ExitCode::from(1))
+        }
+    }
+}
+
 pub fn main() -> ExitCode {
+    if let Some(code) = try_rustc_wrapper_fast_path() {
+        return code;
+    }
     if let Some(code) = try_fast_direnv_export_main() {
         return code;
     }
@@ -9403,6 +9481,7 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             abi_cutoff,
             pipelined,
             no_sandbox,
+            remote_exec,
         } => {
             let summary = crate::fleet_exec_cmd::run_fleet_workspace_build(crate::fleet_exec_cmd::FleetBuildOptions {
                 workspace_dir: workspace,
@@ -9415,6 +9494,7 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
                 pipelined: *pipelined,
                 out_dir,
                 hermetic_sandbox: !*no_sandbox,
+                remote_exec: *remote_exec,
             })?;
             let line = serde_json::to_string(&summary)
                 .map_err(|err| RunError::Internal(format!("serializing fleet-build summary: {err}")))?;
@@ -9426,17 +9506,43 @@ fn run_rust_cache_command(ctx: &RunContext, action: &RustCacheAction) -> Result<
             out_dir,
             rustc,
             no_sandbox,
+            peers,
+            host,
         } => {
             let summary = crate::fleet_exec_cmd::run_repro_verify(
                 workspace,
                 rustc.as_deref().unwrap_or("rustc"),
                 out_dir,
                 !*no_sandbox,
+                peers.as_deref(),
+                host.as_deref(),
+                None,
             )?;
             let line = serde_json::to_string(&summary)
                 .map_err(|err| RunError::Internal(format!("serializing repro-verify summary: {err}")))?;
             println!("{line}");
             Ok(())
+        }
+        RustCacheAction::CargoAccel {
+            workspace,
+            peers,
+            host,
+            skip_local_cache,
+            cargo_args,
+        } => {
+            let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
+            let summary = crate::fleet_exec_cmd::run_cargo_accel(
+                workspace,
+                cargo_args,
+                peers.as_deref(),
+                host.as_deref(),
+                *skip_local_cache,
+                &mantle_bin,
+            )?;
+            let line = serde_json::to_string(&summary)
+                .map_err(|err| RunError::Internal(format!("serializing cargo-accel summary: {err}")))?;
+            println!("{line}");
+            exit_if_nonzero(summary.exit_code)
         }
         RustCacheAction::BuildScriptPe { action } => match action {
             BuildScriptPeAction::Capture {

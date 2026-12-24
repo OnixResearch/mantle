@@ -26,6 +26,8 @@ use crunch_rust_cache::cas_http::CasPeerLookupPlan;
 use crunch_rust_cache::cas_http::CasTransportMode;
 use crunch_rust_cache::cas_http::IROH_CAS_ALPN;
 use crunch_rust_cache::cas_http::MAX_CAS_OBJECT_BYTES;
+use crunch_rust_cache::cas_http::RemoteRustcRequest;
+use crunch_rust_cache::cas_http::RemoteRustcResponse;
 use crunch_rust_cache::cas_http::parse_direct_iroh_peer_uri;
 use crunch_rust_cache::cas_http::parse_peer_http_endpoint;
 use crunch_rust_cache::cas_http::select_peer_endpoints_for_mode;
@@ -33,11 +35,13 @@ use crunch_rust_cache::cas_http::transport_mode_for_manifest;
 use crunch_rust_cache::cas_http::validate_cas_bind_addr;
 use crunch_rust_cache::cas_http::validate_iroh_cas_bind_addr;
 use crunch_rust_cache::cas_http::validate_payload_size;
+use crunch_rust_cache::cas_http::verify_remote_rustc_attestation;
 use crunch_rust_cache::cas_iroh::CasIrohClient;
 use crunch_rust_cache::cas_iroh::CasIrohServer;
 use crunch_rust_cache::cas_iroh::CasIrohServerHandle;
 use crunch_rust_cache::cas_iroh::IrohCasTransport;
 use crunch_rust_cache::cas_iroh::build_iroh_client_for_manifest;
+use crunch_rust_cache::cas_iroh::format_endpoint_id_hex;
 use crunch_rust_cache::cas_iroh::load_or_generate_iroh_signing_key;
 use crunch_rust_cache::cas_server::CasHttpClient;
 use crunch_rust_cache::cas_server::CasHttpServer;
@@ -682,6 +686,72 @@ impl RankedCasSession {
             }
         }
         None
+    }
+
+    /// Execute a 0-RTT inline QUIC remote `rustc` compilation (`POST /v1/exec/rustc`) against
+    /// healthy ranked Iroh peers, cryptographically verifying BOTH the artifact BLAKE3 digest
+    /// AND the peer's persistent Ed25519 attestation signature against its pinned public key.
+    ///
+    /// Fails closed immediately on any digest or Ed25519 signature mismatch.
+    pub(crate) fn exec_rustc_action(
+        &self,
+        req: &RemoteRustcRequest,
+    ) -> Result<(String, RemoteRustcResponse, Vec<u8>), RunError> {
+        let _validated = req
+            .validate_and_decode()
+            .map_err(|error| RunError::Build(format!("remote-exec invalid request: {error}")))?;
+        let mut last_error: Option<RunError> = None;
+        let mut any_transport_error = false;
+        for (peer_host, endpoint) in &self.candidates {
+            let CasPeerEndpoint::Iroh { endpoint_id, .. } = endpoint else {
+                continue;
+            };
+            let Some(client) = self.iroh_client.as_ref() else {
+                last_error =
+                    Some(RunError::Build(format!("remote-exec: no direct Iroh address resolved for peer {peer_host}")));
+                any_transport_error = true;
+                continue;
+            };
+            let peer_node_id = format_endpoint_id_hex(endpoint_id);
+            match client.exec_rustc_action(&peer_node_id, None, req) {
+                Ok(resp) => {
+                    if resp.crate_name != req.crate_name {
+                        return Err(RunError::Build(format!(
+                            "remote-exec attestation crate mismatch from {peer_host}: expected {}, got {}",
+                            req.crate_name, resp.crate_name
+                        )));
+                    }
+                    let artifact_bytes = verify_remote_rustc_attestation(endpoint_id, &resp).map_err(|error| {
+                        RunError::Build(format!(
+                            "remote-exec cryptographic verification failed for peer {peer_host}: {error}"
+                        ))
+                    })?;
+                    let actual_blake3 = blake3::hash(&artifact_bytes).to_hex().to_string();
+                    if actual_blake3 != resp.artifact_blake3 {
+                        return Err(RunError::Build(format!(
+                            "remote-exec BLAKE3 mismatch from {peer_host}: expected {}, actual {actual_blake3}",
+                            resp.artifact_blake3
+                        )));
+                    }
+                    return Ok((peer_host.clone(), resp, artifact_bytes));
+                }
+                Err(err) => {
+                    if err.starts_with("remote-exec-integrity-failed:") {
+                        return Err(RunError::Build(format!(
+                            "remote-exec cryptographic verification failed for peer {peer_host}: {err}"
+                        )));
+                    }
+                    any_transport_error = true;
+                    last_error = Some(RunError::Build(format!("remote-exec on peer {peer_host} failed: {err}")));
+                }
+            }
+        }
+        if self.used_cached_health && (any_transport_error || self.candidates.is_empty()) {
+            let refreshed = self.reopen_fresh()?;
+            return refreshed.exec_rustc_action(req);
+        }
+        Err(last_error
+            .unwrap_or_else(|| RunError::Build("remote-exec: no eligible Iroh QUIC peer in manifest".to_string())))
     }
 }
 

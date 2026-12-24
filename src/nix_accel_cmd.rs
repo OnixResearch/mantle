@@ -30,12 +30,10 @@ use crunch_rust_cache_core::nix_accel::PullThroughFacts;
 use crunch_rust_cache_core::nix_accel::decide_devshell_autolock;
 use crunch_rust_cache_core::nix_accel::decide_eval_cache_action;
 use crunch_rust_cache_core::nix_accel::decide_pull_through_action;
+use crunch_rust_cache_core::sealed_store_hash::NixStoreHash32;
 use nix_compat::narinfo::NarInfo;
-use nix_compat::narinfo::VerifyingKey;
 use serde::Deserialize;
 use serde::Serialize;
-use sha2::Digest as _;
-use sha2::Sha256;
 
 use crate::errors::RunError;
 use crate::flake_devshell_bridge::FlakeDevShellLock;
@@ -487,54 +485,109 @@ pub(crate) struct PullThroughSummary {
     pub(crate) elapsed_ms: f64,
 }
 
-fn extract_nix_store_hash(raw: &str) -> Result<String, RunError> {
-    let trimmed = raw.trim();
-    let candidate = if let Some(rest) = trimmed.strip_prefix("/nix/store/") {
-        rest.split('-').next().unwrap_or("")
-    } else {
-        trimmed.split('-').next().unwrap_or("")
-    };
-    if !crunch_rust_cache_core::rising_tide::validate_nixbase32_hash_32(candidate.as_bytes()) {
-        return Err(RunError::Build(format!(
+mod verified_nar {
+    use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
+    use crunch_rust_cache_core::sealed_store_hash::NixStoreHash32;
+    use nix_compat::narinfo::NarInfo;
+    use nix_compat::narinfo::VerifyingKey;
+    use sha2::Digest as _;
+    use sha2::Sha256;
+
+    use super::DEFAULT_NIXOS_TRUSTED_KEY;
+    use crate::errors::RunError;
+
+    /// Sealed, non-cloneable witness proving `nar_bytes` match a signed,
+    /// size-bounded, SHA-256-verified `.narinfo` bound to `store_hash`.
+    pub(super) struct VerifiedNarPayload {
+        store_hash: NixStoreHash32,
+        store_path: String,
+        nar_sha256_hex: String,
+        nar_bytes: Vec<u8>,
+        narinfo_raw: String,
+        sig_line: Option<String>,
+    }
+
+    impl VerifiedNarPayload {
+        pub(super) fn verify_against_narinfo(
+            store_hash: NixStoreHash32,
+            narinfo_raw: &str,
+            nar_bytes: Vec<u8>,
+        ) -> Result<Self, RunError> {
+            if nar_bytes.len() > MAX_CAS_OBJECT_BYTES {
+                return Err(RunError::Build("NAR payload exceeds MAX_CAS_OBJECT_BYTES".to_string()));
+            }
+            let narinfo = NarInfo::parse(narinfo_raw)
+                .map_err(|err| RunError::Build(format!("invalid narinfo for {store_hash}: {err}")))?;
+            let trusted_vk = VerifyingKey::parse(DEFAULT_NIXOS_TRUSTED_KEY)
+                .map_err(|err| RunError::Internal(format!("invalid cache.nixos.org key: {err}")))?;
+            let fp = narinfo.fingerprint();
+            let verified_sig = narinfo
+                .signatures
+                .iter()
+                .find(|sig| trusted_vk.verify(&fp, sig))
+                .ok_or_else(|| RunError::Build(format!("untrusted narinfo signature for {store_hash}")))?;
+
+            let actual_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
+            if narinfo.nar_hash != actual_sha256 {
+                return Err(RunError::Build(format!("NAR SHA-256 mismatch for {store_hash}")));
+            }
+            if usize::try_from(narinfo.nar_size).ok() != Some(nar_bytes.len()) {
+                return Err(RunError::Build(format!("NAR size mismatch for {store_hash}")));
+            }
+            let store_path = format!("/nix/store/{}", narinfo.store_path);
+            let expected_prefix = format!("/nix/store/{store_hash}-");
+            if !store_path.starts_with(&expected_prefix) {
+                return Err(RunError::Build(format!(
+                    "narinfo store path '{store_path}' does not match store hash '{store_hash}'"
+                )));
+            }
+
+            let nar_sha256_hex = data_encoding::HEXLOWER.encode(&actual_sha256);
+            Ok(Self {
+                store_hash,
+                store_path,
+                nar_sha256_hex,
+                nar_bytes,
+                narinfo_raw: narinfo_raw.to_string(),
+                sig_line: Some(format!("Sig: {verified_sig}")),
+            })
+        }
+
+        pub(super) fn store_hash(&self) -> &NixStoreHash32 {
+            &self.store_hash
+        }
+
+        pub(super) fn store_path(&self) -> &str {
+            &self.store_path
+        }
+
+        pub(super) fn nar_sha256_hex(&self) -> &str {
+            &self.nar_sha256_hex
+        }
+
+        pub(super) fn nar_bytes(&self) -> &[u8] {
+            &self.nar_bytes
+        }
+
+        pub(super) fn narinfo_raw(&self) -> &str {
+            &self.narinfo_raw
+        }
+
+        pub(super) fn sig_line(&self) -> Option<&str> {
+            self.sig_line.as_deref()
+        }
+    }
+}
+
+fn extract_nix_store_hash(raw: &str) -> Result<NixStoreHash32, RunError> {
+    NixStoreHash32::parse_from_store_ref(raw).ok_or_else(|| {
+        RunError::Build(format!(
             "invalid Nix store hash '{raw}': expected 32-char nixbase32 digest or /nix/store/<32-char>-<name>"
-        )));
-    }
-    Ok(candidate.to_string())
+        ))
+    })
 }
 
-fn verify_pull_through_record_against_bytes(
-    store_hash: &str,
-    rec: &PullThroughIndexRecord,
-    bytes: &[u8],
-) -> Option<(String, String)> {
-    if rec.store_hash != store_hash {
-        return None;
-    }
-    let actual_sha256: [u8; 32] = Sha256::digest(bytes).into();
-    let actual_sha256_hex = data_encoding::HEXLOWER.encode(&actual_sha256);
-    if actual_sha256_hex != rec.nar_sha256_hex {
-        return None;
-    }
-    let narinfo_raw = rec.narinfo_raw.as_deref()?;
-    let narinfo = NarInfo::parse(narinfo_raw).ok()?;
-    let trusted_vk = VerifyingKey::parse(DEFAULT_NIXOS_TRUSTED_KEY).ok()?;
-    let fp = narinfo.fingerprint();
-    let verified_sig = narinfo.signatures.iter().find(|sig| trusted_vk.verify(&fp, sig))?;
-    if narinfo.nar_hash != actual_sha256 {
-        return None;
-    }
-    if usize::try_from(narinfo.nar_size).ok() != Some(bytes.len()) {
-        return None;
-    }
-    let parsed_store_path = format!("/nix/store/{}", narinfo.store_path);
-    let expected_prefix = format!("/nix/store/{store_hash}-");
-    if parsed_store_path != rec.store_path || !parsed_store_path.starts_with(&expected_prefix) {
-        return None;
-    }
-    Some((actual_sha256_hex, format!("Sig: {verified_sig}")))
-}
-
-fn find_local_nix_store_path(store_hash: &str) -> Option<PathBuf> {
+fn find_local_nix_store_path(store_hash: &NixStoreHash32) -> Option<PathBuf> {
     let prefix = format!("{store_hash}-");
     let entries = fs::read_dir("/nix/store").ok()?;
     for entry in entries.flatten() {
@@ -650,7 +703,7 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
         && !local_present
         && let Some(session) = session_ref
         && let Some((_peer, raw)) =
-            session.get_keyed_json(crunch_rust_cache_core::cas_http::CasKeyedNamespace::Narinfo, &store_hash)
+            session.get_keyed_json(crunch_rust_cache_core::cas_http::CasKeyedNamespace::Narinfo, store_hash.as_str())
         && let Ok(remote_rec) = serde_json::from_slice::<PullThroughIndexRecord>(&raw)
     {
         peer_idx_raw = Some(raw);
@@ -659,14 +712,14 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
 
     let mut aspen_hit = false;
     let mut aspen_blake3_ok = false;
-    let mut aspen_bytes: Option<Vec<u8>> = None;
+    let mut aspen_verified: Option<verified_nar::VerifiedNarPayload> = None;
     let mut aspen_peer: Option<String> = None;
-    let mut aspen_verified_sha256_hex: Option<String> = None;
-    let mut aspen_verified_sig_line: Option<String> = None;
     let mut size_within_bound = true;
 
     if !local_present
         && let (Some(session), Some(rec)) = (session_ref, idx_rec.as_ref())
+        && rec.store_hash == store_hash.as_str()
+        && let Some(narinfo_raw) = rec.narinfo_raw.as_deref()
         && let Ok(obj_id) = CasObjectId::parse(&rec.blake3_object_id)
         && let Ok((peer, bytes)) = session.fetch_object(&obj_id)
     {
@@ -674,27 +727,23 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
         let blake3_ok = blake3::hash(&bytes).to_hex().as_str() == obj_id.as_str();
         if within_bound
             && blake3_ok
-            && let Some((verified_sha256_hex, verified_sig)) =
-                verify_pull_through_record_against_bytes(&store_hash, rec, &bytes)
+            && let Ok(verified) =
+                verified_nar::VerifiedNarPayload::verify_against_narinfo(store_hash.clone(), narinfo_raw, bytes)
+            && verified.nar_sha256_hex() == rec.nar_sha256_hex
+            && verified.store_path() == rec.store_path
         {
             aspen_hit = true;
             aspen_blake3_ok = true;
             size_within_bound = true;
-            aspen_bytes = Some(bytes);
+            aspen_verified = Some(verified);
             aspen_peer = Some(peer);
-            aspen_verified_sha256_hex = Some(verified_sha256_hex);
-            aspen_verified_sig_line = Some(verified_sig);
         }
     }
 
     let mut upstream_hit = false;
     let mut upstream_nar_sha256_ok = false;
     let mut upstream_sig_ok = false;
-    let mut upstream_nar_bytes: Option<Vec<u8>> = None;
-    let mut upstream_store_path = String::new();
-    let mut upstream_sha256_hex = String::new();
-    let mut upstream_narinfo_raw: Option<String> = None;
-    let mut upstream_sig_line: Option<String> = None;
+    let mut upstream_verified: Option<verified_nar::VerifiedNarPayload> = None;
 
     if !local_present && !(aspen_hit && aspen_blake3_ok && size_within_bound) {
         let base = upstream_url.trim_end_matches('/');
@@ -704,26 +753,20 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
             && let Ok(narinfo_text) = String::from_utf8(narinfo_raw)
             && let Ok(narinfo) = NarInfo::parse(&narinfo_text)
         {
-            let trusted_vk = VerifyingKey::parse(DEFAULT_NIXOS_TRUSTED_KEY)
-                .map_err(|err| RunError::Internal(format!("invalid cache.nixos.org key: {err}")))?;
-            let fp = narinfo.fingerprint();
-            let verified_sig = narinfo.signatures.iter().find(|sig| trusted_vk.verify(&fp, sig));
-            upstream_sig_ok = verified_sig.is_some();
-            upstream_sig_line = verified_sig.map(|sig| format!("Sig: {sig}"));
-            upstream_store_path = format!("/nix/store/{}", narinfo.store_path);
-
             let nar_url = format!("{base}/{}", narinfo.url.trim_start_matches('/'));
             let max_bytes = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
             if let Some(compressed) = fetch_bounded_bytes(&agent, &nar_url, max_bytes)? {
                 let nar_bytes = decompress_nar(narinfo.compression, &compressed)?;
                 size_within_bound = nar_bytes.len() <= MAX_CAS_OBJECT_BYTES;
-                let actual_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
-                upstream_nar_sha256_ok = actual_sha256 == narinfo.nar_hash;
-                upstream_sha256_hex = data_encoding::HEXLOWER.encode(&actual_sha256);
                 upstream_hit = true;
-                upstream_nar_bytes = Some(nar_bytes);
-                if upstream_sig_ok && upstream_nar_sha256_ok {
-                    upstream_narinfo_raw = Some(narinfo_text);
+                if let Ok(verified) = verified_nar::VerifiedNarPayload::verify_against_narinfo(
+                    store_hash.clone(),
+                    &narinfo_text,
+                    nar_bytes,
+                ) {
+                    upstream_sig_ok = true;
+                    upstream_nar_sha256_ok = true;
+                    upstream_verified = Some(verified);
                 }
             }
         }
@@ -743,7 +786,7 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
         PullThroughAction::ServeLocal => Ok(PullThroughSummary {
             status: "ok",
             tier: "local-store",
-            store_hash,
+            store_hash: store_hash.as_str().to_string(),
             store_path: local_store_path
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| store_path_or_hash.to_string()),
@@ -756,71 +799,69 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         }),
         PullThroughAction::ServeFromAspen => {
-            let bytes = aspen_bytes.ok_or_else(|| RunError::Internal("aspen bytes missing".to_string()))?;
+            let verified =
+                aspen_verified.ok_or_else(|| RunError::Internal("verified aspen NAR payload missing".to_string()))?;
             let rec = idx_rec.ok_or_else(|| RunError::Internal("pull-through index missing".to_string()))?;
-            let verified_sha256_hex = aspen_verified_sha256_hex
-                .ok_or_else(|| RunError::Internal("verified sha256 missing for aspen hit".to_string()))?;
-            let verified_sig_line = aspen_verified_sig_line
-                .ok_or_else(|| RunError::Internal("verified signature missing for aspen hit".to_string()))?;
             if let Some(raw) = peer_idx_raw {
                 let _ = atomic_write_bytes(&idx_path, &raw);
             }
             if let Some(out) = out_nar {
-                atomic_write_bytes(out, &bytes)?;
+                atomic_write_bytes(out, verified.nar_bytes())?;
             }
             Ok(PullThroughSummary {
                 status: "ok",
                 tier: "aspen-lan-quic",
-                store_hash,
-                store_path: rec.store_path,
+                store_hash: verified.store_hash().as_str().to_string(),
+                store_path: verified.store_path().to_string(),
                 blake3_object_id: Some(rec.blake3_object_id),
-                nar_sha256_hex: Some(verified_sha256_hex),
-                narinfo_raw: rec.narinfo_raw,
-                sig_line: Some(verified_sig_line),
+                nar_sha256_hex: Some(verified.nar_sha256_hex().to_string()),
+                narinfo_raw: Some(verified.narinfo_raw().to_string()),
+                sig_line: verified.sig_line().map(str::to_string),
                 peer: aspen_peer,
-                bytes: bytes.len(),
+                bytes: verified.nar_bytes().len(),
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             })
         }
         PullThroughAction::ServeUpstreamAndPublishToAspen => {
-            let nar_bytes = upstream_nar_bytes.ok_or_else(|| RunError::Internal("upstream NAR missing".to_string()))?;
-            let blake3_hex = blake3::hash(&nar_bytes).to_hex().to_string();
+            let verified = upstream_verified
+                .ok_or_else(|| RunError::Internal("verified upstream NAR payload missing".to_string()))?;
+            let blake3_hex = blake3::hash(verified.nar_bytes()).to_hex().to_string();
             let obj_id = CasObjectId::parse(&blake3_hex)
                 .map_err(|err| RunError::Internal(format!("invalid blake3 object id: {err}")))?;
             let session = session_ref.ok_or_else(|| RunError::Build("no Aspen CAS session available".to_string()))?;
-            let peer = session.push_object(&obj_id, &nar_bytes)?;
+            let peer = session.push_object(&obj_id, verified.nar_bytes())?;
             let record = PullThroughIndexRecord {
                 schema: "mantle.pull-through-index.v1".to_string(),
-                store_hash: store_hash.clone(),
-                store_path: upstream_store_path.clone(),
-                nar_sha256_hex: upstream_sha256_hex.clone(),
+                store_hash: verified.store_hash().as_str().to_string(),
+                store_path: verified.store_path().to_string(),
+                nar_sha256_hex: verified.nar_sha256_hex().to_string(),
                 blake3_object_id: blake3_hex.clone(),
-                nar_bytes: nar_bytes.len(),
-                narinfo_raw: upstream_narinfo_raw.clone(),
-                sig_line: upstream_sig_line.clone(),
+                nar_bytes: verified.nar_bytes().len(),
+                narinfo_raw: Some(verified.narinfo_raw().to_string()),
+                sig_line: verified.sig_line().map(str::to_string),
             };
             let encoded = serde_json::to_vec(&record)
                 .map_err(|err| RunError::Internal(format!("serializing pull-through index: {err}")))?;
             atomic_write_bytes(&idx_path, &encoded)?;
             let _ = session.put_keyed_json(
                 crunch_rust_cache_core::cas_http::CasKeyedNamespace::Narinfo,
-                &store_hash,
+                verified.store_hash().as_str(),
                 &encoded,
             );
             if let Some(out) = out_nar {
-                atomic_write_bytes(out, &nar_bytes)?;
+                atomic_write_bytes(out, verified.nar_bytes())?;
             }
             Ok(PullThroughSummary {
                 status: "ok",
                 tier: "upstream-pulled-and-published",
-                store_hash,
-                store_path: upstream_store_path,
+                store_hash: verified.store_hash().as_str().to_string(),
+                store_path: verified.store_path().to_string(),
                 blake3_object_id: Some(blake3_hex),
-                nar_sha256_hex: Some(upstream_sha256_hex),
-                narinfo_raw: upstream_narinfo_raw,
-                sig_line: upstream_sig_line,
+                nar_sha256_hex: Some(verified.nar_sha256_hex().to_string()),
+                narinfo_raw: Some(verified.narinfo_raw().to_string()),
+                sig_line: verified.sig_line().map(str::to_string),
                 peer: Some(peer),
-                bytes: nar_bytes.len(),
+                bytes: verified.nar_bytes().len(),
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             })
         }

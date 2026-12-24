@@ -18,14 +18,20 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::process::Command;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -35,6 +41,8 @@ use std::task::Poll;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
+use std::time::UNIX_EPOCH;
 
 use crunch_rust_cache_core::bao_stream::BAO_CHUNK_GROUP_BYTES;
 use crunch_rust_cache_core::bao_stream::BaoChunkRange;
@@ -50,23 +58,38 @@ use crunch_rust_cache_core::bao_stream::expected_outboard_bytes;
 use crunch_rust_cache_core::bao_stream::format_bao_request_line;
 use crunch_rust_cache_core::bao_stream::parse_bao_request_line;
 use crunch_rust_cache_core::bao_stream::parse_object_id_hash;
+use crunch_rust_cache_core::build_singularity::MAX_INLINE_QUIC_PAYLOAD_BYTES;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
 use crunch_rust_cache_core::cas_http::CAS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::CasHttpError;
 use crunch_rust_cache_core::cas_http::CasObjectId;
 use crunch_rust_cache_core::cas_http::CasRequest;
 use crunch_rust_cache_core::cas_http::CasTransportMode;
+use crunch_rust_cache_core::cas_http::EXEC_RUSTC_PATH;
 use crunch_rust_cache_core::cas_http::IROH_CAS_ALPN;
 use crunch_rust_cache_core::cas_http::IROH_ENDPOINT_ID_BYTES;
 use crunch_rust_cache_core::cas_http::IROH_URI_SCHEME;
 use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
 use crunch_rust_cache_core::cas_http::MAX_HTTP_REQUEST_LINE_BYTES;
+use crunch_rust_cache_core::cas_http::RemoteRustcRequest;
+use crunch_rust_cache_core::cas_http::RemoteRustcResponse;
 use crunch_rust_cache_core::cas_http::SharedRustCasRoute;
 use crunch_rust_cache_core::cas_http::parse_cas_request_line;
+use crunch_rust_cache_core::cas_http::parse_iroh_endpoint_hex;
+use crunch_rust_cache_core::cas_http::parse_iroh_endpoint_id;
+use crunch_rust_cache_core::cas_http::remote_exec_attestation_message;
 use crunch_rust_cache_core::cas_http::resolve_iroh_peer_endpoints;
 use crunch_rust_cache_core::cas_http::validate_iroh_cas_bind_addr;
 use crunch_rust_cache_core::cas_http::validate_payload_size;
 use crunch_rust_cache_core::cas_http::verify_object_digest;
+use crunch_rust_cache_core::cas_http::verify_remote_rustc_attestation;
+use crunch_rust_cache_core::determinism_proof::AR_HEADER_LEN;
+use crunch_rust_cache_core::determinism_proof::AR_MAGIC_LEN;
+use crunch_rust_cache_core::determinism_proof::SandboxDecision;
+use crunch_rust_cache_core::determinism_proof::SandboxFacts;
+use crunch_rust_cache_core::determinism_proof::decide_sandbox_admission;
+use crunch_rust_cache_core::determinism_proof::validate_ar_exhausted;
+use crunch_rust_cache_core::determinism_proof::validate_ar_member_span;
 use crunch_rust_cache_core::fleet_peers::FleetCasPeerManifest;
 use crunch_rust_cache_core::quic_pool::ALPN_TAG_IROH_CAS_V1;
 use crunch_rust_cache_core::quic_pool::MAX_POOLED_QUIC_CONNECTIONS;
@@ -259,6 +282,7 @@ pub fn load_or_generate_iroh_signing_key(path: Option<&std::path::Path>) -> Resu
 pub struct CasIrohServer {
     bind_addr: SocketAddrV4,
     endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
+    signing_key: Arc<SigningKey>,
     server_config: quinn::ServerConfig,
     store: CasDirectoryStore,
     metrics: Arc<CasMetrics>,
@@ -283,10 +307,12 @@ impl CasIrohServer {
         let bind_addr = validate_iroh_cas_bind_addr(addr)?;
         let store = CasDirectoryStore::open(store_root)?;
         let endpoint_id = signing_key.verifying_key().to_bytes();
+        let signing_key_owned = Arc::new(SigningKey::from_bytes(&signing_key.to_bytes()));
         let server_config = build_quinn_server_config(signing_key)?;
         Ok(Self {
             bind_addr,
             endpoint_id,
+            signing_key: signing_key_owned,
             server_config,
             store,
             metrics,
@@ -321,6 +347,7 @@ impl CasIrohServer {
     pub fn spawn(self) -> Result<CasIrohServerHandle, CasServerError> {
         let bind_addr = self.bind_addr;
         let endpoint_id = self.endpoint_id;
+        let signing_key = self.signing_key;
         let server_config = self.server_config;
         let store = self.store;
         let metrics = Arc::clone(&self.metrics);
@@ -385,9 +412,11 @@ impl CasIrohServer {
                                 };
                                 let conn_store = store.clone();
                                 let conn_metrics = Arc::clone(&metrics_worker);
+                                let conn_signing_key = Arc::clone(&signing_key);
                                 tokio::spawn(async move {
                                     if let Ok(connection) = incoming.await {
-                                        handle_quic_connection(connection, conn_store, conn_metrics).await;
+                                        handle_quic_connection(connection, conn_store, conn_metrics, conn_signing_key)
+                                            .await;
                                     }
                                 });
                             }
@@ -746,6 +775,52 @@ impl CasIrohClient {
             return Ok(());
         }
         Err(map_error_status(status, &body))
+    }
+
+    /// Execute a 0-RTT inline QUIC remote `rustc` action (`POST /v1/exec/rustc`) over the
+    /// Verus-verified pooled Ed25519 QUIC connection.
+    ///
+    /// Fails closed on any BLAKE3 artifact digest mismatch or Ed25519 attestation signature
+    /// mismatch against the pinned peer identity (`peer_node_id`).
+    pub fn exec_rustc_action(
+        &self,
+        peer_node_id: &str,
+        direct_addr: Option<&str>,
+        req: &RemoteRustcRequest,
+    ) -> Result<RemoteRustcResponse, String> {
+        let endpoint_id = if peer_node_id.starts_with(IROH_URI_SCHEME) {
+            parse_iroh_endpoint_id(peer_node_id)
+        } else {
+            parse_iroh_endpoint_hex(peer_node_id)
+        }
+        .map_err(|err| err.to_string())?;
+
+        if let Some(raw_addr) = direct_addr {
+            let addr =
+                SocketAddr::from_str(raw_addr).map_err(|err| format!("invalid direct_addr '{raw_addr}': {err}"))?;
+            self.register_peer(endpoint_id, addr).map_err(|err| err.to_string())?;
+        }
+
+        let _validated = req.validate_and_decode().map_err(|err| err.to_string())?;
+        let req_bytes = serde_json::to_vec(req).map_err(|err| format!("serialize remote-exec request: {err}"))?;
+        let (status, body) = self
+            .send_quic_request(&endpoint_id, IROH_CAS_ALPN, "POST", EXEC_RUSTC_PATH, &req_bytes)
+            .map_err(|err| err.to_string())?;
+        if status != 200 {
+            return Err(map_error_status(status, &body).to_string());
+        }
+
+        let resp: RemoteRustcResponse = serde_json::from_slice(&body)
+            .map_err(|err| format!("remote-exec-integrity-failed:invalid-response-json:{err}"))?;
+        if resp.crate_name != req.crate_name {
+            return Err(format!(
+                "remote-exec-integrity-failed:crate-name-mismatch:expected={}:actual={}",
+                req.crate_name, resp.crate_name
+            ));
+        }
+        let _verified_bytes = verify_remote_rustc_attestation(&endpoint_id, &resp)
+            .map_err(|err| format!("remote-exec-integrity-failed:{err}"))?;
+        Ok(resp)
     }
 
     /// Fetch an entire object over Ed25519-pinned Iroh QUIC (`/onix/mantle-cas/1`)
@@ -1126,12 +1201,18 @@ pub fn build_iroh_client_for_manifest(
 
 const OUTBOARDS_SUBDIR: &str = "outboards";
 
-async fn handle_quic_connection(connection: quinn::Connection, store: CasDirectoryStore, metrics: Arc<CasMetrics>) {
+async fn handle_quic_connection(
+    connection: quinn::Connection,
+    store: CasDirectoryStore,
+    metrics: Arc<CasMetrics>,
+    signing_key: Arc<SigningKey>,
+) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let stream_store = store.clone();
         let stream_metrics = Arc::clone(&metrics);
+        let stream_signing_key = Arc::clone(&signing_key);
         tokio::spawn(async move {
-            handle_quic_stream(&mut send, &mut recv, &stream_store, &stream_metrics).await;
+            handle_quic_stream(&mut send, &mut recv, &stream_store, &stream_metrics, &stream_signing_key).await;
         });
     }
 }
@@ -1140,7 +1221,8 @@ async fn handle_quic_stream(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     store: &CasDirectoryStore,
-    metrics: &CasMetrics,
+    metrics: &Arc<CasMetrics>,
+    signing_key: &Arc<SigningKey>,
 ) {
     let (request_line, payload) = match read_framed_request(recv).await {
         Ok(parsed) => parsed,
@@ -1169,7 +1251,32 @@ async fn handle_quic_stream(
         Ok(None) => {}
     }
 
-    let (status, body) = process_legacy_quic_request(&request_line, &payload, store, metrics);
+    let request = match parse_cas_request_line(&request_line) {
+        Ok(req) => req,
+        Err(err) => {
+            let (status, body) = encode_error_response(&err);
+            let _ = write_framed_response(send, status, &body).await;
+            return;
+        }
+    };
+
+    if matches!(request, CasRequest::ExecRustcAction) {
+        let exec_store = store.clone();
+        let exec_metrics = Arc::clone(metrics);
+        let exec_signing_key = Arc::clone(signing_key);
+        let (status, body) = match tokio::task::spawn_blocking(move || {
+            handle_exec_rustc_action(&payload, &exec_store, &exec_metrics, &exec_signing_key)
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => encode_internal_error(&format!("remote-exec-worker-join:{err}")),
+        };
+        let _ = write_framed_response(send, status, &body).await;
+        return;
+    }
+
+    let (status, body) = process_legacy_quic_request_parsed(request, &payload, store, metrics);
     let _ = write_framed_response(send, status, &body).await;
 }
 
@@ -1269,17 +1376,12 @@ async fn handle_bao_get_stream(
     }
 }
 
-fn process_legacy_quic_request(
-    request_line: &str,
+fn process_legacy_quic_request_parsed(
+    request: CasRequest,
     payload: &[u8],
     store: &CasDirectoryStore,
     metrics: &CasMetrics,
 ) -> (u16, Vec<u8>) {
-    let request = match parse_cas_request_line(request_line) {
-        Ok(req) => req,
-        Err(err) => return encode_error_response(&err),
-    };
-
     match request {
         CasRequest::Health => {
             let health = CasHealthStatus::from_snapshot(metrics.snapshot(), CasTransportMode::IrohOnly);
@@ -1403,7 +1505,666 @@ fn process_legacy_quic_request(
                 Err(err) => encode_internal_error(&err.to_string()),
             }
         }
+        CasRequest::ExecRustcAction => {
+            encode_error_response(&CasHttpError::MalformedRequest("exec-rustc-must-dispatch-async".to_string()))
+        }
     }
+}
+
+const MAX_REMOTE_EXEC_WIRE_JSON_BYTES: usize = (MAX_INLINE_QUIC_PAYLOAD_BYTES * 2) + 65_536;
+const AR_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const AR_CANONICAL_MTIME: &[u8; 12] = b"0           ";
+const AR_CANONICAL_UID: &[u8; 6] = b"0     ";
+const AR_CANONICAL_GID: &[u8; 6] = b"0     ";
+const AR_CANONICAL_MODE: &[u8; 8] = b"100644  ";
+
+#[derive(Debug, Clone)]
+struct RemoteRustcToolchain {
+    canonical_rustc: PathBuf,
+    canonical_sysroot: PathBuf,
+}
+
+fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return fs::canonicalize(p).ok().or_else(|| p.is_file().then(|| p.to_path_buf()));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return fs::canonicalize(&candidate).ok().or(Some(candidate));
+        }
+    }
+    None
+}
+
+fn resolve_remote_rustc_toolchain() -> Result<RemoteRustcToolchain, String> {
+    type CacheKey = (String, u64, u64, u32, String);
+    static TOOLCHAIN_CACHE: OnceLock<Mutex<BTreeMap<CacheKey, RemoteRustcToolchain>>> = OnceLock::new();
+
+    let rustc_bin = "rustc";
+    let resolved_input = resolve_executable_in_path(rustc_bin);
+    let rustup_tc = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_default();
+    let cache_key = if let Some(ref canon) = resolved_input
+        && let Ok(meta) = fs::metadata(canon)
+    {
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        (
+            canon.to_string_lossy().into_owned(),
+            meta.len(),
+            modified.map_or(0, |d| d.as_secs()),
+            modified.map_or(0, |d| d.subsec_nanos()),
+            rustup_tc,
+        )
+    } else {
+        (rustc_bin.to_string(), 0, 0, 0, rustup_tc)
+    };
+
+    let map = TOOLCHAIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return Ok(cached.clone());
+    }
+
+    let sysroot_out = Command::new(rustc_bin)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|err| format!("running `rustc --print sysroot`: {err}"))?;
+    if !sysroot_out.status.success() {
+        let stderr = String::from_utf8_lossy(&sysroot_out.stderr);
+        return Err(format!("`rustc --print sysroot` failed: {}", stderr.trim()));
+    }
+    let sysroot_str = String::from_utf8_lossy(&sysroot_out.stdout).trim().to_string();
+    if sysroot_str.is_empty() {
+        return Err("`rustc --print sysroot` returned empty output".to_string());
+    }
+    let sysroot_raw = PathBuf::from(&sysroot_str);
+    let canonical_sysroot = fs::canonicalize(&sysroot_raw).unwrap_or(sysroot_raw);
+    let sysroot_rustc_candidate = canonical_sysroot.join("bin").join("rustc");
+    let canonical_rustc = if sysroot_rustc_candidate.is_file() {
+        fs::canonicalize(&sysroot_rustc_candidate).unwrap_or(sysroot_rustc_candidate)
+    } else if let Some(ref resolved) = resolved_input {
+        resolved.clone()
+    } else {
+        PathBuf::from(rustc_bin)
+    };
+
+    let resolved = RemoteRustcToolchain {
+        canonical_rustc,
+        canonical_sysroot,
+    };
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cache_key, resolved.clone());
+    }
+    Ok(resolved)
+}
+
+fn parse_ar_decimal_size(field: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(field).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<usize>().ok()
+}
+
+fn canonicalize_remote_ar_in_place(bytes: &mut [u8]) -> Result<bool, String> {
+    if !bytes.starts_with(AR_ARCHIVE_MAGIC) {
+        return Ok(false);
+    }
+    let archive_len = bytes.len();
+    let mut offset = AR_MAGIC_LEN;
+    let mut normalized_any = false;
+    let mut malformed_seen = false;
+
+    while offset < archive_len {
+        let Some(header_end) = offset.checked_add(AR_HEADER_LEN) else {
+            malformed_seen = true;
+            break;
+        };
+        if header_end > archive_len {
+            malformed_seen = true;
+            break;
+        }
+        if &bytes[offset + 58..offset + 60] != b"`\n" {
+            malformed_seen = true;
+            break;
+        }
+        let Some(member_size) = parse_ar_decimal_size(&bytes[offset + 48..offset + 58]) else {
+            malformed_seen = true;
+            break;
+        };
+        let Some(next_offset) = validate_ar_member_span(archive_len, offset, member_size) else {
+            malformed_seen = true;
+            break;
+        };
+        bytes[offset + 16..offset + 28].copy_from_slice(AR_CANONICAL_MTIME);
+        bytes[offset + 28..offset + 34].copy_from_slice(AR_CANONICAL_UID);
+        bytes[offset + 34..offset + 40].copy_from_slice(AR_CANONICAL_GID);
+        bytes[offset + 40..offset + 48].copy_from_slice(AR_CANONICAL_MODE);
+        normalized_any = true;
+        offset = next_offset;
+    }
+
+    if !validate_ar_exhausted(offset, archive_len, malformed_seen) {
+        return Err("malformed or truncated GNU ar archive rejected".to_string());
+    }
+    Ok(normalized_any)
+}
+
+#[cfg(target_os = "linux")]
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ABI_V1_ALL_FS: u64 = 0x1FFF;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1_u64 << 13;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_RO_EXEC: u64 = 0x000D;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FILE_ONLY_MASK: u64 = 0x0007;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+fn remote_landlock_abi_version() -> i32 {
+    static LANDLOCK_ABI: OnceLock<i32> = OnceLock::new();
+    *LANDLOCK_ABI.get_or_init(|| {
+        // SAFETY: Querying Landlock ABI version with NULL attr and size 0 is read-only.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<LandlockRulesetAttr>(),
+                0_usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        i32::try_from(rc).ok().filter(|version| *version > 0).unwrap_or(0)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remote_landlock_abi_version() -> i32 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+const fn remote_landlock_handled_fs_mask(abi: i32) -> u64 {
+    if abi >= 2 {
+        LANDLOCK_ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_REFER
+    } else {
+        LANDLOCK_ABI_V1_ALL_FS
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PreparedRemoteLandlockRules {
+    handled_access_fs: u64,
+    entries: Vec<(i32, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PreparedRemoteLandlockRules {
+    fn drop(&mut self) {
+        for &(fd, _) in &self.entries {
+            if fd >= 0 {
+                // SAFETY: `fd` was opened by `libc::open` in `prepare_remote_sandbox_rules`.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn add_remote_landlock_path(map: &mut BTreeMap<PathBuf, u64>, path: &Path, access: u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let effective = if meta.is_dir() {
+        access
+    } else {
+        access & LANDLOCK_ACCESS_FILE_ONLY_MASK
+    };
+    if effective == 0 {
+        return;
+    }
+    *map.entry(path.to_path_buf()).or_insert(0) |= effective;
+    if let Ok(canon) = fs::canonicalize(path)
+        && canon != path
+        && let Ok(canon_meta) = fs::metadata(&canon)
+    {
+        let canon_effective = if canon_meta.is_dir() {
+            access
+        } else {
+            access & LANDLOCK_ACCESS_FILE_ONLY_MASK
+        };
+        if canon_effective != 0 {
+            *map.entry(canon).or_insert(0) |= canon_effective;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_remote_sandbox_rules(
+    src_root: &Path,
+    out_root: &Path,
+    stage_root: &Path,
+    toolchain: &RemoteRustcToolchain,
+) -> Result<PreparedRemoteLandlockRules, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let handled_access_fs = remote_landlock_handled_fs_mask(remote_landlock_abi_version());
+    let mut allowlist: BTreeMap<PathBuf, u64> = BTreeMap::new();
+
+    for sys_path in ["/nix/store", "/lib", "/lib64", "/usr", "/run/current-system/sw", "/dev"] {
+        add_remote_landlock_path(&mut allowlist, Path::new(sys_path), LANDLOCK_ACCESS_RO_EXEC);
+    }
+    add_remote_landlock_path(&mut allowlist, &toolchain.canonical_sysroot, LANDLOCK_ACCESS_RO_EXEC);
+    if let Some(bin_dir) = toolchain.canonical_rustc.parent() {
+        add_remote_landlock_path(&mut allowlist, bin_dir, LANDLOCK_ACCESS_RO_EXEC);
+        if let Some(tc_root) = bin_dir.parent() {
+            add_remote_landlock_path(&mut allowlist, tc_root, LANDLOCK_ACCESS_RO_EXEC);
+        }
+    }
+    add_remote_landlock_path(&mut allowlist, src_root, LANDLOCK_ACCESS_RO_EXEC);
+    add_remote_landlock_path(&mut allowlist, out_root, handled_access_fs);
+    add_remote_landlock_path(&mut allowlist, stage_root, handled_access_fs);
+    add_remote_landlock_path(&mut allowlist, Path::new("/dev/null"), LANDLOCK_ABI_V1_ALL_FS);
+
+    let mut guard = PreparedRemoteLandlockRules {
+        handled_access_fs,
+        entries: Vec::with_capacity(allowlist.len()),
+    };
+
+    for (path, allowed_access) in allowlist {
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated path string; `O_PATH | O_CLOEXEC` opens a handle.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            guard.entries.push((fd, allowed_access));
+        }
+    }
+
+    if guard.entries.is_empty() {
+        return Err("remote Landlock sandbox setup produced zero allowlist file descriptors".to_string());
+    }
+
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn install_remote_sandbox_pre_exec(cmd: &mut Command, prepared: &PreparedRemoteLandlockRules) {
+    use std::os::unix::process::CommandExt;
+
+    let handled_access_fs = prepared.handled_access_fs;
+    let child_rules: Vec<(i32, u64)> = prepared.entries.clone();
+    // SAFETY: Every path FD was pre-opened in the parent before `fork()`. Inside `pre_exec`,
+    // only async-signal-safe syscalls (`unshare`, `prctl`, `syscall`, `open`, `close`) run on
+    // pre-allocated slice data with zero heap allocations and zero locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let attr = LandlockRulesetAttr { handled_access_fs };
+            let ruleset_raw = libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0_u32,
+            );
+            let ruleset_fd = match i32::try_from(ruleset_raw) {
+                Ok(fd) if fd >= 0 => fd,
+                _ => return Err(io::Error::last_os_error()),
+            };
+
+            let mut failed: Option<io::Error> = None;
+
+            for &(parent_fd, allowed_access) in &child_rules {
+                let rule = LandlockPathBeneathAttr {
+                    allowed_access,
+                    parent_fd,
+                };
+                let rc =
+                    libc::syscall(libc::SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule, 0_u32);
+                if rc != 0 {
+                    failed = Some(io::Error::last_os_error());
+                    break;
+                }
+            }
+
+            if failed.is_none() {
+                let proc_self_fd = libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                if proc_self_fd >= 0 {
+                    let rule = LandlockPathBeneathAttr {
+                        allowed_access: LANDLOCK_ACCESS_RO_EXEC,
+                        parent_fd: proc_self_fd,
+                    };
+                    let rc = libc::syscall(
+                        libc::SYS_landlock_add_rule,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &rule,
+                        0_u32,
+                    );
+                    libc::close(proc_self_fd);
+                    if rc != 0 {
+                        failed = Some(io::Error::last_os_error());
+                    }
+                }
+            }
+
+            if failed.is_none() {
+                let restrict_rc = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0_u32);
+                if restrict_rc != 0 {
+                    failed = Some(io::Error::last_os_error());
+                }
+            }
+
+            libc::close(ruleset_fd);
+            for &(parent_fd, _) in &child_rules {
+                libc::close(parent_fd);
+            }
+
+            match failed {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+    }
+}
+
+fn handle_exec_rustc_action(
+    payload: &[u8],
+    store: &CasDirectoryStore,
+    metrics: &CasMetrics,
+    signing_key: &SigningKey,
+) -> (u16, Vec<u8>) {
+    let started = Instant::now();
+
+    if payload.len() > MAX_REMOTE_EXEC_WIRE_JSON_BYTES {
+        return encode_error_response(&CasHttpError::PayloadTooLarge {
+            size: payload.len(),
+            max: MAX_REMOTE_EXEC_WIRE_JSON_BYTES,
+        });
+    }
+
+    let req: RemoteRustcRequest = match serde_json::from_slice(payload) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return encode_error_response(&CasHttpError::MalformedRequest(format!("invalid-exec-rustc-json:{err}")));
+        }
+    };
+
+    let validated = match req.validate_and_decode() {
+        Ok(v) => v,
+        Err(err) => return encode_error_response(&err),
+    };
+
+    let landlock_active = cfg!(target_os = "linux") && remote_landlock_abi_version() > 0;
+    let net_ns_isolated = cfg!(target_os = "linux");
+    let pre_admission = decide_sandbox_admission(SandboxFacts {
+        landlock_active,
+        net_ns_isolated,
+        env_cleared: true,
+        undeclared_read_blocked: false,
+        net_attempt_detected: false,
+        require_strict_sandbox: true,
+    });
+    if pre_admission == SandboxDecision::RejectNonHermetic {
+        return encode_error_response(&CasHttpError::TransportPolicyRejected(
+            "remote-exec-requires-linux-landlock-netns-sandbox".to_string(),
+        ));
+    }
+
+    let mut resolved_deps: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(validated.dep_rlibs.len());
+    for (extern_name, rlib_name, obj_id) in &validated.dep_rlibs {
+        let bytes = match store.get(obj_id) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                metrics.record_miss();
+                return encode_error_response(&CasHttpError::NotFound(format!("missing-dep-rlib:{obj_id}")));
+            }
+            Err(CasServerError::Protocol(err)) => {
+                if matches!(err, CasHttpError::DigestMismatch { .. }) {
+                    metrics.record_blake3_rejection();
+                }
+                return encode_error_response(&err);
+            }
+            Err(err) => return encode_internal_error(&err.to_string()),
+        };
+        if let Err(err) = verify_object_digest(obj_id, &bytes) {
+            metrics.record_blake3_rejection();
+            return encode_error_response(&err);
+        }
+        resolved_deps.push((extern_name.as_str().to_string(), rlib_name.clone(), bytes));
+    }
+    resolved_deps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let toolchain = match resolve_remote_rustc_toolchain() {
+        Ok(tc) => tc,
+        Err(err) => return encode_internal_error(&err),
+    };
+
+    let temp_dir = match tempfile::Builder::new().prefix("mantle-remote-rustc-").tempdir() {
+        Ok(dir) => dir,
+        Err(err) => return encode_internal_error(&format!("create-remote-rustc-tempdir:{err}")),
+    };
+    let root = fs::canonicalize(temp_dir.path()).unwrap_or_else(|_| temp_dir.path().to_path_buf());
+    let src_root = root.join("src");
+    let out_root = root.join("out");
+    let stage_root = root.join("stage");
+    if let Err(err) = fs::create_dir_all(&src_root)
+        .and_then(|()| fs::create_dir_all(&out_root))
+        .and_then(|()| fs::create_dir_all(&stage_root))
+    {
+        return encode_internal_error(&format!("create-remote-rustc-dirs:{err}"));
+    }
+
+    for (rel_path, bytes) in &validated.source_files {
+        let dst = src_root.join(rel_path);
+        if let Some(parent) = dst.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            return encode_internal_error(&format!("create-remote-src-dir:{err}"));
+        }
+        if let Err(err) = fs::write(&dst, bytes) {
+            return encode_internal_error(&format!("write-remote-src:{err}"));
+        }
+    }
+
+    for (_extern_name, rlib_name, bytes) in &resolved_deps {
+        let dst = out_root.join(rlib_name);
+        if let Err(err) = fs::write(&dst, bytes) {
+            return encode_internal_error(&format!("write-remote-dep:{err}"));
+        }
+    }
+
+    let tmp_out = if req.is_lib {
+        stage_root.join(format!("lib{}.rlib", validated.crate_name))
+    } else {
+        stage_root.join(validated.crate_name.as_str())
+    };
+    let path_env = match toolchain.canonical_rustc.parent() {
+        Some(parent) => format!("{}:/run/current-system/sw/bin", parent.display()),
+        None => "/run/current-system/sw/bin".to_string(),
+    };
+
+    let mut cmd = Command::new(&toolchain.canonical_rustc);
+    cmd.env_clear();
+    cmd.env("SOURCE_DATE_EPOCH", "1");
+    cmd.env("LC_ALL", "C");
+    cmd.env("TZ", "UTC");
+    cmd.env("ZERO_AR_DATE", "1");
+    cmd.env("TMPDIR", &stage_root);
+    cmd.env("PATH", &path_env);
+    cmd.current_dir(&src_root);
+
+    cmd.arg("--crate-type")
+        .arg(if req.is_lib { "rlib" } else { "bin" })
+        .arg("--crate-name")
+        .arg(validated.crate_name.as_str())
+        .arg("--edition")
+        .arg(&req.edition)
+        .arg("-C")
+        .arg("opt-level=3")
+        .arg("-C")
+        .arg("symbol-mangling-version=v0")
+        .arg("-C")
+        .arg(format!("metadata={}", req.metadata_tag))
+        .arg("-C")
+        .arg("codegen-units=1")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg(format!("--remap-path-prefix={}=/mantle-src", src_root.display()))
+        .arg(format!("--remap-path-prefix={}=/mantle-out", out_root.display()))
+        .arg(format!("--remap-path-prefix={}=/mantle-stage", stage_root.display()))
+        .arg(format!("--remap-path-prefix={}=/mantle-sysroot", toolchain.canonical_sysroot.display()))
+        .arg("-L")
+        .arg(format!("dependency={}", out_root.display()));
+
+    if !req.is_lib
+        && let Some(canon_cc) = resolve_executable_in_path("cc")
+    {
+        cmd.arg("-C").arg(format!("linker={}", canon_cc.display()));
+    }
+
+    for (extern_name, rlib_name, _bytes) in &resolved_deps {
+        let dep_rlib = out_root.join(rlib_name);
+        cmd.arg("--extern").arg(format!("{extern_name}={}", dep_rlib.display()));
+    }
+
+    cmd.arg("--out-dir").arg(&stage_root);
+    cmd.arg(format!("--emit=link={}", tmp_out.display()));
+    cmd.arg(&req.entry_rel_path);
+
+    #[cfg(target_os = "linux")]
+    let sandbox_guard = match prepare_remote_sandbox_rules(&src_root, &out_root, &stage_root, &toolchain) {
+        Ok(prepared) => {
+            install_remote_sandbox_pre_exec(&mut cmd, &prepared);
+            prepared
+        }
+        Err(err) => return encode_internal_error(&err),
+    };
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            #[cfg(target_os = "linux")]
+            drop(sandbox_guard);
+            return encode_internal_error(&format!("spawn-remote-rustc:{err}"));
+        }
+    };
+    #[cfg(target_os = "linux")]
+    drop(sandbox_guard);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_lower = stderr.to_ascii_lowercase();
+    let undeclared_read_blocked = stderr_lower.contains("permission denied")
+        || stderr_lower.contains("os error 13")
+        || stderr_lower.contains("eacces");
+    let net_attempt_detected = stderr_lower.contains("network is unreachable")
+        || stderr_lower.contains("enetunreach")
+        || stderr_lower.contains("os error 101")
+        || stderr_lower.contains("address not available")
+        || stderr_lower.contains("eaddrnotavail");
+    let post_admission = decide_sandbox_admission(SandboxFacts {
+        landlock_active,
+        net_ns_isolated,
+        env_cleared: true,
+        undeclared_read_blocked,
+        net_attempt_detected,
+        require_strict_sandbox: true,
+    });
+
+    if !output.status.success() {
+        if post_admission == SandboxDecision::RejectNonHermetic {
+            return encode_error_response(&CasHttpError::TransportPolicyRejected(format!(
+                "remote-exec-non-hermetic:{}",
+                stderr.trim()
+            )));
+        }
+        return encode_error_response(&CasHttpError::MalformedRequest(format!(
+            "remote-rustc-failed:{}",
+            stderr.trim()
+        )));
+    }
+    if post_admission == SandboxDecision::RejectNonHermetic {
+        return encode_error_response(&CasHttpError::TransportPolicyRejected(format!(
+            "remote-exec-post-sandbox-rejected:{}",
+            stderr.trim()
+        )));
+    }
+
+    let mut artifact_bytes = match fs::read(&tmp_out) {
+        Ok(bytes) => bytes,
+        Err(err) => return encode_internal_error(&format!("read-remote-rustc-output:{err}")),
+    };
+    if let Err(err) = validate_payload_size(artifact_bytes.len()) {
+        return encode_error_response(&err);
+    }
+    if req.is_lib && !artifact_bytes.starts_with(AR_ARCHIVE_MAGIC) {
+        return encode_internal_error("malformed or truncated GNU ar archive rejected");
+    }
+    if let Err(err) = canonicalize_remote_ar_in_place(&mut artifact_bytes) {
+        return encode_internal_error(&err);
+    }
+
+    let artifact_id = CasObjectId::from_bytes(&artifact_bytes);
+    if let Err(err) = store.put(&artifact_id, &artifact_bytes) {
+        return encode_internal_error(&format!("store-remote-rustc-artifact:{err}"));
+    }
+    if let Ok(outboard) = BaoOutboard::compute(&artifact_bytes) {
+        let _ = persist_bao_outboard(store, &artifact_id, &outboard);
+    }
+
+    let peer_node_id = format_endpoint_id_hex(&signing_key.verifying_key().to_bytes());
+    let attest_msg =
+        remote_exec_attestation_message(validated.crate_name.as_str(), artifact_id.as_str(), &peer_node_id);
+    let signature = signing_key.sign(attest_msg.as_bytes());
+    let ed25519_sig_hex = data_encoding::HEXLOWER.encode(&signature.to_bytes());
+    let artifact_bytes_hex = data_encoding::HEXLOWER.encode(&artifact_bytes);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let response = RemoteRustcResponse {
+        status: "ok".to_string(),
+        crate_name: validated.crate_name.as_str().to_string(),
+        artifact_blake3: artifact_id.to_string(),
+        peer_node_id,
+        ed25519_sig_hex,
+        artifact_bytes_hex,
+        elapsed_ms,
+    };
+    let resp_body = match serde_json::to_vec(&response) {
+        Ok(body) => body,
+        Err(err) => return encode_internal_error(&format!("serialize-remote-rustc-response:{err}")),
+    };
+    if let Err(err) = validate_payload_size(resp_body.len()) {
+        return encode_error_response(&err);
+    }
+    metrics.record_local_hit(artifact_bytes.len() as u64);
+    (200, resp_body)
 }
 
 fn bao_outboard_path(store: &CasDirectoryStore, id: &CasObjectId) -> PathBuf {

@@ -38,6 +38,9 @@ use crunch_rust_cache_core::build_singularity::plan_cdc_delta_transfer;
 use crunch_rust_cache_core::cas_http::CasKeyedNamespace;
 use crunch_rust_cache_core::cas_http::CasObjectId;
 use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
+use crunch_rust_cache_core::cas_http::RemoteRustcDep;
+use crunch_rust_cache_core::cas_http::RemoteRustcFile;
+use crunch_rust_cache_core::cas_http::RemoteRustcRequest;
 use crunch_rust_cache_core::determinism_proof::AR_HEADER_LEN;
 use crunch_rust_cache_core::determinism_proof::AR_MAGIC_LEN;
 use crunch_rust_cache_core::determinism_proof::ReproAttestation;
@@ -637,6 +640,7 @@ pub(crate) struct FleetBuildSummary {
     pub(crate) status: &'static str,
     pub(crate) crates_total: usize,
     pub(crate) crates_compiled: usize,
+    pub(crate) crates_remote_exec: usize,
     pub(crate) crates_hydrated_aspen: usize,
     pub(crate) crates_hydrated_local: usize,
     pub(crate) crates_skipped_abi_cutoff: usize,
@@ -1810,15 +1814,77 @@ fn effective_interface_blake3(base_interface_blake3: &str, extra_inputs: &BTreeM
     hasher.finalize().to_hex().to_string()
 }
 
+fn collect_crate_remote_source_files(
+    krate: &WorkspaceCrate,
+    canonical_workspace: &Path,
+) -> Result<(String, Vec<RemoteRustcFile>), RunError> {
+    let src_dir = krate.entry_rs.parent().unwrap_or(&krate.dir);
+    let mut rs_files = Vec::new();
+    collect_rs_files_sorted(src_dir, &mut rs_files, 0);
+    if rs_files.is_empty() {
+        rs_files.push(krate.entry_rs.clone());
+    }
+
+    let canon_entry = fs::canonicalize(&krate.entry_rs).unwrap_or_else(|_| krate.entry_rs.clone());
+    let entry_rel_path = canon_entry
+        .strip_prefix(canonical_workspace)
+        .or_else(|_| krate.entry_rs.strip_prefix(&krate.dir))
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map_err(|_| {
+            RunError::Build(format!(
+                "remote-exec: entry '{}' is outside workspace '{}'",
+                krate.entry_rs.display(),
+                canonical_workspace.display()
+            ))
+        })?;
+
+    let mut seen_rel: BTreeSet<String> = BTreeSet::new();
+    let mut source_files = Vec::with_capacity(rs_files.len());
+    for path in rs_files {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let rel = canon
+            .strip_prefix(canonical_workspace)
+            .or_else(|_| path.strip_prefix(&krate.dir))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .map_err(|_| {
+                RunError::Build(format!(
+                    "remote-exec: source '{}' is outside workspace '{}'",
+                    path.display(),
+                    canonical_workspace.display()
+                ))
+            })?;
+        if !seen_rel.insert(rel.clone()) {
+            continue;
+        }
+        let bytes = read_bounded_file(&canon)?;
+        source_files.push(RemoteRustcFile::from_bytes(rel, &bytes));
+    }
+    if !seen_rel.contains(&entry_rel_path) {
+        let bytes = read_bounded_file(&canon_entry)?;
+        source_files.push(RemoteRustcFile::from_bytes(entry_rel_path.clone(), &bytes));
+    }
+    source_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok((entry_rel_path, source_files))
+}
+
+fn is_remote_exec_integrity_error(err: &RunError) -> bool {
+    let msg = err.to_string();
+    msg.contains("cryptographic verification failed")
+        || msg.contains("BLAKE3 mismatch")
+        || msg.contains("attestation crate mismatch")
+}
+
 struct CrateBuildOutcome {
     crate_idx: usize,
     interface_blake3: String,
     compiled: bool,
+    remote_exec: bool,
     hydrated_aspen: bool,
     hydrated_local: bool,
     skipped_abi_cutoff: bool,
     rmeta_pipelined: bool,
     inline_quic_eligible: bool,
+    on_aspen: bool,
 }
 
 /// Configuration for [`run_fleet_workspace_build`].
@@ -1833,12 +1899,14 @@ pub(crate) struct FleetBuildOptions<'a> {
     pub(crate) pipelined: bool,
     pub(crate) out_dir: &'a Path,
     pub(crate) hermetic_sandbox: bool,
+    pub(crate) remote_exec: bool,
 }
 
 #[derive(Clone, Copy)]
 struct CrateBuildContext<'a> {
     crates: &'a [WorkspaceCrate],
     dep_interfaces: &'a [Option<String>],
+    dep_on_aspen: &'a [bool],
     toolchain: &'a ResolvedRustcToolchain,
     canonical_workspace: &'a Path,
     canonical_out_dir: &'a Path,
@@ -1847,12 +1915,14 @@ struct CrateBuildContext<'a> {
     abi_cutoff: bool,
     pipelined: bool,
     hermetic_sandbox: bool,
+    remote_exec: bool,
 }
 
 fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) -> Result<CrateBuildOutcome, RunError> {
     let CrateBuildContext {
         crates,
         dep_interfaces,
+        dep_on_aspen,
         toolchain,
         canonical_workspace,
         canonical_out_dir,
@@ -1861,6 +1931,7 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
         abi_cutoff,
         pipelined,
         hermetic_sandbox,
+        remote_exec,
     } = ctx;
     let krate = &crates[crate_idx];
     let combined_sources = read_crate_combined_sources(krate)?;
@@ -1933,11 +2004,13 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 crate_idx,
                 interface_blake3: skipped_iface,
                 compiled: false,
+                remote_exec: false,
                 hydrated_aspen: false,
                 hydrated_local: false,
                 skipped_abi_cutoff: true,
                 rmeta_pipelined: false,
                 inline_quic_eligible,
+                on_aspen: false,
             });
         }
     }
@@ -2050,11 +2123,13 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 crate_idx,
                 interface_blake3: restored_iface,
                 compiled: false,
+                remote_exec: false,
                 hydrated_aspen: false,
                 hydrated_local: true,
                 skipped_abi_cutoff: false,
                 rmeta_pipelined: false,
                 inline_quic_eligible,
+                on_aspen: false,
             })
         }
         RustcFleetAction::RestoreFromAspenAndSaveLocal => {
@@ -2082,14 +2157,113 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 crate_idx,
                 interface_blake3: restored_iface,
                 compiled: false,
+                remote_exec: false,
                 hydrated_aspen: true,
                 hydrated_local: false,
                 skipped_abi_cutoff: false,
                 rmeta_pipelined,
                 inline_quic_eligible,
+                on_aspen: true,
             })
         }
         RustcFleetAction::CompileLocallyAndPublish => {
+            let metadata_tag = &interface_blake3[..interface_blake3.len().min(16)];
+
+            if remote_exec
+                && inline_quic_eligible
+                && krate.is_lib
+                && let Some(session) = session_ref
+            {
+                let mut dep_rlibs = Vec::with_capacity(sorted_deps.len());
+                let mut deps_ready = true;
+                for dep in &sorted_deps {
+                    let dep_krate = &crates[dep.dep_idx];
+                    let dep_path = crate_output_path(canonical_out_dir, dep_krate);
+                    let Ok(dep_bytes) = read_bounded_file(&dep_path) else {
+                        deps_ready = false;
+                        break;
+                    };
+                    let dep_blake3 = blake3::hash(&dep_bytes).to_hex().to_string();
+                    if !dep_on_aspen[dep.dep_idx] {
+                        match CasObjectId::parse(&dep_blake3) {
+                            Ok(obj_id) => {
+                                if session.push_object(&obj_id, &dep_bytes).is_err() {
+                                    deps_ready = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                deps_ready = false;
+                                break;
+                            }
+                        }
+                    }
+                    dep_rlibs.push(RemoteRustcDep {
+                        extern_name: dep.extern_name.clone(),
+                        rlib_name: format!("lib{}.rlib", dep_krate.crate_name),
+                        blake3_hex: dep_blake3,
+                    });
+                }
+
+                if deps_ready
+                    && let Ok((entry_rel_path, source_files)) =
+                        collect_crate_remote_source_files(krate, canonical_workspace)
+                {
+                    let req = RemoteRustcRequest {
+                        crate_name: krate.crate_name.as_str().to_string(),
+                        edition: krate.edition.clone(),
+                        is_lib: krate.is_lib,
+                        metadata_tag: metadata_tag.to_string(),
+                        entry_rel_path,
+                        source_files,
+                        dep_rlibs,
+                    };
+                    match session.exec_rustc_action(&req) {
+                        Ok((_peer, resp, rlib_bytes)) => {
+                            let rlib_blake3 = resp.artifact_blake3;
+                            atomic_write_bytes(&out_path, &rlib_bytes)?;
+                            let empty_extra = BTreeMap::new();
+                            let manifest = FleetCrateManifest {
+                                schema: "mantle.fleet-crate-manifest.v1".to_string(),
+                                action_key: action_key.clone(),
+                                crate_name: krate.crate_name.as_str().to_string(),
+                                artifact_blake3: rlib_blake3.clone(),
+                                bytes: rlib_bytes.len(),
+                                rmeta_blake3: None,
+                                extra_inputs: empty_extra.clone(),
+                            };
+                            if let Ok(encoded) = serde_json::to_vec(&manifest) {
+                                if !skip_local_cache {
+                                    let _ = atomic_write_bytes(&local_meta_path, &encoded);
+                                    let _ = atomic_write_bytes(&local_bin_path, &rlib_bytes);
+                                }
+                                let _ = session.put_keyed_json(CasKeyedNamespace::RustcCache, &action_key, &encoded);
+                            }
+                            save_abi_sidecar(&rlib_blake3, &empty_extra, true);
+                            return Ok(CrateBuildOutcome {
+                                crate_idx,
+                                interface_blake3,
+                                compiled: false,
+                                remote_exec: true,
+                                hydrated_aspen: false,
+                                hydrated_local: false,
+                                skipped_abi_cutoff: false,
+                                rmeta_pipelined: false,
+                                inline_quic_eligible,
+                                on_aspen: true,
+                            });
+                        }
+                        Err(err) if is_remote_exec_integrity_error(&err) => {
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            // Peer does not yet support `/v1/exec/rustc` or transient transport
+                            // error: cleanly fall back to local hermetic sandboxed compilation.
+                        }
+                    }
+                }
+            }
+
             let landlock_active = cfg!(target_os = "linux") && hermetic_sandbox && linux_landlock_abi_version() > 0;
             let net_ns_isolated = cfg!(target_os = "linux") && hermetic_sandbox;
             let pre_admission = decide_sandbox_admission(SandboxFacts {
@@ -2128,7 +2302,6 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 Some(parent) => format!("{}:/run/current-system/sw/bin", parent.display()),
                 None => "/run/current-system/sw/bin".to_string(),
             };
-            let metadata_tag = &interface_blake3[..interface_blake3.len().min(16)];
 
             let mut cmd = Command::new(&toolchain.canonical_rustc);
             cmd.env_clear();
@@ -2312,6 +2485,7 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 rmeta_blake3: rmeta_blake3_published,
                 extra_inputs: extra_inputs.clone(),
             };
+            let mut pushed_to_aspen = false;
             if let Ok(encoded) = serde_json::to_vec(&manifest) {
                 if !skip_local_cache {
                     let _ = atomic_write_bytes(&local_meta_path, &encoded);
@@ -2322,6 +2496,7 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                     && let Ok(obj_id) = CasObjectId::parse(&rlib_blake3)
                     && session.push_object(&obj_id, &rlib_bytes).is_ok()
                 {
+                    pushed_to_aspen = true;
                     let _ = session.put_keyed_json(CasKeyedNamespace::RustcCache, &action_key, &encoded);
                 }
             }
@@ -2333,11 +2508,13 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 crate_idx,
                 interface_blake3: compiled_iface,
                 compiled: true,
+                remote_exec: false,
                 hydrated_aspen: false,
                 hydrated_local: false,
                 skipped_abi_cutoff: false,
                 rmeta_pipelined,
                 inline_quic_eligible,
+                on_aspen: pushed_to_aspen,
             })
         }
     }
@@ -2346,7 +2523,7 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
 /// Native pure-Rust multi-crate workspace builder with parallel DAG level execution,
 /// hermetic deterministic compilation, Linux Landlock + NetNS kernel sandboxing,
 /// Verus-verified GNU `ar` canonicalization, ABI early-cutoff skipping, `.rmeta`-first
-/// pipelining, and pooled Ed25519 Aspen LAN QUIC hydration.
+/// pipelining, and pooled Ed25519 Aspen LAN QUIC hydration + 0-RTT remote execution.
 pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<FleetBuildSummary, RunError> {
     let FleetBuildOptions {
         workspace_dir,
@@ -2359,6 +2536,7 @@ pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<F
         pipelined,
         out_dir,
         hermetic_sandbox,
+        remote_exec,
     } = opts;
     let started = Instant::now();
     fs::create_dir_all(out_dir)
@@ -2380,7 +2558,9 @@ pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<F
     let session_ref = existing_session.or(owned_session.as_ref());
 
     let mut dep_interfaces: Vec<Option<String>> = vec![None; crates.len()];
+    let mut dep_on_aspen: Vec<bool> = vec![false; crates.len()];
     let mut crates_compiled = 0usize;
+    let mut crates_remote_exec = 0usize;
     let mut crates_hydrated_aspen = 0usize;
     let mut crates_hydrated_local = 0usize;
     let mut crates_skipped_abi_cutoff = 0usize;
@@ -2391,6 +2571,7 @@ pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<F
         let ctx = CrateBuildContext {
             crates: &crates,
             dep_interfaces: &dep_interfaces,
+            dep_on_aspen: &dep_on_aspen,
             toolchain: &toolchain,
             canonical_workspace: &canonical_workspace,
             canonical_out_dir: &canonical_out_dir,
@@ -2399,6 +2580,7 @@ pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<F
             abi_cutoff,
             pipelined,
             hermetic_sandbox,
+            remote_exec,
         };
         let level_results: Vec<Result<CrateBuildOutcome, RunError>> = if level.len() == 1 {
             vec![build_single_workspace_crate(level[0], ctx)]
@@ -2424,8 +2606,12 @@ pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<F
         for outcome_res in level_results {
             let outcome = outcome_res?;
             dep_interfaces[outcome.crate_idx] = Some(outcome.interface_blake3);
+            dep_on_aspen[outcome.crate_idx] = outcome.on_aspen;
             if outcome.compiled {
                 crates_compiled += 1;
+            }
+            if outcome.remote_exec {
+                crates_remote_exec += 1;
             }
             if outcome.hydrated_aspen {
                 crates_hydrated_aspen += 1;
@@ -2451,6 +2637,7 @@ pub(crate) fn run_fleet_workspace_build(opts: FleetBuildOptions<'_>) -> Result<F
         status: "ok",
         crates_total: crates.len(),
         crates_compiled,
+        crates_remote_exec,
         crates_hydrated_aspen,
         crates_hydrated_local,
         crates_skipped_abi_cutoff,
@@ -2502,6 +2689,126 @@ fn blake3_digest_u128_pair(hash: &blake3::Hash) -> (u128, u128) {
     hi_bytes.copy_from_slice(&bytes[0..16]);
     lo_bytes.copy_from_slice(&bytes[16..32]);
     (u128::from_be_bytes(hi_bytes), u128::from_be_bytes(lo_bytes))
+}
+
+fn builder_id_from_label(label: &str) -> u64 {
+    let hash = blake3::hash(label.as_bytes());
+    let bytes = hash.as_bytes();
+    let mut id_bytes = [0_u8; 8];
+    id_bytes.copy_from_slice(&bytes[0..8]);
+    u64::from_be_bytes(id_bytes)
+}
+
+struct RemoteReproArtifact {
+    peer_node_id: String,
+    artifact_blake3: String,
+    bytes: Vec<u8>,
+}
+
+enum RemoteReproOutcome {
+    Completed(Vec<RemoteReproArtifact>),
+    FallbackToLocal,
+}
+
+fn try_repro_remote_build(
+    crates: &[WorkspaceCrate],
+    levels: &[Vec<usize>],
+    toolchain: &ResolvedRustcToolchain,
+    canonical_alpha_ws: &Path,
+    canonical_alpha_out: &Path,
+    session: &RankedCasSession,
+) -> Result<RemoteReproOutcome, RunError> {
+    let mut dep_interfaces: Vec<Option<String>> = vec![None; crates.len()];
+    let mut remote_artifacts: Vec<Option<RemoteReproArtifact>> = (0..crates.len()).map(|_| None).collect();
+
+    for level in levels {
+        for &crate_idx in level {
+            let krate = &crates[crate_idx];
+            let combined_sources = read_crate_combined_sources(krate)?;
+
+            let mut sorted_deps: Vec<&WorkspaceCrateDep> = krate.deps.iter().collect();
+            sorted_deps.sort_by(|a, b| a.extern_name.cmp(&b.extern_name).then_with(|| a.dep_idx.cmp(&b.dep_idx)));
+
+            let mut flags_salt = format!(
+                "v2|rustc={}|crate={}|pkg={}|ed={}|lib={}|opt=3|cgu=1|debuginfo=0|mangle=v0",
+                toolchain.toolchain_hash, krate.crate_name, krate.pkg_name, krate.edition, krate.is_lib
+            );
+            for dep in &sorted_deps {
+                let dep_iface = dep_interfaces[dep.dep_idx].as_deref().ok_or_else(|| {
+                    RunError::Internal(format!("repro-verify: missing interface digest for dep {}", dep.extern_name))
+                })?;
+                flags_salt.push('|');
+                flags_salt.push_str(&dep.extern_name);
+                flags_salt.push('=');
+                flags_salt.push_str(dep_iface);
+            }
+
+            let (_current_digest, interface_blake3, _artifact_blake3) =
+                compute_rust_abi_cutoff_digest(&combined_sources, &flags_salt);
+            let metadata_tag = &interface_blake3[..interface_blake3.len().min(16)];
+
+            let alpha_sidecar = fs::read(crate_abi_sidecar_path(canonical_alpha_out, krate))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<CrateAbiSidecar>(&raw).ok());
+            let effective_iface = alpha_sidecar.as_ref().map_or_else(
+                || interface_blake3.clone(),
+                |sc| effective_interface_blake3(&interface_blake3, &sc.extra_inputs),
+            );
+
+            let Ok((entry_rel_path, source_files)) = collect_crate_remote_source_files(krate, canonical_alpha_ws)
+            else {
+                return Ok(RemoteReproOutcome::FallbackToLocal);
+            };
+
+            let mut dep_rlibs = Vec::with_capacity(sorted_deps.len());
+            for dep in &sorted_deps {
+                let Some(dep_art) = remote_artifacts[dep.dep_idx].as_ref() else {
+                    return Ok(RemoteReproOutcome::FallbackToLocal);
+                };
+                dep_rlibs.push(RemoteRustcDep {
+                    extern_name: dep.extern_name.clone(),
+                    rlib_name: format!("lib{}.rlib", crates[dep.dep_idx].crate_name),
+                    blake3_hex: dep_art.artifact_blake3.clone(),
+                });
+            }
+
+            let req = RemoteRustcRequest {
+                crate_name: krate.crate_name.as_str().to_string(),
+                edition: krate.edition.clone(),
+                is_lib: krate.is_lib,
+                metadata_tag: metadata_tag.to_string(),
+                entry_rel_path,
+                source_files,
+                dep_rlibs,
+            };
+
+            match session.exec_rustc_action(&req) {
+                Ok((_peer_host, resp, bytes)) => {
+                    remote_artifacts[crate_idx] = Some(RemoteReproArtifact {
+                        peer_node_id: resp.peer_node_id,
+                        artifact_blake3: resp.artifact_blake3,
+                        bytes,
+                    });
+                    dep_interfaces[crate_idx] = Some(effective_iface);
+                }
+                Err(err) if is_remote_exec_integrity_error(&err) => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    return Ok(RemoteReproOutcome::FallbackToLocal);
+                }
+            }
+        }
+    }
+
+    let mut completed = Vec::with_capacity(crates.len());
+    for slot in remote_artifacts {
+        match slot {
+            Some(art) => completed.push(art),
+            None => return Ok(RemoteReproOutcome::FallbackToLocal),
+        }
+    }
+    Ok(RemoteReproOutcome::Completed(completed))
 }
 
 fn copy_workspace_tree_recursive(
@@ -2561,17 +2868,27 @@ fn copy_workspace_tree_recursive(
     Ok(())
 }
 
-/// Adversarial double-build bit-for-bit reproducibility verifier.
+/// Adversarial double-build / 2-host cross-builder bit-for-bit reproducibility verifier.
 ///
-/// Copies `workspace_dir` into two distinct directories of deliberately different path
-/// lengths (`repro-alpha-dir` and `repro-omega-different-length-dir`), compiles both from
+/// When `peers` & `host` (or `existing_session`) are supplied and a remote Aspen QUIC peer
+/// accepts `POST /v1/exec/rustc` for every workspace crate, compiles alpha locally and omega
+/// remotely with the peer's persistent Iroh Ed25519 attestation, enforcing the Verus-verified
+/// `decide_repro_quorum(..., true)` gate (`require_distinct_builders = true`) in
+/// `cross_host_2of2_ed25519` mode.
+///
+/// Otherwise copies `workspace_dir` into two distinct directories of deliberately different
+/// path lengths (`repro_alpha_dir` and `repro_omega_different_length_dir`), compiles both from
 /// scratch with zero cache reuse, hashes every output artifact with BLAKE3, and enforces
-/// the Verus-verified `decide_repro_quorum` gate. Fails closed if ANY crate diverges.
+/// `decide_repro_quorum(..., false)` in `local_double_build_ed25519` mode. Fails closed if ANY
+/// crate diverges.
 pub(crate) fn run_repro_verify(
     workspace_dir: &Path,
     rustc_bin: &str,
     out_base: &Path,
     hermetic_sandbox: bool,
+    peers: Option<&Path>,
+    host: Option<&str>,
+    existing_session: Option<&RankedCasSession>,
 ) -> Result<ReproVerifySummary, RunError> {
     let started = Instant::now();
     fs::create_dir_all(out_base)
@@ -2590,12 +2907,9 @@ pub(crate) fn run_repro_verify(
         SafeCrateName::parse("out_omega").ok_or_else(|| RunError::Internal("invalid repro dir".into()))?;
 
     let alpha_ws = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &alpha_ws_name);
-    let omega_ws = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &omega_ws_name);
     let alpha_out = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &alpha_out_name);
-    let omega_out = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &omega_out_name);
 
     copy_workspace_tree_recursive(&canonical_workspace, &alpha_ws, Some(&canonical_out_base), 0)?;
-    copy_workspace_tree_recursive(&canonical_workspace, &omega_ws, Some(&canonical_out_base), 0)?;
 
     run_fleet_workspace_build(FleetBuildOptions {
         workspace_dir: &alpha_ws,
@@ -2608,79 +2922,169 @@ pub(crate) fn run_repro_verify(
         pipelined: true,
         out_dir: &alpha_out,
         hermetic_sandbox,
-    })?;
-    run_fleet_workspace_build(FleetBuildOptions {
-        workspace_dir: &omega_ws,
-        rustc_bin,
-        peers: None,
-        host: None,
-        existing_session: None,
-        skip_local_cache: true,
-        abi_cutoff: false,
-        pipelined: true,
-        out_dir: &omega_out,
-        hermetic_sandbox,
+        remote_exec: false,
     })?;
 
-    let (mut crates, _levels) = load_workspace_dag(&alpha_ws)?;
-    crates.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+    let canonical_alpha_ws = fs::canonicalize(&alpha_ws).unwrap_or_else(|_| alpha_ws.clone());
+    let canonical_alpha_out = fs::canonicalize(&alpha_out).unwrap_or_else(|_| alpha_out.clone());
+    let (crates, levels) = load_workspace_dag(&canonical_alpha_ws)?;
+
+    let owned_session = if existing_session.is_none()
+        && let (Some(p), Some(h)) = (peers, host)
+    {
+        RankedCasSession::open(p, h, Some("rust-cache")).ok()
+    } else {
+        None
+    };
+    let session_ref = existing_session.or(owned_session.as_ref());
+
+    let remote_outcome = if let Some(session) = session_ref {
+        let toolchain = resolve_rustc_toolchain(rustc_bin)?;
+        try_repro_remote_build(&crates, &levels, &toolchain, &canonical_alpha_ws, &canonical_alpha_out, session)?
+    } else {
+        RemoteReproOutcome::FallbackToLocal
+    };
 
     let mut secret_bytes = [0_u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
     let signing_key = SigningKey::from_bytes(&secret_bytes);
     let verifying_key = signing_key.verifying_key();
 
+    let mut sorted_indices: Vec<usize> = (0..crates.len()).collect();
+    sorted_indices.sort_by(|&a, &b| crates[a].crate_name.cmp(&crates[b].crate_name));
+
     let mut reports = Vec::with_capacity(crates.len());
     let mut bit_identical_count = 0usize;
     let mut divergent_names = Vec::new();
+    let attestation_mode: &'static str;
 
-    for krate in &crates {
-        let alpha_path = crate_output_path(&alpha_out, krate);
-        let omega_path = crate_output_path(&omega_out, krate);
-        let alpha_bytes = read_bounded_file(&alpha_path)?;
-        let omega_bytes = read_bounded_file(&omega_path)?;
+    match remote_outcome {
+        RemoteReproOutcome::Completed(remote_artifacts) => {
+            attestation_mode = "cross_host_2of2_ed25519";
+            let local_builder_id = builder_id_from_label(host.unwrap_or("local"));
 
-        let alpha_hash = blake3::hash(&alpha_bytes);
-        let omega_hash = blake3::hash(&omega_bytes);
-        let alpha_hex = alpha_hash.to_hex().to_string();
-        let omega_hex = omega_hash.to_hex().to_string();
-        let (alpha_hi, alpha_lo) = blake3_digest_u128_pair(&alpha_hash);
-        let (omega_hi, omega_lo) = blake3_digest_u128_pair(&omega_hash);
+            for idx in sorted_indices {
+                let krate = &crates[idx];
+                let alpha_path = crate_output_path(&canonical_alpha_out, krate);
+                let alpha_bytes = read_bounded_file(&alpha_path)?;
+                let remote = &remote_artifacts[idx];
 
-        let msg_alpha = format!("mantle.repro-attestation.v1|{}|{alpha_hex}", krate.crate_name);
-        let msg_omega = format!("mantle.repro-attestation.v1|{}|{omega_hex}", krate.crate_name);
-        let sig_alpha = signing_key.sign(msg_alpha.as_bytes());
-        let sig_omega = signing_key.sign(msg_omega.as_bytes());
-        let sig_a_ok = verifying_key.verify_strict(msg_alpha.as_bytes(), &sig_alpha).is_ok();
-        let sig_b_ok = verifying_key.verify_strict(msg_omega.as_bytes(), &sig_omega).is_ok();
+                let alpha_hash = blake3::hash(&alpha_bytes);
+                let omega_hash = blake3::hash(&remote.bytes);
+                let alpha_hex = alpha_hash.to_hex().to_string();
+                let omega_hex = omega_hash.to_hex().to_string();
+                let (alpha_hi, alpha_lo) = blake3_digest_u128_pair(&alpha_hash);
+                let (omega_hi, omega_lo) = blake3_digest_u128_pair(&omega_hash);
 
-        let att_a = ReproAttestation {
-            builder_id: 1,
-            digest_hi: alpha_hi,
-            digest_lo: alpha_lo,
-            signature_valid: sig_a_ok,
-        };
-        let att_b = ReproAttestation {
-            builder_id: 1,
-            digest_hi: omega_hi,
-            digest_lo: omega_lo,
-            signature_valid: sig_b_ok,
-        };
-        let decision = decide_repro_quorum(att_a, att_b, false);
-        let bit_identical = decision == ReproQuorumDecision::PromoteTrusted;
-        if bit_identical {
-            bit_identical_count += 1;
-        } else {
-            divergent_names.push(format!("{} (alpha={alpha_hex} omega={omega_hex})", krate.crate_name));
+                let msg_alpha = format!("mantle.repro-attestation.v1|{}|{alpha_hex}", krate.crate_name);
+                let sig_alpha = signing_key.sign(msg_alpha.as_bytes());
+                let sig_a_ok = verifying_key.verify_strict(msg_alpha.as_bytes(), &sig_alpha).is_ok();
+                let sig_b_ok = omega_hex == remote.artifact_blake3;
+                let remote_builder_id = builder_id_from_label(&remote.peer_node_id);
+
+                let att_local = ReproAttestation {
+                    builder_id: local_builder_id,
+                    digest_hi: alpha_hi,
+                    digest_lo: alpha_lo,
+                    signature_valid: sig_a_ok,
+                };
+                let att_remote = ReproAttestation {
+                    builder_id: remote_builder_id,
+                    digest_hi: omega_hi,
+                    digest_lo: omega_lo,
+                    signature_valid: sig_b_ok,
+                };
+                let decision = decide_repro_quorum(att_local, att_remote, true);
+                let bit_identical = decision == ReproQuorumDecision::PromoteTrusted;
+                if bit_identical {
+                    bit_identical_count += 1;
+                } else {
+                    divergent_names.push(format!(
+                        "{} (alpha={alpha_hex} omega={omega_hex} decision={})",
+                        krate.crate_name,
+                        repro_quorum_decision_str(decision)
+                    ));
+                }
+
+                reports.push(ReproCrateReport {
+                    crate_name: krate.crate_name.as_str().to_string(),
+                    blake3_alpha: alpha_hex,
+                    blake3_omega: omega_hex,
+                    bit_identical,
+                    quorum_decision: repro_quorum_decision_str(decision).to_string(),
+                });
+            }
         }
+        RemoteReproOutcome::FallbackToLocal => {
+            attestation_mode = "local_double_build_ed25519";
+            let omega_ws = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &omega_ws_name);
+            let omega_out = stage_monitor::ScopedWorkDir::reset_named_child(&canonical_out_base, &omega_out_name);
+            copy_workspace_tree_recursive(&canonical_workspace, &omega_ws, Some(&canonical_out_base), 0)?;
 
-        reports.push(ReproCrateReport {
-            crate_name: krate.crate_name.as_str().to_string(),
-            blake3_alpha: alpha_hex,
-            blake3_omega: omega_hex,
-            bit_identical,
-            quorum_decision: repro_quorum_decision_str(decision).to_string(),
-        });
+            run_fleet_workspace_build(FleetBuildOptions {
+                workspace_dir: &omega_ws,
+                rustc_bin,
+                peers: None,
+                host: None,
+                existing_session: None,
+                skip_local_cache: true,
+                abi_cutoff: false,
+                pipelined: true,
+                out_dir: &omega_out,
+                hermetic_sandbox,
+                remote_exec: false,
+            })?;
+
+            for idx in sorted_indices {
+                let krate = &crates[idx];
+                let alpha_path = crate_output_path(&canonical_alpha_out, krate);
+                let omega_path = crate_output_path(&omega_out, krate);
+                let alpha_bytes = read_bounded_file(&alpha_path)?;
+                let omega_bytes = read_bounded_file(&omega_path)?;
+
+                let alpha_hash = blake3::hash(&alpha_bytes);
+                let omega_hash = blake3::hash(&omega_bytes);
+                let alpha_hex = alpha_hash.to_hex().to_string();
+                let omega_hex = omega_hash.to_hex().to_string();
+                let (alpha_hi, alpha_lo) = blake3_digest_u128_pair(&alpha_hash);
+                let (omega_hi, omega_lo) = blake3_digest_u128_pair(&omega_hash);
+
+                let msg_alpha = format!("mantle.repro-attestation.v1|{}|{alpha_hex}", krate.crate_name);
+                let msg_omega = format!("mantle.repro-attestation.v1|{}|{omega_hex}", krate.crate_name);
+                let sig_alpha = signing_key.sign(msg_alpha.as_bytes());
+                let sig_omega = signing_key.sign(msg_omega.as_bytes());
+                let sig_a_ok = verifying_key.verify_strict(msg_alpha.as_bytes(), &sig_alpha).is_ok();
+                let sig_b_ok = verifying_key.verify_strict(msg_omega.as_bytes(), &sig_omega).is_ok();
+
+                let att_a = ReproAttestation {
+                    builder_id: 1,
+                    digest_hi: alpha_hi,
+                    digest_lo: alpha_lo,
+                    signature_valid: sig_a_ok,
+                };
+                let att_b = ReproAttestation {
+                    builder_id: 1,
+                    digest_hi: omega_hi,
+                    digest_lo: omega_lo,
+                    signature_valid: sig_b_ok,
+                };
+                let decision = decide_repro_quorum(att_a, att_b, false);
+                let bit_identical = decision == ReproQuorumDecision::PromoteTrusted;
+                if bit_identical {
+                    bit_identical_count += 1;
+                } else {
+                    divergent_names.push(format!("{} (alpha={alpha_hex} omega={omega_hex})", krate.crate_name));
+                }
+
+                reports.push(ReproCrateReport {
+                    crate_name: krate.crate_name.as_str().to_string(),
+                    blake3_alpha: alpha_hex,
+                    blake3_omega: omega_hex,
+                    bit_identical,
+                    quorum_decision: repro_quorum_decision_str(decision).to_string(),
+                });
+            }
+        }
     }
 
     let crates_verified = reports.len();
@@ -2698,9 +3102,132 @@ pub(crate) fn run_repro_verify(
         bit_identical_count,
         divergent_count,
         quorum_decision: repro_quorum_decision_str(ReproQuorumDecision::PromoteTrusted),
-        attestation_mode: "local_double_build_ed25519",
+        attestation_mode,
         hermetic_sandbox,
         crates: reports,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Engine 4: Real-Repo Drop-In Cargo Accelerator (`mantle rust-cache cargo-accel`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CargoAccelSummary {
+    pub(crate) status: &'static str,
+    pub(crate) workspace_packages: usize,
+    pub(crate) total_graph_packages: usize,
+    pub(crate) exit_code: i32,
+    pub(crate) wrapper_used: String,
+    pub(crate) elapsed_ms: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadataGraph {
+    #[serde(default)]
+    workspace_members: Vec<serde_json::Value>,
+    #[serde(default)]
+    packages: Vec<serde_json::Value>,
+}
+
+fn inspect_cargo_metadata_graph(workspace_dir: &Path) -> Result<(usize, usize), RunError> {
+    let run_meta = |offline: bool| -> Result<std::process::Output, RunError> {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("metadata").arg("--format-version").arg("1");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.current_dir(workspace_dir).env_remove("RUSTC_WRAPPER").env_remove("MANTLE_RUSTC_WRAP_ACTIVE");
+        cmd.output()
+            .map_err(|err| RunError::Build(format!("spawning `cargo metadata` in {}: {err}", workspace_dir.display())))
+    };
+
+    let output = match run_meta(true)? {
+        out if out.status.success() => out,
+        _ => run_meta(false)?,
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RunError::Build(format!(
+            "`cargo metadata --format-version 1` failed in {}: {}",
+            workspace_dir.display(),
+            stderr.trim()
+        )));
+    }
+    let parsed: CargoMetadataGraph = serde_json::from_slice(&output.stdout)
+        .map_err(|err| RunError::Build(format!("parsing `cargo metadata` JSON: {err}")))?;
+    Ok((parsed.workspace_members.len(), parsed.packages.len()))
+}
+
+/// Real-repo drop-in Cargo accelerator using pure-Rust env-driven `RUSTC_WRAPPER`
+/// dispatch (`MANTLE_RUSTC_WRAP_ACTIVE=1`) with zero POSIX/Python wrapper scripts.
+pub(crate) fn run_cargo_accel(
+    workspace_dir: &Path,
+    cargo_args: &[String],
+    peers: Option<&Path>,
+    host: Option<&str>,
+    skip_local_cache: bool,
+    mantle_bin: &Path,
+) -> Result<CargoAccelSummary, RunError> {
+    let started = Instant::now();
+    let canonical_workspace = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let (workspace_packages, total_graph_packages) = inspect_cargo_metadata_graph(&canonical_workspace)?;
+
+    let wrapper_bin = fs::canonicalize(mantle_bin).unwrap_or_else(|_| mantle_bin.to_path_buf());
+    let wrapper_used = wrapper_bin.display().to_string();
+
+    let effective_args: &[String] = match cargo_args.first().map(String::as_str) {
+        Some("--") => &cargo_args[1..],
+        _ => cargo_args,
+    };
+
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&canonical_workspace);
+    if effective_args.is_empty() {
+        cmd.arg("build");
+    } else {
+        cmd.args(effective_args);
+    }
+
+    cmd.env("RUSTC_WRAPPER", &wrapper_bin);
+    cmd.env("MANTLE_RUSTC_WRAP_ACTIVE", "1");
+
+    if let Some(peers_path) = peers {
+        let canon_peers = fs::canonicalize(peers_path).unwrap_or_else(|_| peers_path.to_path_buf());
+        cmd.env("MANTLE_RUSTC_WRAP_PEERS", canon_peers);
+    } else {
+        cmd.env_remove("MANTLE_RUSTC_WRAP_PEERS");
+    }
+    if let Some(host_name) = host {
+        cmd.env("MANTLE_RUSTC_WRAP_HOST", host_name);
+    } else {
+        cmd.env_remove("MANTLE_RUSTC_WRAP_HOST");
+    }
+    if skip_local_cache {
+        cmd.env("MANTLE_RUSTC_WRAP_SKIP_LOCAL", "1");
+    } else {
+        cmd.env_remove("MANTLE_RUSTC_WRAP_SKIP_LOCAL");
+    }
+    if let Some(fast_sock) = std::env::var_os("MANTLE_FAST_SOCKET").filter(|v| !v.is_empty()) {
+        cmd.env("MANTLE_FAST_SOCKET", fast_sock);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|err| RunError::Build(format!("spawning cargo in {}: {err}", canonical_workspace.display())))?;
+    let exit_code = output.status.code().unwrap_or(1);
+    if exit_code != 0 && !output.stderr.is_empty() {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &output.stderr);
+    }
+    let status = if exit_code == 0 { "ok" } else { "failed" };
+
+    Ok(CargoAccelSummary {
+        status,
+        workspace_packages,
+        total_graph_packages,
+        exit_code,
+        wrapper_used,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
