@@ -118,6 +118,7 @@ mod build_plan;
 mod build_report;
 mod build_singularity_cmd;
 pub mod ca_receipt_cmd;
+pub mod ca_root_cmd;
 // Compatibility-only cache substitution surface retained for `.cairn` specs.
 #[allow(dead_code)]
 mod cache_substitution;
