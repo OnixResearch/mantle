@@ -5669,6 +5669,9 @@ pub fn main() -> ExitCode {
     if let Some(code) = crate::ca_hyperstore_cmd::try_hyperstore_cli_main() {
         return code;
     }
+    if let Some(code) = crate::ca_receipt_cmd::try_dispatch_ca_receipt_cli() {
+        return code;
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     let mut args = Args::parse();
     debug_assert!(std::env::args_os().len() >= 1);

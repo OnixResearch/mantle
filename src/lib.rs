@@ -117,6 +117,7 @@ mod build_plan;
 #[allow(tigerstyle::assertion_density, tigerstyle::bool_naming, tigerstyle::function_length)]
 mod build_report;
 mod build_singularity_cmd;
+pub mod ca_receipt_cmd;
 // Compatibility-only cache substitution surface retained for `.cairn` specs.
 #[allow(dead_code)]
 mod cache_substitution;
