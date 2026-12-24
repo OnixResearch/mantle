@@ -1474,11 +1474,13 @@ pub(crate) enum Command {
         #[arg(long = "import-path", short = 'I')]
         import_paths: Vec<PathBuf>,
 
-        /// Repeatable hermetic confinement root; every transitive import must reside inside one of these roots or embedded stdlib
+        /// Repeatable hermetic confinement root; every transitive import must reside inside one of
+        /// these roots or embedded stdlib
         #[arg(long = "allow-root", conflicts_with_all = ["budget_policy", "eval_cache_dir"])]
         allow_roots: Vec<PathBuf>,
 
-        /// Persistent BLAKE3 disk cache directory (defaults to $XDG_CACHE_HOME/mantle/nickel-eval-v1)
+        /// Persistent BLAKE3 disk cache directory (defaults to
+        /// $XDG_CACHE_HOME/mantle/nickel-eval-v1)
         #[arg(long = "cache-dir", conflicts_with_all = ["no_cache", "budget_policy", "eval_cache_dir"])]
         cache_dir: Option<PathBuf>,
 
@@ -2946,13 +2948,109 @@ pub(crate) enum ServeAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum ElfAction {
-    /// Inspect ELF64 `DT_NEEDED` Shrinkwrap plan and optional `storeld` symbol offset table
+    /// Inspect ELF64 `DT_NEEDED` Shrinkwrap plan and optional `storeld` symbol offset table &
+    /// codegen
     Shrinkwrap {
         elf_path: PathBuf,
         #[arg(long = "store-prefix", default_value = "/nix/store")]
         store_prefix: String,
         #[arg(long)]
         storeld: bool,
+        /// Optional output path for emitted `storeld` `.s` assembly trampolines (requires
+        /// `--storeld` and `--out-c-loader`)
+        #[arg(long = "out-asm")]
+        out_asm: Option<PathBuf>,
+        /// Optional output path for emitted `storeld` `O(store paths)` C loader (requires
+        /// `--storeld` and `--out-asm`)
+        #[arg(long = "out-c-loader")]
+        out_c_loader: Option<PathBuf>,
+        /// Target architecture for `storeld` codegen (`x86_64` or `aarch64`)
+        #[arg(long, value_name = "ARCH", value_parser = parse_verify_elf_arch)]
+        arch: Option<crunch_store::Elf64TargetArch>,
+        /// Resolve `storeld` library paths relative to `$ORIGIN` via `/proc/self/exe`
+        #[arg(long = "origin-relative")]
+        origin_relative: bool,
+        /// Optional ELF64 binary to stamp with `.note.mantle.storeld`
+        #[arg(long = "stamp-binary")]
+        stamp_binary: Option<PathBuf>,
+    },
+    /// Pure-Rust ELF64 relocator (`$ORIGIN` or store-prefix mode, zero `patchelf`/`readelf`)
+    #[command(name = "make-relocatable")]
+    MakeRelocatable {
+        /// Relocation mode (`origin` or `prefix`)
+        #[arg(long, default_value = "origin", value_parser = ["origin", "prefix"])]
+        mode: String,
+        /// Destination store prefix for `--mode prefix` (default `/mantle/store`)
+        #[arg(long = "dest-store", default_value = "/mantle/store")]
+        dest_store: String,
+        /// Optional explicit count of `..` segments up to store root in `--mode origin`
+        #[arg(long = "origin-up")]
+        origin_up: Option<usize>,
+        /// Relocate all ELF64 binaries recursively inside a store-entry directory in place
+        #[arg(long, conflicts_with = "path")]
+        dir: Option<PathBuf>,
+        /// Optional output path when relocating a single ELF64 binary
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Single ELF64 binary to relocate (mutually exclusive with `--dir`)
+        #[arg(conflicts_with = "dir")]
+        path: Option<PathBuf>,
+    },
+    /// Emit real `O(store paths)` `storeld` assembly trampolines (`.s`) and C loader (`loader.c`)
+    #[command(name = "storeld-emit")]
+    StoreldEmit {
+        /// Immutable `.so` libraries to index and generate trampolines for (repeatable)
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+        /// Optional ELF64 binary to index via `build_storeld_table_for_elf64`
+        #[arg(long = "elf")]
+        elf_binary: Option<PathBuf>,
+        /// Store prefix used for store-hash extraction and ELF dependency resolution
+        #[arg(long = "store-prefix", default_value = "/mantle/store")]
+        store_prefix: String,
+        /// Target architecture (`x86_64` or `aarch64`)
+        #[arg(long, value_name = "ARCH", value_parser = parse_verify_elf_arch)]
+        arch: Option<crunch_store::Elf64TargetArch>,
+        /// Resolve shared library paths relative to `$ORIGIN` via `/proc/self/exe` at runtime
+        #[arg(long = "origin-relative")]
+        origin_relative: bool,
+        /// Optional base directory of the final executable for computing `$ORIGIN` relative paths
+        #[arg(long = "origin-base-dir")]
+        origin_base_dir: Option<PathBuf>,
+        /// Output path for the generated `.s` assembly file
+        #[arg(long = "out-asm")]
+        out_asm: PathBuf,
+        /// Output path for the generated C runtime loader (`loader.c`)
+        #[arg(long = "out-c-loader")]
+        out_c_loader: PathBuf,
+        /// Optional linked ELF64 binary to stamp with `.note.mantle.storeld`
+        #[arg(long = "stamp-binary")]
+        stamp_binary: Option<PathBuf>,
+    },
+    /// Benchmark `storeld` `O(store paths)` codegen and live trampoline dispatch vs `dlsym`
+    #[command(name = "storeld-bench")]
+    StoreldBench {
+        /// Optional real `.so` libraries to benchmark codegen on (omit for synthetic live bench)
+        #[arg(long = "lib")]
+        libs: Vec<PathBuf>,
+        /// Target architecture (`x86_64` or `aarch64`)
+        #[arg(long, value_name = "ARCH", value_parser = parse_verify_elf_arch)]
+        arch: Option<crunch_store::Elf64TargetArch>,
+        /// Store prefix used for store-hash extraction
+        #[arg(long = "store-prefix", default_value = "/mantle/store")]
+        store_prefix: String,
+        /// Number of synthetic `.so` store paths to generate when running synthetic live bench
+        #[arg(long = "libs", default_value_t = 4)]
+        synthetic_libs: usize,
+        /// Number of exported functions per synthetic `.so`
+        #[arg(long = "symbols-per-lib", default_value_t = 32)]
+        symbols_per_lib: usize,
+        /// Dispatch loop iterations for live benchmark comparison
+        #[arg(long = "iterations", default_value_t = 5000)]
+        iterations: usize,
+        /// Force live `cc` compile & execute comparison
+        #[arg(long = "run-live")]
+        run_live: bool,
     },
     /// Stamp `.note.mantle.provenance` into an ELF64 binary in O(1) constant memory
     Stamp {
@@ -8372,11 +8470,191 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             elf_path,
             store_prefix,
             storeld,
-        } => StoreAction::ElfShrinkwrap {
-            elf_path: elf_path.clone(),
-            store_prefix: store_prefix.clone(),
-            storeld: *storeld,
-        },
+            out_asm,
+            out_c_loader,
+            arch,
+            origin_relative,
+            stamp_binary,
+        } => {
+            if out_asm.is_some() || out_c_loader.is_some() {
+                if !*storeld {
+                    return Err(RunError::Build("--out-asm / --out-c-loader require --storeld".to_string()));
+                }
+                let (Some(asm_path), Some(loader_path)) = (out_asm, out_c_loader) else {
+                    return Err(RunError::Build("--out-asm and --out-c-loader must be provided together".to_string()));
+                };
+                let plan = crate::elf_shrinkwrap::inspect_and_plan_shrinkwrap_file(elf_path, store_prefix)?;
+                let table = crate::elf_shrinkwrap::build_storeld_table_for_elf64(elf_path, store_prefix)?;
+                let opts = crate::storeld_codegen::StoreldEmitOptions {
+                    arch: arch.unwrap_or_else(crate::storeld_codegen::host_elf64_arch),
+                    origin_relative: *origin_relative,
+                    origin_base_dir: elf_path.parent().map(Path::to_path_buf),
+                    out_asm: asm_path.clone(),
+                    out_c_loader: loader_path.clone(),
+                    stamp_binary: stamp_binary.clone(),
+                };
+                let emit_report = crate::storeld_codegen::emit_storeld_table(&table, &opts)?;
+                if ctx.json {
+                    let payload = serde_json::json!({
+                        "shrinkwrap": plan,
+                        "storeld": table,
+                        "storeld_emit": emit_report,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|err| RunError::Internal(err.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "elf={} storeld_emit arch={} libraries={} base_slots={} symbols={} asm={} loader={}",
+                        plan.elf_path.display(),
+                        emit_report.arch.as_str(),
+                        emit_report.library_count,
+                        emit_report.base_pointer_slots,
+                        emit_report.symbol_count,
+                        emit_report.out_asm.display(),
+                        emit_report.out_c_loader.display(),
+                    );
+                }
+                return Ok(());
+            }
+            StoreAction::ElfShrinkwrap {
+                elf_path: elf_path.clone(),
+                store_prefix: store_prefix.clone(),
+                storeld: *storeld,
+            }
+        }
+        ElfAction::MakeRelocatable {
+            mode,
+            dest_store,
+            origin_up,
+            dir,
+            out,
+            path,
+        } => {
+            let relocate_mode = match mode.as_str() {
+                "origin" => crate::elf_relocate::RelocateMode::Origin {
+                    origin_up_depth: *origin_up,
+                },
+                "prefix" => crate::elf_relocate::RelocateMode::Prefix {
+                    dest_store: dest_store.clone(),
+                },
+                other => {
+                    return Err(RunError::Build(format!(
+                        "unsupported --mode '{other}' (expected 'origin' or 'prefix')"
+                    )));
+                }
+            };
+            let receipt = crate::elf_relocate::relocate_cli_target(
+                path.as_deref(),
+                dir.as_deref(),
+                out.as_deref(),
+                &relocate_mode,
+            )?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "schema={} mode={} processed={} relocated={} skipped_non_elf={} target={}",
+                    receipt.schema,
+                    receipt.mode,
+                    receipt.processed_files,
+                    receipt.relocated_files,
+                    receipt.skipped_non_elf,
+                    receipt.target.display(),
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::StoreldEmit {
+            libs,
+            elf_binary,
+            store_prefix,
+            arch,
+            origin_relative,
+            origin_base_dir,
+            out_asm,
+            out_c_loader,
+            stamp_binary,
+        } => {
+            let opts = crate::storeld_codegen::StoreldEmitOptions {
+                arch: arch.unwrap_or_else(crate::storeld_codegen::host_elf64_arch),
+                origin_relative: *origin_relative,
+                origin_base_dir: origin_base_dir.clone(),
+                out_asm: out_asm.clone(),
+                out_c_loader: out_c_loader.clone(),
+                stamp_binary: stamp_binary.clone(),
+            };
+            let report =
+                crate::storeld_codegen::emit_storeld_from_inputs(libs, elf_binary.as_deref(), store_prefix, &opts)?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "schema={} arch={} libraries={} base_slots={} symbols={} got_slots=0 dlsym_calls=0 asm={} loader={}",
+                    report.schema,
+                    report.arch.as_str(),
+                    report.library_count,
+                    report.base_pointer_slots,
+                    report.symbol_count,
+                    report.out_asm.display(),
+                    report.out_c_loader.display(),
+                );
+            }
+            return Ok(());
+        }
+        ElfAction::StoreldBench {
+            libs,
+            arch,
+            store_prefix,
+            synthetic_libs,
+            symbols_per_lib,
+            iterations,
+            run_live,
+        } => {
+            let report = crate::storeld_codegen::run_storeld_bench(
+                libs,
+                arch.unwrap_or_else(crate::storeld_codegen::host_elf64_arch),
+                store_prefix,
+                *synthetic_libs,
+                *symbols_per_lib,
+                *iterations,
+                *run_live,
+            )?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "schema={} arch={} libraries={} base_slots={} symbols={} codegen_us={}",
+                    report.schema,
+                    report.arch.as_str(),
+                    report.library_count,
+                    report.base_pointer_slots,
+                    report.symbol_count,
+                    report.codegen_elapsed_us,
+                );
+                if let Some(live) = &report.live_run {
+                    println!(
+                        "  live iterations={} checksum={} storeld_us={} baseline_us={} speedup={:.2}x",
+                        live.iterations,
+                        live.storeld_checksum,
+                        live.storeld_exec_us,
+                        live.baseline_exec_us,
+                        live.speedup_ratio,
+                    );
+                }
+            }
+            return Ok(());
+        }
         ElfAction::Stamp {
             elf_path,
             payload,
@@ -21033,6 +21311,66 @@ mod eval_cache_cli_tests {
             .is_ok()
         );
         assert!(parse_eval_args(&["mantle", "elf", "shrinkwrap", "/bin/sh", "--storeld"]).is_ok());
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "elf",
+                "make-relocatable",
+                "--mode",
+                "origin",
+                "/tmp/app",
+                "--json",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "elf",
+                "make-relocatable",
+                "--mode",
+                "prefix",
+                "--dest-store",
+                "/mantle/store",
+                "--dir",
+                "/tmp/entry",
+                "--json",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "elf",
+                "storeld-emit",
+                "--lib",
+                "/mantle/store/a-foo/lib/libfoo.so",
+                "--arch",
+                "aarch64",
+                "--origin-relative",
+                "--out-asm",
+                "/tmp/stubs.s",
+                "--out-c-loader",
+                "/tmp/loader.c",
+                "--stamp-binary",
+                "/tmp/app",
+                "--json",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_eval_args(&[
+                "mantle",
+                "elf",
+                "storeld-bench",
+                "--libs",
+                "2",
+                "--symbols-per-lib",
+                "8",
+                "--json",
+            ])
+            .is_ok()
+        );
         assert!(parse_eval_args(&["mantle", "completions", "fish"]).is_ok());
         assert!(parse_eval_args(&["mantle", "_complete", "subcommands", "se"]).is_ok());
         assert!(

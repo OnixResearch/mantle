@@ -2,12 +2,20 @@
 //! constant-memory O(1) ELF64 provenance stamping, and hermetic OCI
 //! `security.capability` PAX xattr tar emission.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::{self};
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::errors::RunError;
 
@@ -65,6 +73,7 @@ const STB_WEAK: u8 = 2;
 
 const MANTLE_NOTE_OWNER: &[u8] = b"MANTLE\0";
 const MANTLE_PROVENANCE_NOTE_TYPE: u32 = 0x4d41_4e54; // "MANT"
+const MANTLE_STORELD_NOTE_TYPE: u32 = 0x5354_4c44; // "STLD"
 
 const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
 const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
@@ -155,10 +164,7 @@ pub fn plan_shrinkwrap_elf64(
     let dynamic = parse_dynamic_strings(elf_bytes)?;
 
     let raw_runpath = dynamic.runpath.or(dynamic.rpath).unwrap_or_default();
-    let origin_dir = elf_path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let origin_dir = elf_path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
 
     let runpath_dirs: Vec<String> = raw_runpath
         .split(':')
@@ -219,16 +225,9 @@ pub fn plan_shrinkwrap_elf64(
 }
 
 /// Reads an ELF64 file from disk and computes its Shrinkwrap plan.
-pub fn inspect_and_plan_shrinkwrap_file(
-    elf_path: &Path,
-    store_prefix: &str,
-) -> Result<ShrinkwrapPlan, RunError> {
-    let bytes = fs::read(elf_path).map_err(|err| {
-        RunError::Internal(format!(
-            "failed to read ELF binary {}: {err}",
-            elf_path.display()
-        ))
-    })?;
+pub fn inspect_and_plan_shrinkwrap_file(elf_path: &Path, store_prefix: &str) -> Result<ShrinkwrapPlan, RunError> {
+    let bytes = fs::read(elf_path)
+        .map_err(|err| RunError::Internal(format!("failed to read ELF binary {}: {err}", elf_path.display())))?;
     plan_shrinkwrap_elf64(&bytes, elf_path, store_prefix)
 }
 
@@ -237,16 +236,9 @@ pub fn inspect_and_plan_shrinkwrap_file(
 /// Parses undefined `STT_FUNC` and `STT_OBJECT` symbols from `.dynsym` of `elf_path`
 /// and resolves their exact `st_value` offsets inside the resolved immutable `DT_NEEDED`
 /// shared libraries on disk in `DT_NEEDED` order.
-pub fn build_storeld_table_for_elf64(
-    elf_path: &Path,
-    store_prefix: &str,
-) -> Result<StoreldTable, RunError> {
-    let elf_bytes = fs::read(elf_path).map_err(|err| {
-        RunError::Internal(format!(
-            "failed to read ELF binary {}: {err}",
-            elf_path.display()
-        ))
-    })?;
+pub fn build_storeld_table_for_elf64(elf_path: &Path, store_prefix: &str) -> Result<StoreldTable, RunError> {
+    let elf_bytes = fs::read(elf_path)
+        .map_err(|err| RunError::Internal(format!("failed to read ELF binary {}: {err}", elf_path.display())))?;
     let plan = plan_shrinkwrap_elf64(&elf_bytes, elf_path, store_prefix)?;
     let mut pending_undefs = parse_undefined_dynsyms(&elf_bytes)?;
 
@@ -255,10 +247,7 @@ pub fn build_storeld_table_for_elf64(
 
     for entry in &plan.resolved_needed {
         let lib_bytes = fs::read(&entry.resolved_store_path).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read DT_NEEDED library {}: {err}",
-                entry.resolved_store_path
-            ))
+            RunError::Internal(format!("failed to read DT_NEEDED library {}: {err}", entry.resolved_store_path))
         })?;
         let exports = parse_defined_dynsyms(&lib_bytes)?;
 
@@ -290,6 +279,47 @@ pub fn build_storeld_table_for_elf64(
     })
 }
 
+/// Extracts all defined global/weak exported function (`STT_FUNC`) symbol offsets from an
+/// immutable ELF64 shared library image, skipping toolchain CRT boilerplate symbols.
+pub fn extract_exported_func_symbols_elf64(lib_bytes: &[u8]) -> Result<BTreeMap<String, u64>, RunError> {
+    parse_defined_func_dynsyms(lib_bytes)
+}
+
+/// Builds a `storeld` pre-resolved immutable function symbol offset index directly from one or
+/// more immutable ELF64 shared libraries (`.so`), preserving library order so earlier libraries
+/// win on symbol interposition.
+pub fn build_storeld_table_for_libraries(lib_paths: &[PathBuf], store_prefix: &str) -> Result<StoreldTable, RunError> {
+    let mut seen_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut libraries = Vec::with_capacity(lib_paths.len());
+    let mut total_symbols: usize = 0;
+
+    for lib_path in lib_paths {
+        let lib_bytes = fs::read(lib_path).map_err(|err| {
+            RunError::Internal(format!("failed to read storeld library {}: {err}", lib_path.display()))
+        })?;
+        let all_funcs = parse_defined_func_dynsyms(&lib_bytes)?;
+        let mut owned_symbols = BTreeMap::new();
+        for (name, st_value) in all_funcs {
+            if seen_symbols.insert(name.clone()) {
+                owned_symbols.insert(name, st_value);
+            }
+        }
+        let store_path = lib_path.to_string_lossy().into_owned();
+        total_symbols = total_symbols.saturating_add(owned_symbols.len());
+        libraries.push(StoreldLibraryEntry {
+            store_hash: extract_store_hash(&store_path, store_prefix),
+            store_path,
+            symbols: owned_symbols,
+        });
+    }
+
+    Ok(StoreldTable {
+        schema: STORELD_SCHEMA_V1.to_string(),
+        libraries,
+        symbol_count: total_symbols,
+    })
+}
+
 /// Stamps an ELF64 binary with a `.note.mantle.provenance` `SHT_NOTE` section in
 /// strictly constant O(1) memory relative to total binary size.
 ///
@@ -300,33 +330,39 @@ pub fn stamp_elf_provenance_constant_memory(
     elf_path: &Path,
     provenance_json: &[u8],
 ) -> Result<ElfStampReport, RunError> {
-    if provenance_json.len() > MAX_NOTE_BYTES {
+    stamp_elf_note_constant_memory(elf_path, PROVENANCE_NOTE_SECTION, MANTLE_PROVENANCE_NOTE_TYPE, provenance_json)
+}
+
+/// Stamps an ELF64 binary with a `.note.mantle.storeld` read-only `SHT_NOTE` section in
+/// strictly constant O(1) memory relative to total binary size.
+pub fn stamp_elf_storeld_note_constant_memory(
+    elf_path: &Path,
+    storeld_json: &[u8],
+) -> Result<ElfStampReport, RunError> {
+    stamp_elf_note_constant_memory(elf_path, STORELD_SECTION_NAME, MANTLE_STORELD_NOTE_TYPE, storeld_json)
+}
+
+fn stamp_elf_note_constant_memory(
+    elf_path: &Path,
+    section_name: &str,
+    note_type: u32,
+    payload: &[u8],
+) -> Result<ElfStampReport, RunError> {
+    if payload.len() > MAX_NOTE_BYTES {
         return Err(RunError::Internal(format!(
-            "provenance payload exceeds maximum size ({} > {MAX_NOTE_BYTES})",
-            provenance_json.len()
+            "note payload for {section_name} exceeds maximum size ({} > {MAX_NOTE_BYTES})",
+            payload.len()
         )));
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(elf_path)
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to open ELF binary {} for stamping: {err}",
-                elf_path.display()
-            ))
-        })?;
+    let mut file = OpenOptions::new().read(true).write(true).open(elf_path).map_err(|err| {
+        RunError::Internal(format!("failed to open ELF binary {} for stamping: {err}", elf_path.display()))
+    })?;
 
     let mut ehdr = [0u8; ELF64_EHDR_SIZE];
-    file.seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_exact(&mut ehdr))
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read 64-byte ELF header of {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+    file.seek(SeekFrom::Start(0)).and_then(|_| file.read_exact(&mut ehdr)).map_err(|err| {
+        RunError::Internal(format!("failed to read 64-byte ELF header of {}: {err}", elf_path.display()))
+    })?;
     validate_elf64_le_header(&ehdr)?;
 
     let e_shoff = read_u64_le(&ehdr, 40);
@@ -335,10 +371,7 @@ pub fn stamp_elf_provenance_constant_memory(
     let e_shstrndx = read_u16_le(&ehdr, 62);
 
     if usize::from(e_shentsize) != ELF64_SHDR_SIZE || e_shoff == 0 || e_shnum == 0 {
-        return Err(RunError::Internal(format!(
-            "ELF binary {} has no valid section header table",
-            elf_path.display()
-        )));
+        return Err(RunError::Internal(format!("ELF binary {} has no valid section header table", elf_path.display())));
     }
     if e_shstrndx == SHN_XINDEX || e_shstrndx >= e_shnum {
         return Err(RunError::Internal(format!(
@@ -351,50 +384,34 @@ pub fn stamp_elf_provenance_constant_memory(
         .checked_mul(ELF64_SHDR_SIZE)
         .ok_or_else(|| RunError::Internal("section header table size overflow".to_string()))?;
     let mut shdr_bytes = vec![0u8; shdr_table_len];
-    file.seek(SeekFrom::Start(e_shoff))
-        .and_then(|_| file.read_exact(&mut shdr_bytes))
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read section header table of {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+    file.seek(SeekFrom::Start(e_shoff)).and_then(|_| file.read_exact(&mut shdr_bytes)).map_err(|err| {
+        RunError::Internal(format!("failed to read section header table of {}: {err}", elf_path.display()))
+    })?;
 
     let shstr_base = usize::from(e_shstrndx) * ELF64_SHDR_SIZE;
     let shstr_off = read_u64_le(&shdr_bytes, shstr_base + 24);
     let shstr_size_u64 = read_u64_le(&shdr_bytes, shstr_base + 32);
-    let shstr_size = usize::try_from(shstr_size_u64).map_err(|_| {
-        RunError::Internal(".shstrtab size exceeds addressable range".to_string())
-    })?;
+    let shstr_size = usize::try_from(shstr_size_u64)
+        .map_err(|_| RunError::Internal(".shstrtab size exceeds addressable range".to_string()))?;
     if shstr_size > MAX_SHSTRTAB_BYTES {
-        return Err(RunError::Internal(format!(
-            ".shstrtab size {shstr_size} exceeds limit {MAX_SHSTRTAB_BYTES}"
-        )));
+        return Err(RunError::Internal(format!(".shstrtab size {shstr_size} exceeds limit {MAX_SHSTRTAB_BYTES}")));
     }
 
     let mut shstrtab = vec![0u8; shstr_size];
     file.seek(SeekFrom::Start(shstr_off))
         .and_then(|_| file.read_exact(&mut shstrtab))
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read .shstrtab of {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+        .map_err(|err| RunError::Internal(format!("failed to read .shstrtab of {}: {err}", elf_path.display())))?;
 
-    let existing_idx = find_section_index_by_name(&shdr_bytes, &shstrtab, PROVENANCE_NOTE_SECTION);
-    let note_payload = encode_mantle_note(provenance_json)?;
+    let existing_idx = find_section_index_by_name(&shdr_bytes, &shstrtab, section_name);
+    let note_payload = encode_mantle_note(note_type, payload)?;
 
-    let file_size_before = file.seek(SeekFrom::End(0)).map_err(|err| {
-        RunError::Internal(format!("failed to seek to EOF of {}: {err}", elf_path.display()))
-    })?;
+    let file_size_before = file
+        .seek(SeekFrom::End(0))
+        .map_err(|err| RunError::Internal(format!("failed to seek to EOF of {}: {err}", elf_path.display())))?;
 
     let note_offset = align_file_eof(&mut file, file_size_before, 8)?;
     file.write_all(&note_payload).map_err(|err| {
-        RunError::Internal(format!(
-            "failed to write provenance note to {}: {err}",
-            elf_path.display()
-        ))
+        RunError::Internal(format!("failed to write {section_name} note to {}: {err}", elf_path.display()))
     })?;
     let mut cursor = note_offset
         .checked_add(u64::try_from(note_payload.len()).unwrap_or(u64::MAX))
@@ -406,31 +423,21 @@ pub fn stamp_elf_provenance_constant_memory(
         write_u64_le(&mut shdr_bytes, base + 8, 0);
         write_u64_le(&mut shdr_bytes, base + 16, 0);
         write_u64_le(&mut shdr_bytes, base + 24, note_offset);
-        write_u64_le(
-            &mut shdr_bytes,
-            base + 32,
-            u64::try_from(note_payload.len()).unwrap_or(u64::MAX),
-        );
+        write_u64_le(&mut shdr_bytes, base + 32, u64::try_from(note_payload.len()).unwrap_or(u64::MAX));
         write_u64_le(&mut shdr_bytes, base + 48, 4);
         e_shnum
     } else {
         if e_shnum >= u16::MAX - 1 {
-            return Err(RunError::Internal(
-                "ELF binary already has maximum number of section headers".to_string(),
-            ));
+            return Err(RunError::Internal("ELF binary already has maximum number of section headers".to_string()));
         }
-        let name_offset = u32::try_from(shstrtab.len()).map_err(|_| {
-            RunError::Internal(".shstrtab name offset overflow".to_string())
-        })?;
-        shstrtab.extend_from_slice(PROVENANCE_NOTE_SECTION.as_bytes());
+        let name_offset = u32::try_from(shstrtab.len())
+            .map_err(|_| RunError::Internal(".shstrtab name offset overflow".to_string()))?;
+        shstrtab.extend_from_slice(section_name.as_bytes());
         shstrtab.push(0);
 
         let new_shstr_off = align_file_eof(&mut file, cursor, 8)?;
         file.write_all(&shstrtab).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to write updated .shstrtab to {}: {err}",
-                elf_path.display()
-            ))
+            RunError::Internal(format!("failed to write updated .shstrtab to {}: {err}", elf_path.display()))
         })?;
         cursor = new_shstr_off
             .checked_add(u64::try_from(shstrtab.len()).unwrap_or(u64::MAX))
@@ -438,11 +445,7 @@ pub fn stamp_elf_provenance_constant_memory(
 
         // Update .shstrtab section header to point to the extended string table.
         write_u64_le(&mut shdr_bytes, shstr_base + 24, new_shstr_off);
-        write_u64_le(
-            &mut shdr_bytes,
-            shstr_base + 32,
-            u64::try_from(shstrtab.len()).unwrap_or(u64::MAX),
-        );
+        write_u64_le(&mut shdr_bytes, shstr_base + 32, u64::try_from(shstrtab.len()).unwrap_or(u64::MAX));
 
         let mut note_shdr = [0u8; ELF64_SHDR_SIZE];
         write_u32_le(&mut note_shdr, 0, name_offset);
@@ -450,11 +453,7 @@ pub fn stamp_elf_provenance_constant_memory(
         write_u64_le(&mut note_shdr, 8, 0); // sh_flags (non-SHF_ALLOC)
         write_u64_le(&mut note_shdr, 16, 0); // sh_addr
         write_u64_le(&mut note_shdr, 24, note_offset);
-        write_u64_le(
-            &mut note_shdr,
-            32,
-            u64::try_from(note_payload.len()).unwrap_or(u64::MAX),
-        );
+        write_u64_le(&mut note_shdr, 32, u64::try_from(note_payload.len()).unwrap_or(u64::MAX));
         write_u32_le(&mut note_shdr, 40, 0); // sh_link
         write_u32_le(&mut note_shdr, 44, 0); // sh_info
         write_u64_le(&mut note_shdr, 48, 4); // sh_addralign
@@ -466,10 +465,7 @@ pub fn stamp_elf_provenance_constant_memory(
 
     let new_shoff = align_file_eof(&mut file, cursor, 8)?;
     file.write_all(&shdr_bytes).map_err(|err| {
-        RunError::Internal(format!(
-            "failed to write updated section header table to {}: {err}",
-            elf_path.display()
-        ))
+        RunError::Internal(format!("failed to write updated section header table to {}: {err}", elf_path.display()))
     })?;
     let file_size_after = new_shoff
         .checked_add(u64::try_from(shdr_bytes.len()).unwrap_or(u64::MAX))
@@ -480,17 +476,12 @@ pub fn stamp_elf_provenance_constant_memory(
     file.seek(SeekFrom::Start(0))
         .and_then(|_| file.write_all(&ehdr))
         .and_then(|_| file.flush())
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to update ELF header of {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+        .map_err(|err| RunError::Internal(format!("failed to update ELF header of {}: {err}", elf_path.display())))?;
 
     Ok(ElfStampReport {
         elf_path: elf_path.to_path_buf(),
-        section_name: PROVENANCE_NOTE_SECTION.to_string(),
-        payload_bytes: provenance_json.len(),
+        section_name: section_name.to_string(),
+        payload_bytes: payload.len(),
         note_offset,
         new_shoff,
         section_count: new_shnum,
@@ -502,20 +493,26 @@ pub fn stamp_elf_provenance_constant_memory(
 /// Reads the `.note.mantle.provenance` payload from an ELF64 binary in constant
 /// O(1) memory relative to total binary size using targeted `seek`/`read_exact`.
 pub fn read_elf_provenance_constant_memory(elf_path: &Path) -> Result<Option<Vec<u8>>, RunError> {
-    let mut file = File::open(elf_path).map_err(|err| {
-        RunError::Internal(format!(
-            "failed to open ELF binary {}: {err}",
-            elf_path.display()
-        ))
-    })?;
+    read_elf_note_constant_memory(elf_path, PROVENANCE_NOTE_SECTION, MANTLE_PROVENANCE_NOTE_TYPE)
+}
+
+/// Reads the `.note.mantle.storeld` payload from an ELF64 binary in constant
+/// O(1) memory relative to total binary size using targeted `seek`/`read_exact`.
+pub fn read_elf_storeld_note_constant_memory(elf_path: &Path) -> Result<Option<Vec<u8>>, RunError> {
+    read_elf_note_constant_memory(elf_path, STORELD_SECTION_NAME, MANTLE_STORELD_NOTE_TYPE)
+}
+
+fn read_elf_note_constant_memory(
+    elf_path: &Path,
+    section_name: &str,
+    expected_note_type: u32,
+) -> Result<Option<Vec<u8>>, RunError> {
+    let mut file = File::open(elf_path)
+        .map_err(|err| RunError::Internal(format!("failed to open ELF binary {}: {err}", elf_path.display())))?;
 
     let mut ehdr = [0u8; ELF64_EHDR_SIZE];
-    file.read_exact(&mut ehdr).map_err(|err| {
-        RunError::Internal(format!(
-            "failed to read ELF header of {}: {err}",
-            elf_path.display()
-        ))
-    })?;
+    file.read_exact(&mut ehdr)
+        .map_err(|err| RunError::Internal(format!("failed to read ELF header of {}: {err}", elf_path.display())))?;
     validate_elf64_le_header(&ehdr)?;
 
     let e_shoff = read_u64_le(&ehdr, 40);
@@ -532,38 +529,24 @@ pub fn read_elf_provenance_constant_memory(elf_path: &Path) -> Result<Option<Vec
 
     let shdr_table_len = usize::from(e_shnum) * ELF64_SHDR_SIZE;
     let mut shdr_bytes = vec![0u8; shdr_table_len];
-    file.seek(SeekFrom::Start(e_shoff))
-        .and_then(|_| file.read_exact(&mut shdr_bytes))
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read section headers of {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+    file.seek(SeekFrom::Start(e_shoff)).and_then(|_| file.read_exact(&mut shdr_bytes)).map_err(|err| {
+        RunError::Internal(format!("failed to read section headers of {}: {err}", elf_path.display()))
+    })?;
 
     let shstr_base = usize::from(e_shstrndx) * ELF64_SHDR_SIZE;
     let shstr_off = read_u64_le(&shdr_bytes, shstr_base + 24);
-    let shstr_size = usize::try_from(read_u64_le(&shdr_bytes, shstr_base + 32)).map_err(|_| {
-        RunError::Internal(".shstrtab size overflow".to_string())
-    })?;
+    let shstr_size = usize::try_from(read_u64_le(&shdr_bytes, shstr_base + 32))
+        .map_err(|_| RunError::Internal(".shstrtab size overflow".to_string()))?;
     if shstr_size > MAX_SHSTRTAB_BYTES {
-        return Err(RunError::Internal(format!(
-            ".shstrtab size {shstr_size} exceeds limit {MAX_SHSTRTAB_BYTES}"
-        )));
+        return Err(RunError::Internal(format!(".shstrtab size {shstr_size} exceeds limit {MAX_SHSTRTAB_BYTES}")));
     }
 
     let mut shstrtab = vec![0u8; shstr_size];
     file.seek(SeekFrom::Start(shstr_off))
         .and_then(|_| file.read_exact(&mut shstrtab))
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read .shstrtab of {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+        .map_err(|err| RunError::Internal(format!("failed to read .shstrtab of {}: {err}", elf_path.display())))?;
 
-    let Some(idx) = find_section_index_by_name(&shdr_bytes, &shstrtab, PROVENANCE_NOTE_SECTION)
-    else {
+    let Some(idx) = find_section_index_by_name(&shdr_bytes, &shstrtab, section_name) else {
         return Ok(None);
     };
 
@@ -571,30 +554,22 @@ pub fn read_elf_provenance_constant_memory(elf_path: &Path) -> Result<Option<Vec
     let sh_type = read_u32_le(&shdr_bytes, base + 4);
     if sh_type != SHT_NOTE {
         return Err(RunError::Internal(format!(
-            "section {PROVENANCE_NOTE_SECTION} has unexpected type {sh_type} (expected SHT_NOTE)"
+            "section {section_name} has unexpected type {sh_type} (expected SHT_NOTE)"
         )));
     }
     let note_off = read_u64_le(&shdr_bytes, base + 24);
-    let note_size = usize::try_from(read_u64_le(&shdr_bytes, base + 32)).map_err(|_| {
-        RunError::Internal("provenance note size overflow".to_string())
-    })?;
+    let note_size = usize::try_from(read_u64_le(&shdr_bytes, base + 32))
+        .map_err(|_| RunError::Internal("ELF note size overflow".to_string()))?;
     if note_size > MAX_NOTE_BYTES {
-        return Err(RunError::Internal(format!(
-            "provenance note size {note_size} exceeds limit {MAX_NOTE_BYTES}"
-        )));
+        return Err(RunError::Internal(format!("ELF note size {note_size} exceeds limit {MAX_NOTE_BYTES}")));
     }
 
     let mut note_buf = vec![0u8; note_size];
-    file.seek(SeekFrom::Start(note_off))
-        .and_then(|_| file.read_exact(&mut note_buf))
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read provenance note from {}: {err}",
-                elf_path.display()
-            ))
-        })?;
+    file.seek(SeekFrom::Start(note_off)).and_then(|_| file.read_exact(&mut note_buf)).map_err(|err| {
+        RunError::Internal(format!("failed to read {section_name} note from {}: {err}", elf_path.display()))
+    })?;
 
-    decode_mantle_note(&note_buf).map(Some)
+    decode_mantle_note(&note_buf, expected_note_type).map(Some)
 }
 
 /// Encodes Linux file capabilities into the exact 20-byte little-endian kernel
@@ -633,13 +608,9 @@ pub fn append_file_with_linux_caps_to_tar<W: Write>(
 ) -> Result<(), RunError> {
     if !caps.is_empty() {
         let cap_xattr = encode_vfs_cap_v2(caps, true);
-        builder
-            .append_pax_extensions([(PAX_XATTR_SECURITY_CAPABILITY, &cap_xattr[..])])
-            .map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to append PAX security.capability header for {tar_path}: {err}"
-                ))
-            })?;
+        builder.append_pax_extensions([(PAX_XATTR_SECURITY_CAPABILITY, &cap_xattr[..])]).map_err(|err| {
+            RunError::Internal(format!("failed to append PAX security.capability header for {tar_path}: {err}"))
+        })?;
     }
 
     let mut header = tar::Header::new_ustar();
@@ -653,11 +624,7 @@ pub fn append_file_with_linux_caps_to_tar<W: Write>(
 
     builder
         .append_data(&mut header, tar_path, data)
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to append tar file entry {tar_path}: {err}"
-            ))
-        })
+        .map_err(|err| RunError::Internal(format!("failed to append tar file entry {tar_path}: {err}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -687,16 +654,10 @@ fn validate_elf64_le_header(bytes: &[u8]) -> Result<(), RunError> {
         return Err(RunError::Internal("not an ELF binary (invalid magic)".to_string()));
     }
     if bytes[4] != ELFCLASS64 {
-        return Err(RunError::Internal(format!(
-            "unsupported ELF class {} (expected ELFCLASS64)",
-            bytes[4]
-        )));
+        return Err(RunError::Internal(format!("unsupported ELF class {} (expected ELFCLASS64)", bytes[4])));
     }
     if bytes[5] != ELFDATA2LSB {
-        return Err(RunError::Internal(format!(
-            "unsupported ELF endianness {} (expected little-endian)",
-            bytes[5]
-        )));
+        return Err(RunError::Internal(format!("unsupported ELF endianness {} (expected little-endian)", bytes[5])));
     }
     Ok(())
 }
@@ -750,13 +711,11 @@ fn parse_sections(bytes: &[u8]) -> Result<Vec<Elf64Section>, RunError> {
 fn parse_dynamic_strings(bytes: &[u8]) -> Result<DynamicStrings, RunError> {
     let sections = parse_sections(bytes)?;
     if let Some(dyn_sec) = sections.iter().find(|s| s.sh_type == SHT_DYNAMIC) {
-        let strtab_sec = sections.get(dyn_sec.sh_link).ok_or_else(|| {
-            RunError::Internal("SHT_DYNAMIC sh_link out of range".to_string())
-        })?;
+        let strtab_sec = sections
+            .get(dyn_sec.sh_link)
+            .ok_or_else(|| RunError::Internal("SHT_DYNAMIC sh_link out of range".to_string()))?;
         if strtab_sec.sh_type != SHT_STRTAB {
-            return Err(RunError::Internal(
-                "SHT_DYNAMIC sh_link does not reference SHT_STRTAB".to_string(),
-            ));
+            return Err(RunError::Internal("SHT_DYNAMIC sh_link does not reference SHT_STRTAB".to_string()));
         }
         let dyn_slice = &bytes[dyn_sec.sh_offset..dyn_sec.sh_offset + dyn_sec.sh_size];
         let strtab_slice = &bytes[strtab_sec.sh_offset..strtab_sec.sh_offset + strtab_sec.sh_size];
@@ -859,10 +818,7 @@ fn parse_dynamic_via_program_headers(bytes: &[u8]) -> Result<DynamicStrings, Run
     decode_dynamic_entries(dyn_slice, &bytes[strtab_off..strtab_end])
 }
 
-fn decode_dynamic_entries(
-    dyn_slice: &[u8],
-    strtab: &[u8],
-) -> Result<DynamicStrings, RunError> {
+fn decode_dynamic_entries(dyn_slice: &[u8], strtab: &[u8]) -> Result<DynamicStrings, RunError> {
     let mut needed = Vec::new();
     let mut runpath = None;
     let mut rpath = None;
@@ -875,32 +831,25 @@ fn decode_dynamic_entries(
         }
         match tag {
             DT_NEEDED => {
-                let off = usize::try_from(val).map_err(|_| {
-                    RunError::Internal("DT_NEEDED string offset overflow".to_string())
-                })?;
+                let off = usize::try_from(val)
+                    .map_err(|_| RunError::Internal("DT_NEEDED string offset overflow".to_string()))?;
                 needed.push(read_c_string(strtab, off)?);
             }
             DT_RUNPATH => {
-                let off = usize::try_from(val).map_err(|_| {
-                    RunError::Internal("DT_RUNPATH string offset overflow".to_string())
-                })?;
+                let off = usize::try_from(val)
+                    .map_err(|_| RunError::Internal("DT_RUNPATH string offset overflow".to_string()))?;
                 runpath = Some(read_c_string(strtab, off)?);
             }
             DT_RPATH => {
-                let off = usize::try_from(val).map_err(|_| {
-                    RunError::Internal("DT_RPATH string offset overflow".to_string())
-                })?;
+                let off = usize::try_from(val)
+                    .map_err(|_| RunError::Internal("DT_RPATH string offset overflow".to_string()))?;
                 rpath = Some(read_c_string(strtab, off)?);
             }
             _ => {}
         }
     }
 
-    Ok(DynamicStrings {
-        needed,
-        runpath,
-        rpath,
-    })
+    Ok(DynamicStrings { needed, runpath, rpath })
 }
 
 fn parse_undefined_dynsyms(bytes: &[u8]) -> Result<BTreeSet<String>, RunError> {
@@ -908,9 +857,9 @@ fn parse_undefined_dynsyms(bytes: &[u8]) -> Result<BTreeSet<String>, RunError> {
     let Some(dynsym) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) else {
         return Ok(BTreeSet::new());
     };
-    let strtab_sec = sections.get(dynsym.sh_link).ok_or_else(|| {
-        RunError::Internal("SHT_DYNSYM sh_link out of range".to_string())
-    })?;
+    let strtab_sec = sections
+        .get(dynsym.sh_link)
+        .ok_or_else(|| RunError::Internal("SHT_DYNSYM sh_link out of range".to_string()))?;
     let entsize = if dynsym.sh_entsize == 0 {
         ELF64_SYM_SIZE
     } else {
@@ -946,9 +895,9 @@ fn parse_defined_dynsyms(bytes: &[u8]) -> Result<BTreeMap<String, u64>, RunError
     let Some(dynsym) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) else {
         return Ok(BTreeMap::new());
     };
-    let strtab_sec = sections.get(dynsym.sh_link).ok_or_else(|| {
-        RunError::Internal("library SHT_DYNSYM sh_link out of range".to_string())
-    })?;
+    let strtab_sec = sections
+        .get(dynsym.sh_link)
+        .ok_or_else(|| RunError::Internal("library SHT_DYNSYM sh_link out of range".to_string()))?;
     let entsize = if dynsym.sh_entsize == 0 {
         ELF64_SYM_SIZE
     } else {
@@ -969,10 +918,7 @@ fn parse_defined_dynsyms(bytes: &[u8]) -> Result<BTreeMap<String, u64>, RunError
         let st_shndx = read_u16_le(sym, 6);
         let st_value = read_u64_le(sym, 8);
 
-        if st_shndx != SHN_UNDEF
-            && (st_bind == STB_GLOBAL || st_bind == STB_WEAK)
-            && st_name != 0
-        {
+        if st_shndx != SHN_UNDEF && (st_bind == STB_GLOBAL || st_bind == STB_WEAK) && st_name != 0 {
             let name = read_c_string(strtab, st_name)?;
             if !name.is_empty() {
                 match exports.get(&name) {
@@ -988,11 +934,87 @@ fn parse_defined_dynsyms(bytes: &[u8]) -> Result<BTreeMap<String, u64>, RunError
     Ok(exports.into_iter().map(|(k, (_, v))| (k, v)).collect())
 }
 
-fn find_section_index_by_name(
-    shdr_bytes: &[u8],
-    shstrtab: &[u8],
-    target_name: &str,
-) -> Option<usize> {
+fn is_crt_reserved_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        "_init"
+            | "_fini"
+            | "_start"
+            | "__libc_start_main"
+            | "__cxa_finalize"
+            | "__gmon_start__"
+            | "_ITM_registerTMCloneTable"
+            | "_ITM_deregisterTMCloneTable"
+            | "register_tm_clones"
+            | "deregister_tm_clones"
+            | "__do_global_dtors_aux"
+            | "frame_dummy"
+    )
+}
+
+fn is_valid_c_symbol_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn parse_defined_func_dynsyms(bytes: &[u8]) -> Result<BTreeMap<String, u64>, RunError> {
+    validate_elf64_le_header(bytes)?;
+    let sections = parse_sections(bytes)?;
+    let Some(dynsym) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) else {
+        return Ok(BTreeMap::new());
+    };
+    let strtab_sec = sections
+        .get(dynsym.sh_link)
+        .ok_or_else(|| RunError::Internal("library SHT_DYNSYM sh_link out of range".to_string()))?;
+    let entsize = if dynsym.sh_entsize == 0 {
+        ELF64_SYM_SIZE
+    } else {
+        dynsym.sh_entsize
+    };
+    if entsize < ELF64_SYM_SIZE {
+        return Err(RunError::Internal("invalid library SHT_DYNSYM entsize".to_string()));
+    }
+
+    let sym_slice = &bytes[dynsym.sh_offset..dynsym.sh_offset + dynsym.sh_size];
+    let strtab = &bytes[strtab_sec.sh_offset..strtab_sec.sh_offset + strtab_sec.sh_size];
+    let mut exports: BTreeMap<String, (u8, u64)> = BTreeMap::new();
+
+    for sym in sym_slice.chunks_exact(entsize).take(MAX_SYMBOLS) {
+        let st_name = usize::try_from(read_u32_le(sym, 0)).unwrap_or(usize::MAX);
+        let st_info = sym[4];
+        let st_bind = st_info >> 4;
+        let st_type = st_info & 0x0f;
+        let st_shndx = read_u16_le(sym, 6);
+        let st_value = read_u64_le(sym, 8);
+
+        if st_shndx != SHN_UNDEF
+            && st_type == STT_FUNC
+            && st_value != 0
+            && (st_bind == STB_GLOBAL || st_bind == STB_WEAK)
+            && st_name != 0
+        {
+            let name = read_c_string(strtab, st_name)?;
+            if is_valid_c_symbol_name(&name) && !is_crt_reserved_symbol(&name) {
+                match exports.get(&name) {
+                    Some(&(existing_bind, _)) if existing_bind == STB_GLOBAL => {}
+                    _ => {
+                        exports.insert(name, (st_bind, st_value));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(exports.into_iter().map(|(k, (_, v))| (k, v)).collect())
+}
+
+fn find_section_index_by_name(shdr_bytes: &[u8], shstrtab: &[u8], target_name: &str) -> Option<usize> {
     let shnum = shdr_bytes.len() / ELF64_SHDR_SIZE;
     for idx in 0..shnum {
         let base = idx * ELF64_SHDR_SIZE;
@@ -1006,11 +1028,11 @@ fn find_section_index_by_name(
     None
 }
 
-fn encode_mantle_note(payload: &[u8]) -> Result<Vec<u8>, RunError> {
+fn encode_mantle_note(note_type: u32, payload: &[u8]) -> Result<Vec<u8>, RunError> {
     let namesz = u32::try_from(MANTLE_NOTE_OWNER.len())
         .map_err(|_| RunError::Internal("note owner name length overflow".to_string()))?;
-    let descsz = u32::try_from(payload.len())
-        .map_err(|_| RunError::Internal("note payload length overflow".to_string()))?;
+    let descsz =
+        u32::try_from(payload.len()).map_err(|_| RunError::Internal("note payload length overflow".to_string()))?;
 
     let padded_name_len = align_up_usize(MANTLE_NOTE_OWNER.len(), 4);
     let padded_desc_len = align_up_usize(payload.len(), 4);
@@ -1018,7 +1040,7 @@ fn encode_mantle_note(payload: &[u8]) -> Result<Vec<u8>, RunError> {
     let mut out = Vec::with_capacity(12 + padded_name_len + padded_desc_len);
     out.extend_from_slice(&namesz.to_le_bytes());
     out.extend_from_slice(&descsz.to_le_bytes());
-    out.extend_from_slice(&MANTLE_PROVENANCE_NOTE_TYPE.to_le_bytes());
+    out.extend_from_slice(&note_type.to_le_bytes());
     out.extend_from_slice(MANTLE_NOTE_OWNER);
     out.resize(12 + padded_name_len, 0);
     out.extend_from_slice(payload);
@@ -1026,17 +1048,17 @@ fn encode_mantle_note(payload: &[u8]) -> Result<Vec<u8>, RunError> {
     Ok(out)
 }
 
-fn decode_mantle_note(note_bytes: &[u8]) -> Result<Vec<u8>, RunError> {
+fn decode_mantle_note(note_bytes: &[u8], expected_note_type: u32) -> Result<Vec<u8>, RunError> {
     if note_bytes.len() < 12 {
-        return Err(RunError::Internal("ELF provenance note header truncated".to_string()));
+        return Err(RunError::Internal("ELF note header truncated".to_string()));
     }
     let namesz = usize::try_from(read_u32_le(note_bytes, 0)).unwrap_or(usize::MAX);
     let descsz = usize::try_from(read_u32_le(note_bytes, 4)).unwrap_or(usize::MAX);
     let note_type = read_u32_le(note_bytes, 8);
 
-    if note_type != MANTLE_PROVENANCE_NOTE_TYPE {
+    if note_type != expected_note_type {
         return Err(RunError::Internal(format!(
-            "unexpected ELF provenance note type {note_type:#x}"
+            "unexpected ELF note type {note_type:#x} (expected {expected_note_type:#x})"
         )));
     }
     let padded_name = align_up_usize(namesz, 4);
@@ -1054,9 +1076,7 @@ fn decode_mantle_note(note_bytes: &[u8]) -> Result<Vec<u8>, RunError> {
         return Err(RunError::Internal("ELF provenance note payload truncated".to_string()));
     }
     if &note_bytes[12..name_end] != MANTLE_NOTE_OWNER {
-        return Err(RunError::Internal(
-            "unexpected ELF provenance note owner".to_string(),
-        ));
+        return Err(RunError::Internal("unexpected ELF provenance note owner".to_string()));
     }
 
     Ok(note_bytes[desc_start..desc_end].to_vec())
@@ -1069,9 +1089,8 @@ fn align_file_eof(file: &mut File, current_pos: u64, align: u64) -> Result<u64, 
     }
     let pad = usize::try_from(align - rem).unwrap_or(0);
     let zeros = [0u8; 8];
-    file.write_all(&zeros[..pad]).map_err(|err| {
-        RunError::Internal(format!("failed to write ELF alignment padding: {err}"))
-    })?;
+    file.write_all(&zeros[..pad])
+        .map_err(|err| RunError::Internal(format!("failed to write ELF alignment padding: {err}")))?;
     current_pos
         .checked_add(u64::try_from(pad).unwrap_or(0))
         .ok_or_else(|| RunError::Internal("ELF aligned offset overflow".to_string()))
@@ -1112,9 +1131,7 @@ fn expand_origin(entry: &str, origin_dir: &str) -> String {
     if origin_dir.is_empty() {
         return entry.to_string();
     }
-    entry
-        .replace("${ORIGIN}", origin_dir)
-        .replace("$ORIGIN", origin_dir)
+    entry.replace("${ORIGIN}", origin_dir).replace("$ORIGIN", origin_dir)
 }
 
 fn extract_store_hash(store_path: &str, store_prefix: &str) -> String {
@@ -1134,12 +1151,7 @@ fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
@@ -1197,20 +1209,12 @@ mod tests {
     #[test]
     fn shrinkwrap_and_storeld_resolve_real_elf64_binary() {
         let elf_path = find_real_nix_elf_binary();
-        let plan = inspect_and_plan_shrinkwrap_file(&elf_path, "/nix/store")
-            .expect("plan shrinkwrap on real ELF64 binary");
+        let plan =
+            inspect_and_plan_shrinkwrap_file(&elf_path, "/nix/store").expect("plan shrinkwrap on real ELF64 binary");
 
         assert_eq!(plan.elf_path, elf_path);
-        assert!(
-            !plan.runpath_dirs.is_empty(),
-            "expected RUNPATH dirs in {}",
-            elf_path.display()
-        );
-        assert!(
-            !plan.resolved_needed.is_empty(),
-            "expected resolved DT_NEEDED entries in {}",
-            elf_path.display()
-        );
+        assert!(!plan.runpath_dirs.is_empty(), "expected RUNPATH dirs in {}", elf_path.display());
+        assert!(!plan.resolved_needed.is_empty(), "expected resolved DT_NEEDED entries in {}", elf_path.display());
         for entry in &plan.resolved_needed {
             assert!(
                 entry.resolved_store_path.starts_with("/nix/store/"),
@@ -1224,20 +1228,13 @@ mod tests {
             );
         }
 
-        let table = build_storeld_table_for_elf64(&elf_path, "/nix/store")
-            .expect("build storeld table on real ELF64 binary");
+        let table =
+            build_storeld_table_for_elf64(&elf_path, "/nix/store").expect("build storeld table on real ELF64 binary");
         assert_eq!(table.schema, STORELD_SCHEMA_V1);
         assert_eq!(table.libraries.len(), plan.resolved_needed.len());
+        assert!(table.symbol_count > 0, "expected non-zero pre-resolved symbol offsets for {}", elf_path.display());
         assert!(
-            table.symbol_count > 0,
-            "expected non-zero pre-resolved symbol offsets for {}",
-            elf_path.display()
-        );
-        assert!(
-            table
-                .libraries
-                .iter()
-                .any(|lib| !lib.symbols.is_empty() && !lib.store_hash.is_empty()),
+            table.libraries.iter().any(|lib| !lib.symbols.is_empty() && !lib.store_hash.is_empty()),
             "expected at least one library with resolved symbol offsets and store hash"
         );
     }
@@ -1253,14 +1250,11 @@ mod tests {
         fs::set_permissions(&dst_elf, perms).expect("chmod +x");
 
         // Unstamped copy has no provenance note yet.
-        assert_eq!(
-            read_elf_provenance_constant_memory(&dst_elf).expect("read unstamped"),
-            None
-        );
+        assert_eq!(read_elf_provenance_constant_memory(&dst_elf).expect("read unstamped"), None);
 
-        let payload = br#"{"schema":"mantle.provenance.v1","drv_hash":"blake3:deadbeef","sandbox_profile":"blake3:cafebabe"}"#;
-        let report = stamp_elf_provenance_constant_memory(&dst_elf, payload)
-            .expect("stamp provenance");
+        let payload =
+            br#"{"schema":"mantle.provenance.v1","drv_hash":"blake3:deadbeef","sandbox_profile":"blake3:cafebabe"}"#;
+        let report = stamp_elf_provenance_constant_memory(&dst_elf, payload).expect("stamp provenance");
         assert_eq!(report.section_name, PROVENANCE_NOTE_SECTION);
         assert_eq!(report.payload_bytes, payload.len());
         assert!(report.file_size_after > report.file_size_before);
@@ -1272,8 +1266,7 @@ mod tests {
 
         // Re-stamping updates in place without duplicating the section header.
         let payload_v2 = br#"{"schema":"mantle.provenance.v1","rev":2}"#;
-        let report_v2 = stamp_elf_provenance_constant_memory(&dst_elf, payload_v2)
-            .expect("restamp provenance");
+        let report_v2 = stamp_elf_provenance_constant_memory(&dst_elf, payload_v2).expect("restamp provenance");
         assert_eq!(report_v2.section_count, report.section_count);
         let read_back_v2 = read_elf_provenance_constant_memory(&dst_elf)
             .expect("read restamped")
@@ -1281,10 +1274,7 @@ mod tests {
         assert_eq!(read_back_v2, payload_v2);
 
         // Verify the stamped ELF64 binary STILL executes cleanly on Linux!
-        let output = Command::new(&dst_elf)
-            .arg("--version")
-            .output()
-            .expect("execute stamped ELF binary");
+        let output = Command::new(&dst_elf).arg("--version").output().expect("execute stamped ELF binary");
         assert!(
             output.status.success(),
             "stamped binary failed to execute: status={:?}, stderr={}",
@@ -1317,13 +1307,9 @@ mod tests {
         let mut tar_bytes = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_bytes);
-            append_file_with_linux_caps_to_tar(
-                &mut builder,
-                "bin/mantle-httpd",
-                b"#!/bin/sh\necho ok\n",
-                0o755,
-                &[LinuxCapability::CapNetBindService],
-            )
+            append_file_with_linux_caps_to_tar(&mut builder, "bin/mantle-httpd", b"#!/bin/sh\necho ok\n", 0o755, &[
+                LinuxCapability::CapNetBindService,
+            ])
             .expect("append file with linux caps");
             builder.finish().expect("finish tar");
         }

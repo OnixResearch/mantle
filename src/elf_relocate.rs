@@ -1,0 +1,1782 @@
+//! Pure-Rust ELF64 little-endian (`x86_64` & `aarch64`) relocator and sealed
+//! `VerifiedRelocatableElf` witness.
+//!
+//! Rewrites `PT_INTERP`, `DT_RUNPATH`, `DT_RPATH`, and absolute store `DT_NEEDED`
+//! references without invoking any external ELF patching or inspection binary:
+//!
+//! - `--mode origin`: rewrites `/nix/store/<entry>/...` and `/mantle/store/<entry>/...` into
+//!   `$ORIGIN/<rel-up>/<entry>/...` (including `PT_INTERP` for Linux 7.3 eBPF `binfmt_misc`
+//!   `$ORIGIN` execution).
+//! - `--mode prefix --dest-store /mantle/store`: rewrites `/nix/store/` into `<dest-store>/`.
+//!
+//! When a rewritten `PT_INTERP` or `.dynstr` entry exceeds its original slot, a
+//! page-aligned read-only `PT_LOAD` (`PF_R`) segment is appended, the program
+//! header table is relocated into it (`PT_PHDR` updated), and `DT_STRTAB` /
+//! `DT_STRSZ` / `DT_RUNPATH` / `DT_RPATH` / `PT_INTERP` plus matching section
+//! headers are updated without disturbing `.init`, `.text`, `.rodata`, `.data`,
+//! `.bss`, or existing `.dynstr` string offsets.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+pub use crunch_store::Elf64TargetArch;
+use serde::Serialize;
+
+use crate::errors::RunError;
+
+/// JSON receipt schema for `mantle elf make-relocatable --json`.
+pub const ELF_RELOCATE_RECEIPT_SCHEMA_V1: &str = "mantle.elf-relocate-receipt.v1";
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_SIZE: usize = 56;
+const ELF64_SHDR_SIZE: usize = 64;
+const ELF64_DYN_SIZE: usize = 16;
+
+const MAX_PROGRAMS: usize = 4_096;
+const MAX_SECTIONS: usize = 65_535;
+const MAX_DYNAMIC_ENTRIES: usize = 8_192;
+const MAX_DYNSTR_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INTERP_BYTES: usize = 4_096;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
+const PF_R: u32 = 4;
+
+const SHT_STRTAB: u32 = 3;
+const SHT_DYNAMIC: u32 = 6;
+
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_STRTAB: u64 = 5;
+const DT_STRSZ: u64 = 10;
+const DT_RPATH: u64 = 15;
+const DT_RUNPATH: u64 = 29;
+
+const NIX_STORE_PREFIX: &str = "/nix/store";
+
+const fn min_page_align(arch: Elf64TargetArch) -> u64 {
+    match arch {
+        Elf64TargetArch::X86_64 => 0x1000,
+        Elf64TargetArch::Aarch64 => 0x1_0000,
+    }
+}
+
+/// Relocation strategy for `mantle elf make-relocatable`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RelocateMode {
+    /// Rewrite `/nix/store/<entry>/...` and `/mantle/store/<entry>/...` to
+    /// `$ORIGIN/<rel-up>/<entry>/...` in `PT_INTERP`, `DT_RUNPATH`, `DT_RPATH`,
+    /// and absolute store `DT_NEEDED` entries.
+    Origin {
+        /// Optional explicit count of `..` segments from the binary's parent
+        /// directory up to the store root. When `None`, derived from the binary's
+        /// path relative to `--dir` or `/nix/store`/`/mantle/store`, defaulting
+        /// to `2` (`../..` for `<store>/<entry>/bin/<exe>`).
+        origin_up_depth: Option<usize>,
+    },
+    /// Rewrite `/nix/store/` prefixes to `<dest_store>/` in `PT_INTERP`,
+    /// `DT_RUNPATH`, `DT_RPATH`, and absolute store `DT_NEEDED` entries.
+    Prefix { dest_store: String },
+}
+
+impl RelocateMode {
+    /// Canonical mode name for receipt output.
+    pub const fn mode_name(&self) -> &'static str {
+        match self {
+            Self::Origin { .. } => "origin",
+            Self::Prefix { .. } => "prefix",
+        }
+    }
+
+    /// Destination store prefix if running in prefix mode.
+    pub fn dest_store(&self) -> Option<&str> {
+        match self {
+            Self::Origin { .. } => None,
+            Self::Prefix { dest_store } => Some(dest_store.as_str()),
+        }
+    }
+}
+
+/// Sealed compile-time witness proving an ELF64 little-endian (`x86_64` or
+/// `aarch64`) binary has been re-parsed and contains zero `/nix/store/`
+/// references in `PT_INTERP`, `DT_RUNPATH`, `DT_RPATH`, or `DT_NEEDED`.
+///
+/// External callers cannot forge, default-construct, deserialize, or clone this
+/// witness; it is constructible exclusively by [`verify_relocatable_elf64`] and
+/// [`verify_relocatable_elf64_file`].
+///
+/// ```compile_fail
+/// use mantle::elf_relocate::{Elf64TargetArch, VerifiedRelocatableElf};
+/// let _forged = VerifiedRelocatableElf {
+///     arch: Elf64TargetArch::X86_64,
+///     interp: None,
+///     runpath: None,
+///     rpath: None,
+///     needed: Vec::new(),
+///     blake3_hex: String::new(),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use mantle::elf_relocate::VerifiedRelocatableElf;
+/// fn forge_clone(w: &VerifiedRelocatableElf) -> VerifiedRelocatableElf {
+///     w.clone()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mantle::elf_relocate::VerifiedRelocatableElf;
+/// let _forged: VerifiedRelocatableElf = Default::default();
+/// ```
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct VerifiedRelocatableElf {
+    arch: Elf64TargetArch,
+    interp: Option<String>,
+    runpath: Option<String>,
+    rpath: Option<String>,
+    needed: Vec<String>,
+    blake3_hex: String,
+}
+
+impl VerifiedRelocatableElf {
+    /// Verified little-endian ELF64 architecture (`x86_64` or `aarch64`).
+    pub const fn arch(&self) -> Elf64TargetArch {
+        self.arch
+    }
+
+    /// Verified `PT_INTERP` string, if present.
+    pub fn interp(&self) -> Option<&str> {
+        self.interp.as_deref()
+    }
+
+    /// Verified `DT_RUNPATH` string, if present.
+    pub fn runpath(&self) -> Option<&str> {
+        self.runpath.as_deref()
+    }
+
+    /// Verified `DT_RPATH` string, if present.
+    pub fn rpath(&self) -> Option<&str> {
+        self.rpath.as_deref()
+    }
+
+    /// Verified `DT_NEEDED` entries.
+    pub fn needed(&self) -> &[String] {
+        &self.needed
+    }
+
+    /// BLAKE3 hex digest of the verified ELF64 image bytes.
+    pub fn blake3_hex(&self) -> &str {
+        &self.blake3_hex
+    }
+}
+
+/// Per-file relocation report inside `mantle.elf-relocate-receipt.v1`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ElfRelocateFileReport {
+    pub path: PathBuf,
+    pub arch: Elf64TargetArch,
+    pub changed: bool,
+    pub segment_appended: bool,
+    pub orig_interp: Option<String>,
+    pub new_interp: Option<String>,
+    pub orig_runpath: Option<String>,
+    pub new_runpath: Option<String>,
+    pub orig_rpath: Option<String>,
+    pub new_rpath: Option<String>,
+    pub needed_rewritten: usize,
+    pub verified_blake3: String,
+}
+
+/// Top-level JSON receipt (`mantle.elf-relocate-receipt.v1`) for single-binary
+/// or store-entry directory relocation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ElfRelocateReceipt {
+    pub schema: String,
+    pub mode: String,
+    pub dest_store: Option<String>,
+    pub target: PathBuf,
+    pub processed_files: usize,
+    pub relocated_files: usize,
+    pub skipped_non_elf: usize,
+    pub entries: Vec<ElfRelocateFileReport>,
+}
+
+/// Re-parses an ELF64 little-endian (`x86_64` or `aarch64`) image from scratch
+/// and mints a sealed [`VerifiedRelocatableElf`] witness.
+///
+/// Fails closed if:
+/// - the image is not valid ELF64 little-endian `EM_X86_64` or `EM_AARCH64`,
+/// - any `PT_LOAD` segment violates alignment or file bounds,
+/// - `PT_DYNAMIC` / `DT_STRTAB` or section headers are malformed or disagree on forbidden store
+///   references, or
+/// - any `/nix/store/` reference remains in `PT_INTERP`, `DT_RUNPATH`, `DT_RPATH`, or `DT_NEEDED`.
+pub fn verify_relocatable_elf64(elf_bytes: &[u8]) -> Result<VerifiedRelocatableElf, RunError> {
+    let arch = validate_elf64_le_supported_arch(elf_bytes)?;
+    let phdrs = parse_program_headers(elf_bytes)?;
+
+    for ph in &phdrs {
+        if ph.p_type == PT_LOAD {
+            if ph.p_filesz > ph.p_memsz {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD p_filesz ({}) > p_memsz ({})",
+                    ph.p_filesz, ph.p_memsz
+                )));
+            }
+            let end = ph
+                .p_offset
+                .checked_add(ph.p_filesz)
+                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD file span overflow".to_string()))?;
+            if end > elf_bytes.len() as u64 {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD exceeds file size ({end} > {})",
+                    elf_bytes.len()
+                )));
+            }
+            if ph.p_align > 1 && ph.p_align.is_power_of_two() && (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)
+            {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD violates p_vaddr % p_align == p_offset % p_align (vaddr={:#x}, offset={:#x}, align={:#x})",
+                    ph.p_vaddr, ph.p_offset, ph.p_align
+                )));
+            }
+        }
+    }
+
+    let interp = extract_interp_from_phdrs(elf_bytes, &phdrs)?;
+    let dyn_phdr = extract_dynamic_from_phdrs(elf_bytes, &phdrs)?;
+    let dyn_shdr = extract_dynamic_from_sections(elf_bytes)?;
+
+    if let Some(ref val) = interp {
+        reject_nix_store_ref("PT_INTERP", val)?;
+    }
+    check_dynamic_strings_clean("PT_DYNAMIC", &dyn_phdr)?;
+    if let Some(ref shdr_dyn) = dyn_shdr {
+        check_dynamic_strings_clean("SHT_DYNAMIC", shdr_dyn)?;
+    }
+
+    let blake3_hex = blake3::hash(elf_bytes).to_hex().to_string();
+
+    Ok(VerifiedRelocatableElf {
+        arch,
+        interp,
+        runpath: dyn_phdr.runpath,
+        rpath: dyn_phdr.rpath,
+        needed: dyn_phdr.needed,
+        blake3_hex,
+    })
+}
+
+/// Reads an ELF64 binary from disk and mints a sealed [`VerifiedRelocatableElf`]
+/// witness via [`verify_relocatable_elf64`].
+pub fn verify_relocatable_elf64_file(path: &Path) -> Result<VerifiedRelocatableElf, RunError> {
+    let bytes = fs::read(path).map_err(|err| {
+        RunError::Internal(format!("failed to read ELF binary {} for verification: {err}", path.display()))
+    })?;
+    verify_relocatable_elf64(&bytes)
+}
+
+/// Relocates an in-memory ELF64 little-endian image according to `mode`,
+/// re-verifies the output with [`verify_relocatable_elf64`], and returns the
+/// relocated bytes, structured file report, and sealed witness.
+pub fn relocate_elf64_bytes(
+    elf_bytes: &[u8],
+    logical_path: &Path,
+    mode: &RelocateMode,
+) -> Result<(Vec<u8>, ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
+    let arch = validate_elf64_le_supported_arch(elf_bytes)?;
+    let origin_up = resolve_origin_up_depth(logical_path, None, mode);
+    let normalized_dest = validate_mode(mode)?;
+
+    let phdrs = parse_program_headers(elf_bytes)?;
+    let orig_interp_entry = find_interp_phdr(&phdrs);
+    let orig_interp = match orig_interp_entry {
+        Some((idx, ph)) => Some((idx, ph, read_interp_string(elf_bytes, &ph)?)),
+        None => None,
+    };
+
+    let dyn_info = parse_dynamic_layout(elf_bytes, &phdrs)?;
+
+    let new_interp = orig_interp
+        .as_ref()
+        .map(|(_, _, old)| rewrite_single_path(old, mode, origin_up, normalized_dest.as_deref()));
+
+    let orig_runpath = dyn_info.as_ref().and_then(|d| d.runpath.as_ref().map(|(_, s)| s.clone()));
+    let new_runpath = orig_runpath
+        .as_ref()
+        .map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref()));
+
+    let orig_rpath = dyn_info.as_ref().and_then(|d| d.rpath.as_ref().map(|(_, s)| s.clone()));
+    let new_rpath = orig_rpath.as_ref().map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref()));
+
+    let mut needed_updates: Vec<(usize, String)> = Vec::new();
+    if let Some(ref d) = dyn_info {
+        for (entry_idx, old_needed) in &d.needed {
+            let rewritten = rewrite_single_path(old_needed, mode, origin_up, normalized_dest.as_deref());
+            if rewritten != *old_needed {
+                needed_updates.push((*entry_idx, rewritten));
+            }
+        }
+    }
+
+    let interp_changed = match (&orig_interp, &new_interp) {
+        (Some((_, _, old)), Some(new)) => old != new,
+        _ => false,
+    };
+    let runpath_changed = orig_runpath != new_runpath;
+    let rpath_changed = orig_rpath != new_rpath;
+    let dynstr_changed = runpath_changed || rpath_changed || !needed_updates.is_empty();
+
+    if !interp_changed && !dynstr_changed {
+        let witness = verify_relocatable_elf64(elf_bytes)?;
+        let report = ElfRelocateFileReport {
+            path: logical_path.to_path_buf(),
+            arch,
+            changed: false,
+            segment_appended: false,
+            orig_interp: orig_interp.map(|(_, _, s)| s),
+            new_interp,
+            orig_runpath,
+            new_runpath,
+            orig_rpath,
+            new_rpath,
+            needed_rewritten: 0,
+            verified_blake3: witness.blake3_hex().to_string(),
+        };
+        return Ok((elf_bytes.to_vec(), report, witness));
+    }
+
+    let mut out = elf_bytes.to_vec();
+    let mut segment_appended = false;
+
+    let interp_fits_in_place = match (&orig_interp, &new_interp) {
+        (Some((_, ph, _)), Some(new)) if interp_changed => (new.len() + 1) as u64 <= ph.p_filesz,
+        _ => true,
+    };
+
+    if interp_changed && interp_fits_in_place && !dynstr_changed {
+        let (interp_ph_idx, orig_ph, _) = orig_interp
+            .as_ref()
+            .ok_or_else(|| RunError::Internal("missing PT_INTERP while applying in-place rewrite".to_string()))?;
+        let new_s = new_interp
+            .as_ref()
+            .ok_or_else(|| RunError::Internal("missing rewritten PT_INTERP string".to_string()))?;
+        let new_len = new_s.len() + 1;
+        let off = usize::try_from(orig_ph.p_offset)
+            .map_err(|_| RunError::Internal("PT_INTERP offset overflow".to_string()))?;
+        let orig_sz = usize::try_from(orig_ph.p_filesz)
+            .map_err(|_| RunError::Internal("PT_INTERP filesz overflow".to_string()))?;
+        out[off..off + new_s.len()].copy_from_slice(new_s.as_bytes());
+        for byte in &mut out[off + new_s.len()..off + orig_sz] {
+            *byte = 0;
+        }
+        let phoff =
+            usize::try_from(read_u64_le(&out, 32)).map_err(|_| RunError::Internal("e_phoff overflow".to_string()))?;
+        let ph_base = phoff + interp_ph_idx * ELF64_PHDR_SIZE;
+        write_u64_le(&mut out, ph_base + 32, new_len as u64);
+        write_u64_le(&mut out, ph_base + 40, new_len as u64);
+        patch_interp_section_header(&mut out, orig_ph.p_offset, orig_ph.p_vaddr, orig_ph.p_offset, new_len as u64)?;
+    } else {
+        segment_appended = true;
+        let plan = AppendedRelocationPlan {
+            arch,
+            orig_phdrs: &phdrs,
+            orig_interp: orig_interp.as_ref().map(|(i, p, _)| (*i, *p)),
+            new_interp: if interp_changed { new_interp.as_deref() } else { None },
+            dyn_info: dyn_info.as_ref(),
+            new_runpath: if runpath_changed { new_runpath.as_deref() } else { None },
+            new_rpath: if rpath_changed { new_rpath.as_deref() } else { None },
+            needed_updates: &needed_updates,
+        };
+        apply_appended_load_relocation(&mut out, &plan)?;
+    }
+
+    let witness = verify_relocatable_elf64(&out)?;
+    let report = ElfRelocateFileReport {
+        path: logical_path.to_path_buf(),
+        arch,
+        changed: true,
+        segment_appended,
+        orig_interp: orig_interp.map(|(_, _, s)| s),
+        new_interp,
+        orig_runpath,
+        new_runpath,
+        orig_rpath,
+        new_rpath,
+        needed_rewritten: needed_updates.len(),
+        verified_blake3: witness.blake3_hex().to_string(),
+    };
+
+    Ok((out, report, witness))
+}
+
+/// Relocates a single ELF64 file on disk (in place or to `out_path`),
+/// atomically preserving file permissions, and returns the report plus sealed
+/// [`VerifiedRelocatableElf`] witness.
+pub fn relocate_elf64_file(
+    input_path: &Path,
+    out_path: Option<&Path>,
+    mode: &RelocateMode,
+) -> Result<(ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
+    let orig_bytes = fs::read(input_path)
+        .map_err(|err| RunError::Internal(format!("failed to read ELF binary {}: {err}", input_path.display())))?;
+    let dest_path = out_path.unwrap_or(input_path);
+    let (new_bytes, mut report, _mem_witness) = relocate_elf64_bytes(&orig_bytes, input_path, mode)?;
+    report.path = dest_path.to_path_buf();
+
+    if report.changed || out_path.is_some() {
+        let perms = fs::metadata(input_path)
+            .map_err(|err| RunError::Internal(format!("failed to stat ELF binary {}: {err}", input_path.display())))?
+            .permissions();
+        atomic_write_preserving_permissions(dest_path, &new_bytes, perms)?;
+    }
+
+    let disk_witness = verify_relocatable_elf64_file(dest_path)?;
+    report.verified_blake3 = disk_witness.blake3_hex().to_string();
+    Ok((report, disk_witness))
+}
+
+/// Recursively relocates every ELF64 binary inside a store-entry directory
+/// (`--dir <store-entry-dir>`), computing the exact `<rel-up>` depth for each
+/// binary relative to `<store-entry-dir>` (treating `<store-entry-dir>` as
+/// `<store-root>/<entry>`). Non-ELF files and symlinks are skipped safely.
+pub fn relocate_store_entry_dir(store_entry_dir: &Path, mode: &RelocateMode) -> Result<ElfRelocateReceipt, RunError> {
+    validate_mode(mode)?;
+    if !store_entry_dir.is_dir() {
+        return Err(RunError::Internal(format!(
+            "relocate --dir target {} is not a directory",
+            store_entry_dir.display()
+        )));
+    }
+
+    let mut files = Vec::new();
+    collect_regular_files_deterministic(store_entry_dir, &mut files)?;
+
+    let mut entries = Vec::new();
+    let mut processed_files: usize = 0;
+    let mut relocated_files: usize = 0;
+    let mut skipped_non_elf: usize = 0;
+
+    for file_path in files {
+        if !sniff_elf_magic(&file_path)? {
+            skipped_non_elf += 1;
+            continue;
+        }
+        processed_files += 1;
+        let per_file_mode = match mode {
+            RelocateMode::Origin { origin_up_depth } => {
+                let depth =
+                    origin_up_depth.unwrap_or_else(|| compute_depth_inside_store_entry(store_entry_dir, &file_path));
+                RelocateMode::Origin {
+                    origin_up_depth: Some(depth),
+                }
+            }
+            RelocateMode::Prefix { dest_store } => RelocateMode::Prefix {
+                dest_store: dest_store.clone(),
+            },
+        };
+        let (report, _witness) = relocate_elf64_file(&file_path, None, &per_file_mode)?;
+        if report.changed {
+            relocated_files += 1;
+        }
+        entries.push(report);
+    }
+
+    Ok(ElfRelocateReceipt {
+        schema: ELF_RELOCATE_RECEIPT_SCHEMA_V1.to_string(),
+        mode: mode.mode_name().to_string(),
+        dest_store: mode.dest_store().map(str::to_string),
+        target: store_entry_dir.to_path_buf(),
+        processed_files,
+        relocated_files,
+        skipped_non_elf,
+        entries,
+    })
+}
+
+/// Unified entry point for `mantle elf make-relocatable` supporting either a
+/// single ELF binary (`path`) or a store-entry directory (`dir`).
+pub fn relocate_cli_target(
+    path: Option<&Path>,
+    dir: Option<&Path>,
+    out_path: Option<&Path>,
+    mode: &RelocateMode,
+) -> Result<ElfRelocateReceipt, RunError> {
+    match (path, dir) {
+        (Some(file_path), None) => {
+            let (report, _witness) = relocate_elf64_file(file_path, out_path, mode)?;
+            let relocated_files = usize::from(report.changed);
+            Ok(ElfRelocateReceipt {
+                schema: ELF_RELOCATE_RECEIPT_SCHEMA_V1.to_string(),
+                mode: mode.mode_name().to_string(),
+                dest_store: mode.dest_store().map(str::to_string),
+                target: out_path.unwrap_or(file_path).to_path_buf(),
+                processed_files: 1,
+                relocated_files,
+                skipped_non_elf: 0,
+                entries: vec![report],
+            })
+        }
+        (None, Some(dir_path)) => {
+            if out_path.is_some() {
+                return Err(RunError::Build(
+                    "--out cannot be combined with --dir (store-entry directory relocation operates in place)"
+                        .to_string(),
+                ));
+            }
+            relocate_store_entry_dir(dir_path, mode)
+        }
+        (Some(_), Some(_)) => Err(RunError::Build(
+            "provide either a positional ELF <PATH> or --dir <STORE_ENTRY_DIR>, not both".to_string(),
+        )),
+        (None, None) => Err(RunError::Build(
+            "make-relocatable requires either a positional ELF <PATH> or --dir <STORE_ENTRY_DIR>".to_string(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal ELF64 parser & rewriter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DynamicStrings {
+    needed: Vec<String>,
+    runpath: Option<String>,
+    rpath: Option<String>,
+}
+
+struct DynamicLayout {
+    dyn_off: usize,
+    dyn_size: usize,
+    strtab_off: usize,
+    strtab_size: usize,
+    strtab_entry_idx: usize,
+    strsz_entry_idx: usize,
+    runpath: Option<(usize, String)>,
+    rpath: Option<(usize, String)>,
+    needed: Vec<(usize, String)>,
+}
+
+struct AppendedRelocationPlan<'a> {
+    arch: Elf64TargetArch,
+    orig_phdrs: &'a [Elf64Phdr],
+    orig_interp: Option<(usize, Elf64Phdr)>,
+    new_interp: Option<&'a str>,
+    dyn_info: Option<&'a DynamicLayout>,
+    new_runpath: Option<&'a str>,
+    new_rpath: Option<&'a str>,
+    needed_updates: &'a [(usize, String)],
+}
+
+fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPlan<'_>) -> Result<(), RunError> {
+    let AppendedRelocationPlan {
+        arch,
+        orig_phdrs,
+        orig_interp,
+        new_interp,
+        dyn_info,
+        new_runpath,
+        new_rpath,
+        needed_updates,
+    } = *plan;
+    let seg_align = min_page_align(arch);
+    let new_phnum = orig_phdrs
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| RunError::Internal("program header count overflow".to_string()))?;
+    if new_phnum > MAX_PROGRAMS || new_phnum > usize::from(u16::MAX) {
+        return Err(RunError::Internal(format!("program header count {new_phnum} exceeds ELF64 limit")));
+    }
+
+    let max_vaddr_end = orig_phdrs
+        .iter()
+        .filter(|ph| ph.p_type == PT_LOAD)
+        .map(|ph| ph.p_vaddr.saturating_add(ph.p_memsz))
+        .max()
+        .ok_or_else(|| RunError::Internal("ELF64 binary has no PT_LOAD segments".to_string()))?;
+
+    let new_seg_off = align_up_u64(out.len() as u64, seg_align)?;
+    let new_seg_vaddr = align_up_u64(max_vaddr_end, seg_align)?;
+
+    let phdr_table_size = (new_phnum as u64)
+        .checked_mul(ELF64_PHDR_SIZE as u64)
+        .ok_or_else(|| RunError::Internal("program header table size overflow".to_string()))?;
+    let mut cursor = align_up_u64(phdr_table_size, 16)?;
+
+    let interp_placement = if let Some(s) = new_interp {
+        let mut bytes = Vec::with_capacity(s.len() + 1);
+        bytes.extend_from_slice(s.as_bytes());
+        bytes.push(0);
+        if bytes.len() > MAX_INTERP_BYTES {
+            return Err(RunError::Internal(format!(
+                "rewritten PT_INTERP exceeds maximum size ({} > {MAX_INTERP_BYTES})",
+                bytes.len()
+            )));
+        }
+        let rel = cursor;
+        cursor = align_up_u64(cursor.saturating_add(bytes.len() as u64), 16)?;
+        Some((rel, bytes))
+    } else {
+        None
+    };
+
+    let mut new_runpath_off: Option<u64> = None;
+    let mut new_rpath_off: Option<u64> = None;
+    let mut new_needed_offs: Vec<(usize, u64)> = Vec::with_capacity(needed_updates.len());
+
+    let dynstr_placement = if new_runpath.is_some() || new_rpath.is_some() || !needed_updates.is_empty() {
+        let d =
+            dyn_info.ok_or_else(|| RunError::Internal("missing PT_DYNAMIC layout for .dynstr rewrite".to_string()))?;
+        let orig_end = d
+            .strtab_off
+            .checked_add(d.strtab_size)
+            .ok_or_else(|| RunError::Internal("DT_STRTAB end overflow".to_string()))?;
+        if orig_end > out.len() {
+            return Err(RunError::Internal("DT_STRTAB out of file bounds".to_string()));
+        }
+        let mut new_dynstr = out[d.strtab_off..orig_end].to_vec();
+        if let Some(rp) = new_runpath {
+            let off = new_dynstr.len() as u64;
+            new_dynstr.extend_from_slice(rp.as_bytes());
+            new_dynstr.push(0);
+            new_runpath_off = Some(off);
+        }
+        if let Some(rp) = new_rpath {
+            let off = new_dynstr.len() as u64;
+            new_dynstr.extend_from_slice(rp.as_bytes());
+            new_dynstr.push(0);
+            new_rpath_off = Some(off);
+        }
+        for (entry_idx, needed_str) in needed_updates {
+            let off = new_dynstr.len() as u64;
+            new_dynstr.extend_from_slice(needed_str.as_bytes());
+            new_dynstr.push(0);
+            new_needed_offs.push((*entry_idx, off));
+        }
+        if new_dynstr.len() > MAX_DYNSTR_BYTES {
+            return Err(RunError::Internal(format!(
+                "expanded .dynstr exceeds limit ({} > {MAX_DYNSTR_BYTES})",
+                new_dynstr.len()
+            )));
+        }
+        let rel = cursor;
+        cursor = align_up_u64(cursor.saturating_add(new_dynstr.len() as u64), 16)?;
+        Some((rel, new_dynstr))
+    } else {
+        None
+    };
+
+    let new_seg_size = cursor;
+    let total_len = usize::try_from(
+        new_seg_off
+            .checked_add(new_seg_size)
+            .ok_or_else(|| RunError::Internal("relocated ELF file size overflow".to_string()))?,
+    )
+    .map_err(|_| RunError::Internal("relocated ELF file size exceeds addressable memory".to_string()))?;
+
+    let mut updated_phdrs: Vec<Elf64Phdr> = orig_phdrs.to_vec();
+    for ph in &mut updated_phdrs {
+        if ph.p_type == PT_PHDR {
+            ph.p_offset = new_seg_off;
+            ph.p_vaddr = new_seg_vaddr;
+            ph.p_paddr = new_seg_vaddr;
+            ph.p_filesz = phdr_table_size;
+            ph.p_memsz = phdr_table_size;
+            ph.p_align = 8;
+        }
+    }
+
+    if let (Some((interp_idx, orig_interp_ph)), Some((interp_rel, interp_bytes))) = (orig_interp, &interp_placement) {
+        let interp_off = new_seg_off + *interp_rel;
+        let interp_vaddr = new_seg_vaddr + *interp_rel;
+        let interp_len = interp_bytes.len() as u64;
+        let ph = &mut updated_phdrs[interp_idx];
+        ph.p_offset = interp_off;
+        ph.p_vaddr = interp_vaddr;
+        ph.p_paddr = interp_vaddr;
+        ph.p_filesz = interp_len;
+        ph.p_memsz = interp_len;
+        ph.p_align = 1;
+        patch_interp_section_header(out, orig_interp_ph.p_offset, interp_vaddr, interp_off, interp_len)?;
+    }
+
+    updated_phdrs.push(Elf64Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R,
+        p_offset: new_seg_off,
+        p_vaddr: new_seg_vaddr,
+        p_paddr: new_seg_vaddr,
+        p_filesz: new_seg_size,
+        p_memsz: new_seg_size,
+        p_align: seg_align,
+    });
+
+    out.resize(total_len, 0);
+
+    let seg_off_usize =
+        usize::try_from(new_seg_off).map_err(|_| RunError::Internal("segment offset overflow".to_string()))?;
+    for (idx, ph) in updated_phdrs.iter().enumerate() {
+        write_phdr(out, seg_off_usize + idx * ELF64_PHDR_SIZE, ph);
+    }
+
+    if let Some((interp_rel, interp_bytes)) = &interp_placement {
+        let dst = seg_off_usize
+            + usize::try_from(*interp_rel)
+                .map_err(|_| RunError::Internal("interp relative offset overflow".to_string()))?;
+        out[dst..dst + interp_bytes.len()].copy_from_slice(interp_bytes);
+    }
+
+    if let (Some(d), Some((dynstr_rel, new_dynstr))) = (dyn_info, &dynstr_placement) {
+        let dynstr_off = new_seg_off + *dynstr_rel;
+        let dynstr_vaddr = new_seg_vaddr + *dynstr_rel;
+        let dst = usize::try_from(dynstr_off).map_err(|_| RunError::Internal("dynstr offset overflow".to_string()))?;
+        out[dst..dst + new_dynstr.len()].copy_from_slice(new_dynstr);
+
+        write_dyn_val(out, d.dyn_off, d.strtab_entry_idx, dynstr_vaddr);
+        write_dyn_val(out, d.dyn_off, d.strsz_entry_idx, new_dynstr.len() as u64);
+        if let (Some((idx, _)), Some(off)) = (&d.runpath, new_runpath_off) {
+            write_dyn_val(out, d.dyn_off, *idx, off);
+        }
+        if let (Some((idx, _)), Some(off)) = (&d.rpath, new_rpath_off) {
+            write_dyn_val(out, d.dyn_off, *idx, off);
+        }
+        for (entry_idx, off) in &new_needed_offs {
+            write_dyn_val(out, d.dyn_off, *entry_idx, *off);
+        }
+        patch_dynstr_section_header(out, dynstr_vaddr, dynstr_off, new_dynstr.len() as u64)?;
+    }
+
+    // Patch ELF64 header e_phoff and e_phnum.
+    write_u64_le(out, 32, new_seg_off);
+    write_u16_le(
+        out,
+        56,
+        u16::try_from(new_phnum).map_err(|_| RunError::Internal("new e_phnum exceeds u16".to_string()))?,
+    );
+
+    Ok(())
+}
+
+fn validate_mode(mode: &RelocateMode) -> Result<Option<String>, RunError> {
+    match mode {
+        RelocateMode::Origin { .. } => Ok(None),
+        RelocateMode::Prefix { dest_store } => {
+            let trimmed = dest_store.trim_end_matches('/');
+            if trimmed.is_empty() || !trimmed.starts_with('/') {
+                return Err(RunError::Build(format!(
+                    "--dest-store must be an absolute store path (got {dest_store:?})"
+                )));
+            }
+            if trimmed == NIX_STORE_PREFIX || trimmed.starts_with("/nix/store/") {
+                return Err(RunError::Build(format!("--dest-store must not target /nix/store (got {dest_store:?})")));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn resolve_origin_up_depth(binary_path: &Path, store_entry_dir: Option<&Path>, mode: &RelocateMode) -> usize {
+    if let RelocateMode::Origin {
+        origin_up_depth: Some(explicit),
+    } = mode
+    {
+        return *explicit;
+    }
+    if let Some(entry_dir) = store_entry_dir {
+        return compute_depth_inside_store_entry(entry_dir, binary_path);
+    }
+    let path_str = binary_path.to_string_lossy();
+    for prefix in ["/nix/store/", "/mantle/store/"] {
+        if let Some(rest) = path_str.strip_prefix(prefix) {
+            let rel = Path::new(rest);
+            if let Some(parent) = rel.parent() {
+                let depth = parent.components().filter(|c| matches!(c, Component::Normal(_))).count();
+                if depth > 0 {
+                    return depth;
+                }
+            }
+        }
+    }
+    // Standard `<store>/<entry>/bin/<exe>` layout has depth 2 (`../..`).
+    2
+}
+
+fn compute_depth_inside_store_entry(store_entry_dir: &Path, file_path: &Path) -> usize {
+    if let Ok(rel) = file_path.strip_prefix(store_entry_dir)
+        && let Some(parent) = rel.parent()
+    {
+        let inside = parent.components().filter(|c| matches!(c, Component::Normal(_))).count();
+        return 1 + inside;
+    }
+    2
+}
+
+fn rewrite_single_path(
+    value: &str,
+    mode: &RelocateMode,
+    origin_up_depth: usize,
+    normalized_dest: Option<&str>,
+) -> String {
+    match mode {
+        RelocateMode::Origin { .. } => {
+            for prefix in ["/nix/store/", "/mantle/store/"] {
+                if let Some(rest) = value.strip_prefix(prefix) {
+                    if origin_up_depth == 0 {
+                        return format!("$ORIGIN/{rest}");
+                    }
+                    let ups = "../".repeat(origin_up_depth);
+                    return format!("$ORIGIN/{ups}{rest}");
+                }
+            }
+            value.to_string()
+        }
+        RelocateMode::Prefix { .. } => {
+            if let (Some(dest), Some(rest)) = (normalized_dest, value.strip_prefix("/nix/store/")) {
+                return format!("{dest}/{rest}");
+            }
+            if let Some(dest) = normalized_dest
+                && value == NIX_STORE_PREFIX
+            {
+                return dest.to_string();
+            }
+            value.to_string()
+        }
+    }
+}
+
+fn rewrite_colon_list(
+    value: &str,
+    mode: &RelocateMode,
+    origin_up_depth: usize,
+    normalized_dest: Option<&str>,
+) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in value.split(':') {
+        if part.is_empty() {
+            continue;
+        }
+        let rewritten = rewrite_single_path(part, mode, origin_up_depth, normalized_dest);
+        if seen.insert(rewritten.clone()) {
+            out.push(rewritten);
+        }
+    }
+    out.join(":")
+}
+
+fn reject_nix_store_ref(field: &str, value: &str) -> Result<(), RunError> {
+    for part in value.split(':') {
+        if part == NIX_STORE_PREFIX || part.starts_with("/nix/store/") || part.contains("/nix/store/") {
+            return Err(RunError::Internal(format!(
+                "ELF64 relocation verification failed: forbidden /nix/store/ reference remains in {field}: {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_dynamic_strings_clean(source: &str, dyn_strings: &DynamicStrings) -> Result<(), RunError> {
+    if let Some(ref rp) = dyn_strings.runpath {
+        reject_nix_store_ref(&format!("{source} DT_RUNPATH"), rp)?;
+    }
+    if let Some(ref rp) = dyn_strings.rpath {
+        reject_nix_store_ref(&format!("{source} DT_RPATH"), rp)?;
+    }
+    for needed in &dyn_strings.needed {
+        reject_nix_store_ref(&format!("{source} DT_NEEDED"), needed)?;
+    }
+    Ok(())
+}
+
+fn validate_elf64_le_supported_arch(bytes: &[u8]) -> Result<Elf64TargetArch, RunError> {
+    if bytes.len() < ELF64_EHDR_SIZE {
+        return Err(RunError::Internal("ELF image truncated before 64-byte header".to_string()));
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(RunError::Internal("not an ELF binary (invalid magic)".to_string()));
+    }
+    if bytes[4] != ELFCLASS64 {
+        return Err(RunError::Internal(format!("unsupported ELF class {} (expected ELFCLASS64)", bytes[4])));
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(RunError::Internal(format!("unsupported ELF endianness {} (expected little-endian)", bytes[5])));
+    }
+    let e_machine = read_u16_le(bytes, 18);
+    match e_machine {
+        EM_X86_64 => Ok(Elf64TargetArch::X86_64),
+        EM_AARCH64 => Ok(Elf64TargetArch::Aarch64),
+        other => Err(RunError::Internal(format!(
+            "unsupported ELF64 machine architecture {other} (expected EM_X86_64=62 or EM_AARCH64=183)"
+        ))),
+    }
+}
+
+fn parse_program_headers(bytes: &[u8]) -> Result<Vec<Elf64Phdr>, RunError> {
+    let phoff = usize::try_from(read_u64_le(bytes, 32)).unwrap_or(usize::MAX);
+    let phentsize = usize::from(read_u16_le(bytes, 54));
+    let phnum = usize::from(read_u16_le(bytes, 56));
+    if phoff == 0 || phnum == 0 {
+        return Ok(Vec::new());
+    }
+    if phentsize != ELF64_PHDR_SIZE || phnum > MAX_PROGRAMS {
+        return Err(RunError::Internal(format!(
+            "invalid ELF64 program header table (phentsize={phentsize}, phnum={phnum})"
+        )));
+    }
+    let ph_end = phoff
+        .checked_add(phnum.saturating_mul(ELF64_PHDR_SIZE))
+        .ok_or_else(|| RunError::Internal("program header table overflow".to_string()))?;
+    if ph_end > bytes.len() {
+        return Err(RunError::Internal("ELF64 program header table truncated".to_string()));
+    }
+    let mut phdrs = Vec::with_capacity(phnum);
+    for idx in 0..phnum {
+        let base = phoff + idx * ELF64_PHDR_SIZE;
+        phdrs.push(Elf64Phdr {
+            p_type: read_u32_le(bytes, base),
+            p_flags: read_u32_le(bytes, base + 4),
+            p_offset: read_u64_le(bytes, base + 8),
+            p_vaddr: read_u64_le(bytes, base + 16),
+            p_paddr: read_u64_le(bytes, base + 24),
+            p_filesz: read_u64_le(bytes, base + 32),
+            p_memsz: read_u64_le(bytes, base + 40),
+            p_align: read_u64_le(bytes, base + 48),
+        });
+    }
+    Ok(phdrs)
+}
+
+fn write_phdr(bytes: &mut [u8], base: usize, ph: &Elf64Phdr) {
+    write_u32_le(bytes, base, ph.p_type);
+    write_u32_le(bytes, base + 4, ph.p_flags);
+    write_u64_le(bytes, base + 8, ph.p_offset);
+    write_u64_le(bytes, base + 16, ph.p_vaddr);
+    write_u64_le(bytes, base + 24, ph.p_paddr);
+    write_u64_le(bytes, base + 32, ph.p_filesz);
+    write_u64_le(bytes, base + 40, ph.p_memsz);
+    write_u64_le(bytes, base + 48, ph.p_align);
+}
+
+fn find_interp_phdr(phdrs: &[Elf64Phdr]) -> Option<(usize, Elf64Phdr)> {
+    phdrs.iter().enumerate().find(|(_, ph)| ph.p_type == PT_INTERP).map(|(i, ph)| (i, *ph))
+}
+
+fn read_interp_string(bytes: &[u8], ph: &Elf64Phdr) -> Result<String, RunError> {
+    let off = usize::try_from(ph.p_offset).map_err(|_| RunError::Internal("PT_INTERP offset overflow".to_string()))?;
+    let sz = usize::try_from(ph.p_filesz).map_err(|_| RunError::Internal("PT_INTERP size overflow".to_string()))?;
+    if sz == 0 || sz > MAX_INTERP_BYTES {
+        return Err(RunError::Internal(format!("invalid PT_INTERP length {sz}")));
+    }
+    let end = off.checked_add(sz).ok_or_else(|| RunError::Internal("PT_INTERP span overflow".to_string()))?;
+    if end > bytes.len() {
+        return Err(RunError::Internal("PT_INTERP truncated".to_string()));
+    }
+    let raw = &bytes[off..end];
+    let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8(raw[..nul_pos].to_vec())
+        .map_err(|_| RunError::Internal("PT_INTERP contains non-UTF-8 bytes".to_string()))
+}
+
+fn extract_interp_from_phdrs(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<String>, RunError> {
+    match find_interp_phdr(phdrs) {
+        Some((_, ph)) => read_interp_string(bytes, &ph).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn map_vaddr_to_offset(phdrs: &[Elf64Phdr], vaddr: u64) -> Option<usize> {
+    phdrs.iter().find_map(|ph| {
+        if ph.p_type == PT_LOAD && vaddr >= ph.p_vaddr && vaddr < ph.p_vaddr.saturating_add(ph.p_filesz) {
+            let delta = vaddr - ph.p_vaddr;
+            usize::try_from(ph.p_offset.saturating_add(delta)).ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_dynamic_layout(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<DynamicLayout>, RunError> {
+    let Some(dyn_ph) = phdrs.iter().find(|ph| ph.p_type == PT_DYNAMIC) else {
+        return Ok(None);
+    };
+    let dyn_off =
+        usize::try_from(dyn_ph.p_offset).map_err(|_| RunError::Internal("PT_DYNAMIC offset overflow".to_string()))?;
+    let dyn_size =
+        usize::try_from(dyn_ph.p_filesz).map_err(|_| RunError::Internal("PT_DYNAMIC size overflow".to_string()))?;
+    let dyn_end = dyn_off
+        .checked_add(dyn_size)
+        .ok_or_else(|| RunError::Internal("PT_DYNAMIC span overflow".to_string()))?;
+    if dyn_end > bytes.len() {
+        return Err(RunError::Internal("PT_DYNAMIC truncated".to_string()));
+    }
+
+    let dyn_slice = &bytes[dyn_off..dyn_end];
+    let mut strtab_vaddr: Option<(usize, u64)> = None;
+    let mut strtab_sz: Option<(usize, usize)> = None;
+
+    for (idx, chunk) in dyn_slice.chunks_exact(ELF64_DYN_SIZE).take(MAX_DYNAMIC_ENTRIES).enumerate() {
+        let tag = read_u64_le(chunk, 0);
+        let val = read_u64_le(chunk, 8);
+        if tag == DT_NULL {
+            break;
+        }
+        if tag == DT_STRTAB {
+            strtab_vaddr = Some((idx, val));
+        } else if tag == DT_STRSZ {
+            let sz = usize::try_from(val).map_err(|_| RunError::Internal("DT_STRSZ overflow".to_string()))?;
+            strtab_sz = Some((idx, sz));
+        }
+    }
+
+    let (Some((strtab_entry_idx, vaddr)), Some((strsz_entry_idx, strtab_size))) = (strtab_vaddr, strtab_sz) else {
+        return Ok(None);
+    };
+
+    if strtab_size > MAX_DYNSTR_BYTES {
+        return Err(RunError::Internal(format!("DT_STRSZ ({strtab_size}) exceeds limit {MAX_DYNSTR_BYTES}")));
+    }
+
+    let strtab_off = map_vaddr_to_offset(phdrs, vaddr)
+        .ok_or_else(|| RunError::Internal(format!("unable to map DT_STRTAB vaddr {vaddr:#x} through PT_LOAD")))?;
+    let strtab_end = strtab_off
+        .checked_add(strtab_size)
+        .ok_or_else(|| RunError::Internal("DT_STRTAB end overflow".to_string()))?;
+    if strtab_end > bytes.len() {
+        return Err(RunError::Internal("DT_STRTAB truncated".to_string()));
+    }
+    let strtab = &bytes[strtab_off..strtab_end];
+
+    let mut runpath = None;
+    let mut rpath = None;
+    let mut needed = Vec::new();
+
+    for (idx, chunk) in dyn_slice.chunks_exact(ELF64_DYN_SIZE).take(MAX_DYNAMIC_ENTRIES).enumerate() {
+        let tag = read_u64_le(chunk, 0);
+        let val = read_u64_le(chunk, 8);
+        if tag == DT_NULL {
+            break;
+        }
+        match tag {
+            DT_RUNPATH => {
+                let off =
+                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RUNPATH offset overflow".to_string()))?;
+                runpath = Some((idx, read_c_string(strtab, off)?));
+            }
+            DT_RPATH => {
+                let off =
+                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RPATH offset overflow".to_string()))?;
+                rpath = Some((idx, read_c_string(strtab, off)?));
+            }
+            DT_NEEDED => {
+                let off =
+                    usize::try_from(val).map_err(|_| RunError::Internal("DT_NEEDED offset overflow".to_string()))?;
+                needed.push((idx, read_c_string(strtab, off)?));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Some(DynamicLayout {
+        dyn_off,
+        dyn_size,
+        strtab_off,
+        strtab_size,
+        strtab_entry_idx,
+        strsz_entry_idx,
+        runpath,
+        rpath,
+        needed,
+    }))
+}
+
+fn extract_dynamic_from_phdrs(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<DynamicStrings, RunError> {
+    let Some(layout) = parse_dynamic_layout(bytes, phdrs)? else {
+        return Ok(DynamicStrings {
+            needed: Vec::new(),
+            runpath: None,
+            rpath: None,
+        });
+    };
+    let _ = layout.dyn_size;
+    Ok(DynamicStrings {
+        needed: layout.needed.into_iter().map(|(_, s)| s).collect(),
+        runpath: layout.runpath.map(|(_, s)| s),
+        rpath: layout.rpath.map(|(_, s)| s),
+    })
+}
+
+fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>, RunError> {
+    let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
+    let shentsize = usize::from(read_u16_le(bytes, 58));
+    let shnum = usize::from(read_u16_le(bytes, 60));
+    if shoff == 0 || shnum == 0 {
+        return Ok(None);
+    }
+    if shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
+        return Err(RunError::Internal("invalid ELF64 section header table".to_string()));
+    }
+    let sh_end = shoff
+        .checked_add(shnum.saturating_mul(ELF64_SHDR_SIZE))
+        .ok_or_else(|| RunError::Internal("section header table overflow".to_string()))?;
+    if sh_end > bytes.len() {
+        return Err(RunError::Internal("ELF64 section header table truncated".to_string()));
+    }
+
+    let mut dyn_sec: Option<(usize, usize, usize)> = None;
+    for idx in 0..shnum {
+        let base = shoff + idx * ELF64_SHDR_SIZE;
+        let sh_type = read_u32_le(bytes, base + 4);
+        if sh_type == SHT_DYNAMIC {
+            let off = usize::try_from(read_u64_le(bytes, base + 24)).unwrap_or(usize::MAX);
+            let sz = usize::try_from(read_u64_le(bytes, base + 32)).unwrap_or(usize::MAX);
+            let link = usize::try_from(read_u32_le(bytes, base + 40)).unwrap_or(usize::MAX);
+            dyn_sec = Some((off, sz, link));
+            break;
+        }
+    }
+
+    let Some((dyn_off, dyn_sz, strtab_idx)) = dyn_sec else {
+        return Ok(None);
+    };
+    if strtab_idx >= shnum {
+        return Err(RunError::Internal("SHT_DYNAMIC sh_link out of range".to_string()));
+    }
+    let str_base = shoff + strtab_idx * ELF64_SHDR_SIZE;
+    let str_type = read_u32_le(bytes, str_base + 4);
+    if str_type != SHT_STRTAB {
+        return Err(RunError::Internal("SHT_DYNAMIC sh_link does not reference SHT_STRTAB".to_string()));
+    }
+    let str_off = usize::try_from(read_u64_le(bytes, str_base + 24)).unwrap_or(usize::MAX);
+    let str_sz = usize::try_from(read_u64_le(bytes, str_base + 32)).unwrap_or(usize::MAX);
+
+    let dyn_end = dyn_off
+        .checked_add(dyn_sz)
+        .ok_or_else(|| RunError::Internal("SHT_DYNAMIC span overflow".to_string()))?;
+    let str_end = str_off
+        .checked_add(str_sz)
+        .ok_or_else(|| RunError::Internal(".dynstr section span overflow".to_string()))?;
+    if dyn_end > bytes.len() || str_end > bytes.len() {
+        return Err(RunError::Internal("SHT_DYNAMIC or .dynstr section truncated".to_string()));
+    }
+
+    let dyn_slice = &bytes[dyn_off..dyn_end];
+    let strtab = &bytes[str_off..str_end];
+    let mut needed = Vec::new();
+    let mut runpath = None;
+    let mut rpath = None;
+
+    for chunk in dyn_slice.chunks_exact(ELF64_DYN_SIZE).take(MAX_DYNAMIC_ENTRIES) {
+        let tag = read_u64_le(chunk, 0);
+        let val = read_u64_le(chunk, 8);
+        if tag == DT_NULL {
+            break;
+        }
+        match tag {
+            DT_NEEDED => {
+                let off =
+                    usize::try_from(val).map_err(|_| RunError::Internal("DT_NEEDED offset overflow".to_string()))?;
+                needed.push(read_c_string(strtab, off)?);
+            }
+            DT_RUNPATH => {
+                let off =
+                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RUNPATH offset overflow".to_string()))?;
+                runpath = Some(read_c_string(strtab, off)?);
+            }
+            DT_RPATH => {
+                let off =
+                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RPATH offset overflow".to_string()))?;
+                rpath = Some(read_c_string(strtab, off)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Some(DynamicStrings { needed, runpath, rpath }))
+}
+
+fn patch_interp_section_header(
+    bytes: &mut [u8],
+    orig_interp_off: u64,
+    new_vaddr: u64,
+    new_off: u64,
+    new_size: u64,
+) -> Result<(), RunError> {
+    let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
+    let shentsize = usize::from(read_u16_le(bytes, 58));
+    let shnum = usize::from(read_u16_le(bytes, 60));
+    if shoff == 0 || shnum == 0 || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
+        return Ok(());
+    }
+    let Some(sh_end) = shoff.checked_add(shnum.saturating_mul(ELF64_SHDR_SIZE)) else {
+        return Ok(());
+    };
+    if sh_end > bytes.len() {
+        return Ok(());
+    }
+    for idx in 0..shnum {
+        let base = shoff + idx * ELF64_SHDR_SIZE;
+        let sec_off = read_u64_le(bytes, base + 24);
+        if sec_off == orig_interp_off && orig_interp_off != 0 {
+            write_u64_le(bytes, base + 16, new_vaddr);
+            write_u64_le(bytes, base + 24, new_off);
+            write_u64_le(bytes, base + 32, new_size);
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn patch_dynstr_section_header(bytes: &mut [u8], new_vaddr: u64, new_off: u64, new_size: u64) -> Result<(), RunError> {
+    let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
+    let shentsize = usize::from(read_u16_le(bytes, 58));
+    let shnum = usize::from(read_u16_le(bytes, 60));
+    if shoff == 0 || shnum == 0 || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
+        return Ok(());
+    }
+    let Some(sh_end) = shoff.checked_add(shnum.saturating_mul(ELF64_SHDR_SIZE)) else {
+        return Ok(());
+    };
+    if sh_end > bytes.len() {
+        return Ok(());
+    }
+    for idx in 0..shnum {
+        let base = shoff + idx * ELF64_SHDR_SIZE;
+        let sh_type = read_u32_le(bytes, base + 4);
+        if sh_type == SHT_DYNAMIC {
+            let link = usize::try_from(read_u32_le(bytes, base + 40)).unwrap_or(usize::MAX);
+            if link < shnum {
+                let str_base = shoff + link * ELF64_SHDR_SIZE;
+                if read_u32_le(bytes, str_base + 4) == SHT_STRTAB {
+                    write_u64_le(bytes, str_base + 16, new_vaddr);
+                    write_u64_le(bytes, str_base + 24, new_off);
+                    write_u64_le(bytes, str_base + 32, new_size);
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn write_dyn_val(bytes: &mut [u8], dyn_off: usize, entry_idx: usize, val: u64) {
+    let base = dyn_off + entry_idx * ELF64_DYN_SIZE;
+    write_u64_le(bytes, base + 8, val);
+}
+
+fn sniff_elf_magic(path: &Path) -> Result<bool, RunError> {
+    use std::io::Read;
+    let mut file =
+        fs::File::open(path).map_err(|err| RunError::Internal(format!("failed to open {}: {err}", path.display())))?;
+    let mut magic = [0u8; 4];
+    let n = file
+        .read(&mut magic)
+        .map_err(|err| RunError::Internal(format!("failed to read magic from {}: {err}", path.display())))?;
+    Ok(n == 4 && magic == ELF_MAGIC)
+}
+
+fn collect_regular_files_deterministic(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RunError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| RunError::Internal(format!("failed to read directory {}: {err}", dir.display())))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| RunError::Internal(format!("failed to list entry in {}: {err}", dir.display())))?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| RunError::Internal(format!("failed to lstat {}: {err}", path.display())))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_regular_files_deterministic(&path, out)?;
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_preserving_permissions(dest: &Path, bytes: &[u8], perms: fs::Permissions) -> Result<(), RunError> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "elf".to_string());
+    let tmp_name = format!(".{file_name}.mantle-relocate-{}.tmp", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+    fs::write(&tmp_path, bytes).map_err(|err| {
+        RunError::Internal(format!("failed to write relocated ELF temp file {}: {err}", tmp_path.display()))
+    })?;
+    if let Err(err) = fs::set_permissions(&tmp_path, perms) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RunError::Internal(format!("failed to restore permissions on {}: {err}", tmp_path.display())));
+    }
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RunError::Internal(format!(
+            "failed to atomically replace {} with relocated ELF: {err}",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+fn align_up_u64(val: u64, align: u64) -> Result<u64, RunError> {
+    let rem = val % align;
+    if rem == 0 {
+        Ok(val)
+    } else {
+        val.checked_add(align - rem).ok_or_else(|| RunError::Internal("ELF alignment overflow".to_string()))
+    }
+}
+
+fn read_c_string(table: &[u8], offset: usize) -> Result<String, RunError> {
+    if offset >= table.len() {
+        return Err(RunError::Internal("ELF string table offset out of bounds".to_string()));
+    }
+    let rest = &table[offset..];
+    let nul = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| RunError::Internal("unterminated ELF string table entry".to_string()))?;
+    String::from_utf8(rest[..nul].to_vec())
+        .map_err(|_| RunError::Internal("non-UTF-8 string in ELF string table".to_string()))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+fn write_u16_le(bytes: &mut [u8], offset: usize, val: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+fn write_u32_le(bytes: &mut [u8], offset: usize, val: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+fn write_u64_le(bytes: &mut [u8], offset: usize, val: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    /// Builds a minimal valid ELF64 little-endian binary in memory with
+    /// `PT_PHDR`, `PT_LOAD`, `PT_INTERP`, `PT_DYNAMIC`, and matching section
+    /// headers (`.interp`, `.dynstr`, `.dynamic`).
+    fn build_synthetic_elf64(
+        e_machine: u16,
+        interp: Option<&str>,
+        runpath: Option<&str>,
+        rpath: Option<&str>,
+        needed: &[&str],
+    ) -> Vec<u8> {
+        let mut dynstr: Vec<u8> = vec![0];
+        let mut needed_offs = Vec::new();
+        for n in needed {
+            let off = dynstr.len() as u64;
+            dynstr.extend_from_slice(n.as_bytes());
+            dynstr.push(0);
+            needed_offs.push(off);
+        }
+        let runpath_off = runpath.map(|rp| {
+            let off = dynstr.len() as u64;
+            dynstr.extend_from_slice(rp.as_bytes());
+            dynstr.push(0);
+            off
+        });
+        let rpath_off = rpath.map(|rp| {
+            let off = dynstr.len() as u64;
+            dynstr.extend_from_slice(rp.as_bytes());
+            dynstr.push(0);
+            off
+        });
+
+        let ph_count: u16 = if interp.is_some() { 4 } else { 3 };
+        let phoff: u64 = 64;
+        let ph_size: u64 = u64::from(ph_count) * ELF64_PHDR_SIZE as u64;
+
+        let mut cursor = align_up_u64(phoff + ph_size, 16).expect("align");
+        let interp_span = interp.map(|s| {
+            let start = cursor;
+            let len = (s.len() + 1) as u64;
+            cursor = align_up_u64(start + len, 16).expect("align");
+            (start, len, s)
+        });
+
+        let dynstr_off = cursor;
+        let dynstr_len = dynstr.len() as u64;
+        cursor = align_up_u64(dynstr_off + dynstr_len, 16).expect("align");
+
+        let mut dyn_entries: Vec<(u64, u64)> = Vec::new();
+        for off in needed_offs {
+            dyn_entries.push((DT_NEEDED, off));
+        }
+        if let Some(off) = runpath_off {
+            dyn_entries.push((DT_RUNPATH, off));
+        }
+        if let Some(off) = rpath_off {
+            dyn_entries.push((DT_RPATH, off));
+        }
+        dyn_entries.push((DT_STRTAB, dynstr_off));
+        dyn_entries.push((DT_STRSZ, dynstr_len));
+        dyn_entries.push((DT_NULL, 0));
+
+        let dyn_off = cursor;
+        let dyn_len = (dyn_entries.len() * ELF64_DYN_SIZE) as u64;
+        cursor = align_up_u64(dyn_off + dyn_len, 16).expect("align");
+
+        let load_size = cursor;
+        let shoff = align_up_u64(load_size, 8).expect("align");
+        let shnum: u16 = 4; // NULL, .interp, .dynstr, .dynamic
+        let total_size = (shoff as usize) + usize::from(shnum) * ELF64_SHDR_SIZE;
+        let mut img = vec![0u8; total_size];
+
+        // ELF64 header
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[5] = ELFDATA2LSB;
+        img[6] = 1; // EV_CURRENT
+        write_u16_le(&mut img, 16, 3); // ET_DYN
+        write_u16_le(&mut img, 18, e_machine);
+        write_u32_le(&mut img, 20, 1); // EV_CURRENT
+        write_u64_le(&mut img, 32, phoff);
+        write_u64_le(&mut img, 40, shoff);
+        write_u16_le(&mut img, 52, ELF64_EHDR_SIZE as u16);
+        write_u16_le(&mut img, 54, ELF64_PHDR_SIZE as u16);
+        write_u16_le(&mut img, 56, ph_count);
+        write_u16_le(&mut img, 58, ELF64_SHDR_SIZE as u16);
+        write_u16_le(&mut img, 60, shnum);
+        write_u16_le(&mut img, 62, 0);
+
+        let page_align = if e_machine == EM_AARCH64 { 0x1_0000 } else { 0x1000 };
+        let mut ph_idx = 0usize;
+        write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_SIZE, &Elf64Phdr {
+            p_type: PT_PHDR,
+            p_flags: PF_R,
+            p_offset: phoff,
+            p_vaddr: phoff,
+            p_paddr: phoff,
+            p_filesz: ph_size,
+            p_memsz: ph_size,
+            p_align: 8,
+        });
+        ph_idx += 1;
+
+        if let Some((ioff, ilen, istr)) = interp_span {
+            img[ioff as usize..(ioff as usize) + istr.len()].copy_from_slice(istr.as_bytes());
+            img[(ioff as usize) + istr.len()] = 0;
+            write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_SIZE, &Elf64Phdr {
+                p_type: PT_INTERP,
+                p_flags: PF_R,
+                p_offset: ioff,
+                p_vaddr: ioff,
+                p_paddr: ioff,
+                p_filesz: ilen,
+                p_memsz: ilen,
+                p_align: 1,
+            });
+            ph_idx += 1;
+        }
+
+        write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_SIZE, &Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_paddr: 0,
+            p_filesz: load_size,
+            p_memsz: load_size,
+            p_align: page_align,
+        });
+        ph_idx += 1;
+
+        write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_SIZE, &Elf64Phdr {
+            p_type: PT_DYNAMIC,
+            p_flags: PF_R,
+            p_offset: dyn_off,
+            p_vaddr: dyn_off,
+            p_paddr: dyn_off,
+            p_filesz: dyn_len,
+            p_memsz: dyn_len,
+            p_align: 8,
+        });
+
+        img[dynstr_off as usize..(dynstr_off + dynstr_len) as usize].copy_from_slice(&dynstr);
+        for (idx, (tag, val)) in dyn_entries.iter().enumerate() {
+            let base = (dyn_off as usize) + idx * ELF64_DYN_SIZE;
+            write_u64_le(&mut img, base, *tag);
+            write_u64_le(&mut img, base + 8, *val);
+        }
+
+        // Section 1: .interp
+        if let Some((ioff, ilen, _)) = interp_span {
+            let s1 = (shoff as usize) + ELF64_SHDR_SIZE;
+            write_u32_le(&mut img, s1 + 4, 1); // SHT_PROGBITS
+            write_u64_le(&mut img, s1 + 16, ioff);
+            write_u64_le(&mut img, s1 + 24, ioff);
+            write_u64_le(&mut img, s1 + 32, ilen);
+        }
+        // Section 2: .dynstr
+        let s2 = (shoff as usize) + 2 * ELF64_SHDR_SIZE;
+        write_u32_le(&mut img, s2 + 4, SHT_STRTAB);
+        write_u64_le(&mut img, s2 + 16, dynstr_off);
+        write_u64_le(&mut img, s2 + 24, dynstr_off);
+        write_u64_le(&mut img, s2 + 32, dynstr_len);
+        // Section 3: .dynamic (sh_link = 2)
+        let s3 = (shoff as usize) + 3 * ELF64_SHDR_SIZE;
+        write_u32_le(&mut img, s3 + 4, SHT_DYNAMIC);
+        write_u64_le(&mut img, s3 + 16, dyn_off);
+        write_u64_le(&mut img, s3 + 24, dyn_off);
+        write_u64_le(&mut img, s3 + 32, dyn_len);
+        write_u32_le(&mut img, s3 + 40, 2);
+        write_u64_le(&mut img, s3 + 56, ELF64_DYN_SIZE as u64);
+
+        img
+    }
+
+    #[test]
+    fn origin_mode_relocates_x86_64_and_aarch64_longer_strings_and_mints_witness() {
+        for (machine, expected_arch, ld_name) in [
+            (EM_X86_64, Elf64TargetArch::X86_64, "ld-linux-x86-64.so.2"),
+            (EM_AARCH64, Elf64TargetArch::Aarch64, "ld-linux-aarch64.so.1"),
+        ] {
+            let orig_interp = format!("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/{ld_name}");
+            let orig_runpath = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib:/mantle/store/bbbb2222bbbb2222bbbb2222bbbb2222-zlib-1.3/lib";
+            let img = build_synthetic_elf64(machine, Some(&orig_interp), Some(orig_runpath), None, &[
+                "libc.so.6",
+                "/nix/store/bbbb2222bbbb2222bbbb2222bbbb2222-zlib-1.3/lib/libz.so.1",
+            ]);
+
+            // Unrelocated image MUST fail closed on verify_relocatable_elf64.
+            assert!(verify_relocatable_elf64(&img).is_err());
+
+            let logical = PathBuf::from("/nix/store/cccc3333cccc3333cccc3333cccc3333-tool-1.0/bin/tool");
+            let (relocated, report, witness) =
+                relocate_elf64_bytes(&img, &logical, &RelocateMode::Origin { origin_up_depth: None })
+                    .expect("origin relocation should succeed");
+
+            assert!(report.changed);
+            assert!(report.segment_appended);
+            assert_eq!(report.needed_rewritten, 1);
+            assert_eq!(witness.arch(), expected_arch);
+            assert_eq!(
+                witness.interp(),
+                Some(format!("$ORIGIN/../../aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/{ld_name}").as_str())
+            );
+            assert_eq!(
+                witness.runpath(),
+                Some(
+                    "$ORIGIN/../../aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib:$ORIGIN/../../bbbb2222bbbb2222bbbb2222bbbb2222-zlib-1.3/lib"
+                )
+            );
+            assert_eq!(witness.needed(), &[
+                "libc.so.6".to_string(),
+                "$ORIGIN/../../bbbb2222bbbb2222bbbb2222bbbb2222-zlib-1.3/lib/libz.so.1".to_string(),
+            ]);
+
+            // Idempotent: second relocation produces no changes.
+            let (relocated_again, report2, witness2) =
+                relocate_elf64_bytes(&relocated, &logical, &RelocateMode::Origin { origin_up_depth: None })
+                    .expect("second origin pass should be idempotent");
+            assert!(!report2.changed);
+            assert_eq!(relocated_again, relocated);
+            assert_eq!(witness2.blake3_hex(), witness.blake3_hex());
+        }
+    }
+
+    #[test]
+    fn prefix_mode_rewrites_nix_store_to_mantle_store_and_fails_closed_on_leaks() {
+        let img = build_synthetic_elf64(
+            EM_X86_64,
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2"),
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"),
+            Some("/nix/store/bbbb2222bbbb2222bbbb2222bbbb2222-extra/lib"),
+            &["libc.so.6"],
+        );
+
+        let mode = RelocateMode::Prefix {
+            dest_store: "/mantle/store".to_string(),
+        };
+        let (_out, report, witness) =
+            relocate_elf64_bytes(&img, Path::new("/tmp/bin"), &mode).expect("prefix relocation should succeed");
+
+        assert!(report.changed);
+        assert!(report.segment_appended);
+        assert_eq!(
+            witness.interp(),
+            Some("/mantle/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(witness.runpath(), Some("/mantle/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"));
+        assert_eq!(witness.rpath(), Some("/mantle/store/bbbb2222bbbb2222bbbb2222bbbb2222-extra/lib"));
+
+        // Reject --dest-store /nix/store fail-closed.
+        let bad_mode = RelocateMode::Prefix {
+            dest_store: "/nix/store".to_string(),
+        };
+        assert!(relocate_elf64_bytes(&img, Path::new("/tmp/bin"), &bad_mode).is_err());
+
+        // Reject residual /nix/store/ in any of the 4 fields.
+        for leaked in [
+            build_synthetic_elf64(EM_X86_64, Some("/nix/store/x/ld.so"), None, None, &[]),
+            build_synthetic_elf64(EM_X86_64, None, Some("/nix/store/x/lib"), None, &[]),
+            build_synthetic_elf64(EM_X86_64, None, None, Some("/nix/store/x/lib"), &[]),
+            build_synthetic_elf64(EM_X86_64, None, None, None, &["/nix/store/x/libfoo.so"]),
+        ] {
+            assert!(verify_relocatable_elf64(&leaked).is_err());
+        }
+    }
+
+    #[test]
+    fn real_compiled_elf64_prefix_relocated_with_longer_interp_and_runpath_executes_on_linux() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let c_src = temp.path().join("hello.c");
+        let bin_path = temp.path().join("hello");
+        fs::write(&c_src, "#include <stdio.h>\nint main(void) { puts(\"mantle-reloc-ok\"); return 0; }\n")
+            .expect("write C source");
+
+        let cc_status = Command::new("cc").args(["-O2", "-o"]).arg(&bin_path).arg(&c_src).status().expect("invoke cc");
+        assert!(cc_status.success(), "cc compilation failed");
+
+        let orig_bytes = fs::read(&bin_path).expect("read compiled binary");
+        let orig_phdrs = parse_program_headers(&orig_bytes).expect("parse phdrs");
+        let Some(orig_interp) = extract_interp_from_phdrs(&orig_bytes, &orig_phdrs).expect("interp") else {
+            panic!("compiled dynamically linked binary had no PT_INTERP");
+        };
+
+        // Only run live prefix execution if this host uses /nix/store glibc interpreter.
+        if let Some(rest) = orig_interp.strip_prefix("/nix/store/") {
+            let entry_name = rest.split('/').next().expect("glibc store entry");
+            let fake_store = temp.path().join("mantle-live-longer-store-prefix");
+            fs::create_dir_all(&fake_store).expect("create fake store");
+
+            // Symlink every /nix/store entry referenced by orig_interp and orig RUNPATH into fake_store.
+            let mut entries_to_link = BTreeSet::new();
+            entries_to_link.insert(entry_name.to_string());
+            let orig_dyn = extract_dynamic_from_phdrs(&orig_bytes, &orig_phdrs).expect("dyn");
+            if let Some(rp) = orig_dyn.runpath.or(orig_dyn.rpath) {
+                for dir in rp.split(':') {
+                    if let Some(r) = dir.strip_prefix("/nix/store/")
+                        && let Some(e) = r.split('/').next()
+                    {
+                        entries_to_link.insert(e.to_string());
+                    }
+                }
+            }
+            for e in entries_to_link {
+                let target = Path::new("/nix/store").join(&e);
+                let link = fake_store.join(&e);
+                if target.exists() && !link.exists() {
+                    std::os::unix::fs::symlink(&target, &link).expect("symlink store entry");
+                }
+            }
+
+            let mode = RelocateMode::Prefix {
+                dest_store: fake_store.to_string_lossy().into_owned(),
+            };
+            let (report, witness) = relocate_elf64_file(&bin_path, None, &mode).expect("relocate compiled binary");
+            assert!(report.changed);
+            assert!(report.segment_appended);
+            assert!(witness.interp().expect("rewritten interp").starts_with(fake_store.to_string_lossy().as_ref()));
+
+            // Execute the relocated ELF64 binary directly on Linux!
+            let output = Command::new(&bin_path).output().expect("execute relocated ELF64 binary");
+            assert!(
+                output.status.success(),
+                "relocated ELF64 binary failed to execute: status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "mantle-reloc-ok");
+        }
+    }
+
+    #[test]
+    fn relocate_store_entry_dir_computes_exact_depth_and_skips_non_elf() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let entry_dir = temp.path().join("cccc3333cccc3333cccc3333cccc3333-pkg-1.0");
+        let bin_dir = entry_dir.join("bin");
+        let nested_dir = entry_dir.join("libexec").join("sub");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&nested_dir).expect("mkdir nested");
+
+        let img = build_synthetic_elf64(
+            EM_X86_64,
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc/lib/ld-linux-x86-64.so.2"),
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc/lib"),
+            None,
+            &["libc.so.6"],
+        );
+        fs::write(bin_dir.join("app"), &img).expect("write app");
+        fs::write(nested_dir.join("helper"), &img).expect("write helper");
+        fs::write(bin_dir.join("README.txt"), b"plain text file\n").expect("write readme");
+
+        let receipt = relocate_store_entry_dir(&entry_dir, &RelocateMode::Origin { origin_up_depth: None })
+            .expect("relocate dir");
+
+        assert_eq!(receipt.schema, ELF_RELOCATE_RECEIPT_SCHEMA_V1);
+        assert_eq!(receipt.processed_files, 2);
+        assert_eq!(receipt.relocated_files, 2);
+        assert_eq!(receipt.skipped_non_elf, 1);
+
+        let app_w = verify_relocatable_elf64_file(&bin_dir.join("app")).expect("verify app");
+        assert_eq!(
+            app_w.interp(),
+            Some("$ORIGIN/../../aaaa1111aaaa1111aaaa1111aaaa1111-glibc/lib/ld-linux-x86-64.so.2")
+        );
+
+        let helper_w = verify_relocatable_elf64_file(&nested_dir.join("helper")).expect("verify helper");
+        assert_eq!(
+            helper_w.interp(),
+            Some("$ORIGIN/../../../aaaa1111aaaa1111aaaa1111aaaa1111-glibc/lib/ld-linux-x86-64.so.2")
+        );
+    }
+}

@@ -94,8 +94,10 @@ def main [repo_root: string = "."] {
     let distributed_ca_rs = ($root | path join "crates/crunch-store/src/distributed_ca_store.rs")
     let cas_http_rs = ($root | path join "crates/crunch-rust-cache-core/src/cas_http.rs")
     let cas_iroh_rs = ($root | path join "crates/crunch-rust-cache/src/cas_iroh.rs")
+    let elf_relocate_rs = ($root | path join "src/elf_relocate.rs")
+    let storeld_codegen_rs = ($root | path join "src/storeld_codegen.rs")
 
-    for p in [$fleet_rs $det_rs $sealed_rs $sealed_hash_rs $singularity_rs $ucan_rs $hyperstore_rs $distributed_ca_rs $cas_http_rs $cas_iroh_rs] {
+    for p in [$fleet_rs $det_rs $sealed_rs $sealed_hash_rs $singularity_rs $ucan_rs $hyperstore_rs $distributed_ca_rs $cas_http_rs $cas_iroh_rs $elf_relocate_rs $storeld_codegen_rs] {
         if not ($p | path exists) {
             error make { msg: $"[tcb-ratchet] missing required TCB file: ($p)" }
         }
@@ -265,5 +267,59 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] distributed_ca_store.rs retains is_snix_encoded_blob_rel_path (blobs/b3/ & chunks/b3/), O(1) nlink() fast-path, and fail-closed raw DigestMismatch'
 
-    print "[tcb-ratchet] ALL 17 MONOTONIC TCB RATCHETS PASSED."
+    # 18. Sealed VerifiedRelocatableElf witness + pure-Rust ELF64 $ORIGIN relocator (zero patchelf/readelf shelling) + storeld O(store paths) codegen
+    check_sealed_witness $elf_relocate_rs "VerifiedRelocatableElf" "elf_relocate.rs"
+    let elf_reloc_lines = (open --raw $elf_relocate_rs | lines | where {|l| not (($l | str trim) | str starts-with "//") })
+    let elf_reloc_code = ($elf_reloc_lines | str join "\n")
+    let elf_reloc_prod = ($elf_reloc_code | split row "#[cfg(test)]" | get 0)
+    mut reloc_struct_idx = -1
+    for i in 0..<($elf_reloc_lines | length) {
+        if (($elf_reloc_lines | get $i | str trim) | str starts-with "pub struct VerifiedRelocatableElf") {
+            $reloc_struct_idx = $i
+            break
+        }
+    }
+    mut reloc_attrs = []
+    mut cur_attr = ($reloc_struct_idx - 1)
+    while $cur_attr >= 0 {
+        let trimmed = ($elf_reloc_lines | get $cur_attr | str trim)
+        if ($trimmed | is-empty) {
+            $cur_attr = ($cur_attr - 1)
+            continue
+        }
+        if ($trimmed | str starts-with "#[") {
+            $reloc_attrs = ($reloc_attrs | append $trimmed)
+            $cur_attr = ($cur_attr - 1)
+        } else {
+            break
+        }
+    }
+    let reloc_attr_str = ($reloc_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy"] {
+        if ($reloc_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: elf_relocate.rs `VerifiedRelocatableElf` must not derive `($banned_derive)`" }
+        }
+    }
+    for banned_shell in ["patchelf" "readelf" "Command::new" "#[allow(" "#![allow("] {
+        if ($elf_reloc_prod | str contains $banned_shell) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned_shell)` in production code of src/elf_relocate.rs" }
+        }
+    }
+    if not (($elf_reloc_prod | str contains "pub fn verify_relocatable_elf64(") and ($elf_reloc_prod | str contains "$ORIGIN/")) {
+        error make { msg: "[tcb-ratchet] FAIL: src/elf_relocate.rs must expose verify_relocatable_elf64 and $ORIGIN relocation" }
+    }
+    let storeld_code = (open --raw $storeld_codegen_rs | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    for banned_allow in ["#[allow(" "#![allow("] {
+        if ($storeld_code | str contains $banned_allow) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden lint suppression `($banned_allow)` in src/storeld_codegen.rs" }
+        }
+    }
+    for req_token in ["__storeld_base_" "jmp r11" "adrp x16" "br x16" "dl_iterate_phdr("] {
+        if not ($storeld_code | str contains $req_token) {
+            error make { msg: $"[tcb-ratchet] FAIL: src/storeld_codegen.rs missing required storeld codegen token `($req_token)`" }
+        }
+    }
+    print '  [PASS] elf_relocate.rs VerifiedRelocatableElf sealed (no Clone/Copy/Default/Deserialize) + pure-Rust $ORIGIN relocator (zero patchelf/readelf) + storeld_codegen.rs O(store paths) codegen'
+
+    print "[tcb-ratchet] ALL 18 MONOTONIC TCB RATCHETS PASSED."
 }
