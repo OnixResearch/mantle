@@ -2,7 +2,7 @@
 # Zero Python, zero POSIX orchestrators: uses Nickel contracts, Nushell builtins,
 # and compiled Rust CLIs (mantle, b3sum, vein, mantle-rust-differential, compiler-lab).
 
-def resolve_nickel_bin [] {
+def resolve_nickel_bin [repo_root: string] {
     let env_bin = ($env.NICKEL_BIN? | default "" | str trim)
     if not ($env_bin | is-empty) and ($env_bin | path exists) {
         return $env_bin
@@ -11,21 +11,26 @@ def resolve_nickel_bin [] {
     if not ($direct | is-empty) {
         return $direct
     }
-    let dev = (^nix develop --option builders "" -c nu -c 'which nickel | get -o 0.path | default ""' | complete)
-    if $dev.exit_code == 0 {
-        let resolved = ($dev.stdout | str trim)
-        if not ($resolved | is-empty) and ($resolved | path exists) {
-            return $resolved
+    let mantle_shell = ($repo_root | path join "benchmarks" "mantle_shell.nu")
+    if ($mantle_shell | path exists) {
+        let probe = (^nu $mantle_shell --repo-root $repo_root --check --json | complete)
+        if $probe.exit_code == 0 {
+            let parsed = ($probe.stdout | from json)
+            let resolved = ($parsed.required_tools?.nickel?.path? | default "" | str trim)
+            if not ($resolved | is-empty) and ($resolved | path exists) {
+                return $resolved
+            }
         }
     }
     ""
 }
 
-def run_nickel [nickel_bin: string, args: list<string>] {
+def run_nickel [repo_root: string, nickel_bin: string, args: list<string>] {
     if not ($nickel_bin | is-empty) {
         ^$nickel_bin ...$args | complete
     } else {
-        ^nix develop --option builders "" -c nickel ...$args | complete
+        let mantle_shell = ($repo_root | path join "benchmarks" "mantle_shell.nu")
+        ^nu $mantle_shell --repo-root $repo_root --exec nickel ...$args | complete
     }
 }
 
@@ -114,7 +119,8 @@ def run_diff_fixtures [repo_root: string] {
             return (^$bin fixtures | complete)
         }
     }
-    ^nix develop --option builders "" -c cargo run --locked --quiet -p mantle-rust-differential -- fixtures | complete
+    let mantle_shell = ($repo_root | path join "benchmarks" "mantle_shell.nu")
+    ^nu $mantle_shell --repo-root $repo_root --exec cargo run --locked --quiet -p mantle-rust-differential -- fixtures | complete
 }
 
 def query_nar_digest [mantle_bin: string, store_dir: string, state_dir: string, build_report: record] {
@@ -175,14 +181,14 @@ def main [
     let trusted_tools_digest = (blake3_text $"contract.ncl:($contract_b3)\ncohort.ncl:($cohort_b3)\nreport-contract.ncl:($report_contract_b3)\nrun.nu:($run_nu_b3)\n")
 
     # 2. Typecheck all Nickel contracts and export cohort JSON.
-    let nickel_bin = (resolve_nickel_bin)
+    let nickel_bin = (resolve_nickel_bin $repo_root)
     for f in [$contract_ncl, $cohort_ncl, $report_contract_ncl] {
-        let tc = (run_nickel $nickel_bin ["typecheck", $f])
+        let tc = (run_nickel $repo_root $nickel_bin ["typecheck", $f])
         if $tc.exit_code != 0 {
             error make { msg: $"nickel typecheck failed for ($f): ($tc.stderr)" }
         }
     }
-    let exported = (run_nickel $nickel_bin ["export", "--format", "json", $cohort_ncl])
+    let exported = (run_nickel $repo_root $nickel_bin ["export", "--format", "json", $cohort_ncl])
     if $exported.exit_code != 0 {
         error make { msg: $"nickel export failed for ($cohort_ncl): ($exported.stderr)" }
     }
@@ -529,7 +535,7 @@ def main [
     let validate_src = $"let Contract = import \"($report_contract_ncl)\" in\nlet Raw = ($raw_json_literal) in\n\(std.deserialize 'Json Raw\) | Contract.Report\n"
     $validate_src | save --force $validate_ncl
 
-    let eval_res = (run_nickel $nickel_bin ["eval", $validate_ncl])
+    let eval_res = (run_nickel $repo_root $nickel_bin ["eval", $validate_ncl])
     rm -rf $work_dir
     if $eval_res.exit_code != 0 {
         error make { msg: $"fail-closed: report failed report-contract.ncl validation: ($eval_res.stderr)" }
