@@ -45,6 +45,7 @@ const STDLIB_FILES: &[(&str, &str)] = &[
     ("seed.ncl", include_str!("../../../lib/seed.ncl")),
     ("source.ncl", include_str!("../../../lib/source.ncl")),
     ("remote-builders.ncl", include_str!("../../../lib/remote-builders.ncl")),
+    ("repo_manifest.ncl", include_str!("../../../lib/repo_manifest.ncl")),
     ("wasm_component.ncl", include_str!("../../../lib/wasm_component.ncl")),
     ("scheduling.ncl", include_str!("../../../lib/scheduling.ncl")),
     ("tcb_contracts.ncl", include_str!("../../../lib/tcb_contracts.ncl")),
