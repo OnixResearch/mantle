@@ -109,6 +109,7 @@ def run-verus-proofs [repo_root: string, use_cache: bool] {
                 if (
                     ($rec != null)
                     and (($rec.errors? | default 1) == 0)
+                    and (($rec.verified? | default 0) > 0)
                     and (($rec.key? | default "") == $key)
                     and (($rec.source_hash? | default "") == $src_hash)
                     and (($rec.verus_store? | default "") == $verus_store)
@@ -128,10 +129,20 @@ def run-verus-proofs [repo_root: string, use_cache: bool] {
             }
             let out_text = (^$verus_bin ...$vargs | str trim)
             print $out_text
-            if not ($out_text | str contains "0 errors") {
-                error make { msg: $"Verus proof failed for ($item.rel)" }
+            let summary_lines = ($out_text | lines | where { |l| $l | str contains "verification results::" })
+            if ($summary_lines | is-empty) {
+                error make { msg: $"Verus output missing 'verification results::' summary for ($item.rel)" }
             }
-            let summary_line = ($out_text | lines | where { |l| $l | str contains "verification results::" } | last | default $out_text)
+            let summary_line = ($summary_lines | last)
+            let parsed = ($summary_line | parse --regex '(?P<verified>\d+)\s+verified,\s+(?P<errors>\d+)\s+errors?')
+            if ($parsed | is-empty) {
+                error make { msg: $"Failed to parse Verus verification results for ($item.rel): ($summary_line)" }
+            }
+            let verified_count = ($parsed | get 0.verified | into int)
+            let error_count = ($parsed | get 0.errors | into int)
+            if ($error_count != 0) or ($verified_count <= 0) {
+                error make { msg: $"Verus proof failed for ($item.rel): verified=($verified_count), errors=($error_count)" }
+            }
             {
                 schema: "mantle.verus-proof-receipt.v2"
                 key: $key
@@ -141,12 +152,16 @@ def run-verus-proofs [repo_root: string, use_cache: bool] {
                 z3_store: $z3_store
                 rlimit: $VERUS_RLIMIT
                 no_cheating: true
-                errors: 0
+                verified: $verified_count
+                errors: $error_count
                 summary: $summary_line
             } | to json | save -f $receipt_path
         }
         true
-    } catch { false })
+    } catch {|err|
+        print -e $"[proofs] ($err.msg)"
+        false
+    })
 
     rm -rf $tmp_proofs
     if not $proof_ok {

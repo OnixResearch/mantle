@@ -13,6 +13,16 @@
 //!    `decide_repro_quorum`).
 //! 5. Deterministic Verus `--rlimit` Proof Cache Soundness (`VerusDetReceiptFacts`,
 //!    `VerusDetCacheAction`, `decide_deterministic_verus_cache`).
+//! 6. Safe Rust Crate-Name Validator (`MAX_CRATE_NAME_LEN`, `validate_safe_crate_name`,
+//!    `theorem_safe_crate_name_no_path_traversal`).
+//! 7. Safe `.midx` Record Index Validator (`validate_midx_record_index`,
+//!    `theorem_midx_record_index_bounds`).
+//! 8. Strict GNU `ar` Exhaustion Verdict (`validate_ar_exhausted`,
+//!    `theorem_ar_exhausted_fail_closed`).
+//! 9. Strict Watch-Overflow / Depth Guard (`should_mark_watch_overflow`,
+//!    `theorem_watch_overflow_fail_closed`).
+//! 10. Strict `-O3` ABI Body-Retention Soundness (`decide_abi_body_retention_strict`,
+//!     `theorem_strict_abi_pub_without_inline_never_preserved`).
 //!
 //! Single-source dual-compiled under both `verus --crate-type=lib --no-cheating --rlimit 30`
 //! and `cargo`/`rustc` via `vstd`.
@@ -592,6 +602,474 @@ pub proof fn theorem_deterministic_verus_cache_soundness(facts: VerusDetReceiptF
             || facts.receipt_errors != 0)
             ==> (decide_deterministic_verus_cache_spec(facts)
                 == VerusDetCacheAction::RunFreshVerusWithRlimit),
+{
+}
+
+// ---------------------------------------------------------------------------
+// 6. Safe Rust Crate-Name Validator (Zero Path Traversal)
+// ---------------------------------------------------------------------------
+
+/// Maximum permitted byte length for a validated Rust crate identifier.
+pub const MAX_CRATE_NAME_LEN: usize = 64;
+
+/// ASCII byte constants used by the crate-name validator and path-safety theorem.
+pub const ASCII_UPPER_A: u8 = 0x41;
+pub const ASCII_UPPER_Z: u8 = 0x5A;
+pub const ASCII_LOWER_A: u8 = 0x61;
+pub const ASCII_LOWER_Z: u8 = 0x7A;
+pub const ASCII_DIGIT_0: u8 = 0x30;
+pub const ASCII_DIGIT_9: u8 = 0x39;
+pub const ASCII_UNDERSCORE: u8 = 0x5F;
+pub const ASCII_SLASH: u8 = 0x2F;
+pub const ASCII_BACKSLASH: u8 = 0x5C;
+pub const ASCII_DOT: u8 = 0x2E;
+
+/// Pure specification predicate: ASCII Rust identifier start byte (`[A-Za-z_]`).
+pub open spec fn is_ascii_ident_start(b: u8) -> bool {
+    (ASCII_UPPER_A <= b && b <= ASCII_UPPER_Z)
+        || (ASCII_LOWER_A <= b && b <= ASCII_LOWER_Z)
+        || b == ASCII_UNDERSCORE
+}
+
+/// Pure specification predicate: ASCII Rust identifier continue byte (`[A-Za-z0-9_]`).
+pub open spec fn is_ascii_ident_continue(b: u8) -> bool {
+    is_ascii_ident_start(b) || (ASCII_DIGIT_0 <= b && b <= ASCII_DIGIT_9)
+}
+
+/// Pure specification predicate: `bytes` is a non-empty, length-bounded ASCII
+/// Rust crate identifier (`[A-Za-z_][A-Za-z0-9_]*`, `1 <= len <= MAX_CRATE_NAME_LEN`).
+pub open spec fn safe_crate_name_spec(bytes: Seq<u8>) -> bool {
+    1 <= bytes.len()
+        && bytes.len() <= (MAX_CRATE_NAME_LEN as int)
+        && is_ascii_ident_start(bytes[0])
+        && (forall|i: int| 0 <= i < bytes.len() ==> is_ascii_ident_continue(bytes[i]))
+}
+
+/// Formally verified safe Rust crate-name validator preventing path traversal
+/// in workspace output directory cleanup and staging.
+///
+/// Proves exact equivalence:
+/// `ok == (1 <= bytes@.len() <= MAX_CRATE_NAME_LEN
+///        && is_ascii_ident_start(bytes@[0])
+///        && forall|i: int| 0 <= i < bytes@.len() ==> is_ascii_ident_continue(bytes@[i]))`.
+pub fn validate_safe_crate_name(bytes: &[u8]) -> (ok: bool)
+    ensures
+        ok == safe_crate_name_spec(bytes@),
+        ok == (1 <= bytes@.len()
+            && bytes@.len() <= (MAX_CRATE_NAME_LEN as int)
+            && is_ascii_ident_start(bytes@[0])
+            && (forall|i: int| 0 <= i < bytes@.len() ==> is_ascii_ident_continue(bytes@[i]))),
+{
+    let n = bytes.len();
+    if n == 0 || n > MAX_CRATE_NAME_LEN {
+        return false;
+    }
+    let b0 = bytes[0];
+    if !((ASCII_UPPER_A <= b0 && b0 <= ASCII_UPPER_Z)
+        || (ASCII_LOWER_A <= b0 && b0 <= ASCII_LOWER_Z)
+        || b0 == ASCII_UNDERSCORE)
+    {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < n
+        invariant
+            1 <= n <= MAX_CRATE_NAME_LEN,
+            n == bytes@.len(),
+            is_ascii_ident_start(bytes@[0]),
+            1 <= i <= n,
+            forall|k: int| 0 <= k < (i as int) ==> is_ascii_ident_continue(bytes@[k]),
+        decreases n - i,
+    {
+        let b = bytes[i];
+        let valid = (ASCII_UPPER_A <= b && b <= ASCII_UPPER_Z)
+            || (ASCII_LOWER_A <= b && b <= ASCII_LOWER_Z)
+            || (ASCII_DIGIT_0 <= b && b <= ASCII_DIGIT_9)
+            || b == ASCII_UNDERSCORE;
+        if !valid {
+            proof {
+                assert(!is_ascii_ident_continue(bytes@[i as int]));
+            }
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Formal theorem: every validated safe crate name is non-empty, length-bounded,
+/// and contains ZERO path-traversal or NUL bytes (`'/'`, `'\\'`, `'.'`, `0u8`).
+pub proof fn theorem_safe_crate_name_no_path_traversal(bytes: Seq<u8>)
+    requires
+        safe_crate_name_spec(bytes),
+    ensures
+        1 <= bytes.len() <= (MAX_CRATE_NAME_LEN as int),
+        forall|i: int|
+            0 <= i < bytes.len() ==> (bytes[i] != ASCII_SLASH
+                && bytes[i] != ASCII_BACKSLASH
+                && bytes[i] != ASCII_DOT
+                && bytes[i] != 0u8),
+{
+}
+
+// ---------------------------------------------------------------------------
+// 7. Safe `.midx` Record Index Validator (Zero Overflow / Zero OOB Panic)
+// ---------------------------------------------------------------------------
+
+/// Pure specification predicate: record `idx` is strictly within `entry_count`
+/// and its full `[base, base + record_size)` byte span lies within `file_len`
+/// with zero integer overflow.
+pub open spec fn midx_record_index_valid_spec(
+    idx: u32,
+    entry_count: u32,
+    entries_off: usize,
+    record_size: usize,
+    file_len: usize,
+) -> bool {
+    idx < entry_count
+        && record_size > 0
+        && (entries_off as int) + (idx as int) * (record_size as int) + (record_size as int)
+            <= (file_len as int)
+}
+
+/// Pure specification of `validate_midx_record_index`.
+pub open spec fn validate_midx_record_index_spec(
+    idx: u32,
+    entry_count: u32,
+    entries_off: usize,
+    record_size: usize,
+    file_len: usize,
+) -> Option<usize> {
+    if midx_record_index_valid_spec(idx, entry_count, entries_off, record_size, file_len) {
+        Some(((entries_off as int) + (idx as int) * (record_size as int)) as usize)
+    } else {
+        None
+    }
+}
+
+/// Formally verified `.midx` record byte-offset validator preventing out-of-bounds
+/// panics and arithmetic overflow on untrusted/corrupt index files.
+///
+/// Proves:
+/// - Returns `Some(base)` iff `idx < entry_count && record_size > 0
+///   && entries_off + (idx as usize) * record_size + record_size <= file_len`
+///   with zero integer overflow.
+/// - Whenever `Some(base)` is returned, `base == entries_off + (idx as usize) * record_size`
+///   and `base + record_size <= file_len`.
+pub const fn validate_midx_record_index(
+    idx: u32,
+    entry_count: u32,
+    entries_off: usize,
+    record_size: usize,
+    file_len: usize,
+) -> (out: Option<usize>)
+    ensures
+        out == validate_midx_record_index_spec(
+            idx,
+            entry_count,
+            entries_off,
+            record_size,
+            file_len,
+        ),
+        out.is_some() <==> midx_record_index_valid_spec(
+            idx,
+            entry_count,
+            entries_off,
+            record_size,
+            file_len,
+        ),
+        match out {
+            Some(base) => {
+                idx < entry_count
+                    && record_size > 0
+                    && (base as int) == (entries_off as int) + (idx as int) * (record_size as int)
+                    && (base as int) + (record_size as int) <= (file_len as int)
+                    && (entries_off as int) + (idx as int) * (record_size as int)
+                        + (record_size as int) <= (file_len as int)
+            },
+            None => !midx_record_index_valid_spec(
+                idx,
+                entry_count,
+                entries_off,
+                record_size,
+                file_len,
+            ),
+        },
+{
+    if idx >= entry_count || record_size == 0 || entries_off > file_len {
+        proof {
+            if entries_off > file_len && record_size > 0 {
+                assert((idx as int) * (record_size as int) >= 0) by (nonlinear_arith)
+                    requires
+                        idx >= 0,
+                        record_size > 0,
+                ;
+            }
+        }
+        return None;
+    }
+    let remaining = file_len - entries_off;
+    let idx_usize = idx as usize;
+    let max_records = remaining / record_size;
+    if idx_usize >= max_records {
+        proof {
+            assert((entries_off as int) + (idx as int) * (record_size as int)
+                + (record_size as int) > (file_len as int)) by (nonlinear_arith)
+                requires
+                    entries_off <= file_len,
+                    remaining == file_len - entries_off,
+                    record_size > 0,
+                    max_records == remaining / record_size,
+                    (idx as int) >= (max_records as int),
+            ;
+        }
+        return None;
+    }
+    proof {
+        assert((idx_usize as int) * (record_size as int) + (record_size as int)
+            <= (remaining as int)) by (nonlinear_arith)
+            requires
+                record_size > 0,
+                max_records == remaining / record_size,
+                (idx_usize as int) < (max_records as int),
+        ;
+    }
+    let rel_off = idx_usize * record_size;
+    let base = entries_off + rel_off;
+    Some(base)
+}
+
+/// Formal theorem: every validated `.midx` record base offset is overflow-free,
+/// respects `idx < entry_count` and `record_size > 0`, and keeps the entire
+/// `[base, base + record_size)` slice strictly within `file_len`.
+pub proof fn theorem_midx_record_index_bounds(
+    idx: u32,
+    entry_count: u32,
+    entries_off: usize,
+    record_size: usize,
+    file_len: usize,
+    base: usize,
+)
+    requires
+        validate_midx_record_index_spec(idx, entry_count, entries_off, record_size, file_len)
+            == Some(base),
+    ensures
+        idx < entry_count,
+        record_size > 0,
+        entries_off <= base,
+        (base as int) == (entries_off as int) + (idx as int) * (record_size as int),
+        (base as int) + (record_size as int) <= (file_len as int),
+{
+    assert((idx as int) * (record_size as int) >= 0) by (nonlinear_arith)
+        requires
+            idx >= 0,
+            record_size > 0,
+    ;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Strict GNU `ar` Exhaustion Verdict (Fail-Closed Walker Completion)
+// ---------------------------------------------------------------------------
+
+/// Pure specification of `validate_ar_exhausted`.
+pub open spec fn validate_ar_exhausted_spec(
+    final_offset: usize,
+    archive_len: usize,
+    malformed_seen: bool,
+) -> bool {
+    !malformed_seen && final_offset == archive_len
+}
+
+/// Formally verified fail-closed GNU `ar` walker exhaustion verdict.
+///
+/// Proves `ok <==> (!malformed_seen && final_offset == archive_len)`.
+pub const fn validate_ar_exhausted(
+    final_offset: usize,
+    archive_len: usize,
+    malformed_seen: bool,
+) -> (ok: bool)
+    ensures
+        ok == validate_ar_exhausted_spec(final_offset, archive_len, malformed_seen),
+        ok <==> (!malformed_seen && final_offset == archive_len),
+{
+    !malformed_seen && final_offset == archive_len
+}
+
+/// Formal theorem: GNU `ar` archive canonicalization fails closed whenever any
+/// malformed member was observed or trailing unconsumed bytes remain.
+pub proof fn theorem_ar_exhausted_fail_closed(
+    final_offset: usize,
+    archive_len: usize,
+    malformed_seen: bool,
+)
+    ensures
+        validate_ar_exhausted_spec(final_offset, archive_len, malformed_seen)
+            <==> (!malformed_seen && final_offset == archive_len),
+        (malformed_seen || final_offset != archive_len)
+            ==> !validate_ar_exhausted_spec(final_offset, archive_len, malformed_seen),
+{
+}
+
+// ---------------------------------------------------------------------------
+// 9. Strict Watch-Overflow / Depth Guard (Zero Silent Watch Misses)
+// ---------------------------------------------------------------------------
+
+/// Pure specification of `should_mark_watch_overflow`.
+pub open spec fn should_mark_watch_overflow_spec(
+    depth: usize,
+    max_depth: usize,
+    dir_removed_or_moved: bool,
+    watch_error_unwatched: bool,
+    queue_overflow: bool,
+) -> bool {
+    depth > max_depth || dir_removed_or_moved || watch_error_unwatched || queue_overflow
+}
+
+/// Formally verified fail-closed watch-daemon overflow and recursion-depth guard.
+///
+/// Proves:
+/// `overflow <==> (depth > max_depth || dir_removed_or_moved
+///                 || watch_error_unwatched || queue_overflow)`.
+pub const fn should_mark_watch_overflow(
+    depth: usize,
+    max_depth: usize,
+    dir_removed_or_moved: bool,
+    watch_error_unwatched: bool,
+    queue_overflow: bool,
+) -> (overflow: bool)
+    ensures
+        overflow == should_mark_watch_overflow_spec(
+            depth,
+            max_depth,
+            dir_removed_or_moved,
+            watch_error_unwatched,
+            queue_overflow,
+        ),
+        overflow
+            <==> (depth > max_depth
+                || dir_removed_or_moved
+                || watch_error_unwatched
+                || queue_overflow),
+{
+    depth > max_depth || dir_removed_or_moved || watch_error_unwatched || queue_overflow
+}
+
+/// Formal theorem: any depth overrun, directory move/delete, watch error/unwatch,
+/// or kernel event-queue overflow forces watch overflow marking (preventing silent
+/// stale zero-stat hits).
+pub proof fn theorem_watch_overflow_fail_closed(
+    depth: usize,
+    max_depth: usize,
+    dir_removed_or_moved: bool,
+    watch_error_unwatched: bool,
+    queue_overflow: bool,
+)
+    ensures
+        should_mark_watch_overflow_spec(
+            depth,
+            max_depth,
+            dir_removed_or_moved,
+            watch_error_unwatched,
+            queue_overflow,
+        ) <==> (depth > max_depth
+            || dir_removed_or_moved
+            || watch_error_unwatched
+            || queue_overflow),
+        (!should_mark_watch_overflow_spec(
+            depth,
+            max_depth,
+            dir_removed_or_moved,
+            watch_error_unwatched,
+            queue_overflow,
+        )) <==> (depth <= max_depth
+            && !dir_removed_or_moved
+            && !watch_error_unwatched
+            && !queue_overflow),
+{
+}
+
+// ---------------------------------------------------------------------------
+// 10. Strict `-O3` ABI Body-Retention Soundness
+// ---------------------------------------------------------------------------
+
+/// Pure specification of `decide_abi_body_retention_strict`.
+pub open spec fn decide_abi_body_retention_strict_spec(
+    flags: AbiItemFlags,
+    is_explicit_inline_never: bool,
+) -> BodyRetentionDecision {
+    if is_cross_crate_inlinable_spec(flags) || (flags.is_pub && !is_explicit_inline_never) {
+        BodyRetentionDecision::PreserveBodyInInterface
+    } else {
+        BodyRetentionDecision::StripBodyFromInterface
+    }
+}
+
+/// Formally verified strict `-O3` Rust ABI body-retention gate closing
+/// compiler-inferred cross-crate inlining of plain `pub` functions.
+///
+/// Proves:
+/// - Returns `StripBodyFromInterface` iff `!flags.is_generic && !flags.is_inline
+///   && !flags.is_const_fn && !flags.is_macro && !flags.is_trait_default
+///   && (!flags.is_pub || is_explicit_inline_never)`.
+/// - Any `pub` function without explicit `#[inline(never)]` deterministically
+///   returns `PreserveBodyInInterface`.
+pub const fn decide_abi_body_retention_strict(
+    flags: AbiItemFlags,
+    is_explicit_inline_never: bool,
+) -> (decision: BodyRetentionDecision)
+    ensures
+        decision == decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never),
+        (decision == BodyRetentionDecision::StripBodyFromInterface)
+            <==> (!flags.is_generic
+                && !flags.is_inline
+                && !flags.is_const_fn
+                && !flags.is_macro
+                && !flags.is_trait_default
+                && (!flags.is_pub || is_explicit_inline_never)),
+        (decision == BodyRetentionDecision::PreserveBodyInInterface)
+            <==> (flags.is_generic
+                || flags.is_inline
+                || flags.is_const_fn
+                || flags.is_macro
+                || flags.is_trait_default
+                || (flags.is_pub && !is_explicit_inline_never)),
+{
+    if flags.is_generic
+        || flags.is_inline
+        || flags.is_const_fn
+        || flags.is_macro
+        || flags.is_trait_default
+        || (flags.is_pub && !is_explicit_inline_never)
+    {
+        BodyRetentionDecision::PreserveBodyInInterface
+    } else {
+        BodyRetentionDecision::StripBodyFromInterface
+    }
+}
+
+/// Formal theorem: under strict `-O3` ABI body retention, ANY `pub` function
+/// without explicit `#[inline(never)]` MUST preserve its body in the canonical
+/// interface digest, and stripping is strictly stronger than legacy body retention.
+pub proof fn theorem_strict_abi_pub_without_inline_never_preserved(
+    flags: AbiItemFlags,
+    is_explicit_inline_never: bool,
+)
+    ensures
+        (flags.is_pub && !is_explicit_inline_never)
+            ==> (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
+                == BodyRetentionDecision::PreserveBodyInInterface),
+        (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
+            == BodyRetentionDecision::StripBodyFromInterface)
+            <==> (!flags.is_generic
+                && !flags.is_inline
+                && !flags.is_const_fn
+                && !flags.is_macro
+                && !flags.is_trait_default
+                && (!flags.is_pub || is_explicit_inline_never)),
+        (decide_abi_body_retention_strict_spec(flags, is_explicit_inline_never)
+            == BodyRetentionDecision::StripBodyFromInterface)
+            ==> (decide_abi_body_retention_spec(flags)
+                == BodyRetentionDecision::StripBodyFromInterface),
 {
 }
 

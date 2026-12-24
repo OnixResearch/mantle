@@ -17,12 +17,15 @@ use std::io::Read;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crunch_nar::CaseHackPolicy;
@@ -48,6 +51,28 @@ const RESP_FALLBACK: u8 = 2;
 const MAX_REQ_STRING: usize = 1024 * 1024;
 const MAX_NAR_CACHE_ENTRIES: usize = 2048;
 const MAX_COMPAT_NAR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
+
+struct ActiveConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ActiveConnGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < MAX_CONCURRENT_CONNS).then_some(cur + 1))
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct Request {
     cwd: PathBuf,
@@ -284,18 +309,26 @@ impl DaemonState {
     }
 }
 
-pub(crate) fn default_fast_socket_path() -> PathBuf {
+pub(crate) fn default_fast_socket_path() -> Result<PathBuf, RunError> {
     if let Some(p) = std::env::var_os("MANTLE_FAST_SOCKET")
         && !p.is_empty()
     {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
         && !dir.is_empty()
     {
-        return PathBuf::from(dir).join("mantle-fast.sock");
+        return Ok(PathBuf::from(dir).join("mantle-fast.sock"));
     }
-    PathBuf::from("/tmp/mantle-fast.sock")
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".cache").join("mantle").join("mantle-fast.sock"));
+    }
+    Err(RunError::Internal(
+        "cannot determine fast-daemon socket path: MANTLE_FAST_SOCKET, XDG_RUNTIME_DIR, and HOME are all unset"
+            .to_string(),
+    ))
 }
 
 /// Start the blocking `mantle fast-daemon` Unix socket server with optional loopback
@@ -306,18 +339,27 @@ pub(crate) fn run_fast_daemon_with_options(
     peers: Option<&Path>,
     host: Option<&str>,
 ) -> Result<(), RunError> {
-    let sock_path = socket.map(Path::to_path_buf).unwrap_or_else(default_fast_socket_path);
+    let sock_path = match socket {
+        Some(p) => p.to_path_buf(),
+        None => default_fast_socket_path()?,
+    };
     if let Some(parent) = sock_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| RunError::Internal(format!("creating socket dir '{}': {err}", parent.display())))?;
+        if parent != Path::new("/tmp") && parent != Path::new("/var/tmp") && parent != Path::new("/") {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
     }
     let listener = UnixListener::bind(&sock_path)
         .map_err(|err| RunError::Internal(format!("binding fast-daemon socket '{}': {err}", sock_path.display())))?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+        RunError::Internal(format!("setting 0600 permissions on fast-daemon socket '{}': {err}", sock_path.display()))
+    })?;
     let system = crate::shell_cmd::current_host_system();
     let state = Arc::new(DaemonState::new(system));
     eprintln!("mantle fast-daemon listening on {}", sock_path.display());
@@ -332,12 +374,18 @@ pub(crate) fn run_fast_daemon_with_options(
         });
     }
 
+    let active_unix_conns = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
             continue;
         };
+        let Some(guard) = ActiveConnGuard::try_acquire(&active_unix_conns) else {
+            drop(stream);
+            continue;
+        };
         let state_ref = Arc::clone(&state);
         let _ = std::thread::Builder::new().name("mantle-fast-conn".to_string()).spawn(move || {
+            let _guard = guard;
             let _ = handle_connection(stream, &state_ref);
         });
     }
@@ -359,23 +407,126 @@ fn serve_loopback_nix_substituter(
     state: Arc<DaemonState>,
 ) -> io::Result<()> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
-    eprintln!("mantle loopback Nix substituter listening on http://127.0.0.1:{port}");
+    let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(port);
+    eprintln!("mantle loopback Nix substituter listening on http://127.0.0.1:{bound_port}");
+    let active_http_conns = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
+            continue;
+        };
+        let Some(guard) = ActiveConnGuard::try_acquire(&active_http_conns) else {
+            let _ = write_http_simple(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                "text/plain",
+                b"too many concurrent connections\n",
+                false,
+            );
             continue;
         };
         let state_ref = Arc::clone(&state);
         let peers_ref = peers_path.clone();
         let host_ref = host_name.clone();
         let _ = std::thread::Builder::new().name("mantle-sub-req".to_string()).spawn(move || {
-            let _ = handle_substituter_http(&mut stream, &peers_ref, &host_ref, &state_ref);
+            let _guard = guard;
+            let _ = handle_substituter_http(&mut stream, bound_port, &peers_ref, &host_ref, &state_ref);
         });
     }
     Ok(())
 }
 
+fn validate_substituter_host_header(req_str: &str, bound_port: u16) -> bool {
+    let mut host_value: Option<&str> = None;
+    for line in req_str.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+        {
+            if host_value.is_some() {
+                return false;
+            }
+            host_value = Some(value.trim());
+        }
+    }
+    let Some(host) = host_value else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    let expected_ip_port = format!("127.0.0.1:{bound_port}");
+    let expected_lh_port = format!("localhost:{bound_port}");
+    lower == expected_ip_port || lower == expected_lh_port || lower == "127.0.0.1" || lower == "localhost"
+}
+
+fn render_substituter_narinfo(
+    store_path: &str,
+    obj_id: &str,
+    sha256_hex: &str,
+    bytes: usize,
+    narinfo_raw: Option<&str>,
+    sig_line: Option<&str>,
+) -> String {
+    if let Some(raw) = narinfo_raw {
+        let mut out = String::with_capacity(raw.len() + 128);
+        let mut inserted_url = false;
+        let mut has_sig = false;
+        for line in raw.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("URL:")
+                || trimmed.starts_with("Compression:")
+                || trimmed.starts_with("FileHash:")
+                || trimmed.starts_with("FileSize:")
+            {
+                continue;
+            }
+            if trimmed.starts_with("Sig:") {
+                has_sig = true;
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+            if !inserted_url && trimmed.starts_with("StorePath:") {
+                out.push_str(&format!("URL: nar/{obj_id}.nar\nCompression: none\n"));
+                inserted_url = true;
+            }
+        }
+        if !inserted_url {
+            out.push_str(&format!("URL: nar/{obj_id}.nar\nCompression: none\n"));
+        }
+        if !has_sig && let Some(sig) = sig_line {
+            if sig.starts_with("Sig:") {
+                out.push_str(sig);
+            } else {
+                out.push_str("Sig: ");
+                out.push_str(sig);
+            }
+            out.push('\n');
+        }
+        return out;
+    }
+    let mut out = format!(
+        "StorePath: {store_path}\nURL: nar/{obj_id}.nar\nCompression: none\nNarHash: sha256:{sha256_hex}\nNarSize: {bytes}\n"
+    );
+    if let Some(sig) = sig_line {
+        if sig.starts_with("Sig:") {
+            out.push_str(sig);
+        } else {
+            out.push_str("Sig: ");
+            out.push_str(sig);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn handle_substituter_http(
     stream: &mut std::net::TcpStream,
+    bound_port: u16,
     peers_path: &Path,
     host_name: &str,
     state: &DaemonState,
@@ -392,6 +543,9 @@ fn handle_substituter_http(
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
+    if !validate_substituter_host_header(&req_str, bound_port) {
+        return write_http_simple(stream, 403, "Forbidden", "text/plain", b"forbidden host\n", method == "HEAD");
+    }
     if method != "GET" && method != "HEAD" {
         return write_http_simple(
             stream,
@@ -420,9 +574,13 @@ fn handle_substituter_http(
             session.as_deref(),
         ) && let (Some(obj_id), Some(sha256_hex)) = (summary.blake3_object_id, summary.nar_sha256_hex)
         {
-            let body = format!(
-                "StorePath: {}\nURL: nar/{obj_id}.nar\nCompression: none\nNarHash: sha256:{sha256_hex}\nNarSize: {}\n",
-                summary.store_path, summary.bytes
+            let body = render_substituter_narinfo(
+                &summary.store_path,
+                &obj_id,
+                &sha256_hex,
+                summary.bytes,
+                summary.narinfo_raw.as_deref(),
+                summary.sig_line.as_deref(),
             );
             return write_http_simple(stream, 200, "OK", "text/x-nix-narinfo", body.as_bytes(), method == "HEAD");
         }
@@ -434,6 +592,16 @@ fn handle_substituter_http(
         && let Ok(session) = state.get_or_open_cas_session(peers_path, host_name, Some("rust-cache"))
         && let Ok((_peer, bytes)) = session.fetch_object(&obj_id)
     {
+        if crunch_rust_cache_core::cas_http::verify_object_digest(&obj_id, &bytes).is_err() {
+            return write_http_simple(
+                stream,
+                502,
+                "Bad Gateway",
+                "text/plain",
+                b"upstream CAS digest mismatch\n",
+                method == "HEAD",
+            );
+        }
         return write_http_simple(stream, 200, "OK", "application/x-nix-archive", &bytes, method == "HEAD");
     }
     write_http_simple(stream, 404, "Not Found", "text/plain", b"not found\n", method == "HEAD")

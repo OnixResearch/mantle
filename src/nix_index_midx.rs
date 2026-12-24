@@ -128,37 +128,60 @@ impl MidxIndex {
             usize::try_from(meta.len()).map_err(|_| RunError::Internal("midx file length overflow".into()))?;
         let mmap = ReadOnlyMmap::map(&file, map_len)?;
         let bytes: &[u8] = &mmap;
-        if &bytes[0..12] != MIDX_MAGIC {
+        if bytes.get(0..12) != Some(MIDX_MAGIC.as_slice()) {
             return Err(RunError::Internal("midx magic mismatch".into()));
         }
-        let src_len = read_u64_le(bytes, 12);
-        let src_mtime_secs = read_u64_le(bytes, 20);
-        let src_mtime_nanos = read_u32_le(bytes, 28);
+        let header_err = || RunError::Internal("midx header truncated".into());
+        let src_len = read_u64_le(bytes, 12).ok_or_else(header_err)?;
+        let src_mtime_secs = read_u64_le(bytes, 20).ok_or_else(header_err)?;
+        let src_mtime_nanos = read_u32_le(bytes, 28).ok_or_else(header_err)?;
         if src_len != expected_len || src_mtime_secs != expected_secs || src_mtime_nanos != expected_nanos {
             return Err(RunError::Internal("midx stale relative to source JSON".into()));
         }
-        let entry_count_u32 = read_u32_le(bytes, 32);
+        let entry_count_u32 = read_u32_le(bytes, 32).ok_or_else(header_err)?;
         if entry_count_u32 > MAX_MIDX_ENTRIES {
             return Err(RunError::Internal("midx entry count exceeds bound".into()));
         }
         let entry_count = entry_count_u32 as usize;
-        let entries_off = read_u64_le(bytes, 36) as usize;
-        let bin_order_off = read_u64_le(bytes, 44) as usize;
-        let attr_order_off = read_u64_le(bytes, 52) as usize;
-        let str_pool_off = read_u32_le(bytes, 60) as usize;
-        let trigram_count = read_u32_le(bytes, 64) as usize;
-        let trigram_table_off = read_u64_le(bytes, 68) as usize;
-        let postings_off = read_u64_le(bytes, 76) as usize;
+        let entries_off = usize::try_from(read_u64_le(bytes, 36).ok_or_else(header_err)?)
+            .map_err(|_| RunError::Internal("midx entries_off overflow".into()))?;
+        let bin_order_off = usize::try_from(read_u64_le(bytes, 44).ok_or_else(header_err)?)
+            .map_err(|_| RunError::Internal("midx bin_order_off overflow".into()))?;
+        let attr_order_off = usize::try_from(read_u64_le(bytes, 52).ok_or_else(header_err)?)
+            .map_err(|_| RunError::Internal("midx attr_order_off overflow".into()))?;
+        let str_pool_off = read_u32_le(bytes, 60).ok_or_else(header_err)? as usize;
+        let trigram_count = read_u32_le(bytes, 64).ok_or_else(header_err)? as usize;
+        let trigram_table_off = usize::try_from(read_u64_le(bytes, 68).ok_or_else(header_err)?)
+            .map_err(|_| RunError::Internal("midx trigram_table_off overflow".into()))?;
+        let postings_off = usize::try_from(read_u64_le(bytes, 76).ok_or_else(header_err)?)
+            .map_err(|_| RunError::Internal("midx postings_off overflow".into()))?;
 
-        let records_bytes = entry_count.saturating_mul(RECORD_SIZE);
-        let order_bytes = entry_count.saturating_mul(4);
-        let trigram_bytes = trigram_count.saturating_mul(TRIGRAM_ENTRY_SIZE);
+        let records_bytes = entry_count
+            .checked_mul(RECORD_SIZE)
+            .ok_or_else(|| RunError::Internal("midx records size overflow".into()))?;
+        let order_bytes =
+            entry_count.checked_mul(4).ok_or_else(|| RunError::Internal("midx order size overflow".into()))?;
+        let trigram_bytes = trigram_count
+            .checked_mul(TRIGRAM_ENTRY_SIZE)
+            .ok_or_else(|| RunError::Internal("midx trigram size overflow".into()))?;
+        let entries_end = entries_off
+            .checked_add(records_bytes)
+            .ok_or_else(|| RunError::Internal("midx entries end overflow".into()))?;
+        let bin_order_end = bin_order_off
+            .checked_add(order_bytes)
+            .ok_or_else(|| RunError::Internal("midx bin_order end overflow".into()))?;
+        let attr_order_end = attr_order_off
+            .checked_add(order_bytes)
+            .ok_or_else(|| RunError::Internal("midx attr_order end overflow".into()))?;
+        let trigram_end = trigram_table_off
+            .checked_add(trigram_bytes)
+            .ok_or_else(|| RunError::Internal("midx trigram end overflow".into()))?;
         if entries_off < HEADER_SIZE
-            || entries_off.saturating_add(records_bytes) > bin_order_off
-            || bin_order_off.saturating_add(order_bytes) > attr_order_off
-            || attr_order_off.saturating_add(order_bytes) > str_pool_off
+            || entries_end > bin_order_off
+            || bin_order_end > attr_order_off
+            || attr_order_end > str_pool_off
             || str_pool_off > trigram_table_off
-            || trigram_table_off.saturating_add(trigram_bytes) > postings_off
+            || trigram_end > postings_off
             || postings_off > bytes.len()
         {
             return Err(RunError::Internal("midx section bounds invalid".into()));
@@ -178,17 +201,24 @@ impl MidxIndex {
     }
 
     #[inline]
-    fn record(&self, idx: usize) -> RawRecord {
-        let base = self.entries_off + idx * RECORD_SIZE;
+    fn record(&self, idx: u32) -> Option<RawRecord> {
+        let entry_count_u32 = u32::try_from(self.entry_count).ok()?;
+        let base = crunch_rust_cache_core::determinism_proof::validate_midx_record_index(
+            idx,
+            entry_count_u32,
+            self.entries_off,
+            RECORD_SIZE,
+            self.mmap.len(),
+        )?;
         let b: &[u8] = &self.mmap;
-        RawRecord {
-            bin_off: read_u32_le(b, base),
-            bin_len: read_u16_le(b, base + 4),
-            attr_off: read_u32_le(b, base + 6),
-            attr_len: read_u16_le(b, base + 10),
-            sp_off: read_u32_le(b, base + 12),
-            sp_len: read_u16_le(b, base + 16),
-        }
+        Some(RawRecord {
+            bin_off: read_u32_le(b, base)?,
+            bin_len: read_u16_le(b, base.checked_add(4)?)?,
+            attr_off: read_u32_le(b, base.checked_add(6)?)?,
+            attr_len: read_u16_le(b, base.checked_add(10)?)?,
+            sp_off: read_u32_le(b, base.checked_add(12)?)?,
+            sp_len: read_u16_le(b, base.checked_add(16)?)?,
+        })
     }
 
     #[inline]
@@ -196,32 +226,46 @@ impl MidxIndex {
         if len == 0 {
             return "";
         }
-        let start = self.str_pool_off.saturating_add(off as usize);
-        let end = start.saturating_add(len as usize);
-        if end > self.mmap.len() {
+        let Some(start) = self.str_pool_off.checked_add(off as usize) else {
             return "";
+        };
+        let Some(end) = start.checked_add(len as usize) else {
+            return "";
+        };
+        let Some(slice) = self.mmap.get(start..end) else {
+            return "";
+        };
+        std::str::from_utf8(slice).unwrap_or("")
+    }
+
+    #[inline]
+    fn bin_order_at(&self, pos: usize) -> Option<u32> {
+        if pos >= self.entry_count {
+            return None;
         }
-        std::str::from_utf8(&self.mmap[start..end]).unwrap_or("")
+        let off = self.bin_order_off.checked_add(pos.checked_mul(4)?)?;
+        let idx = read_u32_le(&self.mmap, off)?;
+        ((idx as usize) < self.entry_count).then_some(idx)
     }
 
     #[inline]
-    fn bin_order_at(&self, pos: usize) -> usize {
-        read_u32_le(&self.mmap, self.bin_order_off + pos * 4) as usize
+    fn attr_order_at(&self, pos: usize) -> Option<u32> {
+        if pos >= self.entry_count {
+            return None;
+        }
+        let off = self.attr_order_off.checked_add(pos.checked_mul(4)?)?;
+        let idx = read_u32_le(&self.mmap, off)?;
+        ((idx as usize) < self.entry_count).then_some(idx)
     }
 
-    #[inline]
-    fn attr_order_at(&self, pos: usize) -> usize {
-        read_u32_le(&self.mmap, self.attr_order_off + pos * 4) as usize
-    }
-
-    fn materialize_match(&self, idx: usize) -> NixIndexMatch {
-        let rec = self.record(idx);
+    fn materialize_match(&self, idx: u32) -> Option<NixIndexMatch> {
+        let rec = self.record(idx)?;
         let sp = self.pool_str(rec.sp_off, rec.sp_len);
-        NixIndexMatch {
+        Some(NixIndexMatch {
             binary: self.pool_str(rec.bin_off, rec.bin_len).to_string(),
             attr: self.pool_str(rec.attr_off, rec.attr_len).to_string(),
             store_path: (!sp.is_empty()).then(|| sp.to_string()),
-        }
+        })
     }
 
     /// O(log n) lookup by exact executable binary name.
@@ -233,7 +277,9 @@ impl MidxIndex {
         let mut hi = self.entry_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let rec = self.record(self.bin_order_at(mid));
+            let Some(rec) = self.bin_order_at(mid).and_then(|idx| self.record(idx)) else {
+                return Vec::new();
+            };
             let key = self.pool_str(rec.bin_off, rec.bin_len);
             if key < binary {
                 lo = mid + 1;
@@ -244,12 +290,18 @@ impl MidxIndex {
         let mut out = Vec::new();
         let mut pos = lo;
         while pos < self.entry_count {
-            let idx = self.bin_order_at(pos);
-            let rec = self.record(idx);
+            let Some(idx) = self.bin_order_at(pos) else {
+                break;
+            };
+            let Some(rec) = self.record(idx) else {
+                break;
+            };
             if self.pool_str(rec.bin_off, rec.bin_len) != binary {
                 break;
             }
-            out.push(self.materialize_match(idx));
+            if let Some(m) = self.materialize_match(idx) {
+                out.push(m);
+            }
             pos += 1;
             if out.len() >= 128 {
                 break;
@@ -267,7 +319,9 @@ impl MidxIndex {
         let mut hi = self.entry_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let rec = self.record(self.attr_order_at(mid));
+            let Some(rec) = self.attr_order_at(mid).and_then(|idx| self.record(idx)) else {
+                return Vec::new();
+            };
             let key = self.pool_str(rec.attr_off, rec.attr_len);
             if key < attr {
                 lo = mid + 1;
@@ -278,12 +332,18 @@ impl MidxIndex {
         let mut out = Vec::new();
         let mut pos = lo;
         while pos < self.entry_count {
-            let idx = self.attr_order_at(pos);
-            let rec = self.record(idx);
+            let Some(idx) = self.attr_order_at(pos) else {
+                break;
+            };
+            let Some(rec) = self.record(idx) else {
+                break;
+            };
             if self.pool_str(rec.attr_off, rec.attr_len) != attr {
                 break;
             }
-            out.push(self.materialize_match(idx));
+            if let Some(m) = self.materialize_match(idx) {
+                out.push(m);
+            }
             pos += 1;
             if out.len() >= 64 {
                 break;
@@ -308,9 +368,13 @@ impl MidxIndex {
         // Fast path 1: O(log n) exact/prefix range in attr_order (lowercase ASCII queries).
         let mut lo = 0usize;
         let mut hi = self.entry_count;
+        let mut attr_order_valid = true;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let rec = self.record(self.attr_order_at(mid));
+            let Some(rec) = self.attr_order_at(mid).and_then(|idx| self.record(idx)) else {
+                attr_order_valid = false;
+                break;
+            };
             if self.pool_str(rec.attr_off, rec.attr_len) < q.as_str() {
                 lo = mid + 1;
             } else {
@@ -318,18 +382,24 @@ impl MidxIndex {
             }
         }
         let mut pos = lo;
-        while pos < self.entry_count && exact.len() + prefix.len() < max_results {
-            let idx = self.attr_order_at(pos);
-            let rec = self.record(idx);
+        while attr_order_valid && pos < self.entry_count && exact.len() + prefix.len() < max_results {
+            let Some(idx) = self.attr_order_at(pos) else {
+                break;
+            };
+            let Some(rec) = self.record(idx) else {
+                break;
+            };
             let attr = self.pool_str(rec.attr_off, rec.attr_len);
             if !attr.starts_with(&q) {
                 break;
             }
-            if seen_attrs.insert(attr, ()).is_none() {
+            if seen_attrs.insert(attr, ()).is_none()
+                && let Some(m) = self.materialize_match(idx)
+            {
                 if attr == q {
-                    exact.push(self.materialize_match(idx));
+                    exact.push(m);
                 } else {
-                    prefix.push(self.materialize_match(idx));
+                    prefix.push(m);
                 }
             }
             pos += 1;
@@ -350,21 +420,20 @@ impl MidxIndex {
             if q.len() >= 3 && self.trigram_count > 0 {
                 if let Some(candidates) = self.trigram_candidates(q.as_bytes()) {
                     for idx_u32 in candidates {
-                        let idx = idx_u32 as usize;
-                        if idx >= self.entry_count {
+                        let Some(rec) = self.record(idx_u32) else {
                             continue;
-                        }
-                        let rec = self.record(idx);
+                        };
                         let attr = self.pool_str(rec.attr_off, rec.attr_len);
                         if seen_attrs.contains_key(attr) {
                             continue;
                         }
                         let bin = self.pool_str(rec.bin_off, rec.bin_len);
-                        if contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
-                            || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes())
+                        if (contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
+                            || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes()))
+                            && let Some(m) = self.materialize_match(idx_u32)
                         {
                             seen_attrs.insert(attr, ());
-                            substr.push(self.materialize_match(idx));
+                            substr.push(m);
                             if substr.len() >= need {
                                 break;
                             }
@@ -374,8 +443,12 @@ impl MidxIndex {
             } else {
                 let mut last_attr: &str = "";
                 for pos in 0..self.entry_count {
-                    let idx = self.attr_order_at(pos);
-                    let rec = self.record(idx);
+                    let Some(idx) = self.attr_order_at(pos) else {
+                        continue;
+                    };
+                    let Some(rec) = self.record(idx) else {
+                        continue;
+                    };
                     let attr = self.pool_str(rec.attr_off, rec.attr_len);
                     if attr == last_attr {
                         continue;
@@ -385,11 +458,12 @@ impl MidxIndex {
                         continue;
                     }
                     let bin = self.pool_str(rec.bin_off, rec.bin_len);
-                    if contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
-                        || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes())
+                    if (contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
+                        || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes()))
+                        && let Some(m) = self.materialize_match(idx)
                     {
                         seen_attrs.insert(attr, ());
-                        substr.push(self.materialize_match(idx));
+                        substr.push(m);
                         if substr.len() >= need {
                             break;
                         }
@@ -410,15 +484,15 @@ impl MidxIndex {
         let mut hi = self.trigram_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let off = self.trigram_table_off + mid * TRIGRAM_ENTRY_SIZE;
-            let key = read_u32_le(b, off);
+            let off = self.trigram_table_off.checked_add(mid.checked_mul(TRIGRAM_ENTRY_SIZE)?)?;
+            let key = read_u32_le(b, off)?;
             if key < tri {
                 lo = mid + 1;
             } else if key > tri {
                 hi = mid;
             } else {
-                let start = read_u32_le(b, off + 4) as usize;
-                let len = read_u32_le(b, off + 8) as usize;
+                let start = read_u32_le(b, off.checked_add(4)?)? as usize;
+                let len = read_u32_le(b, off.checked_add(8)?)? as usize;
                 return Some((start, len));
             }
         }
@@ -427,14 +501,23 @@ impl MidxIndex {
 
     fn read_posting_vec(&self, start: usize, len: usize) -> Vec<u32> {
         let b: &[u8] = &self.mmap;
-        let byte_start = self.postings_off.saturating_add(start.saturating_mul(4));
-        let byte_end = byte_start.saturating_add(len.saturating_mul(4));
+        let Some(byte_start) = start.checked_mul(4).and_then(|o| self.postings_off.checked_add(o)) else {
+            return Vec::new();
+        };
+        let Some(byte_end) = len.checked_mul(4).and_then(|o| byte_start.checked_add(o)) else {
+            return Vec::new();
+        };
         if byte_end > b.len() {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
-            out.push(read_u32_le(b, byte_start + i * 4));
+            let Some(val) =
+                i.checked_mul(4).and_then(|o| byte_start.checked_add(o)).and_then(|off| read_u32_le(b, off))
+            else {
+                return Vec::new();
+            };
+            out.push(val);
         }
         out
     }
@@ -742,27 +825,24 @@ fn parse_compact_row_fast(line: &[u8]) -> Option<(String, String, String)> {
 }
 
 #[inline]
-fn read_u16_le(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
+fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let slice: [u8; 2] = b.get(off..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
 }
 
 #[inline]
-fn read_u32_le(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let slice: [u8; 4] = b.get(off..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
 }
 
 #[inline]
-fn read_u64_le(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
+fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    let slice: [u8; 8] = b.get(off..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
 }
 
 #[cfg(test)]

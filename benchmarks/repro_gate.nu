@@ -115,9 +115,10 @@ def main [
         RUSTC_WRAPPER: ""
     }
 
+    let sub_port = (random int 19100..29999)
     let daemon_job = (job spawn {
         with-env { XDG_CACHE_HOME: $xdg_cache, RUSTC_WRAPPER: "" } {
-            ^$mantle_abs fast-daemon --socket $fast_sock e>| ignore
+            ^$mantle_abs fast-daemon --socket $fast_sock --substituter-port $sub_port e>| ignore
         }
     })
 
@@ -141,12 +142,13 @@ def main [
         assert-eq "Proof 1 divergent_count" $p1.divergent_count 0
         assert-eq "Proof 1 quorum_decision" $p1.quorum_decision "promote_trusted"
         assert-eq "Proof 1 hermetic_sandbox" $p1.hermetic_sandbox true
-        print $"[Proof 1] PASS: crates_verified=($p1.crates_verified) bit_identical=($p1.bit_identical_count) divergent=($p1.divergent_count) quorum=($p1.quorum_decision) hermetic_sandbox=($p1.hermetic_sandbox) elapsed_ms=($p1.elapsed_ms)"
+        assert-eq "Proof 1 attestation_mode" $p1.attestation_mode "local_double_build_ed25519"
+        print $"[Proof 1] PASS: crates_verified=($p1.crates_verified) bit_identical=($p1.bit_identical_count) divergent=($p1.divergent_count) quorum=($p1.quorum_decision) attestation_mode=($p1.attestation_mode) hermetic_sandbox=($p1.hermetic_sandbox) elapsed_ms=($p1.elapsed_ms)"
 
         # ------------------------------------------------------------------
-        # Proof 2 — Adversarial ABI Cutoff Soundness + Runtime Link Parity
+        # Proof 2 — Adversarial ABI Cutoff Soundness + Dep-Info + Runtime Link Parity
         # ------------------------------------------------------------------
-        print "[Proof 2] Adversarial ABI Cutoff Soundness (4 positive propagations + 1 safe cutoff + runtime link parity)..."
+        print "[Proof 2] Adversarial ABI Cutoff Soundness (5 positive propagations + 1 safe cutoff + runtime link parity + dep-info)..."
         let abi_dir = ($gate_root | path join "abi-cases")
         mkdir $abi_dir
 
@@ -162,8 +164,11 @@ def main [
         # 2d) macro_rules!
         check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2d-macro" "macro_rules! m { ($x:expr) => { $x + 1 }; }\n" "macro_rules! m { ($x:expr) => { $x + 2 }; }\n" true "propagate"
 
-        # 2e) non-inline, non-generic pub fn -> safe early cutoff + 12-crate fleet-build + runtime link parity
-        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2e-safe-cutoff" "pub fn leaf_val(x: u64) -> u64 { x * 7 + 3 }\n" "pub fn leaf_val(x: u64) -> u64 { x * 13 + 99 }\n" false "skip_downstream"
+        # 2f) plain pub fn WITHOUT #[inline(never)] -> MUST propagate under -O3 (closes H4)
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2f-plain-pub-fn" "pub fn plain_pub(x: u64) -> u64 { x * 7 + 3 }\n" "pub fn plain_pub(x: u64) -> u64 { x * 13 + 99 }\n" true "propagate"
+
+        # 2e) #[inline(never)] pub fn -> safe early cutoff + 12-crate fleet-build + runtime link parity
+        check-abi-case $mantle_fast_abs $daemon_env $abi_dir "2e-safe-cutoff" "#[inline(never)]\npub fn leaf_val(x: u64) -> u64 { x * 7 + 3 }\n" "#[inline(never)]\npub fn leaf_val(x: u64) -> u64 { x * 13 + 99 }\n" false "skip_downstream"
 
         let ws_p2 = ($gate_root | path join "ws-p2")
         let out_p2 = ($gate_root | path join "out-p2")
@@ -174,7 +179,7 @@ def main [
         assert-eq "Proof 2e baseline crates_total" $fb1.crates_total 12
         assert-eq "Proof 2e baseline crates_compiled" $fb1.crates_compiled 12
 
-        # Mutate ONLY the non-inline, non-generic function body in leaf/src/lib.rs
+        # Mutate ONLY the #[inline(never)] function body in leaf/src/lib.rs
         "#[inline(never)]\npub fn leaf_val(x: u64) -> u64 {\n    x * 13 + 99\n}\n" | save -f ($ws_p2 | path join "leaf/src/lib.rs")
 
         let fb2 = (run-cmd-json "Proof 2e incremental fleet-build" $daemon_env $mantle_fast_abs ["rust-cache" "fleet-build" "--workspace" $ws_p2 "--out-dir" $out_p2 "--rustc" $rustc_bin "--abi-cutoff"])
@@ -215,12 +220,31 @@ def main [
         let run_clean = (^$bin_clean | str trim)
         assert-eq "Proof 2e runtime link parity" $run_cutoff $run_clean
         assert-eq "Proof 2e mutated leaf_val reflected through all 12 crates" $run_cutoff "top=2444"
-        print $"[Proof 2] PASS: runtime link parity verified \(cutoff='($run_cutoff)' == clean='($run_clean)'\)"
+        print $"  [PASS] 2e runtime link parity verified \(cutoff='($run_cutoff)' == clean='($run_clean)'\)"
+
+        # 2g) --emit=dep-info tracking for include_str! non-.rs inputs (closes H5)
+        let ws_p2g = ($gate_root | path join "ws-p2g")
+        let out_p2g = ($gate_root | path join "out-p2g")
+        mkdir ($ws_p2g | path join "depcrate/src")
+        "[workspace]\nresolver = \"2\"\nmembers = [\"depcrate\"]\n" | save -f ($ws_p2g | path join "Cargo.toml")
+        "[package]\nname = \"depcrate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" | save -f ($ws_p2g | path join "depcrate/Cargo.toml")
+        "hello-dep-info-v1\n" | save -f ($ws_p2g | path join "depcrate/src/msg.txt")
+        "pub const MSG: &str = include_str!(\"msg.txt\");\n" | save -f ($ws_p2g | path join "depcrate/src/lib.rs")
+
+        let fb_2g_1 = (run-cmd-json "Proof 2g baseline fleet-build" $daemon_env $mantle_fast_abs ["rust-cache" "fleet-build" "--workspace" $ws_p2g "--out-dir" $out_p2g "--rustc" $rustc_bin "--abi-cutoff"])
+        assert-eq "Proof 2g baseline crates_compiled" $fb_2g_1.crates_compiled 1
+
+        # Mutate ONLY msg.txt (without touching lib.rs!)
+        "hello-dep-info-v2-mutated\n" | save -f ($ws_p2g | path join "depcrate/src/msg.txt")
+        let fb_2g_2 = (run-cmd-json "Proof 2g dep-info invalidated fleet-build" $daemon_env $mantle_fast_abs ["rust-cache" "fleet-build" "--workspace" $ws_p2g "--out-dir" $out_p2g "--rustc" $rustc_bin "--abi-cutoff"])
+        assert-eq "Proof 2g mutated msg.txt crates_compiled" $fb_2g_2.crates_compiled 1
+        assert-eq "Proof 2g mutated msg.txt crates_skipped_abi_cutoff" $fb_2g_2.crates_skipped_abi_cutoff 0
+        print $"[Proof 2] PASS: 2a-2g ABI soundness + runtime link parity + dep-info include_str! invalidation \(crates_compiled=($fb_2g_2.crates_compiled)\)"
 
         # ------------------------------------------------------------------
-        # Proof 3 — Adversarial Kernel Sandbox Escape (`Landlock + CLONE_NEWNET`)
+        # Proof 3 — Strict Kernel Landlock + CLONE_NEWNET + Security Hardening
         # ------------------------------------------------------------------
-        print "[Proof 3] Adversarial Kernel Sandbox Escape (Landlock + CLONE_NEWNET)..."
+        print "[Proof 3] Strict Kernel Landlock + Security Hardening (3a-3f)..."
         # 3a: Host `/etc/passwd` escape (real file under `/etc`, not a NixOS `/nix/store` symlink)
         let evil_ws = ($gate_root | path join "ws-evil")
         let evil_out = ($gate_root | path join "out-evil")
@@ -237,8 +261,7 @@ def main [
 
         assert-true "Proof 3a sandbox exit_code != 0" ($evil_res.exit_code != 0) $"unexpected exit_code=($evil_res.exit_code) stdout=($evil_res.stdout)"
         let err_lower = ($evil_res.stderr | str lowercase)
-        let has_expected_err = (($err_lower | str contains "permission denied") or ($err_lower | str contains "failed"))
-        assert-true "Proof 3a sandbox stderr reports permission denied/failure" $has_expected_err $"stderr=($evil_res.stderr)"
+        assert-true "Proof 3a sandbox stderr strictly reports permission denied" ($err_lower | str contains "permission denied") $"stderr=($evil_res.stderr)"
         assert-true "Proof 3a no artifact emitted" (not (($evil_out | path join "libevil.rlib") | path exists)) "unexpected libevil.rlib"
         let first_err = ($evil_res.stderr | lines | where {|l| $l | str lowercase | str contains "permission denied"} | first | default ($evil_res.stderr | str trim))
         print $"  [PASS] 3a /etc/passwd escape blocked \(exit=($evil_res.exit_code), stderr='($first_err | str trim)'\)"
@@ -256,10 +279,95 @@ def main [
 
         assert-true "Proof 3b canary exit_code != 0" ($evil_res_b.exit_code != 0) $"unexpected exit_code=($evil_res_b.exit_code) stdout=($evil_res_b.stdout)"
         let err_lower_b = ($evil_res_b.stderr | str lowercase)
-        assert-true "Proof 3b canary stderr reports permission denied" ($err_lower_b | str contains "permission denied") $"stderr=($evil_res_b.stderr)"
+        assert-true "Proof 3b canary stderr strictly reports permission denied" ($err_lower_b | str contains "permission denied") $"stderr=($evil_res_b.stderr)"
         assert-true "Proof 3b no artifact emitted" (not (($evil_out_b | path join "libevil.rlib") | path exists)) "unexpected libevil.rlib"
         let first_err_b = ($evil_res_b.stderr | lines | where {|l| $l | str lowercase | str contains "permission denied"} | first | default ($evil_res_b.stderr | str trim))
-        print $"[Proof 3] PASS: Landlock sandbox blocked undeclared reads \(3a /etc/passwd + 3b canary: '($first_err_b | str trim)'\)"
+        print $"  [PASS] 3b undeclared /tmp canary blocked \(exit=($evil_res_b.exit_code), stderr='($first_err_b | str trim)'\)"
+
+        # 3c: H1 Path-traversal crate name rejected fail-closed
+        let ws_3c = ($gate_root | path join "ws-3c")
+        let out_3c = ($gate_root | path join "out-3c")
+        let victim_dir_3c = ($gate_root | path join "evil_delete")
+        let victim_file_3c = ($victim_dir_3c | path join "keep.txt")
+        mkdir $victim_dir_3c
+        "DO-NOT-DELETE-H1-CANARY\n" | save -f $victim_file_3c
+        mkdir ($ws_3c | path join "badcrate/src")
+        "[workspace]\nresolver = \"2\"\nmembers = [\"badcrate\"]\n" | save -f ($ws_3c | path join "Cargo.toml")
+        "[package]\nname = \"../evil_delete\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" | save -f ($ws_3c | path join "badcrate/Cargo.toml")
+        "pub fn x() -> u64 { 1 }\n" | save -f ($ws_3c | path join "badcrate/src/lib.rs")
+
+        let res_3c = (do {
+            with-env { XDG_CACHE_HOME: $xdg_cache, RUSTC_WRAPPER: "" } {
+                ^$mantle_abs rust-cache fleet-build --workspace $ws_3c --out-dir $out_3c --rustc $rustc_bin --skip-local-cache
+            }
+        } | complete)
+        assert-true "Proof 3c path-traversal crate exit_code != 0" ($res_3c.exit_code != 0) $"unexpected exit_code=($res_3c.exit_code) stdout=($res_3c.stdout)"
+        let err_3c_lower = ($res_3c.stderr | str lowercase)
+        assert-true "Proof 3c stderr reports unsafe crate name" ($err_3c_lower | str contains "unsafe crate name") $"stderr=($res_3c.stderr)"
+        assert-true "Proof 3c sibling dir untouched" ($victim_file_3c | path exists) "victim sibling file was deleted!"
+        assert-eq "Proof 3c sibling canary content intact" (open --raw $victim_file_3c) "DO-NOT-DELETE-H1-CANARY\n"
+        print $"  [PASS] 3c H1 path-traversal crate name rejected \(exit=($res_3c.exit_code), sibling dir intact\)"
+
+        # 3d: H2 Materializer hardlink inode safety + symlink unlink safety
+        let src_3d = ($gate_root | path join "mat-src-3d")
+        let dst_3d = ($gate_root | path join "mat-dst-3d")
+        mkdir $src_3d
+        let src_file_3d = ($src_3d | path join "payload.txt")
+        let payload_3d = "MANTLE-H2-INODE-SAFETY-PAYLOAD-0123456789abcdef\n"
+        $payload_3d | save -f $src_file_3d
+        let orig_sha_3d = (open --raw $src_file_3d | hash sha256)
+
+        # 3d.1: Materialize --immutable (hardlinked), then re-materialize non-immutable
+        let mat_imm = (run-cmd-json "Proof 3d.1 materialize --immutable" $daemon_env $mantle_fast_abs ["rust-cache" "materialize" "--src" $src_3d "--dst" $dst_3d "--immutable"])
+        assert-eq "Proof 3d.1 immutable files" $mat_imm.files 1
+        let mat_mut = (run-cmd-json "Proof 3d.1 re-materialize non-immutable" $daemon_env $mantle_fast_abs ["rust-cache" "materialize" "--src" $src_3d "--dst" $dst_3d])
+        assert-eq "Proof 3d.1 mutable files" $mat_mut.files 1
+        let after_sha_3d = (open --raw $src_file_3d | hash sha256)
+        assert-eq "Proof 3d.1 source file intact (not truncated)" $after_sha_3d $orig_sha_3d
+        assert-eq "Proof 3d.1 dst file matches source" (open --raw ($dst_3d | path join "payload.txt") | hash sha256) $orig_sha_3d
+
+        # 3d.2: Symlink dst/canary.txt -> outside victim file must be unlinked, never followed
+        let victim_3d = ($gate_root | path join "mat-outside-victim.txt")
+        let victim_body_3d = "OUTSIDE-VICTIM-MUST-REMAIN-UNCHANGED\n"
+        $victim_body_3d | save -f $victim_3d
+        let src_canary_3d = ($src_3d | path join "canary.txt")
+        "MATERIALIZED-CANARY-OVERWRITE\n" | save -f $src_canary_3d
+        let dst_canary_3d = ($dst_3d | path join "canary.txt")
+        ^ln -sfn $victim_3d $dst_canary_3d
+        let mat_sym = (run-cmd-json "Proof 3d.2 materialize over symlink" $daemon_env $mantle_fast_abs ["rust-cache" "materialize" "--src" $src_3d "--dst" $dst_3d])
+        assert-eq "Proof 3d.2 files" $mat_sym.files 2
+        assert-eq "Proof 3d.2 outside victim file unchanged" (open --raw $victim_3d) $victim_body_3d
+        assert-eq "Proof 3d.2 dst canary materialized safely" (open --raw $dst_canary_3d) "MATERIALIZED-CANARY-OVERWRITE\n"
+        print "  [PASS] 3d H2 materializer inode safety (hardlink preserved) + symlink unlink safety verified"
+
+        # 3e: H2 Pull-through store-hash path traversal rejected fail-closed
+        let res_3e = (do {
+            with-env { XDG_CACHE_HOME: $xdg_cache, RUSTC_WRAPPER: "" } {
+                ^$mantle_abs rust-cache cas-pull-through --store-hash "../../../../../../../../../../../.." --peers /etc/kiln/mantle-cas-peers.json --host britton-desktop
+            }
+        } | complete)
+        assert-true "Proof 3e pull-through path traversal exit_code != 0" ($res_3e.exit_code != 0) $"unexpected exit_code=($res_3e.exit_code) stdout=($res_3e.stdout)"
+        print $"  [PASS] 3e H2 cas-pull-through path traversal rejected \(exit=($res_3e.exit_code)\)"
+
+        # 3f: M4 Loopback HTTP substituter DNS rebinding protection (Host: evil.example.com -> 403 Forbidden)
+        let curl_bin = (which curl | get 0.path)
+        mut sub_ready = false
+        for _ in 0..<40 {
+            let probe = (do { ^$curl_bin -sS -i $"http://127.0.0.1:($sub_port)/nix-cache-info" } | complete)
+            if ($probe.exit_code == 0) and ($probe.stdout | str contains "200 OK") and ($probe.stdout | str contains "StoreDir: /nix/store") {
+                $sub_ready = true
+                break
+            }
+            sleep 50ms
+        }
+        assert-true "Proof 3f loopback substituter ready" $sub_ready $"substituter on 127.0.0.1:($sub_port) did not respond 200 OK"
+        let rebind_res = (do {
+            ^$curl_bin -sS -i -H "Host: evil.example.com" $"http://127.0.0.1:($sub_port)/nix-cache-info"
+        } | complete)
+        assert-true "Proof 3f curl completed" ($rebind_res.exit_code == 0) $"curl failed: ($rebind_res.stderr)"
+        let rebind_first_line = ($rebind_res.stdout | lines | first | default "")
+        assert-true "Proof 3f DNS rebinding Host rejected with 403 Forbidden" ($rebind_first_line | str contains "403") $"unexpected response line='($rebind_first_line)' body='($rebind_res.stdout)'"
+        print $"[Proof 3] PASS: 3a-3f Landlock + H1/H2/M4 security hardening verified \(3f Host: evil.example.com -> '($rebind_first_line | str trim)'\)"
 
         { ok: true, err: "" }
     } catch {|err|

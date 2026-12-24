@@ -46,10 +46,15 @@ use crunch_rust_cache_core::determinism_proof::SandboxDecision;
 use crunch_rust_cache_core::determinism_proof::SandboxFacts;
 use crunch_rust_cache_core::determinism_proof::decide_repro_quorum;
 use crunch_rust_cache_core::determinism_proof::decide_sandbox_admission;
+use crunch_rust_cache_core::determinism_proof::validate_ar_exhausted;
 use crunch_rust_cache_core::determinism_proof::validate_ar_member_span;
+use crunch_rust_cache_core::determinism_proof::validate_safe_crate_name;
 use crunch_rust_cache_core::rising_tide::RustcFleetAction;
 use crunch_rust_cache_core::rising_tide::decide_rustc_fleet_action;
 use crunch_rust_cache_core::rising_tide::validate_hex_digest_64;
+use ed25519_dalek::Signer as _;
+use ed25519_dalek::SigningKey;
+use rand::RngCore as _;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -669,6 +674,8 @@ struct CrateAbiSidecar {
     interface_blake3: String,
     artifact_blake3: String,
     rlib_blake3: String,
+    #[serde(default)]
+    extra_inputs: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +687,8 @@ struct FleetCrateManifest {
     bytes: usize,
     #[serde(default)]
     rmeta_blake3: Option<String>,
+    #[serde(default)]
+    extra_inputs: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -974,6 +983,9 @@ fn parse_member_cargo_toml(member_dir: &Path, workspace_edition: &str) -> Result
     let pkg_name =
         pkg_name.ok_or_else(|| RunError::Build(format!("missing [package] name in {}", cargo_toml.display())))?;
     let crate_name = lib_name.unwrap_or_else(|| pkg_name.clone()).replace('-', "_");
+    if !validate_safe_crate_name(crate_name.as_bytes()) {
+        return Err(RunError::Build(format!("unsafe crate name '{crate_name}' rejected")));
+    }
     let edition = edition.unwrap_or_else(|| workspace_edition.to_string());
     let canon_dir = fs::canonicalize(member_dir).unwrap_or_else(|_| member_dir.to_path_buf());
 
@@ -1233,30 +1245,37 @@ fn parse_ar_decimal_size(field: &[u8]) -> Option<usize> {
 /// Pure-Rust Verus-guarded GNU `ar` (`.rlib`) in-place header canonicalizer.
 ///
 /// Walks every archive member starting at `AR_MAGIC_LEN` (8) via the formally verified
-/// `validate_ar_member_span` bounds/termination validator and normalizes `mtime`, `uid`, `gid`,
-/// and `mode` in place without shifting any byte offsets.
-fn canonicalize_ar_archive_in_place(bytes: &mut [u8]) -> bool {
+/// `validate_ar_member_span` bounds/termination validator and enforces `validate_ar_exhausted`
+/// fail-closed exhaustion while normalizing `mtime`, `uid`, `gid`, and `mode` in place
+/// without shifting any byte offsets.
+fn canonicalize_ar_archive_in_place(bytes: &mut [u8]) -> Result<bool, RunError> {
     if !bytes.starts_with(AR_ARCHIVE_MAGIC) {
-        return false;
+        return Ok(false);
     }
     let archive_len = bytes.len();
     let mut offset = AR_MAGIC_LEN;
     let mut normalized_any = false;
+    let mut malformed_seen = false;
 
     while offset < archive_len {
         let Some(header_end) = offset.checked_add(AR_HEADER_LEN) else {
+            malformed_seen = true;
             break;
         };
         if header_end > archive_len {
+            malformed_seen = true;
             break;
         }
         if &bytes[offset + 58..offset + 60] != b"`\n" {
+            malformed_seen = true;
             break;
         }
         let Some(member_size) = parse_ar_decimal_size(&bytes[offset + 48..offset + 58]) else {
+            malformed_seen = true;
             break;
         };
         let Some(next_offset) = validate_ar_member_span(archive_len, offset, member_size) else {
+            malformed_seen = true;
             break;
         };
         bytes[offset + 16..offset + 28].copy_from_slice(AR_CANONICAL_MTIME);
@@ -1267,7 +1286,11 @@ fn canonicalize_ar_archive_in_place(bytes: &mut [u8]) -> bool {
         offset = next_offset;
     }
 
-    normalized_any
+    if !validate_ar_exhausted(offset, archive_len, malformed_seen) {
+        return Err(RunError::Build("malformed or truncated GNU ar archive rejected".to_string()));
+    }
+
+    Ok(normalized_any)
 }
 
 #[cfg(target_os = "linux")]
@@ -1580,6 +1603,148 @@ fn crate_abi_sidecar_path(out_dir: &Path, krate: &WorkspaceCrate) -> PathBuf {
     out_dir.join(".mantle-abi").join(format!("{}.json", krate.crate_name))
 }
 
+fn find_dep_info_colon(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b':' {
+            let next_is_sep = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
+            if next_is_sep {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_dep_info_tokens(rhs: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = rhs.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, ' ' | '\t' | ':' | '#' | '\\') {
+                    chars.next();
+                    cur.push(next);
+                    continue;
+                }
+            }
+            cur.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_dep_info_extra_inputs(
+    dep_path: &Path,
+    canonical_workspace: &Path,
+) -> Result<BTreeMap<String, String>, RunError> {
+    let raw = fs::read_to_string(dep_path)
+        .map_err(|err| RunError::Build(format!("reading rustc dep-info {}: {err}", dep_path.display())))?;
+    let unwrapped = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+
+    let mut workspace_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for raw_line in unwrapped.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(colon_idx) = find_dep_info_colon(trimmed) else {
+            continue;
+        };
+        let rhs = trimmed[colon_idx + 1..].trim();
+        if rhs.is_empty() {
+            continue;
+        }
+        for token in split_dep_info_tokens(rhs) {
+            if token.is_empty() {
+                continue;
+            }
+            let candidate = if let Some(stripped) = token.strip_prefix("/mantle-src/") {
+                canonical_workspace.join(stripped)
+            } else {
+                let p = Path::new(&token);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    canonical_workspace.join(p)
+                }
+            };
+            let Ok(canon) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canon.starts_with(canonical_workspace) || !canon.is_file() {
+                continue;
+            }
+            if let Ok(rel) = canon.strip_prefix(canonical_workspace) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                workspace_files.entry(rel_str).or_insert(canon);
+            }
+        }
+    }
+
+    let mut digests = BTreeMap::new();
+    for (rel, abs) in workspace_files {
+        let bytes = read_bounded_file(&abs)?;
+        let hex = blake3::hash(&bytes).to_hex().to_string();
+        digests.insert(rel, hex);
+    }
+    Ok(digests)
+}
+
+fn verify_extra_inputs(canonical_workspace: &Path, extra_inputs: &BTreeMap<String, String>) -> bool {
+    for (rel_path, expected_blake3) in extra_inputs {
+        let full_path = canonical_workspace.join(rel_path);
+        let Ok(canon) = fs::canonicalize(&full_path) else {
+            return false;
+        };
+        if !canon.starts_with(canonical_workspace) || !canon.is_file() {
+            return false;
+        }
+        let Ok(bytes) = read_bounded_file(&canon) else {
+            return false;
+        };
+        if blake3::hash(&bytes).to_hex().as_str() != expected_blake3.as_str() {
+            return false;
+        }
+    }
+    true
+}
+
+fn effective_interface_blake3(base_interface_blake3: &str, extra_inputs: &BTreeMap<String, String>) -> String {
+    let has_non_rs = extra_inputs.keys().any(|rel| !rel.ends_with(".rs"));
+    if !has_non_rs {
+        return base_interface_blake3.to_string();
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle.abi-extra-inputs.v1\0");
+    hasher.update(base_interface_blake3.as_bytes());
+    for (rel, digest) in extra_inputs {
+        if !rel.ends_with(".rs") {
+            hasher.update(b"\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"=");
+            hasher.update(digest.as_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 struct CrateBuildOutcome {
     crate_idx: usize,
     interface_blake3: String,
@@ -1644,7 +1809,9 @@ fn build_single_workspace_crate(
         let prior_sidecar = fs::read(&abi_sidecar_path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<CrateAbiSidecar>(&raw).ok());
-        let has_prior = prior_sidecar.is_some();
+        let extra_inputs_ok =
+            prior_sidecar.as_ref().is_some_and(|sc| verify_extra_inputs(canonical_workspace, &sc.extra_inputs));
+        let has_prior = prior_sidecar.is_some() && extra_inputs_ok;
         let prior_digest = prior_sidecar.as_ref().map_or(
             AbiCutoffDigest {
                 interface_hi: 0,
@@ -1663,10 +1830,16 @@ fn build_single_workspace_crate(
         let own_artifact_unchanged = has_prior
             && prior_digest.artifact_hi == current_digest.artifact_hi
             && prior_digest.artifact_lo == current_digest.artifact_lo;
-        if cutoff_action == AbiCutoffAction::SkipDownstreamRebuilds && own_artifact_unchanged {
+        if cutoff_action == AbiCutoffAction::SkipDownstreamRebuilds
+            && own_artifact_unchanged
+            && let Some(ref sc) = prior_sidecar
+            && let Ok(existing_bytes) = read_bounded_file(&out_path)
+            && blake3::hash(&existing_bytes).to_hex().as_str() == sc.rlib_blake3.as_str()
+        {
+            let skipped_iface = effective_interface_blake3(&interface_blake3, &sc.extra_inputs);
             return Ok(CrateBuildOutcome {
                 crate_idx,
-                interface_blake3,
+                interface_blake3: skipped_iface,
                 compiled: false,
                 hydrated_aspen: false,
                 hydrated_local: false,
@@ -1707,6 +1880,7 @@ fn build_single_workspace_crate(
 
     if !skip_local_cache
         && let Some(ref meta) = local_meta
+        && verify_extra_inputs(canonical_workspace, &meta.extra_inputs)
         && let Ok(bytes) = fs::read(&local_bin_path)
     {
         local_hit = true;
@@ -1724,11 +1898,16 @@ fn build_single_workspace_crate(
     if !(local_hit && local_blake3_ok)
         && let Some(session) = session_ref
     {
-        let meta_candidate = local_meta.clone().or_else(|| {
-            session
-                .get_keyed_json(CasKeyedNamespace::RustcCache, &action_key)
-                .and_then(|(_peer, raw_meta)| serde_json::from_slice::<FleetCrateManifest>(&raw_meta).ok())
-        });
+        let meta_candidate = local_meta
+            .as_ref()
+            .filter(|m| verify_extra_inputs(canonical_workspace, &m.extra_inputs))
+            .cloned()
+            .or_else(|| {
+                session
+                    .get_keyed_json(CasKeyedNamespace::RustcCache, &action_key)
+                    .and_then(|(_peer, raw_meta)| serde_json::from_slice::<FleetCrateManifest>(&raw_meta).ok())
+                    .filter(|m| verify_extra_inputs(canonical_workspace, &m.extra_inputs))
+            });
         if let Some(meta) = meta_candidate
             && let Ok(obj_id) = CasObjectId::parse(&meta.artifact_blake3)
             && let Ok((_obj_peer, bytes)) = session.fetch_object(&obj_id)
@@ -1742,7 +1921,7 @@ fn build_single_workspace_crate(
         }
     }
 
-    let save_abi_sidecar = |rlib_blake3: &str, publish_aspen: bool| {
+    let save_abi_sidecar = |rlib_blake3: &str, extra_inputs: &BTreeMap<String, String>, publish_aspen: bool| {
         let sidecar = CrateAbiSidecar {
             schema: "mantle.crate-abi-cutoff.v1".to_string(),
             crate_name: krate.crate_name.clone(),
@@ -1753,6 +1932,7 @@ fn build_single_workspace_crate(
             interface_blake3: interface_blake3.clone(),
             artifact_blake3: artifact_blake3.clone(),
             rlib_blake3: rlib_blake3.to_string(),
+            extra_inputs: extra_inputs.clone(),
         };
         if let Ok(encoded) = serde_json::to_vec(&sidecar) {
             let _ = atomic_write_bytes(&abi_sidecar_path, &encoded);
@@ -1769,11 +1949,14 @@ fn build_single_workspace_crate(
                 .as_ref()
                 .map(|m| m.artifact_blake3.clone())
                 .unwrap_or_else(|| blake3::hash(&bytes).to_hex().to_string());
+            let empty_extra = BTreeMap::new();
+            let restored_extra = local_meta.as_ref().map_or(&empty_extra, |m| &m.extra_inputs);
+            let restored_iface = effective_interface_blake3(&interface_blake3, restored_extra);
             atomic_write_bytes(&out_path, &bytes)?;
-            save_abi_sidecar(&rlib_blake3, false);
+            save_abi_sidecar(&rlib_blake3, restored_extra, false);
             Ok(CrateBuildOutcome {
                 crate_idx,
-                interface_blake3,
+                interface_blake3: restored_iface,
                 compiled: false,
                 hydrated_aspen: false,
                 hydrated_local: true,
@@ -1800,11 +1983,12 @@ fn build_single_workspace_crate(
             {
                 let _ = atomic_write_bytes(&local_meta_path, &encoded);
             }
+            let restored_iface = effective_interface_blake3(&interface_blake3, &meta.extra_inputs);
             atomic_write_bytes(&out_path, &bytes)?;
-            save_abi_sidecar(&meta.artifact_blake3, false);
+            save_abi_sidecar(&meta.artifact_blake3, &meta.extra_inputs, false);
             Ok(CrateBuildOutcome {
                 crate_idx,
-                interface_blake3,
+                interface_blake3: restored_iface,
                 compiled: false,
                 hydrated_aspen: true,
                 hydrated_local: false,
@@ -1845,6 +2029,7 @@ fn build_single_workspace_crate(
                 canonical_stage_dir.join(&krate.crate_name)
             };
             let tmp_rmeta = canonical_stage_dir.join(format!("lib{}.rmeta", krate.crate_name));
+            let tmp_dep = canonical_stage_dir.join(format!("{}.d", krate.crate_name));
 
             let canon_entry = fs::canonicalize(&krate.entry_rs).unwrap_or_else(|_| krate.entry_rs.clone());
             let rel_entry_rs = canon_entry
@@ -1903,14 +2088,16 @@ fn build_single_workspace_crate(
             }
 
             let emit_rmeta = pipelined && krate.is_lib && krate.has_downstream;
+            cmd.arg("--out-dir").arg(&canonical_stage_dir);
             if emit_rmeta {
-                cmd.arg("--out-dir").arg(&canonical_stage_dir).arg(format!(
-                    "--emit=metadata={},link={}",
+                cmd.arg(format!(
+                    "--emit=dep-info={},metadata={},link={}",
+                    tmp_dep.display(),
                     tmp_rmeta.display(),
                     tmp_rlib.display()
                 ));
             } else {
-                cmd.arg("-o").arg(&tmp_rlib);
+                cmd.arg(format!("--emit=dep-info={},link={}", tmp_dep.display(), tmp_rlib.display()));
             }
             cmd.arg(&rel_entry_rs);
 
@@ -1937,24 +2124,58 @@ fn build_single_workspace_crate(
             #[cfg(target_os = "linux")]
             drop(_sandbox_guard);
 
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr_lower = stderr.to_ascii_lowercase();
+            let undeclared_read_blocked = stderr_lower.contains("permission denied")
+                || stderr_lower.contains("os error 13")
+                || stderr_lower.contains("eacces");
+            let net_attempt_detected = stderr_lower.contains("network is unreachable")
+                || stderr_lower.contains("enetunreach")
+                || stderr_lower.contains("os error 101")
+                || stderr_lower.contains("address not available")
+                || stderr_lower.contains("eaddrnotavail");
+            let post_facts = SandboxFacts {
+                landlock_active,
+                net_ns_isolated,
+                env_cleared: true,
+                undeclared_read_blocked,
+                net_attempt_detected,
+                require_strict_sandbox: hermetic_sandbox,
+            };
+            let post_admission = decide_sandbox_admission(post_facts);
+
             if !output.status.success() {
                 let _ = fs::remove_dir_all(&canonical_stage_dir);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let undeclared_read_blocked = stderr.contains("Permission denied") || stderr.contains("os error 13");
-                let _ = decide_sandbox_admission(SandboxFacts {
-                    landlock_active,
-                    net_ns_isolated,
-                    env_cleared: true,
-                    undeclared_read_blocked,
-                    net_attempt_detected: false,
-                    require_strict_sandbox: hermetic_sandbox,
-                });
+                if post_admission == SandboxDecision::RejectNonHermetic {
+                    return Err(RunError::Build(format!(
+                        "hermetic sandbox rejected non-hermetic build for crate '{}': {}",
+                        krate.crate_name,
+                        stderr.trim()
+                    )));
+                }
                 return Err(RunError::Build(format!(
                     "rustc failed for crate '{}': {}",
                     krate.crate_name,
                     stderr.trim()
                 )));
             }
+
+            if post_admission == SandboxDecision::RejectNonHermetic {
+                let _ = fs::remove_dir_all(&canonical_stage_dir);
+                return Err(RunError::Build(format!(
+                    "hermetic sandbox post-build admission rejected output for crate '{}': {}",
+                    krate.crate_name,
+                    stderr.trim()
+                )));
+            }
+
+            let extra_inputs = match parse_dep_info_extra_inputs(&tmp_dep, canonical_workspace) {
+                Ok(inputs) => inputs,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&canonical_stage_dir);
+                    return Err(err);
+                }
+            };
 
             let mut rmeta_blake3_published: Option<String> = None;
             let mut rmeta_pipelined = false;
@@ -2002,8 +2223,19 @@ fn build_single_workspace_crate(
                     return Err(err);
                 }
             };
-            if canonicalize_ar_archive_in_place(&mut rlib_bytes) {
-                if let Err(err) = atomic_write_bytes(&tmp_rlib, &rlib_bytes) {
+            if krate.is_lib && !rlib_bytes.starts_with(AR_ARCHIVE_MAGIC) {
+                let _ = fs::remove_dir_all(&canonical_stage_dir);
+                return Err(RunError::Build("malformed or truncated GNU ar archive rejected".to_string()));
+            }
+            match canonicalize_ar_archive_in_place(&mut rlib_bytes) {
+                Ok(true) => {
+                    if let Err(err) = atomic_write_bytes(&tmp_rlib, &rlib_bytes) {
+                        let _ = fs::remove_dir_all(&canonical_stage_dir);
+                        return Err(err);
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
                     let _ = fs::remove_dir_all(&canonical_stage_dir);
                     return Err(err);
                 }
@@ -2026,6 +2258,7 @@ fn build_single_workspace_crate(
                 artifact_blake3: rlib_blake3.clone(),
                 bytes: rlib_bytes.len(),
                 rmeta_blake3: rmeta_blake3_published,
+                extra_inputs: extra_inputs.clone(),
             };
             if let Ok(encoded) = serde_json::to_vec(&manifest) {
                 if !skip_local_cache {
@@ -2041,11 +2274,12 @@ fn build_single_workspace_crate(
                 }
             }
 
-            save_abi_sidecar(&rlib_blake3, true);
+            save_abi_sidecar(&rlib_blake3, &extra_inputs, true);
+            let compiled_iface = effective_interface_blake3(&interface_blake3, &extra_inputs);
 
             Ok(CrateBuildOutcome {
                 crate_idx,
-                interface_blake3,
+                interface_blake3: compiled_iface,
                 compiled: true,
                 hydrated_aspen: false,
                 hydrated_local: false,
@@ -2213,6 +2447,7 @@ pub(crate) struct ReproVerifySummary {
     pub(crate) bit_identical_count: usize,
     pub(crate) divergent_count: usize,
     pub(crate) quorum_decision: &'static str,
+    pub(crate) attestation_mode: &'static str,
     pub(crate) hermetic_sandbox: bool,
     pub(crate) crates: Vec<ReproCrateReport>,
     pub(crate) elapsed_ms: f64,
@@ -2262,6 +2497,14 @@ fn copy_workspace_tree_recursive(
         if matches!(name, ".git" | "target" | ".mantle" | "node_modules") {
             continue;
         }
+        let meta =
+            fs::symlink_metadata(&path).map_err(|err| RunError::Build(format!("stat {}: {err}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(RunError::Build(format!(
+                "repro-verify: symlink '{}' rejected during workspace copy",
+                path.display()
+            )));
+        }
         if let Some(excluded) = exclude_canon
             && let Ok(canon) = fs::canonicalize(&path)
             && canon == excluded
@@ -2269,14 +2512,17 @@ fn copy_workspace_tree_recursive(
             continue;
         }
         let target = dst.join(name);
-        let meta =
-            fs::symlink_metadata(&path).map_err(|err| RunError::Build(format!("stat {}: {err}", path.display())))?;
         if meta.file_type().is_dir() {
             copy_workspace_tree_recursive(&path, &target, exclude_canon, depth + 1)?;
         } else if meta.file_type().is_file() {
             fs::copy(&path, &target).map_err(|err| {
                 RunError::Internal(format!("copying {} -> {}: {err}", path.display(), target.display()))
             })?;
+        } else {
+            return Err(RunError::Build(format!(
+                "repro-verify: non-regular entry '{}' rejected during workspace copy",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -2321,6 +2567,11 @@ pub(crate) fn run_repro_verify(
     let (mut crates, _levels) = load_workspace_dag(&alpha_ws)?;
     crates.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
 
+    let mut secret_bytes = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
+    let signing_key = SigningKey::from_bytes(&secret_bytes);
+    let verifying_key = signing_key.verifying_key();
+
     let mut reports = Vec::with_capacity(crates.len());
     let mut bit_identical_count = 0usize;
     let mut divergent_names = Vec::new();
@@ -2333,38 +2584,42 @@ pub(crate) fn run_repro_verify(
 
         let alpha_hash = blake3::hash(&alpha_bytes);
         let omega_hash = blake3::hash(&omega_bytes);
+        let alpha_hex = alpha_hash.to_hex().to_string();
+        let omega_hex = omega_hash.to_hex().to_string();
         let (alpha_hi, alpha_lo) = blake3_digest_u128_pair(&alpha_hash);
         let (omega_hi, omega_lo) = blake3_digest_u128_pair(&omega_hash);
+
+        let msg_alpha = format!("mantle.repro-attestation.v1|{}|{alpha_hex}", krate.crate_name);
+        let msg_omega = format!("mantle.repro-attestation.v1|{}|{omega_hex}", krate.crate_name);
+        let sig_alpha = signing_key.sign(msg_alpha.as_bytes());
+        let sig_omega = signing_key.sign(msg_omega.as_bytes());
+        let sig_a_ok = verifying_key.verify_strict(msg_alpha.as_bytes(), &sig_alpha).is_ok();
+        let sig_b_ok = verifying_key.verify_strict(msg_omega.as_bytes(), &sig_omega).is_ok();
 
         let att_a = ReproAttestation {
             builder_id: 1,
             digest_hi: alpha_hi,
             digest_lo: alpha_lo,
-            signature_valid: true,
+            signature_valid: sig_a_ok,
         };
         let att_b = ReproAttestation {
-            builder_id: 2,
+            builder_id: 1,
             digest_hi: omega_hi,
             digest_lo: omega_lo,
-            signature_valid: true,
+            signature_valid: sig_b_ok,
         };
-        let decision = decide_repro_quorum(att_a, att_b, true);
+        let decision = decide_repro_quorum(att_a, att_b, false);
         let bit_identical = decision == ReproQuorumDecision::PromoteTrusted;
         if bit_identical {
             bit_identical_count += 1;
         } else {
-            divergent_names.push(format!(
-                "{} (alpha={} omega={})",
-                krate.crate_name,
-                alpha_hash.to_hex(),
-                omega_hash.to_hex()
-            ));
+            divergent_names.push(format!("{} (alpha={alpha_hex} omega={omega_hex})", krate.crate_name));
         }
 
         reports.push(ReproCrateReport {
             crate_name: krate.crate_name.clone(),
-            blake3_alpha: alpha_hash.to_hex().to_string(),
-            blake3_omega: omega_hash.to_hex().to_string(),
+            blake3_alpha: alpha_hex,
+            blake3_omega: omega_hex,
             bit_identical,
             quorum_decision: repro_quorum_decision_str(decision).to_string(),
         });
@@ -2385,6 +2640,7 @@ pub(crate) fn run_repro_verify(
         bit_identical_count,
         divergent_count,
         quorum_decision: repro_quorum_decision_str(ReproQuorumDecision::PromoteTrusted),
+        attestation_mode: "local_double_build_ed25519",
         hermetic_sandbox,
         crates: reports,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,

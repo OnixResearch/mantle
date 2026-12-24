@@ -1,9 +1,10 @@
 //! Ultra-lightweight, zero-dependency thin client for `mantle fast-daemon`.
 //!
-//! Connects to the local Unix socket (`$MANTLE_FAST_SOCKET` or
-//! `$XDG_RUNTIME_DIR/mantle-fast.sock`), dispatches hot read-only / cached commands in
-//! sub-millisecond wall time, and transparently `exec`s the full `mantle` binary whenever the
-//! daemon is unavailable or returns `FALLBACK`.
+//! Connects to the local Unix socket (`$MANTLE_FAST_SOCKET`,
+//! `$XDG_RUNTIME_DIR/mantle-fast.sock`, or `$HOME/.cache/mantle/mantle-fast.sock`),
+//! dispatches hot read-only / cached commands in sub-millisecond wall time, and
+//! transparently `exec`s the full `mantle` binary whenever the daemon is unavailable
+//! or returns `FALLBACK`.
 
 use std::env;
 use std::io;
@@ -11,12 +12,18 @@ use std::io::Read;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::ExitCode;
 use std::time::Duration;
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
 
 const MAGIC: &[u8; 6] = b"MFST01";
 const RESP_HANDLED: u8 = 0;
@@ -34,18 +41,43 @@ const FORWARD_ENV_KEYS: &[&str] = &[
     "MANTLE_NIX_DAEMON_SOCKET",
 ];
 
-fn socket_path() -> PathBuf {
+fn socket_path() -> io::Result<PathBuf> {
     if let Some(p) = env::var_os("MANTLE_FAST_SOCKET")
         && !p.is_empty()
     {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
     if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
         && !dir.is_empty()
     {
-        return PathBuf::from(dir).join("mantle-fast.sock");
+        return Ok(PathBuf::from(dir).join("mantle-fast.sock"));
     }
-    PathBuf::from("/tmp/mantle-fast.sock")
+    if let Some(home) = env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".cache").join("mantle").join("mantle-fast.sock"));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "MANTLE_FAST_SOCKET, XDG_RUNTIME_DIR, and HOME are all unset",
+    ))
+}
+
+fn connect_verified_socket() -> io::Result<UnixStream> {
+    let sock = socket_path()?;
+    let meta = std::fs::symlink_metadata(&sock)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "mantle-fast socket path is not a local Unix socket",
+        ));
+    }
+    let euid = unsafe { geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "mantle-fast socket is owned by a different UID"));
+    }
+    UnixStream::connect(&sock)
 }
 
 fn resolve_full_mantle_bin() -> PathBuf {
@@ -111,8 +143,7 @@ fn read_vec<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 }
 
 fn try_dispatch(args: &[std::ffi::OsString]) -> io::Result<Option<ExitCode>> {
-    let sock = socket_path();
-    let mut stream = UnixStream::connect(&sock)?;
+    let mut stream = connect_verified_socket()?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -193,8 +224,7 @@ fn encode_request_frame(req: &mut Vec<u8>, cwd: &[u8], args: &[&[u8]], env_pairs
 }
 
 fn run_batch(input: &str) -> io::Result<ExitCode> {
-    let sock = socket_path();
-    let mut stream = UnixStream::connect(&sock)?;
+    let mut stream = connect_verified_socket()?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 

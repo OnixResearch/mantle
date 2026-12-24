@@ -64,11 +64,12 @@ zero `assume_specification`, deterministic Z3 resource limit).
    - `.rmeta`-first fleet pipelining fail-closed readiness
      (`RmetaPipelineAction`, `decide_rmeta_pipeline_action`,
      `theorem_rmeta_pipeline_exact_partition_and_fail_closed`).
-5. `crates/crunch-rust-cache-core/src/determinism_proof.rs` (single-source
-   dual-compiled with `vstd` into `crunch-rust-cache-core` and verified under
-   `--no-cheating --rlimit 30`, shared across Mantle's ABI canonicalizer, kernel
-   sandbox admission gate, GNU `ar` walker, reproducibility quorum, and
-   deterministic Verus proof cache):
+5. `crates/crunch-rust-cache-core/src/determinism_proof.rs` (46 verified, 0 errors;
+   single-source dual-compiled with `vstd` into `crunch-rust-cache-core` and verified
+   under `--no-cheating --rlimit 30`, shared across Mantle's ABI canonicalizer, kernel
+   sandbox admission gate, GNU `ar` walker, reproducibility quorum, deterministic Verus
+   proof cache, crate-name path-safety validator, `.midx` bounds validator, and watch
+   daemon overflow guard):
    - Rust ABI body-retention soundness (`AbiItemFlags`, `BodyRetentionDecision`,
      `decide_abi_body_retention`, `theorem_abi_body_retention_soundness`).
    - Kernel sandbox admission fail-closed gate (`SandboxFacts`, `SandboxDecision`,
@@ -82,6 +83,18 @@ zero `assume_specification`, deterministic Z3 resource limit).
    - Deterministic Verus `--rlimit` proof cache soundness (`VerusDetReceiptFacts`,
      `VerusDetCacheAction`, `decide_deterministic_verus_cache`,
      `theorem_deterministic_verus_cache_soundness`).
+   - Safe Rust crate-name validator with zero path-traversal/NUL bytes
+     (`MAX_CRATE_NAME_LEN`, `validate_safe_crate_name`,
+     `theorem_safe_crate_name_no_path_traversal`).
+   - Overflow-free `.midx` record byte-offset bounds validator
+     (`validate_midx_record_index`, `theorem_midx_record_index_bounds`).
+   - Fail-closed GNU `ar` walker exhaustion verdict (`validate_ar_exhausted`,
+     `theorem_ar_exhausted_fail_closed`).
+   - Fail-closed watch-daemon overflow & depth guard (`should_mark_watch_overflow`,
+     `theorem_watch_overflow_fail_closed`).
+   - Strict `-O3` Rust ABI body-retention soundness preserving plain `pub` functions
+     without `#[inline(never)]` (`decide_abi_body_retention_strict`,
+     `theorem_strict_abi_pub_without_inline_never_preserved`).
 6. `verus/midx_lookup_spec.rs`:
    - Overflow-free terminating `lower_bound` / `upper_bound` / `lookup_equal_range`
      soundness and completeness on sorted `.midx` key tables.

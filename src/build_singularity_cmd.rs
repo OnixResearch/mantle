@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::mem;
 use std::os::fd::AsRawFd as _;
@@ -35,7 +36,8 @@ use crunch_rust_cache_core::build_singularity::decide_materialize_strategy;
 use crunch_rust_cache_core::build_singularity::decide_watch_dag_action;
 use crunch_rust_cache_core::determinism_proof::AbiItemFlags;
 use crunch_rust_cache_core::determinism_proof::BodyRetentionDecision;
-use crunch_rust_cache_core::determinism_proof::decide_abi_body_retention;
+use crunch_rust_cache_core::determinism_proof::decide_abi_body_retention_strict;
+use crunch_rust_cache_core::determinism_proof::should_mark_watch_overflow;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -57,6 +59,8 @@ const INOTIFY_WATCH_MASK: u32 = libc::IN_MODIFY
     | libc::IN_MOVED_TO
     | libc::IN_CREATE
     | libc::IN_DELETE
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF
     | libc::IN_ATTRIB;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -116,6 +120,7 @@ fn is_skipped_dir_name(name: &str) -> bool {
 struct PendingItemFlags {
     is_pub: bool,
     is_inline: bool,
+    is_explicit_inline_never: bool,
     is_const_fn: bool,
     is_macro: bool,
 }
@@ -327,17 +332,21 @@ fn classify_attr_meta(meta: &[u8], pending: &mut PendingItemFlags, allow_clear_i
     if last_seg == b"inline" {
         if rest.is_empty() {
             pending.is_inline = true;
+            pending.is_explicit_inline_never = false;
         } else if rest.first() == Some(&b'(') && rest.last() == Some(&b')') {
             let arg = trim_ascii_bytes(&rest[1..rest.len() - 1]);
             if arg == b"never" {
                 if allow_clear_inline {
                     pending.is_inline = false;
+                    pending.is_explicit_inline_never = true;
                 }
             } else {
                 pending.is_inline = true;
+                pending.is_explicit_inline_never = false;
             }
         } else {
             pending.is_inline = true;
+            pending.is_explicit_inline_never = false;
         }
     } else if last_seg == b"macro_export" {
         pending.is_macro = true;
@@ -506,11 +515,13 @@ fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
 ///   `#[macro_export]`, `#[cfg_attr(..., inline)]`), enclosing block context (`trait ... { ... }`
 ///   and generic `impl<...> { ... }`), and item qualifiers (`pub`, `const fn`, generic `fn
 ///   ident<...>`, `impl Trait` params/returns, `macro_rules!`).
-/// - Consults Verus-verified `decide_abi_body_retention(flags)` for every function and macro body:
+/// - Consults Verus-verified `decide_abi_body_retention_strict(flags, is_explicit_inline_never)`
+///   for every function and macro body:
 ///   * `PreserveBodyInInterface`: emits the full whitespace-normalized body (preserving nested
-///     items verbatim).
+///     items verbatim, including plain `pub fn` without explicit `#[inline(never)]` under `-O3`).
 ///   * `StripBodyFromInterface`: replaces the body with `{}` so private implementation edits on
-///     non-inline, non-generic, non-const, non-macro, non-trait-default functions hit early cutoff.
+///     non-inline, non-generic, non-const, non-macro, non-trait-default private functions or
+///     explicitly `#[inline(never)] pub fn` functions hit early cutoff soundly.
 fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
     let len = source_bytes.len();
     let mut out = Vec::with_capacity(len / 2);
@@ -957,7 +968,7 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
                         is_trait_default: false,
                     };
                     pending.clear();
-                    match decide_abi_body_retention(flags) {
+                    match decide_abi_body_retention_strict(flags, false) {
                         BodyRetentionDecision::PreserveBodyInInterface => {
                             push_slice(&mut out, &mut pending_space, &source_bytes[i..=i]);
                             state = ScanState::PreservingBody {
@@ -1026,6 +1037,7 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
                 } else if b == b'{' && *saw_params && *paren_depth == 0 && *bracket_depth == 0 && *angle_depth == 0 {
                     let in_generic_impl = block_stack.iter().any(|&k| k == BlockKind::GenericImpl);
                     let in_trait = block_stack.last() == Some(&BlockKind::Trait);
+                    let is_explicit_inline_never = pending.is_explicit_inline_never;
                     let flags = AbiItemFlags {
                         is_pub: pending.is_pub,
                         is_generic: *is_generic || in_generic_impl,
@@ -1035,7 +1047,7 @@ fn canonicalize_rust_interface(source_bytes: &[u8]) -> Vec<u8> {
                         is_trait_default: in_trait,
                     };
                     pending.clear();
-                    match decide_abi_body_retention(flags) {
+                    match decide_abi_body_retention_strict(flags, is_explicit_inline_never) {
                         BodyRetentionDecision::PreserveBodyInInterface => {
                             push_slice(&mut out, &mut pending_space, b"{");
                             state = ScanState::PreservingBody {
@@ -1457,6 +1469,9 @@ impl RootWatcher {
 
     fn add_dir_watch(&mut self, abs_dir: &Path, rel_dir: PathBuf) -> Result<(), RunError> {
         let Ok(c_path) = CString::new(abs_dir.as_os_str().as_bytes()) else {
+            if should_mark_watch_overflow(0, MAX_WALK_DEPTH, false, true, false) {
+                self.overflowed = true;
+            }
             return Ok(());
         };
         // SAFETY: `self.fd` is a valid inotify fd and `c_path` is a NUL-terminated C string.
@@ -1465,10 +1480,15 @@ impl RootWatcher {
             let err = std::io::Error::last_os_error();
             let raw = err.raw_os_error();
             if matches!(raw, Some(libc::ENOSPC | libc::EMFILE | libc::ENOMEM)) {
-                self.overflowed = true;
+                if should_mark_watch_overflow(0, MAX_WALK_DEPTH, false, true, false) {
+                    self.overflowed = true;
+                }
                 return Ok(());
             }
             if matches!(raw, Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES)) && !rel_dir.as_os_str().is_empty() {
+                if should_mark_watch_overflow(0, MAX_WALK_DEPTH, false, true, false) {
+                    self.overflowed = true;
+                }
                 return Ok(());
             }
             return Err(RunError::Internal(format!("inotify_add_watch({}) failed: {err}", abs_dir.display())));
@@ -1486,16 +1506,44 @@ impl RootWatcher {
         depth: usize,
         mark_dirty: bool,
     ) -> Result<(), RunError> {
-        if depth > MAX_WALK_DEPTH || self.overflowed {
+        if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, false, self.overflowed) {
+            self.overflowed = true;
             return Ok(());
         }
-        self.add_dir_watch(abs_dir, rel_dir.to_path_buf())?;
+        if let Err(err) = self.add_dir_watch(abs_dir, rel_dir.to_path_buf()) {
+            if !rel_dir.as_os_str().is_empty() {
+                if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, true, false) {
+                    self.overflowed = true;
+                }
+                return Ok(());
+            }
+            return Err(err);
+        }
         if self.overflowed {
             return Ok(());
         }
         let mut entries: Vec<fs::DirEntry> = match fs::read_dir(abs_dir) {
-            Ok(rd) => rd.flatten().collect(),
-            Err(_) if !rel_dir.as_os_str().is_empty() => return Ok(()),
+            Ok(rd) => {
+                let mut collected = Vec::new();
+                for item in rd {
+                    match item {
+                        Ok(entry) => collected.push(entry),
+                        Err(_) => {
+                            if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, true, false) {
+                                self.overflowed = true;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                collected
+            }
+            Err(_) if !rel_dir.as_os_str().is_empty() => {
+                if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, true, false) {
+                    self.overflowed = true;
+                }
+                return Ok(());
+            }
             Err(err) => {
                 return Err(RunError::Internal(format!("reading directory {}: {err}", abs_dir.display())));
             }
@@ -1509,7 +1557,10 @@ impl RootWatcher {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
-                continue;
+                if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, true, false) {
+                    self.overflowed = true;
+                }
+                return Ok(());
             };
             let child_rel = if rel_dir.as_os_str().is_empty() {
                 PathBuf::from(&file_name)
@@ -1519,6 +1570,9 @@ impl RootWatcher {
             if ft.is_dir() {
                 let child_abs = entry.path();
                 self.walk_and_watch(&child_abs, &child_rel, depth + 1, mark_dirty)?;
+                if self.overflowed {
+                    return Ok(());
+                }
             } else if ft.is_file() || ft.is_symlink() {
                 self.watched_files = self.watched_files.saturating_add(1);
                 if mark_dirty {
@@ -1572,7 +1626,9 @@ impl RootWatcher {
                 if raw == Some(libc::EINTR) {
                     continue;
                 }
-                self.overflowed = true;
+                if should_mark_watch_overflow(0, MAX_WALK_DEPTH, false, true, true) {
+                    self.overflowed = true;
+                }
                 break;
             }
             if n == 0 {
@@ -1589,7 +1645,9 @@ impl RootWatcher {
                     break;
                 }
 
-                if (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT)) != 0 {
+                let queue_overflow = (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT)) != 0;
+                let self_removed_or_moved = (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0;
+                if should_mark_watch_overflow(0, MAX_WALK_DEPTH, self_removed_or_moved, false, queue_overflow) {
                     self.overflowed = true;
                 } else if (ev.mask & libc::IN_IGNORED) != 0 {
                     self.wd_to_rel.remove(&ev.wd);
@@ -1606,7 +1664,12 @@ impl RootWatcher {
                             dir_rel.join(name_str.as_ref())
                         };
                         if (ev.mask & libc::IN_ISDIR) != 0 {
-                            if (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0 {
+                            let dir_removed_or_moved = (ev.mask
+                                & (libc::IN_MOVED_FROM | libc::IN_DELETE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
+                                != 0;
+                            if should_mark_watch_overflow(0, MAX_WALK_DEPTH, dir_removed_or_moved, false, false) {
+                                self.overflowed = true;
+                            } else if (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0 {
                                 let abs_path = self.root.join(&rel_path);
                                 newly_created_dirs.push((abs_path, rel_path));
                             }
@@ -1627,8 +1690,15 @@ impl RootWatcher {
 
         newly_created_dirs.sort_by(|a, b| a.1.cmp(&b.1));
         for (abs_dir, rel_dir) in newly_created_dirs {
+            let child_depth = rel_dir.components().count();
             if abs_dir.is_dir() {
-                let _ = self.walk_and_watch(&abs_dir, &rel_dir, 1, true);
+                if self.walk_and_watch(&abs_dir, &rel_dir, child_depth, true).is_err()
+                    && should_mark_watch_overflow(child_depth, MAX_WALK_DEPTH, false, true, false)
+                {
+                    self.overflowed = true;
+                }
+            } else if should_mark_watch_overflow(child_depth, MAX_WALK_DEPTH, true, false, false) {
+                self.overflowed = true;
             }
         }
     }
@@ -1739,8 +1809,15 @@ impl WatchDagEngine {
     }
 }
 
-fn walk_count_cold(dir: &Path, depth: usize, files: &mut usize, dirs: &mut usize) -> Result<(), RunError> {
-    if depth > MAX_WALK_DEPTH {
+fn walk_count_cold(
+    dir: &Path,
+    depth: usize,
+    files: &mut usize,
+    dirs: &mut usize,
+    overflowed: &mut bool,
+) -> Result<(), RunError> {
+    if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, false, *overflowed) {
+        *overflowed = true;
         return Ok(());
     }
     *dirs = dirs.saturating_add(1);
@@ -1756,10 +1833,13 @@ fn walk_count_cold(dir: &Path, depth: usize, files: &mut usize, dirs: &mut usize
             continue;
         }
         let Ok(ft) = entry.file_type() else {
+            if should_mark_watch_overflow(depth, MAX_WALK_DEPTH, false, true, false) {
+                *overflowed = true;
+            }
             continue;
         };
         if ft.is_dir() {
-            walk_count_cold(&entry.path(), depth + 1, files, dirs)?;
+            walk_count_cold(&entry.path(), depth + 1, files, dirs, overflowed)?;
         } else if ft.is_file() || ft.is_symlink() {
             *files = files.saturating_add(1);
         }
@@ -1785,7 +1865,8 @@ pub(crate) fn run_watch_query_cold(root: &Path) -> Result<WatchQuerySummary, Run
     let action = decide_watch_dag_action(cold_state, true);
     let mut watched_files = 0usize;
     let mut watched_dirs = 0usize;
-    walk_count_cold(&canonical_root, 0, &mut watched_files, &mut watched_dirs)?;
+    let mut overflowed = false;
+    walk_count_cold(&canonical_root, 0, &mut watched_files, &mut watched_dirs, &mut overflowed)?;
 
     let action_str = match action {
         WatchAction::ZeroStatNullBuild => "zero_stat_null_build",
@@ -1802,7 +1883,7 @@ pub(crate) fn run_watch_query_cold(root: &Path) -> Result<WatchQuerySummary, Run
         watched_files,
         watched_dirs,
         dirty_files: Vec::new(),
-        overflowed: false,
+        overflowed,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -1861,21 +1942,126 @@ fn set_dev_supports_reflink(dev: u64, supported: bool) {
     }
 }
 
+fn hash_file_blake3(path: &Path) -> Result<(u64, blake3::Hash), std::io::Error> {
+    let mut file = fs::File::open(path)?;
+    let expected_len = file.metadata()?.len();
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    if total != expected_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("short read hashing {}: read {total} of {expected_len} bytes", path.display()),
+        ));
+    }
+    Ok((total, hasher.finalize()))
+}
+
+fn verify_source_tree_blake3(
+    src_dir: &Path,
+    depth: usize,
+    digests: &mut HashMap<PathBuf, (u64, blake3::Hash)>,
+) -> Result<bool, RunError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(RunError::Build(format!("materialization depth limit ({MAX_WALK_DEPTH}) exceeded")));
+    }
+    let Ok(rd) = fs::read_dir(src_dir) else {
+        return Ok(false);
+    };
+    let mut dir_entries = Vec::new();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return Ok(false);
+        };
+        dir_entries.push(entry);
+    }
+    dir_entries.sort_by_key(|e| e.file_name());
+    for entry in dir_entries {
+        let Ok(ft) = entry.file_type() else {
+            return Ok(false);
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if !verify_source_tree_blake3(&path, depth + 1, digests)? {
+                return Ok(false);
+            }
+        } else if ft.is_file() {
+            match hash_file_blake3(&path) {
+                Ok(entry_digest) => {
+                    digests.insert(path, entry_digest);
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn unlink_existing_dst_entry(dst_path: &Path) -> Result<(), RunError> {
+    match fs::symlink_metadata(dst_path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(dst_path).map_err(|err| {
+                    RunError::Internal(format!("removing existing directory {}: {err}", dst_path.display()))
+                })?;
+            } else {
+                fs::remove_file(dst_path).map_err(|err| {
+                    RunError::Internal(format!("removing existing destination {}: {err}", dst_path.display()))
+                })?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(RunError::Internal(format!("lstat destination {}: {err}", dst_path.display()))),
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn try_reflink_file(src_path: &Path, dst_path: &Path) -> Result<Option<u64>, RunError> {
+fn try_reflink_file(
+    src_path: &Path,
+    dst_path: &Path,
+    expected: Option<(u64, blake3::Hash)>,
+) -> Result<Option<u64>, RunError> {
+    unlink_existing_dst_entry(dst_path)?;
     let src_file = fs::File::open(src_path)
         .map_err(|err| RunError::Internal(format!("opening source file {}: {err}", src_path.display())))?;
     let src_len = src_file
         .metadata()
         .map_err(|err| RunError::Internal(format!("stat source file {}: {err}", src_path.display())))?
         .len();
-    let dst_file = fs::File::create(dst_path)
+    let dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst_path)
         .map_err(|err| RunError::Internal(format!("creating destination file {}: {err}", dst_path.display())))?;
     // SAFETY: `dst_file` and `src_file` are open regular file descriptors and `FICLONE_IOCTL`
     // expects an integer fd argument.
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE_IOCTL, src_file.as_raw_fd()) };
     if rc == 0 {
-        return Ok(Some(src_len));
+        drop(dst_file);
+        let (dst_len, dst_hash) = hash_file_blake3(dst_path).map_err(|err| {
+            let _ = fs::remove_file(dst_path);
+            RunError::Build(format!("verifying reflinked file {}: {err}", dst_path.display()))
+        })?;
+        let digest_ok =
+            dst_len == src_len && expected.is_none_or(|(exp_len, exp_hash)| dst_len == exp_len && dst_hash == exp_hash);
+        if !digest_ok {
+            let _ = fs::remove_file(dst_path);
+            return Err(RunError::Build(format!(
+                "reflink BLAKE3/size verification failed for {} -> {}",
+                src_path.display(),
+                dst_path.display()
+            )));
+        }
+        return Ok(Some(dst_len));
     }
     let err = std::io::Error::last_os_error();
     let raw = err.raw_os_error();
@@ -1892,7 +2078,11 @@ fn try_reflink_file(src_path: &Path, dst_path: &Path) -> Result<Option<u64>, Run
 }
 
 #[cfg(not(target_os = "linux"))]
-fn try_reflink_file(_src_path: &Path, _dst_path: &Path) -> Result<Option<u64>, RunError> {
+fn try_reflink_file(
+    _src_path: &Path,
+    _dst_path: &Path,
+    _expected: Option<(u64, blake3::Hash)>,
+) -> Result<Option<u64>, RunError> {
     Ok(None)
 }
 
@@ -1904,7 +2094,7 @@ fn collect_deferred_entries(
     total_bytes: &mut u64,
 ) -> Result<(), RunError> {
     if depth > MAX_WALK_DEPTH {
-        return Ok(());
+        return Err(RunError::Build(format!("materialization depth limit ({MAX_WALK_DEPTH}) exceeded")));
     }
     let rd = fs::read_dir(cur_dir)
         .map_err(|err| RunError::Internal(format!("reading directory {}: {err}", cur_dir.display())))?;
@@ -1936,8 +2126,10 @@ struct MaterializeCtx {
     same_filesystem: bool,
     supports_reflink: bool,
     immutable: bool,
+    blake3_verified: bool,
     dst_dev: u64,
     strategy: MaterializeStrategy,
+    src_digests: HashMap<PathBuf, (u64, blake3::Hash)>,
     files: usize,
     bytes: u64,
 }
@@ -1948,9 +2140,10 @@ fn materialize_file(
     dst_path: &Path,
     size_hint: Option<u64>,
 ) -> Result<(), RunError> {
+    let expected = ctx.src_digests.get(src_path).copied();
     loop {
         match ctx.strategy {
-            MaterializeStrategy::ReflinkZeroCopy => match try_reflink_file(src_path, dst_path)? {
+            MaterializeStrategy::ReflinkZeroCopy => match try_reflink_file(src_path, dst_path, expected)? {
                 Some(cloned_bytes) => {
                     ctx.files = ctx.files.saturating_add(1);
                     ctx.bytes = ctx.bytes.saturating_add(cloned_bytes);
@@ -1964,7 +2157,7 @@ fn materialize_file(
                         ctx.same_filesystem,
                         ctx.supports_reflink,
                         ctx.immutable,
-                        true,
+                        ctx.blake3_verified,
                     )
                     .ok_or_else(|| {
                         RunError::Build("materialization strategy refused after reflink fallback".to_string())
@@ -1973,9 +2166,7 @@ fn materialize_file(
                 }
             },
             MaterializeStrategy::HardlinkImmutable => {
-                if dst_path.exists() {
-                    let _ = fs::remove_file(dst_path);
-                }
+                unlink_existing_dst_entry(dst_path)?;
                 fs::hard_link(src_path, dst_path).map_err(|err| {
                     RunError::Internal(format!(
                         "hardlink {} -> {} failed: {err}",
@@ -1983,15 +2174,59 @@ fn materialize_file(
                         dst_path.display()
                     ))
                 })?;
-                let file_bytes = size_hint.unwrap_or_else(|| fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
+                let file_bytes = expected
+                    .map(|(len, _)| len)
+                    .or(size_hint)
+                    .unwrap_or_else(|| fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
                 ctx.files = ctx.files.saturating_add(1);
                 ctx.bytes = ctx.bytes.saturating_add(file_bytes);
                 return Ok(());
             }
             MaterializeStrategy::StreamingCopyFallback => {
-                let copied = fs::copy(src_path, dst_path).map_err(|err| {
-                    RunError::Internal(format!("copy {} -> {} failed: {err}", src_path.display(), dst_path.display()))
-                })?;
+                unlink_existing_dst_entry(dst_path)?;
+                let mut src_file = fs::File::open(src_path)
+                    .map_err(|err| RunError::Internal(format!("opening source {}: {err}", src_path.display())))?;
+                let src_meta = src_file
+                    .metadata()
+                    .map_err(|err| RunError::Internal(format!("stat source {}: {err}", src_path.display())))?;
+                let mut dst_file =
+                    fs::OpenOptions::new().write(true).create_new(true).open(dst_path).map_err(|err| {
+                        RunError::Internal(format!("creating destination {}: {err}", dst_path.display()))
+                    })?;
+                let mut hasher = blake3::Hasher::new();
+                let mut buf = [0_u8; 64 * 1024];
+                let mut copied = 0_u64;
+                loop {
+                    let n = match src_file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) => {
+                            drop(dst_file);
+                            let _ = fs::remove_file(dst_path);
+                            return Err(RunError::Internal(format!("reading source {}: {err}", src_path.display())));
+                        }
+                    };
+                    if let Err(err) = dst_file.write_all(&buf[..n]) {
+                        drop(dst_file);
+                        let _ = fs::remove_file(dst_path);
+                        return Err(RunError::Internal(format!("writing destination {}: {err}", dst_path.display())));
+                    }
+                    hasher.update(&buf[..n]);
+                    copied = copied.saturating_add(n as u64);
+                }
+                let actual_hash = hasher.finalize();
+                let digest_ok = copied == src_meta.len()
+                    && expected.is_none_or(|(exp_len, exp_hash)| copied == exp_len && actual_hash == exp_hash);
+                if !digest_ok {
+                    drop(dst_file);
+                    let _ = fs::remove_file(dst_path);
+                    return Err(RunError::Build(format!(
+                        "copy BLAKE3/size verification failed for {} -> {}",
+                        src_path.display(),
+                        dst_path.display()
+                    )));
+                }
+                let _ = dst_file.set_permissions(src_meta.permissions());
                 ctx.files = ctx.files.saturating_add(1);
                 ctx.bytes = ctx.bytes.saturating_add(copied);
                 return Ok(());
@@ -2010,7 +2245,7 @@ fn materialize_dir_recursive(
     depth: usize,
 ) -> Result<(), RunError> {
     if depth > MAX_WALK_DEPTH {
-        return Ok(());
+        return Err(RunError::Build(format!("materialization depth limit ({MAX_WALK_DEPTH}) exceeded")));
     }
     let rd = fs::read_dir(src_dir)
         .map_err(|err| RunError::Internal(format!("reading source directory {}: {err}", src_dir.display())))?;
@@ -2028,15 +2263,25 @@ fn materialize_dir_recursive(
         let src_child = entry.path();
         let dst_child = dst_dir.join(entry.file_name());
         if ft.is_dir() {
+            match fs::symlink_metadata(&dst_child) {
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    fs::remove_file(&dst_child).map_err(|err| {
+                        RunError::Internal(format!("removing non-directory {}: {err}", dst_child.display()))
+                    })?;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(RunError::Internal(format!("lstat destination {}: {err}", dst_child.display())));
+                }
+            }
             fs::create_dir_all(&dst_child)
                 .map_err(|err| RunError::Internal(format!("creating directory {}: {err}", dst_child.display())))?;
             materialize_dir_recursive(ctx, &src_child, &dst_child, depth + 1)?;
         } else if ft.is_symlink() {
             let link_target = fs::read_link(&src_child)
                 .map_err(|err| RunError::Internal(format!("reading symlink {}: {err}", src_child.display())))?;
-            if dst_child.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&dst_child);
-            }
+            unlink_existing_dst_entry(&dst_child)?;
             std::os::unix::fs::symlink(&link_target, &dst_child).map_err(|err| {
                 RunError::Internal(format!(
                     "creating symlink {} -> {}: {err}",
@@ -2078,12 +2323,16 @@ pub(crate) fn materialize_tree_zero_copy(
     let dst_meta = fs::metadata(dst_dir)
         .map_err(|err| RunError::Internal(format!("stat destination dir {}: {err}", dst_dir.display())))?;
 
+    let mut src_digests = HashMap::new();
+    let blake3_verified = verify_source_tree_blake3(src_dir, 0, &mut src_digests)?;
+
     let same_filesystem = src_meta.dev() == dst_meta.dev();
     let dst_dev = dst_meta.dev();
     let supports_reflink = same_filesystem && cached_dev_supports_reflink(dst_dev);
 
-    let strategy = decide_materialize_strategy(!deferred_only, same_filesystem, supports_reflink, immutable, true)
-        .ok_or_else(|| RunError::Build("materialization refused: BLAKE3 verification failed".to_string()))?;
+    let strategy =
+        decide_materialize_strategy(!deferred_only, same_filesystem, supports_reflink, immutable, blake3_verified)
+            .ok_or_else(|| RunError::Build("materialization refused: BLAKE3 verification failed".to_string()))?;
 
     if matches!(strategy, MaterializeStrategy::DeferredCasHandle) {
         let mut entries = Vec::new();
@@ -2114,8 +2363,10 @@ pub(crate) fn materialize_tree_zero_copy(
         same_filesystem,
         supports_reflink,
         immutable,
+        blake3_verified,
         dst_dev,
         strategy,
+        src_digests,
         files: 0,
         bytes: 0,
     };
