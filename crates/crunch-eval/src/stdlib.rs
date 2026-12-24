@@ -47,6 +47,7 @@ const STDLIB_FILES: &[(&str, &str)] = &[
     ("remote-builders.ncl", include_str!("../../../lib/remote-builders.ncl")),
     ("wasm_component.ncl", include_str!("../../../lib/wasm_component.ncl")),
     ("scheduling.ncl", include_str!("../../../lib/scheduling.ncl")),
+    ("tcb_contracts.ncl", include_str!("../../../lib/tcb_contracts.ncl")),
     ("zephyr.ncl", include_str!("../../../lib/zephyr.ncl")),
 ];
 
@@ -71,6 +72,14 @@ const _: () = {
     }
 };
 
+pub(crate) fn default_embedded_stdlib_dir() -> PathBuf {
+    let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home).join(".cache")
+    });
+    cache.join("crunch").join("stdlib")
+}
+
 /// Write the embedded stdlib to a directory. Returns the path that
 /// should be added to the Nickel import path.
 ///
@@ -85,13 +94,7 @@ pub fn write_stdlib(dir: Option<&Path>) -> Result<PathBuf, std::io::Error> {
 
     let target = match dir {
         Some(d) => d.to_path_buf(),
-        None => {
-            let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                PathBuf::from(home).join(".cache")
-            });
-            cache.join("crunch").join("stdlib")
-        }
+        None => default_embedded_stdlib_dir(),
     };
 
     std::fs::create_dir_all(&target)?;
@@ -191,9 +194,7 @@ pub fn is_embedded_stdlib_forced() -> bool {
 }
 
 fn stdlib_import_path_with_force(force_embedded: bool) -> Result<PathBuf, std::io::Error> {
-    if !force_embedded
-        && let Some(source_dir) = source_stdlib_dir()
-    {
+    if !force_embedded && let Some(source_dir) = source_stdlib_dir() {
         return Ok(source_dir);
     }
     write_stdlib(None)

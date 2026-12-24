@@ -65,7 +65,7 @@ const BLAKE3_HEX_LEN: usize = 64;
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Cache outcome returned alongside an evaluated JSON payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvalCacheStatus {
     /// Served directly from the in-memory tier without reading disk or running Nickel.
     HitMemory,
@@ -85,6 +85,8 @@ pub enum EvalTarget {
     FullJson,
     /// Evaluate and export only the selected top-level record fields as a JSON object.
     SelectedRoots { roots: Vec<String> },
+    /// Evaluate and export a single dot-separated attribute path lazily.
+    AttrPath { segments: Vec<String> },
 }
 
 impl EvalTarget {
@@ -105,9 +107,20 @@ impl EvalTarget {
         Self::SelectedRoots { roots: normalized }
     }
 
+    /// Construct a single attribute-path projection target.
+    pub fn attr_path<I, S>(segments: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::AttrPath {
+            segments: segments.into_iter().map(Into::into).collect(),
+        }
+    }
+
     fn canonical_selected_roots(&self) -> Option<Vec<String>> {
         match self {
-            Self::FullJson => None,
+            Self::FullJson | Self::AttrPath { .. } => None,
             Self::SelectedRoots { roots } => {
                 let mut normalized = roots.clone();
                 normalized.sort();
@@ -286,6 +299,34 @@ impl IncrementalEvalCache {
     ) -> Result<CachedEvalResult, Error> {
         let target = EvalTarget::selected_roots(roots.iter().cloned());
         self.eval_file_with_target(entry, import_paths, &target)
+    }
+
+    /// Evaluate a single dot-separated attribute path from `entry` lazily.
+    pub fn eval_file_attr_path(
+        &mut self,
+        entry: &Path,
+        import_paths: &[OsString],
+        segments: &[String],
+    ) -> Result<CachedEvalResult, Error> {
+        let target = EvalTarget::attr_path(segments.iter().cloned());
+        self.eval_file_with_target(entry, import_paths, &target)
+    }
+
+    /// Lock-free read-only lookup across in-memory and disk tiers for a precomputed cache key.
+    pub(crate) fn lookup_readonly(&self, cache_key: &str) -> Option<(String, EvalCacheStatus)> {
+        if let Some(json) = self.memory.get(cache_key) {
+            return Some((json.clone(), EvalCacheStatus::HitMemory));
+        }
+        let path = self.cache_entry_path(cache_key)?;
+        match read_and_verify_disk_entry(&path, cache_key) {
+            DiskReadOutcome::Hit(json) => Some((json, EvalCacheStatus::HitDisk)),
+            DiskReadOutcome::NotFound | DiskReadOutcome::Corrupt => None,
+        }
+    }
+
+    /// Best-effort atomic disk persistence safe for concurrent callers sharing `&self`.
+    pub(crate) fn persist_disk_if_configured(&self, cache_key: &str, json: &str) {
+        let _ = self.write_disk_entry(cache_key, json);
     }
 
     /// Evaluate `entry` to JSON and deserialize into `T`, returning both value and cache metadata.
@@ -507,6 +548,9 @@ fn eval_uncached(entry: &Path, import_paths: &[OsString], target: &EvalTarget) -
                 .ok_or_else(|| boundary("selected roots target missing root list"))?;
             eval_selected_roots_expr(entry, import_paths, &roots)?
         }
+        EvalTarget::AttrPath { segments } => {
+            return evaluate_attr_to_canonical_json(entry, import_paths, segments);
+        }
     };
     expr_to_canonical_json(&expr)
 }
@@ -557,6 +601,18 @@ pub fn evaluate_attr_to_canonical_json(
     attr_segments: &[String],
 ) -> Result<String, Error> {
     assert!(!entry.as_os_str().is_empty(), "entry path must not be empty");
+    let source = std::fs::read_to_string(entry)?;
+    eval_attr_source_to_canonical_json(entry, &source, import_paths, attr_segments)
+}
+
+/// Evaluate a projected attribute path from already-loaded `source` bytes.
+pub(crate) fn eval_attr_source_to_canonical_json(
+    entry: &Path,
+    source: &str,
+    import_paths: &[OsString],
+    attr_segments: &[String],
+) -> Result<String, Error> {
+    assert!(!entry.as_os_str().is_empty(), "entry path must not be empty");
     if attr_segments.is_empty() {
         return Err(boundary("attribute projection path must contain at least one segment"));
     }
@@ -566,10 +622,9 @@ pub fn evaluate_attr_to_canonical_json(
         }
     }
 
-    let source = std::fs::read_to_string(entry)?;
     let mut projection = String::with_capacity(source.len().saturating_add(64));
     projection.push_str("(\n");
-    projection.push_str(&source);
+    projection.push_str(source);
     projection.push_str("\n)");
     for segment in attr_segments {
         let quoted = nickel_lang_core::pretty::ident_quoted(segment.as_str());
@@ -759,11 +814,10 @@ fn unwind_frame(frame: JsonFrame, value: serde_json::Value, stack: &mut Vec<Json
     }
 }
 
-fn capture_input_snapshot(
+pub(crate) fn capture_base_key_hasher(
     entry: &Path,
     import_paths: &[OsString],
-    target: &EvalTarget,
-) -> Result<InputSnapshot, Error> {
+) -> Result<(blake3::Hasher, Vec<PathBuf>), Error> {
     let canonical_entry = std::fs::canonicalize(entry)?;
     let discovered = watch_imports::source_dependencies(entry, import_paths)?;
     let file_digests = hash_discovered_files(&discovered)?;
@@ -773,10 +827,23 @@ fn capture_input_snapshot(
     hash_domain_and_stdlib(&mut hasher)?;
     hash_paths(&mut hasher, &canonical_entry, import_paths)?;
     hash_file_digests(&mut hasher, &file_digests)?;
-    hash_target(&mut hasher, target)?;
 
-    let cache_key = hasher.finalize().to_hex().to_string();
     let tracked_files = file_digests.into_keys().collect();
+    Ok((hasher, tracked_files))
+}
+
+pub(crate) fn finalize_key_for_target(mut hasher: blake3::Hasher, target: &EvalTarget) -> Result<String, Error> {
+    hash_target(&mut hasher, target)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn capture_input_snapshot(
+    entry: &Path,
+    import_paths: &[OsString],
+    target: &EvalTarget,
+) -> Result<InputSnapshot, Error> {
+    let (hasher, tracked_files) = capture_base_key_hasher(entry, import_paths)?;
+    let cache_key = finalize_key_for_target(hasher, target)?;
     Ok(InputSnapshot {
         cache_key,
         tracked_files,
@@ -889,6 +956,13 @@ fn hash_target(hasher: &mut blake3::Hasher, target: &EvalTarget) -> Result<(), E
             hash_count(hasher, roots.len())?;
             for root in roots {
                 hash_part(hasher, root.as_bytes())?;
+            }
+        }
+        EvalTarget::AttrPath { segments } => {
+            hash_part(hasher, b"attr-path")?;
+            hash_count(hasher, segments.len())?;
+            for segment in segments {
+                hash_part(hasher, segment.as_bytes())?;
             }
         }
     }

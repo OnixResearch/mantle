@@ -2086,6 +2086,7 @@ dependencies = [
  "crunch-source-core",
  "nickel-lang",
  "nickel-lang-core",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

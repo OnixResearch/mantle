@@ -28,6 +28,9 @@ let pnpm = import "pnpm.ncl" in
   StorePath = contracts.StorePath,
   Name = contracts.Name,
 
+  # First-class Mantle Verus-verified TCB contracts
+  tcb = import "tcb_contracts.ncl",
+
   # Enum and input/symbolic-string contracts
   System = contracts.System,
   HashAlgo = contracts.HashAlgo,
