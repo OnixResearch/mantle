@@ -231,5 +231,16 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] distributed_ca_store.rs DEFAULT_DEST_STORE_DIR ratcheted to "/mantle/store"'
 
-    print "[tcb-ratchet] ALL 15 MONOTONIC TCB RATCHETS PASSED."
+    # 16. src/ca_root_cmd.rs must use bounded CasIrohClient::with_default_timeout (forbids raw unbounded CasIrohClient::new)
+    let ca_root_rs = ($root | path join "src/ca_root_cmd.rs")
+    let ca_root_code = (open --raw $ca_root_rs | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if ($ca_root_code | str contains "CasIrohClient::new(") {
+        error make { msg: "[tcb-ratchet] FAIL: src/ca_root_cmd.rs must not call raw unbounded CasIrohClient::new(" }
+    }
+    if not ($ca_root_code | str contains "CasIrohClient::with_default_timeout(") {
+        error make { msg: "[tcb-ratchet] FAIL: src/ca_root_cmd.rs must call CasIrohClient::with_default_timeout(" }
+    }
+    print "  [PASS] src/ca_root_cmd.rs routes Iroh peer sync through bounded CasIrohClient::with_default_timeout"
+
+    print "[tcb-ratchet] ALL 16 MONOTONIC TCB RATCHETS PASSED."
 }

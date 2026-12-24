@@ -626,10 +626,10 @@ fn build_pointer_response(pointer: CaRootPointer, slot_key: String, cas_url: Str
 fn build_iroh_client(
     endpoint_id: [u8; IROH_ENDPOINT_ID_BYTES],
     direct_addr: Option<SocketAddr>,
-    timeout: Duration,
+    _timeout: Duration,
 ) -> Result<CasIrohClient, RunError> {
-    let client =
-        CasIrohClient::new(timeout).map_err(|err| RunError::Internal(format!("ca-root-iroh-client-init:{err}")))?;
+    let client = CasIrohClient::with_default_timeout()
+        .map_err(|err| RunError::Internal(format!("ca-root-iroh-client-init:{err}")))?;
     if let Some(addr) = direct_addr {
         client
             .register_peer(endpoint_id, addr)

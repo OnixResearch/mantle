@@ -110,6 +110,9 @@ pub const MAX_CLOSURE_TREE_DEPTH: usize = 64;
 /// Maximum filesystem entry count during serialization or extraction.
 pub const MAX_CLOSURE_TREE_ENTRIES: usize = 100_000;
 
+/// Maximum local blob entries scanned during host-wide `unify-blobs` migration (`2,000,000`).
+pub const MAX_UNIFY_BLOBS_ENTRIES: usize = 2_000_000;
+
 /// Maximum FastCDC chunk count permitted in a single closure manifest.
 pub const MAX_CLOSURE_CHUNKS: usize = 65_536;
 
@@ -2710,6 +2713,16 @@ fn collect_regular_files_deterministic(
     depth: usize,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), DistributedCaStoreError> {
+    collect_regular_files_deterministic_bounded(root, dir, depth, MAX_CLOSURE_TREE_ENTRIES, out)
+}
+
+fn collect_regular_files_deterministic_bounded(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_entries: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), DistributedCaStoreError> {
     if depth > MAX_CLOSURE_TREE_DEPTH {
         return Err(DistributedCaStoreError::BoundExceeded {
             context: "dir_scan.depth".to_string(),
@@ -2744,13 +2757,13 @@ fn collect_regular_files_deterministic(
             continue;
         }
         if file_type.is_dir() {
-            collect_regular_files_deterministic(root, &child_path, depth.saturating_add(1), out)?;
+            collect_regular_files_deterministic_bounded(root, &child_path, depth.saturating_add(1), max_entries, out)?;
         } else if file_type.is_file() {
-            if out.len() >= MAX_CLOSURE_TREE_ENTRIES {
+            if out.len() >= max_entries {
                 return Err(DistributedCaStoreError::BoundExceeded {
                     context: "dir_scan.entries".to_string(),
                     actual: u64::try_from(out.len().saturating_add(1)).unwrap_or(u64::MAX),
-                    max: u64::try_from(MAX_CLOSURE_TREE_ENTRIES).unwrap_or(u64::MAX),
+                    max: u64::try_from(max_entries).unwrap_or(u64::MAX),
                 });
             }
             let rel = child_path.strip_prefix(root).map_err(|_| DistributedCaStoreError::InvalidPath {
@@ -2854,7 +2867,7 @@ pub fn unify_local_blobs_into_cas(
     }
 
     let mut files = Vec::new();
-    collect_regular_files_deterministic(&blobs_dir, &blobs_dir, 0, &mut files)?;
+    collect_regular_files_deterministic_bounded(&blobs_dir, &blobs_dir, 0, MAX_UNIFY_BLOBS_ENTRIES, &mut files)?;
 
     let mut blobs_scanned: u64 = 0;
     let mut blobs_hardlinked: u64 = 0;
@@ -2864,6 +2877,24 @@ pub fn unify_local_blobs_into_cas(
 
     for (_, blob_path) in files {
         blobs_scanned = blobs_scanned.saturating_add(1);
+
+        // O(1) fast-path for already-unified hardlinked blobs: if the blob filename is a
+        // valid 64-hex BLAKE3 digest and already shares the exact inode with the CAS object,
+        // avoid re-hashing hundreds of thousands of previously unified blobs on repeat ticks.
+        #[cfg(unix)]
+        if let Some(fname) = blob_path.file_name().and_then(OsStr::to_str)
+            && validate_blake3_hex(fname).is_ok()
+            && let Ok(candidate) = local_cas_object_path(cas_dir, fname)
+            && let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(&blob_path), fs::metadata(&candidate))
+        {
+            use std::os::unix::fs::MetadataExt;
+            if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+                blobs_already_in_cas = blobs_already_in_cas.saturating_add(1);
+                bytes_unified = bytes_unified.saturating_add(src_meta.len());
+                continue;
+            }
+        }
+
         let (digest, file_bytes) = hash_file_streaming(&blob_path)?;
 
         // If the blob filename itself is a 64-hex BLAKE3 digest, fail closed on corruption.
