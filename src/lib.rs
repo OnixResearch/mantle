@@ -1868,6 +1868,7 @@ pub mod mantlepkgs_abi_hotswap;
 pub mod mantlepkgs_catalog_index;
 pub mod mantlepkgs_microarch;
 pub mod mantlepkgs_supply_chain;
+pub mod nickel_fast_eval;
 pub mod nix_grpc_builder;
 pub mod nix_index_db;
 #[cfg(target_os = "linux")]

@@ -955,7 +955,6 @@ fn write_atomically_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), Run
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::process::Command;
 
     use crunch_shell::ShellSidecar;
 
@@ -1079,9 +1078,10 @@ mod tests {
         assert_eq!(again.unresolved, vec![mismatch]);
         assert_eq!(fs::read_to_string(&ncl).unwrap(), rewritten);
 
-        if let Ok(out) = Command::new("nickel").arg("typecheck").arg(&ncl).output() {
-            assert!(out.status.success(), "nickel typecheck: {}", String::from_utf8_lossy(&out.stderr));
-        }
+        let evaluated = crunch_eval::evaluate_to_canonical_json(&ncl, &[])
+            .unwrap_or_else(|err| panic!("in-process crunch_eval failed: {err}"));
+        let parsed: serde_json::Value = serde_json::from_str(&evaluated).expect("valid JSON");
+        assert_eq!(parsed["src"]["hash"], new.to_sri_string());
     }
 
     #[test]
@@ -1250,23 +1250,19 @@ mod tests {
         migrate_devshell_to_crunch_ncl(tmp.path(), &changed, Path::new("crunch.ncl"), true).unwrap();
         assert!(fs::read_to_string(&written).unwrap().contains("NEW_VAR"));
 
-        if let Ok(out) = Command::new("nickel").arg("typecheck").arg(&written).output() {
-            assert!(out.status.success(), "nickel typecheck: {}", String::from_utf8_lossy(&out.stderr));
-            let export = Command::new("nickel").arg("export").arg(&written).output().unwrap();
-            assert!(export.status.success(), "nickel export: {}", String::from_utf8_lossy(&export.stderr));
-            let value: serde_json::Value = serde_json::from_slice(&export.stdout).unwrap();
-            let sidecar: serde_json::Value = serde_json::from_str(
-                value["devShells"]["default"]["env"]["MANTLE_SHELL_SIDECAR"].as_str().unwrap(),
-            )
-            .unwrap();
-            assert_eq!(sidecar["env"]["QUOTED"], "a \"b\" %{c}");
-            assert_eq!(sidecar["hook"], "echo \"welcome\"\nexport FOO=1");
-            assert_eq!(
-                sidecar["path_entries"][0],
-                "/nix/store/cccccccccccccccccccccccccccccccc-jq-1.7/bin"
-            );
-            assert_eq!(value["default"]["shell"], "default");
-        }
+        let exported = crunch_eval::evaluate_to_canonical_json(&written, &[])
+            .unwrap_or_else(|err| panic!("in-process crunch_eval failed: {err}"));
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        let sidecar: serde_json::Value =
+            serde_json::from_str(value["devShells"]["default"]["env"]["MANTLE_SHELL_SIDECAR"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sidecar["env"]["QUOTED"], "a \"b\" %{c}");
+        assert_eq!(sidecar["hook"], "echo \"welcome\"\nexport FOO=1");
+        assert_eq!(
+            sidecar["path_entries"][0],
+            "/nix/store/cccccccccccccccccccccccccccccccc-jq-1.7/bin"
+        );
+        assert_eq!(value["default"]["shell"], "default");
     }
 
     async fn put_user_store_path(

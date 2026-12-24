@@ -359,6 +359,7 @@ tempfile = "3"
 bstr = "=1.12.1"
 base64 = "0.22"
 blake3 = { version = "=1.8.5", features = ["rayon", "mmap"] }
+rayon = "1.11"
 rand = "0.8"
 digest = "=0.10.7"
 secretspec = { version = "=0.17.0", default-features = false, features = ["sops"] }

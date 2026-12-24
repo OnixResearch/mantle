@@ -167,6 +167,9 @@ struct DaemonState {
     cas_sessions: Mutex<HashMap<CasSessionKey, Arc<RankedCasSession>>>,
     direnv_cache: Mutex<HashMap<(PathBuf, PathBuf, String), (u64, i64, String)>>,
     eval_cache: Mutex<crate::nix_accel_cmd::InMemoryEvalCache>,
+    nickel_eval_cache: Arc<Mutex<crunch_eval::IncrementalEvalCache>>,
+    nickel_projection_cache: Arc<Mutex<crate::nickel_fast_eval::ProjectionMemoryCache>>,
+    nickel_stdlib_dir: Mutex<Option<PathBuf>>,
     drv_cache: Mutex<InMemoryDrvCache>,
     watch_dag: crate::build_singularity_cmd::WatchDagEngine,
     abi_cutoff_cache: crate::build_singularity_cmd::AbiCutoffCache,
@@ -175,7 +178,7 @@ struct DaemonState {
 
 impl DaemonState {
     fn new(system: String) -> Self {
-        // Pre-warm the default `.midx` and local Nix daemon socket on startup.
+        // Pre-warm the default `.midx`, local Nix daemon socket, and embedded Nickel stdlib on startup.
         let mut midx_init = None;
         if let Some(idx_path) = nix_index_db::default_nix_index_path(&system)
             && idx_path.is_file()
@@ -184,6 +187,8 @@ impl DaemonState {
             midx_init = Some((idx_path, Arc::new(m)));
         }
         let nix_daemon = NixDaemonClient::try_connect_default();
+        let default_eval_disk_dir = crate::nickel_fast_eval::default_nickel_eval_cache_dir();
+        let nickel_stdlib_init = crunch_eval::stdlib::stdlib_import_path().ok();
         Self {
             midx: Mutex::new(midx_init),
             nix_daemon: Mutex::new(nix_daemon),
@@ -191,11 +196,32 @@ impl DaemonState {
             cas_sessions: Mutex::new(HashMap::new()),
             direnv_cache: Mutex::new(HashMap::new()),
             eval_cache: Mutex::new(crate::nix_accel_cmd::InMemoryEvalCache::new()),
+            nickel_eval_cache: Arc::new(Mutex::new(crunch_eval::IncrementalEvalCache::with_disk_dir(
+                default_eval_disk_dir,
+            ))),
+            nickel_projection_cache: Arc::new(Mutex::new(
+                crate::nickel_fast_eval::ProjectionMemoryCache::new(),
+            )),
+            nickel_stdlib_dir: Mutex::new(nickel_stdlib_init),
             drv_cache: Mutex::new(InMemoryDrvCache::new()),
             watch_dag: crate::build_singularity_cmd::WatchDagEngine::new(),
             abi_cutoff_cache: crate::build_singularity_cmd::AbiCutoffCache::new(),
             system,
         }
+    }
+
+    fn get_nickel_stdlib_dir(&self) -> Option<PathBuf> {
+        if let Ok(guard) = self.nickel_stdlib_dir.lock()
+            && let Some(path) = guard.as_ref()
+            && path.join("lib.ncl").is_file()
+        {
+            return Some(path.clone());
+        }
+        let resolved = crunch_eval::stdlib::stdlib_import_path().ok()?;
+        if let Ok(mut guard) = self.nickel_stdlib_dir.lock() {
+            *guard = Some(resolved.clone());
+        }
+        Some(resolved)
     }
 
     fn get_midx(&self, req: &Request) -> Option<Arc<MidxIndex>> {
@@ -1525,7 +1551,122 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 Err(err) => err_text(err.to_string()),
             }
         }
+        // 25. `eval <FILE> [--field ...] [--fields ...] [-I/--import-path ...] [--allow-root ...]
+        //     [--cache-dir ...] [--no-cache] [--peers <p> --host <h>] [--receipt]`
+        ["eval", rest @ ..] => dispatch_nickel_fast_eval(req, rest, state),
         _ => Response::Fallback,
+    }
+}
+
+fn dispatch_nickel_fast_eval(req: &Request, rest: &[&str], state: &DaemonState) -> Response {
+    let mut file_raw: Option<&str> = None;
+    let mut field: Option<&str> = None;
+    let mut fields: Vec<String> = Vec::new();
+    let mut import_paths: Vec<PathBuf> = Vec::new();
+    let mut allow_roots: Vec<PathBuf> = Vec::new();
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut is_no_cache = false;
+    let mut peers: Option<PathBuf> = None;
+    let mut host: Option<&str> = None;
+    let mut is_receipt = false;
+
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i];
+        if arg == "--field" && i + 1 < rest.len() {
+            field = Some(rest[i + 1]);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--field=") {
+            field = Some(val);
+            i += 1;
+        } else if arg == "--fields" && i + 1 < rest.len() {
+            fields.push(rest[i + 1].to_string());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--fields=") {
+            fields.push(val.to_string());
+            i += 1;
+        } else if (arg == "-I" || arg == "--import-path") && i + 1 < rest.len() {
+            import_paths.push(resolve_path(&req.cwd, rest[i + 1]));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--import-path=") {
+            import_paths.push(resolve_path(&req.cwd, val));
+            i += 1;
+        } else if arg == "--allow-root" && i + 1 < rest.len() {
+            allow_roots.push(resolve_path(&req.cwd, rest[i + 1]));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--allow-root=") {
+            allow_roots.push(resolve_path(&req.cwd, val));
+            i += 1;
+        } else if arg == "--cache-dir" && i + 1 < rest.len() {
+            cache_dir = Some(resolve_path(&req.cwd, rest[i + 1]));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--cache-dir=") {
+            cache_dir = Some(resolve_path(&req.cwd, val));
+            i += 1;
+        } else if arg == "--no-cache" {
+            is_no_cache = true;
+            i += 1;
+        } else if arg == "--peers" && i + 1 < rest.len() {
+            peers = Some(resolve_path(&req.cwd, rest[i + 1]));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--peers=") {
+            peers = Some(resolve_path(&req.cwd, val));
+            i += 1;
+        } else if arg == "--host" && i + 1 < rest.len() {
+            host = Some(rest[i + 1]);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--host=") {
+            host = Some(val);
+            i += 1;
+        } else if arg == "--receipt" {
+            is_receipt = true;
+            i += 1;
+        } else if !arg.starts_with('-') && file_raw.is_none() {
+            file_raw = Some(arg);
+            i += 1;
+        } else {
+            return Response::Fallback;
+        }
+    }
+
+    let Some(raw_file) = file_raw else {
+        return Response::Fallback;
+    };
+    let file_path = resolve_path(&req.cwd, raw_file);
+    let pooled_session = peers
+        .as_deref()
+        .zip(host)
+        .and_then(|(p, h)| state.get_or_open_cas_session(p, h, Some("rust-cache")).ok());
+    let stdlib_dir = state.get_nickel_stdlib_dir();
+
+    let eval_request = crate::nickel_fast_eval::NickelFastEvalRequest {
+        file: &file_path,
+        field,
+        fields: &fields,
+        import_paths: &import_paths,
+        allow_roots: &allow_roots,
+        cache_dir: cache_dir.as_deref(),
+        is_no_cache,
+        peers: peers.as_deref(),
+        host,
+        is_receipt,
+        stdlib_dir_override: stdlib_dir.as_deref(),
+        ram_cache: Some(&state.nickel_eval_cache),
+        projection_ram_cache: Some(&state.nickel_projection_cache),
+        existing_cas_session: pooled_session.as_deref(),
+    };
+
+    match crate::nickel_fast_eval::eval_nickel_fast(&eval_request) {
+        Ok(result) => match result.render_stdout(&file_path, is_receipt) {
+            Ok(rendered) => ok_text(rendered),
+            Err(err) => err_text(err.to_string()),
+        },
+        Err(RunError::Eval(msg)) => Response::Handled {
+            exit_code: 2,
+            stdout: Vec::new(),
+            stderr: format!("{msg}\n").into_bytes(),
+        },
+        Err(err) => err_text(err.to_string()),
     }
 }
 
@@ -1635,4 +1776,87 @@ fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
         }
     }
     w.write_all(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_daemon_eval_serves_warm_ram_hit_memory_and_field_projection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("cache");
+        let entry = dir.path().join("rpc.ncl");
+        fs::write(&entry, "{ pkg = { name = \"mantle\", fast = true }, count = 7 }\n").expect("write rpc.ncl");
+
+        let state = DaemonState::new("x86_64-linux".to_string());
+        let req_full = Request {
+            cwd: dir.path().to_path_buf(),
+            args: vec![
+                "eval".to_string(),
+                "rpc.ncl".to_string(),
+                "--cache-dir".to_string(),
+                cache_dir.display().to_string(),
+                "--receipt".to_string(),
+            ],
+            env: HashMap::new(),
+        };
+
+        let first = dispatch_request(&req_full, &state);
+        let first_json: serde_json::Value = match first {
+            Response::Handled { exit_code, stdout, .. } => {
+                assert_eq!(exit_code, 0);
+                serde_json::from_slice(&stdout).expect("valid receipt JSON")
+            }
+            _ => panic!("expected Handled response for first eval"),
+        };
+        assert_eq!(first_json["schema"], "mantle.nickel-eval-receipt.v1");
+        assert_eq!(first_json["nickel_subprocesses"], 0);
+        assert_eq!(first_json["value"]["count"], 7);
+
+        let second = dispatch_request(&req_full, &state);
+        let second_json: serde_json::Value = match second {
+            Response::Handled { exit_code, stdout, .. } => {
+                assert_eq!(exit_code, 0);
+                serde_json::from_slice(&stdout).expect("valid receipt JSON")
+            }
+            _ => panic!("expected Handled response for warm eval"),
+        };
+        assert_eq!(second_json["cache_status"], "hit_memory");
+        assert_eq!(second_json["value"], first_json["value"]);
+
+        let req_field = Request {
+            cwd: dir.path().to_path_buf(),
+            args: vec![
+                "eval".to_string(),
+                "rpc.ncl".to_string(),
+                "--field".to_string(),
+                "pkg.name".to_string(),
+                "--cache-dir".to_string(),
+                cache_dir.display().to_string(),
+                "--receipt".to_string(),
+            ],
+            env: HashMap::new(),
+        };
+        let f1 = dispatch_request(&req_field, &state);
+        let f1_json: serde_json::Value = match f1 {
+            Response::Handled { exit_code, stdout, .. } => {
+                assert_eq!(exit_code, 0);
+                serde_json::from_slice(&stdout).expect("valid field receipt")
+            }
+            _ => panic!("expected Handled response for first field eval"),
+        };
+        assert_eq!(f1_json["value"], "mantle");
+
+        let f2 = dispatch_request(&req_field, &state);
+        let f2_json: serde_json::Value = match f2 {
+            Response::Handled { exit_code, stdout, .. } => {
+                assert_eq!(exit_code, 0);
+                serde_json::from_slice(&stdout).expect("valid warm field receipt")
+            }
+            _ => panic!("expected Handled response for warm field eval"),
+        };
+        assert_eq!(f2_json["cache_status"], "hit_memory");
+        assert_eq!(f2_json["value"], "mantle");
+    }
 }

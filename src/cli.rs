@@ -1457,15 +1457,46 @@ pub(crate) enum Command {
     #[command(hide = true)]
     Catalog(catalog_cmd::CatalogArgs),
 
-    /// Evaluate a .ncl file and print the derivation JSON (no build)
-    #[command(hide = true)]
+    /// Evaluate a .ncl file in-process and print canonical JSON (zero nickel subprocesses)
     Eval {
         /// Path to the .ncl file
         file: PathBuf,
 
+        /// Evaluate a single dot-separated attribute path lazily (e.g. devShell or packages.mantle)
+        #[arg(long = "field", conflicts_with_all = ["fields", "budget_policy", "eval_cache_dir"])]
+        field: Option<String>,
+
+        /// Evaluate multiple fields concurrently via Rayon (comma-separated)
+        #[arg(long = "fields", value_delimiter = ',', conflicts_with_all = ["field", "budget_policy", "eval_cache_dir"])]
+        fields: Vec<String>,
+
         /// Additional import paths for Nickel
         #[arg(long = "import-path", short = 'I')]
         import_paths: Vec<PathBuf>,
+
+        /// Repeatable hermetic confinement root; every transitive import must reside inside one of these roots or embedded stdlib
+        #[arg(long = "allow-root", conflicts_with_all = ["budget_policy", "eval_cache_dir"])]
+        allow_roots: Vec<PathBuf>,
+
+        /// Persistent BLAKE3 disk cache directory (defaults to $XDG_CACHE_HOME/mantle/nickel-eval-v1)
+        #[arg(long = "cache-dir", conflicts_with_all = ["no_cache", "budget_policy", "eval_cache_dir"])]
+        cache_dir: Option<PathBuf>,
+
+        /// Bypass local disk cache for fresh cold evaluation
+        #[arg(long = "no-cache", conflicts_with_all = ["cache_dir", "budget_policy", "eval_cache_dir"])]
+        no_cache: bool,
+
+        /// Aspen fleet CAS peers manifest for Iroh QUIC fleet eval cache
+        #[arg(long = "peers", requires = "host", conflicts_with_all = ["budget_policy", "eval_cache_dir"])]
+        peers: Option<PathBuf>,
+
+        /// Local host name in the Aspen fleet peers manifest
+        #[arg(long = "host", requires = "peers", conflicts_with_all = ["budget_policy", "eval_cache_dir"])]
+        host: Option<String>,
+
+        /// Emit a structured mantle.nickel-eval-receipt.v1 JSON envelope instead of bare JSON
+        #[arg(long = "receipt", conflicts_with_all = ["budget_policy", "eval_cache_dir"])]
+        receipt: bool,
 
         /// Checked evaluation budget policy JSON
         #[arg(long, requires = "budget_report")]
@@ -1483,7 +1514,7 @@ pub(crate) enum Command {
         #[arg(long, requires = "budget_policy")]
         all_roots: bool,
 
-        /// Persistent content-addressed incremental evaluation cache directory
+        /// Legacy persistent content-addressed incremental evaluation cache directory
         #[arg(long = "eval-cache-dir", conflicts_with = "budget_policy")]
         eval_cache_dir: Option<PathBuf>,
     },
@@ -7244,7 +7275,15 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
     match &args.command {
         Command::Eval {
             file,
+            field,
+            fields,
             import_paths,
+            allow_roots,
+            cache_dir,
+            no_cache,
+            peers,
+            host,
+            receipt,
             budget_policy,
             budget_report,
             roots,
@@ -7252,15 +7291,34 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
             eval_cache_dir,
         } => {
             command_input::admit_evaluation(&command_input::evaluation_command(file, roots))?;
-            run_eval(EvalCommandInput {
-                file,
-                import_paths,
-                budget_policy: budget_policy.as_deref(),
-                budget_report: budget_report.as_deref(),
-                roots,
-                is_all_roots: *all_roots,
-                eval_cache_dir: eval_cache_dir.as_deref(),
-            })
+            if budget_policy.is_some() || budget_report.is_some() || eval_cache_dir.is_some() {
+                run_eval(EvalCommandInput {
+                    file,
+                    import_paths,
+                    budget_policy: budget_policy.as_deref(),
+                    budget_report: budget_report.as_deref(),
+                    roots,
+                    is_all_roots: *all_roots,
+                    eval_cache_dir: eval_cache_dir.as_deref(),
+                })
+            } else {
+                crate::nickel_fast_eval::run_cli_eval(&crate::nickel_fast_eval::NickelFastEvalRequest {
+                    file,
+                    field: field.as_deref(),
+                    fields,
+                    import_paths,
+                    allow_roots,
+                    cache_dir: cache_dir.as_deref(),
+                    is_no_cache: *no_cache,
+                    peers: peers.as_deref(),
+                    host: host.as_deref(),
+                    is_receipt: *receipt,
+                    stdlib_dir_override: None,
+                    ram_cache: None,
+                    projection_ram_cache: None,
+                    existing_cas_session: None,
+                })
+            }
         }
         Command::EvaluatorWorker => evaluator_budget::worker_main(),
         Command::EvaluatorWorkerFixture { behavior } => evaluator_budget::worker_fixture_main(behavior),

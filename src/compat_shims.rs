@@ -7633,20 +7633,14 @@ in
         let ncl_path = dir.path().join("tasks.ncl");
         fs::write(&ncl_path, &ncl).expect("write tasks.ncl");
 
-        // Validate Nickel evaluation if `nickel` is installed on the host.
-        if let Ok(out) = Command::new("nickel").args(["export"]).arg(&ncl_path).output() {
-            assert!(
-                out.status.success(),
-                "nickel export failed:\nstdout: {}\nstderr: {}\nncl:\n{ncl}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-            let evaluated: serde_json::Value =
-                serde_json::from_slice(&out.stdout).expect("nickel export must produce valid JSON");
-            assert_eq!(evaluated["nodes"].as_array().map(Vec::len), Some(2));
-            assert_eq!(evaluated["edges"].as_array().map(Vec::len), Some(1));
-            assert_eq!(evaluated["configs"].as_array().map(Vec::len), Some(2));
-        }
+        // Validate Nickel evaluation directly in-process via `crunch_eval` (zero external `nickel` subprocess).
+        let json = crunch_eval::evaluate_to_canonical_json(&ncl_path, &[])
+            .unwrap_or_else(|err| panic!("in-process crunch_eval failed: {err}\nncl:\n{ncl}"));
+        let evaluated: serde_json::Value =
+            serde_json::from_str(&json).expect("in-process crunch_eval must produce valid JSON");
+        assert_eq!(evaluated["nodes"].as_array().map(Vec::len), Some(2));
+        assert_eq!(evaluated["edges"].as_array().map(Vec::len), Some(1));
+        assert_eq!(evaluated["configs"].as_array().map(Vec::len), Some(2));
 
         // Validate real Lattice import into an isolated temp store if lattice supports `--data-dir`.
         if let Some(lattice_bin) = find_lattice_binary()
