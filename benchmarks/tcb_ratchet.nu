@@ -92,8 +92,10 @@ def main [repo_root: string = "."] {
     let ucan_rs = ($root | path join "crates/crunch-rust-cache-core/src/ucan.rs")
     let hyperstore_rs = ($root | path join "crates/crunch-rust-cache-core/src/hyperstore_plane.rs")
     let distributed_ca_rs = ($root | path join "crates/crunch-store/src/distributed_ca_store.rs")
+    let cas_http_rs = ($root | path join "crates/crunch-rust-cache-core/src/cas_http.rs")
+    let cas_iroh_rs = ($root | path join "crates/crunch-rust-cache/src/cas_iroh.rs")
 
-    for p in [$fleet_rs $det_rs $sealed_rs $sealed_hash_rs $singularity_rs $ucan_rs $hyperstore_rs $distributed_ca_rs] {
+    for p in [$fleet_rs $det_rs $sealed_rs $sealed_hash_rs $singularity_rs $ucan_rs $hyperstore_rs $distributed_ca_rs $cas_http_rs $cas_iroh_rs] {
         if not ($p | path exists) {
             error make { msg: $"[tcb-ratchet] missing required TCB file: ($p)" }
         }
@@ -201,5 +203,33 @@ def main [repo_root: string = "."] {
     }
     print "  [PASS] distributed_ca_store.rs publish_store_path_to_cas has zero cas_http_get_object pre-checks"
 
-    print "[tcb-ratchet] ALL MONOTONIC TCB RATCHETS PASSED."
+    # 12. Sealed BoundedPeerConnectTimeout witness in cas_http.rs + bounded DEFAULT_IROH_TIMEOUT in cas_iroh.rs
+    check_sealed_witness $cas_http_rs "BoundedPeerConnectTimeout" "cas_http.rs"
+    let cas_iroh_code = (open --raw $cas_iroh_rs | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if ($cas_iroh_code | str contains "DEFAULT_IROH_TIMEOUT: Duration = Duration::from_secs(10)") {
+        error make { msg: "[tcb-ratchet] FAIL: cas_iroh.rs DEFAULT_IROH_TIMEOUT must not regress to Duration::from_secs(10)" }
+    }
+    if not ($cas_iroh_code | str contains "BoundedPeerConnectTimeout") {
+        error make { msg: "[tcb-ratchet] FAIL: cas_iroh.rs must wire sealed BoundedPeerConnectTimeout" }
+    }
+    print "  [PASS] cas_http.rs BoundedPeerConnectTimeout sealed + cas_iroh.rs DEFAULT_IROH_TIMEOUT bounded (not 10s)"
+
+    # 13. Sealed VerifiedChunkedBlobManifest witness unforgeability invariants in distributed_ca_store.rs
+    check_sealed_witness $distributed_ca_rs "VerifiedChunkedBlobManifest" "distributed_ca_store.rs"
+    print "  [PASS] distributed_ca_store.rs VerifiedChunkedBlobManifest has zero forgeable pub fn new, Default, Deserialize, or #[cfg(test)] bypasses"
+
+    # 14. Sealed UnifiedCasBlobPermit witness unforgeability invariants in distributed_ca_store.rs
+    check_sealed_witness $distributed_ca_rs "UnifiedCasBlobPermit" "distributed_ca_store.rs"
+    print "  [PASS] distributed_ca_store.rs UnifiedCasBlobPermit has zero forgeable pub fn new, Default, Deserialize, or #[cfg(test)] bypasses"
+
+    # 15. DEFAULT_DEST_STORE_DIR in distributed_ca_store.rs ratcheted to "/mantle/store" (forbids "/nix/store")
+    if not ($dist_code | str contains 'pub const DEFAULT_DEST_STORE_DIR: &str = "/mantle/store";') {
+        error make { msg: '[tcb-ratchet] FAIL: distributed_ca_store.rs DEFAULT_DEST_STORE_DIR must equal "/mantle/store"' }
+    }
+    if ($dist_code | str contains 'pub const DEFAULT_DEST_STORE_DIR: &str = "/nix/store";') {
+        error make { msg: '[tcb-ratchet] FAIL: distributed_ca_store.rs DEFAULT_DEST_STORE_DIR regressed to "/nix/store"' }
+    }
+    print '  [PASS] distributed_ca_store.rs DEFAULT_DEST_STORE_DIR ratcheted to "/mantle/store"'
+
+    print "[tcb-ratchet] ALL 15 MONOTONIC TCB RATCHETS PASSED."
 }

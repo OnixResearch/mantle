@@ -29,6 +29,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::cas_http::BoundedPeerConnectTimeout;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
 use crunch_rust_cache_core::cas_http::CAS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::CasFailoverDecision;
@@ -70,6 +71,7 @@ use thiserror::Error;
 
 use crate::cas_iroh::IrohCasTransport;
 use crate::cas_iroh::build_iroh_client_for_manifest;
+use crate::cas_iroh::resolve_peer_connect_timeout_from_env;
 use crate::shared::MAX_SHARED_CANDIDATES;
 use crate::shared::MAX_SHARED_METADATA_BYTES;
 use crate::shared::SHARED_CANDIDATE_SCHEMA;
@@ -901,6 +903,7 @@ impl CasHttpServer {
                 self.local_addr
             ))));
         }
+        let _peer_timeout = resolve_peer_connect_timeout_from_env()?;
         let iroh_transport =
             build_iroh_client_for_manifest(&manifest, &local_host)?.map(|client| client as Arc<dyn IrohCasTransport>);
         Ok(self.with_read_through_transport(manifest, local_host, iroh_transport))
@@ -908,6 +911,10 @@ impl CasHttpServer {
 
     /// Enable bounded 1-hop BLAKE3-verified read-through peer fetching with an
     /// explicit optional `IrohCasTransport` backend, sharing this server's `CasMetrics`.
+    ///
+    /// Uses [`BoundedPeerConnectTimeout`] (`1500ms` canonical default, or
+    /// `MANTLE_CAS_PEER_TIMEOUT_MS` strictly within `[100ms, 2500ms]`) so offline
+    /// peers never stall local read-through.
     #[must_use]
     pub fn with_read_through_transport(
         mut self,
@@ -919,7 +926,9 @@ impl CasHttpServer {
             CasTransportMode::IrohOnly => CasTransportMode::IrohOnly,
             CasTransportMode::DualStack => self.transport_mode,
         };
-        let mut client = CasHttpClient::default()
+        let peer_timeout =
+            resolve_peer_connect_timeout_from_env().unwrap_or_else(|_| BoundedPeerConnectTimeout::canonical_default());
+        let mut client = CasHttpClient::with_bounded_peer_timeout(peer_timeout)
             .with_metrics(Arc::clone(&self.metrics))
             .with_transport_mode(peer_mode)
             .with_no_forward(true);
@@ -1156,6 +1165,12 @@ impl CasHttpClient {
             no_forward: false,
             ucan_token: None,
         }
+    }
+
+    /// Create a new CAS HTTP client pinned to a compile-time sealed [`BoundedPeerConnectTimeout`].
+    #[must_use]
+    pub fn with_bounded_peer_timeout(timeout: BoundedPeerConnectTimeout) -> Self {
+        Self::new(timeout.as_duration())
     }
 
     /// Attach an Ed25519 UCAN token sent as `Authorization: Ucan <token>` on `PUT` requests.

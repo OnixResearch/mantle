@@ -14,6 +14,7 @@ use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 use core::net::SocketAddrV4;
 use core::str::FromStr;
+use core::time::Duration;
 
 use data_encoding::BASE64;
 use data_encoding::HEXLOWER;
@@ -100,7 +101,80 @@ pub const MAX_HTTP_REQUEST_LINE_BYTES: usize = 1_024;
 /// Number of leading hex characters used for directory sharding (`<aa>/<64-hex>`).
 pub const CAS_OBJECT_SHARD_LEN: usize = 2;
 
+/// Minimum permitted peer CAS connect / read-through timeout in milliseconds.
+pub const MIN_PEER_CONNECT_TIMEOUT_MS: u64 = 100;
+
+/// Maximum permitted peer CAS connect / read-through timeout in milliseconds.
+pub const MAX_PEER_CONNECT_TIMEOUT_MS: u64 = 2_500;
+
+/// Canonical default peer CAS connect / read-through timeout in milliseconds (`1500ms`).
+pub const DEFAULT_PEER_CONNECT_TIMEOUT_MS: u64 = 1_500;
+
 const DEFAULT_HTTP_PORT: u16 = 80;
+
+/// Compile-time sealed witness guaranteeing a peer CAS connect / read-through timeout
+/// is strictly bounded to `[100ms, 2500ms]`.
+///
+/// External callers cannot forge an unbounded timeout via struct literal construction,
+/// `Default`, or `serde::Deserialize`:
+///
+/// ```compile_fail
+/// use crunch_rust_cache_core::cas_http::BoundedPeerConnectTimeout;
+/// let _forged = BoundedPeerConnectTimeout { millis: 60_000 };
+/// ```
+///
+/// ```compile_fail
+/// use crunch_rust_cache_core::cas_http::BoundedPeerConnectTimeout;
+/// let _forged = BoundedPeerConnectTimeout::default();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct BoundedPeerConnectTimeout {
+    millis: u64,
+}
+
+impl BoundedPeerConnectTimeout {
+    /// Parse and admit a peer connect timeout in milliseconds, enforcing
+    /// `100 <= millis <= 2500` fail-closed.
+    pub fn parse_millis(millis: u64) -> Result<Self, CasHttpError> {
+        if !(MIN_PEER_CONNECT_TIMEOUT_MS..=MAX_PEER_CONNECT_TIMEOUT_MS).contains(&millis) {
+            return Err(CasHttpError::TransportPolicyRejected(format!(
+                "peer-connect-timeout-out-of-bounds:{millis}:allowed={MIN_PEER_CONNECT_TIMEOUT_MS}..={MAX_PEER_CONNECT_TIMEOUT_MS}"
+            )));
+        }
+        assert!(millis >= MIN_PEER_CONNECT_TIMEOUT_MS);
+        assert!(millis <= MAX_PEER_CONNECT_TIMEOUT_MS);
+        Ok(Self { millis })
+    }
+
+    /// Parse and admit a decimal millisecond string (e.g. from `MANTLE_CAS_PEER_TIMEOUT_MS`).
+    pub fn parse_str(raw: &str) -> Result<Self, CasHttpError> {
+        let trimmed = raw.trim();
+        let millis = trimmed.parse::<u64>().map_err(|_| {
+            CasHttpError::TransportPolicyRejected(format!("peer-connect-timeout-invalid-u64:{trimmed}"))
+        })?;
+        Self::parse_millis(millis)
+    }
+
+    /// Return the canonical bounded default peer connect timeout (`1500ms`).
+    #[must_use]
+    pub const fn canonical_default() -> Self {
+        Self {
+            millis: DEFAULT_PEER_CONNECT_TIMEOUT_MS,
+        }
+    }
+
+    /// Return the validated timeout in milliseconds.
+    #[must_use]
+    pub const fn as_millis(&self) -> u64 {
+        self.millis
+    }
+
+    /// Return the validated timeout as a [`Duration`].
+    #[must_use]
+    pub const fn as_duration(&self) -> Duration {
+        Duration::from_millis(self.millis)
+    }
+}
 
 /// Validated 64-character lowercase hexadecimal BLAKE3 object identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2168,5 +2242,38 @@ mantle_cas_peer_hit_rate_permille 750\n";
             Err(CasHttpError::MalformedRequest(_))
         ));
         assert_eq!(CasHttpError::PreconditionFailed("exists".to_string()).status_code(), 412);
+    }
+
+    #[test]
+    fn bounded_peer_connect_timeout_enforces_strict_bounds() {
+        let default_timeout = BoundedPeerConnectTimeout::canonical_default();
+        assert_eq!(default_timeout.as_millis(), 1_500);
+        assert_eq!(default_timeout.as_duration(), Duration::from_millis(1_500));
+
+        let min_ok = BoundedPeerConnectTimeout::parse_millis(100).expect("100ms must be admitted");
+        assert_eq!(min_ok.as_millis(), 100);
+        assert_eq!(min_ok.as_duration(), Duration::from_millis(100));
+
+        let max_ok = BoundedPeerConnectTimeout::parse_millis(2_500).expect("2500ms must be admitted");
+        assert_eq!(max_ok.as_millis(), 2_500);
+        assert_eq!(max_ok.as_duration(), Duration::from_millis(2_500));
+
+        assert_eq!(BoundedPeerConnectTimeout::parse_str(" 1250 ").expect("trimmed valid str").as_millis(), 1_250);
+
+        for invalid in [0_u64, 1, 99, 2_501, 10_000, u64::MAX] {
+            let err = BoundedPeerConnectTimeout::parse_millis(invalid).expect_err("out-of-bounds must reject");
+            assert!(
+                matches!(err, CasHttpError::TransportPolicyRejected(_)),
+                "expected TransportPolicyRejected for {invalid}, got {err:?}"
+            );
+        }
+
+        for bad_str in ["", "abc", "-100", "99", "2501", "10000"] {
+            let err = BoundedPeerConnectTimeout::parse_str(bad_str).expect_err("invalid string must reject");
+            assert!(
+                matches!(err, CasHttpError::TransportPolicyRejected(_)),
+                "expected TransportPolicyRejected for '{bad_str}', got {err:?}"
+            );
+        }
     }
 }

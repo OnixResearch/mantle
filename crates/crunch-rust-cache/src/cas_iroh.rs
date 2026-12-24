@@ -59,6 +59,7 @@ use crunch_rust_cache_core::bao_stream::format_bao_request_line;
 use crunch_rust_cache_core::bao_stream::parse_bao_request_line;
 use crunch_rust_cache_core::bao_stream::parse_object_id_hash;
 use crunch_rust_cache_core::build_singularity::MAX_INLINE_QUIC_PAYLOAD_BYTES;
+use crunch_rust_cache_core::cas_http::BoundedPeerConnectTimeout;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
 use crunch_rust_cache_core::cas_http::CAS_METRICS_PATH;
 use crunch_rust_cache_core::cas_http::CasHttpError;
@@ -137,9 +138,32 @@ use crate::cas_server::ErrorBody;
 use crate::cas_server::StoredBody;
 use crate::cas_server::map_error_status;
 
-const DEFAULT_IROH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Environment variable overriding the bounded peer CAS connect/read-through timeout
+/// in milliseconds (strictly validated within `[100, 2500]`).
+pub const MANTLE_CAS_PEER_TIMEOUT_MS_ENV: &str = "MANTLE_CAS_PEER_TIMEOUT_MS";
+
+/// Per-peer cooldown window after a connect/timeout failure so subsequent lookups
+/// skip offline peers immediately in 0ms.
+pub const PEER_UNREACHABLE_COOLDOWN: Duration = Duration::from_secs(30);
+
+const DEFAULT_IROH_TIMEOUT: BoundedPeerConnectTimeout = BoundedPeerConnectTimeout::canonical_default();
 const IROH_SNI_HOST: &str = "mantle-iroh.local";
 const MAX_ALPN_BYTES: usize = 255;
+
+/// Resolve the bounded peer connect / read-through timeout from `MANTLE_CAS_PEER_TIMEOUT_MS`
+/// or fall back to [`BoundedPeerConnectTimeout::canonical_default`] (`1500ms`).
+///
+/// Fails closed if `MANTLE_CAS_PEER_TIMEOUT_MS` is non-UTF-8, non-numeric, `< 100ms`, or `>
+/// 2500ms`.
+pub fn resolve_peer_connect_timeout_from_env() -> Result<BoundedPeerConnectTimeout, CasServerError> {
+    match std::env::var(MANTLE_CAS_PEER_TIMEOUT_MS_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => BoundedPeerConnectTimeout::parse_str(&raw).map_err(CasServerError::from),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(DEFAULT_IROH_TIMEOUT),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CasServerError::Protocol(CasHttpError::TransportPolicyRejected(
+            "peer-connect-timeout-non-utf8-env".to_string(),
+        ))),
+    }
+}
 
 /// Maximum number of concurrent bidirectional streams serviced on a single
 /// Ed25519-authenticated [`QuicAlpnConnection`].
@@ -617,6 +641,7 @@ fn build_pool_key(endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES], peer_addr: SocketA
 pub struct CasIrohClient {
     timeout: Duration,
     peers: RwLock<BTreeMap<[u8; IROH_ENDPOINT_ID_BYTES], SocketAddrV4>>,
+    unreachable_cooldowns: RwLock<BTreeMap<[u8; IROH_ENDPOINT_ID_BYTES], Instant>>,
     pool: Mutex<QuicConnectionPool>,
     endpoint: Endpoint,
     handshakes_total: AtomicU64,
@@ -627,10 +652,12 @@ pub struct CasIrohClient {
 impl fmt::Debug for CasIrohClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let peer_count = self.peers.read().map(|map| map.len()).unwrap_or(0);
+        let cooldown_count = self.unreachable_cooldowns.read().map(|map| map.len()).unwrap_or(0);
         let pooled_count = self.pool.lock().map(|pool| pool.len()).unwrap_or(0);
         f.debug_struct("CasIrohClient")
             .field("timeout", &self.timeout)
             .field("peer_count", &peer_count)
+            .field("cooldown_count", &cooldown_count)
             .field("pooled_count", &pooled_count)
             .field("handshakes_total", &self.handshake_count())
             .field("pool_hits_total", &self.pool_hit_count())
@@ -671,6 +698,7 @@ impl CasIrohClient {
         Ok(Self {
             timeout,
             peers: RwLock::new(BTreeMap::new()),
+            unreachable_cooldowns: RwLock::new(BTreeMap::new()),
             pool: Mutex::new(QuicConnectionPool::new(MAX_POOLED_QUIC_CONNECTIONS)),
             endpoint,
             handshakes_total: AtomicU64::new(0),
@@ -679,9 +707,73 @@ impl CasIrohClient {
         })
     }
 
-    /// Create a new QUIC CAS client with the default 10-second timeout.
+    /// Create a new QUIC CAS client using a compile-time sealed [`BoundedPeerConnectTimeout`].
+    pub fn with_bounded_timeout(timeout: BoundedPeerConnectTimeout) -> Result<Self, CasServerError> {
+        Self::new(timeout.as_duration())
+    }
+
+    /// Create a new QUIC CAS client with the bounded default timeout (`1500ms`, or
+    /// `MANTLE_CAS_PEER_TIMEOUT_MS` strictly validated in `[100, 2500]`).
     pub fn with_default_timeout() -> Result<Self, CasServerError> {
-        Self::new(DEFAULT_IROH_TIMEOUT)
+        let bounded = resolve_peer_connect_timeout_from_env()?;
+        Self::with_bounded_timeout(bounded)
+    }
+
+    /// Return the configured peer connect / RPC timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Return `true` iff `endpoint_id` is currently within its 30-second unreachable cooldown
+    /// window.
+    #[must_use]
+    pub fn peer_in_cooldown(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> bool {
+        self.is_peer_in_cooldown(endpoint_id)
+    }
+
+    fn is_peer_in_cooldown(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> bool {
+        let Ok(guard) = self.unreachable_cooldowns.read() else {
+            return false;
+        };
+        let Some(&tripped_at) = guard.get(endpoint_id) else {
+            return false;
+        };
+        Instant::now().saturating_duration_since(tripped_at) < PEER_UNREACHABLE_COOLDOWN
+    }
+
+    fn record_peer_unreachable(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) {
+        if let Ok(mut guard) = self.unreachable_cooldowns.write() {
+            let _ = guard.insert(*endpoint_id, Instant::now());
+        }
+    }
+
+    fn clear_peer_cooldown(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) {
+        let has_entry = self.unreachable_cooldowns.read().map(|guard| guard.contains_key(endpoint_id)).unwrap_or(false);
+        if has_entry && let Ok(mut guard) = self.unreachable_cooldowns.write() {
+            let _ = guard.remove(endpoint_id);
+        }
+    }
+
+    fn is_connect_or_timeout_error(err: &CasServerError) -> bool {
+        match err {
+            CasServerError::Io { context, source } => {
+                matches!(
+                    source.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::AddrNotAvailable
+                ) || context.starts_with("iroh-quic-timeout:")
+                    || context.starts_with("iroh-quic-handshake:")
+                    || context.starts_with("iroh-quic-connect-init:")
+            }
+            CasServerError::Protocol(_) | CasServerError::RemoteStatus { .. } => false,
+        }
     }
 
     /// Return the total number of TLS 1.3 / Ed25519 QUIC handshakes dialed by this client.
@@ -704,12 +796,16 @@ impl CasIrohClient {
         addr: SocketAddr,
     ) -> Result<(), CasServerError> {
         let validated = validate_iroh_cas_bind_addr(addr)?;
-        {
+        let addr_changed = {
             let mut guard = self.peers.write().map_err(|_| CasServerError::Io {
                 context: "iroh-peer-map-lock-poisoned".to_string(),
                 source: std::io::Error::other("peer map lock poisoned"),
             })?;
-            guard.insert(endpoint_id, validated);
+            let prev = guard.insert(endpoint_id, validated);
+            prev != Some(validated)
+        };
+        if addr_changed {
+            self.clear_peer_cooldown(&endpoint_id);
         }
         if let Ok(mut pool) = self.pool.lock() {
             pool.evict_endpoint_mismatch(&endpoint_id, validated);
@@ -911,11 +1007,20 @@ impl CasIrohClient {
     {
         let expected_root = parse_object_id_hash(object_id).map_err(map_bao_error)?;
         let peer_addr = self.resolve_peer(endpoint_id)?;
+        if self.is_peer_in_cooldown(endpoint_id) {
+            return Err(CasServerError::Io {
+                context: format!("iroh-peer-circuit-open:{peer_addr}"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "iroh peer in 30s unreachable cooldown",
+                ),
+            });
+        }
         let pool_key = build_pool_key(endpoint_id, peer_addr, ALPN_TAG_IROH_CAS_V1);
         let timeout = self.timeout;
         let request_line = format_bao_request_line(object_id, chunk_range);
 
-        self.runtime.block_on(async {
+        let outcome = self.runtime.block_on(async {
             tokio::time::timeout(timeout, async {
                 let (mut conn, mut conn_id, mut state) =
                     self.acquire_pooled_connection(endpoint_id, peer_addr, IROH_CAS_ALPN, pool_key).await?;
@@ -977,7 +1082,13 @@ impl CasIrohClient {
                 context: format!("iroh-quic-timeout:{peer_addr}"),
                 source: std::io::Error::new(std::io::ErrorKind::TimedOut, "iroh quic request timed out"),
             })?
-        })
+        });
+        match &outcome {
+            Ok(_) => self.clear_peer_cooldown(endpoint_id),
+            Err(err) if Self::is_connect_or_timeout_error(err) => self.record_peer_unreachable(endpoint_id),
+            Err(_) => {}
+        }
+        outcome
     }
 
     fn resolve_peer(&self, endpoint_id: &[u8; IROH_ENDPOINT_ID_BYTES]) -> Result<SocketAddrV4, CasServerError> {
@@ -1063,11 +1174,20 @@ impl CasIrohClient {
             ))));
         }
         let peer_addr = self.resolve_peer(endpoint_id)?;
+        if self.is_peer_in_cooldown(endpoint_id) {
+            return Err(CasServerError::Io {
+                context: format!("iroh-peer-circuit-open:{peer_addr}"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "iroh peer in 30s unreachable cooldown",
+                ),
+            });
+        }
         let pool_key = build_pool_key(endpoint_id, peer_addr, ALPN_TAG_IROH_CAS_V1);
         let timeout = self.timeout;
         let request_line = format!("{method} {path} HTTP/1.1\r\n");
 
-        self.runtime.block_on(async {
+        let outcome = self.runtime.block_on(async {
             tokio::time::timeout(timeout, async {
                 let (mut conn, mut conn_id, mut state) =
                     self.acquire_pooled_connection(endpoint_id, peer_addr, alpn, pool_key).await?;
@@ -1116,7 +1236,13 @@ impl CasIrohClient {
                 context: format!("iroh-quic-timeout:{peer_addr}"),
                 source: std::io::Error::new(std::io::ErrorKind::TimedOut, "iroh quic request timed out"),
             })?
-        })
+        });
+        match &outcome {
+            Ok(_) => self.clear_peer_cooldown(endpoint_id),
+            Err(err) if Self::is_connect_or_timeout_error(err) => self.record_peer_unreachable(endpoint_id),
+            Err(_) => {}
+        }
+        outcome
     }
 }
 
@@ -2057,11 +2183,7 @@ fn handle_exec_rustc_action(
 
     let tmp_dep = stage_root.join(format!("{}.d", validated.crate_name));
     cmd.arg("--out-dir").arg(&stage_root);
-    cmd.arg(format!(
-        "--emit=dep-info={},link={}",
-        tmp_dep.display(),
-        tmp_out.display()
-    ));
+    cmd.arg(format!("--emit=dep-info={},link={}", tmp_dep.display(), tmp_out.display()));
     cmd.arg(&req.entry_rel_path);
 
     #[cfg(target_os = "linux")]
@@ -2942,7 +3064,7 @@ impl QuicAlpnServer {
     pub async fn accept_connection(&self) -> Option<Result<QuicAlpnConnection, CasServerError>> {
         let incoming = self.endpoint.accept().await?;
         let remote_addr = incoming.remote_address();
-        let accepted = tokio::time::timeout(DEFAULT_IROH_TIMEOUT, async move {
+        let accepted = tokio::time::timeout(DEFAULT_IROH_TIMEOUT.as_duration(), async move {
             let connection = incoming.await.map_err(|err| CasServerError::Io {
                 context: format!("quic-alpn-server-handshake:{remote_addr}"),
                 source: std::io::Error::new(std::io::ErrorKind::ConnectionAborted, err.to_string()),
@@ -2975,7 +3097,7 @@ impl QuicAlpnServer {
     pub async fn accept_bi(&self) -> Option<Result<(QuicBiStream, SocketAddr), CasServerError>> {
         let incoming = self.endpoint.accept().await?;
         let remote_addr = incoming.remote_address();
-        let accepted = tokio::time::timeout(DEFAULT_IROH_TIMEOUT, async move {
+        let accepted = tokio::time::timeout(DEFAULT_IROH_TIMEOUT.as_duration(), async move {
             let connection = incoming.await.map_err(|err| CasServerError::Io {
                 context: format!("quic-alpn-server-handshake:{remote_addr}"),
                 source: std::io::Error::new(std::io::ErrorKind::ConnectionAborted, err.to_string()),
@@ -3956,5 +4078,57 @@ mod tests {
             assert_eq!(accepted_connections, 1);
             assert_eq!(streams_served, CONCURRENT_STREAMS as u64);
         });
+    }
+
+    #[test]
+    fn unreachable_peer_trips_cooldown_and_skips_in_under_10ms() {
+        let bounded = BoundedPeerConnectTimeout::parse_millis(150).expect("valid bounded timeout");
+        let client = CasIrohClient::with_bounded_timeout(bounded).expect("create bounded iroh client");
+        assert_eq!(client.timeout(), Duration::from_millis(150));
+
+        // Bind a UDP socket on loopback that never runs QUIC so packets are silently dropped
+        // (blackhole) until the bounded timeout expires, then drop it only after the test finishes.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole local addr");
+
+        let peer_key = SigningKey::from_bytes(&[0x77_u8; 32]);
+        let peer_id = peer_key.verifying_key().to_bytes();
+        client.register_peer(peer_id, blackhole_addr).expect("register blackhole peer");
+        assert!(!client.peer_in_cooldown(&peer_id));
+
+        let object_id = CasObjectId::from_bytes(b"cooldown-circuit-breaker-probe");
+
+        // First call times out at ~150ms and trips the 30-second cooldown circuit breaker.
+        let first_err = client
+            .get_object(&peer_id, IROH_CAS_ALPN, &object_id)
+            .expect_err("blackhole peer must fail with timeout/connect error");
+        assert!(
+            CasIrohClient::is_connect_or_timeout_error(&first_err),
+            "expected timeout/connect error, got {first_err:?}"
+        );
+        assert!(client.peer_in_cooldown(&peer_id), "offline peer must enter 30s cooldown");
+
+        // Second call must short-circuit in <10ms without waiting on QUIC handshake.
+        let start = Instant::now();
+        let second_err =
+            client.get_object(&peer_id, IROH_CAS_ALPN, &object_id).expect_err("tripped peer must short-circuit");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "tripped offline peer must be skipped in <10ms, took {elapsed:?}"
+        );
+        assert!(
+            second_err.to_string().contains("iroh-peer-circuit-open"),
+            "expected circuit-open error, got {second_err}"
+        );
+        drop(blackhole);
+    }
+
+    #[test]
+    fn default_iroh_client_uses_bounded_1500ms_timeout() {
+        let default_bounded = BoundedPeerConnectTimeout::canonical_default();
+        assert_eq!(default_bounded.as_duration(), Duration::from_millis(1_500));
+        let client = CasIrohClient::with_bounded_timeout(default_bounded).expect("create client");
+        assert_eq!(client.timeout(), Duration::from_millis(1_500));
     }
 }

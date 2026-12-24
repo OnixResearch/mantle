@@ -26,17 +26,33 @@ use crunch_store::distributed_ca_store::CasHealthReport;
 use crunch_store::distributed_ca_store::DEFAULT_CAS_HTTP_TIMEOUT_SECS;
 use crunch_store::distributed_ca_store::DEFAULT_CAS_HTTP_URL;
 use crunch_store::distributed_ca_store::DEFAULT_DEST_STORE_DIR;
+use crunch_store::distributed_ca_store::DEFAULT_LARGE_BLOB_CHUNK_BYTES;
 use crunch_store::distributed_ca_store::DistributedCaStoreError;
 use crunch_store::distributed_ca_store::FetchReceipt;
+use crunch_store::distributed_ca_store::LargeBlobGetReceipt;
+use crunch_store::distributed_ca_store::LargeBlobPutReceipt;
+use crunch_store::distributed_ca_store::LargeBlobVerifyReceipt;
 use crunch_store::distributed_ca_store::PublishReceipt;
+use crunch_store::distributed_ca_store::SyncDirReceipt;
+use crunch_store::distributed_ca_store::UNIFIED_CAS_DIR_DEFAULT;
 use crunch_store::distributed_ca_store::UNIFIED_STATE_DIR_DEFAULT;
+use crunch_store::distributed_ca_store::UnifiedCasBlobPermit;
 use crunch_store::distributed_ca_store::UnifiedStatePlan;
+use crunch_store::distributed_ca_store::UnifyCasBlobsReport;
 use crunch_store::distributed_ca_store::check_cas_http_health;
 use crunch_store::distributed_ca_store::fetch_store_path_with_fallback;
+use crunch_store::distributed_ca_store::get_large_blob_from_cas;
 use crunch_store::distributed_ca_store::inspect_local_state_facts;
 use crunch_store::distributed_ca_store::publish_store_path_to_cas;
+use crunch_store::distributed_ca_store::put_large_blob_to_cas;
+use crunch_store::distributed_ca_store::sync_dir_to_cas;
+use crunch_store::distributed_ca_store::unify_local_blobs_into_cas;
 use crunch_store::distributed_ca_store::unify_state_plan;
+use crunch_store::distributed_ca_store::verify_large_blob_manifest;
 use serde::Serialize;
+
+use crate::ca_root_cmd::CaRootSetRequest;
+use crate::ca_root_cmd::run_ca_root_set;
 
 const DEFAULT_FLEET_PEERS_PATH: &str = "/etc/kiln/mantle-cas-peers.json";
 const STATUS_REPORT_SCHEMA: &str = "mantle.ca-store-status.v1";
@@ -108,6 +124,87 @@ enum CaStoreAction {
         /// Local physical store directory to inspect
         #[arg(long, default_value = DEFAULT_DEST_STORE_DIR)]
         dest_store: PathBuf,
+    },
+    /// Stream a large file into fixed-size BLAKE3 chunks and publish a sealed manifest to Aspen CAS
+    PutLarge {
+        /// Local file path to chunk and publish (e.g. a multi-GB GGUF model)
+        file: PathBuf,
+
+        /// Aspen CAS HTTP base URL (e.g. http://127.0.0.1:7780)
+        #[arg(long, default_value = DEFAULT_CAS_HTTP_URL, env = "MANTLE_CAS_URL")]
+        cas_url: String,
+
+        /// Chunk size in bytes (default: 4 MiB)
+        #[arg(long, default_value_t = DEFAULT_LARGE_BLOB_CHUNK_BYTES)]
+        chunk_bytes: usize,
+
+        /// Direct local sharded CAS directory (avoids HTTP body overhead for huge files)
+        #[arg(long)]
+        hardlink_cas_dir: Option<PathBuf>,
+
+        /// Optional replicated CA root name to advance to the published manifest digest
+        #[arg(long)]
+        cas_root_name: Option<String>,
+
+        /// Optional manifest asset basename override (defaults to file basename)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Stream-reassemble and BLAKE3-verify a chunked large blob from Aspen CAS to disk
+    GetLarge {
+        /// 64-hex BLAKE3 digest of the VerifiedChunkedBlobManifest object
+        manifest_digest: String,
+
+        /// Destination file path for atomic verified write
+        dest: PathBuf,
+
+        /// Aspen CAS HTTP base URL (e.g. http://127.0.0.1:7780)
+        #[arg(long, default_value = DEFAULT_CAS_HTTP_URL, env = "MANTLE_CAS_URL")]
+        cas_url: String,
+
+        /// Optional direct local sharded CAS directory to read from instead of HTTP
+        #[arg(long)]
+        local_cas_dir: Option<PathBuf>,
+    },
+    /// Stream-verify a chunked large-blob manifest and every referenced chunk fail-closed
+    VerifyLarge {
+        /// 64-hex BLAKE3 digest of the VerifiedChunkedBlobManifest object
+        manifest_digest: String,
+
+        /// Aspen CAS HTTP base URL (e.g. http://127.0.0.1:7780)
+        #[arg(long, default_value = DEFAULT_CAS_HTTP_URL, env = "MANTLE_CAS_URL")]
+        cas_url: String,
+
+        /// Optional direct local sharded CAS directory to verify against instead of HTTP
+        #[arg(long)]
+        local_cas_dir: Option<PathBuf>,
+    },
+    /// Hardlink-unify local blobs under `<state-dir>/blobs` into `<cas-dir>/objects/<aa>/<64-hex>`
+    UnifyBlobs {
+        /// Canonical unified host state directory
+        #[arg(long, default_value = UNIFIED_STATE_DIR_DEFAULT)]
+        state_dir: PathBuf,
+
+        /// Canonical unified Aspen CAS directory
+        #[arg(long, default_value = UNIFIED_CAS_DIR_DEFAULT)]
+        cas_dir: PathBuf,
+    },
+    /// Deterministically index a local directory into Aspen CAS via idempotent UCAN PUT
+    SyncDir {
+        /// Local directory to index into Aspen CAS
+        dir: PathBuf,
+
+        /// Aspen CAS HTTP base URL (e.g. http://127.0.0.1:7780)
+        #[arg(long, default_value = DEFAULT_CAS_HTTP_URL, env = "MANTLE_CAS_URL")]
+        cas_url: String,
+
+        /// Optional logical manifest key recorded in the deterministic directory manifest
+        #[arg(long)]
+        manifest_key: Option<String>,
+
+        /// Optional replicated CA root name to advance to the synced directory manifest digest
+        #[arg(long)]
+        cas_root_name: Option<String>,
     },
 }
 
@@ -274,6 +371,57 @@ fn execute_cli(cli: CaStoreCli) -> Result<(), String> {
             let status = run_status(&state_dir, &cas_url, peers_file.as_deref(), &dest_store, timeout);
             emit_status_output(&status, cli.json)
         }
+        CaStoreAction::PutLarge {
+            file,
+            cas_url,
+            chunk_bytes,
+            hardlink_cas_dir,
+            cas_root_name,
+            name,
+        } => {
+            let receipt = run_put_large(
+                &file,
+                name.as_deref(),
+                chunk_bytes,
+                &cas_url,
+                hardlink_cas_dir.as_deref(),
+                cas_root_name.as_deref(),
+                timeout,
+            )?;
+            emit_put_large_output(&receipt, cli.json)
+        }
+        CaStoreAction::GetLarge {
+            manifest_digest,
+            dest,
+            cas_url,
+            local_cas_dir,
+        } => {
+            let receipt = run_get_large(&manifest_digest, &dest, &cas_url, local_cas_dir.as_deref(), timeout)
+                .map_err(|err| err.to_string())?;
+            emit_get_large_output(&receipt, cli.json)
+        }
+        CaStoreAction::VerifyLarge {
+            manifest_digest,
+            cas_url,
+            local_cas_dir,
+        } => {
+            let receipt = run_verify_large(&manifest_digest, &cas_url, local_cas_dir.as_deref(), timeout)
+                .map_err(|err| err.to_string())?;
+            emit_verify_large_output(&receipt, cli.json)
+        }
+        CaStoreAction::UnifyBlobs { state_dir, cas_dir } => {
+            let report = run_unify_blobs(&state_dir, &cas_dir).map_err(|err| err.to_string())?;
+            emit_unify_blobs_output(&report, cli.json)
+        }
+        CaStoreAction::SyncDir {
+            dir,
+            cas_url,
+            manifest_key,
+            cas_root_name,
+        } => {
+            let receipt = run_sync_dir(&dir, &cas_url, manifest_key.as_deref(), cas_root_name.as_deref(), timeout)?;
+            emit_sync_dir_output(&receipt, cli.json)
+        }
     }
 }
 
@@ -344,6 +492,89 @@ pub fn run_status(
     }
 }
 
+/// Stream a large file into fixed-size BLAKE3 chunks and publish its sealed manifest,
+/// optionally advancing a replicated CA root (`--cas-root-name`).
+pub fn run_put_large(
+    file: &Path,
+    name_override: Option<&str>,
+    chunk_bytes: usize,
+    cas_url: &str,
+    hardlink_cas_dir: Option<&Path>,
+    cas_root_name: Option<&str>,
+    timeout: Duration,
+) -> Result<LargeBlobPutReceipt, String> {
+    let mut receipt = put_large_blob_to_cas(file, name_override, chunk_bytes, cas_url, hardlink_cas_dir, timeout)
+        .map_err(|err| err.to_string())?;
+    if let Some(root_name) = cas_root_name {
+        let root_resp = run_ca_root_set(&CaRootSetRequest {
+            name: root_name.to_string(),
+            root_blake3: receipt.manifest_blake3.clone(),
+            host: current_local_host(),
+            kiln_fence: 0,
+            cas_url: cas_url.to_string(),
+            timestamp_ms: None,
+        })
+        .map_err(|err| err.to_string())?;
+        receipt.cas_root_name = Some(root_resp.pointer.name);
+        receipt.cas_root_generation = Some(root_resp.pointer.generation);
+    }
+    Ok(receipt)
+}
+
+/// Stream-reassemble and BLAKE3-verify a chunked large blob from Aspen CAS to `dest`.
+pub fn run_get_large(
+    manifest_digest: &str,
+    dest: &Path,
+    cas_url: &str,
+    local_cas_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<LargeBlobGetReceipt, DistributedCaStoreError> {
+    get_large_blob_from_cas(manifest_digest, dest, cas_url, local_cas_dir, timeout)
+}
+
+/// Stream-verify a chunked large-blob manifest and every referenced chunk fail-closed.
+pub fn run_verify_large(
+    manifest_digest: &str,
+    cas_url: &str,
+    local_cas_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<LargeBlobVerifyReceipt, DistributedCaStoreError> {
+    verify_large_blob_manifest(manifest_digest, cas_url, local_cas_dir, timeout)
+}
+
+/// Admit a sealed [`UnifiedCasBlobPermit`] and hardlink-unify `<state-dir>/blobs` into
+/// `<cas-dir>/objects/<aa>/<64-hex>`.
+pub fn run_unify_blobs(state_dir: &Path, cas_dir: &Path) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
+    let permit = UnifiedCasBlobPermit::admit(state_dir, cas_dir)?;
+    unify_local_blobs_into_cas(&permit)
+}
+
+/// Deterministically index a local directory into Aspen CAS via idempotent UCAN `PUT`,
+/// optionally advancing a replicated CA root (`--cas-root-name`).
+pub fn run_sync_dir(
+    dir: &Path,
+    cas_url: &str,
+    manifest_key: Option<&str>,
+    cas_root_name: Option<&str>,
+    timeout: Duration,
+) -> Result<SyncDirReceipt, String> {
+    let mut receipt = sync_dir_to_cas(dir, cas_url, manifest_key, timeout).map_err(|err| err.to_string())?;
+    if let Some(root_name) = cas_root_name {
+        let root_resp = run_ca_root_set(&CaRootSetRequest {
+            name: root_name.to_string(),
+            root_blake3: receipt.manifest_blake3.clone(),
+            host: current_local_host(),
+            kiln_fence: 0,
+            cas_url: cas_url.to_string(),
+            timestamp_ms: None,
+        })
+        .map_err(|err| err.to_string())?;
+        receipt.cas_root_name = Some(root_resp.pointer.name);
+        receipt.cas_root_generation = Some(root_resp.pointer.generation);
+    }
+    Ok(receipt)
+}
+
 fn emit_publish_output(receipt: &PublishReceipt, is_json: bool) -> Result<(), String> {
     if is_json {
         let rendered = serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize publish JSON: {err}"))?;
@@ -395,6 +626,101 @@ fn emit_status_output(status: &CaStoreStatusOutput, is_json: bool) -> Result<(),
             status.health.cas_url,
             status.plan.cas_peer_count,
             status.plan.configured_state_dir
+        );
+    }
+    Ok(())
+}
+
+fn emit_put_large_output(receipt: &LargeBlobPutReceipt, is_json: bool) -> Result<(), String> {
+    if is_json {
+        let rendered =
+            serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize put-large JSON: {err}"))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "put-large {} (manifest_blake3={}, file_blake3={}, chunks={}, bytes={}, transport={})",
+            receipt.name,
+            receipt.manifest_blake3,
+            receipt.file_blake3,
+            receipt.chunk_count,
+            receipt.total_bytes,
+            receipt.transport
+        );
+    }
+    Ok(())
+}
+
+fn emit_get_large_output(receipt: &LargeBlobGetReceipt, is_json: bool) -> Result<(), String> {
+    if is_json {
+        let rendered =
+            serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize get-large JSON: {err}"))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "get-large {} -> {} (file_blake3={}, chunks={}, bytes={}, source={})",
+            receipt.manifest_blake3,
+            receipt.dest_path,
+            receipt.file_blake3,
+            receipt.chunk_count,
+            receipt.total_bytes,
+            receipt.source
+        );
+    }
+    Ok(())
+}
+
+fn emit_verify_large_output(receipt: &LargeBlobVerifyReceipt, is_json: bool) -> Result<(), String> {
+    if is_json {
+        let rendered =
+            serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize verify-large JSON: {err}"))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "verify-large {} ok={} (file_blake3={}, chunks={}, bytes={}, source={})",
+            receipt.manifest_blake3,
+            receipt.verified,
+            receipt.file_blake3,
+            receipt.chunk_count,
+            receipt.total_bytes,
+            receipt.source
+        );
+    }
+    Ok(())
+}
+
+fn emit_unify_blobs_output(report: &UnifyCasBlobsReport, is_json: bool) -> Result<(), String> {
+    if is_json {
+        let rendered =
+            serde_json::to_string_pretty(report).map_err(|err| format!("serialize unify-blobs JSON: {err}"))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "unify-blobs scanned={} hardlinked={} already_in_cas={} copied={} bytes={} zero_double_storage={}",
+            report.blobs_scanned,
+            report.blobs_hardlinked,
+            report.blobs_already_in_cas,
+            report.blobs_copied_fallback,
+            report.bytes_unified,
+            report.zero_double_storage
+        );
+    }
+    Ok(())
+}
+
+fn emit_sync_dir_output(receipt: &SyncDirReceipt, is_json: bool) -> Result<(), String> {
+    if is_json {
+        let rendered =
+            serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize sync-dir JSON: {err}"))?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "sync-dir {} (manifest_blake3={}, files={}, uploaded={}, reused={}, bytes={})",
+            receipt.dir,
+            receipt.manifest_blake3,
+            receipt.files_indexed,
+            receipt.objects_uploaded,
+            receipt.dedup_reused_objects,
+            receipt.total_bytes
         );
     }
     Ok(())
@@ -512,5 +838,107 @@ mod tests {
 
         let unmatched = extract_ca_store_args(&[OsString::from("mantle"), OsString::from("status")]);
         assert!(!unmatched.0);
+    }
+
+    #[test]
+    fn loopback_cas_http_server_large_blob_unify_blobs_and_sync_dir() {
+        let _ucan_env_guard = crate::ucan_cmd::ucan_env_test_read_guard();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cas_root = temp.path().join("cas-data");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(state_dir.join("blobs")).expect("create state blobs");
+
+        let server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), cas_root.clone())
+            .expect("bind real CasHttpServer")
+            .spawn()
+            .expect("spawn real CasHttpServer");
+        let cas_url = format!("http://{}", server.local_addr());
+        let timeout = Duration::from_secs(5);
+
+        // 1. put-large (with --cas-root-name) -> verify-large -> get-large against real CasHttpServer.
+        let model_file = temp.path().join("test-model.gguf");
+        let model_bytes = vec![0x42_u8; 64 * 1024 + 777];
+        fs::write(&model_file, &model_bytes).expect("write model");
+
+        let put_receipt =
+            run_put_large(&model_file, None, 16 * 1024, &cas_url, None, Some("model-assets-root"), timeout)
+                .expect("run_put_large");
+        assert_eq!(put_receipt.chunk_count, 5);
+        assert_eq!(put_receipt.cas_root_name.as_deref(), Some("model-assets-root"));
+        assert_eq!(put_receipt.cas_root_generation, Some(1));
+
+        let verify_receipt =
+            run_verify_large(&put_receipt.manifest_blake3, &cas_url, None, timeout).expect("run_verify_large");
+        assert!(verify_receipt.verified);
+
+        let restored = temp.path().join("restored-model.gguf");
+        let get_receipt =
+            run_get_large(&put_receipt.manifest_blake3, &restored, &cas_url, None, timeout).expect("run_get_large");
+        assert_eq!(get_receipt.file_blake3, put_receipt.file_blake3);
+        assert_eq!(fs::read(&restored).expect("read restored"), model_bytes);
+
+        // 2. unify-blobs hardlinks <state>/blobs into <cas>/objects with zero double storage.
+        fs::write(state_dir.join("blobs/sample.blob"), b"unified-blob-payload").expect("write blob");
+        let unify_report = run_unify_blobs(&state_dir, &cas_root).expect("run_unify_blobs");
+        assert_eq!(unify_report.blobs_scanned, 1);
+        assert_eq!(unify_report.blobs_hardlinked, 1);
+        assert!(unify_report.zero_double_storage);
+
+        // 3. sync-dir indexes a cache directory and advances --cas-root-name.
+        let sync_dir = temp.path().join("vein-cache");
+        fs::create_dir_all(&sync_dir).expect("create sync dir");
+        fs::write(sync_dir.join("dep1.bin"), b"vein-dep-1").expect("write dep1");
+        fs::write(sync_dir.join("dep2.bin"), b"vein-dep-2").expect("write dep2");
+        let sync_receipt = run_sync_dir(&sync_dir, &cas_url, Some("vein-deps"), Some("app-state-root"), timeout)
+            .expect("run_sync_dir");
+        assert_eq!(sync_receipt.files_indexed, 2);
+        assert_eq!(sync_receipt.cas_root_name.as_deref(), Some("app-state-root"));
+        assert_eq!(sync_receipt.cas_root_generation, Some(1));
+    }
+
+    #[test]
+    fn cli_parses_new_ca_store_subcommands() {
+        let put_cli = CaStoreCli::try_parse_from([
+            "mantle ca-store",
+            "--json",
+            "put-large",
+            "/tmp/model.gguf",
+            "--chunk-bytes",
+            "4194304",
+            "--cas-root-name",
+            "model-assets-root",
+        ])
+        .expect("parse put-large");
+        assert!(put_cli.json);
+        assert!(matches!(put_cli.action, CaStoreAction::PutLarge { .. }));
+
+        let get_cli = CaStoreCli::try_parse_from(["mantle ca-store", "get-large", &"00".repeat(32), "/tmp/out.gguf"])
+            .expect("parse get-large");
+        assert!(matches!(get_cli.action, CaStoreAction::GetLarge { .. }));
+
+        let verify_cli = CaStoreCli::try_parse_from(["mantle ca-store", "verify-large", &"11".repeat(32)])
+            .expect("parse verify-large");
+        assert!(matches!(verify_cli.action, CaStoreAction::VerifyLarge { .. }));
+
+        let unify_cli = CaStoreCli::try_parse_from([
+            "mantle ca-store",
+            "unify-blobs",
+            "--state-dir",
+            "/var/lib/kiln-mantle/state",
+            "--cas-dir",
+            "/var/lib/kiln-mantle/cas",
+        ])
+        .expect("parse unify-blobs");
+        assert!(matches!(unify_cli.action, CaStoreAction::UnifyBlobs { .. }));
+
+        let sync_cli = CaStoreCli::try_parse_from([
+            "mantle ca-store",
+            "sync-dir",
+            "/tmp/vein-deps",
+            "--manifest-key",
+            "vein-deps",
+        ])
+        .expect("parse sync-dir");
+        assert!(matches!(sync_cli.action, CaStoreAction::SyncDir { .. }));
     }
 }

@@ -47,14 +47,56 @@ pub const STORE_FETCH_RECEIPT_SCHEMA: &str = "mantle.ca-store-fetch-receipt.v1";
 /// Canonical schema version for unified host state overlay plans.
 pub const UNIFIED_STATE_PLAN_SCHEMA: &str = "mantle.ca-store-state-plan.v1";
 
+/// Canonical schema version for chunked large-blob CA manifests.
+pub const CHUNKED_BLOB_MANIFEST_SCHEMA: &str = "mantle.chunked-blob.v1";
+
+/// Canonical schema version for `mantle ca-store put-large` receipts.
+pub const LARGE_BLOB_PUT_RECEIPT_SCHEMA: &str = "mantle.chunked-blob-put-receipt.v1";
+
+/// Canonical schema version for `mantle ca-store get-large` receipts.
+pub const LARGE_BLOB_GET_RECEIPT_SCHEMA: &str = "mantle.chunked-blob-get-receipt.v1";
+
+/// Canonical schema version for `mantle ca-store verify-large` receipts.
+pub const LARGE_BLOB_VERIFY_RECEIPT_SCHEMA: &str = "mantle.chunked-blob-verify-receipt.v1";
+
+/// Canonical schema version for `mantle ca-store unify-blobs` reports.
+pub const UNIFY_BLOBS_REPORT_SCHEMA: &str = "mantle.ca-store-unify-blobs.v1";
+
+/// Canonical schema version for `mantle ca-store sync-dir` manifests.
+pub const SYNC_DIR_MANIFEST_SCHEMA: &str = "mantle.ca-store-dir-manifest.v1";
+
+/// Canonical schema version for `mantle ca-store sync-dir` receipts.
+pub const SYNC_DIR_RECEIPT_SCHEMA: &str = "mantle.ca-store-sync-dir-receipt.v1";
+
 /// Canonical unified host state directory across Mantle and Kiln services.
 pub const UNIFIED_STATE_DIR_DEFAULT: &str = "/var/lib/kiln-mantle/state";
+
+/// Canonical unified Aspen CAS directory across Mantle and Kiln services.
+pub const UNIFIED_CAS_DIR_DEFAULT: &str = "/var/lib/kiln-mantle/cas";
+
+/// Banned legacy split state directory segments forbidden by [`UnifiedCasBlobPermit::admit`].
+pub const LEGACY_SPLIT_STATE_DIR_NAMES: &[&str] = &["rust-cache-state", "mantle-store-state", "eval-daemon-state"];
 
 /// Default loopback Aspen CAS HTTP base URL.
 pub const DEFAULT_CAS_HTTP_URL: &str = "http://127.0.0.1:7780";
 
 /// Default destination store directory for materialized store paths.
-pub const DEFAULT_DEST_STORE_DIR: &str = "/nix/store";
+pub const DEFAULT_DEST_STORE_DIR: &str = "/mantle/store";
+
+/// Default chunk size for streaming large-blob CAS manifests (4 MiB).
+pub const DEFAULT_LARGE_BLOB_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Minimum permitted chunk size for large-blob CAS manifests (4 KiB).
+pub const MIN_LARGE_BLOB_CHUNK_BYTES: usize = 4 * 1024;
+
+/// Maximum permitted chunk size for large-blob CAS manifests (32 MiB).
+pub const MAX_LARGE_BLOB_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum chunk count permitted in a [`VerifiedChunkedBlobManifest`] (65,536 * 4 MiB = 256 GiB).
+pub const MAX_LARGE_BLOB_CHUNKS: usize = 65_536;
+
+/// Maximum serialized JSON size accepted for a chunked large-blob manifest (16 MiB).
+pub const MAX_LARGE_BLOB_MANIFEST_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default I/O timeout for Aspen CAS HTTP requests.
 pub const DEFAULT_CAS_HTTP_TIMEOUT_SECS: u64 = 15;
@@ -1786,6 +1828,1236 @@ where
     })
 }
 
+/// Wire representation of a chunked large-blob CA manifest (`mantle.chunked-blob.v1`).
+///
+/// Must pass [`VerifiedChunkedBlobManifest::verify_and_admit`] before use.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkedBlobManifest {
+    pub schema: String,
+    pub name: String,
+    pub file_blake3: String,
+    pub total_bytes: u64,
+    pub chunks: Vec<StoreChunkRef>,
+}
+
+/// Compile-time sealed witness proving a [`ChunkedBlobManifest`] passed schema,
+/// safe filename, BLAKE3 digest, and contiguous non-zero chunk coverage validation.
+///
+/// External callers cannot forge a verified manifest via struct literal construction,
+/// `Default`, or `serde::Deserialize`:
+///
+/// ```compile_fail
+/// use crunch_store::distributed_ca_store::VerifiedChunkedBlobManifest;
+/// let _forged = VerifiedChunkedBlobManifest::default();
+/// ```
+///
+/// ```compile_fail
+/// use crunch_store::distributed_ca_store::VerifiedChunkedBlobManifest;
+/// let _forged = VerifiedChunkedBlobManifest {
+///     schema: "mantle.chunked-blob.v1".to_string(),
+///     name: "model.gguf".to_string(),
+///     file_blake3: "00".repeat(32),
+///     total_bytes: 0,
+///     chunks: Vec::new(),
+/// };
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VerifiedChunkedBlobManifest {
+    schema: String,
+    name: String,
+    file_blake3: String,
+    total_bytes: u64,
+    chunks: Vec<StoreChunkRef>,
+}
+
+impl VerifiedChunkedBlobManifest {
+    /// Validate every schema, name, BLAKE3 digest, and contiguous chunk-coverage invariant
+    /// fail-closed before admitting a [`VerifiedChunkedBlobManifest`] witness.
+    pub fn verify_and_admit(manifest: ChunkedBlobManifest) -> Result<Self, DistributedCaStoreError> {
+        if manifest.schema != CHUNKED_BLOB_MANIFEST_SCHEMA {
+            return Err(DistributedCaStoreError::InvalidManifest(format!(
+                "unsupported chunked-blob schema '{}', expected '{CHUNKED_BLOB_MANIFEST_SCHEMA}'",
+                manifest.schema
+            )));
+        }
+        let _ = validate_archive_entry_name(manifest.name.as_bytes())?;
+        let _ = validate_blake3_hex(&manifest.file_blake3)?;
+
+        if manifest.chunks.len() > MAX_LARGE_BLOB_CHUNKS {
+            return Err(DistributedCaStoreError::BoundExceeded {
+                context: "chunked_blob_manifest.chunks".to_string(),
+                actual: u64::try_from(manifest.chunks.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_LARGE_BLOB_CHUNKS).unwrap_or(u64::MAX),
+            });
+        }
+
+        let max_chunk_bytes = u64::try_from(MAX_CAS_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX);
+        let mut expected_offset: u64 = 0;
+        for chunk in &manifest.chunks {
+            let _ = validate_blake3_hex(&chunk.blake3)?;
+            if chunk.length == 0 {
+                return Err(DistributedCaStoreError::InvalidManifest(
+                    "chunked-blob chunk length must be non-zero".to_string(),
+                ));
+            }
+            if chunk.length > max_chunk_bytes {
+                return Err(DistributedCaStoreError::BoundExceeded {
+                    context: "chunked_blob_manifest.chunk.length".to_string(),
+                    actual: chunk.length,
+                    max: max_chunk_bytes,
+                });
+            }
+            if chunk.offset != expected_offset {
+                return Err(DistributedCaStoreError::InvalidManifest(format!(
+                    "non-contiguous chunked-blob offset {}, expected {expected_offset}",
+                    chunk.offset
+                )));
+            }
+            expected_offset = expected_offset.checked_add(chunk.length).ok_or_else(|| {
+                DistributedCaStoreError::InvalidManifest("chunked-blob offset overflowed u64".to_string())
+            })?;
+        }
+
+        if expected_offset != manifest.total_bytes {
+            return Err(DistributedCaStoreError::InvalidManifest(format!(
+                "chunked-blob chunk total {expected_offset} does not equal total_bytes {}",
+                manifest.total_bytes
+            )));
+        }
+        if manifest.total_bytes == 0 {
+            let empty_digest = blake3::hash(&[]).to_hex().to_string();
+            if !constant_time_eq(manifest.file_blake3.as_bytes(), empty_digest.as_bytes()) {
+                return Err(DistributedCaStoreError::DigestMismatch {
+                    context: "chunked-blob-empty-file".to_string(),
+                    expected: empty_digest,
+                    actual: manifest.file_blake3,
+                });
+            }
+        }
+
+        Ok(Self {
+            schema: manifest.schema,
+            name: manifest.name,
+            file_blake3: manifest.file_blake3,
+            total_bytes: manifest.total_bytes,
+            chunks: manifest.chunks,
+        })
+    }
+
+    /// Parse and strictly admit a [`VerifiedChunkedBlobManifest`] from JSON bytes.
+    pub fn from_json_bytes_verified(bytes: &[u8]) -> Result<Self, DistributedCaStoreError> {
+        if bytes.len() > MAX_LARGE_BLOB_MANIFEST_JSON_BYTES {
+            return Err(DistributedCaStoreError::BoundExceeded {
+                context: "chunked_blob_manifest.json_bytes".to_string(),
+                actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_LARGE_BLOB_MANIFEST_JSON_BYTES).unwrap_or(u64::MAX),
+            });
+        }
+        let raw: ChunkedBlobManifest = serde_json::from_slice(bytes).map_err(|error| {
+            DistributedCaStoreError::InvalidManifest(format!("parse chunked-blob manifest JSON: {error}"))
+        })?;
+        Self::verify_and_admit(raw)
+    }
+
+    /// Serialize this verified manifest into bounded canonical JSON bytes.
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, DistributedCaStoreError> {
+        let bytes = serde_json::to_vec(self).map_err(|error| {
+            DistributedCaStoreError::InvalidManifest(format!("serialize chunked-blob manifest: {error}"))
+        })?;
+        if bytes.len() > MAX_LARGE_BLOB_MANIFEST_JSON_BYTES {
+            return Err(DistributedCaStoreError::BoundExceeded {
+                context: "chunked_blob_manifest.json_bytes".to_string(),
+                actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_LARGE_BLOB_MANIFEST_JSON_BYTES).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Return the validated schema string (`"mantle.chunked-blob.v1"`).
+    #[must_use]
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Return the validated asset basename.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Return the validated whole-file 64-hex BLAKE3 digest.
+    #[must_use]
+    pub fn file_blake3(&self) -> &str {
+        &self.file_blake3
+    }
+
+    /// Return the validated total file length in bytes.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Return the validated contiguous chunk list.
+    #[must_use]
+    pub fn chunks(&self) -> &[StoreChunkRef] {
+        &self.chunks
+    }
+}
+
+/// Compile-time sealed witness admitting a validated `(state_dir, cas_dir)` pair for
+/// unified CAS blob migration (`mantle ca-store unify-blobs`).
+///
+/// Guarantees both paths are safe canonical directories outside `/nix/store` and
+/// `/run/secrets`, contain no `..` traversal components, and do not reference banned
+/// legacy split state directories (`rust-cache-state`, `mantle-store-state`,
+/// `eval-daemon-state`).
+///
+/// Cannot be forged via struct literal construction, `Default`, or `serde::Deserialize`:
+///
+/// ```compile_fail
+/// use crunch_store::distributed_ca_store::UnifiedCasBlobPermit;
+/// let _forged = UnifiedCasBlobPermit::default();
+/// ```
+///
+/// ```compile_fail
+/// use std::path::PathBuf;
+/// use crunch_store::distributed_ca_store::UnifiedCasBlobPermit;
+/// let _forged = UnifiedCasBlobPermit {
+///     state_dir: PathBuf::from("/var/lib/kiln-mantle/rust-cache-state"),
+///     cas_dir: PathBuf::from("/var/lib/kiln-mantle/cas"),
+/// };
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnifiedCasBlobPermit {
+    state_dir: PathBuf,
+    cas_dir: PathBuf,
+}
+
+impl UnifiedCasBlobPermit {
+    /// Validate and admit `(state_dir, cas_dir)` fail-closed.
+    pub fn admit(state_dir: impl AsRef<Path>, cas_dir: impl AsRef<Path>) -> Result<Self, DistributedCaStoreError> {
+        let valid_state = validate_unified_cas_dir(state_dir.as_ref(), "state_dir")?;
+        let valid_cas = validate_unified_cas_dir(cas_dir.as_ref(), "cas_dir")?;
+        Ok(Self {
+            state_dir: valid_state,
+            cas_dir: valid_cas,
+        })
+    }
+
+    /// Return the validated unified state directory path.
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Return the validated Aspen CAS root directory path.
+    #[must_use]
+    pub fn cas_dir(&self) -> &Path {
+        &self.cas_dir
+    }
+}
+
+fn check_disallowed_unified_dir_segments(path: &Path, label: &str) -> Result<(), DistributedCaStoreError> {
+    if path == Path::new("/") {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!("{label} must not be filesystem root '/'"),
+        });
+    }
+    if path.starts_with(Path::new("/nix/store")) {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!("{label} must be outside /nix/store"),
+        });
+    }
+    if path.starts_with(Path::new("/run/secrets")) {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!("{label} must be outside /run/secrets"),
+        });
+    }
+    for component in path.components() {
+        if let Component::Normal(seg) = component {
+            let Some(seg_str) = seg.to_str() else {
+                return Err(DistributedCaStoreError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: format!("{label} contains non-UTF-8 path segment"),
+                });
+            };
+            if LEGACY_SPLIT_STATE_DIR_NAMES.contains(&seg_str) {
+                return Err(DistributedCaStoreError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: format!("{label} references banned legacy split state directory '{seg_str}'"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_unified_cas_dir(path: &Path, label: &str) -> Result<PathBuf, DistributedCaStoreError> {
+    let raw = path.to_str().ok_or_else(|| DistributedCaStoreError::InvalidPath {
+        path: path.display().to_string(),
+        reason: format!("{label} is not valid UTF-8"),
+    })?;
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: raw.to_string(),
+            reason: format!("{label} must be non-empty without NUL or backslash"),
+        });
+    }
+    if !path.is_absolute() {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: raw.to_string(),
+            reason: format!("{label} must be an absolute path"),
+        });
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(DistributedCaStoreError::PathTraversal { entry: raw.to_string() });
+        }
+    }
+    let normalized = normalize_lexical_absolute(path).ok_or_else(|| DistributedCaStoreError::InvalidPath {
+        path: raw.to_string(),
+        reason: format!("{label} failed lexical normalization"),
+    })?;
+    check_disallowed_unified_dir_segments(&normalized, label)?;
+    if path.exists() {
+        let canonical = fs::canonicalize(path).map_err(|source| DistributedCaStoreError::Io {
+            context: format!("canonicalize-{label}:{}", path.display()),
+            source,
+        })?;
+        check_disallowed_unified_dir_segments(&canonical, label)?;
+        if !canonical.is_dir() {
+            return Err(DistributedCaStoreError::InvalidPath {
+                path: canonical.display().to_string(),
+                reason: format!("{label} exists but is not a directory"),
+            });
+        }
+        return Ok(canonical);
+    }
+    Ok(normalized)
+}
+
+/// Receipt emitted by `mantle ca-store put-large`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargeBlobPutReceipt {
+    pub schema: String,
+    pub name: String,
+    pub file_blake3: String,
+    pub manifest_blake3: String,
+    pub total_bytes: u64,
+    pub chunk_bytes: u64,
+    pub chunk_count: u64,
+    pub dedup_reused_chunks: u64,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_root_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_root_generation: Option<u64>,
+}
+
+/// Receipt emitted by `mantle ca-store get-large`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargeBlobGetReceipt {
+    pub schema: String,
+    pub name: String,
+    pub manifest_blake3: String,
+    pub file_blake3: String,
+    pub dest_path: String,
+    pub total_bytes: u64,
+    pub chunk_count: u64,
+    pub source: String,
+}
+
+/// Receipt emitted by `mantle ca-store verify-large`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargeBlobVerifyReceipt {
+    pub schema: String,
+    pub name: String,
+    pub manifest_blake3: String,
+    pub file_blake3: String,
+    pub total_bytes: u64,
+    pub chunk_count: u64,
+    pub verified: bool,
+    pub source: String,
+}
+
+/// Deterministic JSON report emitted by `mantle ca-store unify-blobs`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifyCasBlobsReport {
+    pub schema: String,
+    pub state_dir: String,
+    pub cas_dir: String,
+    pub blobs_dir: String,
+    pub blobs_scanned: u64,
+    pub blobs_hardlinked: u64,
+    pub blobs_copied_fallback: u64,
+    pub blobs_already_in_cas: u64,
+    pub bytes_unified: u64,
+    pub zero_double_storage: bool,
+}
+
+/// Single deterministic file entry in a [`SyncedDirManifest`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncedDirFileEntry {
+    pub rel_path: String,
+    pub blake3: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunked_manifest_blake3: Option<String>,
+}
+
+/// Deterministic directory manifest stored in Aspen CAS by `mantle ca-store sync-dir`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncedDirManifest {
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_key: Option<String>,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub entries: Vec<SyncedDirFileEntry>,
+}
+
+/// Receipt emitted by `mantle ca-store sync-dir`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDirReceipt {
+    pub schema: String,
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_key: Option<String>,
+    pub manifest_blake3: String,
+    pub files_indexed: u64,
+    pub objects_uploaded: u64,
+    pub dedup_reused_objects: u64,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_root_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_root_generation: Option<u64>,
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+    let mut filled = 0_usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn hash_file_streaming(path: &Path) -> Result<(String, u64), DistributedCaStoreError> {
+    let mut file = File::open(path).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("open-hash-file:{}", path.display()),
+        source,
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|source| DistributedCaStoreError::Io {
+            context: format!("read-hash-file:{}", path.display()),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        let _ = hasher.update(&buf[..n]);
+        let added = u64::try_from(n).unwrap_or(u64::MAX);
+        total = total.checked_add(added).ok_or_else(|| DistributedCaStoreError::BoundExceeded {
+            context: format!("file-bytes:{}", path.display()),
+            actual: u64::MAX,
+            max: u64::MAX,
+        })?;
+    }
+    Ok((hasher.finalize().to_hex().to_string(), total))
+}
+
+fn local_cas_object_path(cas_dir: &Path, digest_hex: &str) -> Result<PathBuf, DistributedCaStoreError> {
+    let _ = validate_blake3_hex(digest_hex)?;
+    Ok(cas_dir.join("objects").join(&digest_hex[..2]).join(digest_hex))
+}
+
+fn write_local_cas_object_atomic(
+    cas_dir: &Path,
+    digest_hex: &str,
+    bytes: &[u8],
+) -> Result<(), DistributedCaStoreError> {
+    let _ = validate_blake3_hex(digest_hex)?;
+    let actual = blake3::hash(bytes).to_hex().to_string();
+    if !constant_time_eq(actual.as_bytes(), digest_hex.as_bytes()) {
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("local-cas-put:{digest_hex}"),
+            expected: digest_hex.to_string(),
+            actual,
+        });
+    }
+    let target = local_cas_object_path(cas_dir, digest_hex)?;
+    if target.is_file() {
+        let (existing_digest, _) = hash_file_streaming(&target)?;
+        if constant_time_eq(existing_digest.as_bytes(), digest_hex.as_bytes()) {
+            return Ok(());
+        }
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("local-cas-existing:{digest_hex}"),
+            expected: digest_hex.to_string(),
+            actual: existing_digest,
+        });
+    }
+    let Some(shard_dir) = target.parent() else {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: target.display().to_string(),
+            reason: "missing shard parent directory".to_string(),
+        });
+    };
+    fs::create_dir_all(shard_dir).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("create-cas-shard:{}", shard_dir.display()),
+        source,
+    })?;
+    let mut temp = Builder::new().prefix(".mantle-cas-obj-").tempfile_in(shard_dir).map_err(|source| {
+        DistributedCaStoreError::Io {
+            context: format!("create-cas-temp:{}", shard_dir.display()),
+            source,
+        }
+    })?;
+    temp.write_all(bytes).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("write-cas-temp:{}", target.display()),
+        source,
+    })?;
+    temp.as_file().sync_all().map_err(|source| DistributedCaStoreError::Io {
+        context: format!("sync-cas-temp:{}", target.display()),
+        source,
+    })?;
+    match temp.persist_noclobber(&target) {
+        Ok(_) => Ok(()),
+        Err(persist_err) if persist_err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let (existing_digest, _) = hash_file_streaming(&target)?;
+            if constant_time_eq(existing_digest.as_bytes(), digest_hex.as_bytes()) {
+                return Ok(());
+            }
+            Err(DistributedCaStoreError::DigestMismatch {
+                context: format!("local-cas-existing-race:{digest_hex}"),
+                expected: digest_hex.to_string(),
+                actual: existing_digest,
+            })
+        }
+        Err(persist_err) => Err(DistributedCaStoreError::Io {
+            context: format!("persist-cas-object:{}", target.display()),
+            source: persist_err.error,
+        }),
+    }
+}
+
+fn read_local_cas_object_verified(
+    cas_dir: &Path,
+    digest_hex: &str,
+) -> Result<Option<Vec<u8>>, DistributedCaStoreError> {
+    let target = local_cas_object_path(cas_dir, digest_hex)?;
+    let file = match File::open(&target) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(DistributedCaStoreError::Io {
+                context: format!("open-local-cas-object:{}", target.display()),
+                source,
+            });
+        }
+    };
+    let max_bytes = u64::try_from(MAX_CAS_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| DistributedCaStoreError::Io {
+            context: format!("read-local-cas-object:{}", target.display()),
+            source,
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(DistributedCaStoreError::BoundExceeded {
+            context: format!("local-cas-object:{digest_hex}"),
+            actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            max: max_bytes,
+        });
+    }
+    let actual = blake3::hash(&bytes).to_hex().to_string();
+    if !constant_time_eq(actual.as_bytes(), digest_hex.as_bytes()) {
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("local-cas-get:{digest_hex}"),
+            expected: digest_hex.to_string(),
+            actual,
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn fetch_cas_object_verified(
+    digest_hex: &str,
+    cas_url: &str,
+    local_cas_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<(Vec<u8>, &'static str), DistributedCaStoreError> {
+    if let Some(cas_dir) = local_cas_dir {
+        let bytes = read_local_cas_object_verified(cas_dir, digest_hex)?
+            .ok_or_else(|| DistributedCaStoreError::NotFound(format!("local-cas/objects/{digest_hex}")))?;
+        return Ok((bytes, "local-cas-dir"));
+    }
+    let bytes = cas_http_get_object(cas_url, digest_hex, timeout)?
+        .ok_or_else(|| DistributedCaStoreError::NotFound(format!("objects/{digest_hex}")))?;
+    Ok((bytes, "cas-http"))
+}
+
+/// Stream a large file into fixed-size BLAKE3 chunks (default 4 MiB) and publish both
+/// chunks and a sealed [`VerifiedChunkedBlobManifest`] into Aspen CAS.
+///
+/// Supports either idempotent UCAN-authenticated HTTP `PUT /v1/cas/objects/<b3>` or direct
+/// sharded local CAS writes (`hardlink_cas_dir`, using hardlinks for single-chunk files and
+/// zero HTTP body overhead for multi-gigabyte assets such as 92 GB GGUF models).
+pub fn put_large_blob_to_cas(
+    file_path: &Path,
+    name_override: Option<&str>,
+    chunk_bytes: usize,
+    cas_url: &str,
+    hardlink_cas_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<LargeBlobPutReceipt, DistributedCaStoreError> {
+    if !(MIN_LARGE_BLOB_CHUNK_BYTES..=MAX_LARGE_BLOB_CHUNK_BYTES).contains(&chunk_bytes) {
+        return Err(DistributedCaStoreError::BoundExceeded {
+            context: "put_large_blob.chunk_bytes".to_string(),
+            actual: u64::try_from(chunk_bytes).unwrap_or(u64::MAX),
+            max: u64::try_from(MAX_LARGE_BLOB_CHUNK_BYTES).unwrap_or(u64::MAX),
+        });
+    }
+    let asset_name = match name_override {
+        Some(raw) => {
+            let _ = validate_archive_entry_name(raw.as_bytes())?;
+            raw.to_string()
+        }
+        None => extract_safe_basename(file_path)?,
+    };
+    let meta = fs::metadata(file_path).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("stat-large-blob:{}", file_path.display()),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: file_path.display().to_string(),
+            reason: "put-large input must be a regular file".to_string(),
+        });
+    }
+    let file_len_hint = meta.len();
+
+    let mut file = File::open(file_path).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("open-large-blob:{}", file_path.display()),
+        source,
+    })?;
+
+    let mut buf = vec![0_u8; chunk_bytes];
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut chunks: Vec<StoreChunkRef> = Vec::new();
+    let mut seen_digests: BTreeSet<String> = BTreeSet::new();
+    let mut dedup_reused_chunks: u64 = 0;
+    let mut offset: u64 = 0;
+
+    loop {
+        let n = read_exact_or_eof(&mut file, &mut buf).map_err(|source| DistributedCaStoreError::Io {
+            context: format!("read-large-blob:{}", file_path.display()),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        if chunks.len() >= MAX_LARGE_BLOB_CHUNKS {
+            return Err(DistributedCaStoreError::BoundExceeded {
+                context: "put_large_blob.chunk_count".to_string(),
+                actual: u64::try_from(chunks.len().saturating_add(1)).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_LARGE_BLOB_CHUNKS).unwrap_or(u64::MAX),
+            });
+        }
+        let slice = &buf[..n];
+        let _ = whole_hasher.update(slice);
+        let chunk_digest = blake3::hash(slice).to_hex().to_string();
+        let len_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+
+        if seen_digests.contains(&chunk_digest) {
+            dedup_reused_chunks = dedup_reused_chunks.saturating_add(1);
+        } else {
+            if let Some(cas_dir) = hardlink_cas_dir {
+                let single_chunk_exact = offset == 0 && len_u64 == file_len_hint;
+                let mut linked = false;
+                if single_chunk_exact {
+                    let target = local_cas_object_path(cas_dir, &chunk_digest)?;
+                    if let Some(shard_dir) = target.parent() {
+                        let _ = fs::create_dir_all(shard_dir);
+                    }
+                    if !target.exists() && fs::hard_link(file_path, &target).is_ok() {
+                        linked = true;
+                    }
+                }
+                if !linked {
+                    write_local_cas_object_atomic(cas_dir, &chunk_digest, slice)?;
+                }
+            } else {
+                cas_http_put_object(cas_url, &chunk_digest, slice, timeout)?;
+            }
+            let _ = seen_digests.insert(chunk_digest.clone());
+        }
+
+        chunks.push(StoreChunkRef {
+            blake3: chunk_digest,
+            offset,
+            length: len_u64,
+        });
+        offset = offset.checked_add(len_u64).ok_or_else(|| DistributedCaStoreError::BoundExceeded {
+            context: "put_large_blob.total_bytes".to_string(),
+            actual: u64::MAX,
+            max: u64::MAX,
+        })?;
+    }
+
+    let file_blake3 = whole_hasher.finalize().to_hex().to_string();
+    let verified = VerifiedChunkedBlobManifest::verify_and_admit(ChunkedBlobManifest {
+        schema: CHUNKED_BLOB_MANIFEST_SCHEMA.to_string(),
+        name: asset_name,
+        file_blake3,
+        total_bytes: offset,
+        chunks,
+    })?;
+    let manifest_bytes = verified.to_canonical_json_bytes()?;
+    let manifest_blake3 = blake3::hash(&manifest_bytes).to_hex().to_string();
+
+    let transport = if let Some(cas_dir) = hardlink_cas_dir {
+        write_local_cas_object_atomic(cas_dir, &manifest_blake3, &manifest_bytes)?;
+        "local-cas-dir"
+    } else {
+        cas_http_put_object(cas_url, &manifest_blake3, &manifest_bytes, timeout)?;
+        "cas-http"
+    };
+
+    Ok(LargeBlobPutReceipt {
+        schema: LARGE_BLOB_PUT_RECEIPT_SCHEMA.to_string(),
+        name: verified.name().to_string(),
+        file_blake3: verified.file_blake3().to_string(),
+        manifest_blake3,
+        total_bytes: verified.total_bytes(),
+        chunk_bytes: u64::try_from(chunk_bytes).unwrap_or(u64::MAX),
+        chunk_count: u64::try_from(verified.chunks().len()).unwrap_or(u64::MAX),
+        dedup_reused_chunks,
+        transport: transport.to_string(),
+        cas_root_name: None,
+        cas_root_generation: None,
+    })
+}
+
+/// Stream-reassemble a chunked large blob from Aspen CAS (or a local sharded CAS dir) into
+/// `dest_path`, verifying every chunk's length & BLAKE3 digest AND the whole-file BLAKE3
+/// digest before atomically persisting to `dest_path`.
+pub fn get_large_blob_from_cas(
+    manifest_digest: &str,
+    dest_path: &Path,
+    cas_url: &str,
+    local_cas_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<LargeBlobGetReceipt, DistributedCaStoreError> {
+    let _ = validate_blake3_hex(manifest_digest)?;
+    let _ = extract_safe_basename(dest_path)?;
+    let parent = dest_path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+        DistributedCaStoreError::InvalidPath {
+            path: dest_path.display().to_string(),
+            reason: "destination path has no parent directory".to_string(),
+        }
+    })?;
+
+    let (manifest_bytes, source) = fetch_cas_object_verified(manifest_digest, cas_url, local_cas_dir, timeout)?;
+    let verified = VerifiedChunkedBlobManifest::from_json_bytes_verified(&manifest_bytes)?;
+
+    fs::create_dir_all(parent).map_err(|source_err| DistributedCaStoreError::Io {
+        context: format!("create-large-blob-dest-parent:{}", parent.display()),
+        source: source_err,
+    })?;
+    let mut temp = Builder::new().prefix(".mantle-large-blob-").tempfile_in(parent).map_err(|source_err| {
+        DistributedCaStoreError::Io {
+            context: format!("create-large-blob-temp:{}", parent.display()),
+            source: source_err,
+        }
+    })?;
+
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut bytes_written: u64 = 0;
+
+    for (idx, chunk) in verified.chunks().iter().enumerate() {
+        let (chunk_bytes, _) = fetch_cas_object_verified(&chunk.blake3, cas_url, local_cas_dir, timeout)?;
+        let actual_len = u64::try_from(chunk_bytes.len()).unwrap_or(u64::MAX);
+        if actual_len != chunk.length {
+            return Err(DistributedCaStoreError::InvalidArchive(format!(
+                "large-blob chunk[{idx}] length mismatch: expected {}, got {actual_len}",
+                chunk.length
+            )));
+        }
+        let _ = whole_hasher.update(&chunk_bytes);
+        temp.write_all(&chunk_bytes).map_err(|source_err| DistributedCaStoreError::Io {
+            context: format!("write-large-blob-chunk[{idx}]:{}", dest_path.display()),
+            source: source_err,
+        })?;
+        bytes_written = bytes_written.saturating_add(actual_len);
+    }
+
+    if bytes_written != verified.total_bytes() {
+        return Err(DistributedCaStoreError::InvalidArchive(format!(
+            "large-blob total bytes mismatch: expected {}, wrote {bytes_written}",
+            verified.total_bytes()
+        )));
+    }
+    let actual_file_blake3 = whole_hasher.finalize().to_hex().to_string();
+    if !constant_time_eq(actual_file_blake3.as_bytes(), verified.file_blake3().as_bytes()) {
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("large-blob-file:{manifest_digest}"),
+            expected: verified.file_blake3().to_string(),
+            actual: actual_file_blake3,
+        });
+    }
+
+    temp.as_file().sync_all().map_err(|source_err| DistributedCaStoreError::Io {
+        context: format!("sync-large-blob-temp:{}", dest_path.display()),
+        source: source_err,
+    })?;
+    let _ = temp.persist(dest_path).map_err(|persist_err| DistributedCaStoreError::Io {
+        context: format!("persist-large-blob:{}", dest_path.display()),
+        source: persist_err.error,
+    })?;
+
+    Ok(LargeBlobGetReceipt {
+        schema: LARGE_BLOB_GET_RECEIPT_SCHEMA.to_string(),
+        name: verified.name().to_string(),
+        manifest_blake3: manifest_digest.to_string(),
+        file_blake3: verified.file_blake3().to_string(),
+        dest_path: dest_path.display().to_string(),
+        total_bytes: verified.total_bytes(),
+        chunk_count: u64::try_from(verified.chunks().len()).unwrap_or(u64::MAX),
+        source: source.to_string(),
+    })
+}
+
+/// Stream-verify a chunked large-blob manifest and every referenced chunk in Aspen CAS
+/// (or a local sharded CAS dir) fail-closed without materializing to disk.
+pub fn verify_large_blob_manifest(
+    manifest_digest: &str,
+    cas_url: &str,
+    local_cas_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<LargeBlobVerifyReceipt, DistributedCaStoreError> {
+    let _ = validate_blake3_hex(manifest_digest)?;
+    let (manifest_bytes, source) = fetch_cas_object_verified(manifest_digest, cas_url, local_cas_dir, timeout)?;
+    let verified = VerifiedChunkedBlobManifest::from_json_bytes_verified(&manifest_bytes)?;
+
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut bytes_verified: u64 = 0;
+
+    for (idx, chunk) in verified.chunks().iter().enumerate() {
+        let (chunk_bytes, _) = fetch_cas_object_verified(&chunk.blake3, cas_url, local_cas_dir, timeout)?;
+        let actual_len = u64::try_from(chunk_bytes.len()).unwrap_or(u64::MAX);
+        if actual_len != chunk.length {
+            return Err(DistributedCaStoreError::InvalidArchive(format!(
+                "verify-large chunk[{idx}] length mismatch: expected {}, got {actual_len}",
+                chunk.length
+            )));
+        }
+        let _ = whole_hasher.update(&chunk_bytes);
+        bytes_verified = bytes_verified.saturating_add(actual_len);
+    }
+
+    if bytes_verified != verified.total_bytes() {
+        return Err(DistributedCaStoreError::InvalidArchive(format!(
+            "verify-large total bytes mismatch: expected {}, got {bytes_verified}",
+            verified.total_bytes()
+        )));
+    }
+    let actual_file_blake3 = whole_hasher.finalize().to_hex().to_string();
+    if !constant_time_eq(actual_file_blake3.as_bytes(), verified.file_blake3().as_bytes()) {
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("verify-large-file:{manifest_digest}"),
+            expected: verified.file_blake3().to_string(),
+            actual: actual_file_blake3,
+        });
+    }
+
+    Ok(LargeBlobVerifyReceipt {
+        schema: LARGE_BLOB_VERIFY_RECEIPT_SCHEMA.to_string(),
+        name: verified.name().to_string(),
+        manifest_blake3: manifest_digest.to_string(),
+        file_blake3: verified.file_blake3().to_string(),
+        total_bytes: verified.total_bytes(),
+        chunk_count: u64::try_from(verified.chunks().len()).unwrap_or(u64::MAX),
+        verified: true,
+        source: source.to_string(),
+    })
+}
+
+fn collect_regular_files_deterministic(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), DistributedCaStoreError> {
+    if depth > MAX_CLOSURE_TREE_DEPTH {
+        return Err(DistributedCaStoreError::BoundExceeded {
+            context: "dir_scan.depth".to_string(),
+            actual: u64::try_from(depth).unwrap_or(u64::MAX),
+            max: u64::try_from(MAX_CLOSURE_TREE_DEPTH).unwrap_or(u64::MAX),
+        });
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let read_dir = fs::read_dir(dir).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("read-dir:{}", dir.display()),
+        source,
+    })?;
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|source| DistributedCaStoreError::Io {
+            context: format!("read-dir-entry:{}", dir.display()),
+            source,
+        })?;
+        let raw_name = entry.file_name();
+        let name_bytes = os_str_to_bytes(&raw_name)?;
+        let safe_name = validate_archive_entry_name(name_bytes)?.to_string();
+        entries.push((safe_name, entry.path()));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    for (_, child_path) in entries {
+        let meta = fs::symlink_metadata(&child_path).map_err(|source| DistributedCaStoreError::Io {
+            context: format!("symlink-metadata:{}", child_path.display()),
+            source,
+        })?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_regular_files_deterministic(root, &child_path, depth.saturating_add(1), out)?;
+        } else if file_type.is_file() {
+            if out.len() >= MAX_CLOSURE_TREE_ENTRIES {
+                return Err(DistributedCaStoreError::BoundExceeded {
+                    context: "dir_scan.entries".to_string(),
+                    actual: u64::try_from(out.len().saturating_add(1)).unwrap_or(u64::MAX),
+                    max: u64::try_from(MAX_CLOSURE_TREE_ENTRIES).unwrap_or(u64::MAX),
+                });
+            }
+            let rel = child_path.strip_prefix(root).map_err(|_| DistributedCaStoreError::InvalidPath {
+                path: child_path.display().to_string(),
+                reason: "scanned file escaped scan root".to_string(),
+            })?;
+            let mut rel_segments = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(seg) => {
+                        let s = seg.to_str().ok_or_else(|| DistributedCaStoreError::InvalidPath {
+                            path: child_path.display().to_string(),
+                            reason: "non-UTF-8 relative path segment".to_string(),
+                        })?;
+                        let _ = validate_archive_entry_name(s.as_bytes())?;
+                        rel_segments.push(s);
+                    }
+                    _ => {
+                        return Err(DistributedCaStoreError::PathTraversal {
+                            entry: child_path.display().to_string(),
+                        });
+                    }
+                }
+            }
+            out.push((rel_segments.join("/"), child_path));
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_to_cas_atomic(src_path: &Path, target_path: &Path) -> Result<(), DistributedCaStoreError> {
+    let Some(shard_dir) = target_path.parent() else {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: target_path.display().to_string(),
+            reason: "missing shard directory".to_string(),
+        });
+    };
+    let mut src_file = File::open(src_path).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("open-blob-src:{}", src_path.display()),
+        source,
+    })?;
+    let mut temp = Builder::new().prefix(".mantle-unify-blob-").tempfile_in(shard_dir).map_err(|source| {
+        DistributedCaStoreError::Io {
+            context: format!("create-unify-temp:{}", shard_dir.display()),
+            source,
+        }
+    })?;
+    let _ = std::io::copy(&mut src_file, &mut temp).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("copy-unify-blob:{}", target_path.display()),
+        source,
+    })?;
+    temp.as_file().sync_all().map_err(|source| DistributedCaStoreError::Io {
+        context: format!("sync-unify-blob:{}", target_path.display()),
+        source,
+    })?;
+    match temp.persist_noclobber(target_path) {
+        Ok(_) => Ok(()),
+        Err(persist_err) if persist_err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(persist_err) => Err(DistributedCaStoreError::Io {
+            context: format!("persist-unify-blob:{}", target_path.display()),
+            source: persist_err.error,
+        }),
+    }
+}
+
+/// Unify local blobs under `<state_dir>/blobs` into the sharded Aspen CAS directory
+/// `<cas_dir>/objects/<aa>/<64-hex>` using BLAKE3 verification and hardlinks (falling
+/// back to atomic streaming copy only across filesystems) for zero double storage.
+pub fn unify_local_blobs_into_cas(
+    permit: &UnifiedCasBlobPermit,
+) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
+    let state_dir = permit.state_dir();
+    let cas_dir = permit.cas_dir();
+    let blobs_dir = state_dir.join("blobs");
+    let objects_dir = cas_dir.join("objects");
+
+    fs::create_dir_all(&objects_dir).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("create-cas-objects-dir:{}", objects_dir.display()),
+        source,
+    })?;
+
+    if !blobs_dir.exists() {
+        return Ok(UnifyCasBlobsReport {
+            schema: UNIFY_BLOBS_REPORT_SCHEMA.to_string(),
+            state_dir: state_dir.display().to_string(),
+            cas_dir: cas_dir.display().to_string(),
+            blobs_dir: blobs_dir.display().to_string(),
+            blobs_scanned: 0,
+            blobs_hardlinked: 0,
+            blobs_copied_fallback: 0,
+            blobs_already_in_cas: 0,
+            bytes_unified: 0,
+            zero_double_storage: true,
+        });
+    }
+    if !blobs_dir.is_dir() {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: blobs_dir.display().to_string(),
+            reason: "blobs path exists but is not a directory".to_string(),
+        });
+    }
+
+    let mut files = Vec::new();
+    collect_regular_files_deterministic(&blobs_dir, &blobs_dir, 0, &mut files)?;
+
+    let mut blobs_scanned: u64 = 0;
+    let mut blobs_hardlinked: u64 = 0;
+    let mut blobs_copied_fallback: u64 = 0;
+    let mut blobs_already_in_cas: u64 = 0;
+    let mut bytes_unified: u64 = 0;
+
+    for (_, blob_path) in files {
+        blobs_scanned = blobs_scanned.saturating_add(1);
+        let (digest, file_bytes) = hash_file_streaming(&blob_path)?;
+
+        // If the blob filename itself is a 64-hex BLAKE3 digest, fail closed on corruption.
+        if let Some(fname) = blob_path.file_name().and_then(OsStr::to_str)
+            && validate_blake3_hex(fname).is_ok()
+            && !constant_time_eq(fname.as_bytes(), digest.as_bytes())
+        {
+            return Err(DistributedCaStoreError::DigestMismatch {
+                context: format!("unify-blob:{}", blob_path.display()),
+                expected: fname.to_string(),
+                actual: digest,
+            });
+        }
+
+        let target_path = local_cas_object_path(cas_dir, &digest)?;
+        if let Some(shard_dir) = target_path.parent() {
+            fs::create_dir_all(shard_dir).map_err(|source| DistributedCaStoreError::Io {
+                context: format!("create-cas-shard-dir:{}", shard_dir.display()),
+                source,
+            })?;
+        }
+
+        if target_path.exists() {
+            let (existing_digest, _) = hash_file_streaming(&target_path)?;
+            if !constant_time_eq(existing_digest.as_bytes(), digest.as_bytes()) {
+                return Err(DistributedCaStoreError::DigestMismatch {
+                    context: format!("unify-cas-existing:{}", target_path.display()),
+                    expected: digest,
+                    actual: existing_digest,
+                });
+            }
+            blobs_already_in_cas = blobs_already_in_cas.saturating_add(1);
+            bytes_unified = bytes_unified.saturating_add(file_bytes);
+            continue;
+        }
+
+        match fs::hard_link(&blob_path, &target_path) {
+            Ok(()) => {
+                blobs_hardlinked = blobs_hardlinked.saturating_add(1);
+                bytes_unified = bytes_unified.saturating_add(file_bytes);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (existing_digest, _) = hash_file_streaming(&target_path)?;
+                if !constant_time_eq(existing_digest.as_bytes(), digest.as_bytes()) {
+                    return Err(DistributedCaStoreError::DigestMismatch {
+                        context: format!("unify-cas-race:{}", target_path.display()),
+                        expected: digest,
+                        actual: existing_digest,
+                    });
+                }
+                blobs_already_in_cas = blobs_already_in_cas.saturating_add(1);
+                bytes_unified = bytes_unified.saturating_add(file_bytes);
+            }
+            Err(_) => {
+                copy_file_to_cas_atomic(&blob_path, &target_path)?;
+                blobs_copied_fallback = blobs_copied_fallback.saturating_add(1);
+                bytes_unified = bytes_unified.saturating_add(file_bytes);
+            }
+        }
+    }
+
+    Ok(UnifyCasBlobsReport {
+        schema: UNIFY_BLOBS_REPORT_SCHEMA.to_string(),
+        state_dir: state_dir.display().to_string(),
+        cas_dir: cas_dir.display().to_string(),
+        blobs_dir: blobs_dir.display().to_string(),
+        blobs_scanned,
+        blobs_hardlinked,
+        blobs_copied_fallback,
+        blobs_already_in_cas,
+        bytes_unified,
+        zero_double_storage: blobs_copied_fallback == 0,
+    })
+}
+
+/// Deterministically index every regular file in `dir` into Aspen CAS via idempotent
+/// UCAN-authenticated `PUT /v1/cas/objects/<b3>` and publish a canonical
+/// [`SyncedDirManifest`] returning its BLAKE3 manifest digest and JSON receipt.
+pub fn sync_dir_to_cas(
+    dir: &Path,
+    cas_url: &str,
+    manifest_key: Option<&str>,
+    timeout: Duration,
+) -> Result<SyncDirReceipt, DistributedCaStoreError> {
+    if !dir.is_dir() {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: dir.display().to_string(),
+            reason: "sync-dir target must be an existing directory".to_string(),
+        });
+    }
+    let validated_key = match manifest_key {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || trimmed.contains("..")
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(DistributedCaStoreError::InvalidManifest(format!("invalid sync-dir manifest key '{raw}'")));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let mut files = Vec::new();
+    collect_regular_files_deterministic(dir, dir, 0, &mut files)?;
+
+    let mut entries: Vec<SyncedDirFileEntry> = Vec::with_capacity(files.len());
+    let mut seen_digests: BTreeSet<String> = BTreeSet::new();
+    let mut objects_uploaded: u64 = 0;
+    let mut dedup_reused_objects: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let direct_limit = u64::try_from(DEFAULT_LARGE_BLOB_CHUNK_BYTES).unwrap_or(u64::MAX);
+
+    for (rel_path, file_path) in files {
+        let meta = fs::metadata(&file_path).map_err(|source| DistributedCaStoreError::Io {
+            context: format!("stat-sync-file:{}", file_path.display()),
+            source,
+        })?;
+        let file_len = meta.len();
+        total_bytes = total_bytes.saturating_add(file_len);
+
+        if file_len <= direct_limit {
+            let bytes = fs::read(&file_path).map_err(|source| DistributedCaStoreError::Io {
+                context: format!("read-sync-file:{}", file_path.display()),
+                source,
+            })?;
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            if seen_digests.contains(&digest) {
+                dedup_reused_objects = dedup_reused_objects.saturating_add(1);
+            } else {
+                cas_http_put_object(cas_url, &digest, &bytes, timeout)?;
+                let _ = seen_digests.insert(digest.clone());
+                objects_uploaded = objects_uploaded.saturating_add(1);
+            }
+            entries.push(SyncedDirFileEntry {
+                rel_path,
+                blake3: digest,
+                bytes: file_len,
+                chunked_manifest_blake3: None,
+            });
+        } else {
+            let large_receipt =
+                put_large_blob_to_cas(&file_path, None, DEFAULT_LARGE_BLOB_CHUNK_BYTES, cas_url, None, timeout)?;
+            objects_uploaded = objects_uploaded.saturating_add(
+                large_receipt.chunk_count.saturating_sub(large_receipt.dedup_reused_chunks).saturating_add(1),
+            );
+            dedup_reused_objects = dedup_reused_objects.saturating_add(large_receipt.dedup_reused_chunks);
+            entries.push(SyncedDirFileEntry {
+                rel_path,
+                blake3: large_receipt.file_blake3,
+                bytes: large_receipt.total_bytes,
+                chunked_manifest_blake3: Some(large_receipt.manifest_blake3),
+            });
+        }
+    }
+
+    let manifest = SyncedDirManifest {
+        schema: SYNC_DIR_MANIFEST_SCHEMA.to_string(),
+        manifest_key: validated_key.clone(),
+        file_count: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+        total_bytes,
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|error| DistributedCaStoreError::InvalidManifest(format!("serialize sync-dir manifest: {error}")))?;
+    if manifest_bytes.len() > MAX_LARGE_BLOB_MANIFEST_JSON_BYTES {
+        return Err(DistributedCaStoreError::BoundExceeded {
+            context: "sync_dir.manifest_json_bytes".to_string(),
+            actual: u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX),
+            max: u64::try_from(MAX_LARGE_BLOB_MANIFEST_JSON_BYTES).unwrap_or(u64::MAX),
+        });
+    }
+    let manifest_blake3 = blake3::hash(&manifest_bytes).to_hex().to_string();
+    cas_http_put_object(cas_url, &manifest_blake3, &manifest_bytes, timeout)?;
+    objects_uploaded = objects_uploaded.saturating_add(1);
+
+    Ok(SyncDirReceipt {
+        schema: SYNC_DIR_RECEIPT_SCHEMA.to_string(),
+        dir: dir.display().to_string(),
+        manifest_key: validated_key,
+        manifest_blake3,
+        files_indexed: manifest.file_count,
+        objects_uploaded,
+        dedup_reused_objects,
+        total_bytes,
+        cas_root_name: None,
+        cas_root_generation: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2295,5 +3567,287 @@ mod tests {
         });
         assert!(cas_down.is_unified);
         assert_eq!(cas_down.overlay_mode, OverlayStatusMode::LocalOnlyCasUnavailable);
+    }
+
+    #[test]
+    fn default_dest_store_dir_is_mantle_store() {
+        assert_eq!(DEFAULT_DEST_STORE_DIR, "/mantle/store");
+    }
+
+    #[test]
+    fn verified_chunked_blob_manifest_admits_valid_and_rejects_malformed() {
+        let c1 = blake3::hash(b"chunk-1").to_hex().to_string();
+        let c2 = blake3::hash(b"chunk-2").to_hex().to_string();
+        let file_digest = blake3::hash(b"chunk-1chunk-2").to_hex().to_string();
+        let valid = ChunkedBlobManifest {
+            schema: CHUNKED_BLOB_MANIFEST_SCHEMA.to_string(),
+            name: "model-q4.gguf".to_string(),
+            file_blake3: file_digest.clone(),
+            total_bytes: 14,
+            chunks: vec![
+                StoreChunkRef {
+                    blake3: c1.clone(),
+                    offset: 0,
+                    length: 7,
+                },
+                StoreChunkRef {
+                    blake3: c2.clone(),
+                    offset: 7,
+                    length: 7,
+                },
+            ],
+        };
+        let verified = VerifiedChunkedBlobManifest::verify_and_admit(valid.clone()).expect("valid manifest");
+        assert_eq!(verified.schema(), CHUNKED_BLOB_MANIFEST_SCHEMA);
+        assert_eq!(verified.name(), "model-q4.gguf");
+        assert_eq!(verified.file_blake3(), file_digest);
+        assert_eq!(verified.total_bytes(), 14);
+        assert_eq!(verified.chunks().len(), 2);
+
+        let json_bytes = verified.to_canonical_json_bytes().expect("serialize");
+        let reparsed = VerifiedChunkedBlobManifest::from_json_bytes_verified(&json_bytes).expect("reparse");
+        assert_eq!(reparsed, verified);
+
+        // Wrong schema rejected.
+        let mut bad_schema = valid.clone();
+        bad_schema.schema = "mantle.chunked-blob.v999".to_string();
+        assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_schema).is_err());
+
+        // Non-contiguous offset rejected.
+        let mut bad_offset = valid.clone();
+        bad_offset.chunks[1].offset = 8;
+        assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_offset).is_err());
+
+        // Zero-length chunk rejected.
+        let mut zero_chunk = valid.clone();
+        zero_chunk.chunks[0].length = 0;
+        assert!(VerifiedChunkedBlobManifest::verify_and_admit(zero_chunk).is_err());
+
+        // Total bytes mismatch rejected.
+        let mut bad_total = valid.clone();
+        bad_total.total_bytes = 999;
+        assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_total).is_err());
+
+        // Traversal name rejected.
+        let mut bad_name = valid.clone();
+        bad_name.name = "../evil.gguf".to_string();
+        assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_name).is_err());
+
+        // Invalid chunk digest rejected.
+        let mut bad_digest = valid;
+        bad_digest.chunks[0].blake3 = "not-hex".to_string();
+        assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_digest).is_err());
+    }
+
+    #[test]
+    fn unified_cas_blob_permit_enforces_path_safety_and_bans_legacy_split_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let cas_dir = temp.path().join("cas");
+        fs::create_dir_all(&state_dir).expect("create state");
+        fs::create_dir_all(&cas_dir).expect("create cas");
+
+        let permit = UnifiedCasBlobPermit::admit(&state_dir, &cas_dir).expect("safe dirs admitted");
+        assert!(permit.state_dir().is_dir());
+        assert!(permit.cas_dir().is_dir());
+
+        // Reject /nix/store, /run/secrets, traversal, relative, and legacy split dirs.
+        assert!(UnifiedCasBlobPermit::admit("/nix/store/abc", &cas_dir).is_err());
+        assert!(UnifiedCasBlobPermit::admit(&state_dir, "/nix/store/cas").is_err());
+        assert!(UnifiedCasBlobPermit::admit("/run/secrets/mantle", &cas_dir).is_err());
+        assert!(UnifiedCasBlobPermit::admit(&state_dir, "/run/secrets/cas").is_err());
+        assert!(UnifiedCasBlobPermit::admit("/var/lib/kiln-mantle/../etc", &cas_dir).is_err());
+        assert!(UnifiedCasBlobPermit::admit("relative/state", &cas_dir).is_err());
+        for banned in LEGACY_SPLIT_STATE_DIR_NAMES {
+            let legacy = format!("/var/lib/kiln-mantle/{banned}");
+            assert!(
+                UnifiedCasBlobPermit::admit(&legacy, &cas_dir).is_err(),
+                "legacy split state dir '{legacy}' must be rejected"
+            );
+            assert!(
+                UnifiedCasBlobPermit::admit(&state_dir, &legacy).is_err(),
+                "legacy split cas dir '{legacy}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn large_blob_http_and_local_cas_put_verify_get_round_trip() {
+        let server = MockCasHttpServer::spawn();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src_file = temp.path().join("weights-5mib.bin");
+
+        // Build a deterministic 5 MiB file spanning two 4 MiB chunks.
+        let mut payload = vec![0_u8; 5 * 1024 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8;
+        }
+        let expected_file_blake3 = blake3::hash(&payload).to_hex().to_string();
+        fs::write(&src_file, &payload).expect("write 5 MiB test blob");
+
+        let timeout = Duration::from_secs(5);
+        let put_receipt =
+            put_large_blob_to_cas(&src_file, None, DEFAULT_LARGE_BLOB_CHUNK_BYTES, &server.url, None, timeout)
+                .expect("put-large over HTTP");
+        assert_eq!(put_receipt.schema, LARGE_BLOB_PUT_RECEIPT_SCHEMA);
+        assert_eq!(put_receipt.file_blake3, expected_file_blake3);
+        assert_eq!(put_receipt.chunk_count, 2);
+        assert_eq!(put_receipt.total_bytes, 5 * 1024 * 1024);
+        assert_eq!(put_receipt.transport, "cas-http");
+
+        let verify_receipt = verify_large_blob_manifest(&put_receipt.manifest_blake3, &server.url, None, timeout)
+            .expect("verify-large over HTTP");
+        assert!(verify_receipt.verified);
+        assert_eq!(verify_receipt.file_blake3, expected_file_blake3);
+        assert_eq!(verify_receipt.chunk_count, 2);
+
+        let restored_path = temp.path().join("restored-http.bin");
+        let get_receipt =
+            get_large_blob_from_cas(&put_receipt.manifest_blake3, &restored_path, &server.url, None, timeout)
+                .expect("get-large over HTTP");
+        assert_eq!(get_receipt.file_blake3, expected_file_blake3);
+        assert_eq!(fs::read(&restored_path).expect("read restored"), payload);
+
+        // Local direct sharded CAS dir round-trip (zero HTTP overhead).
+        let local_cas = temp.path().join("local-cas");
+        fs::create_dir_all(&local_cas).expect("create local cas");
+        let local_put = put_large_blob_to_cas(
+            &src_file,
+            Some("gguf-asset.bin"),
+            DEFAULT_LARGE_BLOB_CHUNK_BYTES,
+            &server.url,
+            Some(&local_cas),
+            timeout,
+        )
+        .expect("put-large local cas");
+        assert_eq!(local_put.transport, "local-cas-dir");
+        assert_eq!(local_put.file_blake3, expected_file_blake3);
+
+        let local_verify =
+            verify_large_blob_manifest(&local_put.manifest_blake3, &server.url, Some(&local_cas), timeout)
+                .expect("verify-large local cas");
+        assert!(local_verify.verified);
+        assert_eq!(local_verify.source, "local-cas-dir");
+
+        let restored_local = temp.path().join("restored-local.bin");
+        let local_get = get_large_blob_from_cas(
+            &local_put.manifest_blake3,
+            &restored_local,
+            &server.url,
+            Some(&local_cas),
+            timeout,
+        )
+        .expect("get-large local cas");
+        assert_eq!(local_get.file_blake3, expected_file_blake3);
+        assert_eq!(fs::read(&restored_local).expect("read restored local"), payload);
+
+        // Tamper a chunk on disk in local CAS and ensure verify/get fail closed.
+        let manifest_raw = read_local_cas_object_verified(&local_cas, &local_put.manifest_blake3)
+            .expect("read manifest")
+            .expect("manifest exists");
+        let verified_manifest =
+            VerifiedChunkedBlobManifest::from_json_bytes_verified(&manifest_raw).expect("parse manifest");
+        let first_chunk_path = local_cas_object_path(&local_cas, &verified_manifest.chunks()[0].blake3).expect("path");
+        let mut corrupted = fs::read(&first_chunk_path).expect("read chunk");
+        corrupted[0] ^= 0xff;
+        fs::write(&first_chunk_path, corrupted).expect("corrupt chunk");
+
+        let tampered_dest = temp.path().join("never-written.bin");
+        assert!(matches!(
+            verify_large_blob_manifest(&local_put.manifest_blake3, &server.url, Some(&local_cas), timeout),
+            Err(DistributedCaStoreError::DigestMismatch { .. })
+        ));
+        assert!(matches!(
+            get_large_blob_from_cas(&local_put.manifest_blake3, &tampered_dest, &server.url, Some(&local_cas), timeout,),
+            Err(DistributedCaStoreError::DigestMismatch { .. })
+        ));
+        assert!(!tampered_dest.exists(), "dest must not be touched on digest failure");
+    }
+
+    #[test]
+    fn unify_local_blobs_into_cas_hardlinks_with_zero_double_storage() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let cas_dir = temp.path().join("cas");
+        let blobs_dir = state_dir.join("blobs");
+        fs::create_dir_all(blobs_dir.join("nested")).expect("create nested blobs");
+        fs::create_dir_all(&cas_dir).expect("create cas");
+
+        let blob_a = b"alpha-mantle-blob-bytes";
+        let digest_a = blake3::hash(blob_a).to_hex().to_string();
+        let path_a = blobs_dir.join(&digest_a);
+        fs::write(&path_a, blob_a).expect("write blob a");
+
+        let blob_b = b"beta-nested-blob-payload";
+        let digest_b = blake3::hash(blob_b).to_hex().to_string();
+        let path_b = blobs_dir.join("nested").join("beta.bin");
+        fs::write(&path_b, blob_b).expect("write blob b");
+
+        let permit = UnifiedCasBlobPermit::admit(&state_dir, &cas_dir).expect("admit permit");
+        let first = unify_local_blobs_into_cas(&permit).expect("first unify");
+        assert_eq!(first.schema, UNIFY_BLOBS_REPORT_SCHEMA);
+        assert_eq!(first.blobs_scanned, 2);
+        assert_eq!(first.blobs_hardlinked, 2);
+        assert_eq!(first.blobs_copied_fallback, 0);
+        assert_eq!(first.blobs_already_in_cas, 0);
+        assert_eq!(first.bytes_unified, u64::try_from(blob_a.len() + blob_b.len()).expect("len"));
+        assert!(first.zero_double_storage);
+
+        let cas_obj_a = local_cas_object_path(&cas_dir, &digest_a).expect("obj a path");
+        let cas_obj_b = local_cas_object_path(&cas_dir, &digest_b).expect("obj b path");
+        assert_eq!(fs::read(&cas_obj_a).expect("read cas a"), blob_a);
+        assert_eq!(fs::read(&cas_obj_b).expect("read cas b"), blob_b);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_ino = fs::metadata(&path_a).expect("stat src").ino();
+            let dst_ino = fs::metadata(&cas_obj_a).expect("stat dst").ino();
+            assert_eq!(src_ino, dst_ino, "hardlinked CAS object must share inode (zero double storage)");
+        }
+
+        // Second run must be idempotent.
+        let second = unify_local_blobs_into_cas(&permit).expect("second unify");
+        assert_eq!(second.blobs_scanned, 2);
+        assert_eq!(second.blobs_hardlinked, 0);
+        assert_eq!(second.blobs_already_in_cas, 2);
+        assert!(second.zero_double_storage);
+
+        // Corrupted 64-hex named blob fails closed.
+        let corrupt_digest = blake3::hash(b"expected").to_hex().to_string();
+        fs::write(blobs_dir.join(&corrupt_digest), b"tampered").expect("write corrupt blob");
+        assert!(matches!(unify_local_blobs_into_cas(&permit), Err(DistributedCaStoreError::DigestMismatch { .. })));
+    }
+
+    #[test]
+    fn sync_dir_to_cas_indexes_directory_deterministically_with_dedup() {
+        let server = MockCasHttpServer::spawn();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = temp.path().join("vein-deps");
+        fs::create_dir_all(cache_dir.join("sub")).expect("create sub");
+
+        fs::write(cache_dir.join("a.bin"), b"identical-dep-bytes").expect("write a");
+        fs::write(cache_dir.join("b.bin"), b"identical-dep-bytes").expect("write b");
+        fs::write(cache_dir.join("sub/c.bin"), b"unique-dep-payload").expect("write c");
+
+        let timeout = Duration::from_secs(5);
+        let r1 = sync_dir_to_cas(&cache_dir, &server.url, Some("vein-cache"), timeout).expect("sync-dir 1");
+        let r2 = sync_dir_to_cas(&cache_dir, &server.url, Some("vein-cache"), timeout).expect("sync-dir 2");
+        assert_eq!(r1.schema, SYNC_DIR_RECEIPT_SCHEMA);
+        assert_eq!(r1.manifest_blake3, r2.manifest_blake3, "sync-dir manifest must be deterministic");
+        assert_eq!(r1.files_indexed, 3);
+        assert_eq!(r1.dedup_reused_objects, 1);
+        assert_eq!(r1.objects_uploaded, 3, "2 unique file objects + 1 manifest object");
+
+        let manifest_bytes = cas_http_get_object(&server.url, &r1.manifest_blake3, timeout)
+            .expect("get manifest")
+            .expect("manifest stored in CAS");
+        let manifest: SyncedDirManifest = serde_json::from_slice(&manifest_bytes).expect("parse dir manifest");
+        assert_eq!(manifest.schema, SYNC_DIR_MANIFEST_SCHEMA);
+        assert_eq!(manifest.manifest_key.as_deref(), Some("vein-cache"));
+        assert_eq!(manifest.entries.len(), 3);
+        assert_eq!(manifest.entries[0].rel_path, "a.bin");
+        assert_eq!(manifest.entries[1].rel_path, "b.bin");
+        assert_eq!(manifest.entries[2].rel_path, "sub/c.bin");
     }
 }
