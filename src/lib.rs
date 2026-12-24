@@ -1852,6 +1852,7 @@ pub mod blake3_merkle_sync;
 pub mod blake3_primitives;
 pub mod blake3_sha256_bridge;
 pub mod ca_store_cmd;
+pub mod ca_tree_cmd;
 pub mod cargo_full_executor;
 pub mod cargo_lock_lowering;
 pub mod cas_test_runner;
