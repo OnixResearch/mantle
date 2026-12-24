@@ -1,0 +1,90 @@
+{
+  "schema": "mantle.dominance-baseline.v1",
+  "repo": "OnixResearch/mantle",
+  "recorded_at_utc": "2026-12-24T04:07:50Z",
+  "mantle_bin": "/nix/store/2zq1r65fjrmjsf59ims0zf9g5rfbki2c-mantle-5642ab4bf-x86_64/bin/mantle",
+  "recorded_metrics": {
+    "macro_bench": {
+      "devshell_check_wall_ms": 46.707,
+      "devshell_check_internal_ms": 30.097,
+      "devshell_exec_cargo_wall_ms": 73.234,
+      "cold_flake_baseline_ms": 7.5e+4,
+      "devshell_speedup_vs_cold_flake": 1024.1,
+      "nix_invocations": 0
+    },
+    "proofs_tcb": {
+      "tcb_checks_passed": 8,
+      "verus_modules_verified": 7,
+      "verus_verified_total": 197,
+      "verus_errors_total": 0,
+      "verus_rlimit": 30,
+      "verus_no_cheating": true
+    },
+    "adversarial_repro": {
+      "proofs_passed": 6,
+      "proofs_total": 6,
+      "elapsed_ms": 15435.586
+    },
+    "fleet_quorum_delta": {
+      "mmap_rayon_mibs": 20705.53,
+      "blake3_mibs": 29938.22,
+      "blake3_vs_sha256_speedup": 13.41,
+      "wire_reduction_ratio": 975.93,
+      "poisoned_chunks_rejected": 1,
+      "merkle_dir_speedup_inc_vs_cold": 695.5,
+      "chunk_cas_dedup_ratio": 33.68,
+      "repro_attestation_mode": "cross_host_2of2_ed25519",
+      "repro_quorum_decision": "promote_trusted",
+      "repro_crates_verified": 3,
+      "repro_divergent_count": 0,
+      "repro_hermetic_sandbox": true,
+      "repro_elapsed_ms": 432.042
+    },
+    "zero_nix_store": {
+      "ratchet_checks_passed": 4,
+      "total_nix_invocations": 0,
+      "nix_file_count": 15,
+      "benchmarks_nix_invocations": 0,
+      "dual_prefix_nar_hash_identical": true,
+      "dual_prefix_blake3_identical": true
+    }
+  },
+  "ratchet_bounds": {
+    "macro_bench": {
+      "max_nix_invocations": 0,
+      "max_devshell_check_wall_ms": 1e+3,
+      "max_devshell_exec_cargo_wall_ms": 2e+3,
+      "min_devshell_speedup_vs_cold_flake": 50.0
+    },
+    "proofs_tcb": {
+      "min_tcb_checks_passed": 8,
+      "min_verus_modules_verified": 7,
+      "min_verus_verified_total": 197,
+      "max_verus_errors_total": 0
+    },
+    "adversarial_repro": {
+      "min_proofs_passed": 6,
+      "max_nix_invocations": 0
+    },
+    "fleet_quorum_delta": {
+      "min_mmap_rayon_mibs": 1.5e+4,
+      "min_blake3_vs_sha256_speedup": 10.0,
+      "min_wire_reduction_ratio": 5e+2,
+      "min_poisoned_chunks_rejected": 1,
+      "min_merkle_dir_speedup_inc_vs_cold": 1e+2,
+      "min_chunk_cas_dedup_ratio": 30.0,
+      "min_repro_crates_verified": 3,
+      "max_repro_divergent_count": 0,
+      "require_hermetic_sandbox": true,
+      "require_promote_trusted": true,
+      "require_cross_host_when_peers_provided": true
+    },
+    "zero_nix_store": {
+      "max_total_nix_invocations": 0,
+      "min_ratchet_checks_passed": 4,
+      "max_nix_file_count": 15,
+      "max_benchmarks_nix_invocations": 0,
+      "require_dual_prefix_hash_parity": true
+    }
+  }
+}
