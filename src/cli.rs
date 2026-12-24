@@ -5660,6 +5660,9 @@ pub fn main() -> ExitCode {
     if let Some(code) = try_fast_direnv_export_main() {
         return code;
     }
+    if let Some(code) = crate::ca_store_cmd::try_main() {
+        return code;
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     let mut args = Args::parse();
     debug_assert!(std::env::args_os().len() >= 1);

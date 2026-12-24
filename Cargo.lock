@@ -2560,6 +2560,7 @@ dependencies = [
  "crunch-attestation-core",
  "crunch-composition-core",
  "crunch-delta",
+ "crunch-delta-core",
  "crunch-gc-core",
  "crunch-nar",
  "crunch-overlay-core",

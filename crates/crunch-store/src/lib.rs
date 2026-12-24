@@ -21,6 +21,7 @@ mod closure;
 mod commit_tree;
 mod completeness;
 mod composition;
+pub mod distributed_ca_store;
 mod error;
 mod export;
 #[cfg(test)]

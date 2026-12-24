@@ -18,6 +18,7 @@ crunch-action-result-core = { path = "../crunch-action-result-core" }
 crunch-attestation = { path = "../crunch-attestation" }
 crunch-attestation-core = { path = "../crunch-attestation-core" }
 crunch-composition-core = { path = "../crunch-composition-core" }
+crunch-delta-core = { path = "../crunch-delta-core" }
 crunch-gc-core = { path = "../crunch-gc-core" }
 crunch-nar = { path = "../crunch-nar" }
 crunch-overlay-core = { path = "../crunch-overlay-core" }
