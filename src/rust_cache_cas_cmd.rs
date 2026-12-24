@@ -247,6 +247,8 @@ pub(crate) fn start_cas_server_with_options(
     };
 
     let mut server = CasHttpServer::bind(SocketAddr::V4(validated_bind), input.store.to_path_buf())
+        .map_err(|error| RunError::Build(error.to_string()))?
+        .with_ucan_verifying_key_from_env()
         .map_err(|error| RunError::Build(error.to_string()))?;
 
     let read_through_peers = if let Some((manifest, local_host)) = read_through_spec {

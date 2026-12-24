@@ -35,6 +35,7 @@ pub mod rustc_argv;
 pub mod sealed_crate_name;
 pub mod sealed_store_hash;
 pub mod slots;
+pub mod ucan;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -152,6 +153,14 @@ pub use repro_diff::evaluate_perturb_check_results;
 pub use repro_diff::scan_dwarf_string_section_path_leaks;
 use serde::Deserialize;
 use serde::Serialize;
+pub use ucan::UCAN_SCHEMA_V1;
+pub use ucan::UcanCapability;
+pub use ucan::UcanError;
+pub use ucan::UcanPayload;
+pub use ucan::VerifiedUcan;
+pub use ucan::mint_ucan_token;
+pub use ucan::parse_ucan_authorization_header;
+pub use ucan::verify_ucan_token;
 
 pub mod shared;
 pub mod wrapper;

@@ -5675,6 +5675,9 @@ pub fn main() -> ExitCode {
     if let Some(code) = crate::ca_root_cmd::try_dispatch_ca_root_main() {
         return code;
     }
+    if let Some(code) = crate::ucan_cmd::try_ucan_cli_main() {
+        return code;
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     let mut args = Args::parse();
     debug_assert!(std::env::args_os().len() >= 1);

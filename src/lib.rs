@@ -1760,6 +1760,7 @@ mod test_sentinel;
 )]
 mod transcript_cmd;
 mod trusted_keys;
+mod ucan_cmd;
 pub mod user_profile_cmd;
 // Vendor manifests preserve heterogeneous source identities and compatibility-only validation
 // branches.

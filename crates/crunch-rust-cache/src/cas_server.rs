@@ -25,6 +25,8 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::cas_http::CAS_HEALTH_PATH;
@@ -55,6 +57,12 @@ use crunch_rust_cache_core::fleet_peers::rank_peers_for_host;
 use crunch_rust_cache_core::shared::SHARED_RUST_ENVELOPE_REF_PREFIX;
 use crunch_rust_cache_core::shared::SignedRustResultEnvelope;
 use crunch_rust_cache_core::shared::validate_signed_rust_result_envelope;
+use crunch_rust_cache_core::ucan::UCAN_ED25519_KEY_BYTES;
+use crunch_rust_cache_core::ucan::UcanCapability;
+use crunch_rust_cache_core::ucan::decode_ed25519_key_hex;
+use crunch_rust_cache_core::ucan::parse_ucan_authorization_header;
+use crunch_rust_cache_core::ucan::verify_ucan_token;
+use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -76,6 +84,10 @@ const MAX_ERROR_BODY_BYTES: usize = 4_096;
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 const CAS_HTTP_WORKER_THREADS: usize = 16;
 const CAS_HTTP_PENDING_QUEUE_CAP: usize = 128;
+
+/// Optional environment variable configuring a 64-hex Ed25519 verifying key
+/// for `Authorization: Ucan <token>` enforcement on `CasHttpServer` `PUT` routes.
+pub const MANTLE_CAS_UCAN_VERIFYING_KEY_ENV: &str = "MANTLE_CAS_UCAN_VERIFYING_KEY";
 
 fn constant_time_eq_bytes(provided: &[u8], expected: &[u8]) -> bool {
     if provided.len() != expected.len() {
@@ -657,6 +669,7 @@ pub struct CasHttpServer {
     transport_mode: CasTransportMode,
     read_through: Option<Arc<CasReadThroughConfig>>,
     put_bearer_token: Option<Arc<String>>,
+    ucan_verifying_key: Option<[u8; UCAN_ED25519_KEY_BYTES]>,
 }
 
 impl CasHttpServer {
@@ -702,6 +715,7 @@ impl CasHttpServer {
             transport_mode,
             read_through: None,
             put_bearer_token: None,
+            ucan_verifying_key: None,
         })
     }
 
@@ -714,6 +728,36 @@ impl CasHttpServer {
             self.put_bearer_token = Some(Arc::new(tok));
         }
         self
+    }
+
+    /// Configure a trusted Ed25519 verifying key (64 lowercase hex characters)
+    /// for `Authorization: Ucan <token>` capability verification on `PUT` requests.
+    ///
+    /// Fails closed if `verifying_key_hex` is not a valid 32-byte Ed25519 public key.
+    pub fn with_ucan_verifying_key(mut self, verifying_key_hex: impl Into<String>) -> Result<Self, CasServerError> {
+        let raw = verifying_key_hex.into();
+        let key_bytes = decode_ed25519_key_hex(&raw).map_err(|err| {
+            CasServerError::Protocol(CasHttpError::MalformedRequest(format!("invalid-ucan-verifying-key:{err}")))
+        })?;
+        VerifyingKey::from_bytes(&key_bytes).map_err(|_| {
+            CasServerError::Protocol(CasHttpError::MalformedRequest(
+                "invalid-ucan-verifying-key:invalid-ed25519-point".to_string(),
+            ))
+        })?;
+        self.ucan_verifying_key = Some(key_bytes);
+        Ok(self)
+    }
+
+    /// Optionally configure the UCAN verifying key from `MANTLE_CAS_UCAN_VERIFYING_KEY`
+    /// when the environment variable is set and non-empty.
+    pub fn with_ucan_verifying_key_from_env(self) -> Result<Self, CasServerError> {
+        match std::env::var(MANTLE_CAS_UCAN_VERIFYING_KEY_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => self.with_ucan_verifying_key(raw),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(self),
+            Err(std::env::VarError::NotUnicode(_)) => Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                "invalid-ucan-verifying-key:non-utf8-env".to_string(),
+            ))),
+        }
     }
 
     /// Enable bounded 1-hop BLAKE3-verified read-through peer fetching on local
@@ -806,7 +850,10 @@ impl CasHttpServer {
             &self.metrics,
             self.transport_mode,
             self.read_through.as_deref(),
-            self.put_bearer_token.as_deref().map(String::as_str),
+            PutAuthConfig {
+                put_bearer_token: self.put_bearer_token.as_deref().map(String::as_str),
+                ucan_verifying_key: self.ucan_verifying_key.as_ref(),
+            },
         )
     }
 
@@ -822,6 +869,7 @@ impl CasHttpServer {
         let transport_mode = self.transport_mode;
         let read_through = self.read_through;
         let put_bearer_token = self.put_bearer_token;
+        let ucan_verifying_key = self.ucan_verifying_key;
 
         let (tx, rx) = mpsc::sync_channel::<TcpStream>(CAS_HTTP_PENDING_QUEUE_CAP);
         let rx = Arc::new(Mutex::new(rx));
@@ -852,7 +900,10 @@ impl CasHttpServer {
                             &metrics_worker,
                             transport_mode,
                             read_through_worker.as_deref(),
-                            put_token_worker.as_deref().map(String::as_str),
+                            PutAuthConfig {
+                                put_bearer_token: put_token_worker.as_deref().map(String::as_str),
+                                ucan_verifying_key: ucan_verifying_key.as_ref(),
+                            },
                         );
                     }
                 })
@@ -963,6 +1014,7 @@ pub struct CasHttpClient {
     transport_mode: CasTransportMode,
     iroh_transport: Option<Arc<dyn IrohCasTransport>>,
     no_forward: bool,
+    ucan_token: Option<String>,
 }
 
 impl Default for CasHttpClient {
@@ -981,7 +1033,18 @@ impl CasHttpClient {
             transport_mode: CasTransportMode::DualStack,
             iroh_transport: None,
             no_forward: false,
+            ucan_token: None,
         }
+    }
+
+    /// Attach an Ed25519 UCAN token sent as `Authorization: Ucan <token>` on `PUT` requests.
+    #[must_use]
+    pub fn with_ucan_token(mut self, token: impl Into<String>) -> Self {
+        let tok = token.into();
+        if !tok.trim().is_empty() {
+            self.ucan_token = Some(tok);
+        }
+        self
     }
 
     /// Emit `X-Mantle-Cas-No-Forward: 1` on requests so peer servers do not
@@ -1425,8 +1488,12 @@ impl CasHttpClient {
         } else {
             ""
         };
+        let auth_hdr = match (method, self.ucan_token.as_deref()) {
+            ("PUT", Some(token)) => format!("Authorization: Ucan {token}\r\n"),
+            _ => String::new(),
+        };
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{no_forward_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{no_forward_hdr}{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).map_err(|source| CasServerError::Io {
@@ -1448,13 +1515,53 @@ impl CasHttpClient {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PutAuthConfig<'a> {
+    put_bearer_token: Option<&'a str>,
+    ucan_verifying_key: Option<&'a [u8; UCAN_ED25519_KEY_BYTES]>,
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_secs())
+}
+
+fn extract_ucan_header<'a>(header_lines: &[&'a str]) -> Option<Result<&'a str, &'static str>> {
+    header_lines.iter().find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("authorization") {
+            return None;
+        }
+        let scheme = val.trim().split_whitespace().next().unwrap_or("");
+        if !scheme.eq_ignore_ascii_case("ucan") {
+            return None;
+        }
+        Some(parse_ucan_authorization_header(val).ok_or("ucan-malformed-token"))
+    })
+}
+
 fn authorize_put_request(
     header_lines: &[&str],
+    request_path: &str,
     local_addr: SocketAddrV4,
     peer_is_loopback: bool,
-    put_bearer_token: Option<&str>,
+    auth: PutAuthConfig<'_>,
+    now_secs: u64,
 ) -> Result<(), (u16, &'static str, &'static str)> {
-    if let Some(expected_token) = put_bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(ucan_header) = extract_ucan_header(header_lines) {
+        let token = match ucan_header {
+            Ok(token) => token,
+            Err(code) => return Err((401, "Unauthorized", code)),
+        };
+        let Some(verifying_key) = auth.ucan_verifying_key else {
+            return Err((401, "Unauthorized", "ucan-verifying-key-not-configured"));
+        };
+        return match verify_ucan_token(token, verifying_key, UcanCapability::CasPut, request_path, now_secs) {
+            Ok(_verified) => Ok(()),
+            Err(err) => Err((err.http_status_code(), err.http_reason_phrase(), err.code())),
+        };
+    }
+
+    if let Some(expected_token) = auth.put_bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
         let provided = header_lines.iter().find_map(|line| {
             let (name, val) = line.split_once(':')?;
             if !name.trim().eq_ignore_ascii_case("authorization") {
@@ -1473,6 +1580,11 @@ fn authorize_put_request(
         }
         return Ok(());
     }
+
+    if auth.ucan_verifying_key.is_some() {
+        return Err((401, "Unauthorized", "missing-ucan-token"));
+    }
+
     if !local_addr.ip().is_loopback() || !peer_is_loopback {
         return Err((403, "Forbidden", "non-loopback-put-requires-bearer-auth"));
     }
@@ -1486,7 +1598,7 @@ fn handle_connection(
     metrics: &CasMetrics,
     transport_mode: CasTransportMode,
     read_through: Option<&CasReadThroughConfig>,
-    put_bearer_token: Option<&str>,
+    auth: PutAuthConfig<'_>,
 ) -> Result<(), CasServerError> {
     handle_connection_with_timeout(
         stream,
@@ -1495,7 +1607,7 @@ fn handle_connection(
         metrics,
         transport_mode,
         read_through,
-        put_bearer_token,
+        auth,
         DEFAULT_IO_TIMEOUT,
     )
 }
@@ -1508,7 +1620,7 @@ fn handle_connection_with_timeout(
     metrics: &CasMetrics,
     transport_mode: CasTransportMode,
     read_through: Option<&CasReadThroughConfig>,
-    put_bearer_token: Option<&str>,
+    auth: PutAuthConfig<'_>,
     io_timeout: Duration,
 ) -> Result<(), CasServerError> {
     configure_stream_timeouts(&stream, io_timeout)?;
@@ -1614,9 +1726,15 @@ fn handle_connection_with_timeout(
             Err(error) => write_internal_error(&mut stream, &error.to_string()),
         },
         CasRequest::PutObject(id) => {
-            if let Err((status, reason, detail)) =
-                authorize_put_request(&header_lines, local_addr, peer_is_loopback, put_bearer_token)
-            {
+            let request_path = id.object_path();
+            if let Err((status, reason, detail)) = authorize_put_request(
+                &header_lines,
+                &request_path,
+                local_addr,
+                peer_is_loopback,
+                auth,
+                current_unix_secs(),
+            ) {
                 let body = serde_json::to_vec(&ErrorBody {
                     error: "auth-rejected".to_string(),
                     detail: detail.to_string(),
@@ -1736,9 +1854,15 @@ fn handle_connection_with_timeout(
             }
         }
         CasRequest::PutSharedRust(route) => {
-            if let Err((status, reason, detail)) =
-                authorize_put_request(&header_lines, local_addr, peer_is_loopback, put_bearer_token)
-            {
+            let request_path = route.canonical_path();
+            if let Err((status, reason, detail)) = authorize_put_request(
+                &header_lines,
+                &request_path,
+                local_addr,
+                peer_is_loopback,
+                auth,
+                current_unix_secs(),
+            ) {
                 let body = serde_json::to_vec(&ErrorBody {
                     error: "auth-rejected".to_string(),
                     detail: detail.to_string(),
@@ -1797,9 +1921,15 @@ fn handle_connection_with_timeout(
             Err(error) => write_internal_error(&mut stream, &error.to_string()),
         },
         CasRequest::PutKeyed { namespace, key } => {
-            if let Err((status, reason, detail)) =
-                authorize_put_request(&header_lines, local_addr, peer_is_loopback, put_bearer_token)
-            {
+            let request_path = namespace.canonical_path(&key);
+            if let Err((status, reason, detail)) = authorize_put_request(
+                &header_lines,
+                &request_path,
+                local_addr,
+                peer_is_loopback,
+                auth,
+                current_unix_secs(),
+            ) {
                 let body = serde_json::to_vec(&ErrorBody {
                     error: "auth-rejected".to_string(),
                     detail: detail.to_string(),
@@ -3425,21 +3555,37 @@ mod tests {
 
         // 3. Non-loopback PUT refused when no bearer token is configured.
         let tailscale_addr = SocketAddrV4::new(std::net::Ipv4Addr::new(100, 64, 0, 10), 7780);
+        let sample_path = "/v1/cas/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         assert_eq!(
-            authorize_put_request(&[], tailscale_addr, false, None),
+            authorize_put_request(&[], sample_path, tailscale_addr, false, PutAuthConfig::default(), 1_700_000_000),
             Err((403, "Forbidden", "non-loopback-put-requires-bearer-auth"))
         );
         assert_eq!(
             authorize_put_request(
                 &["Authorization: Bearer secret-cas-tok"],
+                sample_path,
                 tailscale_addr,
                 false,
-                Some("secret-cas-tok")
+                PutAuthConfig {
+                    put_bearer_token: Some("secret-cas-tok"),
+                    ucan_verifying_key: None,
+                },
+                1_700_000_000,
             ),
             Ok(())
         );
         assert_eq!(
-            authorize_put_request(&["Authorization: Bearer wrong"], tailscale_addr, false, Some("secret-cas-tok")),
+            authorize_put_request(
+                &["Authorization: Bearer wrong"],
+                sample_path,
+                tailscale_addr,
+                false,
+                PutAuthConfig {
+                    put_bearer_token: Some("secret-cas-tok"),
+                    ucan_verifying_key: None,
+                },
+                1_700_000_000,
+            ),
             Err((401, "Unauthorized", "invalid-bearer-token"))
         );
 
@@ -3541,5 +3687,153 @@ mod tests {
         assert!(elapsed2 < Duration::from_millis(900), "body timeout took too long: {elapsed2:?}");
         drop(server_stream2);
         let _ = body_dripper.join();
+    }
+
+    #[test]
+    fn cas_server_ucan_enforces_ed25519_capability_expiry_and_resource_attenuation() {
+        use crunch_rust_cache_core::ucan::UCAN_SCHEMA_V1;
+        use crunch_rust_cache_core::ucan::UcanCapability;
+        use crunch_rust_cache_core::ucan::UcanPayload;
+        use crunch_rust_cache_core::ucan::encode_ed25519_key_hex;
+        use crunch_rust_cache_core::ucan::mint_ucan_token;
+        use ed25519_dalek::SigningKey;
+
+        let root = TempDir::new().expect("tempdir");
+        let seed = [42_u8; 32];
+        let wrong_seed = [99_u8; 32];
+        let verifying_key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let wrong_verifying_key = SigningKey::from_bytes(&wrong_seed).verifying_key().to_bytes();
+        let vk_hex = encode_ed25519_key_hex(&verifying_key);
+        let wrong_vk_hex = encode_ed25519_key_hex(&wrong_verifying_key);
+        let now = current_unix_secs();
+
+        // Reject invalid verifying key hex fail-closed on server construction.
+        let bad_server =
+            CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), root.path().join("store-bad"))
+                .expect("bind bad")
+                .with_ucan_verifying_key("not-a-valid-key");
+        assert!(bad_server.is_err());
+
+        // Spawn loopback server requiring Ed25519 UCAN verification (and preserving bearer compat).
+        let handle = CasHttpServer::bind(SocketAddr::from_str("127.0.0.1:0").unwrap(), root.path().join("store-ucan"))
+            .expect("bind cas ucan")
+            .with_ucan_verifying_key(&vk_hex)
+            .expect("configure ucan key")
+            .spawn()
+            .expect("spawn cas ucan");
+        let addr = SocketAddr::V4(handle.local_addr());
+
+        let send_put_with_auth = |path: &str, body: &[u8], auth_header: Option<&str>| -> (u16, Vec<u8>) {
+            let mut stream = TcpStream::connect(addr).expect("connect ucan put");
+            let auth_line = auth_header.map_or_else(String::new, |h| format!("Authorization: {h}\r\n"));
+            let req = format!(
+                "PUT {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write head");
+            stream.write_all(body).expect("write body");
+            stream.flush().expect("flush");
+            read_http_response(&mut stream, Duration::from_secs(5)).expect("read response")
+        };
+
+        let obj_bytes = b"capability-addressed-cas-object-v1";
+        let obj_id = CasObjectId::from_bytes(obj_bytes);
+        let obj_path = obj_id.object_path();
+
+        // 1. Missing Authorization fails closed with 401.
+        let (status, _) = send_put_with_auth(&obj_path, obj_bytes, None);
+        assert_eq!(status, 401);
+
+        // 2. Valid cas:put UCAN scoped to /v1/cas/ succeeds (200) and stores object.
+        let valid_token = mint_ucan_token(&seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: vk_hex.clone(),
+            audience: "aspen2".to_string(),
+            capabilities: vec![UcanCapability::CasPut],
+            resource_prefix: "/v1/cas/".to_string(),
+            issued_at_secs: now.saturating_sub(30),
+            expires_at_secs: now.saturating_add(300),
+            nonce_hex: "0123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint valid token");
+
+        let client = CasHttpClient::default().with_ucan_token(&valid_token);
+        client.put_object(addr, &obj_id, obj_bytes).expect("valid UCAN PUT must succeed");
+        let fetched = client.get_object(addr, &obj_id).expect("get stored object").expect("object present");
+        assert_eq!(fetched, obj_bytes);
+
+        // 3. Expired UCAN token is rejected fail-closed (401).
+        let expired_token = mint_ucan_token(&seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: vk_hex.clone(),
+            audience: "aspen2".to_string(),
+            capabilities: vec![UcanCapability::CasPut],
+            resource_prefix: "/v1/cas/".to_string(),
+            issued_at_secs: now.saturating_sub(600),
+            expires_at_secs: now.saturating_sub(1),
+            nonce_hex: "1123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint expired token");
+        let (status, _) = send_put_with_auth(&obj_path, obj_bytes, Some(&format!("Ucan {expired_token}")));
+        assert_eq!(status, 401);
+
+        // 4. Token signed by wrong key / tampered signature is rejected fail-closed (401).
+        let wrong_key_token = mint_ucan_token(&wrong_seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: wrong_vk_hex,
+            audience: "aspen2".to_string(),
+            capabilities: vec![UcanCapability::CasPut],
+            resource_prefix: "/v1/cas/".to_string(),
+            issued_at_secs: now.saturating_sub(30),
+            expires_at_secs: now.saturating_add(300),
+            nonce_hex: "2123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint wrong-key token");
+        let (status, _) = send_put_with_auth(&obj_path, obj_bytes, Some(&format!("Ucan {wrong_key_token}")));
+        assert_eq!(status, 401);
+
+        let (p, s) = valid_token.split_once('.').expect("token segments");
+        let tampered_sig = format!("{p}.{}{}", if s.starts_with('a') { 'b' } else { 'a' }, &s[1..]);
+        let (status, _) = send_put_with_auth(&obj_path, obj_bytes, Some(&format!("Ucan {tampered_sig}")));
+        assert_eq!(status, 401);
+
+        // 5. Token missing cas:put capability (only receipt:append) is rejected fail-closed (403).
+        let wrong_cap_token = mint_ucan_token(&seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: vk_hex.clone(),
+            audience: "aspen2".to_string(),
+            capabilities: vec![UcanCapability::ReceiptAppend],
+            resource_prefix: "/v1/cas/".to_string(),
+            issued_at_secs: now.saturating_sub(30),
+            expires_at_secs: now.saturating_add(300),
+            nonce_hex: "3123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint wrong-cap token");
+        let (status, _) = send_put_with_auth(&obj_path, obj_bytes, Some(&format!("Ucan {wrong_cap_token}")));
+        assert_eq!(status, 403);
+
+        // 6. Narrowed resource /v1/cas/eval-cache/ is REJECTED on /v1/cas/objects/ (403) but ADMITTED on
+        //    /v1/cas/eval-cache/<b3>.json (200).
+        let eval_only_token = mint_ucan_token(&seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: vk_hex,
+            audience: "aspen2".to_string(),
+            capabilities: vec![UcanCapability::CasPut],
+            resource_prefix: "/v1/cas/eval-cache/".to_string(),
+            issued_at_secs: now.saturating_sub(30),
+            expires_at_secs: now.saturating_add(300),
+            nonce_hex: "4123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint narrowed eval-cache token");
+        let (status, _) = send_put_with_auth(&obj_path, obj_bytes, Some(&format!("Ucan {eval_only_token}")));
+        assert_eq!(status, 403);
+
+        let eval_key = "b".repeat(64);
+        let eval_path = format!("/v1/cas/eval-cache/{eval_key}.json");
+        let (status, _) =
+            send_put_with_auth(&eval_path, br#"{"cached":true}"#, Some(&format!("Ucan {eval_only_token}")));
+        assert_eq!(status, 200);
+
+        handle.shutdown();
     }
 }
