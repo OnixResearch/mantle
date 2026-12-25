@@ -2052,6 +2052,7 @@ dependencies = [
 name = "crunch-delta-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "pretty_assertions",
 ]
 
