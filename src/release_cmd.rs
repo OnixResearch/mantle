@@ -113,22 +113,22 @@ pub(crate) fn cmd_release(
     // filesystem, process, or transport capability.
     crate::command_input::admit_release_action_or_block(&action)?;
     match action {
-        crate::ReleaseAction::Create { .. } => cmd_release_create(context, release_create_command(action)?),
-        crate::ReleaseAction::Verify { .. } => {
+        crate::ReleaseAction::Create(_) => cmd_release_create(context, release_create_command(action)?),
+        crate::ReleaseAction::Verify(_) => {
             cmd_release_verify(release_verify_request(action, current_dir)?, context.is_json_output)
         }
         crate::ReleaseAction::Transport { action } => cmd_release_transport_action(action, context.is_json_output),
-        crate::ReleaseAction::Reproduce { .. } => cmd_release_reproduce(context, release_reproduce_command(action)?),
+        crate::ReleaseAction::Reproduce(_) => cmd_release_reproduce(context, release_reproduce_command(action)?),
         crate::ReleaseAction::FunctionAddressBind { .. } => cmd_release_function_address_action(action, context),
         crate::ReleaseAction::GlobalReproducibility { .. } => cmd_global_reproducibility_action(action, context),
         crate::ReleaseAction::GlobalReproducibilityEvidence { .. } => {
             cmd_global_reproducibility_evidence_action(action, context)
         }
         crate::ReleaseAction::Gauntlet { action } => cmd_release_gauntlet_action(action, context),
-        crate::ReleaseAction::NixWitness { .. } => cmd_release_nix_witness_action(action, context),
+        crate::ReleaseAction::NixWitness(_) => cmd_release_nix_witness_action(action, context),
         crate::ReleaseAction::Attest { .. } => cmd_release_attest_action(action, context),
         crate::ReleaseAction::WitnessExport { .. } => cmd_release_witness_export_action(action, context),
-        crate::ReleaseAction::WitnessRebuild { .. } => {
+        crate::ReleaseAction::WitnessRebuild(_) => {
             cmd_release_witness_rebuild(context, release_witness_rebuild_command(action)?)
         }
     }
@@ -665,7 +665,10 @@ fn cmd_release_witness_export_action(
 }
 
 fn release_create_command(action: crate::ReleaseAction) -> Result<ReleaseCreateCommand, RunError> {
-    let crate::ReleaseAction::Create {
+    let crate::ReleaseAction::Create(args) = action else {
+        return Err(RunError::Internal("expected release create action".to_string()));
+    };
+    let crate::cli::ReleaseCreateArgs {
         release_id,
         bundle_dir,
         binary,
@@ -692,10 +695,7 @@ fn release_create_command(action: crate::ReleaseAction) -> Result<ReleaseCreateC
         requirement_evidence_input,
         workflow_command,
         workflow_version,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release create action".to_string()));
-    };
+    } = *args;
     debug_assert!(binary.capacity() >= binary.len());
     debug_assert!(external_evidence.capacity() >= external_evidence.len());
     Ok(ReleaseCreateCommand {
@@ -1181,7 +1181,10 @@ struct ReleaseVerifyEvaluation {
 }
 
 fn release_verify_request(action: crate::ReleaseAction, current_dir: &Path) -> Result<ReleaseVerifyRequest, RunError> {
-    let crate::ReleaseAction::Verify {
+    let crate::ReleaseAction::Verify(args) = action else {
+        return Err(RunError::Internal("expected release verify action".to_string()));
+    };
+    let crate::cli::ReleaseVerifyArgs {
         bundle_dir,
         require_reproducible,
         require_stagex_no_quorum,
@@ -1196,10 +1199,7 @@ fn release_verify_request(action: crate::ReleaseAction, current_dir: &Path) -> R
         requirement_coverage,
         source_review_policy,
         require_source_review,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release verify action".to_string()));
-    };
+    } = *args;
     debug_assert!(require_external_evidence_role.capacity() >= require_external_evidence_role.len());
     debug_assert!(release_profile.capacity() >= release_profile.len());
     Ok(ReleaseVerifyRequest {
@@ -2282,7 +2282,10 @@ struct ReleaseReproduceCommand {
 }
 
 fn release_reproduce_command(action: crate::ReleaseAction) -> Result<ReleaseReproduceCommand, RunError> {
-    let crate::ReleaseAction::Reproduce {
+    let crate::ReleaseAction::Reproduce(args) = action else {
+        return Err(RunError::Internal("expected release reproduce action".to_string()));
+    };
+    let crate::cli::ReleaseReproduceArgs {
         bundle_dir,
         rebuild_output_dir,
         rebuild_command,
@@ -2291,10 +2294,7 @@ fn release_reproduce_command(action: crate::ReleaseAction) -> Result<ReleaseRepr
         report_path,
         deterministic_proof_runs,
         deterministic_proof_dir,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release reproduce action".to_string()));
-    };
+    } = *args;
     debug_assert!(rebuild_args.capacity() >= rebuild_args.len());
     debug_assert!(workflow_version.capacity() >= workflow_version.len());
     Ok(ReleaseReproduceCommand {
@@ -2427,7 +2427,10 @@ fn emit_optional_release_reproduce_human(summary: &ReleaseReproduceSummary) {
 }
 
 fn release_nix_witness_command(action: crate::ReleaseAction) -> Result<ReleaseNixWitnessCommand, RunError> {
-    let crate::ReleaseAction::NixWitness {
+    let crate::ReleaseAction::NixWitness(args) = action else {
+        return Err(RunError::Internal("expected release Nix witness action".to_string()));
+    };
+    let crate::cli::ReleaseNixWitnessArgs {
         bundle_dir,
         nix_output_dir,
         deterministic_proof,
@@ -2441,10 +2444,7 @@ fn release_nix_witness_command(action: crate::ReleaseAction) -> Result<ReleaseNi
         nix_derivation_identity,
         nix_output_identity,
         require_match,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release Nix witness action".to_string()));
-    };
+    } = *args;
     debug_assert!(build_flags.capacity() >= build_flags.len());
     debug_assert!(rust_toolchain_identity.capacity() >= rust_toolchain_identity.len());
     Ok(ReleaseNixWitnessCommand {
@@ -2693,7 +2693,10 @@ fn cmd_release_witness_export(
 }
 
 fn release_witness_rebuild_command(action: crate::ReleaseAction) -> Result<ReleaseWitnessRebuildCommand, RunError> {
-    let crate::ReleaseAction::WitnessRebuild {
+    let crate::ReleaseAction::WitnessRebuild(args) = action else {
+        return Err(RunError::Internal("expected release witness rebuild action".to_string()));
+    };
+    let crate::cli::ReleaseWitnessRebuildArgs {
         request_dir,
         scratch_dir,
         check,
@@ -2704,10 +2707,7 @@ fn release_witness_rebuild_command(action: crate::ReleaseAction) -> Result<Relea
         toolchain,
         host_class,
         signing_key,
-    } = action
-    else {
-        return Err(RunError::Internal("expected release witness rebuild action".to_string()));
-    };
+    } = *args;
     debug_assert!(identity.as_ref().is_none_or(|value| value.capacity() >= value.len()));
     debug_assert!(host_class.as_ref().is_none_or(|value| value.capacity() >= value.len()));
     Ok(ReleaseWitnessRebuildCommand {

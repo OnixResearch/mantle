@@ -350,13 +350,14 @@ pub(crate) enum ReleaseCommandAdmission {
 /// for the witness rebuild, which consumes its exported request directory.
 pub(crate) fn admit_release_action(action: &ReleaseAction) -> ReleaseCommandAdmission {
     match action {
-        ReleaseAction::Create { bundle_dir, .. } => ReleaseCommandAdmission::Modeled(release_command(
+        ReleaseAction::Create(args) => ReleaseCommandAdmission::Modeled(release_command(
             ReleaseOperation::Create,
-            path_text(bundle_dir.as_deref()),
+            path_text(args.bundle_dir.as_deref()),
         )),
-        ReleaseAction::Verify { bundle_dir, .. } => {
-            ReleaseCommandAdmission::Modeled(release_command(ReleaseOperation::Verify, path_text(Some(bundle_dir))))
-        }
+        ReleaseAction::Verify(args) => ReleaseCommandAdmission::Modeled(release_command(
+            ReleaseOperation::Verify,
+            path_text(Some(&args.bundle_dir)),
+        )),
         ReleaseAction::Attest { bundle_dir, .. } => {
             ReleaseCommandAdmission::Modeled(release_command(ReleaseOperation::Attest, path_text(Some(bundle_dir))))
         }
@@ -364,17 +365,17 @@ pub(crate) fn admit_release_action(action: &ReleaseAction) -> ReleaseCommandAdmi
             ReleaseOperation::WitnessExport,
             path_text(Some(bundle_dir)),
         )),
-        ReleaseAction::WitnessRebuild { request_dir, .. } => ReleaseCommandAdmission::Modeled(release_command(
+        ReleaseAction::WitnessRebuild(args) => ReleaseCommandAdmission::Modeled(release_command(
             ReleaseOperation::WitnessRebuild,
-            path_text(Some(request_dir)),
+            path_text(Some(&args.request_dir)),
         )),
         ReleaseAction::Transport { .. }
         | ReleaseAction::FunctionAddressBind { .. }
-        | ReleaseAction::Reproduce { .. }
+        | ReleaseAction::Reproduce(_)
         | ReleaseAction::GlobalReproducibility { .. }
         | ReleaseAction::GlobalReproducibilityEvidence { .. }
         | ReleaseAction::Gauntlet { .. }
-        | ReleaseAction::NixWitness { .. } => ReleaseCommandAdmission::NotModeled,
+        | ReleaseAction::NixWitness(_) => ReleaseCommandAdmission::NotModeled,
     }
 }
 
@@ -495,10 +496,10 @@ mod release_tests {
     #[test]
     fn a_modeled_action_without_its_directory_fails_closed() {
         let mut verify = release_action(&["verify", "/tmp/release-evidence/v1"]);
-        let crate::ReleaseAction::Verify { bundle_dir, .. } = &mut verify else {
+        let crate::ReleaseAction::Verify(args) = &mut verify else {
             panic!("expected a verify action");
         };
-        *bundle_dir = std::path::PathBuf::new();
+        args.bundle_dir = std::path::PathBuf::new();
         let error = admit_release_action_or_block(&verify).expect_err("a missing bundle must fail closed");
         assert!(error.to_string().contains("verify"), "{error}");
         assert!(error.to_string().contains("MissingBundle"), "{error}");
@@ -824,7 +825,7 @@ mod source_tests {
         super::test_support::parse_action_from(
             &["mantle", "source", "bundle", "export", "--to", "/tmp/out-bundle"],
             |command| match command {
-                crate::Command::Source { action } => Some(action),
+                crate::Command::Source { action } => Some(*action),
                 _ => None,
             },
         )
@@ -859,7 +860,7 @@ mod source_tests {
                 "/tmp/checkout",
             ],
             |command| match command {
-                crate::Command::Source { action } => Some(action),
+                crate::Command::Source { action } => Some(*action),
                 _ => None,
             },
         );
@@ -871,7 +872,7 @@ mod source_tests {
     fn a_bundle_plan_is_not_administered() {
         let action =
             super::test_support::parse_action_from(&["mantle", "source", "bundle", "plan"], |command| match command {
-                crate::Command::Source { action } => Some(action),
+                crate::Command::Source { action } => Some(*action),
                 _ => None,
             });
         assert_eq!(admit_source_action(&action), SourceCommandAdmission::NotAdministered);
