@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crunch_store::store_prefix::NIX_STORE_PREFIX;
+use crunch_store::store_prefix::NIX_STORE_ROOT;
 use nix_compat::derivation::Derivation;
 use nix_compat::store_path::StorePath;
 use nix_compat::store_path::build_text_path_with_store_dir;
@@ -20,7 +22,6 @@ use crate::Error;
 // r[impl dynamic_derivation_admission.complete_parent_identity]
 // r[impl dynamic_derivation_admission.compatibility]
 
-const DEFAULT_STORE_PREFIX: &str = "/nix/store";
 const TRADITIONAL_PREFIX: &[u8] = b"Derive(";
 const VERSIONED_PREFIX: &[u8] = b"DrvWithVersion(";
 const SUPPORTED_VERSION_PREFIX: &[u8] = b"DrvWithVersion(\"xp-dyn-drv\",";
@@ -744,30 +745,29 @@ fn parse_legacy_projection(content: &[u8], store_prefix: &str) -> Result<Derivat
 }
 
 fn normalize_structural_prefix(content: &[u8], store_prefix: &str) -> Result<Vec<u8>, DynamicAdmissionError> {
-    if store_prefix == DEFAULT_STORE_PREFIX {
+    if store_prefix == NIX_STORE_ROOT {
         return Ok(content.to_vec());
     }
-    let default_marker = format!("{DEFAULT_STORE_PREFIX}/");
-    if contains_bytes(content, default_marker.as_bytes()) {
+    if contains_bytes(content, NIX_STORE_PREFIX.as_bytes()) {
         return Err(DynamicAdmissionError::MixedPrefix(format!(
-            "candidate for `{store_prefix}` contains `{DEFAULT_STORE_PREFIX}` paths"
+            "candidate for `{store_prefix}` contains `{NIX_STORE_ROOT}` paths"
         )));
     }
     let selected_marker = format!("{store_prefix}/");
-    Ok(replace_bytes(content, selected_marker.as_bytes(), default_marker.as_bytes()))
+    Ok(replace_bytes(content, selected_marker.as_bytes(), NIX_STORE_PREFIX.as_bytes()))
 }
 
 struct PrefixRewrite {
-    default_marker: String,
+    default_marker: &'static str,
     selected_marker: String,
 }
 
 fn restore_custom_prefix_fields(derivation: &mut Derivation, store_prefix: &str) -> Result<(), DynamicAdmissionError> {
-    if store_prefix == DEFAULT_STORE_PREFIX {
+    if store_prefix == NIX_STORE_ROOT {
         return Ok(());
     }
     let rewrite = PrefixRewrite {
-        default_marker: format!("{DEFAULT_STORE_PREFIX}/"),
+        default_marker: NIX_STORE_PREFIX,
         selected_marker: format!("{store_prefix}/"),
     };
     derivation.builder = restore_prefixed_string(&derivation.builder, &rewrite)?;

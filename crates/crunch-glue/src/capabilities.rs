@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crunch_store::store_prefix::validate_store_entry_path;
 use nix_compat::nixhash::HashAlgo;
 use nix_compat::nixhash::NixHash;
-use nix_compat::store_path::StorePathRef;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -1178,8 +1178,8 @@ impl CatalogLock {
         Ok(format!("{}/bin/{binary}", entry.store_path))
     }
 
-    /// Return all pre-admitted `/nix/store/...` roots in deterministic package
-    /// key order after validating the entire catalog lock.
+    /// Return all pre-admitted `/mantle/store/...` or `/nix/store/...` roots in
+    /// deterministic package key order after validating the entire catalog lock.
     pub fn store_roots(&self) -> Result<Vec<String>, CatalogError> {
         self.validate()?;
         Ok(self.packages.values().map(|entry| entry.store_path.clone()).collect())
@@ -1194,18 +1194,7 @@ impl CatalogLock {
 }
 
 fn validate_catalog_store_path(path: &str) -> Result<(), CatalogError> {
-    if path.contains("..") {
-        return Err(CatalogError::InvalidStorePath {
-            path: path.to_string(),
-            reason: "store_path must not contain '..'".to_string(),
-        });
-    }
-    let parsed = if path.starts_with("/mantle/store/") {
-        StorePathRef::from_absolute_path_with_prefix(path.as_bytes(), "/mantle/store")
-    } else {
-        StorePathRef::from_absolute_path(path.as_bytes())
-    };
-    parsed.map_err(|err| CatalogError::InvalidStorePath {
+    validate_store_entry_path(path).map_err(|err| CatalogError::InvalidStorePath {
         path: path.to_string(),
         reason: err.to_string(),
     })?;
@@ -2323,5 +2312,41 @@ mod tests {
             count: MAX_VAULT_SECRETS + 1,
             max: MAX_VAULT_SECRETS,
         });
+    }
+
+    #[test]
+    fn catalog_lock_admits_mantle_store_paths_and_rejects_malformed_mantle_paths() {
+        let mantle_bash = "/mantle/store/00000000000000000000000000000000-bash-5.2";
+        let valid_json = format!(
+            r#"{{
+                "schema_version": 1,
+                "system": "X86_64Linux",
+                "packages": {{
+                    "bash": {{
+                        "store_path": "{mantle_bash}",
+                        "blake3": "{SAMPLE_BLAKE3}",
+                        "system": "X86_64Linux",
+                        "source_rev": "{SAMPLE_SHA1_REV}"
+                    }}
+                }}
+            }}"#
+        );
+        let lock = CatalogLock::from_json_str(&valid_json).expect("mantle store catalog path must be admitted");
+        assert_eq!(lock.store_roots().unwrap(), vec![mantle_bash.to_string()]);
+        assert_eq!(lock.bin("bash", "bash").unwrap(), format!("{mantle_bash}/bin/bash"));
+
+        for bad_path in [
+            "/mantle/store/",
+            "/mantle/store//00000000000000000000000000000000-bash-5.2",
+            "/mantle/store/00000000000000000000000000000000-bash-5.2/",
+            "/mantle/store/00000000000000000000000000000000-../escape",
+            "/mantle/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bash",
+            "/mantle/storex/00000000000000000000000000000000-bash-5.2",
+        ] {
+            assert!(
+                matches!(validate_catalog_store_path(bad_path), Err(CatalogError::InvalidStorePath { .. })),
+                "expected InvalidStorePath for '{bad_path}'"
+            );
+        }
     }
 }

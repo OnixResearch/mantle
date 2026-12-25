@@ -2144,6 +2144,7 @@ dependencies = [
  "bstr",
  "crunch-attestation",
  "crunch-source-core",
+ "crunch-store",
  "data-encoding",
  "nix-compat",
  "pretty_assertions",

@@ -66,10 +66,7 @@ impl CausalTraceCollector {
     }
 
     fn goal_digest(&self, goal: &str) -> String {
-        match (
-            self.logical_store_prefix.as_deref(),
-            goal.strip_prefix(nix_compat::store_path::STORE_DIR_WITH_SLASH),
-        ) {
+        match (self.logical_store_prefix.as_deref(), crunch_store::store_prefix::strip_canonical_store_prefix(goal)) {
             (Some(store_prefix), Some(name)) => {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(store_prefix.as_bytes());
@@ -283,6 +280,20 @@ mod store_identity_tests {
         collector.cache_decided(scheduler_key, true);
         collector.completed(scheduler_key, true, None);
         let expected = blake3::hash(logical_key.as_bytes()).to_hex().to_string();
+        let trace = collector.finish().unwrap();
+        assert!(trace.records.iter().skip(1).all(|record| record.goal_blake3.as_deref() == Some(expected.as_str())));
+    }
+
+    #[test]
+    fn mantle_store_goal_key_hashes_identically_to_canonical_logical_identity() {
+        let mantle_key = "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-dependency.drv";
+        let custom_key = "/opt/mantle/0123456789abcdfghijklmnpqrsvwxyz-dependency.drv";
+        let mut collector = CausalTraceCollector::with_store_prefix("/opt/mantle");
+        collector.root_required(mantle_key);
+        collector.cache_checked(mantle_key);
+        collector.cache_decided(mantle_key, true);
+        collector.completed(mantle_key, true, None);
+        let expected = blake3::hash(custom_key.as_bytes()).to_hex().to_string();
         let trace = collector.finish().unwrap();
         assert!(trace.records.iter().skip(1).all(|record| record.goal_blake3.as_deref() == Some(expected.as_str())));
     }

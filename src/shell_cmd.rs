@@ -15,6 +15,9 @@ use crunch_shell::apply_activation_env;
 use crunch_shell::compute_activation_with_options;
 use crunch_shell::render_direnv_stdlib;
 use crunch_shell::render_print_env;
+use crunch_store::store_prefix::CanonicalStorePrefix;
+use crunch_store::store_prefix::MANTLE_STORE_ROOT;
+use crunch_store::store_prefix::NIX_STORE_ROOT;
 
 use crate::errors::RunError;
 use crate::project_build;
@@ -112,7 +115,23 @@ pub(crate) struct AdhocMaterializedResult {
     pub(crate) report: crate::nixpkgs_adhoc::AdhocMaterializeReport,
 }
 
-/// Resolve ad-hoc nixpkgs package specifications (Tier 1 index -> Tier 2 `/nix/store` +
+/// Select the primary store prefix for ad-hoc package resolution.
+///
+/// Honors `/mantle/store` natively whenever it exists (or whenever neither
+/// canonical store exists), falling back to `/nix/store` only when `/mantle/store`
+/// is absent and `/nix/store` is present on the host.
+fn select_adhoc_primary_prefix<'a>(configured_prefix: &'a str, mantle_exists: bool, nix_exists: bool) -> &'a str {
+    if CanonicalStorePrefix::from_configured_root(configured_prefix) == Some(CanonicalStorePrefix::Mantle)
+        && !mantle_exists
+        && nix_exists
+    {
+        NIX_STORE_ROOT
+    } else {
+        configured_prefix
+    }
+}
+
+/// Resolve ad-hoc nixpkgs package specifications (Tier 1 index -> Tier 2 canonical store +
 /// `user-store` live scan -> Tier 3 live Hydra + unprivileged delta materialisation) for
 /// `mantle shell -p` and `mantle run`.
 pub(crate) fn resolve_adhoc_packages_and_materialize(
@@ -132,14 +151,11 @@ pub(crate) fn resolve_adhoc_packages_and_materialize(
     }
 
     let system = current_host_system();
-    let primary_prefix = if ctx.store_prefix.trim_end_matches('/') == "/mantle/store"
-        && !Path::new("/mantle/store").is_dir()
-        && Path::new("/nix/store").is_dir()
-    {
-        "/nix/store"
-    } else {
-        ctx.store_prefix
-    };
+    let primary_prefix = select_adhoc_primary_prefix(
+        ctx.store_prefix,
+        Path::new(MANTLE_STORE_ROOT).is_dir(),
+        Path::new(NIX_STORE_ROOT).is_dir(),
+    );
 
     let mut effective_opts = crate::nixpkgs_adhoc::default_adhoc_resolve_options(primary_prefix, &system);
     let output_dir_str = ctx.output_dir.to_string_lossy().into_owned();
@@ -690,10 +706,12 @@ fn effective_lock_store_prefix<'a>(
     if !crate::devshell_realise::collect_lock_store_paths(lock, configured_prefix).is_empty() {
         return configured_prefix;
     }
-    if configured_prefix.trim_end_matches('/') != "/nix/store"
-        && !crate::devshell_realise::collect_lock_store_paths(lock, "/nix/store").is_empty()
-    {
-        return "/nix/store";
+    let normalized_configured = configured_prefix.trim_end_matches('/');
+    for candidate in CanonicalStorePrefix::ALL {
+        let root = candidate.root();
+        if normalized_configured != root && !crate::devshell_realise::collect_lock_store_paths(lock, root).is_empty() {
+            return root;
+        }
     }
     configured_prefix
 }
@@ -1931,5 +1949,48 @@ mod tests {
             sidecar.env.get("DEVENV_ROOT").map(String::as_str),
             Some(canonical_linked.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn mantle_store_prefix_selection_and_lock_resolution_work_first_class() {
+        // When /mantle/store exists, select_adhoc_primary_prefix preserves /mantle/store.
+        assert_eq!(select_adhoc_primary_prefix(MANTLE_STORE_ROOT, true, true), MANTLE_STORE_ROOT);
+        assert_eq!(select_adhoc_primary_prefix(MANTLE_STORE_ROOT, true, false), MANTLE_STORE_ROOT);
+        // Fallback to /nix/store only when /mantle/store is absent and /nix/store is present.
+        assert_eq!(select_adhoc_primary_prefix(MANTLE_STORE_ROOT, false, true), NIX_STORE_ROOT);
+        assert_eq!(select_adhoc_primary_prefix(MANTLE_STORE_ROOT, false, false), MANTLE_STORE_ROOT);
+        // Custom prefixes are never rewritten.
+        assert_eq!(select_adhoc_primary_prefix("/opt/mantle", false, true), "/opt/mantle");
+
+        // Lock containing /mantle/store paths resolves to /mantle/store natively and as fallback.
+        let mantle_lock = crate::flake_devshell_bridge::FlakeDevShellLock {
+            schema: crate::flake_devshell_bridge::FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+            name: "mantle-native".to_string(),
+            system: current_host_system(),
+            drv_path: None,
+            flake_lock_blake3: None,
+            store_paths: vec!["/mantle/store/00000000000000000000000000000000-tool".to_string()],
+            sidecar: ShellSidecar {
+                version: 1,
+                env: BTreeMap::new(),
+                path_entries: vec![PathBuf::from("/mantle/store/00000000000000000000000000000000-tool/bin")],
+                hook: None,
+            },
+        };
+        assert_eq!(effective_lock_store_prefix(&mantle_lock, MANTLE_STORE_ROOT), MANTLE_STORE_ROOT);
+        assert_eq!(effective_lock_store_prefix(&mantle_lock, NIX_STORE_ROOT), MANTLE_STORE_ROOT);
+
+        // Lock containing /nix/store paths still falls back cleanly from /mantle/store.
+        let nix_lock = crate::flake_devshell_bridge::FlakeDevShellLock {
+            store_paths: vec!["/nix/store/00000000000000000000000000000000-tool".to_string()],
+            sidecar: ShellSidecar {
+                version: 1,
+                env: BTreeMap::new(),
+                path_entries: vec![PathBuf::from("/nix/store/00000000000000000000000000000000-tool/bin")],
+                hook: None,
+            },
+            ..mantle_lock
+        };
+        assert_eq!(effective_lock_store_prefix(&nix_lock, MANTLE_STORE_ROOT), NIX_STORE_ROOT);
     }
 }

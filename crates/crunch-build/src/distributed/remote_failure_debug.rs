@@ -1186,8 +1186,7 @@ fn text_looks_host_path(value: &str) -> bool {
     lower.starts_with('/')
         || lower.contains("/home/")
         || lower.contains("/tmp/")
-        || lower.contains("/nix/store/")
-        || lower.contains("/mantle/store/")
+        || crunch_store::store_prefix::contains_canonical_store_prefix(&lower)
         || lower.contains("\\users\\")
 }
 
@@ -1485,5 +1484,12 @@ mod tests {
             CREATED_UNIX_S,
         );
         assert_eq!(result.unwrap_err(), RemoteFailureDebugReasonCode::OrdinaryOutputDeletionForbidden);
+    }
+
+    #[test]
+    fn host_path_detection_catches_both_mantle_and_nix_canonical_store_prefixes() {
+        assert!(text_looks_host_path("failed opening /mantle/store/00000000000000000000000000000000-pkg"));
+        assert!(text_looks_host_path("failed opening /nix/store/00000000000000000000000000000000-pkg"));
+        assert!(!text_looks_host_path("generic build error without host paths"));
     }
 }

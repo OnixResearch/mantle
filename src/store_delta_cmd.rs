@@ -20,7 +20,6 @@ use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -99,10 +98,6 @@ const MAX_SYNC_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SYNC_MANIFEST_ITEMS: usize = 4_096;
 /// Maximum number of entries scanned from `--basis-dir` during catalog-driven delta sync.
 const MAX_BASIS_DIR_ENTRIES: usize = 65_536;
-/// Canonical Nix store path prefix for catalog entries.
-const NIX_STORE_PREFIX: &str = "/nix/store/";
-/// Canonical Mantle store path prefix for catalog entries.
-const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
 /// Maximum bidirectional streams served on a single QUIC peer connection.
 const MAX_STREAMS_PER_QUIC_CONNECTION: u64 = 4_096;
 /// Maximum bounded concurrent pipelined streams for `mantle store delta sync` (`1..=8`).
@@ -3078,40 +3073,8 @@ fn synthesize_catalog_sync_entries(
 
 fn extract_safe_store_basename(package: &str, store_path: &str) -> Result<String, RunError> {
     assert!(!package.is_empty());
-    if store_path.contains('\0') {
-        return Err(RunError::Internal(format!("catalog package '{package}' store_path contains forbidden NUL byte")));
-    }
-    if store_path.contains("..") {
-        return Err(RunError::Internal(format!(
-            "catalog package '{package}' store_path '{store_path}' contains forbidden '..' path traversal"
-        )));
-    }
-    let basename = store_path
-        .strip_prefix(NIX_STORE_PREFIX)
-        .or_else(|| store_path.strip_prefix(MANTLE_STORE_PREFIX))
-        .ok_or_else(|| {
-            RunError::Internal(format!(
-                "catalog package '{package}' store_path '{store_path}' must start with '{NIX_STORE_PREFIX}' or '{MANTLE_STORE_PREFIX}'"
-            ))
-        })?;
-    if basename.is_empty()
-        || basename == "."
-        || basename == ".."
-        || basename.contains('/')
-        || basename.contains('\\')
-        || basename.contains("..")
-    {
-        return Err(RunError::Internal(format!(
-            "catalog package '{package}' store_path '{store_path}' has unsafe basename '{basename}'"
-        )));
-    }
-    let mut components = Path::new(basename).components();
-    let is_single_normal = matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
-    if !is_single_normal {
-        return Err(RunError::Internal(format!(
-            "catalog package '{package}' store_path '{store_path}' basename '{basename}' is not a single safe path segment"
-        )));
-    }
+    let (_store_root, basename) = crunch_store::store_prefix::validate_store_entry_path(store_path)
+        .map_err(|err| RunError::Internal(format!("catalog package '{package}' store_path '{store_path}': {err}")))?;
     debug_assert!(!basename.is_empty());
     debug_assert!(!basename.contains('/'));
     Ok(basename.to_string())
@@ -12634,5 +12597,54 @@ mod tests {
         let tcp_json: serde_json::Value = serde_json::from_str(&tcp_json_text).expect("parse final TCP JSON");
         assert_eq!(tcp_json["action"], "serve");
         assert_eq!(tcp_json["served_requests"], 1);
+    }
+
+    #[test]
+    fn store_delta_catalog_waist_admits_mantle_store_natively_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let valid_b3 = encode_digest_hex(blake3::hash(b"mantle-native-payload").as_bytes());
+        let mantle_basename = "0123456789abcdfghijklmnpqrsvwxyz-mantle-pkg-1.0";
+        let mantle_path = format!("/mantle/store/{mantle_basename}");
+
+        assert_eq!(
+            extract_safe_store_basename("mantle-pkg", &mantle_path).expect("mantle path must be admitted"),
+            mantle_basename
+        );
+        for bad in [
+            "/mantle/store/",
+            "/mantle/store//0123456789abcdfghijklmnpqrsvwxyz-mantle-pkg-1.0",
+            "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-mantle-pkg-1.0/",
+            "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-../escape",
+            "/mantle/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-badhash",
+            "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-pkg\0nul",
+        ] {
+            assert!(extract_safe_store_basename("bad", bad).is_err(), "must reject {bad:?}");
+        }
+
+        let catalog_path = dir.path().join("mantle-catalog.json");
+        let catalog_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "system": "X86_64Linux",
+  "packages": {{
+    "mantle-pkg": {{
+      "store_path": "{mantle_path}",
+      "blake3": "{valid_b3}",
+      "system": "X86_64Linux",
+      "source_rev": "{SAMPLE_CATALOG_SOURCE_REV}"
+    }}
+  }}
+}}"#
+        );
+        fs::write(&catalog_path, catalog_json).expect("write mantle catalog");
+        let index = load_catalog_serve_index(
+            &catalog_path,
+            Some(CatalogSystem::X86_64Linux),
+            crunch_store::store_prefix::MANTLE_STORE_ROOT,
+        )
+        .expect("load_catalog_serve_index must accept /mantle/store catalog natively");
+        assert_eq!(index.entries.len(), 1);
+        let entry = index.entries.values().next().expect("entry");
+        assert_eq!(entry.store_path.to_absolute_path_with_prefix("/mantle/store"), mantle_path);
     }
 }

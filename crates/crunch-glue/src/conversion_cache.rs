@@ -48,7 +48,7 @@ pub struct ConversionCache {
     /// build-relevant derivation definition so distinct recipes that share a
     /// `name:builder:system` never collide.
     completed_by_recipe: HashMap<[u8; 32], CompletedConversion>,
-    /// Store directory prefix (e.g. "/nix/store" or "/opt/crunch").
+    /// Store directory prefix (e.g. "/mantle/store", "/nix/store", or "/opt/crunch").
     store_dir: String,
     /// Entries added since the last `drain_pending()`. Enables
     /// incremental bridging to DerivationRegistry while converting.
@@ -231,7 +231,7 @@ impl ConversionCache {
 
 impl Default for ConversionCache {
     fn default() -> Self {
-        Self::new(nix_compat::store_path::STORE_DIR)
+        Self::new(crunch_store::store_prefix::NIX_STORE_ROOT)
     }
 }
 

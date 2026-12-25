@@ -21,7 +21,7 @@ use snix_store::path_info::PathInfo;
 ///
 /// Returns the signature string for logging.
 pub fn sign_pathinfo(path_info: &mut PathInfo, signing_key: &SigningKey<ed25519_dalek::SigningKey>) -> String {
-    sign_pathinfo_with_store_dir(path_info, signing_key, "/nix/store")
+    sign_pathinfo_with_store_dir(path_info, signing_key, crunch_store::store_prefix::NIX_STORE_ROOT)
 }
 
 /// Sign a PathInfo using the logical store prefix carried by its cache protocol.
@@ -80,7 +80,7 @@ impl VerifyResult {
 /// Returns a [VerifyResult] summarising how many signatures matched.
 /// The caller decides policy (e.g., require `is_trusted()` for cache hits).
 pub fn verify_pathinfo_signatures(path_info: &PathInfo, trusted_keys: &[VerifyingKey]) -> VerifyResult {
-    verify_pathinfo_signatures_with_store_dir(path_info, trusted_keys, "/nix/store")
+    verify_pathinfo_signatures_with_store_dir(path_info, trusted_keys, crunch_store::store_prefix::NIX_STORE_ROOT)
 }
 
 /// Verify PathInfo signatures against the logical store prefix used when signing.

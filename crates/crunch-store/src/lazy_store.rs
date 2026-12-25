@@ -1,24 +1,25 @@
-//! Lazy on-demand metadata + demand-paged `/nix/store` engine (`mantle-lazy-store`).
+//! Lazy on-demand metadata + demand-paged store engine (`mantle-lazy-store`),
+//! supporting `/mantle/store` natively alongside `/nix/store` compatibility.
 //!
 //! Large closures (e.g. ~127 store paths for `fastfetch`) normally pay the full NAR
 //! download cost before the first byte of the root binary can execute. This module splits
 //! substitution into two phases:
 //!
 //! 1. **Metadata-only hydration** ([`hydrate_lazy_closure_metadata`]): a BFS over transitive
-//!    `References:` using ONLY `/nix-cache-info`, `/<hash>.narinfo`, and `/<hash>.ls`
-//!    (~1–5 KiB per path, zero `.nar` downloads). Every `.narinfo` is Ed25519-verified against
-//!    the configured trusted keys before it is admitted, and the verified `.narinfo` + `.ls`
-//!    documents are persisted atomically into `metadata_cache_dir` so a later process (e.g. a
-//!    FUSE mount daemon) can reload them without touching the network.
+//!    `References:` using ONLY `/nix-cache-info`, `/<hash>.narinfo`, and `/<hash>.ls` (~1–5 KiB per
+//!    path, zero `.nar` downloads). Every `.narinfo` is Ed25519-verified against the configured
+//!    trusted keys before it is admitted, and the verified `.narinfo` + `.ls` documents are
+//!    persisted atomically into `metadata_cache_dir` so a later process (e.g. a FUSE mount daemon)
+//!    can reload them without touching the network.
 //! 2. **Demand paging** ([`LazyStoreBackend`]): pure metadata operations (`lookup`, `getattr`,
-//!    `readdir`, `readlink`) are answered from an in-memory [`LazyInodeTable`] built from the
-//!    `.ls` listings, with zero network I/O. Only when a regular file's bytes are actually read
-//!    does the backend materialize the single owning store path: it checks `host_store_root`,
-//!    then `user_store_dir`, and otherwise downloads exactly that path's NAR, verifies
-//!    `FileSize`/`FileHash` (when advertised) plus the signed `NarSize`/`NarHash`, extracts it
-//!    into a private staging directory, and atomically renames it to `user_store_dir/<base>`.
-//!    Concurrent reads of the same store path coalesce on a per-path
-//!    [`tokio::sync::OnceCell`], so at most one NAR download happens per path.
+//!    `readdir`, `readlink`) are answered from an in-memory [`LazyInodeTable`] built from the `.ls`
+//!    listings, with zero network I/O. Only when a regular file's bytes are actually read does the
+//!    backend materialize the single owning store path: it checks `host_store_root`, then
+//!    `user_store_dir`, and otherwise downloads exactly that path's NAR, verifies
+//!    `FileSize`/`FileHash` (when advertised) plus the signed `NarSize`/`NarHash`, extracts it into
+//!    a private staging directory, and atomically renames it to `user_store_dir/<base>`. Concurrent
+//!    reads of the same store path coalesce on a per-path [`tokio::sync::OnceCell`], so at most one
+//!    NAR download happens per path.
 //!
 //! The FUSE wiring itself (`mantle store lazy-mount`) lives in the CLI layer; this module
 //! exposes inode-shaped primitives ([`LAZY_ROOT_INODE`], [`LazyAttr`], [`LazyDirEntry`]) plus
@@ -120,9 +121,11 @@ const ORIGIN_SUFFIX: &str = ".origin";
 /// Configuration for metadata-only hydration and demand-paged materialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LazyStoreConfig {
-    /// Logical store directory used for fingerprints and `StoreDir:` checks (e.g. `/nix/store`).
+    /// Logical store directory used for fingerprints and `StoreDir:` checks (e.g. `/mantle/store`
+    /// or `/nix/store`).
     pub store_dir: String,
-    /// Read-only host store root checked first (e.g. `/nix/store`); paths present here are skipped.
+    /// Read-only host store root checked first (e.g. `/mantle/store` or `/nix/store`); paths
+    /// present here are skipped.
     pub host_store_root: PathBuf,
     /// Writable per-user store root where demand-paged NARs are extracted (`<dir>/<base>`).
     pub user_store_dir: PathBuf,
@@ -130,7 +133,8 @@ pub struct LazyStoreConfig {
     pub metadata_cache_dir: PathBuf,
     /// Substituter URLs (`https://`, loopback/LAN `http://`, `file://`, or local directories).
     pub substituters: Vec<String>,
-    /// Trusted Ed25519 keys in Nix `name:base64` form. Empty means nothing is trusted (fail closed).
+    /// Trusted Ed25519 keys in Nix `name:base64` form. Empty means nothing is trusted (fail
+    /// closed).
     pub trusted_public_keys: Vec<String>,
     /// Whether callers should warm all lazy paths in the background after mounting.
     pub prefetch_background: bool,
@@ -138,15 +142,9 @@ pub struct LazyStoreConfig {
 
 impl LazyStoreConfig {
     fn normalized_store_dir(&self) -> Result<String, Error> {
-        let trimmed = self.store_dir.trim();
-        let normalized = if trimmed.len() > 1 { trimmed.trim_end_matches('/') } else { trimmed };
-        if !normalized.starts_with('/') || normalized.len() < 2 {
-            return Err(Error::Store(format!(
-                "lazy store requires an absolute store_dir, got {:?}",
-                self.store_dir
-            )));
-        }
-        Ok(normalized.to_string())
+        crate::store_prefix::normalize_store_root(&self.store_dir).map(str::to_string).map_err(|error| {
+            Error::Store(format!("lazy store requires an absolute store_dir, got {:?}: {error}", self.store_dir))
+        })
     }
 
     fn pull_options(&self) -> Result<PullOptions, Error> {
@@ -316,14 +314,14 @@ fn parse_substituter_transport(raw: &str) -> Result<SubstituterTransport, Error>
         return Err(Error::Store("lazy store substituter URL is empty".to_string()));
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed =
-            Url::parse(trimmed).map_err(|error| Error::Store(format!("invalid substituter URL {trimmed:?}: {error}")))?;
+        let parsed = Url::parse(trimmed)
+            .map_err(|error| Error::Store(format!("invalid substituter URL {trimmed:?}: {error}")))?;
         validate_http_cache_url(&parsed)?;
         return Ok(SubstituterTransport::Http(normalize_http_cache_base_url(&parsed)));
     }
     let dir = if trimmed.starts_with("file://") {
-        let parsed =
-            Url::parse(trimmed).map_err(|error| Error::Store(format!("invalid file:// substituter {trimmed:?}: {error}")))?;
+        let parsed = Url::parse(trimmed)
+            .map_err(|error| Error::Store(format!("invalid file:// substituter {trimmed:?}: {error}")))?;
         parsed
             .to_file_path()
             .map_err(|()| Error::Store(format!("file:// substituter cannot be mapped to a local path: {trimmed}")))?
@@ -353,11 +351,10 @@ async fn fetch_bounded(
         SubstituterTransport::Directory(root) => {
             let path = root.join(relative);
             match tokio::fs::metadata(&path).await {
-                Ok(meta) if meta.len() > max_bytes => {
-                    Err(format!("{} exceeds {max_bytes} bytes", path.display()))
-                }
+                Ok(meta) if meta.len() > max_bytes => Err(format!("{} exceeds {max_bytes} bytes", path.display())),
                 Ok(_) => {
-                    let body = tokio::fs::read(&path).await.map_err(|error| format!("reading {}: {error}", path.display()))?;
+                    let body =
+                        tokio::fs::read(&path).await.map_err(|error| format!("reading {}: {error}", path.display()))?;
                     let wire_bytes = body.len() as u64;
                     Ok(Some(FetchedBlob { body, wire_bytes }))
                 }
@@ -577,10 +574,7 @@ fn parse_listing_text(bytes: &[u8]) -> Result<LazyInodeEntry, String> {
     let listing: WireNarListing =
         serde_json::from_str(text).map_err(|error| format!("parsing NAR listing JSON: {error}"))?;
     if listing.version != NAR_LISTING_VERSION {
-        return Err(format!(
-            "unsupported NAR listing version {}, expected {NAR_LISTING_VERSION}",
-            listing.version
-        ));
+        return Err(format!("unsupported NAR listing version {}, expected {NAR_LISTING_VERSION}", listing.version));
     }
     let mut budget = MAX_LAZY_LISTING_NODES;
     wire_listing_to_entry(listing.root, 0, &mut budget)
@@ -642,7 +636,8 @@ fn load_cached_meta(
     let narinfo_bytes = read(NARINFO_SUFFIX)?;
     let listing_bytes = read(LISTING_SUFFIX)?;
     let origin_bytes = read(ORIGIN_SUFFIX)?;
-    let narinfo_text = String::from_utf8(narinfo_bytes).map_err(|error| format!("cached narinfo not UTF-8: {error}"))?;
+    let narinfo_text =
+        String::from_utf8(narinfo_bytes).map_err(|error| format!("cached narinfo not UTF-8: {error}"))?;
     let origin = String::from_utf8_lossy(&origin_bytes).trim().to_string();
     build_meta(narinfo_text, &listing_bytes, &origin, expected_base, store_dir, options)
 }
@@ -665,10 +660,20 @@ struct FetchedPathMeta {
 
 fn parse_store_path_input(input: &str, store_dir: &str) -> Result<StorePath<String>, Error> {
     let trimmed = input.trim();
-    let rest = if let Some(stripped) = trimmed.strip_prefix(store_dir)
-        && (stripped.is_empty() || stripped.starts_with('/'))
-    {
-        stripped.trim_start_matches('/')
+    if trimmed.is_empty() {
+        return Err(Error::Store(format!("invalid store path {input:?}: empty")));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(Error::Store(format!("invalid store path {input:?}: control character rejected")));
+    }
+    if trimmed.contains("..") {
+        return Err(Error::Store(format!("invalid store path {input:?}: path traversal rejected")));
+    }
+    if trimmed.contains("//") {
+        return Err(Error::Store(format!("invalid store path {input:?}: duplicate slash rejected")));
+    }
+    let rest = if let Some(stripped) = crate::store_prefix::strip_store_dir_prefix(trimmed, store_dir) {
+        stripped
     } else if trimmed.starts_with('/') {
         return Err(Error::Store(format!("{trimmed} is not inside store directory {store_dir}")));
     } else {
@@ -876,9 +881,7 @@ pub async fn hydrate_lazy_closure_metadata(
                 .map_err(|error| Error::Cache(format!("invalid reference {reference:?}: {error}")))?;
             if seen.insert(*parsed.digest()) {
                 if seen.len() > MAX_LAZY_CLOSURE_PATHS {
-                    return Err(Error::Cache(format!(
-                        "lazy closure exceeds {MAX_LAZY_CLOSURE_PATHS} store paths"
-                    )));
+                    return Err(Error::Cache(format!("lazy closure exceeds {MAX_LAZY_CLOSURE_PATHS} store paths")));
                 }
                 queue.push_back(parsed);
             }
@@ -928,9 +931,17 @@ pub struct LazyDirEntry {
 
 #[derive(Debug)]
 enum InodeNode {
-    Directory { children: BTreeMap<String, u64> },
-    Regular { size: u64, executable: bool, nar_offset: u64 },
-    Symlink { target: String },
+    Directory {
+        children: BTreeMap<String, u64>,
+    },
+    Regular {
+        size: u64,
+        executable: bool,
+        nar_offset: u64,
+    },
+    Symlink {
+        target: String,
+    },
 }
 
 #[derive(Debug)]
@@ -1015,7 +1026,11 @@ impl LazyInodeTable {
         if let LazyInodeEntry::Directory { children } = entry {
             let mut child_inos = BTreeMap::new();
             for (name, child) in children {
-                let child_rel = if rel_path.is_empty() { name.clone() } else { format!("{rel_path}/{name}") };
+                let child_rel = if rel_path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_path}/{name}")
+                };
                 let child_ino = self.insert_entry(ino, store_index, child_rel, child);
                 child_inos.insert(name.clone(), child_ino);
             }
@@ -1041,9 +1056,7 @@ impl LazyInodeTable {
             InodeNode::Directory { children } => {
                 let subdirs = children
                     .values()
-                    .filter(|child| {
-                        self.record(**child).is_some_and(|r| matches!(r.node, InodeNode::Directory { .. }))
-                    })
+                    .filter(|child| self.record(**child).is_some_and(|r| matches!(r.node, InodeNode::Directory { .. })))
                     .count();
                 LazyAttr {
                     ino,
@@ -1425,7 +1438,11 @@ impl LazyStoreBackend {
         }
 
         let root = self.materialize_on_demand(store_base).await?;
-        let file_path = if relative.as_os_str().is_empty() { root } else { root.join(relative) };
+        let file_path = if relative.as_os_str().is_empty() {
+            root
+        } else {
+            root.join(relative)
+        };
         tokio::task::spawn_blocking(move || read_file_range(&file_path, offset, len))
             .await
             .map_err(|error| Error::Store(format!("lazy read task failed: {error}")))?
@@ -1445,9 +1462,7 @@ impl LazyStoreBackend {
             return Ok(existing);
         }
         if !self.inner.metas.contains_key(store_base) {
-            return Err(Error::Store(format!(
-                "{store_base} is neither materialized locally nor lazily hydrated"
-            )));
+            return Err(Error::Store(format!("{store_base} is neither materialized locally nor lazily hydrated")));
         }
         let cell = {
             let mut cells = self.inner.cells.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1469,7 +1484,8 @@ impl LazyStoreBackend {
         Ok(path)
     }
 
-    /// Warm `paths` in the background (bounded concurrency). Returns `None` outside a Tokio runtime.
+    /// Warm `paths` in the background (bounded concurrency). Returns `None` outside a Tokio
+    /// runtime.
     pub fn spawn_background_prefetch(&self, paths: Vec<String>) -> Option<tokio::task::JoinHandle<LazyPrefetchReport>> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let backend = self.clone();
@@ -1530,11 +1546,9 @@ impl LazyStoreBackend {
 }
 
 fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
-    let file = std::fs::File::open(path).map_err(|error| Error::Store(format!("opening {}: {error}", path.display())))?;
-    let size = file
-        .metadata()
-        .map_err(|error| Error::Store(format!("stat {}: {error}", path.display())))?
-        .len();
+    let file =
+        std::fs::File::open(path).map_err(|error| Error::Store(format!("opening {}: {error}", path.display())))?;
+    let size = file.metadata().map_err(|error| Error::Store(format!("stat {}: {error}", path.display())))?.len();
     if offset >= size {
         return Ok(Vec::new());
     }
@@ -1553,10 +1567,7 @@ async fn fetch_and_extract(inner: Arc<BackendInner>, base: String) -> Result<Pat
         inner.counters.local_hits.fetch_add(1, Ordering::Relaxed);
         return Ok(existing);
     }
-    let meta = inner
-        .metas
-        .get(&base)
-        .ok_or_else(|| Error::Store(format!("{base} is not lazily hydrated")))?;
+    let meta = inner.metas.get(&base).ok_or_else(|| Error::Store(format!("{base} is not lazily hydrated")))?;
 
     // Defense in depth: re-verify the signed narinfo right before trusting its NAR facts.
     let narinfo = NarInfo::parse_with_store_dir(&meta.narinfo_text, &inner.store_dir)
@@ -1569,7 +1580,9 @@ async fn fetch_and_extract(inner: Arc<BackendInner>, base: String) -> Result<Pat
     }
     let expected_nar_hash = narinfo.nar_hash;
     let expected_nar_size = narinfo.nar_size;
-    if meta.nar_hash != format!("sha256:{}", nixbase32::encode(&expected_nar_hash)) || meta.nar_size != expected_nar_size {
+    if meta.nar_hash != format!("sha256:{}", nixbase32::encode(&expected_nar_hash))
+        || meta.nar_size != expected_nar_size
+    {
         return Err(Error::Cache(format!("lazy metadata for {base} disagrees with its signed narinfo")));
     }
     let compression = match narinfo.compression {
@@ -1591,9 +1604,8 @@ async fn fetch_and_extract(inner: Arc<BackendInner>, base: String) -> Result<Pat
         SubstituterTransport::Http(base_url) => {
             let nar_url = resolve_relative_nar_url(base_url, narinfo.url).map_err(Error::Cache)?;
             let download_path = staging.path().join("nar.download");
-            let limit = narinfo
-                .file_size
-                .unwrap_or_else(|| expected_nar_size.saturating_mul(2).saturating_add(1 << 20));
+            let limit =
+                narinfo.file_size.unwrap_or_else(|| expected_nar_size.saturating_mul(2).saturating_add(1 << 20));
             let downloaded = download_to_file(&inner.client, &nar_url, &download_path, limit, &inner.counters).await?;
             if let Some(file_size) = narinfo.file_size
                 && downloaded.0 != file_size
@@ -1627,7 +1639,8 @@ async fn fetch_and_extract(inner: Arc<BackendInner>, base: String) -> Result<Pat
     };
 
     let nar_path = staging.path().join("nar");
-    decompress_and_verify(&compressed_path, compression, &nar_path, expected_nar_size, expected_nar_hash, &base).await?;
+    decompress_and_verify(&compressed_path, compression, &nar_path, expected_nar_size, expected_nar_hash, &base)
+        .await?;
     if compressed_path.starts_with(staging.path()) {
         let _ = tokio::fs::remove_file(&compressed_path).await;
     }
@@ -1685,10 +1698,8 @@ async fn download_to_file(
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream
-        .try_next()
-        .await
-        .map_err(|error| Error::Cache(format!("reading NAR {url}: {error}")))?
+    while let Some(chunk) =
+        stream.try_next().await.map_err(|error| Error::Cache(format!("reading NAR {url}: {error}")))?
     {
         total = total.saturating_add(chunk.len() as u64);
         if total > limit {
@@ -1700,9 +1711,7 @@ async fn download_to_file(
             .await
             .map_err(|error| Error::Store(format!("writing {}: {error}", dest.display())))?;
     }
-    file.flush()
-        .await
-        .map_err(|error| Error::Store(format!("flushing {}: {error}", dest.display())))?;
+    file.flush().await.map_err(|error| Error::Store(format!("flushing {}: {error}", dest.display())))?;
     Ok((total, hasher.finalize().into()))
 }
 
@@ -1763,9 +1772,7 @@ async fn decompress_and_verify(
             .await
             .map_err(|error| Error::Store(format!("writing {}: {error}", dest.display())))?;
     }
-    out.flush()
-        .await
-        .map_err(|error| Error::Store(format!("flushing {}: {error}", dest.display())))?;
+    out.flush().await.map_err(|error| Error::Store(format!("flushing {}: {error}", dest.display())))?;
     let actual: [u8; 32] = hasher.finalize().into();
     if total != expected_size || actual != expected_hash {
         return Err(Error::Cache(format!(
@@ -1779,8 +1786,8 @@ async fn decompress_and_verify(
 
 /// Extract a verified NAR file into `out`; returns relative paths of created directories.
 fn extract_nar_file(nar_path: &Path, out: &Path) -> Result<Vec<PathBuf>, Error> {
-    let file =
-        std::fs::File::open(nar_path).map_err(|error| Error::Store(format!("opening {}: {error}", nar_path.display())))?;
+    let file = std::fs::File::open(nar_path)
+        .map_err(|error| Error::Store(format!("opening {}: {error}", nar_path.display())))?;
     let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let dyn_reader: &mut (dyn BufRead + Send) = &mut reader;
     let node = nix_compat::nar::reader::open(dyn_reader)
@@ -1837,7 +1844,11 @@ fn extract_node(
 fn finalize_directories(target: &Path, dirs: &[PathBuf]) -> Result<(), Error> {
     // Deepest first so parent mtimes are not disturbed after being set.
     for relative in dirs.iter().rev() {
-        let path = if relative.as_os_str().is_empty() { target.to_path_buf() } else { target.join(relative) };
+        let path = if relative.as_os_str().is_empty() {
+            target.to_path_buf()
+        } else {
+            target.join(relative)
+        };
         filetime::set_file_times(&path, nix_mtime(), nix_mtime())
             .map_err(|error| Error::Store(format!("setting mtime on {}: {error}", path.display())))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555))
@@ -1902,12 +1913,11 @@ pub fn render_lazy_mount_plan(
         report.metadata_bytes_fetched, report.elapsed_ms, report.nar_bytes_fetched
     );
     let _ = writeln!(out, "  deferred NAR bytes:  {}", report.deferred_nar_bytes);
+    let _ = writeln!(out, "  background prefetch: {}", if config.prefetch_background { "on" } else { "off" });
     let _ = writeln!(
         out,
-        "  background prefetch: {}",
-        if config.prefetch_background { "on" } else { "off" }
+        "  read path:           lazy FUSE view -> user_store_dir -> host_store_root -> single-path NAR pull"
     );
-    let _ = writeln!(out, "  read path:           lazy FUSE view -> user_store_dir -> host_store_root -> single-path NAR pull");
     let _ = writeln!(out, "  paths:");
     let listed = report
         .paths
@@ -2006,14 +2016,11 @@ mod tests {
     async fn put_package(store: &StoreHandle, name: &str, seed: u8, references: Vec<StorePath<String>>) -> Package {
         let bin = bin_contents(name);
         let lib = lib_contents(seed);
-        let bin_dir = Directory::try_from_iter([(
-            PathComponent::try_from(name).unwrap(),
-            Node::File {
-                digest: blob(store, &bin).await,
-                size: bin.len() as u64,
-                executable: true,
-            },
-        )])
+        let bin_dir = Directory::try_from_iter([(PathComponent::try_from(name).unwrap(), Node::File {
+            digest: blob(store, &bin).await,
+            size: bin.len() as u64,
+            executable: true,
+        })])
         .unwrap();
         let bin_dir_size = bin_dir.size();
         let bin_dir_digest = store.directory_service().put(bin_dir).await.unwrap();
@@ -2029,26 +2036,17 @@ mod tests {
         let lib_dir_size = lib_dir.size();
         let lib_dir_digest = store.directory_service().put(lib_dir).await.unwrap();
         let root_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("bin").unwrap(),
-                Node::Directory {
-                    digest: bin_dir_digest,
-                    size: bin_dir_size,
-                },
-            ),
-            (
-                PathComponent::try_from("current").unwrap(),
-                Node::Symlink {
-                    target: format!("bin/{name}").as_str().try_into().unwrap(),
-                },
-            ),
-            (
-                PathComponent::try_from("lib").unwrap(),
-                Node::Directory {
-                    digest: lib_dir_digest,
-                    size: lib_dir_size,
-                },
-            ),
+            (PathComponent::try_from("bin").unwrap(), Node::Directory {
+                digest: bin_dir_digest,
+                size: bin_dir_size,
+            }),
+            (PathComponent::try_from("current").unwrap(), Node::Symlink {
+                target: format!("bin/{name}").as_str().try_into().unwrap(),
+            }),
+            (PathComponent::try_from("lib").unwrap(), Node::Directory {
+                digest: lib_dir_digest,
+                size: lib_dir_size,
+            }),
         ])
         .unwrap();
         let root_size = root_dir.size();
@@ -2145,7 +2143,9 @@ mod tests {
         let method = parts.next().unwrap_or_default().to_string();
         let target = parts.next().unwrap_or_default().to_string();
         log.lock().unwrap().push(target.clone());
-        let Ok(mut up) = TcpStream::connect(upstream).await else { return };
+        let Ok(mut up) = TcpStream::connect(upstream).await else {
+            return;
+        };
         let request = format!("{method} {target} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n");
         if up.write_all(request.as_bytes()).await.is_err() {
             return;
@@ -2200,7 +2200,9 @@ mod tests {
     }
 
     fn make_tree_writable(path: &Path) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
         if meta.is_dir() {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
             if let Ok(entries) = std::fs::read_dir(path) {
@@ -2211,8 +2213,8 @@ mod tests {
         }
     }
 
-    /// 6-path closure: fastfetch -> {glibc, zlib, pciutils, fastfetch-data}; pciutils -> {glibc, zlib};
-    /// zlib -> glibc; fastfetch-data -> hicolor-icons.
+    /// 6-path closure: fastfetch -> {glibc, zlib, pciutils, fastfetch-data}; pciutils -> {glibc,
+    /// zlib}; zlib -> glibc; fastfetch-data -> hicolor-icons.
     async fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
@@ -2227,20 +2229,17 @@ mod tests {
         let app_refs = vec![sp(&glibc), sp(&zlib), sp(&pci), sp(&data)];
         let app = put_package(&store, "fastfetch-2.30", 6, app_refs).await;
 
-        let server = spawn_nix_cache_server(
-            Arc::clone(&store),
-            NixCacheServerConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                store_dir: "/nix/store".to_string(),
-                priority: 30,
-                compression: ServeCompression::Zstd { level: 3 },
-                signing_key: Some(signing_key),
-                allow_upload: false,
-                upload_bearer_token: None,
-                log_dir: None,
-                realisations_dir: None,
-            },
-        )
+        let server = spawn_nix_cache_server(Arc::clone(&store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            priority: 30,
+            compression: ServeCompression::Zstd { level: 3 },
+            signing_key: Some(signing_key),
+            allow_upload: false,
+            upload_bearer_token: None,
+            log_dir: None,
+            realisations_dir: None,
+        })
         .await
         .unwrap();
         let proxy = CountingProxy::spawn(server.addr()).await;
@@ -2280,9 +2279,7 @@ mod tests {
         let hydrate_log = fx.proxy.take();
         assert!(hydrate_log.iter().all(|t| !is_nar_request(t)), "hydration fetched a NAR: {hydrate_log:?}");
         assert!(
-            hydrate_log
-                .iter()
-                .all(|t| t == "/nix-cache-info" || t.ends_with(".narinfo") || t.ends_with(".ls")),
+            hydrate_log.iter().all(|t| t == "/nix-cache-info" || t.ends_with(".narinfo") || t.ends_with(".ls")),
             "unexpected hydration request: {hydrate_log:?}"
         );
         assert_eq!(hydrate_log.iter().filter(|t| t.ends_with(".narinfo")).count(), 6);
@@ -2453,9 +2450,7 @@ mod tests {
         let fx = fixture().await;
         let (_, other_key) = test_keypair("someone-else", 9);
         let untrusted = fx.config(vec![other_key.to_string()]);
-        let error = hydrate_lazy_closure_metadata(std::slice::from_ref(&fx.app().base), &untrusted)
-            .await
-            .unwrap_err();
+        let error = hydrate_lazy_closure_metadata(std::slice::from_ref(&fx.app().base), &untrusted).await.unwrap_err();
         assert!(error.to_string().contains("no trusted signature"), "{error}");
         let no_keys = fx.config(Vec::new());
         assert!(hydrate_lazy_closure_metadata(std::slice::from_ref(&fx.app().base), &no_keys).await.is_err());
@@ -2476,29 +2471,34 @@ mod tests {
     #[test]
     fn lazy_inode_entry_rejects_hostile_listings_and_parses_inputs() {
         let bad = NarListingNode::Directory {
-            entries: BTreeMap::from([("..".to_string(), NarListingNode::Symlink { target: "/".to_string() })]),
+            entries: BTreeMap::from([("..".to_string(), NarListingNode::Symlink {
+                target: "/".to_string(),
+            })]),
         };
         assert!(LazyInodeEntry::from_listing(bad).is_err());
         let slash = NarListingNode::Directory {
-            entries: BTreeMap::from([("a/b".to_string(), NarListingNode::Symlink { target: "x".to_string() })]),
+            entries: BTreeMap::from([("a/b".to_string(), NarListingNode::Symlink {
+                target: "x".to_string(),
+            })]),
         };
         assert!(LazyInodeEntry::from_listing(slash).is_err());
         let good = LazyInodeEntry::from_listing(NarListingNode::Directory {
-            entries: BTreeMap::from([(
-                "f".to_string(),
-                NarListingNode::Regular {
-                    size: 7,
-                    executable: false,
-                    nar_offset: 128,
-                },
-            )]),
+            entries: BTreeMap::from([("f".to_string(), NarListingNode::Regular {
+                size: 7,
+                executable: false,
+                nar_offset: 128,
+            })]),
         })
         .unwrap();
         assert_eq!(good.node_count(), 2);
         assert_eq!(good.total_file_bytes(), 7);
 
         let base = "00bgd045z0d4icpbc2yyz4gx48ak44la-net-tools-1.60_p20170221182432";
-        for input in [base.to_string(), format!("/nix/store/{base}"), format!("/nix/store/{base}/bin/ifconfig")] {
+        for input in [
+            base.to_string(),
+            format!("/nix/store/{base}"),
+            format!("/nix/store/{base}/bin/ifconfig"),
+        ] {
             assert_eq!(parse_store_path_input(&input, "/nix/store").unwrap().to_string(), base);
         }
         assert!(parse_store_path_input(&format!("/other/{base}"), "/nix/store").is_err());
@@ -2508,24 +2508,47 @@ mod tests {
 
         // Wire `.ls` parser accepts both explicit `narOffset` and omitted `narOffset`, rejects bad version.
         let with_offset = r#"{"version":1,"root":{"type":"regular","size":12,"executable":true,"narOffset":288}}"#;
-        assert_eq!(
-            parse_listing_text(with_offset.as_bytes()).unwrap(),
-            LazyInodeEntry::Regular {
-                size: 12,
-                executable: true,
-                nar_offset: 288,
-            }
-        );
+        assert_eq!(parse_listing_text(with_offset.as_bytes()).unwrap(), LazyInodeEntry::Regular {
+            size: 12,
+            executable: true,
+            nar_offset: 288,
+        });
         let without_offset = r#"{"version":1,"root":{"type":"regular","size":42}}"#;
-        assert_eq!(
-            parse_listing_text(without_offset.as_bytes()).unwrap(),
-            LazyInodeEntry::Regular {
-                size: 42,
-                executable: false,
-                nar_offset: 0,
-            }
-        );
+        assert_eq!(parse_listing_text(without_offset.as_bytes()).unwrap(), LazyInodeEntry::Regular {
+            size: 42,
+            executable: false,
+            nar_offset: 0,
+        });
         let bad_version = r#"{"version":2,"root":{"type":"symlink","target":"x"}}"#;
         assert!(parse_listing_text(bad_version.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn mantle_store_prefix_is_first_class_in_lazy_store_input_validation() {
+        let base = "00bgd045z0d4icpbc2yyz4gx48ak44la-net-tools-1.60_p20170221182432";
+        for input in [
+            base.to_string(),
+            format!("/mantle/store/{base}"),
+            format!("/mantle/store/{base}/bin/ifconfig"),
+        ] {
+            assert_eq!(
+                parse_store_path_input(&input, crate::store_prefix::MANTLE_STORE_ROOT).unwrap().to_string(),
+                base
+            );
+        }
+        assert!(parse_store_path_input(&format!("/nix/store/{base}"), crate::store_prefix::MANTLE_STORE_ROOT).is_err());
+        assert!(
+            parse_store_path_input(&format!("/mantle/storex/{base}"), crate::store_prefix::MANTLE_STORE_ROOT).is_err()
+        );
+        assert!(
+            parse_store_path_input(&format!("/mantle/store/{base}/../escape"), crate::store_prefix::MANTLE_STORE_ROOT)
+                .is_err()
+        );
+        assert!(
+            parse_store_path_input(&format!("/mantle/store//{base}"), crate::store_prefix::MANTLE_STORE_ROOT).is_err()
+        );
+        assert!(
+            parse_store_path_input(&format!("/mantle/store/{base}\0"), crate::store_prefix::MANTLE_STORE_ROOT).is_err()
+        );
     }
 }

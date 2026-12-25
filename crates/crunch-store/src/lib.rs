@@ -59,6 +59,7 @@ mod rising_tide_receipt;
 mod roots;
 mod source_admission;
 mod static_elf_gate;
+pub mod store_prefix;
 
 pub use action_result::ActionResultDiscoveryReport;
 pub use action_result::ActionResultLookup;
@@ -498,6 +499,23 @@ pub use static_elf_gate::verify_elf_arch_staged_path;
 pub use static_elf_gate::verify_static_elf64_bytes;
 pub use static_elf_gate::verify_static_elf64_file;
 pub use static_elf_gate::verify_static_elf64_staged_path;
+pub use store_prefix::CANONICAL_STORE_PREFIXES;
+pub use store_prefix::CANONICAL_STORE_ROOTS;
+pub use store_prefix::CanonicalStorePrefix;
+pub use store_prefix::MANTLE_STORE_PREFIX;
+pub use store_prefix::MANTLE_STORE_ROOT;
+pub use store_prefix::NIX_STORE_PREFIX;
+pub use store_prefix::NIX_STORE_ROOT;
+pub use store_prefix::STORE_HASH_LEN;
+pub use store_prefix::StorePrefixError;
+pub use store_prefix::contains_canonical_store_prefix;
+pub use store_prefix::is_canonical_store_path;
+pub use store_prefix::normalize_store_root;
+pub use store_prefix::resolve_hybrid_store_prefix;
+pub use store_prefix::store_root_for_path;
+pub use store_prefix::strip_canonical_store_prefix;
+pub use store_prefix::strip_store_dir_prefix;
+pub use store_prefix::validate_store_entry_path;
 
 #[cfg(target_os = "linux")]
 pub mod lazy_fuse;

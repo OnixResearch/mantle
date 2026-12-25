@@ -72,8 +72,8 @@ struct RegistryInsert {
 /// Build-time derivation lookup for the Worker and Builder.
 ///
 /// Indexed by absolute derivation store path (e.g.,
-/// "/nix/store/abc...-foo.drv"). No conversion-time state lives
-/// here -- no ATerm dedup, no cycle detection.
+/// "/mantle/store/abc...-foo.drv" or "/nix/store/abc...-foo.drv"). No
+/// conversion-time state lives here -- no ATerm dedup, no cycle detection.
 pub struct DerivationRegistry {
     /// drv absolute path -> entry.
     entries: HashMap<String, RegistryEntry>,
@@ -81,7 +81,7 @@ pub struct DerivationRegistry {
     /// `hash_derivation_modulo` callbacks during dynamic drv
     /// registration).
     hdm_by_drv_path: HashMap<String, [u8; 32]>,
-    /// Store directory prefix (e.g., "/nix/store").
+    /// Store directory prefix (e.g., "/mantle/store" or "/nix/store").
     store_dir: String,
 }
 
@@ -415,7 +415,7 @@ impl DerivationRegistry {
 
 impl Default for DerivationRegistry {
     fn default() -> Self {
-        Self::new(nix_compat::store_path::STORE_DIR)
+        Self::new(crunch_store::store_prefix::NIX_STORE_ROOT)
     }
 }
 

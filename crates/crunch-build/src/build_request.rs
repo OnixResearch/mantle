@@ -122,7 +122,7 @@ const SANDBOX_ENV_VARS: [(&str, &str); 19] = [
     ("NIX_BUILD_CORES", "1"),
     ("NIX_BUILD_TOP", "/build"),
     ("NIX_LOG_FD", "2"),
-    ("NIX_STORE", "/nix/store"),
+    ("NIX_STORE", crunch_store::store_prefix::NIX_STORE_ROOT),
     ("PATH", SANDBOX_PATH_NOT_SET),
     ("PWD", "/build"),
     ("SHELL", "/bin/sh"),

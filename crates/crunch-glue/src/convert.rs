@@ -687,18 +687,19 @@ impl<'a> ParsedStorePath<'a> {
 }
 
 /// Parse a store path string into a prefix-preserving [`ParsedStorePath`].
-/// On hybrid `/nix/store` targets, `/mantle/store/<hash>-<name>` paths are also admitted
-/// alongside `/nix/store/<hash>-<name>` and retain their `/mantle/store` prefix so
-/// graduated `/mantle/store` packages participate directly in OnixOS system closures
-/// without silently falling back to `/nix/store`.
+/// On canonical store targets (`/mantle/store` or `/nix/store`), paths under
+/// either canonical prefix are admitted through [`crunch_store::store_prefix`]
+/// and retain their own canonical prefix so hybrid closures never silently
+/// rewrite `/mantle/store/<hash>-<name>` back to `/nix/store/<hash>-<name>` (or
+/// vice versa).
 fn parse_store_path<'a>(path: StorePathText<'a>) -> Result<ParsedStorePath<'a>, Error> {
     assert!(!path.path_text.is_empty(), "store path string must not be empty");
     assert!(path.store_dir.starts_with('/'), "store_dir must be absolute");
-    let effective_prefix = if path.store_dir == "/nix/store" && path.path_text.starts_with("/mantle/store/") {
-        "/mantle/store"
-    } else {
-        path.store_dir
-    };
+    let effective_prefix = crunch_store::store_prefix::resolve_hybrid_store_prefix(path.path_text, path.store_dir);
+    if crunch_store::store_prefix::CanonicalStorePrefix::from_configured_root(effective_prefix).is_some() {
+        crunch_store::store_prefix::validate_store_entry_path(path.path_text)
+            .map_err(|_| Error::InvalidStorePath(path.path_text.to_string()))?;
+    }
     let store_path = StorePath::from_absolute_path_with_prefix(path.path_text.as_bytes(), effective_prefix)
         .map_err(|_| Error::InvalidStorePath(path.path_text.to_string()))?;
     Ok(ParsedStorePath {
@@ -1429,10 +1430,7 @@ mod tests {
             store_dir: "/nix/store",
         })
         .unwrap();
-        assert_eq!(
-            sp.to_absolute_path(),
-            "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin"
-        );
+        assert_eq!(sp.to_absolute_path(), "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin");
         assert_eq!(sp.into_store_path().to_string(), "9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin");
     }
 
@@ -1440,13 +1438,8 @@ mod tests {
     fn resolve_inputs_preserves_mantle_store_prefix_in_symbolic_resolution() {
         let mut cache = ConversionCache::new("/nix/store");
         let mantle_pkg = "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin";
-        let (_drvs, input_sources, _bindings, symbolic_resolutions) = resolve_inputs(
-            &[Input::Source(mantle_pkg.to_string())],
-            &mut cache,
-            0,
-            "/nix/store",
-        )
-        .unwrap();
+        let (_drvs, input_sources, _bindings, symbolic_resolutions) =
+            resolve_inputs(&[Input::Source(mantle_pkg.to_string())], &mut cache, 0, "/nix/store").unwrap();
         assert_eq!(input_sources.len(), 1);
         assert_eq!(symbolic_resolutions.len(), 1);
         assert!(
@@ -1464,6 +1457,46 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_store_path_supports_mantle_store_natively_and_hybrid_symmetrically() {
+        let mantle_pkg = "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin";
+        let nix_pkg = "/nix/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin";
+
+        // Native /mantle/store target accepts /mantle/store paths directly.
+        let native = parse_store_path(StorePathText {
+            path_text: mantle_pkg,
+            store_dir: crunch_store::store_prefix::MANTLE_STORE_ROOT,
+        })
+        .unwrap();
+        assert_eq!(native.to_absolute_path(), mantle_pkg);
+
+        // Hybrid /mantle/store target also admits /nix/store inputs without rewriting prefix.
+        let hybrid = parse_store_path(StorePathText {
+            path_text: nix_pkg,
+            store_dir: crunch_store::store_prefix::MANTLE_STORE_ROOT,
+        })
+        .unwrap();
+        assert_eq!(hybrid.to_absolute_path(), nix_pkg);
+
+        // Adversarial paths fail closed on /mantle/store target.
+        for bad in [
+            "/mantle/store/../escape",
+            "/mantle/store//9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq",
+            "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq/",
+            "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-pkg..escape",
+            "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq\0",
+        ] {
+            assert!(
+                parse_store_path(StorePathText {
+                    path_text: bad,
+                    store_dir: crunch_store::store_prefix::MANTLE_STORE_ROOT,
+                })
+                .is_err(),
+                "must reject {bad:?}"
+            );
+        }
     }
 
     #[test]

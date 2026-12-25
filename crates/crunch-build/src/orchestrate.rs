@@ -3067,8 +3067,8 @@ where BServ: BuildService + 'static
     /// Searches in deterministic order:
     /// 1. Active physical `--store` (`self.store.output_dir_str()`).
     /// 2. Configured `--base-store` overlay store directories (`self.base_store_dirs`).
-    /// 3. Host logical `store_prefix` (`self.store.store_dir()`, e.g. `/nix/store` in
-    ///    `--nix-compat` mode), unless `self.forbid_host_store_fallback` is set.
+    /// 3. Host logical `store_prefix` (`self.store.store_dir()`, e.g. `/mantle/store` or
+    ///    `/nix/store` in `--nix-compat` mode), unless `self.forbid_host_store_fallback` is set.
     ///
     /// Every probed candidate is validated for strict containment under its store root
     /// (rejecting traversal, paths outside the prefix, and escaping symlinks) before

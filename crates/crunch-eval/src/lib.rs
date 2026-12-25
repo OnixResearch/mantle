@@ -2017,4 +2017,32 @@ let Derivation = import "derivation.ncl" in
         );
         assert!(bad_opts.is_err(), "fetch.from_source_with must reject undeclared options");
     }
+
+    #[test]
+    fn symbolic_strings_preserve_mantle_store_paths_first_class() {
+        let mantle_seed = "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash";
+        let source = format!(
+            r#"
+        {{
+          name = "mantle-consumer",
+          system = "x86_64-linux",
+          builder = drv-s%"%{{'StorePath "{mantle_seed}"}}/bin/bash"%,
+          args = ["-c", "echo mantle > $out"],
+          env = {{
+            SEED_SH = drv-s%"%{{'StorePath "{mantle_seed}"}}/bin/bash"%,
+          }},
+          outputs = ["out"],
+        }}
+        "#
+        );
+        let expr = evaluate_str(&source, &[]).expect("mantle store symbolic string must evaluate");
+        let drv: crunch_glue::CrunchDerivation = expr.to_serde().expect("mantle store derivation must deserialize");
+
+        let mut cache = crunch_glue::ConversionCache::new("/mantle/store");
+        let (drv_path, nix_drv) = crunch_glue::convert(&drv, &mut cache).expect("mantle store drv must convert");
+        assert!(drv_path.to_absolute_path_with_prefix("/mantle/store").starts_with("/mantle/store/"));
+        assert_eq!(nix_drv.builder, format!("{mantle_seed}/bin/bash"));
+        assert_eq!(nix_drv.environment["SEED_SH"], format!("{mantle_seed}/bin/bash"));
+        assert_eq!(nix_drv.input_sources.len(), 1);
+    }
 }
