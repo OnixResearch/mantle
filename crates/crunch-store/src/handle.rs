@@ -1501,6 +1501,31 @@ impl StoreHandle {
         self.pathinfo_service.clone()
     }
 
+    /// Persist a batch of `PathInfo` records into the writable pathinfo layer in
+    /// one atomic backend transaction (chunked to the backend's root-change limit
+    /// when applicable, e.g. Casita).
+    ///
+    /// Routes directly to `overlay_pathinfo` so overlay stores commit atomically
+    /// to the writable `pathinfo.redb` instead of going through the read-through
+    /// cache wrapper.
+    pub(crate) async fn put_path_infos_batch(&self, path_infos: Vec<PathInfo>) -> Result<(), Error> {
+        if path_infos.is_empty() {
+            return Ok(());
+        }
+        let max_batch = self.casita_batch_root_change_limit().unwrap_or(path_infos.len()).max(1);
+        let mut pending = path_infos;
+        while !pending.is_empty() {
+            let chunk_len = pending.len().min(max_batch);
+            let rest = pending.split_off(chunk_len);
+            let chunk = std::mem::replace(&mut pending, rest);
+            self.overlay_pathinfo
+                .put_batch_atomic(chunk)
+                .await
+                .map_err(|error| Error::PathInfoService(format!("persisting PathInfo batch: {error}")))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn base_pathinfo_inspection_services(&self) -> Vec<Arc<dyn PathInfoService>> {
         self.base_pathinfo_inspection_services.clone()
     }

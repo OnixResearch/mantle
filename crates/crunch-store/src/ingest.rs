@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -16,6 +17,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -35,6 +37,8 @@ use crunch_attestation_core::fleet_seal_gate::ct_eq_32;
 use crunch_attestation_core::fleet_seal_gate::verify_npkg_v3_ca_envelope;
 use data_encoding::HEXLOWER;
 use digest::Digest;
+use futures::StreamExt;
+use nix_compat::nar::writer::sync as nar_sync;
 use nix_compat::narinfo::SigningKey;
 use nix_compat::narinfo::fingerprint_with_store_dir;
 use nix_compat::nixhash::CAHash;
@@ -45,7 +49,11 @@ use nix_compat::store_path::StorePath;
 use nix_compat::store_path::compress_hash;
 use serde::Deserialize;
 use serde::Serialize;
+use snix_castore::B3Digest;
+use snix_castore::Directory;
 use snix_castore::Node;
+use snix_castore::PathComponent;
+use snix_castore::SymlinkTarget;
 use snix_castore::blobservice::BlobService;
 use snix_castore::blobservice::MemoryBlobService;
 use snix_castore::directoryservice::DirectoryService;
@@ -55,7 +63,7 @@ use snix_castore::import::fs::ingest_path;
 use snix_store::nar::write_nar;
 use snix_store::path_info::PathInfo;
 use snix_store::utils::AsyncIoBridge;
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 
 use crate::Error;
 use crate::StoreHandle;
@@ -104,6 +112,11 @@ const SCAN_READ_BUFFER_BYTES: usize = 65_536;
 const MAX_STAGING_CLEANUP_NODES: u32 = 200_000;
 const SHA256_DIGEST_BYTES: usize = 32;
 const BLAKE3_DIGEST_BYTES: usize = 32;
+const ADOPT_MAX_WORKERS: usize = 16;
+const ADOPT_BLOB_UPLOAD_CONCURRENCY: usize = 8;
+const ADOPT_INLINE_BLOB_MAX_BYTES: u64 = 256 * 1024;
+const ADOPT_INLINE_BUDGET_PER_PATH_BYTES: u64 = 4 * 1024 * 1024;
+const NIXBASE32_PREFIX_FILTER_WORDS: usize = 512;
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -243,10 +256,33 @@ enum StoreHashIndexEntry {
 
 type StoreHashIndex = HashMap<[u8; ENCODED_DIGEST_SIZE], StoreHashIndexEntry>;
 
-struct RefScanContext<'a> {
-    store_index: &'a StoreHashIndex,
-    blob_service: &'a Arc<dyn BlobService>,
-    directory_service: &'a Arc<dyn DirectoryService>,
+struct StoreRefIndex {
+    index: StoreHashIndex,
+    prefix_bits: [u64; NIXBASE32_PREFIX_FILTER_WORDS],
+}
+
+impl StoreRefIndex {
+    fn from_hash_index(index: StoreHashIndex) -> Self {
+        let mut prefix_bits = [0u64; NIXBASE32_PREFIX_FILTER_WORDS];
+        for key in index.keys() {
+            if let Some((word, mask)) = nixbase32_prefix_slot(key[0], key[1], key[2]) {
+                prefix_bits[word] |= mask;
+            }
+        }
+        Self { index, prefix_bits }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn lookup(&self, candidate: &[u8; ENCODED_DIGEST_SIZE]) -> Option<&StoreHashIndexEntry> {
+        let (word, mask) = nixbase32_prefix_slot(candidate[0], candidate[1], candidate[2])?;
+        if (self.prefix_bits[word] & mask) == 0 {
+            return None;
+        }
+        self.index.get(candidate)
+    }
 }
 
 struct RefScanState {
@@ -526,13 +562,791 @@ pub async fn adopt_store_paths(
     let canonical_store_root = fs::canonicalize(store_dir)
         .map_err(|error| Error::Store(format!("canonicalizing store prefix '{store_dir}': {error}")))?;
 
-    let mut entries = Vec::with_capacity(raw_paths.len());
+    // Stage 1: Fail-closed pre-validation and deduplication of all inputs before any I/O writes.
+    let (unique_targets, input_slots) = prevalidate_and_dedup_adopt_paths(raw_paths, store_dir, &canonical_store_root)?;
+    let read_concurrency = adopt_worker_count(unique_targets.len());
+
+    // Stage 2: One bounded concurrent read pass to skip already-adopted paths in O(1).
+    let (mut resolved_entries, to_adopt) =
+        probe_existing_adopt_targets(handle, unique_targets, store_dir, read_concurrency).await?;
+
+    if !to_adopt.is_empty() {
+        let worker_count = adopt_worker_count(to_adopt.len());
+
+        // Stage 3: Build the store hash reference index once for the whole batch.
+        let index_root = canonical_store_root.clone();
+        let store_index = tokio::task::spawn_blocking(move || index_store_entries(&index_root))
+            .await
+            .map_err(|error| Error::Store(format!("adopt store index worker join error: {error}")))??;
+        let store_index = Arc::new(StoreRefIndex::from_hash_index(store_index));
+
+        // Stage 4: Parallel single-pass observation (NAR SHA-256 + BLAKE3 + refscan + seal gate)
+        // and deduplicated blob uploads across bounded workers.
+        let blob_service = handle.blob_service();
+        let completed = observe_and_upload_adopt_batch(to_adopt, store_index, blob_service, worker_count).await?;
+
+        // Stage 5: Commit all newly observed directories in one batched DirectoryPutter write
+        // transaction, then commit all PathInfo rows in one atomic redb write transaction.
+        let directory_service = handle.directory_service();
+        commit_directories_batch(&directory_service, &completed).await?;
+
+        let mut path_infos = Vec::with_capacity(completed.len());
+        let mut pending_entries = Vec::with_capacity(completed.len());
+        for item in completed {
+            let reference_strings = item
+                .references
+                .iter()
+                .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
+                .collect::<Vec<_>>();
+            let blake3_hex = HEXLOWER.encode(&item.summary.nar_blake3);
+            assert_eq!(blake3_hex.len(), BLAKE3_DIGEST_BYTES * 2);
+            let entry = AdoptPathEntry {
+                store_path: item.logical_path,
+                status: AdoptPathStatus::Adopted,
+                nar_hash: NixHash::Sha256(item.summary.nar_sha256).to_sri_string(),
+                nar_size: item.summary.nar_size,
+                blake3: Some(blake3_hex),
+                references: reference_strings,
+            };
+            let path_info = build_path_info(PathInfoBuild {
+                store_path: item.store_path,
+                node: item.root_node,
+                references: item.references,
+                summary: item.summary,
+                ca: None,
+                signing_key,
+                store_dir,
+            });
+            path_infos.push(path_info);
+            pending_entries.push((item.unique_idx, entry));
+        }
+
+        handle.put_path_infos_batch(path_infos).await?;
+        for (unique_idx, entry) in pending_entries {
+            resolved_entries[unique_idx] = Some(entry);
+        }
+    }
+
+    let report = assemble_adopt_report(store_dir, &input_slots, &resolved_entries)?;
+    assert_eq!(report.paths.len(), raw_paths.len());
+    assert_eq!(report.adopted.saturating_add(report.skipped), u64::try_from(report.paths.len()).unwrap_or(u64::MAX));
+    Ok(report)
+}
+
+struct ValidatedAdoptTarget {
+    store_path: StorePath<String>,
+    canonical_path: PathBuf,
+    logical_path: String,
+}
+
+#[derive(Clone, Copy)]
+struct InputAdoptSlot {
+    unique_idx: usize,
+    is_first_occurrence: bool,
+}
+
+struct PendingAdoptTarget {
+    unique_idx: usize,
+    store_path: StorePath<String>,
+    canonical_path: PathBuf,
+    logical_path: String,
+}
+
+enum PendingBlobPayload {
+    Inline(Vec<u8>),
+    FilePath(PathBuf),
+}
+
+struct PendingBlobUpload {
+    digest: B3Digest,
+    expected_size: u64,
+    payload: PendingBlobPayload,
+}
+
+struct ObservedAdoptPath {
+    unique_idx: usize,
+    store_path: StorePath<String>,
+    logical_path: String,
+    root_node: Node,
+    directories_ltr: Vec<Directory>,
+    summary: NarDigestSummary,
+    references: Vec<StorePath<String>>,
+    blobs_to_upload: Vec<PendingBlobUpload>,
+}
+
+struct CompletedAdoptPath {
+    unique_idx: usize,
+    store_path: StorePath<String>,
+    logical_path: String,
+    root_node: Node,
+    directories_ltr: Vec<Directory>,
+    summary: NarDigestSummary,
+    references: Vec<StorePath<String>>,
+}
+
+struct AdoptObserveState<'a> {
+    store_index: &'a StoreRefIndex,
+    dedup_blobs: &'a Mutex<HashSet<B3Digest>>,
+    visited_nodes: u32,
+    ref_state: RefScanState,
+    fleet_scan: FleetSealTreeScan,
+    directories_ltr: Vec<Directory>,
+    seen_dir_digests: HashSet<B3Digest>,
+    blobs_to_upload: Vec<PendingBlobUpload>,
+    inline_bytes_used: u64,
+    read_buf: Vec<u8>,
+    scan_window: Vec<u8>,
+}
+
+fn adopt_worker_count(task_count: usize) -> usize {
+    let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, ADOPT_MAX_WORKERS);
+    cores.min(task_count.max(1))
+}
+
+fn prevalidate_and_dedup_adopt_paths(
+    raw_paths: &[String],
+    store_dir: &str,
+    canonical_store_root: &Path,
+) -> Result<(Vec<ValidatedAdoptTarget>, Vec<InputAdoptSlot>), Error> {
+    let mut unique_targets: Vec<ValidatedAdoptTarget> = Vec::with_capacity(raw_paths.len());
+    let mut digest_to_unique_idx: HashMap<[u8; DIGEST_SIZE], usize> = HashMap::with_capacity(raw_paths.len());
+    let mut input_slots: Vec<InputAdoptSlot> = Vec::with_capacity(raw_paths.len());
+
+    for raw_path in raw_paths {
+        let (store_path, canonical_path) = validate_adopt_path(raw_path, store_dir, canonical_store_root)?;
+        let logical_path = store_path.to_absolute_path_with_prefix(store_dir);
+        let digest = *store_path.digest();
+        if let Some(&existing_idx) = digest_to_unique_idx.get(&digest) {
+            let existing = &unique_targets[existing_idx];
+            if existing.store_path != store_path {
+                return Err(Error::Store(format!(
+                    "store adopt digest collision for '{logical_path}': batch also contains '{}'",
+                    existing.logical_path
+                )));
+            }
+            input_slots.push(InputAdoptSlot {
+                unique_idx: existing_idx,
+                is_first_occurrence: false,
+            });
+        } else {
+            let unique_idx = unique_targets.len();
+            digest_to_unique_idx.insert(digest, unique_idx);
+            unique_targets.push(ValidatedAdoptTarget {
+                store_path,
+                canonical_path,
+                logical_path,
+            });
+            input_slots.push(InputAdoptSlot {
+                unique_idx,
+                is_first_occurrence: true,
+            });
+        }
+    }
+
+    assert_eq!(input_slots.len(), raw_paths.len());
+    Ok((unique_targets, input_slots))
+}
+
+async fn probe_existing_adopt_targets(
+    handle: &StoreHandle,
+    unique_targets: Vec<ValidatedAdoptTarget>,
+    store_dir: &str,
+    concurrency: usize,
+) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<PendingAdoptTarget>), Error> {
+    let target_count = unique_targets.len();
+    let pathinfo_service = handle.pathinfo_service();
+    let mut stream = futures::stream::iter(unique_targets.into_iter().enumerate())
+        .map(move |(unique_idx, target)| {
+            let pathinfo_service = pathinfo_service.clone();
+            async move {
+                let existing = pathinfo_service.get(*target.store_path.digest()).await.map_err(|error| {
+                    Error::PathInfoService(format!("checking existing PathInfo for '{}': {error}", target.logical_path))
+                })?;
+                Ok::<_, Error>((unique_idx, target, existing))
+            }
+        })
+        .buffer_unordered(concurrency.max(1));
+
+    let mut resolved: Vec<Option<AdoptPathEntry>> = vec![None; target_count];
+    let mut to_adopt: Vec<PendingAdoptTarget> = Vec::new();
+    while let Some(result) = stream.next().await {
+        let (unique_idx, target, existing) = result?;
+        if let Some(existing) = existing {
+            if existing.store_path != target.store_path {
+                return Err(Error::Store(format!(
+                    "store adopt digest collision for '{}': store holds '{}'",
+                    target.logical_path,
+                    existing.store_path.to_absolute_path_with_prefix(store_dir)
+                )));
+            }
+            let references = existing
+                .references
+                .iter()
+                .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
+                .collect();
+            resolved[unique_idx] = Some(AdoptPathEntry {
+                store_path: target.logical_path,
+                status: AdoptPathStatus::Skipped,
+                nar_hash: NixHash::Sha256(existing.nar_sha256).to_sri_string(),
+                nar_size: existing.nar_size,
+                blake3: None,
+                references,
+            });
+        } else {
+            to_adopt.push(PendingAdoptTarget {
+                unique_idx,
+                store_path: target.store_path,
+                canonical_path: target.canonical_path,
+                logical_path: target.logical_path,
+            });
+        }
+    }
+
+    to_adopt.sort_by_key(|target| target.unique_idx);
+    Ok((resolved, to_adopt))
+}
+
+async fn observe_and_upload_adopt_batch(
+    to_adopt: Vec<PendingAdoptTarget>,
+    store_index: Arc<StoreRefIndex>,
+    blob_service: Arc<dyn BlobService>,
+    worker_count: usize,
+) -> Result<Vec<CompletedAdoptPath>, Error> {
+    let expected_count = to_adopt.len();
+    let max_in_flight = worker_count.max(1);
+    let dedup_blobs: Arc<Mutex<HashSet<B3Digest>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut pending_iter = to_adopt.into_iter();
+    let mut join_set: tokio::task::JoinSet<Result<CompletedAdoptPath, Error>> = tokio::task::JoinSet::new();
+
+    for target in pending_iter.by_ref().take(max_in_flight) {
+        spawn_adopt_worker(&mut join_set, target, &store_index, &blob_service, &dedup_blobs);
+    }
+
+    let mut completed = Vec::with_capacity(expected_count);
+    while let Some(join_result) = join_set.join_next().await {
+        let item = match join_result {
+            Ok(Ok(item)) => item,
+            Ok(Err(error)) => {
+                join_set.abort_all();
+                return Err(error);
+            }
+            Err(join_error) => {
+                join_set.abort_all();
+                return Err(Error::Store(format!("adopt worker task join error: {join_error}")));
+            }
+        };
+        completed.push(item);
+        if let Some(next_target) = pending_iter.next() {
+            spawn_adopt_worker(&mut join_set, next_target, &store_index, &blob_service, &dedup_blobs);
+        }
+    }
+
+    completed.sort_by_key(|item| item.unique_idx);
+    assert_eq!(completed.len(), expected_count);
+    Ok(completed)
+}
+
+fn spawn_adopt_worker(
+    join_set: &mut tokio::task::JoinSet<Result<CompletedAdoptPath, Error>>,
+    target: PendingAdoptTarget,
+    store_index: &Arc<StoreRefIndex>,
+    blob_service: &Arc<dyn BlobService>,
+    dedup_blobs: &Arc<Mutex<HashSet<B3Digest>>>,
+) {
+    let store_index = store_index.clone();
+    let blob_service = blob_service.clone();
+    let dedup_blobs = dedup_blobs.clone();
+    join_set.spawn(async move {
+        let observed = tokio::task::spawn_blocking(move || observe_adopt_path_sync(target, &store_index, &dedup_blobs))
+            .await
+            .map_err(|error| Error::Store(format!("adopt observation worker join error: {error}")))??;
+
+        upload_observed_blobs(&blob_service, observed.blobs_to_upload).await?;
+        Ok(CompletedAdoptPath {
+            unique_idx: observed.unique_idx,
+            store_path: observed.store_path,
+            logical_path: observed.logical_path,
+            root_node: observed.root_node,
+            directories_ltr: observed.directories_ltr,
+            summary: observed.summary,
+            references: observed.references,
+        })
+    });
+}
+
+fn observe_adopt_path_sync(
+    target: PendingAdoptTarget,
+    store_index: &StoreRefIndex,
+    dedup_blobs: &Mutex<HashSet<B3Digest>>,
+) -> Result<ObservedAdoptPath, Error> {
+    let root_meta = fs::symlink_metadata(&target.canonical_path).map_err(|error| {
+        Error::Store(format!("store adopt cannot inspect '{}': {error}", target.canonical_path.display()))
+    })?;
+    let root_type = root_meta.file_type();
+    if root_type.is_symlink() || (!root_type.is_file() && !root_type.is_dir()) {
+        return Err(Error::Store(format!(
+            "store adopt root must be a regular file or directory: '{}'",
+            target.canonical_path.display()
+        )));
+    }
+
+    let overlap_bytes = ENCODED_DIGEST_SIZE.saturating_sub(1);
+    let mut state = AdoptObserveState {
+        store_index,
+        dedup_blobs,
+        visited_nodes: 0,
+        ref_state: RefScanState {
+            found: BTreeSet::new(),
+            total_bytes: 0,
+        },
+        fleet_scan: FleetSealTreeScan::default(),
+        directories_ltr: Vec::new(),
+        seen_dir_digests: HashSet::new(),
+        blobs_to_upload: Vec::new(),
+        inline_bytes_used: 0,
+        read_buf: vec![0u8; SCAN_READ_BUFFER_BYTES],
+        scan_window: Vec::with_capacity(SCAN_READ_BUFFER_BYTES.saturating_add(overlap_bytes)),
+    };
+
+    let mut nar_writer = MultiHashNarWriter::new(MAX_INGEST_NAR_BYTES);
+    let root_node = {
+        let nar_root = nar_sync::open(&mut nar_writer)
+            .map_err(|error| Error::Store(format!("initializing NAR writer for '{}': {error}", target.logical_path)))?;
+        if root_type.is_file() {
+            if has_extension_ci(&target.canonical_path, "unpkg") {
+                return Err(Error::Store(format!(
+                    "fleet seal gate rejected '{}': {}",
+                    target.canonical_path.display(),
+                    SealRejectReason::UnpkgContainerForbidden
+                )));
+            }
+            let (node, sniffed) = observe_regular_file(&target.canonical_path, &root_meta, nar_root, &mut state)?;
+            validate_single_file_fleet_seal_post_sniff(&target.canonical_path, sniffed)?;
+            node
+        } else {
+            let node = observe_directory_recursive(&target.canonical_path, 0, nar_root, &mut state)?;
+            validate_fleet_seal_tree_scan(&state.fleet_scan, false)?;
+            node
+        }
+    };
+
+    let summary = nar_writer.finish();
+    let mut references = Vec::with_capacity(state.ref_state.found.len());
+    for base in state.ref_state.found {
+        let store_path = StorePath::<String>::from_bytes(base.as_bytes())
+            .map_err(|error| Error::Store(format!("scanned reference '{base}' failed parse: {error}")))?;
+        references.push(store_path);
+    }
+    assert!(references.len() <= MAX_ADOPT_REFERENCES);
+
+    Ok(ObservedAdoptPath {
+        unique_idx: target.unique_idx,
+        store_path: target.store_path,
+        logical_path: target.logical_path,
+        root_node,
+        directories_ltr: state.directories_ltr,
+        summary,
+        references,
+        blobs_to_upload: state.blobs_to_upload,
+    })
+}
+
+fn observe_directory_recursive(
+    dir_path: &Path,
+    depth: u32,
+    nar_node: nar_sync::Node<'_, MultiHashNarWriter>,
+    state: &mut AdoptObserveState<'_>,
+) -> Result<Node, Error> {
+    state.visited_nodes = state.visited_nodes.saturating_add(1);
+    if state.visited_nodes > MAX_ADOPT_SCAN_NODES || depth > MAX_ADOPT_SCAN_DEPTH {
+        return Err(Error::Store("adopt reference scan exceeded node or depth bound".to_string()));
+    }
+
+    let read_dir = fs::read_dir(dir_path)
+        .map_err(|error| Error::Store(format!("reading adopted directory '{}': {error}", dir_path.display())))?;
+    let mut children: Vec<(PathComponent, PathBuf, fs::FileType)> = Vec::new();
+    for entry_res in read_dir {
+        let entry = entry_res
+            .map_err(|error| Error::Store(format!("iterating adopted directory '{}': {error}", dir_path.display())))?;
+        let file_name = entry.file_name();
+        let component = PathComponent::try_from(tokio_util::bytes::Bytes::copy_from_slice(
+            file_name.as_encoded_bytes(),
+        ))
+        .map_err(|error| Error::Store(format!("invalid path component under '{}': {error}", dir_path.display())))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| Error::Store(format!("inspecting '{}': {error}", entry.path().display())))?;
+        children.push((component, entry.path(), file_type));
+    }
+    children.sort_by(|(lhs, _, _), (rhs, _, _)| lhs.cmp(rhs));
+
+    let mut nar_dir = nar_node
+        .directory()
+        .map_err(|error| Error::Store(format!("opening NAR directory '{}': {error}", dir_path.display())))?;
+    let mut castore_dir = Directory::new();
+
+    for (component, child_path, child_type) in children {
+        if has_extension_ci(&child_path, "unpkg") {
+            return Err(Error::Store(format!(
+                "fleet seal gate rejected '{}': {}",
+                child_path.display(),
+                SealRejectReason::UnpkgContainerForbidden
+            )));
+        }
+        let child_nar = nar_dir
+            .entry(component.as_ref())
+            .map_err(|error| Error::Store(format!("writing NAR entry '{}': {error}", child_path.display())))?;
+        let child_node = if child_type.is_dir() {
+            observe_directory_recursive(&child_path, depth.saturating_add(1), child_nar, state)?
+        } else if child_type.is_symlink() {
+            observe_symlink(&child_path, child_nar, state)?
+        } else if child_type.is_file() {
+            state.visited_nodes = state.visited_nodes.saturating_add(1);
+            if state.visited_nodes > MAX_ADOPT_SCAN_NODES {
+                return Err(Error::Store("adopt reference scan exceeded node or depth bound".to_string()));
+            }
+            let child_meta = fs::symlink_metadata(&child_path)
+                .map_err(|error| Error::Store(format!("stat adopted file '{}': {error}", child_path.display())))?;
+            let (node, sniffed) = observe_regular_file(&child_path, &child_meta, child_nar, state)?;
+            if child_path.file_name() == Some(OsStr::new(FLEET_TCB_PINS_FILENAME)) {
+                state.fleet_scan.manifests.push(child_path);
+            } else if has_extension_ci(&child_path, "npkg") || sniffed == Some(SniffedFleetContainer::Npkg) {
+                state.fleet_scan.npkg_files.push(child_path);
+            }
+            node
+        } else {
+            return Err(Error::Store(format!("unsupported file type at '{}'", child_path.display())));
+        };
+        castore_dir
+            .add(component, child_node)
+            .map_err(|error| Error::Store(format!("building castore directory '{}': {error}", dir_path.display())))?;
+    }
+
+    nar_dir
+        .close()
+        .map_err(|error| Error::Store(format!("closing NAR directory '{}': {error}", dir_path.display())))?;
+
+    let digest = castore_dir.digest();
+    let size = castore_dir.size();
+    if state.seen_dir_digests.insert(digest) {
+        state.directories_ltr.push(castore_dir);
+    }
+    Ok(Node::Directory { digest, size })
+}
+
+fn observe_symlink(
+    link_path: &Path,
+    nar_node: nar_sync::Node<'_, MultiHashNarWriter>,
+    state: &mut AdoptObserveState<'_>,
+) -> Result<Node, Error> {
+    state.visited_nodes = state.visited_nodes.saturating_add(1);
+    if state.visited_nodes > MAX_ADOPT_SCAN_NODES {
+        return Err(Error::Store("adopt reference scan exceeded node or depth bound".to_string()));
+    }
+    if link_path.file_name() == Some(OsStr::new(FLEET_TCB_PINS_FILENAME)) || has_extension_ci(link_path, "npkg") {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected symlink at protected TCB artifact path '{}'",
+            link_path.display()
+        )));
+    }
+    let target_path = fs::read_link(link_path)
+        .map_err(|error| Error::Store(format!("reading adopted symlink '{}': {error}", link_path.display())))?;
+    let target_bytes = tokio_util::bytes::Bytes::copy_from_slice(target_path.as_os_str().as_encoded_bytes());
+    let target = SymlinkTarget::try_from(target_bytes)
+        .map_err(|error| Error::Store(format!("invalid symlink target at '{}': {error}", link_path.display())))?;
+    nar_node
+        .symlink(target.as_ref())
+        .map_err(|error| Error::Store(format!("writing NAR symlink '{}': {error}", link_path.display())))?;
+    scan_bytes_for_store_hashes_indexed(target.as_ref(), state.store_index, &mut state.ref_state.found)?;
+    state.fleet_scan.symlinks.push((link_path.to_path_buf(), target_path));
+    Ok(Node::Symlink { target })
+}
+
+fn observe_regular_file(
+    file_path: &Path,
+    metadata: &fs::Metadata,
+    nar_node: nar_sync::Node<'_, MultiHashNarWriter>,
+    state: &mut AdoptObserveState<'_>,
+) -> Result<(Node, Option<SniffedFleetContainer>), Error> {
+    let mut file = fs::File::open(file_path)
+        .map_err(|error| Error::Store(format!("opening adopted file '{}': {error}", file_path.display())))?;
+    let expected_size = metadata.len();
+    let executable = file_is_executable(metadata);
+    let should_inline = expected_size <= ADOPT_INLINE_BLOB_MAX_BYTES
+        && state.inline_bytes_used.saturating_add(expected_size) <= ADOPT_INLINE_BUDGET_PER_PATH_BYTES;
+    let mut inline_bytes = if should_inline {
+        Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0))
+    } else {
+        Vec::new()
+    };
+
+    let (nar_writer, nar_file_close) = nar_node
+        .file_manual_write(executable, expected_size)
+        .map_err(|error| Error::Store(format!("starting NAR file '{}': {error}", file_path.display())))?;
+    let mut blob_hasher = blake3::Hasher::new();
+    let mut magic_header = [0u8; 8];
+    let mut magic_len: usize = 0;
+    let mut total_read: u64 = 0;
+    let is_scan_enabled = !state.store_index.is_empty();
+    let overlap_bytes = ENCODED_DIGEST_SIZE.saturating_sub(1);
+    state.scan_window.clear();
+
+    loop {
+        let read_count = file
+            .read(&mut state.read_buf)
+            .map_err(|error| Error::Store(format!("reading adopted file '{}': {error}", file_path.display())))?;
+        if read_count == 0 {
+            break;
+        }
+        let chunk = &state.read_buf[..read_count];
+        if magic_len < magic_header.len() {
+            let take = (magic_header.len() - magic_len).min(read_count);
+            magic_header[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+            magic_len += take;
+            if magic_len >= 6
+                && classify_fleet_container_magic(&magic_header[..magic_len]) == Some(SniffedFleetContainer::Unpkg)
+            {
+                return Err(Error::Store(format!(
+                    "fleet seal gate rejected '{}': {}",
+                    file_path.display(),
+                    SealRejectReason::UnpkgContainerForbidden
+                )));
+            }
+        }
+        let chunk_bytes =
+            u64::try_from(read_count).map_err(|_| Error::Store("adopted file read count exceeds u64".to_string()))?;
+        total_read = total_read
+            .checked_add(chunk_bytes)
+            .ok_or_else(|| Error::Store("adopted file byte count overflowed u64".to_string()))?;
+        if total_read > expected_size {
+            return Err(Error::Store(format!(
+                "adopted file '{}' grew during observation: expected {expected_size} bytes",
+                file_path.display()
+            )));
+        }
+        nar_writer
+            .write_all(chunk)
+            .map_err(|error| Error::Store(format!("hashing NAR bytes for '{}': {error}", file_path.display())))?;
+        blob_hasher.update(chunk);
+        if should_inline {
+            inline_bytes.extend_from_slice(chunk);
+        }
+        if is_scan_enabled {
+            state.ref_state.total_bytes = state.ref_state.total_bytes.saturating_add(chunk_bytes);
+            if state.ref_state.total_bytes > MAX_ADOPT_SCAN_BYTES {
+                return Err(Error::Store("adopt reference scan exceeded scanned-byte bound".to_string()));
+            }
+            state.scan_window.extend_from_slice(chunk);
+            scan_bytes_for_store_hashes_indexed(&state.scan_window, state.store_index, &mut state.ref_state.found)?;
+            let keep_start = state.scan_window.len().saturating_sub(overlap_bytes);
+            let keep_len = state.scan_window.len().saturating_sub(keep_start);
+            state.scan_window.copy_within(keep_start.., 0);
+            state.scan_window.truncate(keep_len);
+        }
+    }
+
+    if total_read != expected_size {
+        return Err(Error::Store(format!(
+            "adopted file '{}' changed size during observation: expected {expected_size}, read {total_read}",
+            file_path.display()
+        )));
+    }
+    nar_file_close
+        .close(nar_writer)
+        .map_err(|error| Error::Store(format!("finishing NAR file '{}': {error}", file_path.display())))?;
+
+    let sniffed = classify_fleet_container_magic(&magic_header[..magic_len]);
+    if sniffed == Some(SniffedFleetContainer::Unpkg) {
+        return Err(Error::Store(format!(
+            "fleet seal gate rejected '{}': {}",
+            file_path.display(),
+            SealRejectReason::UnpkgContainerForbidden
+        )));
+    }
+
+    let blob_digest = B3Digest::from(blob_hasher.finalize());
+    let is_new_blob = {
+        let mut guard = state
+            .dedup_blobs
+            .lock()
+            .map_err(|_| Error::Store("adopt blob deduplication lock poisoned".to_string()))?;
+        guard.insert(blob_digest)
+    };
+    if is_new_blob {
+        let payload = if should_inline {
+            state.inline_bytes_used = state.inline_bytes_used.saturating_add(expected_size);
+            PendingBlobPayload::Inline(inline_bytes)
+        } else {
+            PendingBlobPayload::FilePath(file_path.to_path_buf())
+        };
+        state.blobs_to_upload.push(PendingBlobUpload {
+            digest: blob_digest,
+            expected_size,
+            payload,
+        });
+    }
+
+    Ok((
+        Node::File {
+            digest: blob_digest,
+            size: expected_size,
+            executable,
+        },
+        sniffed,
+    ))
+}
+
+async fn upload_observed_blobs(
+    blob_service: &Arc<dyn BlobService>,
+    blobs: Vec<PendingBlobUpload>,
+) -> Result<(), Error> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let mut stream = futures::stream::iter(blobs)
+        .map(|pending| {
+            let blob_service = blob_service.clone();
+            async move { upload_single_observed_blob(&blob_service, pending).await }
+        })
+        .buffer_unordered(ADOPT_BLOB_UPLOAD_CONCURRENCY);
+
+    while let Some(result) = stream.next().await {
+        result?;
+    }
+    Ok(())
+}
+
+async fn upload_single_observed_blob(
+    blob_service: &Arc<dyn BlobService>,
+    pending: PendingBlobUpload,
+) -> Result<(), Error> {
+    if blob_service
+        .has(&pending.digest)
+        .await
+        .map_err(|error| Error::BlobService(format!("checking blob {}: {error}", pending.digest)))?
+    {
+        return Ok(());
+    }
+    let mut writer = blob_service.open_write().await;
+    match pending.payload {
+        PendingBlobPayload::Inline(bytes) => {
+            writer
+                .write_all(&bytes)
+                .await
+                .map_err(|error| Error::BlobService(format!("writing blob {}: {error}", pending.digest)))?;
+        }
+        PendingBlobPayload::FilePath(path) => {
+            let mut file = tokio::fs::File::open(&path).await.map_err(|error| {
+                Error::BlobService(format!("opening '{}' for blob upload: {error}", path.display()))
+            })?;
+            let copied = tokio::io::copy(&mut file, &mut writer).await.map_err(|error| {
+                Error::BlobService(format!("streaming '{}' to blob service: {error}", path.display()))
+            })?;
+            if copied != pending.expected_size {
+                return Err(Error::Store(format!(
+                    "adopted file '{}' changed size during blob upload: expected {}, copied {copied}",
+                    path.display(),
+                    pending.expected_size
+                )));
+            }
+        }
+    }
+    let written_digest = writer
+        .close()
+        .await
+        .map_err(|error| Error::BlobService(format!("finalizing blob {}: {error}", pending.digest)))?;
+    if written_digest != pending.digest {
+        return Err(Error::Store(format!(
+            "adopted blob digest mismatch during upload: expected {}, got {written_digest}",
+            pending.digest
+        )));
+    }
+    Ok(())
+}
+
+async fn commit_directories_batch(
+    directory_service: &Arc<dyn DirectoryService>,
+    completed: &[CompletedAdoptPath],
+) -> Result<(), Error> {
+    let mut seen_dirs: HashSet<B3Digest> = HashSet::new();
+    let mut unique_dirs_ltr: Vec<Directory> = Vec::new();
+    let mut seen_roots: HashSet<B3Digest> = HashSet::new();
+    let mut unique_roots: Vec<(B3Digest, u64)> = Vec::new();
+
+    for item in completed {
+        for dir in &item.directories_ltr {
+            let digest = dir.digest();
+            if seen_dirs.insert(digest) {
+                unique_dirs_ltr.push(dir.clone());
+            }
+        }
+        if let Node::Directory { digest, size } = &item.root_node
+            && seen_roots.insert(*digest)
+        {
+            unique_roots.push((*digest, *size));
+        }
+    }
+
+    if unique_dirs_ltr.is_empty() {
+        return Ok(());
+    }
+
+    let mut putter = directory_service.put_multiple_start();
+    for dir in unique_dirs_ltr {
+        putter
+            .put(dir)
+            .await
+            .map_err(|error| Error::DirectoryService(format!("staging adopted directory batch: {error}")))?;
+    }
+
+    if unique_roots.len() > 1 {
+        let mut umbrella = Directory::new();
+        for (idx, (digest, size)) in unique_roots.into_iter().enumerate() {
+            let name = PathComponent::try_from(format!("r{idx}").as_str())
+                .map_err(|error| Error::DirectoryService(format!("building batch directory key: {error}")))?;
+            umbrella
+                .add(name, Node::Directory { digest, size })
+                .map_err(|error| Error::DirectoryService(format!("building batch directory root: {error}")))?;
+        }
+        putter
+            .put(umbrella)
+            .await
+            .map_err(|error| Error::DirectoryService(format!("staging adopted batch root directory: {error}")))?;
+    }
+
+    putter
+        .close()
+        .await
+        .map_err(|error| Error::DirectoryService(format!("committing adopted directory batch: {error}")))?;
+    Ok(())
+}
+
+fn assemble_adopt_report(
+    store_dir: &str,
+    input_slots: &[InputAdoptSlot],
+    resolved_entries: &[Option<AdoptPathEntry>],
+) -> Result<AdoptReport, Error> {
+    let mut entries = Vec::with_capacity(input_slots.len());
     let mut adopted: u64 = 0;
     let mut skipped: u64 = 0;
-    let mut cached_index: Option<StoreHashIndex> = None;
-    for raw_path in raw_paths {
-        let entry =
-            adopt_single_store_path(handle, raw_path, &canonical_store_root, &mut cached_index, signing_key).await?;
+
+    for slot in input_slots {
+        let base_entry = resolved_entries
+            .get(slot.unique_idx)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::Store("internal error: missing resolved adopt entry".to_string()))?;
+        let entry = if slot.is_first_occurrence {
+            base_entry.clone()
+        } else {
+            AdoptPathEntry {
+                store_path: base_entry.store_path.clone(),
+                status: AdoptPathStatus::Skipped,
+                nar_hash: base_entry.nar_hash.clone(),
+                nar_size: base_entry.nar_size,
+                blake3: None,
+                references: base_entry.references.clone(),
+            }
+        };
         match entry.status {
             AdoptPathStatus::Adopted => adopted = adopted.saturating_add(1),
             AdoptPathStatus::Skipped => skipped = skipped.saturating_add(1),
@@ -540,8 +1354,6 @@ pub async fn adopt_store_paths(
         entries.push(entry);
     }
 
-    assert_eq!(entries.len(), raw_paths.len());
-    assert_eq!(adopted.saturating_add(skipped), u64::try_from(entries.len()).unwrap_or(u64::MAX));
     Ok(AdoptReport {
         store_prefix: store_dir.to_string(),
         adopted,
@@ -550,84 +1362,15 @@ pub async fn adopt_store_paths(
     })
 }
 
-async fn adopt_single_store_path(
-    handle: &StoreHandle,
-    raw_path: &str,
-    canonical_store_root: &Path,
-    cached_index: &mut Option<StoreHashIndex>,
-    signing_key: Option<&SigningKey<ed25519_dalek::SigningKey>>,
-) -> Result<AdoptPathEntry, Error> {
-    let store_dir = handle.store_dir();
-    let (store_path, canonical_path) = validate_adopt_path(raw_path, store_dir, canonical_store_root)?;
-    validate_fleet_seal_ingest_gate(&canonical_path, false)?;
-    let logical_path = store_path.to_absolute_path_with_prefix(store_dir);
+#[cfg(unix)]
+fn file_is_executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o100 != 0
+}
 
-    if let Some(existing) =
-        handle.pathinfo_service().get(*store_path.digest()).await.map_err(|error| {
-            Error::PathInfoService(format!("checking existing PathInfo for '{logical_path}': {error}"))
-        })?
-    {
-        if existing.store_path != store_path {
-            return Err(Error::Store(format!(
-                "store adopt digest collision for '{logical_path}': store holds '{}'",
-                existing.store_path.to_absolute_path_with_prefix(store_dir)
-            )));
-        }
-        let references = existing
-            .references
-            .iter()
-            .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
-            .collect();
-        return Ok(AdoptPathEntry {
-            store_path: logical_path,
-            status: AdoptPathStatus::Skipped,
-            nar_hash: NixHash::Sha256(existing.nar_sha256).to_sri_string(),
-            nar_size: existing.nar_size,
-            blake3: None,
-            references,
-        });
-    }
-
-    let store_index = match cached_index {
-        Some(index) => index,
-        None => cached_index.insert(index_store_entries(canonical_store_root)?),
-    };
-
-    let blob_service = handle.blob_service();
-    let directory_service = handle.directory_service();
-    let node = ingest_path::<_, _, _, &[u8]>(blob_service.clone(), directory_service.clone(), &canonical_path, None)
-        .await
-        .map_err(|error| Error::Store(format!("ingesting adopted path '{logical_path}': {error}")))?;
-    let summary = calculate_nar_digests(&node, blob_service.clone(), directory_service.clone()).await?;
-    let references = scan_node_store_references(&node, store_index, &blob_service, &directory_service).await?;
-    let reference_strings = references
-        .iter()
-        .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
-        .collect::<Vec<_>>();
-
-    let path_info = build_path_info(PathInfoBuild {
-        store_path,
-        node,
-        references,
-        summary,
-        ca: None,
-        signing_key,
-        store_dir,
-    });
-    handle.pathinfo_service().put(path_info).await.map_err(|error| {
-        Error::PathInfoService(format!("persisting adopted PathInfo for '{logical_path}': {error}"))
-    })?;
-
-    let blake3_hex = HEXLOWER.encode(&summary.nar_blake3);
-    assert_eq!(blake3_hex.len(), BLAKE3_DIGEST_BYTES * 2);
-    Ok(AdoptPathEntry {
-        store_path: logical_path,
-        status: AdoptPathStatus::Adopted,
-        nar_hash: NixHash::Sha256(summary.nar_sha256).to_sri_string(),
-        nar_size: summary.nar_size,
-        blake3: Some(blake3_hex),
-        references: reference_strings,
-    })
+#[cfg(not(unix))]
+fn file_is_executable(_metadata: &fs::Metadata) -> bool {
+    false
 }
 
 fn validate_adopt_path(
@@ -1006,109 +1749,9 @@ fn is_nix_companion_name(base_name: &str, companion_name: &str) -> bool {
     suffix == ".lock" || suffix == ".chroot"
 }
 
-async fn scan_node_store_references(
-    root: &Node,
-    store_index: &StoreHashIndex,
-    blob_service: &Arc<dyn BlobService>,
-    directory_service: &Arc<dyn DirectoryService>,
-) -> Result<Vec<StorePath<String>>, Error> {
-    let ctx = RefScanContext {
-        store_index,
-        blob_service,
-        directory_service,
-    };
-    let mut state = RefScanState {
-        found: BTreeSet::new(),
-        total_bytes: 0,
-    };
-    let mut stack = vec![(root.clone(), 0_u32)];
-    let mut visited: u32 = 0;
-
-    while let Some((node, depth)) = stack.pop() {
-        visited = visited.saturating_add(1);
-        if visited > MAX_ADOPT_SCAN_NODES || depth > MAX_ADOPT_SCAN_DEPTH {
-            return Err(Error::Store("adopt reference scan exceeded node or depth bound".to_string()));
-        }
-        match node {
-            Node::Directory { digest, .. } => {
-                let directory = ctx
-                    .directory_service
-                    .get(&digest)
-                    .await
-                    .map_err(|error| Error::DirectoryService(format!("reading adopt scan directory: {error}")))?
-                    .ok_or_else(|| Error::DirectoryService("missing adopt scan directory".to_string()))?;
-                for (_name, child) in directory.nodes() {
-                    stack.push((child.clone(), depth.saturating_add(1)));
-                }
-            }
-            Node::Symlink { target } => {
-                scan_bytes_for_store_hashes(target.as_ref(), ctx.store_index, &mut state.found)?;
-            }
-            Node::File { digest, .. } => {
-                scan_blob_for_store_hashes(&digest, &ctx, &mut state).await?;
-            }
-        }
-    }
-
-    let mut parsed = Vec::with_capacity(state.found.len());
-    for base in state.found {
-        let store_path = StorePath::<String>::from_bytes(base.as_bytes())
-            .map_err(|error| Error::Store(format!("scanned reference '{base}' failed parse: {error}")))?;
-        parsed.push(store_path);
-    }
-    assert!(parsed.len() <= MAX_ADOPT_REFERENCES);
-    Ok(parsed)
-}
-
-async fn scan_blob_for_store_hashes(
-    digest: &snix_castore::B3Digest,
-    ctx: &RefScanContext<'_>,
-    state: &mut RefScanState,
-) -> Result<(), Error> {
-    assert!(state.total_bytes <= MAX_ADOPT_SCAN_BYTES, "scan byte total within bound");
-    if ctx.store_index.is_empty() {
-        return Ok(());
-    }
-
-    let mut reader = ctx
-        .blob_service
-        .open_read(digest)
-        .await
-        .map_err(|error| Error::BlobService(format!("opening blob for reference scan: {error}")))?
-        .ok_or_else(|| Error::BlobService("missing blob during reference scan".to_string()))?;
-
-    let overlap_bytes = ENCODED_DIGEST_SIZE.saturating_sub(1);
-    let mut buffer = vec![0_u8; SCAN_READ_BUFFER_BYTES];
-    let mut window = Vec::with_capacity(SCAN_READ_BUFFER_BYTES.saturating_add(overlap_bytes));
-
-    let max_reads = MAX_ADOPT_SCAN_BYTES.saturating_sub(state.total_bytes).saturating_add(1);
-    for _ in 0..max_reads {
-        let read_count = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| Error::BlobService(format!("reading blob for reference scan: {error}")))?;
-        if read_count == 0 {
-            return Ok(());
-        }
-        let chunk_bytes =
-            u64::try_from(read_count).map_err(|_| Error::Store("reference scan read count exceeds u64".to_string()))?;
-        state.total_bytes = state.total_bytes.saturating_add(chunk_bytes);
-        if state.total_bytes > MAX_ADOPT_SCAN_BYTES {
-            return Err(Error::Store("adopt reference scan exceeded scanned-byte bound".to_string()));
-        }
-        window.extend_from_slice(&buffer[..read_count]);
-        scan_bytes_for_store_hashes(&window, ctx.store_index, &mut state.found)?;
-        let keep_start = window.len().saturating_sub(overlap_bytes);
-        let keep_len = window.len().saturating_sub(keep_start);
-        window.copy_within(keep_start.., 0);
-        window.truncate(keep_len);
-    }
-    Err(Error::Store("adopt reference scan exceeded read bound".to_string()))
-}
-
-fn scan_bytes_for_store_hashes(
+fn scan_bytes_for_store_hashes_indexed(
     haystack: &[u8],
-    store_index: &StoreHashIndex,
+    store_index: &StoreRefIndex,
     out: &mut BTreeSet<String>,
 ) -> Result<(), Error> {
     if store_index.is_empty() || haystack.len() < ENCODED_DIGEST_SIZE {
@@ -1128,21 +1771,40 @@ fn scan_bytes_for_store_hashes(
         let candidate: [u8; ENCODED_DIGEST_SIZE] = haystack[start..=pos]
             .try_into()
             .map_err(|_| Error::Store("internal nixbase32 slice length mismatch".to_string()))?;
-        let Some(entry) = store_index.get(&candidate) else {
+        let Some(entry) = store_index.lookup(&candidate) else {
             continue;
         };
-        match entry {
-            StoreHashIndexEntry::Unique(store_path) => {
-                let key = store_path.to_string();
-                if !out.contains(&key) && out.len() >= MAX_ADOPT_REFERENCES {
-                    return Err(Error::Store(format!("adopted path references exceed limit {MAX_ADOPT_REFERENCES}")));
-                }
-                out.insert(key);
+        record_scanned_store_hash_entry(&candidate, entry, out)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn scan_bytes_for_store_hashes(
+    haystack: &[u8],
+    store_index: &StoreHashIndex,
+    out: &mut BTreeSet<String>,
+) -> Result<(), Error> {
+    let indexed = StoreRefIndex::from_hash_index(store_index.clone());
+    scan_bytes_for_store_hashes_indexed(haystack, &indexed, out)
+}
+
+fn record_scanned_store_hash_entry(
+    candidate: &[u8; ENCODED_DIGEST_SIZE],
+    entry: &StoreHashIndexEntry,
+    out: &mut BTreeSet<String>,
+) -> Result<(), Error> {
+    match entry {
+        StoreHashIndexEntry::Unique(store_path) => {
+            let key = store_path.to_string();
+            if !out.contains(&key) && out.len() >= MAX_ADOPT_REFERENCES {
+                return Err(Error::Store(format!("adopted path references exceed limit {MAX_ADOPT_REFERENCES}")));
             }
-            StoreHashIndexEntry::Ambiguous => {
-                let hash_str = std::str::from_utf8(&candidate).unwrap_or("<non-utf8>");
-                return Err(Error::Store(format!("ambiguous store entries under store prefix for hash '{hash_str}'")));
-            }
+            out.insert(key);
+        }
+        StoreHashIndexEntry::Ambiguous => {
+            let hash_str = std::str::from_utf8(candidate).unwrap_or("<non-utf8>");
+            return Err(Error::Store(format!("ambiguous store entries under store prefix for hash '{hash_str}'")));
         }
     }
     Ok(())
@@ -1177,6 +1839,31 @@ const fn is_valid_nix_name_byte(byte: u8) -> bool {
 
 const fn is_nixbase32_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'a'..=b'z') && !matches!(byte, b'e' | b'o' | b't' | b'u')
+}
+
+const fn nixbase32_digit(byte: u8) -> Option<usize> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as usize),
+        b'a'..=b'd' => Some(10 + (byte - b'a') as usize),
+        b'f'..=b'n' => Some(14 + (byte - b'f') as usize),
+        b'p'..=b's' => Some(23 + (byte - b'p') as usize),
+        b'v'..=b'z' => Some(27 + (byte - b'v') as usize),
+        _ => None,
+    }
+}
+
+const fn nixbase32_prefix_slot(b0: u8, b1: u8, b2: u8) -> Option<(usize, u64)> {
+    let Some(v0) = nixbase32_digit(b0) else {
+        return None;
+    };
+    let Some(v1) = nixbase32_digit(b1) else {
+        return None;
+    };
+    let Some(v2) = nixbase32_digit(b2) else {
+        return None;
+    };
+    let slot = (v0 << 10) | (v1 << 5) | v2;
+    Some((slot >> 6, 1u64 << (slot & 63)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1368,6 +2055,10 @@ fn validate_fleet_seal_ingest_gate(root: &Path, enforce_absolute_symlinks: bool)
     }
 
     let scan = scan_fleet_seal_tree(root)?;
+    validate_fleet_seal_tree_scan(&scan, enforce_absolute_symlinks)
+}
+
+fn validate_fleet_seal_tree_scan(scan: &FleetSealTreeScan, enforce_absolute_symlinks: bool) -> Result<(), Error> {
     let is_fleet_tcb_tree = !scan.manifests.is_empty() || !scan.npkg_files.is_empty();
     validate_scanned_symlinks(&scan.symlinks, is_fleet_tcb_tree, enforce_absolute_symlinks)?;
 
@@ -1408,6 +2099,21 @@ enum SniffedFleetContainer {
     Npkg,
 }
 
+fn classify_fleet_container_magic(slice: &[u8]) -> Option<SniffedFleetContainer> {
+    let filled = slice.len();
+    if (filled == 8 && slice == UNPKG_MAGIC) || slice.starts_with(b"UNPKG\x01") {
+        return Some(SniffedFleetContainer::Unpkg);
+    }
+    if (filled == 8 && (slice == NPKG_MAGIC_V1 || slice == NPKG_MAGIC_V2 || slice == NPKG_MAGIC_V3))
+        || slice.starts_with(b"NPKG\x01")
+        || slice.starts_with(b"NPKG\x02")
+        || slice.starts_with(b"NPKG\x03")
+    {
+        return Some(SniffedFleetContainer::Npkg);
+    }
+    None
+}
+
 fn sniff_fleet_container_magic(path: &Path) -> Result<Option<SniffedFleetContainer>, Error> {
     let mut file = fs::File::open(path)
         .map_err(|error| Error::Store(format!("opening '{}' for fleet seal magic sniff: {error}", path.display())))?;
@@ -1422,22 +2128,18 @@ fn sniff_fleet_container_magic(path: &Path) -> Result<Option<SniffedFleetContain
         }
         filled += n;
     }
-    let slice = &header[..filled];
-    if (filled == 8 && slice == UNPKG_MAGIC) || slice.starts_with(b"UNPKG\x01") {
-        return Ok(Some(SniffedFleetContainer::Unpkg));
-    }
-    if (filled == 8 && (slice == NPKG_MAGIC_V1 || slice == NPKG_MAGIC_V2 || slice == NPKG_MAGIC_V3))
-        || slice.starts_with(b"NPKG\x01")
-        || slice.starts_with(b"NPKG\x02")
-        || slice.starts_with(b"NPKG\x03")
-    {
-        return Ok(Some(SniffedFleetContainer::Npkg));
-    }
-    Ok(None)
+    Ok(classify_fleet_container_magic(&header[..filled]))
 }
 
 fn validate_single_file_fleet_seal(path: &Path) -> Result<(), Error> {
     let sniffed = sniff_fleet_container_magic(path)?;
+    validate_single_file_fleet_seal_post_sniff(path, sniffed)
+}
+
+fn validate_single_file_fleet_seal_post_sniff(
+    path: &Path,
+    sniffed: Option<SniffedFleetContainer>,
+) -> Result<(), Error> {
     if has_extension_ci(path, "unpkg") || sniffed == Some(SniffedFleetContainer::Unpkg) {
         return Err(Error::Store(format!(
             "fleet seal gate rejected '{}': {}",
