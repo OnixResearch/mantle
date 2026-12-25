@@ -436,5 +436,149 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 20: VerifiedAdoptionReceipt sealed in src/adopt.rs (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize, zero patchelf/readelf/Command::new)'
 
-    print "[tcb-ratchet] ALL 20 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 21: Wave M1 Parallel Transitive Closure Graduation Engine Sealed Witness (`VerifiedClosureGraduation`)
+    print "[tcb-ratchet] Gate 21: Parallel Transitive Closure Graduation Sealed Witness (VerifiedClosureGraduation)"
+    for mod_path in ["src/store_relocate.rs" "src/closure_graduate.rs"] {
+        let full = ($repo_root | path join $mod_path)
+        if not ($full | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 21 module: ($full)" }
+        }
+        let raw = (open --raw $full)
+        let prod = ($raw | split row "#[cfg(test)]" | first)
+        let code = ($prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+        if not ($raw | str contains "#![forbid(unsafe_code)]") {
+            error make { msg: $"[tcb-ratchet] FAIL: ($mod_path) must declare `#![forbid(unsafe_code)]`" }
+        }
+        for banned in ["#[allow(" "#![allow(" "Command::new" "std::process::Command"] {
+            if ($code | str contains $banned) {
+                error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in production code of ($mod_path)" }
+            }
+        }
+    }
+    let grad_rs = ($repo_root | path join "src/closure_graduate.rs")
+    let grad_raw = (open --raw $grad_rs)
+    let grad_prod = ($grad_raw | split row "#[cfg(test)]" | first)
+    let grad_code = ($grad_prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    for req in ["MAX_BPF_LSM_ALLOWLIST_DIGESTS" "pub struct VerifiedClosureGraduation" "pub fn graduate_closure(" "pub fn discover_transitive_closure("] {
+        if not ($grad_code | str contains $req) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required token `($req)` in src/closure_graduate.rs" }
+        }
+    }
+    let grad_lines = ($grad_prod | lines)
+    mut grad_struct_idx = -1
+    for i in 0..(($grad_lines | length) - 1) {
+        if (($grad_lines | get $i) | str contains "pub struct VerifiedClosureGraduation") {
+            $grad_struct_idx = $i
+            break
+        }
+    }
+    if $grad_struct_idx < 0 {
+        error make { msg: "[tcb-ratchet] FAIL: src/closure_graduate.rs missing `pub struct VerifiedClosureGraduation`" }
+    }
+    mut grad_attrs = []
+    mut grad_cur = ($grad_struct_idx - 1)
+    while $grad_cur >= 0 {
+        let t = ($grad_lines | get $grad_cur | str trim)
+        if ($t | is-empty) {
+            $grad_cur = ($grad_cur - 1)
+            continue
+        }
+        if ($t | str starts-with "#[") {
+            $grad_attrs = ($grad_attrs | append $t)
+            $grad_cur = ($grad_cur - 1)
+        } else {
+            break
+        }
+    }
+    let grad_attr_str = ($grad_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+        if ($grad_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: VerifiedClosureGraduation must not derive `($banned_derive)`" }
+        }
+    }
+    print '  [PASS] Gate 21: VerifiedClosureGraduation + store_relocate sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize, zero Command::new)'
+
+    # Gate 22: Wave M3 Canonical /mantle/store-first StorePrefix Narrow Waist
+    print "[tcb-ratchet] Gate 22: Canonical /mantle/store-first StorePrefix Narrow Waist"
+    let sp_rs = ($repo_root | path join "crates/crunch-store/src/store_prefix.rs")
+    if not ($sp_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 22 narrow waist: ($sp_rs)" }
+    }
+    let sp_raw = (open --raw $sp_rs)
+    let sp_prod = ($sp_raw | split row "#[cfg(test)]" | first)
+    if not ($sp_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: store_prefix.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for req in ["MANTLE_STORE_PREFIX" "NIX_STORE_PREFIX" "pub enum CanonicalStorePrefix" "pub fn strip_canonical_store_prefix(" "pub fn validate_store_entry_path("] {
+        if not ($sp_prod | str contains $req) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required symbol `($req)` in store_prefix.rs" }
+        }
+    }
+    let abs_root = ($repo_root | path expand)
+    let m3_files = (
+        (glob ($abs_root | path join "crates/crunch-build/src/**/*.rs"))
+        | append (glob ($abs_root | path join "crates/crunch-glue/src/**/*.rs"))
+        | append [($abs_root | path join "src/shell_cmd.rs") ($abs_root | path join "src/store_delta_cmd.rs")]
+        | where {|f| not (($f | str ends-with "/tests.rs") or ($f | str contains "/tests/")) }
+    )
+    mut adhoc_store_hits = []
+    for f in $m3_files {
+        let prod = ((open --raw $f) | split row "#[cfg(test)]" | first)
+        let code_lines = ($prod | lines | where {|l| not (($l | str trim) | str starts-with "//") })
+        for l in $code_lines {
+            if ($l | str contains '.starts_with("/nix/store') or ($l | str contains '.strip_prefix("/nix/store/') {
+                $adhoc_store_hits = ($adhoc_store_hits | append $"($f | path relative-to $abs_root): ($l | str trim)")
+            }
+        }
+    }
+    if ($adhoc_store_hits | length) > 0 {
+        let joined = ($adhoc_store_hits | str join '; ')
+        error make { msg: $"[tcb-ratchet] FAIL: ad-hoc /nix/store prefix checks in M3 collapsed modules: ($joined)" }
+    }
+    let m3_count = ($m3_files | length)
+    print $"  [PASS] Gate 22: CanonicalStorePrefix waist verified [0 ad-hoc /nix/store checks across ($m3_count) collapsed files]"
+
+    # Gate 23: Wave M4 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
+    print "[tcb-ratchet] Gate 23: Monotonic #[allow(...)] Suppression Ceilings"
+    let max_src_allows = 224
+    let max_crates_allows = 264
+    let max_total_allows = 488
+    let max_crate_level_allows = 49
+    let src_rs_files = (glob ($repo_root | path join "src/**/*.rs"))
+    let crate_rs_files = (glob ($repo_root | path join "crates/*/src/**/*.rs"))
+    let src_allows = ($src_rs_files | each {|f| (open --raw $f | lines | where {|l| $l =~ '#!?\[allow\(' } | length) } | math sum)
+    let crates_allows = ($crate_rs_files | each {|f| (open --raw $f | lines | where {|l| $l =~ '#!?\[allow\(' } | length) } | math sum)
+    let total_allows = ($src_allows + $crates_allows)
+    let crate_level_allows = (($src_rs_files | append $crate_rs_files) | each {|f| (open --raw $f | lines | where {|l| $l =~ '#!\[allow\(' } | length) } | math sum)
+    if $src_allows > $max_src_allows {
+        error make { msg: $"[tcb-ratchet] FAIL: src/ #[allow] count ($src_allows) exceeds ceiling ($max_src_allows)" }
+    }
+    if $crates_allows > $max_crates_allows {
+        error make { msg: $"[tcb-ratchet] FAIL: crates/*/src/ #[allow] count ($crates_allows) exceeds ceiling ($max_crates_allows)" }
+    }
+    if $total_allows > $max_total_allows {
+        error make { msg: $"[tcb-ratchet] FAIL: total #[allow] count ($total_allows) exceeds ceiling ($max_total_allows)" }
+    }
+    if $crate_level_allows > $max_crate_level_allows {
+        error make { msg: $"[tcb-ratchet] FAIL: crate-level #![allow] count ($crate_level_allows) exceeds ceiling ($max_crate_level_allows)" }
+    }
+    print $"  [PASS] Gate 23: #[allow] ceilings locked [src=($src_allows)/($max_src_allows), crates=($crates_allows)/($max_crates_allows), total=($total_allows)/($max_total_allows), crate_level=($crate_level_allows)/($max_crate_level_allows)]"
+
+    # Gate 24: Wave M5 God-File FCIS Decomposition LOC Ceilings (Zero Headroom)
+    print "[tcb-ratchet] Gate 24: God-File FCIS Decomposition LOC Ceilings"
+    let god_file_caps = [
+        { path: "src/remote_build.rs", max_loc: 9523 }
+        { path: "src/rust_source_provider.rs", max_loc: 3245 }
+        { path: "src/main.rs", max_loc: 16 }
+    ]
+    for cap in $god_file_caps {
+        let p = ($repo_root | path join $cap.path)
+        let loc = (open --raw $p | lines | length)
+        if $loc > $cap.max_loc {
+            error make { msg: $"[tcb-ratchet] FAIL: ($cap.path) LOC ($loc) exceeds FCIS ceiling ($cap.max_loc)" }
+        }
+    }
+    print "  [PASS] Gate 24: God-file FCIS LOC ceilings locked (remote_build.rs<=9523, rust_source_provider.rs<=3245, main.rs<=16)"
+
+    print "[tcb-ratchet] ALL 24 MONOTONIC TCB RATCHETS PASSED."
 }
