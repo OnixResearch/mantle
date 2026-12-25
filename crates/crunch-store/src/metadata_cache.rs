@@ -158,10 +158,6 @@ pub fn metadata_cache_key(input: MetadataCacheKeyInput<'_>) -> MetadataCacheKey 
 
 // Stable workspace callers still use the positional API; keep it as a thin
 // compatibility shell while all decision logic lives in the typed core above.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable public compatibility wrapper delegates immediately to typed input"
-)]
 pub fn build_metadata_cache_key(
     cache_identity: &str,
     trust_policy_digest: &str,

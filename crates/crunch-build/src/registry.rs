@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::too_many_parameters)]
-
 //! Build-time derivation registry.
 //!
 //! `DerivationRegistry` holds all derivations the build engine needs
@@ -210,7 +205,6 @@ impl DerivationRegistry {
     /// Register an already admitted static/evaluation derivation carrying plan outputs.
     /// Native dynamic-plan units instead enter through `insert_registry_ready_dynamic`,
     /// which retains their complete staged identity and refuses collisions.
-    #[allow(tigerstyle::too_many_parameters)] // Stable evaluation registration boundary.
     pub fn insert_with_dynamic_plan_outputs(
         &mut self,
         drv_path: StorePath<String>,

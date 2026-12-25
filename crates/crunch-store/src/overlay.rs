@@ -1,15 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::numeric_units,
-    tigerstyle::unbounded_collection_growth
-)]
-
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -28,6 +16,14 @@ use crunch_overlay_core::OverlayPolicy;
 use data_encoding::HEXLOWER;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use mantle_store_contract::CASITA_TRUST_FILE_NAME;
+use mantle_store_contract::ERR_STORE_BACKEND_MISMATCH;
+use mantle_store_contract::ERR_STORE_IDENTITY_MISMATCH;
+use mantle_store_contract::MAX_LAYER_TRUST_KEYS;
+pub use mantle_store_contract::STORE_BACKEND_STATE_SCHEMA;
+pub use mantle_store_contract::STORE_IDENTITY_FILE_NAME;
+pub use mantle_store_contract::STORE_STATE_SCHEMA;
+pub use mantle_store_contract::StoreIdentityRecord;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::narinfo::fingerprint_with_store_dir;
 use nix_compat::narinfo::parse_keypair;
@@ -39,15 +35,6 @@ use snix_store::pathinfoservice::PathInfoService;
 use crate::Error;
 use crate::StoreBackend;
 use crate::StoreBackendCapabilityProfile;
-
-pub use mantle_store_contract::STORE_BACKEND_STATE_SCHEMA;
-pub use mantle_store_contract::STORE_IDENTITY_FILE_NAME;
-pub use mantle_store_contract::STORE_STATE_SCHEMA;
-pub use mantle_store_contract::StoreIdentityRecord;
-use mantle_store_contract::CASITA_TRUST_FILE_NAME;
-use mantle_store_contract::ERR_STORE_BACKEND_MISMATCH;
-use mantle_store_contract::ERR_STORE_IDENTITY_MISMATCH;
-use mantle_store_contract::MAX_LAYER_TRUST_KEYS;
 
 pub const STORE_OVERLAY_REPORT_SCHEMA: &str = "mantle-store-overlay-report-v2";
 

@@ -420,10 +420,6 @@ pub async fn nar_hash(
     }
 }
 
-#[allow(
-    tigerstyle::explicit_defaults,
-    reason = "MemoryBlobService has private fields and exposes Default as its only direct constructor"
-)]
 fn empty_hash_blob_service() -> snix_castore::blobservice::MemoryBlobService {
     snix_castore::blobservice::MemoryBlobService::default()
 }

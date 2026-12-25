@@ -153,7 +153,6 @@ mod tests {
         RedbDirectoryService::new_temporary("test".to_string(), RedbDirectoryServiceConfig::default()).unwrap()
     }
 
-    #[allow(tigerstyle::too_many_parameters)]
     async fn verify_fod_hash(
         drv_name: &str,
         output_name: &str,

@@ -1,14 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::function_length,
-    tigerstyle::numeric_units,
-    tigerstyle::unbounded_collection_growth
-)]
-
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -2125,10 +2114,12 @@ fn symlink_exists(path: &Path) -> Result<bool, Error> {
     }
 }
 
-#[allow(tigerstyle::sentinel_fallback)]
 pub(crate) fn saturating_u32(len: usize) -> u32 {
     // Intentional saturation: signature/scan counts above u32::MAX are clamped.
-    u32::try_from(len).unwrap_or(u32::MAX)
+    match u32::try_from(len) {
+        Ok(value) => value,
+        Err(_) => u32::MAX,
+    }
 }
 
 #[cfg(test)]

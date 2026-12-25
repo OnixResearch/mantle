@@ -1,16 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::no_unwrap,
-    tigerstyle::numeric_units,
-    tigerstyle::raw_arithmetic_overflow,
-    tigerstyle::too_many_parameters
-)]
-
 //! Translate `nix_compat::Derivation` → `snix_build::BuildRequest`.
 //!
 //! Adapted from snix-glue's `derivation_into_build_request`. Mantle supports

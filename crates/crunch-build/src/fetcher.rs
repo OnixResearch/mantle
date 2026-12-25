@@ -685,10 +685,6 @@ impl Write for LimitedWriter<'_> {
 }
 
 /// Tiger Style: bounded read — stops at MAX_DOWNLOAD_BYTES.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL and output path into distinct nominal roles"
-)]
 pub(crate) fn fetch_flat(url: &str, out: &str) -> Result<(), FetchError> {
     let url = crate::FetchUrl::new(url).map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
     let output = crate::FetchOutputDirectory::new(out)
@@ -715,10 +711,6 @@ struct FetchOnceRequest<'a> {
 }
 
 /// Download acquisition bytes without interpreting their archive format.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper delegates to typed fetch boundary admission"
-)]
 pub fn fetch_raw_to_file(url: &str, out: &str) -> Result<(), FetchError> {
     fetch_flat(url, out)
 }
@@ -837,10 +829,6 @@ fn copy_with_body_deadlines(
 }
 
 /// Download a tarball, decompress, and extract to a directory.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL and output path into distinct nominal roles"
-)]
 pub fn fetch_and_unpack(url: &str, out: &str) -> Result<(), FetchError> {
     let url = crate::FetchUrl::new(url).map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
     let output = crate::FetchOutputDirectory::new(out)
@@ -872,10 +860,6 @@ fn fetch_and_unpack_once_with_limits(request: FetchOnceRequest<'_>, limits: Fetc
 }
 
 /// Unpack already-acquired archive bytes using the same bounded extractor as a live fetch.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL, archive input, and output into distinct nominal roles"
-)]
 pub fn unpack_archive_file(url: &str, archive_path: &Path, out: &str) -> Result<(), FetchError> {
     let url = crate::FetchUrl::new(url).map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
     let archive = crate::ArchiveInputPath::new(archive_path)
@@ -1826,10 +1810,6 @@ const MAX_GIT_PATH_COMPONENTS: u32 = 1024;
 
 /// Clone a git repository and materialize a specific revision without using
 /// any host `git` binary.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits URL, revision, and output into a typed Git fetch request"
-)]
 pub(crate) fn fetch_git(url: &str, rev: &str, out: &str) -> Result<(), FetchError> {
     let request = crate::GitFetchRequest::new(url, rev, out)
         .map_err(|error| FetchError::InvalidBoundary(error.as_str().to_string()))?;
@@ -1875,7 +1855,6 @@ fn local_git_repo_path(url: &str) -> Result<Option<PathBuf>, FetchError> {
     Ok(Some(local_path))
 }
 
-#[allow(tigerstyle::ambiguous_params)] // url vs git rev: distinct domains
 fn stage_local_git_tree(local_repo_path: &Path, url: &str, rev: &str, staged_out: &Path) -> Result<(), FetchError> {
     assert!(staged_out.file_name().is_some(), "staged output path must be named");
     let repo = gix::open_opts(local_repo_path, gix::open::Options::isolated())
@@ -1906,7 +1885,6 @@ fn fetch_git_repo(url: &str, repo_dir: &Path) -> Result<gix::Repository, FetchEr
     Ok(repo)
 }
 
-#[allow(tigerstyle::ambiguous_params)] // url vs git rev: distinct domains
 fn resolve_git_tree_id(repo: &gix::Repository, url: &str, rev: &str) -> Result<gix::hash::ObjectId, FetchError> {
     assert!(!url.is_empty(), "git url must not be empty");
     assert!(!rev.is_empty(), "git rev must not be empty");

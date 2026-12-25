@@ -1,16 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::ambiguous_params,
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::compound_condition,
-    tigerstyle::explicit_defaults,
-    tigerstyle::too_many_parameters
-)]
-
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -995,10 +982,6 @@ fn hash_transition_field(hasher: &mut blake3::Hasher, value: &str) {
     hasher.update(value.as_bytes());
 }
 
-#[allow(
-    tigerstyle::ambient_clock,
-    reason = "shell boundary clock read for persisted GC root metadata"
-)]
 pub(crate) fn current_unix_seconds() -> Result<i64, Error> {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)

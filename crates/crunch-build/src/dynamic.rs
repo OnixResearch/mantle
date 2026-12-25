@@ -497,7 +497,7 @@ pub(crate) fn plan_dynamic_registration(
 }
 
 /// Reject collisions and select one representative for each exact duplicate.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; `ready` is the explicit batch bound.
+// BTree collections cannot reserve; `ready` is the explicit batch bound.
 pub(crate) fn validate_registry_ready_batch(
     ready: &[RegistryReadyDynamicDerivation],
 ) -> Result<BTreeSet<u32>, DynamicAdmissionError> {
@@ -915,7 +915,7 @@ fn validate_output_semantics(derivation: &Derivation, form: CandidateForm) -> Re
     Ok(())
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; parent_edges_max bounds both maps.
+// BTree maps cannot reserve; parent_edges_max bounds both maps.
 fn validate_parent_facts(
     validated: &ValidatedDynamicDerivation,
     facts: &[DynamicParentHashFact],

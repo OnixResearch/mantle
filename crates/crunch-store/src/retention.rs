@@ -127,7 +127,6 @@ pub struct RootRegistration {
 }
 
 #[must_use]
-#[allow(tigerstyle::no_panic)] // embedded policy JSON is checked-in content; a parse failure is a build error, not a runtime path
 pub fn store_retention_runtime_policy() -> &'static StoreRetentionRuntimePolicy {
     STORE_RETENTION_RUNTIME_POLICY.get_or_init(|| {
         let policy: StoreRetentionRuntimePolicy = match serde_json::from_str(STORE_RETENTION_POLICY_JSON) {

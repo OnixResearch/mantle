@@ -1,20 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::ambiguous_params,
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::no_unwrap,
-    tigerstyle::numeric_units,
-    tigerstyle::raw_arithmetic_overflow,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
-
 //! Bounded castore-backed provenance observations for realized foreign outputs.
 //!
 //! The classifier is pure. The asynchronous shell only retrieves signed PathInfo,

@@ -852,7 +852,6 @@ where BServ: BuildService + 'static
 {
     /// Create a builder from individual services for focused compatibility tests.
     #[cfg(test)]
-    #[allow(tigerstyle::too_many_parameters)]
     pub fn new<BS, DS, PIS>(
         blob_service: BS,
         directory_service: DS,
@@ -898,7 +897,6 @@ where BServ: BuildService + 'static
     /// Create a builder from explicit services for focused compatibility tests.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    #[allow(tigerstyle::too_many_parameters)]
     pub fn with_state_dir(
         blob_service: Arc<dyn BlobService>,
         directory_service: Arc<dyn DirectoryService>,
@@ -939,7 +937,6 @@ where BServ: BuildService + 'static
         )
     }
 
-    #[allow(tigerstyle::too_many_parameters)]
     pub fn from_store_parts(
         store_parts: crunch_store::BuilderStoreParts,
         build_service: BServ,
