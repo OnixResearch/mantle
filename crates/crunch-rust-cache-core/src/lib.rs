@@ -6,6 +6,7 @@
 //! This crate does not read files, inspect the environment, spawn processes,
 //! or access castore. Shell code supplies normalized and verified facts.
 extern crate alloc;
+pub mod abi_cutoff;
 pub mod bao_stream;
 pub mod build_script_pe;
 pub mod build_singularity;
@@ -40,6 +41,22 @@ pub mod ucan;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+pub use abi_cutoff::ABI_CUTOFF_HIT_DOMAIN;
+pub use abi_cutoff::ABI_DEPENDENCY_KEY_DOMAIN;
+pub use abi_cutoff::ABI_INTERFACE_DOMAIN;
+pub use abi_cutoff::ABI_INTERFACE_SCHEMA_V1;
+pub use abi_cutoff::AbiCutoffError;
+pub use abi_cutoff::AbiDependencyKey;
+pub use abi_cutoff::AbiInterfaceDigest;
+pub use abi_cutoff::AbiInterfaceExtraction;
+pub use abi_cutoff::VerifiedAbiCutoffHit;
+pub use abi_cutoff::canonical_abi_dependency_frontier_digest;
+pub use abi_cutoff::compute_crate_public_abi_digest;
+pub use abi_cutoff::compute_public_abi_digest;
+pub use abi_cutoff::extract_crate_public_abi_interface;
+pub use abi_cutoff::extract_public_abi_interface;
+pub use abi_cutoff::verify_abi_cutoff_hit;
+pub use abi_cutoff::verify_crate_abi_cutoff_hit;
 pub use canonical_ar::AR_CANONICALIZE_REPORT_SCHEMA;
 pub use canonical_ar::ArCanonicalizeError;
 pub use canonical_ar::ArCanonicalizeOptions;

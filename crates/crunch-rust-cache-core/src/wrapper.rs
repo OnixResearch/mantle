@@ -10,9 +10,13 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::BLAKE3_HEX_CHARS;
+use crate::RUST_ACTION_REF_PREFIX;
+use crate::RustArtifactIdentity;
 use crate::RustBuildFact;
 use crate::RustUnitAction;
 use crate::RustUnitActionInput;
+use crate::abi_cutoff::AbiDependencyKey;
+use crate::abi_cutoff::canonical_abi_dependency_frontier_digest;
 use crate::canonical_rust_action;
 use crate::error::RustCacheError;
 pub use crate::rustc_argv::CANONICAL_SANDBOX_STAGE_ROOT;
@@ -66,6 +70,11 @@ pub const MANIFEST_INPUTS_BINDING_FACT: &str = "mantle.wrapper.declared-inputs-b
 /// `RustBuildFact::name` binding the full canonical sorted `output_contracts`
 /// digest into `RustUnitAction::action_ref`.
 pub const MANIFEST_OUTPUTS_BINDING_FACT: &str = "mantle.wrapper.output-contracts-blake3";
+/// `RustBuildFact::name` binding the canonical `(dep_crate_name, dep_abi_interface_digest)`
+/// early-cutoff frontier digest into a wrapper action.
+pub const MANIFEST_ABI_DEPS_BINDING_FACT: &str = "mantle.wrapper.abi-dependency-frontier-blake3";
+/// Schema identifier for a planned wrapper early-cutoff ABI cache key.
+pub const WRAPPER_ABI_CUTOFF_KEY_SCHEMA: &str = "mantle-rustc-wrapper-abi-cutoff-key-v1";
 
 const MANIFEST_DOMAIN: &[u8] = b"mantle.rustc-wrapper.manifest.v1";
 const REQUEST_DOMAIN: &[u8] = b"mantle.rustc-wrapper.request.v1";
@@ -74,6 +83,7 @@ const ARGUMENTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.arguments.v1";
 const ENVIRONMENT_DOMAIN: &[u8] = b"mantle.rustc-wrapper.environment.v1";
 const DECLARED_INPUTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.declared-inputs.v1";
 const OUTPUT_CONTRACTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.output-contracts.v1";
+const ABI_CUTOFF_KEY_DOMAIN: &[u8] = b"mantle.rustc-wrapper.abi-cutoff-key.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
 
 #[derive(Clone, Copy)]
@@ -644,6 +654,99 @@ pub fn canonical_wrapper_action(
         value_digest_blake3: outputs_digest,
     });
     canonical_rust_action(action_input)
+}
+
+/// Planned downstream wrapper cache key indexed on
+/// `(dep_crate_name, dep_abi_interface_digest)` alongside full artifact digest
+/// metadata so upstream private-body edits yield deterministic early-cutoff hits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WrapperAbiCutoffCacheKey {
+    pub schema: String,
+    pub action_abi_ref: String,
+    pub abi_dependency_frontier_blake3: String,
+    pub dependency_keys: Vec<AbiDependencyKey>,
+}
+
+/// Plan a deterministic early-cutoff cache key for a downstream crate by keying
+/// its dependency inputs on `(dep_crate_name, dep_abi_interface_digest)`
+/// (excluding raw upstream `.rlib` / source full artifact digests from the
+/// key hash while retaining `full_artifact_digest_blake3` in `dependency_keys`).
+pub fn plan_wrapper_abi_cutoff_cache_key(
+    action_input: &RustUnitActionInput,
+    arguments_blake3: &str,
+    dependency_keys: &[AbiDependencyKey],
+    output_contracts: &[WrapperOutputContract],
+) -> Result<WrapperAbiCutoffCacheKey, RustCacheError> {
+    validate_blake3(arguments_blake3, ValidationCode("rustc-wrapper-manifest-arguments-invalid"))?;
+    let outputs_digest = output_contracts_identity_blake3(output_contracts)?;
+    let abi_dependency_frontier_blake3 = canonical_abi_dependency_frontier_digest(dependency_keys)
+        .map_err(|error| RustCacheError::new(format!("rustc-wrapper-abi-deps:{error}")))?;
+
+    let mut abi_action_input = action_input.clone();
+    // Replace raw full-artifact dependency identities with canonical
+    // `(dep_crate_name, dep_abi_interface_digest)` identities so upstream
+    // private-body edits produce the exact same downstream early-cutoff key.
+    let mut normalized_deps: Vec<AbiDependencyKey> = dependency_keys.to_vec();
+    normalized_deps.sort();
+    normalized_deps.dedup();
+    abi_action_input.dependency_artifacts = normalized_deps
+        .iter()
+        .map(|dep| RustArtifactIdentity {
+            role: "abi-interface".to_string(),
+            name: dep.crate_name.clone(),
+            digest_blake3: dep.abi_interface_digest.digest_hex.clone(),
+        })
+        .collect();
+    abi_action_input.build_script_facts.retain(|fact| {
+        !matches!(
+            fact.name.as_str(),
+            MANIFEST_ARGUMENTS_BINDING_FACT
+                | MANIFEST_INPUTS_BINDING_FACT
+                | MANIFEST_OUTPUTS_BINDING_FACT
+                | MANIFEST_ABI_DEPS_BINDING_FACT
+        )
+    });
+    abi_action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_ARGUMENTS_BINDING_FACT.to_string(),
+        value_digest_blake3: arguments_blake3.to_string(),
+    });
+    abi_action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_OUTPUTS_BINDING_FACT.to_string(),
+        value_digest_blake3: outputs_digest,
+    });
+    abi_action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_ABI_DEPS_BINDING_FACT.to_string(),
+        value_digest_blake3: abi_dependency_frontier_blake3.clone(),
+    });
+    let canonical_action = canonical_rust_action(abi_action_input)?;
+    let action_abi_ref = digest_ref(RUST_ACTION_REF_PREFIX, ABI_CUTOFF_KEY_DOMAIN, &canonical_action)?;
+    Ok(WrapperAbiCutoffCacheKey {
+        schema: WRAPPER_ABI_CUTOFF_KEY_SCHEMA.to_string(),
+        action_abi_ref,
+        abi_dependency_frontier_blake3,
+        dependency_keys: normalized_deps,
+    })
+}
+
+/// Seal a primary [`RustUnitAction`] while also recording the canonical
+/// `(dep_crate_name, dep_abi_interface_digest)` frontier digest in
+/// `build_script_facts` alongside full artifact digests.
+pub fn canonical_wrapper_action_with_abi_deps(
+    mut action_input: RustUnitActionInput,
+    arguments_blake3: &str,
+    declared_inputs: &[DeclaredInput],
+    output_contracts: &[WrapperOutputContract],
+    dependency_keys: &[AbiDependencyKey],
+) -> Result<RustUnitAction, RustCacheError> {
+    let abi_frontier = canonical_abi_dependency_frontier_digest(dependency_keys)
+        .map_err(|error| RustCacheError::new(format!("rustc-wrapper-abi-deps:{error}")))?;
+    action_input.build_script_facts.retain(|fact| fact.name != MANIFEST_ABI_DEPS_BINDING_FACT);
+    action_input.build_script_facts.push(RustBuildFact {
+        name: MANIFEST_ABI_DEPS_BINDING_FACT.to_string(),
+        value_digest_blake3: abi_frontier,
+    });
+    canonical_wrapper_action(action_input, arguments_blake3, declared_inputs, output_contracts)
 }
 
 pub fn classify_wrapper_request(
@@ -1908,5 +2011,66 @@ mod tests {
         for uri in invalid {
             assert!(!is_valid_iroh_mesh_endpoint_uri(&uri), "URI must fail closed: {uri}");
         }
+    }
+
+    #[test]
+    fn wrapper_abi_cutoff_cache_key_stable_across_upstream_private_body_edit_and_invalidated_on_abi_change() {
+        use crate::abi_cutoff::compute_public_abi_digest;
+        use crate::abi_cutoff::verify_abi_cutoff_hit;
+
+        let upstream_v1 = "fn priv_calc(x: u32) -> u32 { x + 1 }\npub fn api(x: u32) -> u32 { priv_calc(x) }";
+        let upstream_v2_private = "// refactored private body\nfn priv_calc(x: u32) -> u32 { x.wrapping_add(1) }\npub fn api(x: u32) -> u32 { priv_calc(x) * 1 }";
+        let upstream_v3_sig_change = "pub fn api(x: u64) -> u64 { x }";
+
+        let _witness = verify_abi_cutoff_hit("upstream_lib", upstream_v1, upstream_v2_private)
+            .expect("private edit must mint witness");
+
+        let abi_v1 = compute_public_abi_digest(upstream_v1).expect("abi v1");
+        let abi_v2 = compute_public_abi_digest(upstream_v2_private).expect("abi v2");
+        let abi_v3 = compute_public_abi_digest(upstream_v3_sig_change).expect("abi v3");
+
+        let mut base_action_v1 = action().input;
+        base_action_v1.dependency_artifacts = vec![RustArtifactIdentity {
+            role: "rlib".to_string(),
+            name: "upstream_lib".to_string(),
+            digest_blake3: DIGEST_A.to_string(),
+        }];
+        let mut base_action_v2 = base_action_v1.clone();
+        base_action_v2.dependency_artifacts[0].digest_blake3 = DIGEST_B.to_string();
+
+        let outputs = vec![WrapperOutputContract {
+            staged_relative_path: "libdownstream.rlib".to_string(),
+            destination_path: "/workspace/target/libdownstream.rlib".to_string(),
+            kind: WrapperArtifactKind::File,
+            max_bytes: 1_048_576,
+            executable: false,
+        }];
+
+        let key_v1 = plan_wrapper_abi_cutoff_cache_key(
+            &base_action_v1,
+            DIGEST_A,
+            &[AbiDependencyKey::from_abi_digest("upstream_lib", abi_v1).with_full_artifact_digest(DIGEST_A)],
+            &outputs,
+        )
+        .expect("plan key v1");
+        let key_v2 = plan_wrapper_abi_cutoff_cache_key(
+            &base_action_v2,
+            DIGEST_A,
+            &[AbiDependencyKey::from_abi_digest("upstream_lib", abi_v2).with_full_artifact_digest(DIGEST_B)],
+            &outputs,
+        )
+        .expect("plan key v2");
+        let key_v3 = plan_wrapper_abi_cutoff_cache_key(
+            &base_action_v2,
+            DIGEST_A,
+            &[AbiDependencyKey::from_abi_digest("upstream_lib", abi_v3).with_full_artifact_digest(DIGEST_B)],
+            &outputs,
+        )
+        .expect("plan key v3");
+
+        assert_eq!(key_v1.action_abi_ref, key_v2.action_abi_ref);
+        assert_eq!(key_v1.abi_dependency_frontier_blake3, key_v2.abi_dependency_frontier_blake3);
+        assert_ne!(key_v1.action_abi_ref, key_v3.action_abi_ref);
+        assert_ne!(key_v1.abi_dependency_frontier_blake3, key_v3.abi_dependency_frontier_blake3);
     }
 }

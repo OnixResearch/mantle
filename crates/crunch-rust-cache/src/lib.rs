@@ -62,6 +62,7 @@ pub use cas_server::MANTLE_CAS_UCAN_TOKEN_FILE_ENV;
 pub use cas_server::MANTLE_CAS_UCAN_VERIFYING_KEY_ENV;
 pub use cas_server::MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV;
 pub use cas_server::load_ucan_token_from_env;
+pub use crunch_rust_cache_core::abi_cutoff;
 pub use crunch_rust_cache_core::bao_stream;
 pub use crunch_rust_cache_core::cas_http;
 pub use crunch_rust_cache_core::fleet_peers;

@@ -14,6 +14,23 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crunch_rust_cache_core::BLAKE3_HEX_CHARS;
+use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
+use crunch_rust_cache_core::RustUnitAction;
+pub use crunch_rust_cache_core::abi_cutoff::ABI_INTERFACE_SCHEMA_V1;
+pub use crunch_rust_cache_core::abi_cutoff::AbiCutoffError;
+pub use crunch_rust_cache_core::abi_cutoff::AbiDependencyKey;
+pub use crunch_rust_cache_core::abi_cutoff::AbiInterfaceDigest;
+pub use crunch_rust_cache_core::abi_cutoff::AbiInterfaceExtraction;
+pub use crunch_rust_cache_core::abi_cutoff::MAX_ABI_CRATE_FILES;
+pub use crunch_rust_cache_core::abi_cutoff::MAX_ABI_SOURCE_BYTES;
+pub use crunch_rust_cache_core::abi_cutoff::VerifiedAbiCutoffHit;
+pub use crunch_rust_cache_core::abi_cutoff::canonical_abi_dependency_frontier_digest;
+pub use crunch_rust_cache_core::abi_cutoff::compute_crate_public_abi_digest;
+pub use crunch_rust_cache_core::abi_cutoff::compute_public_abi_digest;
+pub use crunch_rust_cache_core::abi_cutoff::extract_crate_public_abi_interface;
+pub use crunch_rust_cache_core::abi_cutoff::extract_public_abi_interface;
+pub use crunch_rust_cache_core::abi_cutoff::verify_abi_cutoff_hit;
+pub use crunch_rust_cache_core::abi_cutoff::verify_crate_abi_cutoff_hit;
 pub use crunch_rust_cache_core::early_cutoff::AbiChangeKind;
 pub use crunch_rust_cache_core::early_cutoff::ChangedAbiDependency;
 pub use crunch_rust_cache_core::early_cutoff::DownstreamAbiDependency;
@@ -33,6 +50,9 @@ pub use crunch_rust_cache_core::early_cutoff::canonicalize_downstream_dependenci
 pub use crunch_rust_cache_core::early_cutoff::compute_abi_cutoff_digest;
 pub use crunch_rust_cache_core::early_cutoff::evaluate_early_cutoff;
 pub use crunch_rust_cache_core::early_cutoff::validate_downstream_dependency;
+use crunch_rust_cache_core::validate_rust_action;
+pub use crunch_rust_cache_core::wrapper::WrapperAbiCutoffCacheKey;
+pub use crunch_rust_cache_core::wrapper::plan_wrapper_abi_cutoff_cache_key;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::Builder;
@@ -49,8 +69,15 @@ pub const DEFAULT_MAX_ABI_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ABI_FRONTIER_JSON_BYTES: u64 = MAX_CACHE_JSON_BYTES;
 
 const ABI_CUTOFF_DIRECTORY: &str = "abi-cutoff-v1";
+const SOURCE_ABI_CUTOFF_DIRECTORY: &str = "source-abi-cutoff-v1";
 const READ_BUFFER_BYTES: usize = 65_536;
 const EXTRA_EOF_READ_ITERATIONS: u64 = 2;
+
+/// Schema identifier for persisted source-level ABI early-cutoff action mappings.
+pub const SOURCE_ABI_CUTOFF_MAPPING_SCHEMA: &str = "mantle.rust-source-abi-action-map.v1";
+
+/// Maximum directory recursion depth when scanning a Rust crate's `src/` tree.
+pub const MAX_SOURCE_TREE_DEPTH: usize = 64;
 
 /// Filesystem inputs required to compute a compiled upstream Rust unit's
 /// canonical [`RustAbiCutoffDigest`].
@@ -332,6 +359,297 @@ impl RustCache {
         let path = self.cache_dir.join(ABI_CUTOFF_DIRECTORY).join(format!("{unit_key}.json"));
         assert!(path.starts_with(&self.cache_dir));
         Ok(path)
+    }
+
+    /// Atomically persist a self-verifying mapping from a source-level
+    /// [`WrapperAbiCutoffCacheKey`] (keyed on `(dep_crate_name, dep_abi_interface_digest)`)
+    /// to its published [`RustUnitAction`].
+    pub fn record_source_abi_action_mapping(
+        &self,
+        key: &WrapperAbiCutoffCacheKey,
+        published_action: &RustUnitAction,
+    ) -> Result<RecordedSourceAbiActionMapping, Error> {
+        let mapping = RecordedSourceAbiActionMapping::build(key, published_action)?;
+        let path = self.source_abi_mapping_path(&mapping.action_abi_ref)?;
+        write_source_abi_mapping_atomic(&path, &mapping)?;
+        Ok(mapping)
+    }
+
+    /// Look up and strictly verify a previously recorded source-level ABI
+    /// early-cutoff action mapping for `key`.
+    pub fn lookup_source_abi_action_mapping(
+        &self,
+        key: &WrapperAbiCutoffCacheKey,
+    ) -> Result<Option<RecordedSourceAbiActionMapping>, Error> {
+        let path = self.source_abi_mapping_path(&key.action_abi_ref)?;
+        let Some(mapping) = read_source_abi_mapping_optional(&path)? else {
+            return Ok(None);
+        };
+        if mapping.action_abi_ref != key.action_abi_ref
+            || mapping.abi_dependency_frontier_blake3 != key.abi_dependency_frontier_blake3
+        {
+            return Err(Error::State("source-abi-mapping-key-mismatch".to_string()));
+        }
+        Ok(Some(mapping))
+    }
+
+    fn source_abi_mapping_path(&self, action_abi_ref: &str) -> Result<PathBuf, Error> {
+        let hex = action_abi_ref
+            .strip_prefix(RUST_ACTION_REF_PREFIX)
+            .ok_or_else(|| Error::State("source-abi-action-ref-prefix-invalid".to_string()))?;
+        if !is_valid_blake3_hex(hex) {
+            return Err(Error::State("source-abi-action-ref-digest-invalid".to_string()));
+        }
+        let path = self.cache_dir.join(SOURCE_ABI_CUTOFF_DIRECTORY).join(format!("{hex}.json"));
+        assert!(path.starts_with(&self.cache_dir));
+        Ok(path)
+    }
+}
+
+/// Self-verifying persisted mapping from a downstream crate's
+/// `(dep_crate_name, dep_abi_interface_digest)` early-cutoff cache key to its
+/// previously published [`RustUnitAction`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedSourceAbiActionMapping {
+    pub schema: String,
+    pub action_abi_ref: String,
+    pub abi_dependency_frontier_blake3: String,
+    pub dependency_keys: Vec<AbiDependencyKey>,
+    pub published_action: RustUnitAction,
+}
+
+impl RecordedSourceAbiActionMapping {
+    /// Construct and validate a source-ABI action mapping.
+    pub fn build(key: &WrapperAbiCutoffCacheKey, published_action: &RustUnitAction) -> Result<Self, Error> {
+        let record = Self {
+            schema: SOURCE_ABI_CUTOFF_MAPPING_SCHEMA.to_string(),
+            action_abi_ref: key.action_abi_ref.clone(),
+            abi_dependency_frontier_blake3: key.abi_dependency_frontier_blake3.clone(),
+            dependency_keys: key.dependency_keys.clone(),
+            published_action: published_action.clone(),
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// Fail closed unless schema, action refs, dependency frontier digest, and
+    /// embedded [`RustUnitAction`] are cryptographically valid and consistent.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.schema != SOURCE_ABI_CUTOFF_MAPPING_SCHEMA {
+            return Err(Error::State(format!("source-abi-mapping-schema-unsupported:{}", self.schema)));
+        }
+        let hex = self
+            .action_abi_ref
+            .strip_prefix(RUST_ACTION_REF_PREFIX)
+            .ok_or_else(|| Error::State("source-abi-mapping-ref-invalid".to_string()))?;
+        if !is_valid_blake3_hex(hex) {
+            return Err(Error::State("source-abi-mapping-ref-digest-invalid".to_string()));
+        }
+        let expected_frontier = canonical_abi_dependency_frontier_digest(&self.dependency_keys)
+            .map_err(|error| Error::Core(error.to_string()))?;
+        if self.abi_dependency_frontier_blake3 != expected_frontier {
+            return Err(Error::State("source-abi-mapping-frontier-mismatch".to_string()));
+        }
+        validate_rust_action(&self.published_action).map_err(|error| Error::Core(error.code().to_string()))?;
+        Ok(())
+    }
+}
+
+/// Collect a Rust crate's `.rs` source tree beneath `src_root` under strict
+/// file-count, depth, and byte bounds, rejecting symlinks fail-closed.
+pub fn collect_crate_rust_sources_bounded(
+    src_root: &Path,
+    max_file_bytes: usize,
+) -> Result<BTreeMap<String, String>, Error> {
+    let effective_max = max_file_bytes.min(MAX_ABI_SOURCE_BYTES);
+    let root_meta = fs::symlink_metadata(src_root).map_err(|source| Error::Io {
+        context: format!("stat-rust-src-root:{}", src_root.display()),
+        source,
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(Error::State(format!("rust-src-root-not-directory:{}", src_root.display())));
+    }
+    let mut files = BTreeMap::new();
+    collect_rust_sources_recursive(src_root, src_root, 0, effective_max, &mut files)?;
+    Ok(files)
+}
+
+fn collect_rust_sources_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_file_bytes: usize,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), Error> {
+    if depth > MAX_SOURCE_TREE_DEPTH {
+        return Err(Error::Bound(format!("rust-src-tree-depth-exceeded:{depth}>{MAX_SOURCE_TREE_DEPTH}")));
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|source| Error::Io {
+        context: format!("read-rust-src-dir:{}", dir.display()),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            context: format!("read-rust-src-entry:{}", dir.display()),
+            source,
+        })?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    for path in entries {
+        let meta = fs::symlink_metadata(&path).map_err(|source| Error::Io {
+            context: format!("stat-rust-src-entry:{}", path.display()),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::State(format!("rust-src-symlink-rejected:{}", path.display())));
+        }
+        if meta.is_dir() {
+            collect_rust_sources_recursive(root, &path, depth.saturating_add(1), max_file_bytes, out)?;
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            if out.len() >= MAX_ABI_CRATE_FILES {
+                return Err(Error::Bound(format!("rust-src-file-count-exceeded:{}>={MAX_ABI_CRATE_FILES}", out.len())));
+            }
+            if meta.len() > max_file_bytes as u64 {
+                return Err(Error::Bound(format!(
+                    "rust-src-file-too-large:{}>{max_file_bytes}:{}",
+                    meta.len(),
+                    path.display()
+                )));
+            }
+            let file = File::open(&path).map_err(|source| Error::Io {
+                context: format!("open-rust-src-file:{}", path.display()),
+                source,
+            })?;
+            let mut bytes = Vec::new();
+            file.take((max_file_bytes as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|source| {
+                Error::Io {
+                    context: format!("read-rust-src-file:{}", path.display()),
+                    source,
+                }
+            })?;
+            if bytes.len() > max_file_bytes {
+                return Err(Error::Bound(format!(
+                    "rust-src-file-too-large:{}>{max_file_bytes}:{}",
+                    bytes.len(),
+                    path.display()
+                )));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Error::State(format!("rust-src-file-non-utf8:{}", path.display())))?;
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| Error::State(format!("rust-src-rel-path-failed:{}", path.display())))?;
+            let rel_key =
+                rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+            out.insert(rel_key, text);
+        }
+    }
+    Ok(())
+}
+
+/// Compute a Rust crate's canonical source-level [`AbiInterfaceDigest`] from
+/// all `.rs` files under `src_root`.
+pub fn compute_crate_public_abi_from_dir(src_root: &Path, max_file_bytes: usize) -> Result<AbiInterfaceDigest, Error> {
+    let sources = collect_crate_rust_sources_bounded(src_root, max_file_bytes)?;
+    compute_crate_public_abi_digest(&sources).map_err(|error| Error::Core(error.to_string()))
+}
+
+/// Verify and mint a linear, non-forgeable [`VerifiedAbiCutoffHit`] witness
+/// comparing a previously captured crate source map against an updated `src_root`
+/// directory on disk.
+pub fn verify_crate_dir_abi_cutoff_hit(
+    crate_name: &str,
+    before_sources: &BTreeMap<String, String>,
+    after_src_root: &Path,
+    max_file_bytes: usize,
+) -> Result<VerifiedAbiCutoffHit, Error> {
+    let after_sources = collect_crate_rust_sources_bounded(after_src_root, max_file_bytes)?;
+    verify_crate_abi_cutoff_hit(crate_name, before_sources, &after_sources)
+        .map_err(|error| Error::Core(error.to_string()))
+}
+
+fn write_source_abi_mapping_atomic(path: &Path, mapping: &RecordedSourceAbiActionMapping) -> Result<(), Error> {
+    mapping.validate()?;
+    let encoded =
+        serde_json::to_vec(mapping).map_err(|error| Error::Json(format!("source-abi-mapping-encode:{error}")))?;
+    if encoded.is_empty() || encoded.len() as u64 > MAX_ABI_FRONTIER_JSON_BYTES {
+        return Err(Error::Bound(format!(
+            "source-abi-mapping-size-invalid:{}>{MAX_ABI_FRONTIER_JSON_BYTES}",
+            encoded.len()
+        )));
+    }
+    let parent = path.parent().ok_or_else(|| Error::State("source-abi-mapping-parent-missing".to_string()))?;
+    fs::create_dir_all(parent).map_err(|source| Error::Io {
+        context: format!("create-source-abi-mapping-parent:{}", parent.display()),
+        source,
+    })?;
+    let mut temp = Builder::new().prefix("source-abi-map-").tempfile_in(parent).map_err(|source| Error::Io {
+        context: format!("create-source-abi-mapping-temp:{}", parent.display()),
+        source,
+    })?;
+    temp.as_file_mut().write_all(&encoded).map_err(|source| Error::Io {
+        context: format!("write-source-abi-mapping:{}", path.display()),
+        source,
+    })?;
+    temp.as_file_mut().sync_all().map_err(|source| Error::Io {
+        context: format!("sync-source-abi-mapping:{}", path.display()),
+        source,
+    })?;
+    temp.persist(path).map_err(|error| Error::Io {
+        context: format!("persist-source-abi-mapping:{}", path.display()),
+        source: error.error,
+    })?;
+    Ok(())
+}
+
+fn read_source_abi_mapping_bounded(path: &Path) -> Result<RecordedSourceAbiActionMapping, Error> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| Error::Io {
+        context: format!("stat-source-abi-mapping:{}", path.display()),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(Error::State(format!("source-abi-mapping-not-regular-file:{}", path.display())));
+    }
+    if metadata.len() > MAX_ABI_FRONTIER_JSON_BYTES {
+        return Err(Error::Bound(format!(
+            "source-abi-mapping-too-large:{}>{MAX_ABI_FRONTIER_JSON_BYTES}",
+            metadata.len()
+        )));
+    }
+    let file = File::open(path).map_err(|source| Error::Io {
+        context: format!("open-source-abi-mapping:{}", path.display()),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ABI_FRONTIER_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io {
+            context: format!("read-source-abi-mapping:{}", path.display()),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_ABI_FRONTIER_JSON_BYTES {
+        return Err(Error::Bound(format!(
+            "source-abi-mapping-too-large:{}>{MAX_ABI_FRONTIER_JSON_BYTES}",
+            bytes.len()
+        )));
+    }
+    let mapping: RecordedSourceAbiActionMapping =
+        serde_json::from_slice(&bytes).map_err(|error| Error::Json(format!("source-abi-mapping-decode:{error}")))?;
+    mapping.validate()?;
+    Ok(mapping)
+}
+
+fn read_source_abi_mapping_optional(path: &Path) -> Result<Option<RecordedSourceAbiActionMapping>, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_source_abi_mapping_bounded(path).map(Some),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::Io {
+            context: format!("stat-source-abi-mapping:{}", path.display()),
+            source,
+        }),
     }
 }
 
@@ -726,5 +1044,139 @@ mod tests {
             .expect("evaluate rebuild")
             .expect("recorded frontier exists");
         assert!(matches!(rebuild, EarlyCutoffDecision::RebuildDownstream { .. }));
+    }
+
+    #[tokio::test]
+    async fn source_abi_early_cutoff_mapping_hits_on_private_edit_and_misses_on_layout_change() {
+        use std::sync::Arc;
+
+        use crunch_rust_cache_core::RustArtifactIdentity;
+        use crunch_rust_cache_core::RustUnitActionInput;
+        use crunch_rust_cache_core::canonical_rust_action;
+        use crunch_rust_cache_core::wrapper::WrapperArtifactKind;
+        use crunch_rust_cache_core::wrapper::WrapperOutputContract;
+        use snix_castore::blobservice::MemoryBlobService;
+        use snix_castore::directoryservice::RedbDirectoryService;
+        use snix_castore::directoryservice::RedbDirectoryServiceConfig;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let state_dir = dir.path().join("state");
+        let upstream_src = dir.path().join("upstream_crate/src");
+        fs::create_dir_all(&upstream_src).expect("create upstream src");
+
+        let lib_v1 = "pub mod detail;\npub struct Handle { pub id: u32, tag: u8 }\npub fn api(x: u32) -> u32 { detail::calc(x) }\n";
+        let detail_v1 =
+            "fn private_step(x: u32) -> u32 { x + 1 }\npub fn calc(x: u32) -> u32 { private_step(x) * 2 }\n";
+        fs::write(upstream_src.join("lib.rs"), lib_v1).expect("write lib v1");
+        fs::write(upstream_src.join("detail.rs"), detail_v1).expect("write detail v1");
+
+        let before_sources =
+            collect_crate_rust_sources_bounded(&upstream_src, MAX_ABI_SOURCE_BYTES).expect("collect before sources");
+        let abi_v1 = compute_crate_public_abi_from_dir(&upstream_src, MAX_ABI_SOURCE_BYTES).expect("abi v1");
+
+        let directories = RedbDirectoryService::new("source-abi-cutoff-test".to_string(), RedbDirectoryServiceConfig {
+            path: None,
+            read_only: false,
+            cache_size: None,
+        })
+        .await
+        .expect("memory directory service");
+        let cache =
+            RustCache::new(state_dir, Arc::new(MemoryBlobService::default()), Arc::new(directories)).expect("cache");
+
+        let d_a = "aa".repeat(32);
+        let d_b = "bb".repeat(32);
+        let mut downstream_input_v1 = RustUnitActionInput {
+            unit_id: "downstream-unit".to_string(),
+            package_id: "downstream-0.1.0".to_string(),
+            crate_name: "downstream".to_string(),
+            target_kind: "lib".to_string(),
+            execution_kind: "target".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            profile: "dev".to_string(),
+            mode: "build".to_string(),
+            features: Vec::new(),
+            source_digest_blake3: d_a.clone(),
+            compiler_digest_blake3: d_a.clone(),
+            compiler_version_digest_blake3: d_a.clone(),
+            toolchain_closure_digest_blake3: d_a.clone(),
+            execution_platform_digest_blake3: d_a.clone(),
+            semantic_arguments: Vec::new(),
+            admitted_environment: BTreeMap::new(),
+            dependency_artifacts: vec![RustArtifactIdentity {
+                role: "rlib".to_string(),
+                name: "upstream_crate".to_string(),
+                digest_blake3: d_a.clone(),
+            }],
+            host_artifacts: Vec::new(),
+            build_script_facts: Vec::new(),
+            native_link_facts: Vec::new(),
+            compiler_policy_digest_blake3: d_a.clone(),
+        };
+        let published_action = canonical_rust_action(downstream_input_v1.clone()).expect("canonical action");
+        let outputs = vec![WrapperOutputContract {
+            staged_relative_path: "libdownstream.rlib".to_string(),
+            destination_path: "/workspace/target/libdownstream.rlib".to_string(),
+            kind: WrapperArtifactKind::File,
+            max_bytes: 1_048_576,
+            executable: false,
+        }];
+
+        let key_v1 = plan_wrapper_abi_cutoff_cache_key(
+            &downstream_input_v1,
+            &d_a,
+            &[AbiDependencyKey::from_abi_digest("upstream_crate", abi_v1.clone()).with_full_artifact_digest(&d_a)],
+            &outputs,
+        )
+        .expect("plan key v1");
+        cache.record_source_abi_action_mapping(&key_v1, &published_action).expect("record mapping");
+
+        // Edit upstream private fn body, comments, and non-generic non-inline pub fn body!
+        let detail_v2 = "// faster internal impl\nfn private_step(x: u32) -> u32 { x.wrapping_add(1) }\npub fn calc(x: u32) -> u32 { private_step(x).saturating_mul(2) }\n";
+        fs::write(upstream_src.join("detail.rs"), detail_v2).expect("write detail v2");
+
+        let witness =
+            verify_crate_dir_abi_cutoff_hit("upstream_crate", &before_sources, &upstream_src, MAX_ABI_SOURCE_BYTES)
+                .expect("private body edit must mint VerifiedAbiCutoffHit");
+        assert_eq!(witness.abi_digest(), &abi_v1);
+
+        let abi_v2 = compute_crate_public_abi_from_dir(&upstream_src, MAX_ABI_SOURCE_BYTES).expect("abi v2");
+        assert_eq!(abi_v1, abi_v2);
+
+        // Full upstream .rlib digest changed from d_a -> d_b, yet downstream key hits!
+        downstream_input_v1.dependency_artifacts[0].digest_blake3 = d_b.clone();
+        let key_v2 = plan_wrapper_abi_cutoff_cache_key(
+            &downstream_input_v1,
+            &d_a,
+            &[AbiDependencyKey::from_abi_digest("upstream_crate", abi_v2).with_full_artifact_digest(&d_b)],
+            &outputs,
+        )
+        .expect("plan key v2");
+        assert_eq!(key_v1.action_abi_ref, key_v2.action_abi_ref);
+
+        let hit = cache
+            .lookup_source_abi_action_mapping(&key_v2)
+            .expect("lookup v2")
+            .expect("must hit cached downstream action via ABI early-cutoff");
+        assert_eq!(hit.published_action, published_action);
+
+        // Edit private field of `pub struct Handle` (changes struct layout size/align!) -> MISS!
+        let lib_v3 = "pub mod detail;\npub struct Handle { pub id: u32, tag: u64 }\npub fn api(x: u32) -> u32 { detail::calc(x) }\n";
+        fs::write(upstream_src.join("lib.rs"), lib_v3).expect("write lib v3");
+        assert!(
+            verify_crate_dir_abi_cutoff_hit("upstream_crate", &before_sources, &upstream_src, MAX_ABI_SOURCE_BYTES)
+                .is_err()
+        );
+        let abi_v3 = compute_crate_public_abi_from_dir(&upstream_src, MAX_ABI_SOURCE_BYTES).expect("abi v3");
+        assert_ne!(abi_v1, abi_v3);
+        let key_v3 = plan_wrapper_abi_cutoff_cache_key(
+            &downstream_input_v1,
+            &d_a,
+            &[AbiDependencyKey::from_abi_digest("upstream_crate", abi_v3).with_full_artifact_digest(&d_b)],
+            &outputs,
+        )
+        .expect("plan key v3");
+        assert_eq!(cache.lookup_source_abi_action_mapping(&key_v3).expect("lookup v3"), None);
     }
 }

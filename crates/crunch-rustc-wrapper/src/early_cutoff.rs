@@ -16,22 +16,33 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crunch_rust_cache::RustCache;
+pub use crunch_rust_cache::early_cutoff::AbiDependencyKey;
+pub use crunch_rust_cache::early_cutoff::AbiInterfaceDigest;
 use crunch_rust_cache::early_cutoff::ChangedAbiDependency;
 use crunch_rust_cache::early_cutoff::DEFAULT_MAX_ABI_ARTIFACT_BYTES;
 use crunch_rust_cache::early_cutoff::DownstreamAbiDependency;
 use crunch_rust_cache::early_cutoff::EarlyCutoffDecision;
 use crunch_rust_cache::early_cutoff::MAX_DOWNSTREAM_ABI_DEPENDENCIES;
 use crunch_rust_cache::early_cutoff::RUST_ABI_CUTOFF_SCHEMA;
+use crunch_rust_cache::early_cutoff::RecordedSourceAbiActionMapping;
 use crunch_rust_cache::early_cutoff::RustAbiCutoffDigest;
 use crunch_rust_cache::early_cutoff::UnitAbiCutoffFiles;
 use crunch_rust_cache::early_cutoff::UpstreamAbiArtifactFiles;
+pub use crunch_rust_cache::early_cutoff::VerifiedAbiCutoffHit as SourceAbiCutoffWitness;
+pub use crunch_rust_cache::early_cutoff::WrapperAbiCutoffCacheKey;
 use crunch_rust_cache::early_cutoff::build_downstream_dependency_from_files;
 use crunch_rust_cache::early_cutoff::canonical_downstream_abi_frontier_digest;
 use crunch_rust_cache::early_cutoff::canonicalize_downstream_dependencies;
+pub use crunch_rust_cache::early_cutoff::compute_crate_public_abi_from_dir;
+pub use crunch_rust_cache::early_cutoff::compute_public_abi_digest;
 use crunch_rust_cache::early_cutoff::compute_unit_abi_cutoff_from_files;
+pub use crunch_rust_cache::early_cutoff::plan_wrapper_abi_cutoff_cache_key;
+pub use crunch_rust_cache::early_cutoff::verify_abi_cutoff_hit;
+pub use crunch_rust_cache::early_cutoff::verify_crate_abi_cutoff_hit;
 use crunch_rust_cache_core::BLAKE3_HEX_CHARS;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::RustUnitAction;
+use crunch_rust_cache_core::RustUnitActionInput;
 use crunch_rust_cache_core::validate_rust_action;
 use crunch_rust_cache_core::wrapper::AmbientEffect;
 use crunch_rust_cache_core::wrapper::DeclaredInput;
@@ -1038,6 +1049,59 @@ pub fn read_abi_cutoff_index_entry_optional(path: &Path) -> Result<Option<Record
             source,
         }),
     }
+}
+
+/// Verified source-level ABI early-cutoff cache hit resolved by
+/// `crunch-rustc-wrapper` using `(dep_crate_name, dep_abi_interface_digest)`
+/// dependency keying alongside full artifact digests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceAbiCutoffLookupHit {
+    pub cache_key: WrapperAbiCutoffCacheKey,
+    pub mapping: RecordedSourceAbiActionMapping,
+}
+
+/// Plan and record a downstream crate's source-level Public-ABI early-cutoff
+/// cache key mapping `(dep_crate_name, dep_abi_interface_digest)` ->
+/// `published_action` in `cache`.
+pub fn record_downstream_source_abi_cutoff_entry(
+    cache: &RustCache,
+    downstream_action_input: &RustUnitActionInput,
+    arguments_blake3: &str,
+    dependency_keys: &[AbiDependencyKey],
+    output_contracts: &[WrapperOutputContract],
+    published_action: &RustUnitAction,
+) -> Result<WrapperAbiCutoffCacheKey, Error> {
+    let cache_key =
+        plan_wrapper_abi_cutoff_cache_key(downstream_action_input, arguments_blake3, dependency_keys, output_contracts)
+            .map_err(|error| Error::Core(error.code().to_string()))?;
+    let _mapping = cache
+        .record_source_abi_action_mapping(&cache_key, published_action)
+        .map_err(|error| Error::Core(format!("source-abi-record:{error}")))?;
+    Ok(cache_key)
+}
+
+/// Resolve a downstream crate's source-level Public-ABI early-cutoff cache hit
+/// against `cache`, returning `Ok(Some(SourceAbiCutoffLookupHit))` when every
+/// upstream dependency's `(dep_crate_name, dep_abi_interface_digest)` matches
+/// a previously cached downstream build (even when upstream full `.rlib`
+/// artifact digests changed due to private-body edits).
+pub fn resolve_downstream_source_abi_cutoff_hit(
+    cache: &RustCache,
+    downstream_action_input: &RustUnitActionInput,
+    arguments_blake3: &str,
+    dependency_keys: &[AbiDependencyKey],
+    output_contracts: &[WrapperOutputContract],
+) -> Result<Option<SourceAbiCutoffLookupHit>, Error> {
+    let cache_key =
+        plan_wrapper_abi_cutoff_cache_key(downstream_action_input, arguments_blake3, dependency_keys, output_contracts)
+            .map_err(|error| Error::Core(error.code().to_string()))?;
+    let Some(mapping) = cache
+        .lookup_source_abi_action_mapping(&cache_key)
+        .map_err(|error| Error::Core(format!("source-abi-lookup:{error}")))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SourceAbiCutoffLookupHit { cache_key, mapping }))
 }
 
 /// Compute a canonical domain-separated BLAKE3 hex digest over the expected
@@ -2623,5 +2687,126 @@ mod tests {
         fs::write(&index_path, &oversize).expect("write oversize");
         let bound_err = read_abi_cutoff_index_entry_bounded(&index_path).expect_err("oversize must fail closed");
         assert!(matches!(bound_err, Error::Bound(_)));
+    }
+
+    #[test]
+    fn wrapper_source_abi_early_cutoff_end_to_end_hit_across_private_edit_and_miss_on_public_change() {
+        use crunch_rust_cache_core::RustArtifactIdentity;
+        use crunch_rust_cache_core::canonical_rust_action;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = test_cache(dir.path());
+
+        let upstream_v1 = r#"
+            fn helper(n: u32) -> u32 { n + 1 }
+            pub struct Config { pub timeout_ms: u32, secret_tag: u16 }
+            pub fn compute(cfg: &Config) -> u32 { helper(cfg.timeout_ms) }
+            pub const fn version() -> u32 { 1 }
+        "#;
+        let upstream_v2_private_edit = r#"
+            /// Added documentation and rewrote private body + non-inline pub fn body!
+            fn helper(n: u32) -> u32 { n.wrapping_add(2).wrapping_sub(1) }
+            fn unused_private_helper() -> bool { true }
+            pub struct Config { pub timeout_ms: u32, secret_tag: u16 }
+            pub fn compute(cfg: &Config) -> u32 {
+                let base = helper(cfg.timeout_ms);
+                base.saturating_add(0)
+            }
+            pub const fn version() -> u32 { 1 }
+        "#;
+        let upstream_v3_const_fn_edit = r#"
+            fn helper(n: u32) -> u32 { n + 1 }
+            pub struct Config { pub timeout_ms: u32, secret_tag: u16 }
+            pub fn compute(cfg: &Config) -> u32 { helper(cfg.timeout_ms) }
+            pub const fn version() -> u32 { 2 }
+        "#;
+
+        let witness = verify_abi_cutoff_hit("upstream_core", upstream_v1, upstream_v2_private_edit)
+            .expect("private body edit must mint linear VerifiedAbiCutoffHit witness");
+        assert!(verify_abi_cutoff_hit("upstream_core", upstream_v1, upstream_v3_const_fn_edit).is_err());
+
+        let abi_v1 = compute_public_abi_digest(upstream_v1).expect("abi v1");
+        let abi_v2 = compute_public_abi_digest(upstream_v2_private_edit).expect("abi v2");
+        let abi_v3 = compute_public_abi_digest(upstream_v3_const_fn_edit).expect("abi v3");
+        assert_eq!(abi_v1, abi_v2);
+        assert_eq!(witness.abi_digest(), &abi_v1);
+        assert_ne!(abi_v1, abi_v3);
+
+        let args_blake3 = hex_digest(b"rustc-downstream-args");
+        let rlib_v1_hex = hex_digest(b"upstream-rlib-v1");
+        let rlib_v2_hex = hex_digest(b"upstream-rlib-v2-different-body");
+        let d_src = hex_digest(b"downstream-src");
+
+        let mut downstream_input = RustUnitActionInput {
+            unit_id: "downstream-app".to_string(),
+            package_id: "downstream-app-0.1.0".to_string(),
+            crate_name: "downstream_app".to_string(),
+            target_kind: "lib".to_string(),
+            execution_kind: "target".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            profile: "dev".to_string(),
+            mode: "build".to_string(),
+            features: Vec::new(),
+            source_digest_blake3: d_src.clone(),
+            compiler_digest_blake3: d_src.clone(),
+            compiler_version_digest_blake3: d_src.clone(),
+            toolchain_closure_digest_blake3: d_src.clone(),
+            execution_platform_digest_blake3: d_src.clone(),
+            semantic_arguments: Vec::new(),
+            admitted_environment: BTreeMap::new(),
+            dependency_artifacts: vec![RustArtifactIdentity {
+                role: "rlib".to_string(),
+                name: "upstream_core".to_string(),
+                digest_blake3: rlib_v1_hex.clone(),
+            }],
+            host_artifacts: Vec::new(),
+            build_script_facts: Vec::new(),
+            native_link_facts: Vec::new(),
+            compiler_policy_digest_blake3: d_src,
+        };
+        let published_action = canonical_rust_action(downstream_input.clone()).expect("canonical action");
+        let outputs = vec![WrapperOutputContract {
+            staged_relative_path: "libdownstream_app.rlib".to_string(),
+            destination_path: "/workspace/target/libdownstream_app.rlib".to_string(),
+            kind: WrapperArtifactKind::File,
+            max_bytes: 2_097_152,
+            executable: false,
+        }];
+
+        let recorded_key = record_downstream_source_abi_cutoff_entry(
+            &cache,
+            &downstream_input,
+            &args_blake3,
+            &[AbiDependencyKey::from_abi_digest("upstream_core", abi_v1).with_full_artifact_digest(&rlib_v1_hex)],
+            &outputs,
+            &published_action,
+        )
+        .expect("record v1 entry");
+
+        // Upstream private body changed -> full rlib digest changed, yet downstream gets HIT!
+        downstream_input.dependency_artifacts[0].digest_blake3 = rlib_v2_hex.clone();
+        let hit = resolve_downstream_source_abi_cutoff_hit(
+            &cache,
+            &downstream_input,
+            &args_blake3,
+            &[AbiDependencyKey::from_abi_digest("upstream_core", abi_v2).with_full_artifact_digest(&rlib_v2_hex)],
+            &outputs,
+        )
+        .expect("resolve v2")
+        .expect("must hit cached downstream action across private body edit");
+        assert_eq!(hit.cache_key.action_abi_ref, recorded_key.action_abi_ref);
+        assert_eq!(hit.mapping.published_action, published_action);
+
+        // Upstream `pub const fn` body changed -> ABI digest changed -> MISS (forces rebuild)!
+        let miss = resolve_downstream_source_abi_cutoff_hit(
+            &cache,
+            &downstream_input,
+            &args_blake3,
+            &[AbiDependencyKey::from_abi_digest("upstream_core", abi_v3).with_full_artifact_digest(&rlib_v2_hex)],
+            &outputs,
+        )
+        .expect("resolve v3");
+        assert_eq!(miss, None);
     }
 }

@@ -15,7 +15,11 @@ use serde::Serialize;
 use crate::BLAKE3_HEX_CHARS;
 use crate::MAX_RECORD_BYTES;
 use crate::MAX_STRING_BYTES;
+use crate::RUST_ACTION_REF_PREFIX;
 use crate::RustUnitResult;
+use crate::abi_cutoff::AbiDependencyKey;
+use crate::abi_cutoff::VerifiedAbiCutoffHit;
+use crate::abi_cutoff::canonical_abi_dependency_frontier_digest;
 use crate::error::RustCacheError;
 use crate::validate_rust_result;
 
@@ -37,6 +41,8 @@ pub const MAX_SHARED_ENVELOPE_BYTES: usize = MAX_RECORD_BYTES.saturating_add(SHA
 const ENVELOPE_DOMAIN: &[u8] = b"mantle.shared-rust-unit.envelope.v1";
 const VERIFIER_DOMAIN: &[u8] = b"mantle.shared-rust-unit.verifier.v1";
 const SIGNATURE_DOMAIN: &[u8] = b"mantle.shared-rust-unit.signature.v1";
+/// Domain separator for shared-cache early-cutoff ABI lookup keys.
+pub const SHARED_ABI_CUTOFF_KEY_DOMAIN: &[u8] = b"mantle.shared-rust-unit.abi-cutoff-key.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
 
 #[derive(Clone, Copy)]
@@ -317,6 +323,74 @@ pub fn verifier_key_digest(verifier_key_hex: &str) -> Result<String, RustCacheEr
     assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
     assert_eq!(bytes.len(), ED25519_PUBLIC_KEY_BYTES);
     Ok(digest)
+}
+
+/// Compute a deterministic shared-cache lookup key keyed on
+/// `(action_abi_ref, trust_policy_id, (dep_crate_name, dep_abi_interface_digest)*)`.
+///
+/// Upstream private-body edits that preserve `AbiInterfaceDigest` yield the
+/// exact same shared lookup key while public ABI changes invalidate it.
+pub fn shared_abi_cutoff_lookup_key(
+    action_abi_ref: &str,
+    trust_policy_id: &str,
+    dependency_keys: &[AbiDependencyKey],
+) -> Result<String, RustCacheError> {
+    validate_typed_ref(action_abi_ref, TypedRefRule {
+        prefix: RUST_ACTION_REF_PREFIX,
+        code: ValidationCode("shared-rust-abi-action-ref-invalid"),
+    })?;
+    validate_identifier(trust_policy_id, ValidationCode("shared-rust-trust-policy-id-invalid"))?;
+    let frontier_hex = canonical_abi_dependency_frontier_digest(dependency_keys)
+        .map_err(|error| RustCacheError::new(format!("shared-rust-abi-deps:{error}")))?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(action_abi_ref.as_bytes());
+    payload.push(DOMAIN_SEPARATOR);
+    payload.extend_from_slice(trust_policy_id.as_bytes());
+    payload.push(DOMAIN_SEPARATOR);
+    payload.extend_from_slice(frontier_hex.as_bytes());
+    let digest = domain_digest(SHARED_ABI_CUTOFF_KEY_DOMAIN, &payload);
+    assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
+    Ok(digest)
+}
+
+/// Evaluate shared-cache result admission gated by a linear, non-forgeable
+/// [`VerifiedAbiCutoffHit`] witness and matching ABI action reference.
+///
+/// Fails closed if the expected and candidate ABI action refs differ, or if the
+/// underlying signed envelope fails trust policy or Ed25519 signature checks.
+pub fn evaluate_shared_abi_cutoff_admission(
+    signed: &SignedRustResultEnvelope,
+    policy: &RustResultTrustPolicy,
+    expected_result_ref: &str,
+    cutoff_witness: &VerifiedAbiCutoffHit,
+    expected_action_abi_ref: &str,
+    candidate_action_abi_ref: &str,
+) -> RustResultAuthorityDecision {
+    let mut decision = evaluate_rust_result_authority(signed, policy, ExpectedRustResultRefs {
+        action_ref: &signed.envelope.result.input.action_ref,
+        result_ref: expected_result_ref,
+    });
+    let mut reasons: BTreeSet<String> = decision.reason_codes.into_iter().collect();
+    if expected_action_abi_ref != candidate_action_abi_ref {
+        reasons.insert("shared-rust-abi-action-ref-mismatch".to_string());
+    }
+    if cutoff_witness.abi_digest().validate().is_err()
+        || cutoff_witness.before_source_blake3_hex() == cutoff_witness.after_source_blake3_hex()
+    {
+        reasons.insert("shared-rust-abi-cutoff-witness-invalid".to_string());
+    }
+    let admitted = reasons.is_empty();
+    decision.admitted = admitted;
+    decision.authority_disposition = if admitted {
+        "accepted".to_string()
+    } else {
+        "rejected".to_string()
+    };
+    decision.reason_codes = reasons.into_iter().collect();
+    if !admitted {
+        decision.accepted_verifier_blake3 = None;
+    }
+    decision
 }
 
 fn envelope_reference(
@@ -667,5 +741,60 @@ mod tests {
 
     fn hex(byte: char) -> String {
         std::iter::repeat_n(byte, BLAKE3_HEX_CHARS).collect()
+    }
+
+    #[test]
+    fn shared_abi_cutoff_lookup_key_and_witness_gated_admission() {
+        use crate::abi_cutoff::compute_public_abi_digest;
+        use crate::abi_cutoff::verify_abi_cutoff_hit;
+
+        let fixture = fixture();
+        let before = "fn priv_impl() -> u32 { 1 }\npub fn entry() -> u32 { priv_impl() }";
+        let after = "fn priv_impl() -> u32 { 2 }\npub fn entry() -> u32 { priv_impl() }";
+        let changed = "pub fn entry(x: u32) -> u32 { x }";
+
+        let witness = verify_abi_cutoff_hit("upstream_core", before, after).expect("mint cutoff witness");
+        let abi_v1 = compute_public_abi_digest(before).expect("abi v1");
+        let abi_v2 = compute_public_abi_digest(after).expect("abi v2");
+        let abi_v3 = compute_public_abi_digest(changed).expect("abi v3");
+
+        let action_abi_ref = typed_ref(RUST_ACTION_REF_PREFIX, 'd');
+        let k1 = shared_abi_cutoff_lookup_key(&action_abi_ref, &fixture.policy.policy_id, &[
+            AbiDependencyKey::from_abi_digest("upstream_core", abi_v1).with_full_artifact_digest(hex('1')),
+        ])
+        .expect("lookup key v1");
+        let k2 = shared_abi_cutoff_lookup_key(&action_abi_ref, &fixture.policy.policy_id, &[
+            AbiDependencyKey::from_abi_digest("upstream_core", abi_v2).with_full_artifact_digest(hex('2')),
+        ])
+        .expect("lookup key v2");
+        let k3 = shared_abi_cutoff_lookup_key(&action_abi_ref, &fixture.policy.policy_id, &[
+            AbiDependencyKey::from_abi_digest("upstream_core", abi_v3).with_full_artifact_digest(hex('2')),
+        ])
+        .expect("lookup key v3");
+
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+
+        let admitted = evaluate_shared_abi_cutoff_admission(
+            &fixture.signed,
+            &fixture.policy,
+            &fixture.signed.envelope.result.result_ref,
+            &witness,
+            &action_abi_ref,
+            &action_abi_ref,
+        );
+        assert!(admitted.admitted);
+
+        let mismatch_ref = typed_ref(RUST_ACTION_REF_PREFIX, 'e');
+        let rejected = evaluate_shared_abi_cutoff_admission(
+            &fixture.signed,
+            &fixture.policy,
+            &fixture.signed.envelope.result.result_ref,
+            &witness,
+            &action_abi_ref,
+            &mismatch_ref,
+        );
+        assert!(!rejected.admitted);
+        assert!(rejected.reason_codes.iter().any(|r| r == "shared-rust-abi-action-ref-mismatch"));
     }
 }
