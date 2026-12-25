@@ -548,12 +548,12 @@ def main [repo_root: string = "."] {
     let m3_count = ($m3_files | length)
     print $"  [PASS] Gate 22: CanonicalStorePrefix waist verified [0 ad-hoc /nix/store checks across ($m3_count) collapsed files]"
 
-    # Gate 23: Wave M4+M6B+M7+M8 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
+    # Gate 23: Wave M4+M6B+M7+M8+L6 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 23: Monotonic #[allow(...)] Suppression Ceilings"
     let max_src_allows = 214
-    let max_crates_allows = 96
-    let max_total_allows = 310
-    let max_crate_level_allows = 44
+    let max_crates_allows = 52
+    let max_total_allows = 266
+    let max_crate_level_allows = 26
     let src_rs_files = (glob ($repo_root | path join "src/**/*.rs"))
     let crate_rs_files = (glob ($repo_root | path join "crates/*/src/**/*.rs"))
     let src_allows = ($src_rs_files | each {|f| (open --raw $f | lines | where {|l| $l =~ '#!?\[allow\(' } | length) } | math sum)
@@ -574,7 +574,7 @@ def main [repo_root: string = "."] {
     }
     print $"  [PASS] Gate 23: #[allow] ceilings locked [src=($src_allows)/($max_src_allows), crates=($crates_allows)/($max_crates_allows), total=($total_allows)/($max_total_allows), crate_level=($crate_level_allows)/($max_crate_level_allows)]"
 
-    # Gate 24: Wave M5+M6+M8 God-File FCIS Decomposition LOC Ceilings (Zero Headroom)
+    # Gate 24: Wave M5+M6+M8+L6 God-File FCIS Decomposition LOC Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 24: God-File FCIS Decomposition LOC Ceilings"
     let god_file_caps = [
         { path: "src/remote_build.rs", max_loc: 9523 }
@@ -582,7 +582,9 @@ def main [repo_root: string = "."] {
         { path: "src/cli.rs", max_loc: 6338 }
         { path: "src/source_bundle.rs", max_loc: 4367 }
         { path: "src/rust_source_provider.rs", max_loc: 3245 }
+        { path: "crates/crunch-build/src/worker.rs", max_loc: 3154 }
         { path: "src/stagex_transition.rs", max_loc: 2243 }
+        { path: "crates/crunch-store/src/handle.rs", max_loc: 2146 }
         { path: "src/main.rs", max_loc: 16 }
     ]
     for cap in $god_file_caps {
@@ -592,7 +594,7 @@ def main [repo_root: string = "."] {
             error make { msg: $"[tcb-ratchet] FAIL: ($cap.path) LOC ($loc) exceeds FCIS ceiling ($cap.max_loc)" }
         }
     }
-    print "  [PASS] Gate 24: God-file FCIS LOC ceilings locked [7 decomposed roots <= exact zero-headroom caps]"
+    print "  [PASS] Gate 24: God-file FCIS LOC ceilings locked [9 decomposed roots <= exact zero-headroom caps]"
 
     # Gate 25: Wave M7 Monotonic Crate Unsafe Ceiling & #![forbid(unsafe_code)] Floor
     print "[tcb-ratchet] Gate 25: Crate Unsafe Ceiling & #![forbid(unsafe_code)] Floor"
@@ -628,5 +630,209 @@ def main [repo_root: string = "."] {
     }
     print "  [PASS] Gate 26: v4 live benchmark pack verified [schema=mantle.v4-benchmark-report.v1, nix_invocations=0]"
 
-    print "[tcb-ratchet] ALL 26 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 27: Leap 1 Zero-Copy FICLONE CoW & Read-Only Hardlink Staging
+    print "[tcb-ratchet] Gate 27: Leap 1 Zero-Copy FICLONE CoW Store Relocate & Graduate"
+    let linux_rename_rs = ($repo_root | path join "src/linux_rename.rs")
+    let linux_rename_prod = ((open --raw $linux_rename_rs) | split row "#[cfg(test)]" | first)
+    if not ($linux_rename_prod | str contains "fn clone_file_cow(") {
+        error make { msg: "[tcb-ratchet] FAIL: src/linux_rename.rs missing `clone_file_cow` CoW primitive" }
+    }
+    for cow_mod in ["src/store_relocate.rs" "src/closure_graduate.rs"] {
+        let full = ($repo_root | path join $cow_mod)
+        let raw = (open --raw $full)
+        let prod = ($raw | split row "#[cfg(test)]" | first)
+        if not ($raw | str contains "#![forbid(unsafe_code)]") {
+            error make { msg: $"[tcb-ratchet] FAIL: ($cow_mod) must preserve `#![forbid(unsafe_code)]`" }
+        }
+        for req in ["reflinked_files" "hardlinked_files" "cow_bytes_saved"] {
+            if not ($prod | str contains $req) {
+                error make { msg: $"[tcb-ratchet] FAIL: missing CoW telemetry token `($req)` in ($cow_mod)" }
+            }
+        }
+    }
+    print '  [PASS] Gate 27: Leap 1 CoW staging verified [clone_file_cow + reflinked_files/hardlinked_files/cow_bytes_saved + #![forbid(unsafe_code)]]'
+
+    # Gate 28: Leap 2 Hot Incremental Eval & Shell Memo Daemon Sealed Witness (`VerifiedHotEvalReceipt`)
+    print "[tcb-ratchet] Gate 28: Leap 2 Hot Eval Daemon Sealed Witness (VerifiedHotEvalReceipt)"
+    let hot_rs = ($repo_root | path join "crates/crunch-eval/src/hot_daemon.rs")
+    if not ($hot_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 28 module: ($hot_rs)" }
+    }
+    let hot_raw = (open --raw $hot_rs)
+    let hot_prod = ($hot_raw | split row "#[cfg(test)]" | first)
+    let hot_code = ($hot_prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if not ($hot_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: crates/crunch-eval/src/hot_daemon.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for banned in ["#[allow(" "#![allow("] {
+        if ($hot_code | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in crates/crunch-eval/src/hot_daemon.rs" }
+        }
+    }
+    let hot_lines = ($hot_prod | lines)
+    mut hot_idx = -1
+    for i in 0..(($hot_lines | length) - 1) {
+        if (($hot_lines | get $i) | str contains "pub struct VerifiedHotEvalReceipt") {
+            $hot_idx = $i
+            break
+        }
+    }
+    if $hot_idx < 0 {
+        error make { msg: "[tcb-ratchet] FAIL: hot_daemon.rs missing `pub struct VerifiedHotEvalReceipt`" }
+    }
+    mut hot_attrs = []
+    mut hot_cur = ($hot_idx - 1)
+    while $hot_cur >= 0 {
+        let t = ($hot_lines | get $hot_cur | str trim)
+        if ($t | is-empty) {
+            $hot_cur = ($hot_cur - 1)
+            continue
+        }
+        if ($t | str starts-with "#[") {
+            $hot_attrs = ($hot_attrs | append $t)
+            $hot_cur = ($hot_cur - 1)
+        } else {
+            break
+        }
+    }
+    let hot_attr_str = ($hot_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+        if ($hot_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: VerifiedHotEvalReceipt must not derive `($banned_derive)`" }
+        }
+    }
+    print '  [PASS] Gate 28: VerifiedHotEvalReceipt sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize)'
+
+    # Gate 29: Leap 3 Public-ABI Early-Cutoff Sealed Witness (`VerifiedAbiCutoffHit`)
+    print "[tcb-ratchet] Gate 29: Leap 3 Public-ABI Early-Cutoff Sealed Witness (VerifiedAbiCutoffHit)"
+    let abi_rs = ($repo_root | path join "crates/crunch-rust-cache-core/src/abi_cutoff.rs")
+    if not ($abi_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 29 module: ($abi_rs)" }
+    }
+    let abi_raw = (open --raw $abi_rs)
+    let abi_prod = ($abi_raw | split row "#[cfg(test)]" | first)
+    let abi_code = ($abi_prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if not ($abi_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: crates/crunch-rust-cache-core/src/abi_cutoff.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for banned in ["#[allow(" "#![allow("] {
+        if ($abi_code | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in crates/crunch-rust-cache-core/src/abi_cutoff.rs" }
+        }
+    }
+    let abi_lines = ($abi_prod | lines)
+    mut abi_idx = -1
+    for i in 0..(($abi_lines | length) - 1) {
+        if (($abi_lines | get $i) | str contains "pub struct VerifiedAbiCutoffHit") {
+            $abi_idx = $i
+            break
+        }
+    }
+    if $abi_idx < 0 {
+        error make { msg: "[tcb-ratchet] FAIL: abi_cutoff.rs missing `pub struct VerifiedAbiCutoffHit`" }
+    }
+    mut abi_attrs = []
+    mut abi_cur = ($abi_idx - 1)
+    while $abi_cur >= 0 {
+        let t = ($abi_lines | get $abi_cur | str trim)
+        if ($t | is-empty) {
+            $abi_cur = ($abi_cur - 1)
+            continue
+        }
+        if ($t | str starts-with "#[") {
+            $abi_attrs = ($abi_attrs | append $t)
+            $abi_cur = ($abi_cur - 1)
+        } else {
+            break
+        }
+    }
+    let abi_attr_str = ($abi_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+        if ($abi_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: VerifiedAbiCutoffHit must not derive `($banned_derive)`" }
+        }
+    }
+    print '  [PASS] Gate 29: VerifiedAbiCutoffHit sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize)'
+
+    # Gate 30: Leap 4 O(1) Composefs fs-verity & Leap 5 FastCDC Sealed Witness (`VerifiedFastCdcDelta`)
+    print "[tcb-ratchet] Gate 30: Leap 4 O(1) Composefs fs-verity & Leap 5 FastCDC (VerifiedFastCdcDelta)"
+    let comp_rs = ($repo_root | path join "src/composefs_store.rs")
+    let comp_prod = ((open --raw $comp_rs) | split row "#[cfg(test)]" | first)
+    for req in ["pub fn compute_fsverity_merkle_tree(" "pub fn build_o1_mount_plan("] {
+        if not ($comp_prod | str contains $req) {
+            error make { msg: $"[tcb-ratchet] FAIL: src/composefs_store.rs missing required Leap 4 symbol `($req)`" }
+        }
+    }
+    let delta_lib = ($repo_root | path join "crates/crunch-delta-core/src/lib.rs")
+    if not ((open --raw $delta_lib) | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: crates/crunch-delta-core/src/lib.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    let fastcdc_rs = ($repo_root | path join "crates/crunch-delta-core/src/fastcdc.rs")
+    if not ($fastcdc_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 30 module: ($fastcdc_rs)" }
+    }
+    let fcdc_raw = (open --raw $fastcdc_rs)
+    let fcdc_prod = ($fcdc_raw | split row "#[cfg(test)]" | first)
+    let fcdc_code = ($fcdc_prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    for banned in ["#[allow(" "#![allow("] {
+        if ($fcdc_code | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in crates/crunch-delta-core/src/fastcdc.rs" }
+        }
+    }
+    let fcdc_lines = ($fcdc_prod | lines)
+    mut fcdc_idx = -1
+    for i in 0..(($fcdc_lines | length) - 1) {
+        if (($fcdc_lines | get $i) | str contains "pub struct VerifiedFastCdcDelta") {
+            $fcdc_idx = $i
+            break
+        }
+    }
+    if $fcdc_idx < 0 {
+        error make { msg: "[tcb-ratchet] FAIL: fastcdc.rs missing `pub struct VerifiedFastCdcDelta`" }
+    }
+    mut fcdc_attrs = []
+    mut fcdc_cur = ($fcdc_idx - 1)
+    while $fcdc_cur >= 0 {
+        let t = ($fcdc_lines | get $fcdc_cur | str trim)
+        if ($t | is-empty) {
+            $fcdc_cur = ($fcdc_cur - 1)
+            continue
+        }
+        if ($t | str starts-with "#[") {
+            $fcdc_attrs = ($fcdc_attrs | append $t)
+            $fcdc_cur = ($fcdc_cur - 1)
+        } else {
+            break
+        }
+    }
+    let fcdc_attr_str = ($fcdc_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+        if ($fcdc_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: VerifiedFastCdcDelta must not derive `($banned_derive)`" }
+        }
+    }
+    print '  [PASS] Gate 30: Composefs O(1) fs-verity + VerifiedFastCdcDelta sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize)'
+
+    # Gate 31: Leap 6 1,000-Seed Deterministic Crash-Injection Store DST
+    print "[tcb-ratchet] Gate 31: Leap 6 1,000-Seed Deterministic Crash-Injection Store DST"
+    let dst_rs = ($repo_root | path join "crates/crunch-store/tests/crash_dst_1000.rs")
+    if not ($dst_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 31 DST suite: ($dst_rs)" }
+    }
+    let dst_raw = (open --raw $dst_rs)
+    let dst_code = ($dst_raw | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if not ($dst_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: crash_dst_1000.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for banned in ["#[allow(" "#![allow("] {
+        if ($dst_code | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in crash_dst_1000.rs" }
+        }
+    }
+    if not ($dst_code | str contains "const TOTAL_DST_SEEDS: u64 = 1_000;") {
+        error make { msg: "[tcb-ratchet] FAIL: crash_dst_1000.rs must run at least 1,000 DST seeds" }
+    }
+    print '  [PASS] Gate 31: 1,000-seed deterministic store crash DST locked (#![forbid(unsafe_code)], zero #[allow])'
+
+    print "[tcb-ratchet] ALL 31 MONOTONIC TCB RATCHETS PASSED."
 }
