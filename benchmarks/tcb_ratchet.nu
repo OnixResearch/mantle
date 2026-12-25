@@ -380,5 +380,61 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 19: VerifiedProvenanceElf + VerifiedComposefsImage + VerifiedMinifiedClosure sealed (zero #[allow], zero Clone/Copy/Default/Deserialize, zero patchelf/readelf/Command::new)'
 
-    print "[tcb-ratchet] ALL 19 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 20: Leap 7 Universal 60-Second Adoption Engine Sealed Witness (`VerifiedAdoptionReceipt`)
+    print "[tcb-ratchet] Gate 20: Leap 7 Universal Adoption Engine Sealed Witness (VerifiedAdoptionReceipt)"
+    let adopt_rs = ($repo_root | path join "src/adopt.rs")
+    if not ($adopt_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 20 module: ($adopt_rs)" }
+    }
+    let adopt_raw = (open --raw $adopt_rs)
+    let adopt_prod = ($adopt_raw | split row "#[cfg(test)]" | first)
+    let adopt_code = ($adopt_prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if not ($adopt_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: src/adopt.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for banned in ["#[allow(" "#![allow(" "Command::new" "std::process::Command"] {
+        if ($adopt_code | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in production code of src/adopt.rs" }
+        }
+    }
+    for req in ["ADOPTION_RECEIPT_SCHEMA_V1" "pub fn adopt_artifact(" "pub fn verify_adopted_store_entry(" "pub struct VerifiedAdoptionReceipt" "patchelf_invocations: 0" "readelf_invocations: 0"] {
+        if not ($adopt_code | str contains $req) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required token `($req)` in src/adopt.rs" }
+        }
+    }
+    let adopt_lines = ($adopt_prod | lines)
+    mut adopt_struct_idx = -1
+    for i in 0..(($adopt_lines | length) - 1) {
+        if (($adopt_lines | get $i) | str contains "pub struct VerifiedAdoptionReceipt") {
+            $adopt_struct_idx = $i
+            break
+        }
+    }
+    if $adopt_struct_idx < 0 {
+        error make { msg: "[tcb-ratchet] FAIL: src/adopt.rs missing sealed witness `pub struct VerifiedAdoptionReceipt`" }
+    }
+    mut adopt_attrs = []
+    mut adopt_cur = ($adopt_struct_idx - 1)
+    while $adopt_cur >= 0 {
+        let t = ($adopt_lines | get $adopt_cur | str trim)
+        if ($t | is-empty) {
+            $adopt_cur = ($adopt_cur - 1)
+            continue
+        }
+        if ($t | str starts-with "#[") {
+            $adopt_attrs = ($adopt_attrs | append $t)
+            $adopt_cur = ($adopt_cur - 1)
+        } else {
+            break
+        }
+    }
+    let adopt_attr_str = ($adopt_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+        if ($adopt_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: VerifiedAdoptionReceipt in src/adopt.rs must not derive `($banned_derive)`" }
+        }
+    }
+    print '  [PASS] Gate 20: VerifiedAdoptionReceipt sealed in src/adopt.rs (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize, zero patchelf/readelf/Command::new)'
+
+    print "[tcb-ratchet] ALL 20 MONOTONIC TCB RATCHETS PASSED."
 }

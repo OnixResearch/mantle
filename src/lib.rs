@@ -1845,6 +1845,7 @@ pub(crate) use cli::standard_remote_transfer_policy;
 pub(crate) use cli::unix_time_now_s;
 pub use errors::RunError;
 
+pub mod adopt;
 #[cfg(target_os = "linux")]
 pub mod bao_range_fuse;
 pub mod binary_provenance_verify;

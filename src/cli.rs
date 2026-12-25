@@ -2697,6 +2697,48 @@ pub(crate) enum Command {
         action: DaemonAction,
     },
 
+    /// 60-second universal on-ramp: adopt an existing ELF64 binary, Nix store entry directory, OCI
+    /// layer directory, or Cargo target binary into `/mantle/store/<blake3-32>-<name>` via pure
+    /// Rust `$ORIGIN` relocation + `MANTLEPROV01` provenance stamping (zero patchelf/nix-daemon)
+    Adopt {
+        /// Path to the existing ELF64 binary, Nix store entry dir, OCI layer dir, or Cargo binary
+        source: PathBuf,
+
+        /// Source artifact kind (`auto`, `elf-binary`, `nix-store-dir`, `oci-layer-dir`,
+        /// `cargo-target-binary`)
+        #[arg(long, default_value = "auto")]
+        kind: String,
+
+        /// Optional explicit package name for `<blake3-32>-<name>` (inferred if omitted)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Destination content-addressed Mantle store root (must never target `/nix/store`)
+        #[arg(long = "dest-store", default_value = "/mantle/store")]
+        dest_store: PathBuf,
+
+        /// Hardware root-of-trust attestation kind (`tpm2`, `apple_m1n1`, `sw_ephemeral`)
+        #[arg(long = "hw-kind", default_value = "sw_ephemeral")]
+        hw_kind: String,
+
+        /// 64-hex BLAKE3 digest of host hardware attestation report (derived if omitted)
+        #[arg(long = "hw-digest")]
+        hw_digest: Option<String>,
+
+        /// Ed25519 signing key file (32 raw bytes or 64 hex chars; ephemeral deterministic key if
+        /// omitted)
+        #[arg(long = "signing-key-file")]
+        signing_key_file: Option<PathBuf>,
+
+        /// Verify an already adopted `/mantle/store/<blake3-32>-<name>` entry without modifying it
+        #[arg(long = "verify-only")]
+        verify_only: bool,
+
+        /// Trusted Ed25519 public key (64-hex, repeatable; required with `--verify-only`)
+        #[arg(long = "trusted-pubkey")]
+        trusted_pubkeys: Vec<String>,
+    },
+
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,
 }
@@ -6337,6 +6379,7 @@ fn enforce_portable_command_admission(
             | Command::Debug { .. }
             | Command::Platform { .. }
             | Command::Daemon { .. }
+            | Command::Adopt { .. }
             | Command::AspenMesh { .. }
             | Command::Plumbing
     ) {
@@ -6466,6 +6509,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Debug { .. } => "debug",
         Command::Platform { .. } => "platform",
         Command::Daemon { .. } => "daemon",
+        Command::Adopt { .. } => "adopt",
         Command::Plumbing => "plumbing",
     }
 }
@@ -6562,6 +6606,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Debug { .. }
         | Command::Platform { .. }
         | Command::Daemon { .. }
+        | Command::Adopt { .. }
         | Command::AspenMesh { .. }
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
@@ -6709,6 +6754,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Debug { .. } => "debug",
         Command::Platform { .. } => "platform",
         Command::Daemon { .. } => "daemon",
+        Command::Adopt { .. } => "adopt",
         Command::Plumbing => "plumbing",
     }
 }
@@ -7787,9 +7833,181 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             service_manifest,
         } => run_ux_platform_command(ctx, audit_crate.as_deref(), service_manifest.as_deref()),
         Command::Daemon { socket, action } => run_ux_daemon_client_command(ctx, socket.as_deref(), action),
+        Command::Adopt {
+            source,
+            kind,
+            name,
+            dest_store,
+            hw_kind,
+            hw_digest,
+            signing_key_file,
+            verify_only,
+            trusted_pubkeys,
+        } => run_ux_adopt_command(
+            ctx,
+            AdoptCliArgs {
+                source,
+                kind_str: kind,
+                package_name: name.as_deref(),
+                dest_store,
+                hw_kind_str: hw_kind,
+                hw_digest_opt: hw_digest.as_deref(),
+                signing_key_file: signing_key_file.as_deref(),
+                verify_only: *verify_only,
+                trusted_pubkeys,
+            },
+        ),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
+}
+
+struct AdoptCliArgs<'a> {
+    source: &'a Path,
+    kind_str: &'a str,
+    package_name: Option<&'a str>,
+    dest_store: &'a Path,
+    hw_kind_str: &'a str,
+    hw_digest_opt: Option<&'a str>,
+    signing_key_file: Option<&'a Path>,
+    verify_only: bool,
+    trusted_pubkeys: &'a [String],
+}
+
+fn run_ux_adopt_command(ctx: &RunContext, args: AdoptCliArgs<'_>) -> Result<(), RunError> {
+    let AdoptCliArgs {
+        source,
+        kind_str,
+        package_name,
+        dest_store,
+        hw_kind_str,
+        hw_digest_opt,
+        signing_key_file,
+        verify_only,
+        trusted_pubkeys,
+    } = args;
+    use crate::adopt::{
+        AdoptRequest, AdoptSourceKind, HwAttestationKind, SigningKey, VerifyingKey, adopt_artifact,
+        verify_adopted_store_entry,
+    };
+
+    let receipt = if verify_only {
+        if trusted_pubkeys.is_empty() {
+            return Err(RunError::Internal(
+                "--verify-only requires at least one --trusted-pubkey <64-hex>".to_string(),
+            ));
+        }
+        let mut keys = Vec::with_capacity(trusted_pubkeys.len());
+        for hex_str in trusted_pubkeys {
+            let trimmed = hex_str.trim();
+            if trimmed.len() != 64 {
+                return Err(RunError::Internal(format!(
+                    "trusted pubkey must be 64 hex chars, got {} chars",
+                    trimmed.len()
+                )));
+            }
+            let mut arr = [0u8; 32];
+            for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+                let s = std::str::from_utf8(chunk)
+                    .map_err(|err| RunError::Internal(format!("trusted pubkey utf8 error: {err}")))?;
+                arr[idx] = u8::from_str_radix(s, 16)
+                    .map_err(|err| RunError::Internal(format!("trusted pubkey hex decode error: {err}")))?;
+            }
+            let vk = VerifyingKey::from_bytes(&arr)
+                .map_err(|err| RunError::Internal(format!("invalid Ed25519 verifying key: {err}")))?;
+            keys.push(vk);
+        }
+        verify_adopted_store_entry(source, &keys)?
+    } else {
+        let source_kind = match kind_str {
+            "auto" => {
+                if source.is_dir() {
+                    AdoptSourceKind::NixStoreDir
+                } else {
+                    AdoptSourceKind::ElfBinary
+                }
+            }
+            "elf-binary" => AdoptSourceKind::ElfBinary,
+            "nix-store-dir" => AdoptSourceKind::NixStoreDir,
+            "oci-layer-dir" => AdoptSourceKind::OciLayerDir,
+            "cargo-target-binary" => AdoptSourceKind::CargoTargetBinary,
+            other => {
+                return Err(RunError::Internal(format!(
+                    "unknown --kind {other:?}; expected auto|elf-binary|nix-store-dir|oci-layer-dir|cargo-target-binary"
+                )));
+            }
+        };
+        let hw_attestation_kind = match hw_kind_str {
+            "tpm2" => HwAttestationKind::Tpm2,
+            "apple_m1n1" => HwAttestationKind::AppleM1n1,
+            "sw_ephemeral" => HwAttestationKind::SoftwareEphemeral,
+            other => {
+                return Err(RunError::Internal(format!(
+                    "unknown --hw-kind {other:?}; expected tpm2|apple_m1n1|sw_ephemeral"
+                )));
+            }
+        };
+        let derived_hw_digest = hw_digest_opt.map(str::to_string).unwrap_or_else(|| {
+            blake3::hash(format!("mantle-adopt:{}:{}", dest_store.display(), source.display()).as_bytes())
+                .to_hex()
+                .to_string()
+        });
+        let signing_key = if let Some(key_path) = signing_key_file {
+            let raw = std::fs::read(key_path).map_err(|err| {
+                RunError::Internal(format!("failed to read signing key {}: {err}", key_path.display()))
+            })?;
+            if raw.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                SigningKey::from_bytes(&arr)
+            } else {
+                let trimmed = std::str::from_utf8(&raw)
+                    .map_err(|err| RunError::Internal(format!("signing key utf8 error: {err}")))?
+                    .trim();
+                if trimmed.len() != 64 {
+                    return Err(RunError::Internal(
+                        "signing key file must be 32 raw bytes or 64 hex chars".to_string(),
+                    ));
+                }
+                let mut arr = [0u8; 32];
+                for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+                    let s = std::str::from_utf8(chunk)
+                        .map_err(|err| RunError::Internal(format!("signing key hex utf8: {err}")))?;
+                    arr[idx] = u8::from_str_radix(s, 16)
+                        .map_err(|err| RunError::Internal(format!("signing key hex decode: {err}")))?;
+                }
+                SigningKey::from_bytes(&arr)
+            }
+        } else {
+            let seed = *blake3::hash(format!("mantle-adopt-ephemeral-key:{}", source.display()).as_bytes()).as_bytes();
+            SigningKey::from_bytes(&seed)
+        };
+        let req = AdoptRequest {
+            source_kind,
+            source_path: source,
+            package_name,
+            dest_store,
+            signing_key: &signing_key,
+            hw_attestation_kind,
+            hw_attestation_digest: &derived_hw_digest,
+        };
+        adopt_artifact(&req)?
+    };
+
+    if ctx.json {
+        println!("{}", receipt.to_json_summary()?);
+    } else {
+        println!(
+            "adopted {} -> {} (elf_verified={}, relocated={}, stamped={}, nix_refs={}, patchelf=0, readelf=0)",
+            receipt.package_name(),
+            receipt.store_entry_path().display(),
+            receipt.elf_files_verified(),
+            receipt.elf_files_relocated(),
+            receipt.elf_executables_stamped(),
+            receipt.nix_store_elf_refs_remaining(),
+        );
+    }
+    Ok(())
 }
 
 fn current_nix_system_string() -> String {
