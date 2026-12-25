@@ -3094,7 +3094,8 @@ pub(crate) enum ElfAction {
         #[arg(long = "run-live")]
         run_live: bool,
     },
-    /// Stamp signed `.note.mantle.provenance` + O(1) `MANTLEPROV01` EOF trailer for Linux 7.3 BPF-LSM
+    /// Stamp signed `.note.mantle.provenance` + O(1) `MANTLEPROV01` EOF trailer for Linux 7.3
+    /// BPF-LSM
     #[command(name = "stamp-provenance")]
     StampProvenance {
         /// Target ELF64 binary to stamp (in place unless `--out` is passed)
@@ -3108,17 +3109,20 @@ pub(crate) enum ElfAction {
         /// Hardware attestation root kind (`tpm2`, `apple_m1n1`, `software_ephemeral`)
         #[arg(long = "hw-kind", default_value = "software_ephemeral", value_parser = ["tpm2", "apple_m1n1", "software_ephemeral"])]
         hw_kind: String,
-        /// Lowercase 64-hex BLAKE3 hardware attestation digest (defaults to BLAKE3 of store_path if omitted)
+        /// Lowercase 64-hex BLAKE3 hardware attestation digest (defaults to BLAKE3 of store_path if
+        /// omitted)
         #[arg(long = "hw-digest")]
         hw_digest: Option<String>,
-        /// Optional 64-hex Ed25519 seed file (32 raw bytes or 64 hex chars); generates an ephemeral signing key if omitted
+        /// Optional 64-hex Ed25519 seed file (32 raw bytes or 64 hex chars); generates an ephemeral
+        /// signing key if omitted
         #[arg(long = "signing-key-file")]
         signing_key_file: Option<PathBuf>,
         /// Mark binary as `$ORIGIN`-relocatable in provenance note
         #[arg(long = "origin-relocatable")]
         origin_relocatable: bool,
     },
-    /// Cryptographically verify `.note.mantle.provenance` + `MANTLEPROV01` EOF trailer against trusted Ed25519 pubkey(s)
+    /// Cryptographically verify `.note.mantle.provenance` + `MANTLEPROV01` EOF trailer against
+    /// trusted Ed25519 pubkey(s)
     #[command(name = "verify-provenance")]
     VerifyProvenance {
         /// Target stamped ELF64 binary to verify
@@ -3127,7 +3131,8 @@ pub(crate) enum ElfAction {
         #[arg(long = "trusted-pubkey", required = true)]
         trusted_pubkeys: Vec<String>,
     },
-    /// Minify an ELF64 closure by pruning dead `.so` libs, sealing `$ORIGIN` headers, and emitting a `storeld` link plan
+    /// Minify an ELF64 closure by pruning dead `.so` libs, sealing `$ORIGIN` headers, and emitting
+    /// a `storeld` link plan
     #[command(name = "minify-closure")]
     MinifyClosure {
         /// Source closure root directory
@@ -3141,7 +3146,8 @@ pub(crate) enum ElfAction {
         #[arg(long = "source-prefix", default_value = "/nix/store")]
         source_prefix: String,
     },
-    /// Emit deterministic `mantle.composefs-image.v1` manifest + `fs-verity` SHA-256 Merkle roots backed by Aspen CAS
+    /// Emit deterministic `mantle.composefs-image.v1` manifest + `fs-verity` SHA-256 Merkle roots
+    /// backed by Aspen CAS
     #[command(name = "composefs-emit")]
     ComposefsEmit {
         /// Source directory to index into Aspen CAS
@@ -3153,7 +3159,8 @@ pub(crate) enum ElfAction {
         #[arg(long = "out")]
         out_manifest: PathBuf,
     },
-    /// Verify a `mantle.composefs-image.v1` manifest + every CAS object BLAKE3 and `fs-verity` SHA-256 Merkle root
+    /// Verify a `mantle.composefs-image.v1` manifest + every CAS object BLAKE3 and `fs-verity`
+    /// SHA-256 Merkle root
     #[command(name = "composefs-verify")]
     ComposefsVerify {
         /// Path to `composefs-manifest.json`
@@ -5379,6 +5386,40 @@ pub enum StoreAction {
         #[arg(required = true, num_args = 1..)]
         paths: Vec<String>,
     },
+    /// Immutably relocate an existing `/nix/store/<32>-<name>` (or un-relocated store entry) into a
+    /// brand-new read-only `<dest-store>/<new-hash>-<name>` entry without mutating the source
+    #[command(name = "relocate", visible_alias = "relocate-closure")]
+    Relocate {
+        /// Existing source store path (e.g. `/nix/store/<32>-<name>` or
+        /// `/mantle/store/<32>-<name>`)
+        source_path: PathBuf,
+
+        /// Destination store root (default `/mantle/store`; never `/nix/store`)
+        #[arg(long = "dest-store", default_value = "/mantle/store")]
+        dest_store: PathBuf,
+
+        /// Optional hardware attestation root kind (`tpm2`, `apple_m1n1`, `software_ephemeral`) to
+        /// stamp executable ELF64 binaries with `.note.mantle.provenance` + `MANTLEPROV01`
+        #[arg(long = "stamp-hw-kind", value_parser = ["tpm2", "apple_m1n1", "software_ephemeral"])]
+        stamp_hw_kind: Option<String>,
+
+        /// Optional 64-hex BLAKE3 hardware attestation digest (defaults to BLAKE3 of final path)
+        #[arg(long = "hw-digest")]
+        hw_digest: Option<String>,
+
+        /// Optional Ed25519 signing key file (32 raw bytes or 64 hex chars) for `--stamp-hw-kind`
+        #[arg(long = "signing-key-file")]
+        signing_key_file: Option<PathBuf>,
+
+        /// Preserve the source `<32>-<name>` basename ONLY when destination does not yet exist
+        #[arg(long = "preserve-basename")]
+        preserve_basename: bool,
+
+        /// Automatically adopt the relocated store entry into Mantle's local `pathinfo.redb` state
+        /// directory (also enabled automatically whenever `--state-dir` is passed)
+        #[arg(long)]
+        adopt: bool,
+    },
     /// Verify a Mantle CA-store Fleet Security TCB directory (`fleet-tcb-pins.json` + all 4 fat
     /// `.npkg` v3 bundles) fail-closed
     VerifyTcb {
@@ -7037,6 +7078,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::ElfReadProvenance { .. } => "store.elf-read-provenance",
         StoreAction::AddPath { .. } => "store.add-path",
         StoreAction::Adopt { .. } => "store.adopt",
+        StoreAction::Relocate { .. } => "store.relocate",
         StoreAction::VerifyTcb { .. } => "store.verify-tcb",
         StoreAction::VerifyGuestImage { .. } => "store.verify-guest-image",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
@@ -7559,16 +7601,43 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
         Command::BootstrapPin { action } => dispatch_bootstrap_pin_action(action),
         Command::Release { action } => run_release_command(ctx, action.clone()),
         Command::Log { query, list } => log_cmd::cmd_log(&ctx.resolved_log_dir, query.as_deref(), *list),
-        Command::Store { action } => store_cmd::cmd_store(
-            action.clone(),
-            &ctx.store,
-            &ctx.resolved_state_dir,
-            ctx.store_backend,
-            &ctx.store_prefix,
-            &ctx.base_state_dirs,
-            ctx.store_source_admission().as_ref(),
-            ctx.json,
-        ),
+        Command::Store { action } => match action {
+            StoreAction::Relocate {
+                source_path,
+                dest_store,
+                stamp_hw_kind,
+                hw_digest,
+                signing_key_file,
+                preserve_basename,
+                adopt,
+            } => store_cmd::cmd_store_relocate(store_cmd::StoreRelocateCliRequest {
+                source_path,
+                dest_store,
+                stamp_hw_kind: stamp_hw_kind.as_deref(),
+                hw_digest: hw_digest.as_deref(),
+                signing_key_file: signing_key_file.as_deref(),
+                preserve_basename: *preserve_basename,
+                adopt_state_dir: if args.state_dir.is_some() || *adopt {
+                    Some(&ctx.resolved_state_dir)
+                } else {
+                    None
+                },
+                backend: ctx.store_backend,
+                base_state_dirs: &ctx.base_state_dirs,
+                source_admission: ctx.store_source_admission().as_ref(),
+                is_json_output: ctx.json,
+            }),
+            _ => store_cmd::cmd_store(
+                action.clone(),
+                &ctx.store,
+                &ctx.resolved_state_dir,
+                ctx.store_backend,
+                &ctx.store_prefix,
+                &ctx.base_state_dirs,
+                ctx.store_source_admission().as_ref(),
+                ctx.json,
+            ),
+        },
         Command::Source { action } => {
             command_input::admit_source_action_or_block(action)?;
             source_bundle::cmd_source(
@@ -7843,20 +7912,17 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             signing_key_file,
             verify_only,
             trusted_pubkeys,
-        } => run_ux_adopt_command(
-            ctx,
-            AdoptCliArgs {
-                source,
-                kind_str: kind,
-                package_name: name.as_deref(),
-                dest_store,
-                hw_kind_str: hw_kind,
-                hw_digest_opt: hw_digest.as_deref(),
-                signing_key_file: signing_key_file.as_deref(),
-                verify_only: *verify_only,
-                trusted_pubkeys,
-            },
-        ),
+        } => run_ux_adopt_command(ctx, AdoptCliArgs {
+            source,
+            kind_str: kind,
+            package_name: name.as_deref(),
+            dest_store,
+            hw_kind_str: hw_kind,
+            hw_digest_opt: hw_digest.as_deref(),
+            signing_key_file: signing_key_file.as_deref(),
+            verify_only: *verify_only,
+            trusted_pubkeys,
+        }),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }
@@ -7886,10 +7952,13 @@ fn run_ux_adopt_command(ctx: &RunContext, args: AdoptCliArgs<'_>) -> Result<(), 
         verify_only,
         trusted_pubkeys,
     } = args;
-    use crate::adopt::{
-        AdoptRequest, AdoptSourceKind, HwAttestationKind, SigningKey, VerifyingKey, adopt_artifact,
-        verify_adopted_store_entry,
-    };
+    use crate::adopt::AdoptRequest;
+    use crate::adopt::AdoptSourceKind;
+    use crate::adopt::HwAttestationKind;
+    use crate::adopt::SigningKey;
+    use crate::adopt::VerifyingKey;
+    use crate::adopt::adopt_artifact;
+    use crate::adopt::verify_adopted_store_entry;
 
     let receipt = if verify_only {
         if trusted_pubkeys.is_empty() {
@@ -8950,8 +9019,11 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             signing_key_file,
             origin_relocatable,
         } => {
-            use crate::elf_provenance::{HwAttestationKind, StampProvenanceRequest, stamp_elf_provenance};
             use ed25519_dalek::SigningKey;
+
+            use crate::elf_provenance::HwAttestationKind;
+            use crate::elf_provenance::StampProvenanceRequest;
+            use crate::elf_provenance::stamp_elf_provenance;
             let raw_bytes = std::fs::read(elf_path)
                 .map_err(|err| RunError::Internal(format!("failed to read {}: {err}", elf_path.display())))?;
             let hw_attestation_kind = match hw_kind.as_str() {
@@ -8959,9 +9031,8 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
                 "apple_m1n1" => HwAttestationKind::AppleM1n1,
                 _ => HwAttestationKind::SoftwareEphemeral,
             };
-            let hw_attestation_digest = hw_digest
-                .clone()
-                .unwrap_or_else(|| blake3::hash(store_path.as_bytes()).to_hex().to_string());
+            let hw_attestation_digest =
+                hw_digest.clone().unwrap_or_else(|| blake3::hash(store_path.as_bytes()).to_hex().to_string());
             let signing_key = if let Some(key_path) = signing_key_file {
                 let raw = std::fs::read(key_path).map_err(|err| {
                     RunError::Internal(format!("failed to read signing key {}: {err}", key_path.display()))
@@ -9044,8 +9115,9 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             elf_path,
             trusted_pubkeys,
         } => {
-            use crate::elf_provenance::verify_elf_provenance;
             use ed25519_dalek::VerifyingKey;
+
+            use crate::elf_provenance::verify_elf_provenance;
             let raw_bytes = std::fs::read(elf_path)
                 .map_err(|err| RunError::Internal(format!("failed to read {}: {err}", elf_path.display())))?;
             let mut keys = Vec::with_capacity(trusted_pubkeys.len());
@@ -9059,8 +9131,8 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
                 }
                 let mut arr = [0u8; 32];
                 for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
-                    let s = std::str::from_utf8(chunk)
-                        .map_err(|err| RunError::Internal(format!("pubkey utf8: {err}")))?;
+                    let s =
+                        std::str::from_utf8(chunk).map_err(|err| RunError::Internal(format!("pubkey utf8: {err}")))?;
                     arr[idx] = u8::from_str_radix(s, 16)
                         .map_err(|err| RunError::Internal(format!("pubkey hex decode: {err}")))?;
                 }
@@ -9103,8 +9175,7 @@ fn run_ux_elf_command(ctx: &RunContext, action: &ElfAction) -> Result<(), RunErr
             entries,
             source_prefix,
         } => {
-            let witness =
-                crate::closure_minify::minify_and_origin_seal(source_dir, dest_dir, entries, source_prefix)?;
+            let witness = crate::closure_minify::minify_and_origin_seal(source_dir, dest_dir, entries, source_prefix)?;
             if ctx.json {
                 let payload = serde_json::json!({
                     "schema": "mantle.minified-closure-receipt.v1",
@@ -21433,6 +21504,53 @@ mod eval_cache_cli_tests {
             }
             other => panic!("expected StoreAction::Adopt, got {other:?}"),
         }
+
+        let relocate = parse_eval_args(&[
+            "mantle",
+            "store",
+            "relocate",
+            "/nix/store/0000000000000000000000000000000a-demo",
+            "--dest-store",
+            "/mantle/store",
+            "--stamp-hw-kind",
+            "tpm2",
+            "--preserve-basename",
+            "--state-dir",
+            "/tmp/mantle-state",
+            "--json",
+        ])
+        .expect("store relocate must parse");
+        assert!(relocate.json);
+        assert_eq!(relocate.state_dir, Some(PathBuf::from("/tmp/mantle-state")));
+        match relocate.command {
+            Command::Store {
+                action:
+                    StoreAction::Relocate {
+                        source_path,
+                        dest_store,
+                        stamp_hw_kind,
+                        preserve_basename,
+                        ..
+                    },
+            } => {
+                assert_eq!(source_path, PathBuf::from("/nix/store/0000000000000000000000000000000a-demo"));
+                assert_eq!(dest_store, PathBuf::from("/mantle/store"));
+                assert_eq!(stamp_hw_kind.as_deref(), Some("tpm2"));
+                assert!(preserve_basename);
+            }
+            other => panic!("expected StoreAction::Relocate, got {other:?}"),
+        }
+
+        let relocate_alias = parse_eval_args(&[
+            "mantle",
+            "store",
+            "relocate-closure",
+            "/nix/store/0000000000000000000000000000000a-demo",
+        ])
+        .expect("store relocate-closure alias must parse");
+        assert!(matches!(relocate_alias.command, Command::Store {
+            action: StoreAction::Relocate { .. }
+        }));
 
         let verify_tcb = parse_eval_args(&[
             "mantle",

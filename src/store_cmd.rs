@@ -73,6 +73,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::ElfReadProvenance { .. }
         | Action::AddPath { .. }
         | Action::Adopt { .. }
+        | Action::Relocate { .. }
         | Action::VerifyTcb { .. }
         | Action::VerifyGuestImage { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
@@ -628,6 +629,30 @@ async fn cmd_store_mutation_or_transfer(
             .await
         }
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
+        crate::StoreAction::Relocate {
+            source_path,
+            dest_store,
+            stamp_hw_kind,
+            hw_digest,
+            signing_key_file,
+            preserve_basename,
+            adopt,
+        } => {
+            cmd_store_relocate_async(StoreRelocateCliRequest {
+                source_path: &source_path,
+                dest_store: &dest_store,
+                stamp_hw_kind: stamp_hw_kind.as_deref(),
+                hw_digest: hw_digest.as_deref(),
+                signing_key_file: signing_key_file.as_deref(),
+                preserve_basename,
+                adopt_state_dir: adopt.then_some(context.state_dir),
+                backend: context.backend,
+                base_state_dirs: context.base_state_dirs,
+                source_admission: context.source_admission,
+                is_json_output: context.is_json_output,
+            })
+            .await
+        }
         crate::StoreAction::VerifyTcb {
             ca_dir,
             expected_manifest_blake3,
@@ -5395,6 +5420,91 @@ async fn cmd_store_adopt_action(context: StoreCommandContext<'_>, paths: &[Strin
                 }
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) struct StoreRelocateCliRequest<'a> {
+    pub(crate) source_path: &'a Path,
+    pub(crate) dest_store: &'a Path,
+    pub(crate) stamp_hw_kind: Option<&'a str>,
+    pub(crate) hw_digest: Option<&'a str>,
+    pub(crate) signing_key_file: Option<&'a Path>,
+    pub(crate) preserve_basename: bool,
+    pub(crate) adopt_state_dir: Option<&'a Path>,
+    pub(crate) backend: crunch_store::StoreBackend,
+    pub(crate) base_state_dirs: &'a [PathBuf],
+    pub(crate) source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    pub(crate) is_json_output: bool,
+}
+
+pub(crate) fn cmd_store_relocate(request: StoreRelocateCliRequest<'_>) -> Result<(), RunError> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
+    rt.block_on(cmd_store_relocate_async(request))
+}
+
+async fn cmd_store_relocate_async(request: StoreRelocateCliRequest<'_>) -> Result<(), RunError> {
+    let signing_key = if request.stamp_hw_kind.is_some() {
+        let hint = request.source_path.to_string_lossy();
+        Some(crate::store_relocate::load_or_derive_signing_key(request.signing_key_file, &hint)?)
+    } else {
+        None
+    };
+    let provenance = match (request.stamp_hw_kind, signing_key.as_ref()) {
+        (Some(raw_kind), Some(key)) => Some(crate::store_relocate::RelocateProvenanceOptions {
+            hw_attestation_kind: crate::store_relocate::parse_hw_attestation_kind(raw_kind)?,
+            hw_attestation_digest: request.hw_digest,
+            signing_key: key,
+        }),
+        _ => None,
+    };
+
+    let mut receipt =
+        crate::store_relocate::relocate_store_entry_immutable(&crate::store_relocate::RelocateStoreEntryRequest {
+            source_path: request.source_path,
+            dest_store: request.dest_store,
+            preserve_basename: request.preserve_basename,
+            provenance,
+        })?;
+
+    if let Some(adopt_state_dir) = request.adopt_state_dir {
+        let dest_store_str = receipt
+            .dest_store
+            .to_str()
+            .ok_or_else(|| RunError::Internal("relocated dest_store is not valid UTF-8".to_string()))?;
+        let dest_path_str = receipt
+            .dest_path
+            .to_str()
+            .ok_or_else(|| RunError::Internal("relocated dest_path is not valid UTF-8".to_string()))?
+            .to_string();
+        let adopt_ctx = StoreCommandContext {
+            output_dir: &receipt.dest_store,
+            state_dir: adopt_state_dir,
+            backend: request.backend,
+            store_dir: dest_store_str,
+            base_state_dirs: request.base_state_dirs,
+            source_admission: request.source_admission,
+            view: None,
+            is_json_output: request.is_json_output,
+            plan: StoreCommandPlan {
+                operation: StorePlan::new(StoreLeaf::List),
+                selection: None,
+            },
+        };
+        let guard = store_mutation_guard(adopt_ctx, "store-relocate-adopt")?;
+        let store = open_store_under_guard(adopt_ctx, &guard).await?;
+        let report = crunch_store::adopt_store_paths(&store, &[dest_path_str], None)
+            .await
+            .map_err(|error| RunError::Build(format!("store relocate auto-adopt failed: {error}")))?;
+        receipt.adopted = report.paths.into_iter().next();
+    }
+
+    if request.is_json_output {
+        let json = serde_json::to_string_pretty(&receipt)
+            .map_err(|error| RunError::Internal(format!("serializing store relocate JSON: {error}")))?;
+        println!("{json}");
+    } else {
+        println!("{}", receipt.dest_path.display());
     }
     Ok(())
 }
