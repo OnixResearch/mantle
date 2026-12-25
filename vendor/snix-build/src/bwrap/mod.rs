@@ -942,6 +942,17 @@ impl Bwrap {
             Path::new("/").join(&host_inputs_dir).into(),
             Path::new("/").join(spec.inputs_provider().inputs_dir()).into(),
         ]);
+        if spec.inputs_provider().inputs_dir() == Path::new("nix/store") {
+            // Expose the exact same hermetic read-only FUSE input view at
+            // /mantle/store so hybrid /nix/store + /mantle/store closures
+            // resolve graduated /mantle/store/<entry> inputs without leaking
+            // ambient host paths.
+            args.extend([
+                "--ro-bind".into(),
+                Path::new("/").join(&host_inputs_dir).into(),
+                "/mantle/store".into(),
+            ]);
+        }
         let mut clean_scratches: Vec<CleanRelativePath> = Vec::new();
         for scratch in spec.scratches() {
             let clean_scratch = CleanRelativePath::parse(scratch, "sandbox scratch")?;

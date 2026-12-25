@@ -48,6 +48,9 @@ pub const SYMLINK_DEV_NULL_MASK: &str = "/dev/null";
 /// Required prefix for allowed `/nix/store/<non-empty>` symlink targets.
 pub const SYMLINK_NIX_STORE_PREFIX: &str = "/nix/store/";
 
+/// Required prefix for allowed `/mantle/store/<non-empty>` symlink targets.
+pub const SYMLINK_MANTLE_STORE_PREFIX: &str = "/mantle/store/";
+
 /// Legacy `.npkg` v1 8-byte wire magic (retired in production v3 gates).
 pub const NPKG_MAGIC_V1: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
 
@@ -241,6 +244,8 @@ pub enum SymlinkClass {
     DevNullMask,
     /// Valid `/nix/store/<non-empty>` symlink (`wire_code = 2`).
     NixStore,
+    /// Valid `/mantle/store/<non-empty>` symlink (`wire_code = 3`).
+    MantleStore,
 }
 
 impl SymlinkClass {
@@ -251,6 +256,7 @@ impl SymlinkClass {
             Self::None => 0,
             Self::DevNullMask => 1,
             Self::NixStore => 2,
+            Self::MantleStore => 3,
         }
     }
 }
@@ -643,6 +649,15 @@ pub fn classify_generation_seal_symlink(path_bytes: &[u8]) -> Result<SymlinkClas
         && first_byte != b'.'
     {
         return Ok(SymlinkClass::NixStore);
+    }
+
+    let mantle_prefix = SYMLINK_MANTLE_STORE_PREFIX.as_bytes();
+    if let Some(rest) = path_bytes.strip_prefix(mantle_prefix)
+        && let Some(&first_byte) = rest.first()
+        && first_byte != b'/'
+        && first_byte != b'.'
+    {
+        return Ok(SymlinkClass::MantleStore);
     }
 
     Err(SealRejectReason::SymlinkEscape)
@@ -2305,6 +2320,23 @@ mod tests {
         let store_verdict = evaluate_mantle_seal(&store_req).unwrap();
         assert_eq!(store_verdict.symlink_class, SymlinkClass::NixStore);
         assert_eq!(store_verdict.symlink_class.wire_code(), 2);
+
+        let mantle_req = valid_seal_request(Some("/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin/bin/jq"));
+        let mantle_verdict = evaluate_mantle_seal(&mantle_req).unwrap();
+        assert_eq!(mantle_verdict.symlink_class, SymlinkClass::MantleStore);
+        assert_eq!(mantle_verdict.symlink_class.wire_code(), 3);
+        assert_eq!(
+            evaluate_mantle_seal(&valid_seal_request(Some("/mantle/store/"))),
+            Err(SealRejectReason::SymlinkEscape)
+        );
+        assert_eq!(
+            evaluate_mantle_seal(&valid_seal_request(Some("/mantle/store/.hidden"))),
+            Err(SealRejectReason::SymlinkEscape)
+        );
+        assert!(matches!(
+            evaluate_mantle_seal(&valid_seal_request(Some("/mantle/store/../etc/passwd"))),
+            Err(SealRejectReason::PathTraversal { .. })
+        ));
 
         // Exact 384-byte max boundary passes.
         let mut max_store_path = String::from("/nix/store/");

@@ -322,12 +322,12 @@ fn resolve_inputs(
     for input in inputs {
         match input {
             Input::Source(path_str) => {
-                let store_path = parse_store_path(StorePathText {
+                let parsed = parse_store_path(StorePathText {
                     path_text: path_str,
                     store_dir,
                 })?;
-                let resolved_path = store_path.to_absolute_path_with_prefix(store_dir);
-                input_sources.insert(store_path);
+                let resolved_path = parsed.to_absolute_path();
+                input_sources.insert(parsed.into_store_path());
                 symbolic_resolutions.push(SymbolicInputResolution::Path(resolved_path));
             }
             Input::DerivationFile(reference) => {
@@ -336,7 +336,7 @@ fn resolve_inputs(
                 });
             }
             Input::ResolvedDerivation(reference) => {
-                let drv_path = parse_store_path(StorePathText {
+                let drv_parsed = parse_store_path(StorePathText {
                     path_text: &reference.drv_path,
                     store_dir,
                 })?;
@@ -348,7 +348,8 @@ fn resolve_inputs(
                         available: "<none>".to_string(),
                     });
                 }
-                let drv_abs = drv_path.to_absolute_path_with_prefix(store_dir);
+                let drv_abs = drv_parsed.to_absolute_path();
+                let drv_path = drv_parsed.into_store_path();
                 input_derivations.entry(drv_path.clone()).or_default().extend(output_names);
                 let resolution = match known_paths.get_by_drv_path(&drv_abs) {
                     Some(entry) => match default_symbolic_output_name(&reference.outputs) {
@@ -666,11 +667,31 @@ fn finalize_and_register(
     Ok((drv_path, nix_drv.clone()))
 }
 
-/// Parse a store path string into a `StorePath` using the configured store prefix.
+/// Sealed parsed store path that preserves the validated per-entry store prefix
+/// (e.g., `/mantle/store` vs `/nix/store`) so hybrid closures never silently
+/// rewrite `/mantle/store/<hash>-<name>` back to `/nix/store/<hash>-<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedStorePath<'a> {
+    store_path: StorePath<String>,
+    prefix: &'a str,
+}
+
+impl<'a> ParsedStorePath<'a> {
+    fn to_absolute_path(&self) -> String {
+        self.store_path.to_absolute_path_with_prefix(self.prefix)
+    }
+
+    fn into_store_path(self) -> StorePath<String> {
+        self.store_path
+    }
+}
+
+/// Parse a store path string into a prefix-preserving [`ParsedStorePath`].
 /// On hybrid `/nix/store` targets, `/mantle/store/<hash>-<name>` paths are also admitted
-/// alongside `/nix/store/<hash>-<name>` so graduated `/mantle/store` packages participate
-/// directly in OnixOS system closures without falling back to `/nix/store`.
-fn parse_store_path(path: StorePathText<'_>) -> Result<StorePath<String>, Error> {
+/// alongside `/nix/store/<hash>-<name>` and retain their `/mantle/store` prefix so
+/// graduated `/mantle/store` packages participate directly in OnixOS system closures
+/// without silently falling back to `/nix/store`.
+fn parse_store_path<'a>(path: StorePathText<'a>) -> Result<ParsedStorePath<'a>, Error> {
     assert!(!path.path_text.is_empty(), "store path string must not be empty");
     assert!(path.store_dir.starts_with('/'), "store_dir must be absolute");
     let effective_prefix = if path.store_dir == "/nix/store" && path.path_text.starts_with("/mantle/store/") {
@@ -678,8 +699,12 @@ fn parse_store_path(path: StorePathText<'_>) -> Result<StorePath<String>, Error>
     } else {
         path.store_dir
     };
-    StorePath::from_absolute_path_with_prefix(path.path_text.as_bytes(), effective_prefix)
-        .map_err(|_| Error::InvalidStorePath(path.path_text.to_string()))
+    let store_path = StorePath::from_absolute_path_with_prefix(path.path_text.as_bytes(), effective_prefix)
+        .map_err(|_| Error::InvalidStorePath(path.path_text.to_string()))?;
+    Ok(ParsedStorePath {
+        store_path,
+        prefix: effective_prefix,
+    })
 }
 
 /// Parse a `FixedOutput` into a `CAHash`.
@@ -1384,7 +1409,7 @@ mod tests {
             store_dir: "/nix/store",
         })
         .unwrap();
-        assert!(sp.to_string().contains("bash"));
+        assert_eq!(sp.to_absolute_path(), "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash");
     }
 
     #[test]
@@ -1394,7 +1419,40 @@ mod tests {
             store_dir: "/crunch/store",
         })
         .unwrap();
-        assert!(sp.to_string().contains("busybox"));
+        assert_eq!(sp.to_absolute_path(), "/crunch/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-busybox");
+    }
+
+    #[test]
+    fn parse_store_path_preserves_mantle_store_prefix_on_hybrid_nix_target() {
+        let sp = parse_store_path(StorePathText {
+            path_text: "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin",
+            store_dir: "/nix/store",
+        })
+        .unwrap();
+        assert_eq!(
+            sp.to_absolute_path(),
+            "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin"
+        );
+        assert_eq!(sp.into_store_path().to_string(), "9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin");
+    }
+
+    #[test]
+    fn resolve_inputs_preserves_mantle_store_prefix_in_symbolic_resolution() {
+        let mut cache = ConversionCache::new("/nix/store");
+        let mantle_pkg = "/mantle/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin";
+        let (_drvs, input_sources, _bindings, symbolic_resolutions) = resolve_inputs(
+            &[Input::Source(mantle_pkg.to_string())],
+            &mut cache,
+            0,
+            "/nix/store",
+        )
+        .unwrap();
+        assert_eq!(input_sources.len(), 1);
+        assert_eq!(symbolic_resolutions.len(), 1);
+        assert!(
+            matches!(&symbolic_resolutions[0], SymbolicInputResolution::Path(p) if p == mantle_pkg),
+            "expected /mantle/store path preserved verbatim in symbolic resolution"
+        );
     }
 
     #[test]
