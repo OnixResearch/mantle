@@ -1,37 +1,37 @@
 //! Mantle UX Pillars #5, #6, and #7:
 //!
-//! - **Pillar #5 — Quiet-on-Success & Live ANSI Progress Renderer**:
-//!   [`ProgressStage`], [`ProgressMode`], and [`ProgressRenderer`] render live
-//!   single-line ANSI progress bars on TTYs, clean milestone lines on non-TTY
-//!   pipes, nothing in JSON mode, and integrate directly with
-//!   [`crate::sandbox_profile_hash::process_build_action_logs`] so successful
-//!   builds collapse to one crisp line while failures print a bounded tail,
-//!   log path, and `mantle log` hint.
-//! - **Pillar #6 — Actionable Human Diagnostics**:
-//!   [`DiagnosticHint`], [`diagnose_run_error`], and [`render_diagnostic`]
-//!   classify common Mantle/Nix failure modes into structured hints with
-//!   copy-pasteable 1-line auto-fixes (including live `nix-index` binary
-//!   resolution).
-//! - **Pillar #7 — Dynamic Shell Completions**:
-//!   [`SupportedCompletionShell`], [`parse_completion_shell`],
-//!   [`render_shell_completions`], and [`complete_dynamic`] generate idiomatic
-//!   completion scripts for `fish`, `zsh`, `bash`, and `nu` wired to fast
-//!   prefix completion over `nix-index` and local `mantle.ncl`/`crunch.ncl`
-//!   manifests.
+//! - **Pillar #5 — Quiet-on-Success & Live ANSI Progress Renderer**: [`ProgressStage`],
+//!   [`ProgressMode`], and [`ProgressRenderer`] render live single-line ANSI progress bars on TTYs,
+//!   clean milestone lines on non-TTY pipes, nothing in JSON mode, and integrate directly with
+//!   [`crate::sandbox_profile_hash::process_build_action_logs`] so successful builds collapse to
+//!   one crisp line while failures print a bounded tail, log path, and `mantle log` hint.
+//! - **Pillar #6 — Actionable Human Diagnostics**: [`DiagnosticHint`], [`diagnose_run_error`], and
+//!   [`render_diagnostic`] classify common Mantle/Nix failure modes into structured hints with
+//!   copy-pasteable 1-line auto-fixes (including live `nix-index` binary resolution).
+//! - **Pillar #7 — Dynamic Shell Completions**: [`SupportedCompletionShell`],
+//!   [`parse_completion_shell`], [`render_shell_completions`], and [`complete_dynamic`] generate
+//!   idiomatic completion scripts for `fish`, `zsh`, `bash`, and `nu` wired to fast prefix
+//!   completion over `nix-index` and local `mantle.ncl`/`crunch.ncl` manifests.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use crunch_store::store_prefix::CANONICAL_STORE_ROOTS;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::errors::RunError;
-use crate::nix_index_db::{default_nix_index_path, lookup_binary_in_nix_index};
-use crate::sandbox_profile_hash::{
-    BuildActionOutcome, QuietBuildLogPolicy, process_build_action_logs,
-};
+use crate::nix_index_db::default_nix_index_path;
+use crate::nix_index_db::lookup_binary_in_nix_index;
+use crate::sandbox_profile_hash::BuildActionOutcome;
+use crate::sandbox_profile_hash::QuietBuildLogPolicy;
+use crate::sandbox_profile_hash::process_build_action_logs;
 
 const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const PROGRESS_BAR_WIDTH: usize = 16;
@@ -159,7 +159,8 @@ impl ProgressRenderer {
     /// Pure rendering function mapping a [`ProgressStage`] to an optional display line.
     ///
     /// - `TtyAnsi`: emits `\r\x1b[2K` + spinner + Unicode progress bar for active stages,
-    ///   collapsing `Done` into a single green summary line (e.g. `✓ Built 12/12 (9 cached, 0.42s)`).
+    ///   collapsing `Done` into a single green summary line (e.g. `✓ Built 12/12 (9 cached,
+    ///   0.42s)`).
     /// - `PlainLines`: emits clean, ANSI-free milestone lines.
     /// - `QuietJson`: always returns `None`.
     pub fn render_line(&self, stage: &ProgressStage) -> Option<String> {
@@ -231,9 +232,7 @@ fn render_tty_ansi_line(stage: &ProgressStage) -> String {
         } => {
             let spin = spinner_for(*paths_done);
             let bar = render_bar(*paths_done as u64, *paths_total as u64);
-            format!(
-                "{CLEAR}\x1b[36m{spin}\x1b[0m {bar} Hydrating {paths_done}/{paths_total} paths"
-            )
+            format!("{CLEAR}\x1b[36m{spin}\x1b[0m {bar} Hydrating {paths_done}/{paths_total} paths")
         }
         ProgressStage::Downloading {
             bytes_done,
@@ -248,9 +247,7 @@ fn render_tty_ansi_line(stage: &ProgressStage) -> String {
             if item.is_empty() {
                 format!("{CLEAR}\x1b[36m{spin}\x1b[0m {bar} Downloading {done_s}/{total_s}")
             } else {
-                format!(
-                    "{CLEAR}\x1b[36m{spin}\x1b[0m {bar} Downloading {done_s}/{total_s} · {item}"
-                )
+                format!("{CLEAR}\x1b[36m{spin}\x1b[0m {bar} Downloading {done_s}/{total_s} · {item}")
             }
         }
         ProgressStage::Building {
@@ -274,9 +271,7 @@ fn render_tty_ansi_line(stage: &ProgressStage) -> String {
         } => {
             let spin = spinner_for(*agreed);
             let bar = render_bar(*agreed as u64, *required as u64);
-            format!(
-                "{CLEAR}\x1b[35m{spin}\x1b[0m {bar} Quorum {agreed}/{required} agreed ({peers} peers)"
-            )
+            format!("{CLEAR}\x1b[35m{spin}\x1b[0m {bar} Quorum {agreed}/{required} agreed ({peers} peers)")
         }
         ProgressStage::Done {
             elapsed_ms,
@@ -299,10 +294,7 @@ fn render_tty_ansi_line(stage: &ProgressStage) -> String {
                 summary.trim()
             };
             match log_path {
-                Some(path) => format!(
-                    "{CLEAR}\x1b[31m✗\x1b[0m {label} ({elapsed}) · log: {}",
-                    path.display()
-                ),
+                Some(path) => format!("{CLEAR}\x1b[31m✗\x1b[0m {label} ({elapsed}) · log: {}", path.display()),
                 None => format!("{CLEAR}\x1b[31m✗\x1b[0m {label} ({elapsed})"),
             }
         }
@@ -393,11 +385,7 @@ fn spinner_for(step: usize) -> char {
 }
 
 fn render_bar(done: u64, total: u64) -> String {
-    let pct: u64 = done
-        .min(total)
-        .saturating_mul(100)
-        .checked_div(total)
-        .unwrap_or(0);
+    let pct: u64 = done.min(total).saturating_mul(100).checked_div(total).unwrap_or(0);
     let filled = ((pct as usize).saturating_mul(PROGRESS_BAR_WIDTH)) / 100;
     let empty = PROGRESS_BAR_WIDTH.saturating_sub(filled);
     let mut bar = String::with_capacity(PROGRESS_BAR_WIDTH * 3 + 8);
@@ -516,10 +504,7 @@ pub fn diagnose_run_error(err: &RunError, index_path: Option<&Path>) -> Diagnost
             code: "MANTLE_FUSE_MOUNT",
             title: "FUSE 3 mount failed or disconnected".to_string(),
             detail,
-            suggestions: vec![
-                format!("fusermount3 -uz {mount_dir}"),
-                "ls -l /dev/fuse".to_string(),
-            ],
+            suggestions: vec![format!("fusermount3 -uz {mount_dir}"), "ls -l /dev/fuse".to_string()],
         };
     }
 
@@ -529,10 +514,7 @@ pub fn diagnose_run_error(err: &RunError, index_path: Option<&Path>) -> Diagnost
             code: "MANTLE_NIX_INDEX_MISSING",
             title: "Local nix-index database is missing".to_string(),
             detail,
-            suggestions: vec![
-                "mantle nix-index build".to_string(),
-                "mantle setup --apply".to_string(),
-            ],
+            suggestions: vec!["mantle nix-index build".to_string(), "mantle setup --apply".to_string()],
         };
     }
 
@@ -560,14 +542,14 @@ pub fn diagnose_run_error(err: &RunError, index_path: Option<&Path>) -> Diagnost
         };
     }
 
-    // 7. Read-only /nix/store or permission denied
-    if is_readonly_store_error(&lower) {
+    // 7. Read-only canonical store or permission denied
+    if let Some(store_root) = readonly_store_root(&lower) {
         let explained = format!(
-            "{detail}. Mantle uses a zero-sudo user-store overlay (~/.local/share/mantle/user-store) when /nix/store is read-only"
+            "{detail}. Mantle uses a zero-sudo user-store overlay (~/.local/share/mantle/user-store) when {store_root} is read-only"
         );
         return DiagnosticHint {
             code: "MANTLE_STORE_READONLY",
-            title: "/nix/store is read-only or not writable".to_string(),
+            title: format!("{store_root} is read-only or not writable"),
             detail: explained,
             suggestions: vec!["mantle status".to_string(), "mantle doctor".to_string()],
         };
@@ -623,10 +605,7 @@ pub fn diagnose_run_error(err: &RunError, index_path: Option<&Path>) -> Diagnost
 pub fn render_diagnostic(diag: &DiagnosticHint, color: bool) -> String {
     let mut out = String::new();
     if color {
-        out.push_str(&format!(
-            "\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m",
-            diag.code, diag.title
-        ));
+        out.push_str(&format!("\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m", diag.code, diag.title));
     } else {
         out.push_str(&format!("error[{}]: {}", diag.code, diag.title));
     }
@@ -645,12 +624,8 @@ pub fn render_diagnostic(diag: &DiagnosticHint, color: bool) -> String {
 
 fn is_hash_mismatch(lower: &str) -> bool {
     let has_got_expected = lower.contains("got:")
-        && (lower.contains("expected:")
-            || lower.contains("specified:")
-            || lower.contains("wanted:"));
-    let has_algo_mismatch = (lower.contains("sha256")
-        || lower.contains("sha512")
-        || lower.contains("blake3"))
+        && (lower.contains("expected:") || lower.contains("specified:") || lower.contains("wanted:"));
+    let has_algo_mismatch = (lower.contains("sha256") || lower.contains("sha512") || lower.contains("blake3"))
         && lower.contains("mismatch");
     has_got_expected || has_algo_mismatch || lower.contains("hash mismatch")
 }
@@ -676,9 +651,7 @@ fn is_fuse_mount_error(lower: &str) -> bool {
 }
 
 fn is_missing_nix_index(lower: &str) -> bool {
-    let mentions_index = lower.contains("omnibin index")
-        || lower.contains("nix-index")
-        || lower.contains("nix_index");
+    let mentions_index = lower.contains("omnibin index") || lower.contains("nix-index") || lower.contains("nix_index");
     let mentions_missing = lower.contains("no such file")
         || lower.contains("not found")
         || lower.contains("missing")
@@ -706,15 +679,15 @@ fn is_nix_daemon_or_flake_error(lower: &str) -> bool {
         || (lower.contains("cannot connect to socket") && lower.contains("nix"))
 }
 
-fn is_readonly_store_error(lower: &str) -> bool {
-    let mentions_store = lower.contains("/nix/store");
+fn readonly_store_root(lower: &str) -> Option<&'static str> {
+    let store_root = CANONICAL_STORE_ROOTS.iter().copied().find(|root| lower.contains(root))?;
     let mentions_ro = lower.contains("read-only")
         || lower.contains("readonly")
         || lower.contains("permission denied")
         || lower.contains("erofs")
         || lower.contains("eacces")
         || lower.contains("not writable");
-    mentions_store && mentions_ro
+    mentions_ro.then_some(store_root)
 }
 
 fn clean_error_detail(raw: &str) -> String {
@@ -734,9 +707,7 @@ fn clean_error_detail(raw: &str) -> String {
 
 fn extract_mount_path(detail: &str) -> Option<String> {
     for token in detail.split_whitespace() {
-        let candidate = token.trim_matches(|c: char| {
-            matches!(c, '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '.')
-        });
+        let candidate = token.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '.'));
         if candidate.starts_with('/') && candidate != "/dev/fuse" {
             return Some(candidate.to_string());
         }
@@ -769,9 +740,7 @@ fn extract_missing_binary_name(detail: &str) -> Option<String> {
         "not found in path",
     ] {
         if let Some(idx) = lower.find(marker) {
-            let before = detail[..idx].trim_end_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ':' | '-' | '—')
-            });
+            let before = detail[..idx].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—'));
             if let Some(token) = before.split_whitespace().last() {
                 let candidate = clean_binary_token(token);
                 if is_plausible_binary_name(&candidate) {
@@ -806,13 +775,8 @@ fn first_command_token(text: &str) -> Option<String> {
 }
 
 fn clean_binary_token(raw: &str) -> String {
-    raw.trim_matches(|c: char| {
-        matches!(
-            c,
-            '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'
-        )
-    })
-    .to_string()
+    raw.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'))
+        .to_string()
 }
 
 fn is_plausible_binary_name(candidate: &str) -> bool {
@@ -826,9 +790,7 @@ fn is_plausible_binary_name(candidate: &str) -> bool {
     ) {
         return false;
     }
-    candidate
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+    candidate.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
 fn suggest_packages_for_missing_command(detail: &str, index_path: Option<&Path>) -> Vec<String> {
@@ -912,18 +874,12 @@ pub fn render_shell_completions(shell: SupportedCompletionShell) -> String {
 /// Fast dynamic completion backend for `mantle _complete <kind> [prefix]`.
 ///
 /// Supported kinds:
-/// - `"packages"` / `"binaries"`: sorted, bounded prefix completion from the
-///   canonical `nix-index` JSON file (`index_path` or default cache path).
-/// - `"devshells"`: scans `mantle.ncl` / `crunch.ncl` in `cwd` for `devShells`
-///   attribute keys matching `prefix`.
+/// - `"packages"` / `"binaries"`: sorted, bounded prefix completion from the canonical `nix-index`
+///   JSON file (`index_path` or default cache path).
+/// - `"devshells"`: scans `mantle.ncl` / `crunch.ncl` in `cwd` for `devShells` attribute keys
+///   matching `prefix`.
 /// - `"subcommands"`: returns curated everyday subcommands matching `prefix`.
-pub fn complete_dynamic(
-    kind: &str,
-    prefix: &str,
-    cwd: &Path,
-    index_path: Option<&Path>,
-    limit: usize,
-) -> Vec<String> {
+pub fn complete_dynamic(kind: &str, prefix: &str, cwd: &Path, index_path: Option<&Path>, limit: usize) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
@@ -948,12 +904,7 @@ fn complete_subcommands(prefix: &str, limit: usize) -> Vec<String> {
     matches
 }
 
-fn complete_from_nix_index(
-    prefix: &str,
-    index_path: Option<&Path>,
-    limit: usize,
-    binaries_only: bool,
-) -> Vec<String> {
+fn complete_from_nix_index(prefix: &str, index_path: Option<&Path>, limit: usize, binaries_only: bool) -> Vec<String> {
     let resolved = match index_path {
         Some(path) => Some(path.to_path_buf()),
         None => default_nix_index_path(current_nix_system()),
@@ -1030,14 +981,9 @@ fn extract_devshell_keys_from_nickel(source: &str) -> Vec<String> {
             search_offset = idx + anchor.len();
 
             // Ensure anchor is a standalone identifier.
-            let prev_ok = idx == 0
-                || !is_nickel_ident_char(cleaned[..idx].chars().next_back().unwrap_or(' '));
+            let prev_ok = idx == 0 || !is_nickel_ident_char(cleaned[..idx].chars().next_back().unwrap_or(' '));
             let after = &cleaned[idx + anchor.len()..];
-            let next_ok = after
-                .chars()
-                .next()
-                .map(|c| !is_nickel_ident_char(c))
-                .unwrap_or(true);
+            let next_ok = after.chars().next().map(|c| !is_nickel_ident_char(c)).unwrap_or(true);
             if !prev_ok || !next_ok {
                 continue;
             }
@@ -1155,11 +1101,7 @@ fn maybe_record_lhs_key(stmt: &str, out: &mut BTreeSet<String>) {
     // or top-level `default = ...` -> `"default"`.
     let segment = lhs.rsplit('.').next().unwrap_or(lhs).trim();
     let key = segment.trim_matches('"').trim_matches('\'');
-    if !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
         out.insert(key.to_string());
     }
 }
@@ -1181,13 +1123,15 @@ fn render_fish_completions() -> String {
 
     for (cmd, desc) in EVERYDAY_SUBCOMMANDS {
         let escaped_desc = desc.replace('\'', "\\'");
-        out.push_str(&format!(
-            "complete -c mantle -n '__fish_use_subcommand' -f -a '{cmd}' -d '{escaped_desc}'\n"
-        ));
+        out.push_str(&format!("complete -c mantle -n '__fish_use_subcommand' -f -a '{cmd}' -d '{escaped_desc}'\n"));
     }
     out.push('\n');
-    out.push_str("complete -c mantle -n '__fish_seen_subcommand_from try x search add' -f -a '(__mantle_complete_packages)'\n");
-    out.push_str("complete -c mantle -n '__fish_seen_subcommand_from shell build' -f -a '(__mantle_complete_devshells)'\n");
+    out.push_str(
+        "complete -c mantle -n '__fish_seen_subcommand_from try x search add' -f -a '(__mantle_complete_packages)'\n",
+    );
+    out.push_str(
+        "complete -c mantle -n '__fish_seen_subcommand_from shell build' -f -a '(__mantle_complete_devshells)'\n",
+    );
     out.push_str("complete -c mantle -n '__fish_seen_subcommand_from completions' -f -a 'fish zsh bash nu'\n");
     out
 }
@@ -1243,9 +1187,7 @@ fn render_bash_completions() -> String {
     out.push_str("  prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n");
     out.push_str("  cmd=\"${COMP_WORDS[1]}\"\n\n");
     out.push_str("  if [[ ${COMP_CWORD} -eq 1 ]]; then\n");
-    out.push_str(&format!(
-        "    COMPREPLY=( $(compgen -W \"{joined}\" -- \"${{cur}}\") )\n"
-    ));
+    out.push_str(&format!("    COMPREPLY=( $(compgen -W \"{joined}\" -- \"${{cur}}\") )\n"));
     out.push_str("    return 0\n");
     out.push_str("  fi\n\n");
     out.push_str("  case \"${cmd}\" in\n");
@@ -1277,9 +1219,7 @@ fn render_nushell_completions() -> String {
     out.push_str("  [\n");
     for (cmd, desc) in EVERYDAY_SUBCOMMANDS {
         let escaped_desc = desc.replace('"', "\\\"");
-        out.push_str(&format!(
-            "    {{ value: \"{cmd}\", description: \"{escaped_desc}\" }}\n"
-        ));
+        out.push_str(&format!("    {{ value: \"{cmd}\", description: \"{escaped_desc}\" }}\n"));
     }
     out.push_str("  ]\n");
     out.push_str("}\n\n");
@@ -1319,8 +1259,9 @@ fn render_nushell_completions() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::process::Command;
+
+    use super::*;
 
     // -- Pillar #5: Progress Renderer tests --
 
@@ -1428,16 +1369,12 @@ mod tests {
         ];
 
         for stage in &stages {
-            let line = renderer
-                .render_line(stage)
-                .expect("plain mode renders every stage");
+            let line = renderer.render_line(stage).expect("plain mode renders every stage");
             assert!(!line.contains('\x1b'), "unexpected ANSI escape in: {line}");
             assert!(!line.contains('\r'), "unexpected CR in: {line}");
         }
 
-        let done = renderer
-            .render_line(&stages[4])
-            .expect("plain done line");
+        let done = renderer.render_line(&stages[4]).expect("plain done line");
         assert_eq!(done, "✓ Built 12/12 (9 cached, 0.42s)");
     }
 
@@ -1473,9 +1410,7 @@ mod tests {
             duration_ms: 420,
         };
         let renderer = ProgressRenderer::new(ProgressMode::PlainLines);
-        let ok_rendered = renderer
-            .finish_with_build_logs(&ok_outcome, &policy, false)
-            .expect("success finish");
+        let ok_rendered = renderer.finish_with_build_logs(&ok_outcome, &policy, false).expect("success finish");
         assert_eq!(ok_rendered, "✓ ripgrep-14.1.1 (0.42s)");
         assert!(!ok_rendered.contains("noisy line"));
 
@@ -1490,9 +1425,7 @@ mod tests {
             stderr: noisy_stderr.into_bytes(),
             duration_ms: 1230,
         };
-        let fail_rendered = renderer
-            .finish_with_build_logs(&fail_outcome, &policy, false)
-            .expect("failure finish");
+        let fail_rendered = renderer.finish_with_build_logs(&fail_outcome, &policy, false).expect("failure finish");
         assert!(fail_rendered.contains("✗ Build failed: broken-pkg (exit 2, 1.23s)"));
         assert!(fail_rendered.contains("stderr line 10"));
         assert!(!fail_rendered.contains("stderr line 1\n"));
@@ -1507,8 +1440,7 @@ mod tests {
         // 1. Hash mismatch
         let d1 = diagnose_run_error(
             &RunError::Build(
-                "hash mismatch in fixed-output derivation: expected: sha256-AAA=, got: sha256-BBB="
-                    .to_string(),
+                "hash mismatch in fixed-output derivation: expected: sha256-AAA=, got: sha256-BBB=".to_string(),
             ),
             None,
         );
@@ -1534,33 +1466,23 @@ mod tests {
             "{\"schema\":\"mantle-nix-index-v1\",\"system\":\"x86_64-linux\",\"entries\":[\n[\"rg\",\"ripgrep\",null],\n[\"dig\",\"dnsutils\",null]\n]}\n",
         )
         .expect("write index");
-        let d3 = diagnose_run_error(
-            &RunError::Internal("command not found: rg".to_string()),
-            Some(&idx_path),
-        );
+        let d3 = diagnose_run_error(&RunError::Internal("command not found: rg".to_string()), Some(&idx_path));
         assert_eq!(d3.code, "MANTLE_COMMAND_NOT_FOUND");
         assert!(d3.suggestions.iter().any(|s| s == "mantle try ripgrep"));
 
         // 4. Nix daemon socket / flake eval friction
         let d4 = diagnose_run_error(
-            &RunError::Eval(
-                "cannot connect to daemon-socket while evaluating flake.nix".to_string(),
-            ),
+            &RunError::Eval("cannot connect to daemon-socket while evaluating flake.nix".to_string()),
             None,
         );
         assert_eq!(d4.code, "MANTLE_NIX_DAEMON_FLAKE");
         assert!(d4.suggestions.iter().any(|s| s == "mantle migrate-flake"));
-        assert!(
-            d4.suggestions
-                .iter()
-                .any(|s| s == "mantle setup --apply --nix-daemon")
-        );
+        assert!(d4.suggestions.iter().any(|s| s == "mantle setup --apply --nix-daemon"));
 
         // 5. Read-only /nix/store
         let d5 = diagnose_run_error(
             &RunError::Internal(
-                "cannot create /nix/store/abc-foo: Read-only file system (permission denied)"
-                    .to_string(),
+                "cannot create /nix/store/abc-foo: Read-only file system (permission denied)".to_string(),
             ),
             None,
         );
@@ -1572,32 +1494,21 @@ mod tests {
         // 6. FUSE 3 mount error
         let d6 = diagnose_run_error(
             &RunError::Internal(
-                "fusermount3 failed on /mnt/mantle-store: Transport endpoint is not connected"
-                    .to_string(),
+                "fusermount3 failed on /mnt/mantle-store: Transport endpoint is not connected".to_string(),
             ),
             None,
         );
         assert_eq!(d6.code, "MANTLE_FUSE_MOUNT");
-        assert!(
-            d6.suggestions
-                .iter()
-                .any(|s| s == "fusermount3 -uz /mnt/mantle-store")
-        );
+        assert!(d6.suggestions.iter().any(|s| s == "fusermount3 -uz /mnt/mantle-store"));
         assert!(d6.suggestions.iter().any(|s| s.contains("/dev/fuse")));
 
         // 7. Quorum mismatch
         let d7 = diagnose_run_error(
-            &RunError::Build(
-                "OUTPUT_REJECTED: peer quorum disagreed on blake3 digest".to_string(),
-            ),
+            &RunError::Build("OUTPUT_REJECTED: peer quorum disagreed on blake3 digest".to_string()),
             None,
         );
         assert_eq!(d7.code, "MANTLE_QUORUM_MISMATCH");
-        assert!(
-            d7.suggestions
-                .iter()
-                .any(|s| s == "mantle store sandbox-hash --json")
-        );
+        assert!(d7.suggestions.iter().any(|s| s == "mantle store sandbox-hash --json"));
 
         // 8. Clean fallback
         let d8 = diagnose_run_error(&RunError::Eval("unexpected token at line 4".to_string()), None);
@@ -1616,26 +1527,11 @@ mod tests {
 
     #[test]
     fn parse_completion_shell_accepts_all_four_and_rejects_unknown() {
-        assert_eq!(
-            parse_completion_shell("fish").expect("fish"),
-            SupportedCompletionShell::Fish
-        );
-        assert_eq!(
-            parse_completion_shell("ZSH").expect("zsh"),
-            SupportedCompletionShell::Zsh
-        );
-        assert_eq!(
-            parse_completion_shell("bash").expect("bash"),
-            SupportedCompletionShell::Bash
-        );
-        assert_eq!(
-            parse_completion_shell("nu").expect("nu"),
-            SupportedCompletionShell::Nushell
-        );
-        assert_eq!(
-            parse_completion_shell("nushell").expect("nushell"),
-            SupportedCompletionShell::Nushell
-        );
+        assert_eq!(parse_completion_shell("fish").expect("fish"), SupportedCompletionShell::Fish);
+        assert_eq!(parse_completion_shell("ZSH").expect("zsh"), SupportedCompletionShell::Zsh);
+        assert_eq!(parse_completion_shell("bash").expect("bash"), SupportedCompletionShell::Bash);
+        assert_eq!(parse_completion_shell("nu").expect("nu"), SupportedCompletionShell::Nushell);
+        assert_eq!(parse_completion_shell("nushell").expect("nushell"), SupportedCompletionShell::Nushell);
         assert!(parse_completion_shell("powershell").is_err());
     }
 
@@ -1651,23 +1547,11 @@ mod tests {
         ] {
             let script = render_shell_completions(shell);
             for (cmd, _) in EVERYDAY_SUBCOMMANDS {
-                assert!(
-                    script.contains(cmd),
-                    "completion for {shell:?} missing subcommand {cmd}"
-                );
+                assert!(script.contains(cmd), "completion for {shell:?} missing subcommand {cmd}");
             }
-            assert!(
-                script.contains("mantle _complete"),
-                "completion for {shell:?} missing dynamic _complete hook"
-            );
-            assert!(
-                script.contains("packages"),
-                "completion for {shell:?} missing dynamic packages hook"
-            );
-            assert!(
-                script.contains("devshells"),
-                "completion for {shell:?} missing dynamic devshells hook"
-            );
+            assert!(script.contains("mantle _complete"), "completion for {shell:?} missing dynamic _complete hook");
+            assert!(script.contains("packages"), "completion for {shell:?} missing dynamic packages hook");
+            assert!(script.contains("devshells"), "completion for {shell:?} missing dynamic devshells hook");
         }
 
         // Validate Bash syntax with `bash -n` when available.
@@ -1737,5 +1621,18 @@ mod tests {
 
         let subs = complete_dynamic("subcommands", "s", tmp.path(), None, 10);
         assert_eq!(subs, vec!["search", "serve", "setup", "shell", "status", "store"]);
+    }
+
+    #[test]
+    fn diagnose_readonly_mantle_store_is_first_class() {
+        let diag = diagnose_run_error(
+            &RunError::Internal(
+                "cannot create /mantle/store/abc-foo: Read-only file system (permission denied)".to_string(),
+            ),
+            None,
+        );
+        assert_eq!(diag.code, "MANTLE_STORE_READONLY");
+        assert_eq!(diag.title, "/mantle/store is read-only or not writable");
+        assert!(diag.detail.contains("/mantle/store is read-only"));
     }
 }

@@ -23,6 +23,9 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_store::store_prefix::CANONICAL_STORE_PREFIXES;
+use crunch_store::store_prefix::CanonicalStorePrefix;
+use crunch_store::store_prefix::NIX_STORE_ROOT;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -137,7 +140,10 @@ fn strip_leading_executable(raw_args: &[String]) -> &[String] {
 }
 
 fn is_nix_compat_target_arg(arg: &str) -> bool {
-    if arg.starts_with("nixpkgs#") || arg.starts_with("/nix/store/") || arg.ends_with(".drv") {
+    if arg.starts_with("nixpkgs#")
+        || CanonicalStorePrefix::from_path(arg) == Some(CanonicalStorePrefix::Nix)
+        || arg.ends_with(".drv")
+    {
         return true;
     }
     let before_fragment = arg.split('#').next().unwrap_or(arg);
@@ -426,10 +432,10 @@ pub fn search_packages(
         scan_index_for_search(path, &query_lower, store_dirs, &mut by_attr)?;
     }
 
-    // 2. Scan local store directories by store-path basename, skipping the giant `/nix/store`
-    //    `read_dir` when a populated local nix-index already produced hits.
+    // 2. Scan local store directories by store-path basename, skipping the giant Nix store `read_dir`
+    //    when a populated local nix-index already produced hits.
     for dir in store_dirs {
-        if had_index && !by_attr.is_empty() && dir == Path::new("/nix/store") {
+        if had_index && !by_attr.is_empty() && dir == Path::new(NIX_STORE_ROOT) {
             continue;
         }
         let Ok(entries) = fs::read_dir(dir) else {
@@ -1495,7 +1501,7 @@ fn normalize_closure_root(root_path: &Path) -> PathBuf {
 }
 
 fn detect_store_prefixes(root: &Path) -> Vec<Vec<u8>> {
-    let mut prefixes: Vec<Vec<u8>> = vec![b"/nix/store/".to_vec()];
+    let mut prefixes: Vec<Vec<u8>> = CANONICAL_STORE_PREFIXES.iter().map(|prefix| prefix.as_bytes().to_vec()).collect();
     if let Some(parent) = root.parent() {
         let mut custom = parent.to_string_lossy().into_owned();
         if !custom.ends_with('/') {
@@ -2233,5 +2239,18 @@ mod tests {
         assert!(report.total_closure_bytes > 0);
         let rendered = render_closure_tree(&report, false);
         assert!(rendered.contains("jq"));
+    }
+
+    #[test]
+    fn mantle_store_prefix_is_first_class_in_compat_and_prefix_detection() {
+        assert!(!should_auto_enable_nix_compat(&s(&[
+            "mantle",
+            "tree",
+            "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7",
+        ])));
+        let prefixes = detect_store_prefixes(Path::new("/opt/custom/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app-1.0"));
+        assert_eq!(prefixes[0], b"/mantle/store/");
+        assert_eq!(prefixes[1], b"/nix/store/");
+        assert_eq!(prefixes[2], b"/opt/custom/");
     }
 }

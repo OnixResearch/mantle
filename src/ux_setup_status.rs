@@ -1,16 +1,16 @@
 //! Mantle UX Pillars #3 (`mantle setup` + `mantle status`) and #8a (`omnibin` /
 //! `eval-daemon` / `nix-daemon` `systemd --user` units).
 //!
-//! - [`run_setup`]: idempotent setup & verification for zero-Nix compat shims, shell
-//!   integration (`fish`, `zsh`, `bash`, `nu`), local `nix-index` database,
-//!   `mantle-rustc-wrapper` / `rust-cache`, and `systemd --user` service units.
+//! - [`run_setup`]: idempotent setup & verification for zero-Nix compat shims, shell integration
+//!   (`fish`, `zsh`, `bash`, `nu`), local `nix-index` database, `mantle-rustc-wrapper` /
+//!   `rust-cache`, and `systemd --user` service units.
 //! - [`render_omnibin_systemd_unit`], [`render_eval_daemon_systemd_unit`], and
 //!   [`render_nix_daemon_systemd_unit`]: deterministic `systemd --user` unit generators.
-//! - [`collect_status_report`]: fast (<25 ms), strictly local, zero-network cockpit
-//!   telemetry covering store metrics, active FUSE mounts, local daemons, project
-//!   detection, zero-Nix mode, and canonical sandbox profile hash.
-//! - [`render_setup_report`] and [`render_status_dashboard`]: aligned ANSI / plain
-//!   terminal renderers.
+//! - [`collect_status_report`]: fast (<25 ms), strictly local, zero-network cockpit telemetry
+//!   covering store metrics, active FUSE mounts, local daemons, project detection, zero-Nix mode,
+//!   and canonical sandbox profile hash.
+//! - [`render_setup_report`] and [`render_status_dashboard`]: aligned ANSI / plain terminal
+//!   renderers.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -22,6 +22,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_store::store_prefix::CANONICAL_STORE_ROOTS;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -180,7 +181,8 @@ pub struct StatusReport {
 // Systemd User Unit Renderers (Pillar #8a)
 // ---------------------------------------------------------------------------
 
-/// Render `mantle-omnibin.service` running `mantle store omnibin-mount --mountpoint <dir> --threads 2`.
+/// Render `mantle-omnibin.service` running `mantle store omnibin-mount --mountpoint <dir> --threads
+/// 2`.
 pub fn render_omnibin_systemd_unit(mantle_bin: &Path, mountpoint: &Path, index_path: Option<&Path>) -> String {
     let bin = systemd_quote_arg(&mantle_bin.to_string_lossy());
     let dir = systemd_quote_arg(&mountpoint.to_string_lossy());
@@ -248,10 +250,8 @@ pub fn render_nix_daemon_systemd_unit(mantle_bin: &Path) -> String {
 }
 
 fn systemd_quote_arg(raw: &str) -> String {
-    let needs_quotes = raw.is_empty()
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\\'));
+    let needs_quotes =
+        raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\\'));
     if !needs_quotes {
         return raw.to_string();
     }
@@ -301,23 +301,14 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, RunError> {
     )?);
 
     // 4. mantle-rustc-wrapper + rust-cache
-    items.push(check_or_apply_rust_cache(
-        &home,
-        &local_bin,
-        &mantle_bin,
-        opts.enable_rust_cache,
-        opts.apply,
-    )?);
+    items.push(check_or_apply_rust_cache(&home, &local_bin, &mantle_bin, opts.enable_rust_cache, opts.apply)?);
 
     // 5. Systemd user units under <home>/.config/systemd/user/
     let systemd_dir = home.join(".config").join("systemd").join("user");
     let omnibin_mountpoint = home.join(".local").join("share").join("mantle").join("omnibin");
 
-    let omnibin_unit_content = render_omnibin_systemd_unit(
-        &mantle_bin,
-        &omnibin_mountpoint,
-        Some(index_path.as_path()),
-    );
+    let omnibin_unit_content =
+        render_omnibin_systemd_unit(&mantle_bin, &omnibin_mountpoint, Some(index_path.as_path()));
     items.push(check_or_apply_systemd_unit(
         "systemd-omnibin",
         &systemd_dir.join(OMNIBIN_SYSTEMD_UNIT),
@@ -347,12 +338,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, RunError> {
         "--enable-nix-daemon",
     )?);
 
-    let all_ok = items.iter().all(|item| {
-        matches!(
-            item.status,
-            SetupCheckStatus::Ok | SetupCheckStatus::Fixed | SetupCheckStatus::Skipped
-        )
-    });
+    let all_ok = items
+        .iter()
+        .all(|item| matches!(item.status, SetupCheckStatus::Ok | SetupCheckStatus::Fixed | SetupCheckStatus::Skipped));
 
     Ok(SetupReport {
         mode: if opts.apply {
@@ -366,11 +354,7 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, RunError> {
     })
 }
 
-fn check_or_apply_compat_shims(
-    local_bin: &Path,
-    mantle_bin: &Path,
-    apply: bool,
-) -> Result<SetupCheckItem, RunError> {
+fn check_or_apply_compat_shims(local_bin: &Path, mantle_bin: &Path, apply: bool) -> Result<SetupCheckItem, RunError> {
     let mut installed_shims = Vec::new();
     let mut missing_shims = Vec::new();
     let mut non_shim_conflicts = Vec::new();
@@ -393,11 +377,7 @@ fn check_or_apply_compat_shims(
         return Ok(SetupCheckItem {
             name: "compat-shims".to_string(),
             status: SetupCheckStatus::Ok,
-            detail: format!(
-                "all {} compat shims installed in {}",
-                COMPAT_SHIM_NAMES.len(),
-                local_bin.display()
-            ),
+            detail: format!("all {} compat shims installed in {}", COMPAT_SHIM_NAMES.len(), local_bin.display()),
             fix_hint: None,
         });
     }
@@ -418,8 +398,7 @@ fn check_or_apply_compat_shims(
                     }
                 ),
                 fix_hint: Some(
-                    "run `mantle setup --apply` to install missing shims without overwriting real binaries"
-                        .to_string(),
+                    "run `mantle setup --apply` to install missing shims without overwriting real binaries".to_string(),
                 ),
             });
         }
@@ -443,11 +422,7 @@ fn check_or_apply_compat_shims(
         return Ok(SetupCheckItem {
             name: "compat-shims".to_string(),
             status: SetupCheckStatus::Fixed,
-            detail: format!(
-                "installed {} compat shims in {}",
-                COMPAT_SHIM_NAMES.len(),
-                local_bin.display()
-            ),
+            detail: format!("installed {} compat shims in {}", COMPAT_SHIM_NAMES.len(), local_bin.display()),
             fix_hint: None,
         });
     }
@@ -465,11 +440,7 @@ fn check_or_apply_compat_shims(
     }
 
     let detail = if newly_installed.is_empty() {
-        format!(
-            "preserved existing non-shim binaries in {}: {}",
-            local_bin.display(),
-            non_shim_conflicts.join(", ")
-        )
+        format!("preserved existing non-shim binaries in {}: {}", local_bin.display(), non_shim_conflicts.join(", "))
     } else {
         format!(
             "installed {} shim(s) ({}); preserved non-shim binaries: {}",
@@ -502,11 +473,7 @@ fn check_or_apply_shell_integration(
     }
 
     if out_of_date.is_empty() {
-        let paths_joined = files
-            .iter()
-            .map(|(p, _)| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let paths_joined = files.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>().join(", ");
         return Ok(SetupCheckItem {
             name: "shell-integration".to_string(),
             status: SetupCheckStatus::Ok,
@@ -516,11 +483,7 @@ fn check_or_apply_shell_integration(
     }
 
     if !apply {
-        let missing_joined = out_of_date
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let missing_joined = out_of_date.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
         return Ok(SetupCheckItem {
             name: "shell-integration".to_string(),
             status: SetupCheckStatus::Missing,
@@ -543,11 +506,7 @@ fn check_or_apply_shell_integration(
         _ => None,
     };
 
-    let paths_joined = files
-        .iter()
-        .map(|(p, _)| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let paths_joined = files.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>().join(", ");
     Ok(SetupCheckItem {
         name: "shell-integration".to_string(),
         status: SetupCheckStatus::Fixed,
@@ -706,9 +665,11 @@ fn check_or_apply_nix_index(
             store_dirs.push(synthetic_nix_store);
         }
     } else {
-        let host_store = PathBuf::from("/nix/store");
-        if host_store.is_dir() {
-            store_dirs.push(host_store);
+        for root in CANONICAL_STORE_ROOTS {
+            let host_store = PathBuf::from(root);
+            if host_store.is_dir() {
+                store_dirs.push(host_store);
+            }
         }
     }
     if user_store.is_dir() {
@@ -719,10 +680,7 @@ fn check_or_apply_nix_index(
         return Ok(SetupCheckItem {
             name: "nix-index".to_string(),
             status: SetupCheckStatus::Skipped,
-            detail: format!(
-                "no local store directory available to scan; skipped {}",
-                index_path.display()
-            ),
+            detail: format!("no local store directory available to scan; skipped {}", index_path.display()),
             fix_hint: Some("run `mantle nix-index update` to fetch the upstream binary index".to_string()),
         });
     }
@@ -785,9 +743,8 @@ fn check_or_apply_rust_cache(
         });
     }
 
-    fs::create_dir_all(&cache_dir).map_err(|err| {
-        RunError::Internal(format!("creating rust-cache directory '{}': {err}", cache_dir.display()))
-    })?;
+    fs::create_dir_all(&cache_dir)
+        .map_err(|err| RunError::Internal(format!("creating rust-cache directory '{}': {err}", cache_dir.display())))?;
 
     if wrapper_present {
         return Ok(SetupCheckItem {
@@ -807,9 +764,8 @@ fn check_or_apply_rust_cache(
         for candidate_name in ["mantle-rustc-wrapper", "crunch-rustc-wrapper"] {
             let candidate = bin_parent.join(candidate_name);
             if candidate.is_file() {
-                fs::create_dir_all(local_bin).map_err(|err| {
-                    RunError::Internal(format!("creating '{}': {err}", local_bin.display()))
-                })?;
+                fs::create_dir_all(local_bin)
+                    .map_err(|err| RunError::Internal(format!("creating '{}': {err}", local_bin.display())))?;
                 #[cfg(unix)]
                 {
                     std::os::unix::fs::symlink(&candidate, &wrapper_path).map_err(|err| {
@@ -905,17 +861,12 @@ fn check_or_apply_systemd_unit(
     }
 
     write_atomic_file(unit_path, expected_content.as_bytes())?;
-    let unit_file = unit_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mantle.service");
+    let unit_file = unit_path.file_name().and_then(|n| n.to_str()).unwrap_or("mantle.service");
     Ok(SetupCheckItem {
         name: check_name.to_string(),
         status: SetupCheckStatus::Fixed,
         detail: format!("installed systemd user unit at {}", unit_path.display()),
-        fix_hint: Some(format!(
-            "run `systemctl --user daemon-reload && systemctl --user enable --now {unit_file}`"
-        )),
+        fix_hint: Some(format!("run `systemctl --user daemon-reload && systemctl --user enable --now {unit_file}`")),
     })
 }
 
@@ -931,20 +882,12 @@ pub fn collect_status_report(cwd: &Path, state_dir: &Path, store_dir: &str) -> S
 
     let system = current_nix_system();
     let nix_index_path = default_nix_index_path(&system);
-    let nix_index_entries = nix_index_path
-        .as_deref()
-        .filter(|p| p.is_file())
-        .map_or(0, count_nix_index_entries);
+    let nix_index_entries = nix_index_path.as_deref().filter(|p| p.is_file()).map_or(0, count_nix_index_entries);
 
     let active_mounts = read_active_mounts();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let active_daemons = collect_daemon_statuses(
-        home.as_deref(),
-        runtime_dir.as_deref(),
-        state_dir,
-        &active_mounts,
-    );
+    let active_daemons = collect_daemon_statuses(home.as_deref(), runtime_dir.as_deref(), state_dir, &active_mounts);
 
     let project = detect_project_status(cwd);
     let zero_nix_mode = detect_zero_nix_mode(home.as_deref());
@@ -979,9 +922,7 @@ pub fn parse_proc_mounts(content: &str) -> Vec<ActiveMountStatus> {
     let mut mounts = Vec::new();
     for line in content.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(source), Some(mountpoint), Some(fs_type)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(source), Some(mountpoint), Some(fs_type)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
 
@@ -1024,10 +965,7 @@ fn read_active_mounts() -> Vec<ActiveMountStatus> {
 }
 
 fn unescape_proc_mount_field(raw: &str) -> String {
-    raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
+    raw.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 }
 
 fn collect_daemon_statuses(
@@ -1037,11 +975,7 @@ fn collect_daemon_statuses(
     active_mounts: &[ActiveMountStatus],
 ) -> Vec<DaemonStatus> {
     let systemd_dir = home.map(|h| h.join(".config").join("systemd").join("user"));
-    let has_unit = |name: &str| {
-        systemd_dir
-            .as_ref()
-            .is_some_and(|dir| dir.join(name).is_file())
-    };
+    let has_unit = |name: &str| systemd_dir.as_ref().is_some_and(|dir| dir.join(name).is_file());
 
     // 1. eval-daemon
     let eval_unit = has_unit(EVAL_DAEMON_SYSTEMD_UNIT);
@@ -1203,11 +1137,7 @@ pub fn render_setup_report(report: &SetupReport, color: bool) -> String {
     let mut out = String::new();
     let (bold, reset, dim, green, cyan, yellow, red) = ansi_palette(color);
 
-    let _ = writeln!(
-        out,
-        "{bold}mantle setup{reset} {dim}(mode: {}, shell: {}){reset}",
-        report.mode, report.shell
-    );
+    let _ = writeln!(out, "{bold}mantle setup{reset} {dim}(mode: {}, shell: {}){reset}", report.mode, report.shell);
     let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(64));
 
     for item in &report.items {
@@ -1218,13 +1148,7 @@ pub fn render_setup_report(report: &SetupReport, color: bool) -> String {
             SetupCheckStatus::Missing => red,
             SetupCheckStatus::Skipped => dim,
         };
-        let _ = writeln!(
-            out,
-            "  {badge_color}[{:<7}]{reset} {:<20} {}",
-            item.status.label(),
-            item.name,
-            item.detail
-        );
+        let _ = writeln!(out, "  {badge_color}[{:<7}]{reset} {:<20} {}", item.status.label(), item.name, item.detail);
         if let Some(hint) = &item.fix_hint {
             let _ = writeln!(out, "            {dim}hint: {hint}{reset}");
         }
@@ -1253,20 +1177,12 @@ pub fn render_status_dashboard(report: &StatusReport, color: bool) -> String {
         format!("{yellow}hybrid (host nix){reset}")
     };
 
-    let _ = writeln!(
-        out,
-        "{bold}mantle status{reset} {dim}v{}{reset}  [{mode_badge}]",
-        report.mantle_version
-    );
+    let _ = writeln!(out, "{bold}mantle status{reset} {dim}v{}{reset}  [{mode_badge}]", report.mantle_version);
     let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(72));
 
     // Store & Index section
     let _ = writeln!(out, "{cyan}Store & Index{reset}");
-    let _ = writeln!(
-        out,
-        "  {:<18} {} ({} entries)",
-        "Host store:", report.store_dir, report.nix_store_entries
-    );
+    let _ = writeln!(out, "  {:<18} {} ({} entries)", "Host store:", report.store_dir, report.nix_store_entries);
     let _ = writeln!(
         out,
         "  {:<18} {} ({} entries, {})",
@@ -1329,11 +1245,7 @@ pub fn render_status_dashboard(report: &StatusReport, color: bool) -> String {
     let _ = writeln!(out, "{cyan}Iroh Fleet Mesh{reset}");
     match &report.iroh_fleet {
         Some(fleet) => {
-            let host_note = fleet
-                .host
-                .as_deref()
-                .map(|host| format!(" (host: {host})"))
-                .unwrap_or_default();
+            let host_note = fleet.host.as_deref().map(|host| format!(" (host: {host})")).unwrap_or_default();
             let _ = writeln!(
                 out,
                 "  {green}●{reset} {:<16} {} peers{host_note} {dim}({}){reset}",
@@ -1386,25 +1298,9 @@ pub fn format_human_bytes(bytes: u64) -> String {
 
 fn ansi_palette(
     color: bool,
-) -> (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-) {
+) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
     if color {
-        (
-            "\x1b[1m",
-            "\x1b[0m",
-            "\x1b[2m",
-            "\x1b[32m",
-            "\x1b[36m",
-            "\x1b[33m",
-            "\x1b[31m",
-        )
+        ("\x1b[1m", "\x1b[0m", "\x1b[2m", "\x1b[32m", "\x1b[36m", "\x1b[33m", "\x1b[31m")
     } else {
         ("", "", "", "", "", "", "")
     }
@@ -1463,15 +1359,10 @@ fn normalize_shell_name(raw: &str) -> Result<String, RunError> {
 }
 
 fn resolve_nix_index_path(home: &Path, isolated_home: bool, system: &str) -> PathBuf {
-    if !isolated_home
-        && let Some(path) = default_nix_index_path(system)
-    {
+    if !isolated_home && let Some(path) = default_nix_index_path(system) {
         return path;
     }
-    home.join(".cache")
-        .join("mantle")
-        .join("nix-index")
-        .join(format!("{system}.json"))
+    home.join(".cache").join("mantle").join("nix-index").join(format!("{system}.json"))
 }
 
 fn current_nix_system() -> String {
@@ -1592,9 +1483,8 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), RunError> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| RunError::Internal(format!("invalid target path '{}'", target.display())))?;
-    fs::create_dir_all(parent).map_err(|err| {
-        RunError::Internal(format!("creating directory '{}': {err}", parent.display()))
-    })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", parent.display())))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".mantle-setup.tmp.")
         .tempfile_in(parent)
@@ -1603,13 +1493,8 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), RunError> {
         .write_all(bytes)
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|err| RunError::Internal(format!("writing '{}': {err}", target.display())))?;
-    temp.persist(target).map_err(|err| {
-        RunError::Internal(format!(
-            "atomically installing '{}': {}",
-            target.display(),
-            err.error
-        ))
-    })?;
+    temp.persist(target)
+        .map_err(|err| RunError::Internal(format!("atomically installing '{}': {}", target.display(), err.error)))?;
     Ok(())
 }
 
@@ -1618,9 +1503,8 @@ fn write_atomic_executable(target: &Path, bytes: &[u8]) -> Result<(), RunError> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| RunError::Internal(format!("invalid target path '{}'", target.display())))?;
-    fs::create_dir_all(parent).map_err(|err| {
-        RunError::Internal(format!("creating directory '{}': {err}", parent.display()))
-    })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", parent.display())))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".mantle-setup-exec.tmp.")
         .tempfile_in(parent)
@@ -1632,17 +1516,11 @@ fn write_atomic_executable(target: &Path, bytes: &[u8]) -> Result<(), RunError> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).map_err(|err| {
-            RunError::Internal(format!("setting +x permissions on '{}': {err}", target.display()))
-        })?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))
+            .map_err(|err| RunError::Internal(format!("setting +x permissions on '{}': {err}", target.display())))?;
     }
-    temp.persist(target).map_err(|err| {
-        RunError::Internal(format!(
-            "atomically installing '{}': {}",
-            target.display(),
-            err.error
-        ))
-    })?;
+    temp.persist(target)
+        .map_err(|err| RunError::Internal(format!("atomically installing '{}': {}", target.display(), err.error)))?;
     Ok(())
 }
 
@@ -1674,10 +1552,7 @@ mod tests {
         let home = tmp.path();
 
         // Seed a minimal synthetic store entry so local nix-index builds cleanly in isolation.
-        let bin_dir = home
-            .join("nix-store")
-            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.1")
-            .join("bin");
+        let bin_dir = home.join("nix-store").join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.1").join("bin");
         fs::create_dir_all(&bin_dir).expect("create fake store bin");
         let rg_bin = bin_dir.join("rg");
         fs::write(&rg_bin, b"#!/bin/sh\necho rg\n").expect("write rg");
@@ -1692,12 +1567,7 @@ mod tests {
         assert_eq!(check_report.mode, "check");
         assert_eq!(check_report.shell, "fish");
         assert!(!check_report.all_ok);
-        assert!(
-            check_report
-                .items
-                .iter()
-                .any(|i| i.name == "compat-shims" && i.status == SetupCheckStatus::Missing)
-        );
+        assert!(check_report.items.iter().any(|i| i.name == "compat-shims" && i.status == SetupCheckStatus::Missing));
         assert!(
             check_report
                 .items
@@ -1728,11 +1598,7 @@ mod tests {
         assert!(home.join(".config/systemd/user/mantle-eval-daemon.service").is_file());
         assert!(home.join(".config/systemd/user/mantle-nix-daemon.service").is_file());
 
-        let index_item = apply_report
-            .items
-            .iter()
-            .find(|i| i.name == "nix-index")
-            .expect("nix-index item");
+        let index_item = apply_report.items.iter().find(|i| i.name == "nix-index").expect("nix-index item");
         assert_eq!(index_item.status, SetupCheckStatus::Fixed);
         assert!(index_item.detail.contains("1 entries"));
 
@@ -1758,11 +1624,7 @@ mod tests {
         fs::write(&real_nix, b"#!/bin/sh\necho real-upstream-nix\n").expect("write real nix");
 
         let report = run_setup(&base_opts(home, true)).expect("apply with real nix");
-        let shim_item = report
-            .items
-            .iter()
-            .find(|i| i.name == "compat-shims")
-            .expect("compat-shims item");
+        let shim_item = report.items.iter().find(|i| i.name == "compat-shims").expect("compat-shims item");
         assert_eq!(shim_item.status, SetupCheckStatus::Warn);
         assert!(shim_item.detail.contains("nix"));
 
@@ -1795,11 +1657,7 @@ mod tests {
             assert!(content.contains(MANTLE_MANAGED_MARKER));
             assert!(content.contains(".local"));
 
-            let shell_item = report
-                .items
-                .iter()
-                .find(|i| i.name == "shell-integration")
-                .expect("shell item");
+            let shell_item = report.items.iter().find(|i| i.name == "shell-integration").expect("shell item");
             assert_eq!(shell_item.status, SetupCheckStatus::Fixed);
         }
     }
@@ -1826,7 +1684,9 @@ mod tests {
 
         let omnibin = render_omnibin_systemd_unit(mantle_bin, mountpoint, Some(index_path));
         assert!(omnibin.contains("ExecStart=/opt/mantle/bin/mantle store omnibin-mount --mountpoint /home/alice/.local/share/mantle/omnibin --threads 2 --index /home/alice/.cache/mantle/nix-index/x86_64-linux.json"));
-        assert!(omnibin.contains("ExecStopPost=-/run/wrappers/bin/fusermount3 -uz /home/alice/.local/share/mantle/omnibin"));
+        assert!(
+            omnibin.contains("ExecStopPost=-/run/wrappers/bin/fusermount3 -uz /home/alice/.local/share/mantle/omnibin")
+        );
         assert!(omnibin.contains("Restart=on-failure"));
         assert!(omnibin.contains("WantedBy=default.target"));
 
@@ -1835,7 +1695,10 @@ mod tests {
         assert!(eval_daemon.contains("Restart=on-failure"));
 
         let nix_daemon = render_nix_daemon_systemd_unit(mantle_bin);
-        assert!(nix_daemon.contains("ExecStart=/opt/mantle/bin/mantle store serve-nix-daemon --socket %t/mantle-nix-daemon.sock"));
+        assert!(
+            nix_daemon
+                .contains("ExecStart=/opt/mantle/bin/mantle store serve-nix-daemon --socket %t/mantle-nix-daemon.sock")
+        );
         assert!(nix_daemon.contains("Restart=on-failure"));
     }
 

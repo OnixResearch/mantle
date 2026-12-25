@@ -34,9 +34,10 @@ pub struct RemoteWorkerResumeSummary {
 }
 
 pub(super) fn legacy_missing_attempt_id() -> RemoteAttemptId {
-    // The external validated newtype has no infallible constructor for this checked constant.
-    #[allow(tigerstyle::no_unwrap)]
-    RemoteAttemptId::new(LEGACY_MISSING_ATTEMPT_ID).expect("legacy attempt sentinel is a bounded identity")
+    match RemoteAttemptId::new(LEGACY_MISSING_ATTEMPT_ID) {
+        Ok(id) => id,
+        Err(err) => unreachable!("legacy attempt sentinel is a bounded identity: {err:?}"),
+    }
 }
 
 pub(super) fn legacy_missing_fence_generation() -> RemoteFenceGeneration {
@@ -219,6 +220,7 @@ pub struct ExternalBatchCompositionEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(test), derive(Default))]
 pub struct RemoteCoordinatorState {
     #[serde(default, skip_serializing)]
     pub(crate) persistence_revision: coordinator_merge::CoordinatorRevision,
@@ -249,8 +251,9 @@ pub struct RemoteCoordinatorState {
     pub(super) allow_volatile_test_state: bool,
 }
 
-// The test-only volatile flag intentionally differs from the derived non-test default.
-#[allow(clippy::derivable_impls)]
+// In tests, allow_volatile_test_state defaults to true (non-derivable); non-test builds derive
+// Default.
+#[cfg(test)]
 impl Default for RemoteCoordinatorState {
     fn default() -> Self {
         Self {
@@ -267,7 +270,7 @@ impl Default for RemoteCoordinatorState {
             legacy_log_migration: None,
             state_dir: None,
             worker_demands: crunch_remote_core::demand::DemandBook::default(),
-            allow_volatile_test_state: cfg!(test),
+            allow_volatile_test_state: true,
         }
     }
 }

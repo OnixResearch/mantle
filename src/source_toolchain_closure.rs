@@ -4,14 +4,13 @@
 //! reading manifests and checking file contents; this core validates the
 //! receipt-bound shape and computes the deterministic policy digest.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_store::store_prefix::NIX_STORE_ROOT;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -65,7 +64,7 @@ const DISALLOWED_RUST_PROVIDER_MARKERS: [&str; 8] = [
     "prebuilt",
     "rustup",
     "nix",
-    "/nix/store",
+    NIX_STORE_ROOT,
     "wrapper",
 ];
 const RUSTC_PROVIDER_PATH: &str = "bin/rustc";
@@ -173,7 +172,7 @@ pub(crate) enum ToolchainRole {
     Rustc,
     Linker,
     #[serde(rename = "c-compiler")]
-    Ccompiler,
+    CCompiler,
     CxxCompiler,
     PkgConfig,
     Sysroot,
@@ -183,15 +182,11 @@ pub(crate) enum ToolchainRole {
 }
 
 impl ToolchainRole {
-    // Compatibility name retained because sibling root-package modules still pattern-match this role.
-    #[allow(non_upper_case_globals)]
-    pub(crate) const CCompiler: Self = Self::Ccompiler;
-
     fn diagnostic_name(self) -> &'static str {
         match self {
             Self::Rustc => "Rustc",
             Self::Linker => "Linker",
-            Self::Ccompiler => "CCompiler",
+            Self::CCompiler => "CCompiler",
             Self::CxxCompiler => "CxxCompiler",
             Self::PkgConfig => "PkgConfig",
             Self::Sysroot => "Sysroot",
@@ -468,7 +463,7 @@ pub(crate) enum ToolchainClosureErrorKind {
     MissingSource,
     MissingBuildReceipt,
     MissingSeedException,
-    AmbiguousCcompilerRoute,
+    AmbiguousCCompilerRoute,
     PlaceholderSeedException,
     HostToolLeakage,
     InvalidRustProvider,
@@ -477,12 +472,6 @@ pub(crate) enum ToolchainClosureErrorKind {
     DuplicateRustProviderItem,
     DigestMismatch,
     Serialization,
-}
-
-impl ToolchainClosureErrorKind {
-    // Compatibility name retained for existing error classification checks in sibling modules.
-    #[allow(non_upper_case_globals)]
-    pub(crate) const AmbiguousCCompilerRoute: Self = Self::AmbiguousCcompilerRoute;
 }
 
 pub(crate) fn absent_source_built_toolchain_closure() -> SourceBuiltToolchainClosureStatus {
@@ -636,6 +625,7 @@ pub(crate) fn materialize_source_built_native_closure(
     Ok(NativeClosureMaterialization { manifest, validation })
 }
 
+#[cfg(test)]
 pub(crate) fn required_native_closure_member_names() -> &'static [&'static str] {
     REQUIRED_NATIVE_CLOSURE_MEMBERS
 }
@@ -701,6 +691,7 @@ impl NativeClosureMaterializationError {
         "invalid native closure materialization".to_string()
     }
 
+    #[cfg(test)]
     pub(crate) fn missing_members(&self) -> &[String] {
         &self.missing_members
     }
@@ -713,6 +704,7 @@ impl fmt::Display for NativeClosureMaterializationError {
 }
 
 impl ToolchainClosureError {
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> ToolchainClosureErrorKind {
         self.kind
     }

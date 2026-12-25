@@ -5,6 +5,8 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_store::store_prefix::CanonicalStorePrefix;
+use crunch_store::store_prefix::NIX_STORE_ROOT;
 use mantle_application_contract::store_administration::StoreExecutionPort;
 use mantle_application_contract::store_administration::StoreFactFailure;
 use mantle_application_contract::store_administration::StoreFacts;
@@ -1549,17 +1551,23 @@ async fn cmd_store_serve_nix_daemon_action(
     Ok(())
 }
 
+fn resolve_lazy_effective_store_dir(configured_store_dir: &str, store_paths: &[String]) -> String {
+    if CanonicalStorePrefix::from_configured_root(configured_store_dir) == Some(CanonicalStorePrefix::Mantle)
+        && store_paths
+            .iter()
+            .all(|p| CanonicalStorePrefix::from_path(p) == Some(CanonicalStorePrefix::Nix) || !p.starts_with('/'))
+    {
+        NIX_STORE_ROOT.to_string()
+    } else {
+        configured_store_dir.to_string()
+    }
+}
+
 async fn cmd_store_lazy_hydrate_action(
     context: StoreCommandContext<'_>,
     action: StoreLazyHydrateAction,
 ) -> Result<(), RunError> {
-    let effective_store_dir = if context.store_dir == "/mantle/store"
-        && action.store_paths.iter().all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
-    {
-        "/nix/store".to_string()
-    } else {
-        context.store_dir.to_string()
-    };
+    let effective_store_dir = resolve_lazy_effective_store_dir(context.store_dir, &action.store_paths);
     let substituters = if action.substituters.is_empty() {
         vec!["https://cache.nixos.org".to_string()]
     } else {
@@ -1634,13 +1642,7 @@ async fn cmd_store_lazy_mount_action(
     context: StoreCommandContext<'_>,
     action: StoreLazyMountAction,
 ) -> Result<(), RunError> {
-    let effective_store_dir = if context.store_dir == "/mantle/store"
-        && action.store_paths.iter().all(|p| p.starts_with("/nix/store/") || !p.starts_with('/'))
-    {
-        "/nix/store".to_string()
-    } else {
-        context.store_dir.to_string()
-    };
+    let effective_store_dir = resolve_lazy_effective_store_dir(context.store_dir, &action.store_paths);
     let substituters = if action.substituters.is_empty() {
         vec!["https://cache.nixos.org".to_string()]
     } else {
@@ -5333,19 +5335,20 @@ fn hash_file_blake3_streaming(path: &Path) -> Result<String, RunError> {
 }
 
 #[cfg(unix)]
-fn owner_writable_permissions(original: &std::fs::Permissions) -> std::fs::Permissions {
+fn make_staged_file_writable(staged_elf: &Path, original: &std::fs::Permissions) -> Result<(), RunError> {
     use std::os::unix::fs::PermissionsExt as _;
     let mut perms = original.clone();
     perms.set_mode(original.mode() | 0o200);
-    perms
+    std::fs::set_permissions(staged_elf, perms)
+        .map_err(|error| RunError::Internal(format!("making staged '{}' writable: {error}", staged_elf.display())))
 }
 
 #[cfg(not(unix))]
-fn owner_writable_permissions(original: &std::fs::Permissions) -> std::fs::Permissions {
-    let mut perms = original.clone();
-    #[allow(clippy::permissions_set_readonly_false)]
-    perms.set_readonly(false);
-    perms
+fn make_staged_file_writable(staged_elf: &Path, _original: &std::fs::Permissions) -> Result<(), RunError> {
+    Err(RunError::Build(format!(
+        "updating owner-writable permissions for --stamp-provenance is unsupported on this platform: '{}'",
+        staged_elf.display()
+    )))
 }
 
 fn stamp_single_staged_elf64(
@@ -5358,9 +5361,7 @@ fn stamp_single_staged_elf64(
     let original_perms = std::fs::metadata(staged_elf)
         .map_err(|error| RunError::Internal(format!("stat '{}': {error}", staged_elf.display())))?
         .permissions();
-    let writable_perms = owner_writable_permissions(&original_perms);
-    std::fs::set_permissions(staged_elf, writable_perms)
-        .map_err(|error| RunError::Internal(format!("making staged '{}' writable: {error}", staged_elf.display())))?;
+    make_staged_file_writable(staged_elf, &original_perms)?;
 
     let source_blake3 = hash_file_blake3_streaming(staged_elf)?;
     let elf_load_segments_blake3 = crate::binary_provenance_verify::compute_elf_load_segments_blake3(staged_elf)?;
@@ -5731,7 +5732,8 @@ fn resolve_guest_image_store_root<'a>(explicit: Option<&'a Path>, output_dir: &'
     if explicit.is_some() {
         return explicit;
     }
-    if output_dir != Path::new("/nix/store") && output_dir != Path::new("/mantle/store") {
+    let is_canonical_root = output_dir.to_str().and_then(CanonicalStorePrefix::from_configured_root).is_some();
+    if !is_canonical_root {
         return Some(output_dir);
     }
     None
@@ -6979,5 +6981,22 @@ mod tests {
             },
         };
         assert!(plan_store_command(&legacy_serve_action).is_err());
+    }
+
+    #[test]
+    fn store_cmd_prefix_helpers_treat_mantle_store_first_class() {
+        let mantle_paths = vec!["/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-pkg".to_string()];
+        let nix_paths = vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pkg".to_string()];
+
+        assert_eq!(resolve_lazy_effective_store_dir("/mantle/store", &mantle_paths), "/mantle/store");
+        assert_eq!(resolve_lazy_effective_store_dir("/mantle/store", &nix_paths), "/nix/store");
+        assert_eq!(resolve_lazy_effective_store_dir("/opt/mantle", &nix_paths), "/opt/mantle");
+
+        assert_eq!(resolve_guest_image_store_root(None, Path::new("/mantle/store")), None);
+        assert_eq!(resolve_guest_image_store_root(None, Path::new("/nix/store")), None);
+        assert_eq!(
+            resolve_guest_image_store_root(None, Path::new("/opt/custom-store")),
+            Some(Path::new("/opt/custom-store"))
+        );
     }
 }

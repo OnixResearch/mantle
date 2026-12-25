@@ -7,6 +7,8 @@ use crunch_composition_core::user_profile::Manifest;
 use crunch_composition_core::user_profile::Package;
 use crunch_composition_core::user_profile::{self as core};
 use crunch_store::OutputLookup;
+use crunch_store::store_prefix::NIX_STORE_ROOT;
+use crunch_store::store_prefix::store_root_for_path;
 use nix_compat::derivation::Derivation;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::narinfo::fingerprint_with_store_dir;
@@ -229,6 +231,12 @@ pub(super) fn parse_path(path: &str, prefix: StorePrefix<'_>) -> Result<StorePat
 #[derive(Clone, Copy)]
 pub(super) struct StorePrefix<'a>(pub &'a str);
 
+fn parse_canonical_projection_path(path: &impl std::fmt::Display) -> Result<StorePath<String>, String> {
+    let text = path.to_string();
+    let prefix = store_root_for_path(&text).unwrap_or(NIX_STORE_ROOT);
+    parse_path(&text, StorePrefix(prefix))
+}
+
 /// The existing Snix parser requires concrete paths. Native CA derivations use
 /// the same canonical traditional ATerm with absent paths; reuse the mature Nix
 /// parser for that representational case, then validate the native projection.
@@ -250,9 +258,7 @@ fn parse_native_projection(bytes: &[u8], name: &str) -> Result<Derivation, Strin
     let mut has_deferred = false;
     for (output_name, output) in parsed.outputs() {
         let path = match output {
-            nix_derivation::Output::InputAddressed { path } => {
-                Some(parse_path(&path.to_string(), StorePrefix("/nix/store"))?)
-            }
+            nix_derivation::Output::InputAddressed { path } => Some(parse_canonical_projection_path(path)?),
             nix_derivation::Output::Deferred => {
                 has_deferred = true;
                 None
@@ -270,12 +276,10 @@ fn parse_native_projection(bytes: &[u8], name: &str) -> Result<Derivation, Strin
         if !input.dynamic_outputs().is_empty() {
             return Err("profile package requires the already resolved native producer".into());
         }
-        derivation
-            .input_derivations
-            .insert(parse_path(&path.to_string(), StorePrefix("/nix/store"))?, input.outputs().clone());
+        derivation.input_derivations.insert(parse_canonical_projection_path(path)?, input.outputs().clone());
     }
     for path in parsed.input_sources() {
-        derivation.input_sources.insert(parse_path(&path.to_string(), StorePrefix("/nix/store"))?);
+        derivation.input_sources.insert(parse_canonical_projection_path(path)?);
     }
     derivation.validate(false).map_err(|error| error.to_string())?;
     if derivation.to_aterm_bytes() != bytes {

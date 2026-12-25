@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crunch_store::store_prefix::CANONICAL_STORE_ROOTS;
 use mantle_application_contract::bootstrap_effects::BootstrapEffect;
 
 use crate::bootstrap_source_root::DIGEST_ALGORITHM_BLAKE3;
@@ -657,14 +658,16 @@ fn host_compiler_candidates(observer: &mut impl HostCompilerProbeObserver) -> Ve
             }
         }
     }
-    if candidates.is_empty()
-        && let Ok(entries) = fs::read_dir("/nix/store")
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.contains("gcc-wrapper") && !name_text.contains("-man") {
-                append_compiler_candidate(&mut candidates, entry.path().join("bin/gcc"));
+    if candidates.is_empty() {
+        for store_root in CANONICAL_STORE_ROOTS {
+            if let Ok(entries) = fs::read_dir(store_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_text = name.to_string_lossy();
+                    if name_text.contains("gcc-wrapper") && !name_text.contains("-man") {
+                        append_compiler_candidate(&mut candidates, entry.path().join("bin/gcc"));
+                    }
+                }
             }
         }
     }
