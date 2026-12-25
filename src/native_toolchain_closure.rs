@@ -369,7 +369,7 @@ fn native_root_identity(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn validate_native_root_capability(
     metadata: &ProviderMetadataSummary,
     role: NativeRootRole,

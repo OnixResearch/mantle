@@ -7,16 +7,6 @@
 use crate::errors::RunError;
 use crate::source_built_stagex_programs::error;
 
-/// Produce the child-free interpreter source. Keep the original ld parser's
-/// shared primitives rather than maintaining another shell language convention.
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-#[allow(dead_code)]
-pub(crate) fn source() -> Result<String, RunError> {
-    let mut source = library_source()?;
-    source.push_str("\nint main(int argc,char **argv){int status=mantle_controller_dispatch(argc,argv,mantle_shell_run);return status<0?mantle_shell_run(argc,argv):status;}\n");
-    Ok(source)
-}
-
 /// One translation unit's shared parser, evaluator, immutable request reader and
 /// result writer. Appended source drivers reuse `Request`, `read_request`,
 /// `write_result` and `mantle_shell_run`; they do not duplicate the wire format.

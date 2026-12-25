@@ -15,18 +15,23 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::elf_abi_cutoff::extract_elf64_abi_surface;
 use crate::errors::RunError;
-use crate::rust_pipelining::{compute_c_header_digest, parse_makefile_depfile};
+use crate::rust_pipelining::compute_c_header_digest;
+use crate::rust_pipelining::parse_makefile_depfile;
 
 /// Domain tag for per-target C/C++ ABI early-cutoff input keys.
 pub const CPP_ABI_INPUT_KEY_DOMAIN: &str = "mantle.cpp-abi-input-key.v1";
@@ -142,27 +147,18 @@ fn cas_entry_dir(out_dir: &Path, kind: &str, key: &str) -> PathBuf {
 }
 
 fn cas_base_index_path(out_dir: &Path, kind: &str, base_key: &str) -> PathBuf {
-    out_dir
-        .join(".cas")
-        .join("index")
-        .join(kind)
-        .join(sanitize_cas_key(base_key))
+    out_dir.join(".cas").join("index").join(kind).join(sanitize_cas_key(base_key))
 }
 
 fn link_or_copy_atomic(src: &Path, dst: &Path) -> Result<(), RunError> {
     let tmp = atomic_tmp_path(dst, "cas-tmp");
     let _ = fs::remove_file(&tmp);
     if fs::hard_link(src, &tmp).is_err() {
-        fs::copy(src, &tmp)
-            .map_err(|err| internal(format!("copy {} -> {}: {err}", src.display(), tmp.display())))?;
+        fs::copy(src, &tmp).map_err(|err| internal(format!("copy {} -> {}: {err}", src.display(), tmp.display())))?;
     }
     if let Err(err) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(internal(format!(
-            "rename {} -> {}: {err}",
-            tmp.display(),
-            dst.display()
-        )));
+        return Err(internal(format!("rename {} -> {}: {err}", tmp.display(), dst.display())));
     }
     Ok(())
 }
@@ -173,8 +169,7 @@ fn read_sidecar(path: &Path) -> Option<CppTargetSidecar> {
 }
 
 fn validate_target_name(name: &str, kind: &str) -> Result<(), RunError> {
-    let valid =
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !valid {
         return Err(internal(format!("invalid C/C++ {kind} name `{name}`")));
     }
@@ -189,16 +184,10 @@ fn validate_and_partition_lib_waves(
     for (idx, lib) in libs.iter().enumerate() {
         validate_target_name(&lib.name, "shared library")?;
         if lib.sources.is_empty() {
-            return Err(internal(format!(
-                "shared library `{}` has no source files",
-                lib.name
-            )));
+            return Err(internal(format!("shared library `{}` has no source files", lib.name)));
         }
         if lib_index.insert(lib.name.as_str(), idx).is_some() {
-            return Err(internal(format!(
-                "duplicate shared library `{}`",
-                lib.name
-            )));
+            return Err(internal(format!("duplicate shared library `{}`", lib.name)));
         }
     }
 
@@ -213,10 +202,7 @@ fn validate_and_partition_lib_waves(
         }
         for dep in &bin.dep_libs {
             if !lib_index.contains_key(dep.as_str()) {
-                return Err(internal(format!(
-                    "binary `{}` depends on unknown shared library `{dep}`",
-                    bin.name
-                )));
+                return Err(internal(format!("binary `{}` depends on unknown shared library `{dep}`", bin.name)));
             }
         }
     }
@@ -232,16 +218,11 @@ fn validate_and_partition_lib_waves(
         }
     }
 
-    let mut remaining: BTreeMap<&str, BTreeSet<&str>> = libs
-        .iter()
-        .map(|l| (l.name.as_str(), l.dep_libs.iter().map(String::as_str).collect()))
-        .collect();
+    let mut remaining: BTreeMap<&str, BTreeSet<&str>> =
+        libs.iter().map(|l| (l.name.as_str(), l.dep_libs.iter().map(String::as_str).collect())).collect();
     let mut order = Vec::with_capacity(libs.len());
     while !remaining.is_empty() {
-        let ready: Option<&str> = remaining
-            .iter()
-            .find(|(_, deps)| deps.is_empty())
-            .map(|(name, _)| *name);
+        let ready: Option<&str> = remaining.iter().find(|(_, deps)| deps.is_empty()).map(|(name, _)| *name);
         let Some(name) = ready else {
             return Err(internal("dependency cycle among C/C++ shared libraries"));
         };
@@ -283,15 +264,9 @@ fn is_cpp_source(path: &Path) -> bool {
 fn compiler_for_sources(sources: &[PathBuf]) -> String {
     let is_cpp = sources.iter().any(|p| is_cpp_source(p));
     if is_cpp {
-        std::env::var("CXX")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "g++".to_owned())
+        std::env::var("CXX").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "g++".to_owned())
     } else {
-        std::env::var("CC")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "gcc".to_owned())
+        std::env::var("CC").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "gcc".to_owned())
     }
 }
 
@@ -436,11 +411,7 @@ fn build_one_pch(job: &PchBuildJob) -> Result<(), RunError> {
     }
     fs::rename(&gch_tmp, &job.gch_path).map_err(|err| {
         let _ = fs::remove_file(&gch_tmp);
-        internal(format!(
-            "rename {} -> {}: {err}",
-            gch_tmp.display(),
-            job.gch_path.display()
-        ))
+        internal(format!("rename {} -> {}: {err}", gch_tmp.display(), job.gch_path.display()))
     })?;
     Ok(())
 }
@@ -520,10 +491,7 @@ fn synthesize_shared_pchs(
             });
         }
 
-        let synth = SynthesizedPch {
-            pch_key,
-            header_path,
-        };
+        let synth = SynthesizedPch { pch_key, header_path };
         for member in entry.members {
             result.insert(member, synth.clone());
         }
@@ -533,16 +501,10 @@ fn synthesize_shared_pchs(
         build_one_pch(&build_jobs[0])?;
     } else if build_jobs.len() > 1 {
         let job_results: Vec<Result<(), RunError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = build_jobs
-                .iter()
-                .map(|job| scope.spawn(move || build_one_pch(job)))
-                .collect();
+            let handles: Vec<_> = build_jobs.iter().map(|job| scope.spawn(move || build_one_pch(job))).collect();
             handles
                 .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| internal("parallel C++ PCH worker thread panicked"))?
-                })
+                .map(|h| h.join().map_err(|_| internal("parallel C++ PCH worker thread panicked"))?)
                 .collect()
         });
         for res in job_results {
@@ -577,25 +539,35 @@ fn hash_source_files(sources: &[PathBuf]) -> Result<String, RunError> {
     let mut hasher = blake3::Hasher::new();
     feed(&mut hasher, b"mantle.cpp-sources.v1");
     for src in &sorted {
-        let bytes =
-            fs::read(src).map_err(|err| internal(format!("read source {}: {err}", src.display())))?;
+        let bytes = fs::read(src).map_err(|err| internal(format!("read source {}: {err}", src.display())))?;
         feed(&mut hasher, src.to_string_lossy().as_bytes());
         feed(&mut hasher, &bytes);
     }
     Ok(blake3_tag(&hasher))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_target_input_key(
-    kind: &str,
-    name: &str,
-    sources_digest: &str,
-    header_digest: &str,
-    include_dirs: &[PathBuf],
-    cflags: &[String],
-    dep_abi_digests: &BTreeMap<&str, &str>,
-    pch_key: &str,
-) -> String {
+struct TargetInputKeyInputs<'a> {
+    kind: &'a str,
+    name: &'a str,
+    sources_digest: &'a str,
+    header_digest: &'a str,
+    include_dirs: &'a [PathBuf],
+    cflags: &'a [String],
+    dep_abi_digests: &'a BTreeMap<&'a str, &'a str>,
+    pch_key: &'a str,
+}
+
+fn compute_target_input_key(inputs: TargetInputKeyInputs<'_>) -> String {
+    let TargetInputKeyInputs {
+        kind,
+        name,
+        sources_digest,
+        header_digest,
+        include_dirs,
+        cflags,
+        dep_abi_digests,
+        pch_key,
+    } = inputs;
     let mut hasher = blake3::Hasher::new();
     feed(&mut hasher, CPP_ABI_INPUT_KEY_DOMAIN.as_bytes());
     feed(&mut hasher, kind.as_bytes());
@@ -711,12 +683,8 @@ fn cached_unwrapped_gcc(compiler_name: &str) -> Option<&'static UnwrappedGccConf
     static UNWRAPPED_GXX: OnceLock<Option<UnwrappedGccConfig>> = OnceLock::new();
     static UNWRAPPED_GCC: OnceLock<Option<UnwrappedGccConfig>> = OnceLock::new();
     match compiler_name {
-        "g++" => UNWRAPPED_GXX
-            .get_or_init(|| probe_unwrapped_gcc("g++"))
-            .as_ref(),
-        "gcc" => UNWRAPPED_GCC
-            .get_or_init(|| probe_unwrapped_gcc("gcc"))
-            .as_ref(),
+        "g++" => UNWRAPPED_GXX.get_or_init(|| probe_unwrapped_gcc("g++")).as_ref(),
+        "gcc" => UNWRAPPED_GCC.get_or_init(|| probe_unwrapped_gcc("gcc")).as_ref(),
         _ => None,
     }
 }
@@ -728,9 +696,7 @@ fn has_mold_linker() -> bool {
 }
 
 fn run_compiler(compiler: &str, args: &[String], label: &str) -> Result<(), RunError> {
-    let is_compile_only = args
-        .iter()
-        .any(|a| a == "-c" || a == "c++-header" || a == "c-header");
+    let is_compile_only = args.iter().any(|a| a == "-c" || a == "c++-header" || a == "c-header");
     let has_explicit_ld = args.iter().any(|a| a.starts_with("-fuse-ld="));
 
     let mut cmd = if let Some(unwrapped) = cached_unwrapped_gcc(compiler) {
@@ -754,9 +720,7 @@ fn run_compiler(compiler: &str, args: &[String], label: &str) -> Result<(), RunE
         c
     };
 
-    let output = cmd
-        .output()
-        .map_err(|err| internal(format!("failed to spawn `{compiler}` for {label}: {err}")))?;
+    let output = cmd.output().map_err(|err| internal(format!("failed to spawn `{compiler}` for {label}: {err}")))?;
     if !output.status.success() {
         return Err(RunError::Build(format!(
             "`{compiler}` failed for {label}: {}",
@@ -766,19 +730,32 @@ fn run_compiler(compiler: &str, args: &[String], label: &str) -> Result<(), RunE
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_and_collect_depfile_headers(
-    compiler: &str,
-    name: &str,
+struct CompileDepfileRequest<'a> {
+    compiler: &'a str,
+    name: &'a str,
     is_shared: bool,
-    sources: &[PathBuf],
-    include_dirs: &[PathBuf],
-    dep_libs: &[String],
-    cflags: &[String],
-    source_pchs: &[Option<&SynthesizedPch>],
-    out_dir: &Path,
-    out_path: &Path,
-) -> Result<Vec<PathBuf>, RunError> {
+    sources: &'a [PathBuf],
+    include_dirs: &'a [PathBuf],
+    dep_libs: &'a [String],
+    cflags: &'a [String],
+    source_pchs: &'a [Option<&'a SynthesizedPch>],
+    out_dir: &'a Path,
+    out_path: &'a Path,
+}
+
+fn compile_and_collect_depfile_headers(request: CompileDepfileRequest<'_>) -> Result<Vec<PathBuf>, RunError> {
+    let CompileDepfileRequest {
+        compiler,
+        name,
+        is_shared,
+        sources,
+        include_dirs,
+        dep_libs,
+        cflags,
+        source_pchs,
+        out_dir,
+        out_path,
+    } = request;
     let rpath_arg = format!("-Wl,-rpath,{}", out_dir.display());
     let rpath_link_arg = format!("-Wl,-rpath-link,{}", out_dir.display());
     let lib_search_arg = format!("-L{}", out_dir.display());
@@ -817,12 +794,8 @@ fn compile_and_collect_depfile_headers(
 
         run_compiler(compiler, &args, name)?;
 
-        let dep_contents = fs::read_to_string(&depfile).map_err(|err| {
-            internal(format!(
-                "failed to read depfile {}: {err}",
-                depfile.display()
-            ))
-        })?;
+        let dep_contents = fs::read_to_string(&depfile)
+            .map_err(|err| internal(format!("failed to read depfile {}: {err}", depfile.display())))?;
         return Ok(parse_makefile_depfile(&dep_contents));
     }
 
@@ -860,12 +833,8 @@ fn compile_and_collect_depfile_headers(
 
         run_compiler(compiler, &compile_args, name)?;
 
-        let dep_contents = fs::read_to_string(&depfile).map_err(|err| {
-            internal(format!(
-                "failed to read depfile {}: {err}",
-                depfile.display()
-            ))
-        })?;
+        let dep_contents = fs::read_to_string(&depfile)
+            .map_err(|err| internal(format!("failed to read depfile {}: {err}", depfile.display())))?;
         for header in parse_makefile_depfile(&dep_contents) {
             if seen_headers.insert(header.clone()) {
                 merged_headers.push(header);
@@ -920,24 +889,42 @@ enum BinOutcome {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_restore_cpp_from_cas(
-    out_dir: &Path,
-    cas_kind: &str,
-    target_kind: &str,
-    name: &str,
-    artifact_file_name: &str,
-    out_path: &Path,
-    sidecar_path: &Path,
-    candidate_key: Option<&str>,
-    base_key: &str,
-    sources_digest: &str,
-    include_dirs: &[PathBuf],
-    cflags: &[String],
-    dep_abi_digests: &BTreeMap<&str, &str>,
-    pch_key: &str,
+struct CasRestoreRequest<'a> {
+    out_dir: &'a Path,
+    cas_kind: &'a str,
+    target_kind: &'a str,
+    name: &'a str,
+    artifact_file_name: &'a str,
+    out_path: &'a Path,
+    sidecar_path: &'a Path,
+    candidate_key: Option<&'a str>,
+    base_key: &'a str,
+    sources_digest: &'a str,
+    include_dirs: &'a [PathBuf],
+    cflags: &'a [String],
+    dep_abi_digests: &'a BTreeMap<&'a str, &'a str>,
+    pch_key: &'a str,
     require_abi_digest: bool,
-) -> Option<CppTargetSidecar> {
+}
+
+fn try_restore_cpp_from_cas(request: CasRestoreRequest<'_>) -> Option<CppTargetSidecar> {
+    let CasRestoreRequest {
+        out_dir,
+        cas_kind,
+        target_kind,
+        name,
+        artifact_file_name,
+        out_path,
+        sidecar_path,
+        candidate_key,
+        base_key,
+        sources_digest,
+        include_dirs,
+        cflags,
+        dep_abi_digests,
+        pch_key,
+        require_abi_digest,
+    } = request;
     let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
     if let Some(key) = candidate_key {
         candidate_dirs.push(cas_entry_dir(out_dir, cas_kind, key));
@@ -961,20 +948,19 @@ fn try_restore_cpp_from_cas(
             continue;
         }
         // Strictly re-hash all cached depfile headers so header edits NEVER serve stale CAS.
-        let Ok(recomputed_header_digest) = compute_c_header_digest(&cas_sidecar.depfile_headers)
-        else {
+        let Ok(recomputed_header_digest) = compute_c_header_digest(&cas_sidecar.depfile_headers) else {
             continue;
         };
-        let recomputed_key = compute_target_input_key(
-            target_kind,
+        let recomputed_key = compute_target_input_key(TargetInputKeyInputs {
+            kind: target_kind,
             name,
             sources_digest,
-            &recomputed_header_digest,
+            header_digest: &recomputed_header_digest,
             include_dirs,
             cflags,
             dep_abi_digests,
             pch_key,
-        );
+        });
         if recomputed_key != cas_sidecar.input_key {
             continue;
         }
@@ -982,9 +968,7 @@ fn try_restore_cpp_from_cas(
         if !cas_artifact.is_file() {
             continue;
         }
-        if raw_file_blake3(&cas_artifact).ok().as_deref()
-            != Some(cas_sidecar.output_raw_blake3.as_str())
-        {
+        if raw_file_blake3(&cas_artifact).ok().as_deref() != Some(cas_sidecar.output_raw_blake3.as_str()) {
             continue;
         }
         if link_or_copy_atomic(&cas_artifact, out_path).is_err() {
@@ -1010,8 +994,7 @@ fn populate_cpp_cas(
     let cas_dir = cas_entry_dir(out_dir, cas_kind, &sidecar.input_key);
     let cas_sidecar_path = cas_dir.join("sidecar.json");
     let already_present = read_sidecar(&cas_sidecar_path).is_some_and(|existing| {
-        existing.input_key == sidecar.input_key
-            && existing.output_raw_blake3 == sidecar.output_raw_blake3
+        existing.input_key == sidecar.input_key && existing.output_raw_blake3 == sidecar.output_raw_blake3
     });
     if !already_present && fs::create_dir_all(&cas_dir).is_ok() {
         let cas_artifact = cas_dir.join(artifact_file_name);
@@ -1117,86 +1100,67 @@ fn precompile_cold_targets(
     }
 
     let obj_dir = out_dir.join("_cold_obj");
-    fs::create_dir_all(&obj_dir)
-        .map_err(|err| internal(format!("create {}: {err}", obj_dir.display())))?;
+    fs::create_dir_all(&obj_dir).map_err(|err| internal(format!("create {}: {err}", obj_dir.display())))?;
 
-    let results: Vec<Result<(PrecompiledKey, PrecompiledTarget), RunError>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .iter()
-                .map(|job| {
-                    let obj_dir_ref = obj_dir.as_path();
-                    scope.spawn(move || {
-                        let compiler = compiler_for_sources(job.sources);
-                        let mut objects = Vec::with_capacity(job.sources.len());
-                        let mut merged_headers = Vec::new();
-                        let mut seen_headers = BTreeSet::new();
-                        for (idx, src) in job.sources.iter().enumerate() {
-                            let obj =
-                                obj_dir_ref.join(format!("{}_{}_{idx}.o", job.kind, job.name));
-                            let depfile =
-                                obj_dir_ref.join(format!("{}_{}_{idx}.d", job.kind, job.name));
-                            let mut args = Vec::new();
-                            let pch = pch_map.get(&(
-                                job.kind.to_owned(),
-                                job.name.to_owned(),
-                                idx,
-                            ));
-                            if let Some(pch) = pch {
-                                args.push("-include".to_owned());
-                                args.push(pch.header_path.display().to_string());
-                                if !job.is_shared {
-                                    args.push("-fPIC".to_owned());
-                                }
-                            }
-                            args.push("-c".to_owned());
-                            if job.is_shared {
+    let results: Vec<Result<(PrecompiledKey, PrecompiledTarget), RunError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|job| {
+                let obj_dir_ref = obj_dir.as_path();
+                scope.spawn(move || {
+                    let compiler = compiler_for_sources(job.sources);
+                    let mut objects = Vec::with_capacity(job.sources.len());
+                    let mut merged_headers = Vec::new();
+                    let mut seen_headers = BTreeSet::new();
+                    for (idx, src) in job.sources.iter().enumerate() {
+                        let obj = obj_dir_ref.join(format!("{}_{}_{idx}.o", job.kind, job.name));
+                        let depfile = obj_dir_ref.join(format!("{}_{}_{idx}.d", job.kind, job.name));
+                        let mut args = Vec::new();
+                        let pch = pch_map.get(&(job.kind.to_owned(), job.name.to_owned(), idx));
+                        if let Some(pch) = pch {
+                            args.push("-include".to_owned());
+                            args.push(pch.header_path.display().to_string());
+                            if !job.is_shared {
                                 args.push("-fPIC".to_owned());
                             }
-                            args.push("-MMD".to_owned());
-                            args.push("-MF".to_owned());
-                            args.push(depfile.display().to_string());
-                            for inc in job.include_dirs {
-                                args.push(format!("-I{}", inc.display()));
-                            }
-                            args.extend(job.cflags.iter().cloned());
-                            args.push(src.display().to_string());
-                            args.push("-o".to_owned());
-                            args.push(obj.display().to_string());
-
-                            run_compiler(&compiler, &args, job.name)?;
-                            let dep_contents = fs::read_to_string(&depfile).map_err(|err| {
-                                internal(format!(
-                                    "failed to read depfile {}: {err}",
-                                    depfile.display()
-                                ))
-                            })?;
-                            for header in parse_makefile_depfile(&dep_contents) {
-                                if seen_headers.insert(header.clone()) {
-                                    merged_headers.push(header);
-                                }
-                            }
-                            objects.push(obj);
                         }
-                        Ok((
-                            (job.kind.to_owned(), job.name.to_owned()),
-                            PrecompiledTarget {
-                                objects,
-                                depfile_headers: merged_headers,
-                            },
-                        ))
-                    })
+                        args.push("-c".to_owned());
+                        if job.is_shared {
+                            args.push("-fPIC".to_owned());
+                        }
+                        args.push("-MMD".to_owned());
+                        args.push("-MF".to_owned());
+                        args.push(depfile.display().to_string());
+                        for inc in job.include_dirs {
+                            args.push(format!("-I{}", inc.display()));
+                        }
+                        args.extend(job.cflags.iter().cloned());
+                        args.push(src.display().to_string());
+                        args.push("-o".to_owned());
+                        args.push(obj.display().to_string());
+
+                        run_compiler(&compiler, &args, job.name)?;
+                        let dep_contents = fs::read_to_string(&depfile)
+                            .map_err(|err| internal(format!("failed to read depfile {}: {err}", depfile.display())))?;
+                        for header in parse_makefile_depfile(&dep_contents) {
+                            if seen_headers.insert(header.clone()) {
+                                merged_headers.push(header);
+                            }
+                        }
+                        objects.push(obj);
+                    }
+                    Ok(((job.kind.to_owned(), job.name.to_owned()), PrecompiledTarget {
+                        objects,
+                        depfile_headers: merged_headers,
+                    }))
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().map_err(|_| {
-                        internal("parallel C/C++ cold precompile worker thread panicked")
-                    })?
-                })
-                .collect()
-        });
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| internal("parallel C/C++ cold precompile worker thread panicked"))?)
+            .collect()
+    });
 
     let mut map = BTreeMap::new();
     for res in results {
@@ -1206,16 +1170,24 @@ fn precompile_cold_targets(
     Ok(map)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_one_shared_lib(
-    spec: &CppSharedLibSpec,
-    out_dir: &Path,
-    prev_abi_digests: &BTreeMap<String, String>,
-    current_abi_digests: &BTreeMap<String, String>,
-    upstream_recompiled: &BTreeSet<String>,
-    pch_map: &BTreeMap<PchTargetKey, SynthesizedPch>,
-    precompiled: &BTreeMap<PrecompiledKey, PrecompiledTarget>,
-) -> Result<LibOutcome, RunError> {
+struct SharedLibExecContext<'a> {
+    out_dir: &'a Path,
+    prev_abi_digests: &'a BTreeMap<String, String>,
+    current_abi_digests: &'a BTreeMap<String, String>,
+    upstream_recompiled: &'a BTreeSet<String>,
+    pch_map: &'a BTreeMap<PchTargetKey, SynthesizedPch>,
+    precompiled: &'a BTreeMap<PrecompiledKey, PrecompiledTarget>,
+}
+
+fn execute_one_shared_lib(spec: &CppSharedLibSpec, ctx: &SharedLibExecContext<'_>) -> Result<LibOutcome, RunError> {
+    let SharedLibExecContext {
+        out_dir,
+        prev_abi_digests,
+        current_abi_digests,
+        upstream_recompiled,
+        pch_map,
+        precompiled,
+    } = *ctx;
     let name = spec.name.as_str();
     let artifact_name = format!("lib{name}.so");
     let out_path = shared_lib_path(out_dir, name);
@@ -1230,40 +1202,33 @@ fn execute_one_shared_lib(
     let dep_abi_digests: BTreeMap<&str, &str> = spec
         .dep_libs
         .iter()
-        .filter_map(|d| {
-            current_abi_digests
-                .get(d)
-                .map(|digest| (d.as_str(), digest.as_str()))
-        })
+        .filter_map(|d| current_abi_digests.get(d).map(|digest| (d.as_str(), digest.as_str())))
         .collect();
-    let upstream_touched = spec
-        .dep_libs
-        .iter()
-        .any(|d| upstream_recompiled.contains(d));
-    let base_key = compute_target_input_key(
-        "shared_lib",
+    let upstream_touched = spec.dep_libs.iter().any(|d| upstream_recompiled.contains(d));
+    let base_key = compute_target_input_key(TargetInputKeyInputs {
+        kind: "shared_lib",
         name,
-        &sources_digest,
-        "",
-        &spec.include_dirs,
-        &spec.cflags,
-        &dep_abi_digests,
-        &pch_key,
-    );
+        sources_digest: &sources_digest,
+        header_digest: "",
+        include_dirs: &spec.include_dirs,
+        cflags: &spec.cflags,
+        dep_abi_digests: &dep_abi_digests,
+        pch_key: &pch_key,
+    });
 
     let existing_sidecar = read_sidecar(&sidecar_path);
     let candidate_key = existing_sidecar.as_ref().and_then(|sidecar| {
         let header_digest = compute_c_header_digest(&sidecar.depfile_headers).ok()?;
-        Some(compute_target_input_key(
-            "shared_lib",
+        Some(compute_target_input_key(TargetInputKeyInputs {
+            kind: "shared_lib",
             name,
-            &sources_digest,
-            &header_digest,
-            &spec.include_dirs,
-            &spec.cflags,
-            &dep_abi_digests,
-            &pch_key,
-        ))
+            sources_digest: &sources_digest,
+            header_digest: &header_digest,
+            include_dirs: &spec.include_dirs,
+            cflags: &spec.cflags,
+            dep_abi_digests: &dep_abi_digests,
+            pch_key: &pch_key,
+        }))
     });
 
     if let Some(sidecar) = existing_sidecar.as_ref()
@@ -1280,23 +1245,23 @@ fn execute_one_shared_lib(
         });
     }
 
-    if let Some(restored) = try_restore_cpp_from_cas(
+    if let Some(restored) = try_restore_cpp_from_cas(CasRestoreRequest {
         out_dir,
-        "lib",
-        "shared_lib",
+        cas_kind: "lib",
+        target_kind: "shared_lib",
         name,
-        &artifact_name,
-        &out_path,
-        &sidecar_path,
-        candidate_key.as_deref(),
-        &base_key,
-        &sources_digest,
-        &spec.include_dirs,
-        &spec.cflags,
-        &dep_abi_digests,
-        &pch_key,
-        true,
-    ) && let Some(restored_abi) = restored.abi_digest
+        artifact_file_name: &artifact_name,
+        out_path: &out_path,
+        sidecar_path: &sidecar_path,
+        candidate_key: candidate_key.as_deref(),
+        base_key: &base_key,
+        sources_digest: &sources_digest,
+        include_dirs: &spec.include_dirs,
+        cflags: &spec.cflags,
+        dep_abi_digests: &dep_abi_digests,
+        pch_key: &pch_key,
+        require_abi_digest: true,
+    }) && let Some(restored_abi) = restored.abi_digest
     {
         return Ok(LibOutcome::Reused {
             name: spec.name.clone(),
@@ -1307,35 +1272,27 @@ fn execute_one_shared_lib(
 
     let compiler = compiler_for_sources(&spec.sources);
     let out_tmp = atomic_tmp_path(&out_path, "build");
-    let depfile_headers = if let Some(pre) =
-        precompiled.get(&("shared_lib".to_owned(), spec.name.clone()))
-    {
-        if let Err(err) = link_precompiled_objects(
-            &compiler,
-            name,
-            true,
-            &pre.objects,
-            &spec.dep_libs,
-            out_dir,
-            &out_tmp,
-        ) {
+    let depfile_headers = if let Some(pre) = precompiled.get(&("shared_lib".to_owned(), spec.name.clone())) {
+        if let Err(err) =
+            link_precompiled_objects(&compiler, name, true, &pre.objects, &spec.dep_libs, out_dir, &out_tmp)
+        {
             let _ = fs::remove_file(&out_tmp);
             return Err(err);
         }
         pre.depfile_headers.clone()
     } else {
-        match compile_and_collect_depfile_headers(
-            &compiler,
+        match compile_and_collect_depfile_headers(CompileDepfileRequest {
+            compiler: &compiler,
             name,
-            true,
-            &spec.sources,
-            &spec.include_dirs,
-            &spec.dep_libs,
-            &spec.cflags,
-            &source_pchs,
+            is_shared: true,
+            sources: &spec.sources,
+            include_dirs: &spec.include_dirs,
+            dep_libs: &spec.dep_libs,
+            cflags: &spec.cflags,
+            source_pchs: &source_pchs,
             out_dir,
-            &out_tmp,
-        ) {
+            out_path: &out_tmp,
+        }) {
             Ok(headers) => headers,
             Err(err) => {
                 let _ = fs::remove_file(&out_tmp);
@@ -1345,24 +1302,20 @@ fn execute_one_shared_lib(
     };
     fs::rename(&out_tmp, &out_path).map_err(|err| {
         let _ = fs::remove_file(&out_tmp);
-        internal(format!(
-            "rename {} -> {}: {err}",
-            out_tmp.display(),
-            out_path.display()
-        ))
+        internal(format!("rename {} -> {}: {err}", out_tmp.display(), out_path.display()))
     })?;
 
     let header_digest = compute_c_header_digest(&depfile_headers)?;
-    let input_key = compute_target_input_key(
-        "shared_lib",
+    let input_key = compute_target_input_key(TargetInputKeyInputs {
+        kind: "shared_lib",
         name,
-        &sources_digest,
-        &header_digest,
-        &spec.include_dirs,
-        &spec.cflags,
-        &dep_abi_digests,
-        &pch_key,
-    );
+        sources_digest: &sources_digest,
+        header_digest: &header_digest,
+        include_dirs: &spec.include_dirs,
+        cflags: &spec.cflags,
+        dep_abi_digests: &dep_abi_digests,
+        pch_key: &pch_key,
+    });
     let surface = extract_elf64_abi_surface(&out_path)?;
     let sidecar = CppTargetSidecar {
         input_key,
@@ -1370,8 +1323,7 @@ fn execute_one_shared_lib(
         abi_digest: Some(surface.abi_digest.clone()),
         depfile_headers,
     };
-    let json = serde_json::to_vec(&sidecar)
-        .map_err(|err| internal(format!("encode sidecar for `{name}`: {err}")))?;
+    let json = serde_json::to_vec(&sidecar).map_err(|err| internal(format!("encode sidecar for `{name}`: {err}")))?;
     write_atomic(&sidecar_path, &json)?;
     populate_cpp_cas(out_dir, "lib", &artifact_name, &out_path, &sidecar, &base_key);
 
@@ -1402,40 +1354,33 @@ fn execute_one_bin(
     let dep_abi_digests: BTreeMap<&str, &str> = spec
         .dep_libs
         .iter()
-        .filter_map(|d| {
-            current_abi_digests
-                .get(d)
-                .map(|digest| (d.as_str(), digest.as_str()))
-        })
+        .filter_map(|d| current_abi_digests.get(d).map(|digest| (d.as_str(), digest.as_str())))
         .collect();
-    let upstream_touched = spec
-        .dep_libs
-        .iter()
-        .any(|d| upstream_recompiled.contains(d));
-    let base_key = compute_target_input_key(
-        "bin",
+    let upstream_touched = spec.dep_libs.iter().any(|d| upstream_recompiled.contains(d));
+    let base_key = compute_target_input_key(TargetInputKeyInputs {
+        kind: "bin",
         name,
-        &sources_digest,
-        "",
-        &spec.include_dirs,
-        &spec.cflags,
-        &dep_abi_digests,
-        &pch_key,
-    );
+        sources_digest: &sources_digest,
+        header_digest: "",
+        include_dirs: &spec.include_dirs,
+        cflags: &spec.cflags,
+        dep_abi_digests: &dep_abi_digests,
+        pch_key: &pch_key,
+    });
 
     let existing_sidecar = read_sidecar(&sidecar_path);
     let candidate_key = existing_sidecar.as_ref().and_then(|sidecar| {
         let header_digest = compute_c_header_digest(&sidecar.depfile_headers).ok()?;
-        Some(compute_target_input_key(
-            "bin",
+        Some(compute_target_input_key(TargetInputKeyInputs {
+            kind: "bin",
             name,
-            &sources_digest,
-            &header_digest,
-            &spec.include_dirs,
-            &spec.cflags,
-            &dep_abi_digests,
-            &pch_key,
-        ))
+            sources_digest: &sources_digest,
+            header_digest: &header_digest,
+            include_dirs: &spec.include_dirs,
+            cflags: &spec.cflags,
+            dep_abi_digests: &dep_abi_digests,
+            pch_key: &pch_key,
+        }))
     });
 
     if let Some(sidecar) = existing_sidecar.as_ref()
@@ -1450,23 +1395,23 @@ fn execute_one_bin(
         });
     }
 
-    if try_restore_cpp_from_cas(
+    if try_restore_cpp_from_cas(CasRestoreRequest {
         out_dir,
-        "bin",
-        "bin",
+        cas_kind: "bin",
+        target_kind: "bin",
         name,
-        name,
-        &out_path,
-        &sidecar_path,
-        candidate_key.as_deref(),
-        &base_key,
-        &sources_digest,
-        &spec.include_dirs,
-        &spec.cflags,
-        &dep_abi_digests,
-        &pch_key,
-        false,
-    )
+        artifact_file_name: name,
+        out_path: &out_path,
+        sidecar_path: &sidecar_path,
+        candidate_key: candidate_key.as_deref(),
+        base_key: &base_key,
+        sources_digest: &sources_digest,
+        include_dirs: &spec.include_dirs,
+        cflags: &spec.cflags,
+        dep_abi_digests: &dep_abi_digests,
+        pch_key: &pch_key,
+        require_abi_digest: false,
+    })
     .is_some()
     {
         return Ok(BinOutcome::Reused {
@@ -1478,34 +1423,27 @@ fn execute_one_bin(
 
     let compiler = compiler_for_sources(&spec.sources);
     let out_tmp = atomic_tmp_path(&out_path, "build");
-    let depfile_headers = if let Some(pre) = precompiled.get(&("bin".to_owned(), spec.name.clone()))
-    {
-        if let Err(err) = link_precompiled_objects(
-            &compiler,
-            name,
-            false,
-            &pre.objects,
-            &spec.dep_libs,
-            out_dir,
-            &out_tmp,
-        ) {
+    let depfile_headers = if let Some(pre) = precompiled.get(&("bin".to_owned(), spec.name.clone())) {
+        if let Err(err) =
+            link_precompiled_objects(&compiler, name, false, &pre.objects, &spec.dep_libs, out_dir, &out_tmp)
+        {
             let _ = fs::remove_file(&out_tmp);
             return Err(err);
         }
         pre.depfile_headers.clone()
     } else {
-        match compile_and_collect_depfile_headers(
-            &compiler,
+        match compile_and_collect_depfile_headers(CompileDepfileRequest {
+            compiler: &compiler,
             name,
-            false,
-            &spec.sources,
-            &spec.include_dirs,
-            &spec.dep_libs,
-            &spec.cflags,
-            &source_pchs,
+            is_shared: false,
+            sources: &spec.sources,
+            include_dirs: &spec.include_dirs,
+            dep_libs: &spec.dep_libs,
+            cflags: &spec.cflags,
+            source_pchs: &source_pchs,
             out_dir,
-            &out_tmp,
-        ) {
+            out_path: &out_tmp,
+        }) {
             Ok(headers) => headers,
             Err(err) => {
                 let _ = fs::remove_file(&out_tmp);
@@ -1515,32 +1453,27 @@ fn execute_one_bin(
     };
     fs::rename(&out_tmp, &out_path).map_err(|err| {
         let _ = fs::remove_file(&out_tmp);
-        internal(format!(
-            "rename {} -> {}: {err}",
-            out_tmp.display(),
-            out_path.display()
-        ))
+        internal(format!("rename {} -> {}: {err}", out_tmp.display(), out_path.display()))
     })?;
 
     let header_digest = compute_c_header_digest(&depfile_headers)?;
-    let input_key = compute_target_input_key(
-        "bin",
+    let input_key = compute_target_input_key(TargetInputKeyInputs {
+        kind: "bin",
         name,
-        &sources_digest,
-        &header_digest,
-        &spec.include_dirs,
-        &spec.cflags,
-        &dep_abi_digests,
-        &pch_key,
-    );
+        sources_digest: &sources_digest,
+        header_digest: &header_digest,
+        include_dirs: &spec.include_dirs,
+        cflags: &spec.cflags,
+        dep_abi_digests: &dep_abi_digests,
+        pch_key: &pch_key,
+    });
     let sidecar = CppTargetSidecar {
         input_key,
         output_raw_blake3: raw_file_blake3(&out_path)?,
         abi_digest: None,
         depfile_headers,
     };
-    let json = serde_json::to_vec(&sidecar)
-        .map_err(|err| internal(format!("encode sidecar for `{name}`: {err}")))?;
+    let json = serde_json::to_vec(&sidecar).map_err(|err| internal(format!("encode sidecar for `{name}`: {err}")))?;
     write_atomic(&sidecar_path, &json)?;
     populate_cpp_cas(out_dir, "bin", name, &out_path, &sidecar, &base_key);
 
@@ -1564,8 +1497,7 @@ pub fn execute_cpp_abi_cutoff_pipeline(
 ) -> Result<CppAbiPipelineReport, RunError> {
     let started = Instant::now();
     let waves = validate_and_partition_lib_waves(libs, bins)?;
-    fs::create_dir_all(out_dir)
-        .map_err(|err| internal(format!("create {}: {err}", out_dir.display())))?;
+    fs::create_dir_all(out_dir).map_err(|err| internal(format!("create {}: {err}", out_dir.display())))?;
     let canonical_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
     let pch_map = synthesize_shared_pchs(libs, bins, &canonical_out)?;
     let pch_ref = &pch_map;
@@ -1582,49 +1514,30 @@ pub fn execute_cpp_abi_cutoff_pipeline(
     let mut skipped_unchanged = 0usize;
 
     for wave in waves {
-        let abi_ref = &abi_digests;
-        let upstream_ref = &upstream_recompiled;
-        let out_ref = canonical_out.as_path();
+        let lib_ctx = SharedLibExecContext {
+            out_dir: canonical_out.as_path(),
+            prev_abi_digests,
+            current_abi_digests: &abi_digests,
+            upstream_recompiled: &upstream_recompiled,
+            pch_map: pch_ref,
+            precompiled: precompiled_ref,
+        };
 
         let wave_results: Vec<Result<LibOutcome, RunError>> = if wave.len() <= 1 {
-            wave.iter()
-                .map(|&idx| {
-                    execute_one_shared_lib(
-                        &libs[idx],
-                        out_ref,
-                        prev_abi_digests,
-                        abi_ref,
-                        upstream_ref,
-                        pch_ref,
-                        precompiled_ref,
-                    )
-                })
-                .collect()
+            wave.iter().map(|&idx| execute_one_shared_lib(&libs[idx], &lib_ctx)).collect()
         } else {
+            let lib_ctx_ref = &lib_ctx;
             std::thread::scope(|scope| {
                 let handles: Vec<_> = wave
                     .iter()
                     .map(|&idx| {
                         let spec = &libs[idx];
-                        scope.spawn(move || {
-                            execute_one_shared_lib(
-                                spec,
-                                out_ref,
-                                prev_abi_digests,
-                                abi_ref,
-                                upstream_ref,
-                                pch_ref,
-                                precompiled_ref,
-                            )
-                        })
+                        scope.spawn(move || execute_one_shared_lib(spec, lib_ctx_ref))
                     })
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .map_err(|_| internal("parallel C/C++ lib worker thread panicked"))?
-                    })
+                    .map(|h| h.join().map_err(|_| internal("parallel C/C++ lib worker thread panicked"))?)
                     .collect()
             })
         };
@@ -1660,33 +1573,19 @@ pub fn execute_cpp_abi_cutoff_pipeline(
 
     let bin_results: Vec<Result<BinOutcome, RunError>> = if bins.len() <= 1 {
         bins.iter()
-            .map(|spec| {
-                execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref, precompiled_ref)
-            })
+            .map(|spec| execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref, precompiled_ref))
             .collect()
     } else {
         std::thread::scope(|scope| {
             let handles: Vec<_> = bins
                 .iter()
                 .map(|spec| {
-                    scope.spawn(move || {
-                        execute_one_bin(
-                            spec,
-                            out_ref,
-                            abi_ref,
-                            upstream_ref,
-                            pch_ref,
-                            precompiled_ref,
-                        )
-                    })
+                    scope.spawn(move || execute_one_bin(spec, out_ref, abi_ref, upstream_ref, pch_ref, precompiled_ref))
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| internal("parallel C/C++ bin worker thread panicked"))?
-                })
+                .map(|h| h.join().map_err(|_| internal("parallel C/C++ bin worker thread panicked"))?)
                 .collect()
         })
     };
@@ -1732,31 +1631,18 @@ pub fn execute_cpp_abi_cutoff_pipeline(
 /// Loads a [`CppAbiManifest`] JSON file and executes it with persistent
 /// `<out_dir>/abi_digests.json` state so repeated CLI invocations achieve full
 /// incremental early cutoff and local `.cas/` hits across runs.
-pub fn execute_cpp_abi_manifest_file(
-    manifest_path: &Path,
-    out_dir: &Path,
-) -> Result<CppAbiPipelineReport, RunError> {
-    let raw = fs::read(manifest_path).map_err(|err| {
-        internal(format!(
-            "read C/C++ ABI manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
-    let manifest: CppAbiManifest = serde_json::from_slice(&raw).map_err(|err| {
-        internal(format!(
-            "parse C/C++ ABI manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
-    fs::create_dir_all(out_dir)
-        .map_err(|err| internal(format!("create {}: {err}", out_dir.display())))?;
+pub fn execute_cpp_abi_manifest_file(manifest_path: &Path, out_dir: &Path) -> Result<CppAbiPipelineReport, RunError> {
+    let raw = fs::read(manifest_path)
+        .map_err(|err| internal(format!("read C/C++ ABI manifest {}: {err}", manifest_path.display())))?;
+    let manifest: CppAbiManifest = serde_json::from_slice(&raw)
+        .map_err(|err| internal(format!("parse C/C++ ABI manifest {}: {err}", manifest_path.display())))?;
+    fs::create_dir_all(out_dir).map_err(|err| internal(format!("create {}: {err}", out_dir.display())))?;
     let digests_path = out_dir.join("abi_digests.json");
     let prev_abi_digests: BTreeMap<String, String> = fs::read(&digests_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let report =
-        execute_cpp_abi_cutoff_pipeline(&manifest.libs, &manifest.bins, out_dir, &prev_abi_digests)?;
+    let report = execute_cpp_abi_cutoff_pipeline(&manifest.libs, &manifest.bins, out_dir, &prev_abi_digests)?;
     let encoded = serde_json::to_vec_pretty(&report.abi_digests)
         .map_err(|err| internal(format!("encode {}: {err}", digests_path.display())))?;
     write_atomic(&digests_path, &encoded)?;
@@ -1768,15 +1654,8 @@ mod tests {
     use super::*;
 
     fn run_binary_stdout(bin: &Path) -> String {
-        let out = Command::new(bin)
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()));
-        assert!(
-            out.status.success(),
-            "binary {} failed: {}",
-            bin.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = Command::new(bin).output().unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()));
+        assert!(out.status.success(), "binary {} failed: {}", bin.display(), String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
@@ -1878,10 +1757,7 @@ int main(void) {
         assert_eq!(cold.skipped_downstream_via_abi_cutoff, 0);
         assert_eq!(cold.skipped_unchanged, 0);
         assert_eq!(cold.abi_digests.len(), 3);
-        let app_bin = cold
-            .binary_outputs
-            .get("app_bin")
-            .expect("app_bin output path");
+        let app_bin = cold.binary_outputs.get("app_bin").expect("app_bin output path");
         assert_eq!(run_binary_stdout(app_bin), "result=100");
 
         // 2. Private implementation edit in libcore.c (100 -> 200), exported ABI unchanged!
@@ -1893,9 +1769,8 @@ int core_value(void) { return 200; }
         )
         .expect("edit libcore.c privately");
 
-        let private_edit =
-            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &cold.abi_digests)
-                .expect("private-edit C ABI pipeline build");
+        let private_edit = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &cold.abi_digests)
+            .expect("private-edit C ABI pipeline build");
         assert_eq!(private_edit.compiled_libs, 1);
         assert_eq!(private_edit.linked_bins, 0);
         assert_eq!(private_edit.skipped_downstream_via_abi_cutoff, 3);
@@ -1919,9 +1794,8 @@ int core_extra(void) { return 7; }
         )
         .expect("edit libcore.c exported ABI");
 
-        let abi_change =
-            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &private_edit.abi_digests)
-                .expect("exported-ABI-change C pipeline build");
+        let abi_change = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &private_edit.abi_digests)
+            .expect("exported-ABI-change C pipeline build");
         assert_ne!(
             abi_change.abi_digests.get("core"),
             private_edit.abi_digests.get("core"),
@@ -1941,18 +1815,11 @@ int core_extra(void) { return 7; }
         assert_eq!(noop.skipped_unchanged, 4);
 
         // 5. Header edit (core.h) invalidates dependents via parsed GCC -MMD depfile.
-        fs::write(
-            tmp.path().join("include/core.h"),
-            "int core_value(void);\nint core_extra(void);\n",
-        )
-        .expect("edit core.h");
-        let header_edit =
-            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &noop.abi_digests)
-                .expect("header-edit C ABI pipeline build");
-        assert_eq!(
-            header_edit.compiled_libs, 3,
-            "core, mid1, and mid2 all include core.h and must recompile"
-        );
+        fs::write(tmp.path().join("include/core.h"), "int core_value(void);\nint core_extra(void);\n")
+            .expect("edit core.h");
+        let header_edit = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &noop.abi_digests)
+            .expect("header-edit C ABI pipeline build");
+        assert_eq!(header_edit.compiled_libs, 3, "core, mid1, and mid2 all include core.h and must recompile");
     }
 
     #[test]
@@ -1992,21 +1859,12 @@ int core_extra(void) { return 7; }
         fs::create_dir_all(&src_dir).expect("mkdir src");
         fs::create_dir_all(&inc_dir).expect("mkdir include");
 
-        fs::write(
-            inc_dir.join("core.hpp"),
-            "#pragma once\nextern \"C\" int core_compute(int seed);\n",
-        )
-        .expect("write core.hpp");
-        fs::write(
-            inc_dir.join("mid1.hpp"),
-            "#pragma once\nextern \"C\" int mid1_compute(int seed);\n",
-        )
-        .expect("write mid1.hpp");
-        fs::write(
-            inc_dir.join("mid2.hpp"),
-            "#pragma once\nextern \"C\" int mid2_compute(int seed);\n",
-        )
-        .expect("write mid2.hpp");
+        fs::write(inc_dir.join("core.hpp"), "#pragma once\nextern \"C\" int core_compute(int seed);\n")
+            .expect("write core.hpp");
+        fs::write(inc_dir.join("mid1.hpp"), "#pragma once\nextern \"C\" int mid1_compute(int seed);\n")
+            .expect("write mid1.hpp");
+        fs::write(inc_dir.join("mid2.hpp"), "#pragma once\nextern \"C\" int mid2_compute(int seed);\n")
+            .expect("write mid2.hpp");
 
         let core_cpp = src_dir.join("core.cpp");
         let mid1_cpp = src_dir.join("mid1.cpp");
@@ -2135,15 +1993,11 @@ int main() {
                 cflags: flags,
             }],
         };
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
-        )
-        .expect("write manifest");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).expect("encode manifest"))
+            .expect("write manifest");
 
         // 1) Branch A cold build via execute_cpp_abi_manifest_file.
-        let branch_a =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("cold C++20 build");
+        let branch_a = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("cold C++20 build");
         assert_eq!(branch_a.compiled_libs, 3, "{branch_a:?}");
         assert_eq!(branch_a.linked_bins, 1, "{branch_a:?}");
         assert!(out_dir.join("abi_digests.json").is_file());
@@ -2153,22 +2007,17 @@ int main() {
 
         // 2) Private .cpp edit + new internal static helper (changes code size, keeps ELF ABI).
         fs::write(&core_cpp, core_private_edit).expect("write private edit");
-        let priv_edit = execute_cpp_abi_manifest_file(&manifest_path, &out_dir)
-            .expect("private C++20 edit build");
+        let priv_edit = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("private C++20 edit build");
         assert_eq!(priv_edit.compiled_libs, 1, "{priv_edit:?}");
         assert_eq!(priv_edit.linked_bins, 0, "{priv_edit:?}");
-        assert!(
-            priv_edit.skipped_downstream_via_abi_cutoff >= 2,
-            "{priv_edit:?}"
-        );
+        assert!(priv_edit.skipped_downstream_via_abi_cutoff >= 2, "{priv_edit:?}");
         assert_eq!(priv_edit.abi_digests["core"], branch_a.abi_digests["core"]);
         // internal_bonus({10,11,12,13}, "private_v2") = 10*10 + 2*(46) = 192 -> mid1 = 193, mid2 = 194
         assert_eq!(run_binary_stdout(&app_bin), "cpp20=193:194");
 
         // 3) Breaking ABI edit (new exported extern "C" symbol) -> downstream rebuilds cleanly.
         fs::write(&core_cpp, core_branch_b_abi_break).expect("write ABI break");
-        let branch_b = execute_cpp_abi_manifest_file(&manifest_path, &out_dir)
-            .expect("ABI-breaking C++20 build");
+        let branch_b = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("ABI-breaking C++20 build");
         assert_ne!(branch_b.abi_digests["core"], branch_a.abi_digests["core"]);
         assert_eq!(branch_b.compiled_libs, 3, "{branch_b:?}");
         // core_compute(10) = 10 + 100 + 12 = 122 -> mid1 = 123, mid2 = 124
@@ -2176,8 +2025,7 @@ int main() {
 
         // 4) Switch back to Branch A: 0 compiles, 0 links via .cas/!
         fs::write(&core_cpp, core_branch_a).expect("restore branch A");
-        let back_to_a = execute_cpp_abi_manifest_file(&manifest_path, &out_dir)
-            .expect("CAS restore branch A");
+        let back_to_a = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("CAS restore branch A");
         assert_eq!(back_to_a.compiled_libs, 0, "{back_to_a:?}");
         assert_eq!(back_to_a.linked_bins, 0, "{back_to_a:?}");
         assert_eq!(back_to_a.abi_digests, branch_a.abi_digests);
@@ -2194,19 +2042,12 @@ int main() {
         fs::create_dir_all(&inc_dir).expect("mkdir include");
 
         let core_hpp = inc_dir.join("core.hpp");
-        fs::write(
-            &core_hpp,
-            "#pragma once\nextern \"C\" int core_value(int x);\n",
-        )
-        .expect("write core.hpp");
+        fs::write(&core_hpp, "#pragma once\nextern \"C\" int core_value(int x);\n").expect("write core.hpp");
 
         let core_cpp = src_dir.join("core.cpp");
         let app_cpp = src_dir.join("app.cpp");
-        fs::write(
-            &core_cpp,
-            "#include \"core.hpp\"\nextern \"C\" int core_value(int x) { return x + 7; }\n",
-        )
-        .expect("write core.cpp");
+        fs::write(&core_cpp, "#include \"core.hpp\"\nextern \"C\" int core_value(int x) { return x + 7; }\n")
+            .expect("write core.cpp");
         fs::write(
             &app_cpp,
             "#include \"core.hpp\"\n#include <iostream>\nint main() { std::cout << core_value(35) << \"\\n\"; return 0; }\n",
@@ -2228,8 +2069,7 @@ int main() {
             cflags: vec!["-std=c++20".to_owned(), "-O2".to_owned()],
         }];
 
-        let cold = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &BTreeMap::new())
-            .expect("cold C++20 build");
+        let cold = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &BTreeMap::new()).expect("cold C++20 build");
         assert_eq!(cold.compiled_libs, 1);
         assert_eq!(cold.linked_bins, 1);
         assert_eq!(run_binary_stdout(&cold.binary_outputs["app_bin"]), "42");
@@ -2248,22 +2088,17 @@ extern "C"    int   core_value(int x);   // trailing inline comment
         )
         .expect("comment-only edit to core.hpp");
 
-        let comment_only =
-            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &cold.abi_digests)
-                .expect("comment-only header edit build");
+        let comment_only = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &cold.abi_digests)
+            .expect("comment-only header edit build");
         assert_eq!(comment_only.compiled_libs, 0, "{comment_only:?}");
         assert_eq!(comment_only.linked_bins, 0, "{comment_only:?}");
         assert_eq!(comment_only.skipped_unchanged, 2, "{comment_only:?}");
 
         // Real declaration change in core.hpp MUST invalidate and rebuild!
-        fs::write(
-            &core_hpp,
-            "#pragma once\nextern \"C\" int core_value(int x);\nextern \"C\" int core_other(void);\n",
-        )
-        .expect("real header edit");
-        let real_edit =
-            execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &comment_only.abi_digests)
-                .expect("real header edit build");
+        fs::write(&core_hpp, "#pragma once\nextern \"C\" int core_value(int x);\nextern \"C\" int core_other(void);\n")
+            .expect("real header edit");
+        let real_edit = execute_cpp_abi_cutoff_pipeline(&libs, &bins, &out_dir, &comment_only.abi_digests)
+            .expect("real header edit build");
         assert_eq!(real_edit.compiled_libs, 1, "{real_edit:?}");
         assert_eq!(real_edit.linked_bins, 1, "{real_edit:?}");
     }
@@ -2279,21 +2114,11 @@ extern "C"    int   core_value(int x);   // trailing inline comment
         fs::create_dir_all(&inc_dir).expect("mkdir include");
 
         let core_hpp = inc_dir.join("core.hpp");
-        fs::write(
-            &core_hpp,
-            "#pragma once\nextern \"C\" int core_compute(int seed);\n",
-        )
-        .expect("write core.hpp");
-        fs::write(
-            inc_dir.join("mid1.hpp"),
-            "#pragma once\nextern \"C\" int mid1_compute(int seed);\n",
-        )
-        .expect("write mid1.hpp");
-        fs::write(
-            inc_dir.join("mid2.hpp"),
-            "#pragma once\nextern \"C\" int mid2_compute(int seed);\n",
-        )
-        .expect("write mid2.hpp");
+        fs::write(&core_hpp, "#pragma once\nextern \"C\" int core_compute(int seed);\n").expect("write core.hpp");
+        fs::write(inc_dir.join("mid1.hpp"), "#pragma once\nextern \"C\" int mid1_compute(int seed);\n")
+            .expect("write mid1.hpp");
+        fs::write(inc_dir.join("mid2.hpp"), "#pragma once\nextern \"C\" int mid2_compute(int seed);\n")
+            .expect("write mid2.hpp");
 
         let shared_preamble = r#"// Shared C++20 STL preamble
 /* Multi-line leading comment */
@@ -2416,15 +2241,11 @@ int main() {{
                 cflags: flags,
             }],
         };
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
-        )
-        .expect("write manifest");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).expect("encode manifest"))
+            .expect("write manifest");
 
         // 1. Cold build synthesizes .cas/pch/<key>/preamble.hpp.gch and builds all 4 targets.
-        let cold =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("cold PCH C++20 build");
+        let cold = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("cold PCH C++20 build");
         assert_eq!(cold.compiled_libs, 3, "{cold:?}");
         assert_eq!(cold.linked_bins, 1, "{cold:?}");
         let app_bin = cold.binary_outputs["app_bin"].clone();
@@ -2440,41 +2261,23 @@ int main() {{
             .map(|e| e.path().join("preamble.hpp.gch"))
             .filter(|p| p.is_file())
             .collect();
-        assert_eq!(
-            pch_gchs.len(),
-            1,
-            "expected exactly 1 synthesized preamble.hpp.gch, found {pch_gchs:?}"
-        );
-        let gch_mtime_cold = fs::metadata(&pch_gchs[0])
-            .expect("stat gch")
-            .modified()
-            .expect("gch mtime");
+        assert_eq!(pch_gchs.len(), 1, "expected exactly 1 synthesized preamble.hpp.gch, found {pch_gchs:?}");
+        let gch_mtime_cold = fs::metadata(&pch_gchs[0]).expect("stat gch").modified().expect("gch mtime");
 
         // 2. Warm no-op build reuses the .gch without rebuilding it.
-        let warm =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("warm PCH C++20 build");
+        let warm = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("warm PCH C++20 build");
         assert_eq!(warm.compiled_libs, 0, "{warm:?}");
         assert_eq!(warm.linked_bins, 0, "{warm:?}");
         assert_eq!(warm.skipped_unchanged, 4, "{warm:?}");
-        let gch_mtime_warm = fs::metadata(&pch_gchs[0])
-            .expect("stat gch warm")
-            .modified()
-            .expect("gch mtime warm");
-        assert_eq!(
-            gch_mtime_cold, gch_mtime_warm,
-            "warm run must reuse existing preamble.hpp.gch"
-        );
+        let gch_mtime_warm = fs::metadata(&pch_gchs[0]).expect("stat gch warm").modified().expect("gch mtime warm");
+        assert_eq!(gch_mtime_cold, gch_mtime_warm, "warm run must reuse existing preamble.hpp.gch");
 
         // 3. Private .cpp edit preserves ABI early cutoff AND reuses the PCH.
         fs::write(&core_cpp, &core_private_edit).expect("write private edit");
-        let priv_edit =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("private edit build");
+        let priv_edit = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("private edit build");
         assert_eq!(priv_edit.compiled_libs, 1, "{priv_edit:?}");
         assert_eq!(priv_edit.linked_bins, 0, "{priv_edit:?}");
-        assert!(
-            priv_edit.skipped_downstream_via_abi_cutoff >= 2,
-            "{priv_edit:?}"
-        );
+        assert!(priv_edit.skipped_downstream_via_abi_cutoff >= 2, "{priv_edit:?}");
         assert_eq!(priv_edit.abi_digests["core"], cold.abi_digests["core"]);
         // helper_sum({10,11,12}) = 133 -> mid1 = 134, mid2 = 135
         assert_eq!(run_binary_stdout(&app_bin), "pch=134:135");
@@ -2485,15 +2288,13 @@ int main() {{
             "#pragma once\n// doc comment only\n/* block comment */\nextern \"C\" int core_compute(int seed);\n",
         )
         .expect("comment-only edit core.hpp");
-        let comment_only =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("comment-only build");
+        let comment_only = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("comment-only build");
         assert_eq!(comment_only.compiled_libs, 0, "{comment_only:?}");
         assert_eq!(comment_only.linked_bins, 0, "{comment_only:?}");
 
         // 5. Breaking ABI edit rebuilds downstream libs cleanly.
         fs::write(&core_cpp, &core_branch_b_abi_break).expect("write ABI break");
-        let branch_b =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("ABI break build");
+        let branch_b = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("ABI break build");
         assert_ne!(branch_b.abi_digests["core"], cold.abi_digests["core"]);
         assert_eq!(branch_b.compiled_libs, 3, "{branch_b:?}");
         // core_compute(10) = 60 -> mid1 = 61, mid2 = 62
@@ -2501,8 +2302,7 @@ int main() {{
 
         // 6. Branch ping-pong back to Branch A: 0 compiles, 0 links via .cas/!
         fs::write(&core_cpp, &core_branch_a).expect("restore branch A");
-        let back_to_a =
-            execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("restore branch A");
+        let back_to_a = execute_cpp_abi_manifest_file(&manifest_path, &out_dir).expect("restore branch A");
         assert_eq!(back_to_a.compiled_libs, 0, "{back_to_a:?}");
         assert_eq!(back_to_a.linked_bins, 0, "{back_to_a:?}");
         assert_eq!(back_to_a.abi_digests, cold.abi_digests);

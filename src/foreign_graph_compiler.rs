@@ -266,18 +266,18 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
                 "dependency order references an absent node",
             )
         })?;
-        let mut unit = compile_node(
+        let mut unit = compile_node(CompileNodeContext {
             node,
             graph,
             target_store_prefix,
             execution_profile,
-            &payloads,
-            &identities,
-            &known_hdms,
-            &path_maps,
-            &exact_index,
+            payloads: &payloads,
+            identities: &identities,
+            known_hdms: &known_hdms,
+            path_maps: &path_maps,
+            exact_index: &exact_index,
             preserve_cache_paths,
-        )?;
+        })?;
         let output_paths = exact_output_paths(&unit.derivation, target_store_prefix, &node.node_id)?;
         insert_exact_path(
             &mut path_maps.derivations,
@@ -611,19 +611,32 @@ fn compile_fixed_output_seed_requirements(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_node(
-    node: &ForeignDerivationNode,
-    graph: &ForeignDerivationGraph,
-    target_store_prefix: &str,
-    execution_profile: &ExecutionProfile,
-    payloads: &BTreeMap<&str, &SourcePayload>,
-    identities: &BTreeMap<String, CompiledIdentity>,
-    known_hdms: &BTreeMap<String, [u8; 32]>,
-    path_maps: &ExactForeignPathMaps,
-    exact_index: &ExactPathIndex,
+struct CompileNodeContext<'a> {
+    node: &'a ForeignDerivationNode,
+    graph: &'a ForeignDerivationGraph,
+    target_store_prefix: &'a str,
+    execution_profile: &'a ExecutionProfile,
+    payloads: &'a BTreeMap<&'a str, &'a SourcePayload>,
+    identities: &'a BTreeMap<String, CompiledIdentity>,
+    known_hdms: &'a BTreeMap<String, [u8; 32]>,
+    path_maps: &'a ExactForeignPathMaps,
+    exact_index: &'a ExactPathIndex,
     preserve_cache_paths: bool,
-) -> Result<CompiledForeignUnit, ImportDiagnostic> {
+}
+
+fn compile_node(ctx: CompileNodeContext<'_>) -> Result<CompiledForeignUnit, ImportDiagnostic> {
+    let CompileNodeContext {
+        node,
+        graph,
+        target_store_prefix,
+        execution_profile,
+        payloads,
+        identities,
+        known_hdms,
+        path_maps,
+        exact_index,
+        preserve_cache_paths,
+    } = ctx;
     validate_node_compile_surface(node)?;
     let builtin = lower_foreign_builtin(node, payloads)?;
     let builder = rewrite_store_objects(

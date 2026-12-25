@@ -74,14 +74,16 @@ pub struct DriverPolicy {
     pub receipt_dir: PathBuf,
 }
 
-// Keep the wire envelope unboxed; boxing adds allocation without changing serialized protocol
-// bytes.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Operation {
-    Lookup { base_key: String },
-    Publish { record: CcRecord, object: Option<Vec<u8>> },
+    Lookup {
+        base_key: String,
+    },
+    Publish {
+        record: Box<CcRecord>,
+        object: Option<Vec<u8>>,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -462,7 +464,10 @@ impl Publication<'_> {
             "only a successful compilation publishes object bytes"
         );
         if let Some(socket) = self.socket {
-            let response = request(socket, Operation::Publish { record, object })?;
+            let response = request(socket, Operation::Publish {
+                record: Box::new(record),
+                object,
+            })?;
             if !response.accepted {
                 return Err(Error::Protocol("cc-publication-declined".into()));
             }
@@ -1462,7 +1467,7 @@ mod tests {
             Request {
                 schema: CC_PROTOCOL_SCHEMA.into(),
                 operation: Operation::Publish {
-                    record: record.clone(),
+                    record: Box::new(record.clone()),
                     object: Some(payload.clone()),
                 },
             },
@@ -1484,7 +1489,7 @@ mod tests {
             Request {
                 schema: CC_PROTOCOL_SCHEMA.into(),
                 operation: Operation::Publish {
-                    record,
+                    record: Box::new(record),
                     object: Some(payload),
                 },
             },

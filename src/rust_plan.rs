@@ -19727,7 +19727,6 @@ fn normalize_path_string(path: &Path) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::cloned_ref_to_slice_refs)]
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -25517,7 +25516,7 @@ unix_dep = { path = "../unix-dep" }
             &plan_options,
             &empty_unit_graph(),
             &packages,
-            &[package_id.clone()],
+            std::slice::from_ref(&package_id),
             &source_closure,
             &empty_registry_planning(),
             &empty_git_planning(),
@@ -25592,7 +25591,7 @@ unix_dep = { path = "../unix-dep" }
             &plan_options,
             &empty_unit_graph(),
             &packages,
-            &[package_id.clone()],
+            std::slice::from_ref(&package_id),
             &source_closure,
             &empty_registry_planning(),
             &empty_git_planning(),
@@ -25657,7 +25656,7 @@ unix_dep = { path = "../unix-dep" }
             &plan_options,
             &empty_unit_graph(),
             &packages,
-            &[package_id.clone()],
+            std::slice::from_ref(&package_id),
             &source_closure,
             &empty_registry_planning(),
             &empty_git_planning(),
@@ -25753,7 +25752,7 @@ unix_dep = { path = "../unix-dep" }
             &plan_options,
             &empty_unit_graph(),
             &packages,
-            &[package_id.clone()],
+            std::slice::from_ref(&package_id),
             &source_closure,
             &empty_registry_planning(),
             &empty_git_planning(),
@@ -27722,7 +27721,7 @@ unix_dep = { path = "../unix-dep" }
             &plan_options,
             &empty_unit_graph(),
             &packages,
-            &[package_id.clone()],
+            std::slice::from_ref(&package_id),
             &closure,
             &empty_registry_planning(),
             &empty_git_planning(),

@@ -444,7 +444,7 @@ fn rooted_directory(root: &Path, member: &str) -> Result<PathBuf, RunError> {
 
 // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
 // I3).
-#[allow(dead_code)]
+#[cfg(test)]
 fn observe_phase(
     prepared: &PreparedRecipe,
     step: &RecipeStep,
@@ -1194,7 +1194,6 @@ pub(crate) fn run(
     Ok(RecipeRun {
         outputs: execution.outputs,
         completions: execution.completions,
-        phase_outcomes: execution.phase_outcomes,
     })
 }
 fn launch(

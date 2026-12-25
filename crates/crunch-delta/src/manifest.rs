@@ -192,7 +192,7 @@ async fn build_receiver_manifest_lossy_with_store(
             continue;
         }
         walk_local_nodes_lossy(
-            vec![seed_child_node(&output.root)],
+            seed_child_node(&output.root).into_iter().collect(),
             lossy_frontiers,
             services,
             &exact_candidates,
@@ -263,7 +263,7 @@ async fn build_receiver_manifest_probabilistic_with_store(
             continue;
         }
         walk_local_nodes_probabilistic(
-            vec![seed_child_node(&output.root)],
+            seed_child_node(&output.root).into_iter().collect(),
             probabilistic_frontiers,
             services,
             &exact_candidates,
@@ -352,27 +352,29 @@ impl ProbabilisticSenderCandidates {
     }
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn collect_sender_candidates(
     node: &ArtifactNode,
     directory_digests: &mut HashSet<B3Digest>,
     blob_digests: &mut HashSet<B3Digest>,
     chunk_digests: &mut HashSet<B3Digest>,
 ) {
-    match node {
-        ArtifactNode::Directory(directory) => {
-            directory_digests.insert(b3_digest_from_delta(directory.digest));
-            for child in &directory.children {
-                collect_sender_candidates(child, directory_digests, blob_digests, chunk_digests);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            ArtifactNode::Directory(directory) => {
+                directory_digests.insert(b3_digest_from_delta(directory.digest));
+                for child in directory.children.iter().rev() {
+                    stack.push(child);
+                }
             }
-        }
-        ArtifactNode::Blob(blob) => {
-            blob_digests.insert(b3_digest_from_delta(blob.digest));
-            for chunk in &blob.chunks {
-                chunk_digests.insert(b3_digest_from_delta(chunk.digest));
+            ArtifactNode::Blob(blob) => {
+                blob_digests.insert(b3_digest_from_delta(blob.digest));
+                for chunk in &blob.chunks {
+                    chunk_digests.insert(b3_digest_from_delta(chunk.digest));
+                }
             }
+            ArtifactNode::Symlink { .. } => {}
         }
-        ArtifactNode::Symlink { .. } => {}
     }
 }
 
@@ -408,27 +410,29 @@ fn apply_frontier_hits(
     }
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn collect_lossy_sender_candidates(
     node: &ArtifactNode,
     directory_buckets: &mut HashSet<u8>,
     blob_buckets: &mut HashSet<u8>,
     chunk_buckets: &mut HashSet<u8>,
 ) {
-    match node {
-        ArtifactNode::Directory(directory) => {
-            directory_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(directory.digest)));
-            for child in &directory.children {
-                collect_lossy_sender_candidates(child, directory_buckets, blob_buckets, chunk_buckets);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            ArtifactNode::Directory(directory) => {
+                directory_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(directory.digest)));
+                for child in directory.children.iter().rev() {
+                    stack.push(child);
+                }
             }
-        }
-        ArtifactNode::Blob(blob) => {
-            blob_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(blob.digest)));
-            for chunk in &blob.chunks {
-                chunk_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(chunk.digest)));
+            ArtifactNode::Blob(blob) => {
+                blob_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(blob.digest)));
+                for chunk in &blob.chunks {
+                    chunk_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(chunk.digest)));
+                }
             }
+            ArtifactNode::Symlink { .. } => {}
         }
-        ArtifactNode::Symlink { .. } => {}
     }
 }
 
@@ -523,7 +527,7 @@ async fn walk_local_node(
 ) -> Result<(), ManifestError> {
     debug_assert!(chunk_profile.min_chunk_bytes > 0);
     debug_assert!(!manifest.store_prefix.is_empty());
-    let mut pending = vec![seed_child_node(node)];
+    let mut pending: Vec<Node> = seed_child_node(node).into_iter().collect();
     while let Some(next) = pending.pop() {
         match next {
             Node::Directory { digest, .. } => {
@@ -985,73 +989,87 @@ impl BlobWriter for FixtureBlobWriter {
     }
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn collect_recursive_directories(
     digest: &B3Digest,
     directories: &HashMap<B3Digest, Directory>,
     items: &mut Vec<Directory>,
 ) {
-    let Some(directory) = directories.get(digest).cloned() else {
-        return;
-    };
-    for (_name, child) in directory.nodes() {
-        if let Node::Directory { digest, .. } = child {
-            collect_recursive_directories(digest, directories, items);
+    let mut stack = vec![(*digest, false)];
+    while let Some((current_digest, children_expanded)) = stack.pop() {
+        let Some(directory) = directories.get(&current_digest).cloned() else {
+            continue;
+        };
+        if children_expanded {
+            items.push(directory);
+            continue;
+        }
+        stack.push((current_digest, true));
+        let child_digests: Vec<B3Digest> = directory
+            .nodes()
+            .filter_map(|(_name, child)| match child {
+                Node::Directory { digest, .. } => Some(*digest),
+                _ => None,
+            })
+            .collect();
+        for child_digest in child_digests.into_iter().rev() {
+            stack.push((child_digest, false));
         }
     }
-    items.push(directory);
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
-#[allow(tigerstyle::no_unwrap)] // fixture construction with hardcoded valid values
-#[allow(tigerstyle::unbounded_collection_growth)] // fixture maps bounded by fixture tree size
 fn seed_node(
     node: &ArtifactNode,
     directories: &mut HashMap<B3Digest, Directory>,
     blobs: &mut HashMap<B3Digest, Vec<ChunkMeta>>,
 ) {
-    match node {
-        ArtifactNode::Directory(directory) => {
-            let mut entries = Vec::new();
-            for (index, child) in directory.children.iter().enumerate() {
-                seed_node(child, directories, blobs);
-                let name_text = format!("n{index}");
-                let name = PathComponent::try_from(name_text.as_str()).expect("synthetic path component");
-                entries.push((name, seed_child_node(child)));
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            ArtifactNode::Directory(directory) => {
+                let mut entries = Vec::with_capacity(directory.children.len());
+                for (index, child) in directory.children.iter().enumerate() {
+                    stack.push(child);
+                    let name_text = format!("n{index}");
+                    if let (Ok(name), Some(child_node)) =
+                        (PathComponent::try_from(name_text.as_str()), seed_child_node(child))
+                    {
+                        entries.push((name, child_node));
+                    }
+                }
+                if let Ok(dir) = Directory::try_from_iter(entries) {
+                    directories.insert(b3_digest_from_delta(directory.digest), dir);
+                }
             }
-            let dir = Directory::try_from_iter(entries).expect("fixture directory must be valid");
-            directories.insert(b3_digest_from_delta(directory.digest), dir);
+            ArtifactNode::Blob(blob) => {
+                let chunk_meta = blob
+                    .chunks
+                    .iter()
+                    .map(|chunk| ChunkMeta {
+                        digest: Bytes::copy_from_slice(b3_digest_from_delta(chunk.digest).as_ref()),
+                        size: chunk.size_bytes,
+                    })
+                    .collect::<Vec<_>>();
+                blobs.insert(b3_digest_from_delta(blob.digest), chunk_meta);
+            }
+            ArtifactNode::Symlink { .. } => {}
         }
-        ArtifactNode::Blob(blob) => {
-            let chunk_meta = blob
-                .chunks
-                .iter()
-                .map(|chunk| ChunkMeta {
-                    digest: Bytes::copy_from_slice(b3_digest_from_delta(chunk.digest).as_ref()),
-                    size: chunk.size_bytes,
-                })
-                .collect::<Vec<_>>();
-            blobs.insert(b3_digest_from_delta(blob.digest), chunk_meta);
-        }
-        ArtifactNode::Symlink { .. } => {}
     }
 }
 
-#[allow(tigerstyle::no_unwrap)] // fixture construction with hardcoded valid values
-fn seed_child_node(node: &ArtifactNode) -> Node {
+fn seed_child_node(node: &ArtifactNode) -> Option<Node> {
     match node {
-        ArtifactNode::Directory(directory) => Node::Directory {
+        ArtifactNode::Directory(directory) => Some(Node::Directory {
             digest: b3_digest_from_delta(directory.digest),
             size: directory.children.len() as u64,
-        },
-        ArtifactNode::Blob(blob) => Node::File {
+        }),
+        ArtifactNode::Blob(blob) => Some(Node::File {
             digest: b3_digest_from_delta(blob.digest),
             size: blob.size_bytes,
             executable: false,
-        },
-        ArtifactNode::Symlink { target } => Node::Symlink {
-            target: SymlinkTarget::try_from(target.as_str()).expect("fixture symlink target"),
-        },
+        }),
+        ArtifactNode::Symlink { target } => Some(Node::Symlink {
+            target: SymlinkTarget::try_from(target.as_str()).ok()?,
+        }),
     }
 }
 

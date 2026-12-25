@@ -186,7 +186,7 @@ fn realize(args: &TestArgs, ctx: &RunContext, request: SelectedRequest) -> Resul
     admit_inputs(&request.target, &config)?;
     let request = crunch_test::write_recipe(request, &recipe).map_err(RunError::Internal)?;
     let result = match crate::build_cmd::run_test_build(&config)? {
-        crate::build_cmd::TestBuildCompletion::Completed(result) => result,
+        crate::build_cmd::TestBuildCompletion::Completed(result) => *result,
         crate::build_cmd::TestBuildCompletion::CancelledAfterTeardown => {
             return Err(RunError::Reported(130));
         }

@@ -13,14 +13,11 @@ pub mod fastcdc;
 #[allow(tigerstyle::no_recursion)] // fixture tree walks: bounded by fixture tree depth
 #[allow(tigerstyle::ambiguous_params)] // fixture functions: param names are descriptive
 mod fixtures;
-#[allow(tigerstyle::no_recursion)] // tree-walking traversals bounded by castore node depth
-#[allow(tigerstyle::no_unwrap)] // fixture seed construction with hardcoded valid values
 mod manifest;
 mod model;
 mod negotiation;
 mod planner;
 pub mod store_transfer;
-#[allow(tigerstyle::no_recursion)] // tree-walking traversals bounded by castore node depth
 mod substitution;
 
 pub use crunch_delta_core::ChunkDeltaPlan;

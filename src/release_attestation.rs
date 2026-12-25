@@ -175,22 +175,32 @@ pub(crate) fn create_release_attestation(
 
 // Compatibility boundary shared by CLI release and attestation commands; each
 // caller names the values before crossing into this persisted-schema shell.
-#[allow(
-    tigerstyle::ambiguous_params,
-    tigerstyle::too_many_parameters,
-    reason = "preserve the existing cross-command witness creation boundary"
-)]
+pub(crate) struct WitnessAttestationRequest<'a> {
+    pub(crate) verification_dir: &'a Path,
+    pub(crate) rebuilt_binary_paths: &'a [PathBuf],
+    pub(crate) witness_identity: Option<&'a str>,
+    pub(crate) system: &'a str,
+    pub(crate) toolchain: &'a str,
+    pub(crate) host_class: &'a str,
+    pub(crate) source_acquisition_mode: &'a str,
+    pub(crate) signing_key_path: Option<&'a Path>,
+    pub(crate) state_dir: &'a Path,
+}
+
 pub(crate) fn create_witness_attestation(
-    verification_dir: &Path,
-    rebuilt_binary_paths: &[PathBuf],
-    witness_identity: Option<&str>,
-    system: &str,
-    toolchain: &str,
-    host_class: &str,
-    source_acquisition_mode: &str,
-    signing_key_path: Option<&Path>,
-    state_dir: &Path,
+    request: WitnessAttestationRequest<'_>,
 ) -> Result<CreatedWitnessAttestation, RunError> {
+    let WitnessAttestationRequest {
+        verification_dir,
+        rebuilt_binary_paths,
+        witness_identity,
+        system,
+        toolchain,
+        host_class,
+        source_acquisition_mode,
+        signing_key_path,
+        state_dir,
+    } = request;
     let (release_attestation, _stored_path) = load_release_attestation_document(verification_dir)?;
     let keypair = load_or_generate_signing_keypair(signing_key_path, state_dir, true)?;
     let signer_key_name = keypair.verifying_key.name().to_string();

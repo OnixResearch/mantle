@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::no_unwrap)]
-
 //! Bootstrap capability execution and independent output verification.
 use std::path::Path;
 
@@ -18,6 +12,74 @@ use mantle_application_contract::bootstrap_effects::plan_bootstrap_effects;
 use mantle_application_contract::classify_observations;
 
 use crate::errors::RunError;
+
+/// Error representation for invoking a bootstrap capability that was not planned in the ledger.
+pub(crate) trait UnplannedBootstrapEffect {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self;
+}
+
+impl UnplannedBootstrapEffect for RunError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Internal(format!("bootstrap capability `{}` must be planned before execution", effect.id()))
+    }
+}
+
+impl UnplannedBootstrapEffect for std::io::Error {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::other(format!("bootstrap capability `{}` must be planned before execution", effect.id()))
+    }
+}
+
+impl UnplannedBootstrapEffect for String {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        format!("bootstrap capability `{}` must be planned before execution", effect.id())
+    }
+}
+
+impl UnplannedBootstrapEffect for crate::elf_dynamic_fixup_shell::FileFixupError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Publication(format!("bootstrap capability `{}` must be planned before execution", effect.id()))
+    }
+}
+
+impl UnplannedBootstrapEffect for crate::protected_exec::Stage0InventoryGenerationError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Io {
+            path: std::path::PathBuf::from(effect.id()),
+            message: format!("bootstrap capability `{}` must be planned before execution", effect.id()),
+        }
+    }
+}
+
+impl UnplannedBootstrapEffect for crate::rust_source_provider::RustSourceProviderError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Validate(format!("bootstrap capability `{}` must be planned before execution", effect.id()))
+    }
+}
+
+impl UnplannedBootstrapEffect for crate::source_root_provider::MaterializationError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Build(format!("bootstrap capability `{}` must be planned before execution", effect.id()))
+    }
+}
+
+impl UnplannedBootstrapEffect for crate::stagex_mes_lib::MesLibraryPlanError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Io {
+            action: format!("bootstrap capability `{}` must be planned before execution", effect.id()),
+            source: std::io::Error::other(format!(
+                "bootstrap capability `{}` must be planned before execution",
+                effect.id()
+            )),
+        }
+    }
+}
+
+impl UnplannedBootstrapEffect for crate::stagex_provider::StagexProviderError {
+    fn unplanned_bootstrap_effect(effect: BootstrapEffect) -> Self {
+        Self::Publication(format!("bootstrap capability `{}` must be planned before execution", effect.id()))
+    }
+}
 
 /// Every boundary is admitted before the first capability is invoked.
 pub(crate) struct BootstrapPort {
@@ -45,16 +107,14 @@ impl BootstrapPort {
     }
 
     /// Invoke an admitted capability and retain its actual return, including failure.
-    pub(crate) fn call<T, E>(
+    pub(crate) fn call<T, E: UnplannedBootstrapEffect>(
         &mut self,
         effect: BootstrapEffect,
         capability: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let observation = self
-            .observations
-            .iter_mut()
-            .find(|item| item.effect_id.0 == effect.id())
-            .expect("bootstrap capability must be planned before execution");
+        let Some(observation) = self.observations.iter_mut().find(|item| item.effect_id.0 == effect.id()) else {
+            return Err(E::unplanned_bootstrap_effect(effect));
+        };
         debug_assert_eq!(observation.effect_id.0, effect.id());
         let result = capability();
         record_outcome(observation, effect, result.is_err());
@@ -62,16 +122,14 @@ impl BootstrapPort {
         result
     }
 
-    pub(crate) async fn call_async<T, E>(
+    pub(crate) async fn call_async<T, E: UnplannedBootstrapEffect>(
         &mut self,
         effect: BootstrapEffect,
         capability: impl core::future::Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
-        let observation = self
-            .observations
-            .iter_mut()
-            .find(|item| item.effect_id.0 == effect.id())
-            .expect("bootstrap capability must be planned before execution");
+        let Some(observation) = self.observations.iter_mut().find(|item| item.effect_id.0 == effect.id()) else {
+            return Err(E::unplanned_bootstrap_effect(effect));
+        };
         debug_assert_eq!(observation.effect_id.0, effect.id());
         let result = capability.await;
         record_outcome(observation, effect, result.is_err());
@@ -197,4 +255,22 @@ fn hash_persisted_bytes(path: &Path, expected_bytes: usize) -> (Result<blake3::H
     debug_assert!(read_bytes <= limit_bytes);
     debug_assert!(read_bound > limit_bytes);
     (digest, read_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unplanned_capability_fails_closed_without_invoking_closure() {
+        let mut port = BootstrapPort::new(&[(BootstrapEffect::ReadInput, 1)]).expect("valid plan");
+        let mut invoked = false;
+        let result: Result<(), RunError> = port.call(BootstrapEffect::WriteOutput, || {
+            invoked = true;
+            Ok(())
+        });
+        assert!(!invoked, "unplanned capability closure must never execute");
+        let err = result.expect_err("unplanned capability must return an error");
+        assert!(err.to_string().contains("must be planned before execution"));
+    }
 }

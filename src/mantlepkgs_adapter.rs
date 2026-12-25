@@ -133,7 +133,14 @@ pub(crate) fn merge_buildable_packages(
                     "the producer package has no manifest selector",
                 )
             })?;
-        merge_graph(graph, &mut roots, &mut nodes, &mut payloads, &mut unsupported, &mut frontend, &mut hash_domains)?;
+        merge_graph(graph, &mut MergedGraphState {
+            roots: &mut roots,
+            nodes: &mut nodes,
+            payloads: &mut payloads,
+            unsupported: &mut unsupported,
+            frontend: &mut frontend,
+            hash_domains: &mut hash_domains,
+        })?;
         entries.push(merged_index_entry(index, selector)?);
     }
     entries.sort();
@@ -252,16 +259,24 @@ fn collect_declared_blockers(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn merge_graph(
-    graph: &ForeignDerivationGraph,
-    roots: &mut BTreeSet<String>,
-    nodes: &mut BTreeMap<String, ForeignDerivationNode>,
-    payloads: &mut BTreeMap<String, SourcePayload>,
-    unsupported: &mut BTreeSet<UnsupportedFeature>,
-    frontend: &mut BTreeSet<FrontendMetadata>,
-    hash_domains: &mut BTreeSet<HashDomainRecord>,
-) -> Result<(), CatalogBlocker> {
+struct MergedGraphState<'a> {
+    roots: &'a mut BTreeSet<String>,
+    nodes: &'a mut BTreeMap<String, ForeignDerivationNode>,
+    payloads: &'a mut BTreeMap<String, SourcePayload>,
+    unsupported: &'a mut BTreeSet<UnsupportedFeature>,
+    frontend: &'a mut BTreeSet<FrontendMetadata>,
+    hash_domains: &'a mut BTreeSet<HashDomainRecord>,
+}
+
+fn merge_graph(graph: &ForeignDerivationGraph, state: &mut MergedGraphState<'_>) -> Result<(), CatalogBlocker> {
+    let MergedGraphState {
+        roots,
+        nodes,
+        payloads,
+        unsupported,
+        frontend,
+        hash_domains,
+    } = state;
     roots.extend(graph.root_derivation_ids.iter().cloned());
     unsupported.extend(graph.unsupported_features.iter().cloned());
     frontend.extend(graph.frontend_metadata.iter().cloned());

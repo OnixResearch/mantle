@@ -1683,7 +1683,7 @@ fn extract_ucan_header<'a>(header_lines: &[&'a str]) -> Option<Result<&'a str, &
         if !name.trim().eq_ignore_ascii_case("authorization") {
             return None;
         }
-        let scheme = val.trim().split_whitespace().next().unwrap_or("");
+        let scheme = val.split_whitespace().next().unwrap_or("");
         if !scheme.eq_ignore_ascii_case("ucan") {
             return None;
         }
@@ -1754,27 +1754,40 @@ fn handle_connection(
 ) -> Result<(), CasServerError> {
     handle_connection_with_timeout(
         stream,
+        CasConnectionContext {
+            local_addr,
+            store,
+            metrics,
+            transport_mode,
+            read_through,
+            auth,
+        },
+        DEFAULT_IO_TIMEOUT,
+    )
+}
+
+struct CasConnectionContext<'a> {
+    local_addr: SocketAddrV4,
+    store: &'a CasDirectoryStore,
+    metrics: &'a CasMetrics,
+    transport_mode: CasTransportMode,
+    read_through: Option<&'a CasReadThroughConfig>,
+    auth: PutAuthConfig<'a>,
+}
+
+fn handle_connection_with_timeout(
+    mut stream: TcpStream,
+    ctx: CasConnectionContext<'_>,
+    io_timeout: Duration,
+) -> Result<(), CasServerError> {
+    let CasConnectionContext {
         local_addr,
         store,
         metrics,
         transport_mode,
         read_through,
         auth,
-        DEFAULT_IO_TIMEOUT,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_connection_with_timeout(
-    mut stream: TcpStream,
-    local_addr: SocketAddrV4,
-    store: &CasDirectoryStore,
-    metrics: &CasMetrics,
-    transport_mode: CasTransportMode,
-    read_through: Option<&CasReadThroughConfig>,
-    auth: PutAuthConfig<'_>,
-    io_timeout: Duration,
-) -> Result<(), CasServerError> {
+    } = ctx;
     configure_stream_timeouts(&stream, io_timeout)?;
     let peer_is_loopback = stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
     let deadline = Instant::now() + io_timeout;

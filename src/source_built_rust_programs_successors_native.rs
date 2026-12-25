@@ -140,19 +140,32 @@ pub(crate) fn extend_environment(
     }
     Ok(())
 }
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule(
-    request: &AuthoringRequest<'_>,
-    id: &str,
-    executable: ArtifactRef,
-    package: ArtifactRef,
-    compiler: ArtifactRef,
-    helper: ArtifactRef,
-    mut environment: BTreeMap<String, RecipeWord>,
-    mut inputs: BTreeMap<String, ArtifactRef>,
-    slots: usize,
-    generated: &BTreeMap<String, ArtifactRef>,
-) -> Result<ScriptRun, RunError> {
+pub(crate) struct NativeScheduleRequest<'a> {
+    pub(crate) request: &'a AuthoringRequest<'a>,
+    pub(crate) id: &'a str,
+    pub(crate) executable: ArtifactRef,
+    pub(crate) package: ArtifactRef,
+    pub(crate) compiler: ArtifactRef,
+    pub(crate) helper: ArtifactRef,
+    pub(crate) environment: BTreeMap<String, RecipeWord>,
+    pub(crate) inputs: BTreeMap<String, ArtifactRef>,
+    pub(crate) slots: usize,
+    pub(crate) generated: &'a BTreeMap<String, ArtifactRef>,
+}
+
+pub(crate) fn schedule(params: NativeScheduleRequest<'_>) -> Result<ScriptRun, RunError> {
+    let NativeScheduleRequest {
+        request,
+        id,
+        executable,
+        package,
+        compiler,
+        helper,
+        mut environment,
+        mut inputs,
+        slots,
+        generated,
+    } = params;
     for reference in [&executable, &package, &compiler, &helper] {
         require(reference)?;
     }
@@ -193,17 +206,14 @@ pub(crate) fn schedule(
         steps: Vec::new(), timeout_groups: Vec::new(), roots: Vec::new(), exports: BTreeMap::new(), semantic_roots: BTreeMap::new(),
     };
     let initial = initial_workspace(&mut recipe, id, helper.clone(), runtime_tree.clone(), &logical_out, generated)?;
-    let (frame, logical) = script_frame(
-        &mut recipe,
+    let (frame, logical) = script_frame(&mut recipe, &mut inputs, &mut environment, ScriptFrameSpec {
         id,
-        helper.clone(),
-        runtime_tree.clone(),
-        &mut inputs,
-        &mut environment,
-        &logical_out,
+        helper: helper.clone(),
+        runtime: runtime_tree.clone(),
+        logical_out: &logical_out,
         slots,
         per_request,
-    )?;
+    })?;
     inputs.insert("script-frame".into(), frame.clone());
     let readonly = inputs.keys().cloned().collect();
     let mut inventory = world.inventory;
@@ -333,18 +343,29 @@ fn initial_workspace(
     Ok(product(&root, "tree"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn script_frame(
-    recipe: &mut SourceRecipe,
-    id: &str,
+struct ScriptFrameSpec<'a> {
+    id: &'a str,
     helper: ArtifactRef,
     runtime: ArtifactRef,
-    inputs: &mut BTreeMap<String, ArtifactRef>,
-    environment: &mut BTreeMap<String, RecipeWord>,
-    logical_out: &str,
+    logical_out: &'a str,
     slots: usize,
     per_request: usize,
+}
+
+fn script_frame(
+    recipe: &mut SourceRecipe,
+    inputs: &mut BTreeMap<String, ArtifactRef>,
+    environment: &mut BTreeMap<String, RecipeWord>,
+    spec: ScriptFrameSpec<'_>,
 ) -> Result<(ArtifactRef, ArtifactRef), RunError> {
+    let ScriptFrameSpec {
+        id,
+        helper,
+        runtime,
+        logical_out,
+        slots,
+        per_request,
+    } = spec;
     let data = |text: String| RecipeWord {
         parts: vec![WordPart::LiteralData { text }],
     };

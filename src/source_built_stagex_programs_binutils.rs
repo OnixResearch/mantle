@@ -1,6 +1,5 @@
 //! Child-free lowering of the original binutils preparation and native helpers.
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 
 use crate::errors::RunError;
 use crate::source_built_program_authoring::AuthoringRequest;
@@ -38,9 +37,6 @@ const RECIPE: &str = "binutils-2.30-recipe-source";
 
 struct Author<'a> {
     builder: &'a mut TransitionBuilder,
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    ready: BTreeSet<String>,
 }
 
 impl Author<'_> {
@@ -181,90 +177,6 @@ impl Author<'_> {
             },
         })?["result"]
             .clone())
-    }
-
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-    // I3).
-    #[allow(dead_code)]
-    fn workspace(
-        &mut self,
-        tool: &str,
-        id: &str,
-        executable: ArtifactRef,
-        mut inputs: Files,
-        arguments: Vec<RecipeWord>,
-        stdin: Option<ArtifactRef>,
-        code: i32,
-    ) -> Result<Files, RunError> {
-        inputs.insert("executable".into(), executable);
-        let stdin_input = stdin.map(|reference| {
-            inputs.insert("stdin".into(), reference);
-            "stdin".into()
-        });
-        self.add(tool, RecipeStep {
-            id: id.into(),
-            inputs,
-            outputs: BTreeMap::from([
-                ("workspace".into(), spec(ArtifactKind::Tree)),
-                ("stdout".into(), spec(ArtifactKind::Text)),
-                ("stderr".into(), spec(ArtifactKind::Text)),
-                ("exit-status".into(), spec(ArtifactKind::Text)),
-            ]),
-            operation: RecipeOperation::Exec {
-                invocation_input: None,
-                command_state: None,
-                merge_stderr: false,
-                executable_input: "executable".into(),
-                arguments,
-                environment: BTreeMap::new(),
-                runtime_mounts: BTreeMap::new(),
-                cwd_input: None,
-                cwd_output: Some("workspace".into()),
-                output_seeds: BTreeMap::new(),
-                stdin_input,
-                guard: None,
-                exit_policy: RecipeExitPolicy::Exact { code },
-            },
-        })
-    }
-
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-    // I3).
-    #[allow(dead_code)]
-    fn observe(
-        &mut self,
-        tool: &str,
-        id: &str,
-        executable: ArtifactRef,
-        mut inputs: Files,
-        arguments: Vec<RecipeWord>,
-        code: i32,
-    ) -> Result<Files, RunError> {
-        inputs.insert("executable".into(), executable);
-        self.add(tool, RecipeStep {
-            id: id.into(),
-            inputs,
-            outputs: BTreeMap::from([
-                ("stdout".into(), spec(ArtifactKind::Text)),
-                ("stderr".into(), spec(ArtifactKind::Text)),
-                ("exit-status".into(), spec(ArtifactKind::Text)),
-            ]),
-            operation: RecipeOperation::Exec {
-                invocation_input: None,
-                command_state: None,
-                merge_stderr: false,
-                executable_input: "executable".into(),
-                arguments,
-                environment: BTreeMap::new(),
-                runtime_mounts: BTreeMap::new(),
-                cwd_input: None,
-                cwd_output: None,
-                output_seeds: BTreeMap::new(),
-                stdin_input: None,
-                guard: None,
-                exit_policy: RecipeExitPolicy::Exact { code },
-            },
-        })
     }
 
     fn compile(&mut self, tool: &str, id: &str, source: ArtifactRef, path: &str) -> Result<ArtifactRef, RunError> {
@@ -739,10 +651,7 @@ fn parser_sources(author: &mut Author<'_>, native: &NativeHelpers, sources: &mut
 }
 
 pub(super) fn extend(builder: &mut TransitionBuilder, request: &AuthoringRequest<'_>) -> Result<(), RunError> {
-    let mut author = Author {
-        builder,
-        ready: BTreeSet::new(),
-    };
+    let mut author = Author { builder };
     let native = native_helpers(&mut author)?;
     let mut sources = normalize_source(&mut author, &native)?;
     bfd_headers(&mut author, &native, &mut sources)?;

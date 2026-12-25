@@ -31,8 +31,6 @@ pub struct CargoAcquisitionArgs {
     pub jobs: u32,
 }
 
-// This CLI result transfers the admitted vendor by value without a heap allocation.
-#[allow(clippy::large_enum_variant)]
 pub enum Acquisition {
     Inspected,
     Import(Option<VerifiedCargoVendor>),
@@ -86,7 +84,12 @@ pub fn prepare(root: &Path, ctx: &crate::RunContext, args: &CargoAcquisitionArgs
             VerifyingKey::parse(key).map_err(|error| RunError::Internal(format!("acquisition trusted key: {error}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if keys.is_empty() || args.signing_key.is_none() || args.acquisition_report.is_none() {
+    let (Some(_signing_key), Some(report_path)) = (&args.signing_key, &args.acquisition_report) else {
+        return Err(RunError::Internal(
+            "acquisition requires explicit signing key, trusted keys and report path".into(),
+        ));
+    };
+    if keys.is_empty() {
         return Err(RunError::Internal(
             "acquisition requires explicit signing key, trusted keys and report path".into(),
         ));
@@ -94,7 +97,7 @@ pub fn prepare(root: &Path, ctx: &crate::RunContext, args: &CargoAcquisitionArgs
     let config = build_config(root, ctx, args, &keys)?;
     let (verified, report) =
         crate::cargo_acquisition::realize_cargo_acquisition(root, &inputs, config).map_err(structured)?;
-    publish(args.acquisition_report.as_ref().expect("required report checked"), &report)?;
+    publish(report_path, &report)?;
     Ok(Acquisition::Import(Some(verified)))
 }
 

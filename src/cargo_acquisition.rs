@@ -172,9 +172,7 @@ pub struct CargoAcquisitionReport {
     pub non_claims: Vec<String>,
 }
 
-/// Not deserializable and not constructible by consumers. A checksum receipt
-/// or externally supplied JSON build report cannot mint this capability.
-pub struct VerifiedCargoVendor {
+struct VerifiedCargoVendorInner {
     logical_root: String,
     physical_root: PathBuf,
     lock_blake3: String,
@@ -184,24 +182,38 @@ pub struct VerifiedCargoVendor {
     backend: crunch_store::StoreBackend,
     trusted_keys: Vec<nix_compat::narinfo::VerifyingKey>,
 }
+
+/// Not deserializable and not constructible by consumers. A checksum receipt
+/// or externally supplied JSON build report cannot mint this capability.
+pub struct VerifiedCargoVendor {
+    inner: Box<VerifiedCargoVendorInner>,
+}
 impl VerifiedCargoVendor {
     pub fn logical_root(&self) -> &str {
-        &self.logical_root
+        &self.inner.logical_root
     }
     pub fn physical_root(&self) -> &Path {
-        &self.physical_root
+        &self.inner.physical_root
     }
     pub fn lock_blake3(&self) -> &str {
-        &self.lock_blake3
+        &self.inner.lock_blake3
     }
     pub(crate) fn verify_unchanged(&self) -> std::result::Result<(), crate::errors::RunError> {
-        let actual =
-            verify_signed_store_root(&self.logical_root, &self.state_dir, &self.store_dir, &SourceStoreTrust {
-                output_dir: self.physical_root.parent().expect("admitted physical store output has a parent"),
-                backend: self.backend,
-                trusted_keys: &self.trusted_keys,
+        let output_dir =
+            self.inner.physical_root.parent().ok_or_else(|| {
+                crate::errors::RunError::Internal("admitted physical store output has no parent".into())
             })?;
-        if actual != self.attestation {
+        let actual = verify_signed_store_root(
+            &self.inner.logical_root,
+            &self.inner.state_dir,
+            &self.inner.store_dir,
+            &SourceStoreTrust {
+                output_dir,
+                backend: self.inner.backend,
+                trusted_keys: &self.inner.trusted_keys,
+            },
+        )?;
+        if actual != self.inner.attestation {
             return Err(crate::errors::RunError::Internal("acquired vendor signed output identity changed".into()));
         }
         Ok(())
@@ -372,14 +384,16 @@ pub fn realize_cargo_acquisition(
     let plan_output = verify_input(&plan_logical, &config)?;
     verify_emitted_plan(&plan_logical, &digest, &inspection, inputs, &config)?;
     let verified = VerifiedCargoVendor {
-        physical_root: physical_root(&logical, &config)?,
-        logical_root: logical,
-        lock_blake3: inspection.lock_blake3.clone(),
-        attestation: output.clone(),
-        state_dir: config.state_dir,
-        store_dir: config.store_dir,
-        backend: config.backend,
-        trusted_keys: config.trusted_keys,
+        inner: Box::new(VerifiedCargoVendorInner {
+            physical_root: physical_root(&logical, &config)?,
+            logical_root: logical,
+            lock_blake3: inspection.lock_blake3.clone(),
+            attestation: output.clone(),
+            state_dir: config.state_dir,
+            store_dir: config.store_dir,
+            backend: config.backend,
+            trusted_keys: config.trusted_keys,
+        }),
     };
     // Independently check Cargo package and file checksums after signed output
     // verification. Neither check is used as a substitute for the other.

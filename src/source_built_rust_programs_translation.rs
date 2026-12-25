@@ -54,10 +54,6 @@ pub(crate) enum TranslationKind {
     Rlib,
     Bin,
     ProcMacro,
-    // Pending wiring in the source-only preparation path (Cairn
-    // prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    Dylib,
     BuildScript,
 }
 impl TranslationKind {
@@ -66,7 +62,6 @@ impl TranslationKind {
             Self::Rlib => "rlib",
             Self::Bin => "bin",
             Self::ProcMacro => "proc-macro",
-            Self::Dylib => "dylib",
             Self::BuildScript => "build-script",
         }
     }
@@ -439,16 +434,8 @@ pub(crate) struct Native {
     pub(crate) inputs: BTreeMap<String, ArtifactRef>,
     prefixes: BTreeMap<String, String>,
     pub(crate) gcc: ArtifactRef,
-    // Pending wiring in the source-only preparation path (Cairn
-    // prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub(crate) gxx: ArtifactRef,
     pub(crate) splitter: ArtifactRef,
     pub(crate) cc1: ArtifactRef,
-    // Pending wiring in the source-only preparation path (Cairn
-    // prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub(crate) cc1plus: ArtifactRef,
     pub(crate) assembler: ArtifactRef,
     pub(crate) collect2: ArtifactRef,
     pub(crate) ld: ArtifactRef,
@@ -465,7 +452,7 @@ impl Native {
         let gcc = predecessor(request, "native.gcc")?;
         let splitter = predecessor(request, "native.gcc-splitter")?;
         let cc1 = predecessor(request, "native.cc1")?;
-        let gxx = predecessor(request, "native.gxx")?;
+        let _gxx = predecessor(request, "native.gxx")?;
         let cc1plus = predecessor(request, "native.cc1plus")?;
         let assembler = predecessor(request, "native.as")?;
         let collect2 = predecessor(request, "native.collect2-query")?;
@@ -518,10 +505,8 @@ impl Native {
             inputs,
             prefixes,
             gcc,
-            gxx,
             splitter,
             cc1,
-            cc1plus,
             assembler,
             collect2,
             ld,
@@ -1047,26 +1032,46 @@ pub(crate) fn append_c_helper(
     Ok(expansion.phase_outputs[0]["executable"].clone())
 }
 
+pub(crate) struct LinkResponseRequest<'a> {
+    pub(crate) request: &'a AuthoringRequest<'a>,
+    pub(crate) id: &'a str,
+    pub(crate) inputs: BTreeMap<String, ArtifactRef>,
+    pub(crate) link_work: ArtifactRef,
+    pub(crate) native_runtime: ArtifactRef,
+    pub(crate) runtime_mounts: BTreeMap<String, String>,
+    pub(crate) output_name: &'a str,
+    pub(crate) output_kind: ArtifactKind,
+    pub(crate) generated: &'a BTreeMap<String, ArtifactRef>,
+    pub(crate) native_cwd: Option<RecipeWord>,
+    pub(crate) readonly_input_roots: BTreeSet<String>,
+    pub(crate) native_controller: ArtifactRef,
+    pub(crate) native_helper: ArtifactRef,
+    pub(crate) logical_output: &'a str,
+    pub(crate) commands_max: usize,
+}
+
 /// Interpret the untouched compiler command through its original target wrapper.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_link_response(
-    request: &AuthoringRequest<'_>,
     program: &mut SourceRecipe,
-    id: &str,
-    mut inputs: BTreeMap<String, ArtifactRef>,
-    link_work: ArtifactRef,
-    native_runtime: ArtifactRef,
-    mut runtime_mounts: BTreeMap<String, String>,
-    output_name: &str,
-    output_kind: ArtifactKind,
-    generated: &BTreeMap<String, ArtifactRef>,
-    native_cwd: Option<RecipeWord>,
-    readonly_input_roots: BTreeSet<String>,
-    native_controller: ArtifactRef,
-    native_helper: ArtifactRef,
-    logical_output: &str,
-    commands_max: usize,
+    params: LinkResponseRequest<'_>,
 ) -> Result<ArtifactRef, RunError> {
+    let LinkResponseRequest {
+        request,
+        id,
+        mut inputs,
+        link_work,
+        native_runtime,
+        mut runtime_mounts,
+        output_name,
+        output_kind,
+        generated,
+        native_cwd,
+        readonly_input_roots,
+        native_controller,
+        native_helper,
+        logical_output,
+        commands_max,
+    } = params;
     for reference in [&link_work, &native_runtime, &native_controller, &native_helper] {
         produced(reference)?;
     }

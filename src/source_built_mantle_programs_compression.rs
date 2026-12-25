@@ -27,37 +27,21 @@ use crate::source_built_recipe::error;
 
 /// The source operand documents the original phase; the actual request is emitted
 /// by original cc, including its selected flags and hashed object destination.
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-#[allow(dead_code)]
 pub(crate) struct CompressionPhase {
     pub kind: NativeCommandPhase,
-    pub source: Option<String>,
-    pub flag: Option<String>,
 }
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
 pub(crate) struct CompressionSchedule {
-    pub package: String,
     pub phases: Vec<CompressionPhase>,
-    /// An original pkg-config attempt precedes the native fallback when true.
-    /// Its process boundary must be lowered by the package's source dependency
-    /// overlay; this is not permission to replace the original static feature.
-    pub probes_pkg_config: bool,
 }
 fn phase(kind: NativeCommandPhase) -> CompressionPhase {
-    CompressionPhase {
-        kind,
-        source: None,
-        flag: None,
-    }
+    CompressionPhase { kind }
 }
 fn detector(phases: &mut Vec<CompressionPhase>) {
     // cc::Tool::detect_family_inner, then guess_family_from_stdout's -?.
     phases.push(phase(NativeCommandPhase::Preprocess));
     phases.push(phase(NativeCommandPhase::DriverProbe));
 }
-fn flag_probe(phases: &mut Vec<CompressionPhase>, flag: &str, driver_rejects: bool) {
+fn flag_probe(phases: &mut Vec<CompressionPhase>, _flag: &str, driver_rejects: bool) {
     // Each is_flag_supported_inner creates a fresh Build with its own family
     // cache. The enclosing Build's detector has already run.
     detector(phases);
@@ -67,19 +51,15 @@ fn flag_probe(phases: &mut Vec<CompressionPhase>, flag: &str, driver_rejects: bo
         } else {
             NativeCommandPhase::CapabilityCompile
         },
-        source: Some("flag_check.c".into()),
-        flag: Some(flag.into()),
     });
 }
 fn names(dir: &str, values: &str) -> Vec<String> {
     values.split_whitespace().map(|name| format!("{dir}/{name}")).collect()
 }
 fn compile_batch(phases: &mut Vec<CompressionPhase>, files: &[String], nested_lib: bool) {
-    for file in files {
+    for _file in files {
         phases.push(CompressionPhase {
             kind: NativeCommandPhase::Compile,
-            source: Some(file.clone()),
-            flag: None,
         });
     }
     // cc::Build::assemble uses a 4000-byte budget for the *actual object paths*,
@@ -130,11 +110,9 @@ pub(crate) fn selected_schedule(
     }
     let has = |feature: &str| features.contains(feature);
     let mut phases = Vec::new();
-    let mut probes_pkg_config = false;
     match package {
         "bzip2-sys" => {
             if !has("__disabled") {
-                probes_pkg_config = !has("static");
                 detector(&mut phases);
                 let files = names(
                     "bzip2-1.0.8",
@@ -144,7 +122,6 @@ pub(crate) fn selected_schedule(
             }
         }
         "lzma-sys" => {
-            probes_pkg_config = !has("static");
             detector(&mut phases);
             let mut files = names(
                 "xz-5.2/src/liblzma/common",
@@ -223,11 +200,7 @@ pub(crate) fn selected_schedule(
         }
         _ => unreachable!(),
     }
-    Ok(Some(CompressionSchedule {
-        package: package.into(),
-        phases,
-        probes_pkg_config,
-    }))
+    Ok(Some(CompressionSchedule { phases }))
 }
 fn product(stage: &str, step: &str, name: &str) -> ArtifactRef {
     ArtifactRef::Produced {

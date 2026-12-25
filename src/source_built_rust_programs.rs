@@ -398,17 +398,19 @@ pub(crate) fn author(
         let llvm_capacity = crate::source_built_recipe::STEP_COUNT_MAX
             .checked_sub(program.steps.len())
             .ok_or_else(|| error("source recipe capacity exhausted before original LLVM graph"))?;
-        let llvm = llvm::author(
+        let llvm = llvm::author(llvm::LlvmAuthorRequest {
             request,
-            &stage.rust_version,
-            source_tree.clone(),
-            original_mrustc.clone().ok_or_else(|| error("missing original mrustc source for LLVM policy"))?,
-            &runtime_members,
+            version: &stage.rust_version,
+            source_tree: source_tree.clone(),
+            original_mrustc: original_mrustc
+                .clone()
+                .ok_or_else(|| error("missing original mrustc source for LLVM policy"))?,
+            runtime_members: &runtime_members,
             reservations,
-            cmake_phase.clone(),
-            cmake_phase_root.clone(),
-            llvm_capacity,
-        )?;
+            cmake_phase: cmake_phase.clone(),
+            cmake_phase_root: cmake_phase_root.clone(),
+            remaining_steps: llvm_capacity,
+        })?;
         program.steps.extend(llvm.steps);
         files.extend(llvm.files);
         if stage_index == 0 {
@@ -507,20 +509,20 @@ pub(crate) fn author(
             });
             previous_provider = Some(produced(&merge, "tree"));
         }
-        let built = successors::author_version(
+        let built = successors::author_version(successors::AuthorVersionRequest {
             request,
-            &stage.rust_version,
+            version: &stage.rust_version,
             source_tree,
-            previous["rustc"].clone(),
-            previous_provider.clone().unwrap(),
-            &llvm.exports,
-            &runtime_members,
-            source_utility.clone().unwrap(),
-            native_helper.clone().unwrap(),
-            original_mrustc.clone().unwrap(),
+            bootstrap_compiler: previous["rustc"].clone(),
+            bootstrap_provider: previous_provider.clone().unwrap(),
+            llvm_exports: &llvm.exports,
+            runtime_members: &runtime_members,
+            source_utility: source_utility.clone().unwrap(),
+            bootstrap_helper: native_helper.clone().unwrap(),
+            mrustc_source: original_mrustc.clone().unwrap(),
             reservations,
-            translation_helper.clone().unwrap(),
-        )?;
+            translator: translation_helper.clone().unwrap(),
+        })?;
         let outputs = stage
             .outputs
             .iter()

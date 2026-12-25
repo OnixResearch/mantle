@@ -496,7 +496,7 @@ pub(crate) fn accept_success(
 /// field is a typed fact; evidence validity extends exactly to these pins.
 // Receipt integration lands with the release-evidence wiring; until then only
 // unit tests consume this type.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct BackendEvidencePins {
     pub(crate) backend: ProducerBackendKind,
@@ -508,7 +508,7 @@ pub(crate) struct BackendEvidencePins {
 }
 
 /// Freshness of an evidence record against current backend facts.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EvidenceFreshness {
     /// Current facts match every recorded pin.
@@ -517,7 +517,7 @@ pub(crate) enum EvidenceFreshness {
     Stale { drifted_fields: Vec<String> },
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn drift_field(drifted: &mut Vec<String>, name: &str, recorded: &str, current: &str) {
     debug_assert!(!name.is_empty(), "drift field name must not be empty");
     if recorded != current {
@@ -527,7 +527,7 @@ fn drift_field(drifted: &mut Vec<String>, name: &str, recorded: &str, current: &
 
 /// Classify one evidence record against current backend facts. A drifted
 /// backend kind makes every count stale for this backend.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn classify_evidence_freshness(
     recorded: &BackendEvidencePins,
     current: &BackendEvidencePins,

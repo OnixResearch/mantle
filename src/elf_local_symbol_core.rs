@@ -122,16 +122,16 @@ pub(crate) fn canonicalize_local_elf_symbol_names(bytes: &[u8]) -> Result<Canoni
     let symbols = read_symbols(bytes, symbols, &entries)?;
     let targets = collect_canonical_targets(bytes, strings, &symbols)?;
     let (canonical_strings, name_offsets) = rebuild_string_table(bytes, strings, &entries, &targets)?;
-    let transformed = rebuild_elf(
+    let transformed = rebuild_elf(ElfRebuildPlan {
         bytes,
         section_table_offset,
-        &sections,
+        sections: &sections,
         symbol_section_index,
         string_section_index,
-        &symbols,
-        &name_offsets,
-        &canonical_strings,
-    )?;
+        symbols: &symbols,
+        name_offsets: &name_offsets,
+        canonical_strings: &canonical_strings,
+    })?;
     let rewrite_count =
         u32::try_from(targets.len()).map_err(|_| ElfCanonicalizationError::LimitExceeded("rewrite count"))?;
     assert!(section_count <= SECTION_COUNT_MAX);
@@ -458,17 +458,28 @@ fn append_canonical_symbol_name(output: &mut Vec<u8>, symbol_index: usize) -> Re
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rebuild_elf(
-    bytes: &[u8],
+struct ElfRebuildPlan<'a> {
+    bytes: &'a [u8],
     section_table_offset: usize,
-    sections: &[SectionHeader],
+    sections: &'a [SectionHeader],
     symbol_section_index: usize,
     string_section_index: usize,
-    symbols: &[SymbolReference],
-    name_offsets: &BTreeMap<usize, usize>,
-    canonical_strings: &[u8],
-) -> Result<Vec<u8>, ElfCanonicalizationError> {
+    symbols: &'a [SymbolReference],
+    name_offsets: &'a BTreeMap<usize, usize>,
+    canonical_strings: &'a [u8],
+}
+
+fn rebuild_elf(plan: ElfRebuildPlan<'_>) -> Result<Vec<u8>, ElfCanonicalizationError> {
+    let ElfRebuildPlan {
+        bytes,
+        section_table_offset,
+        sections,
+        symbol_section_index,
+        string_section_index,
+        symbols,
+        name_offsets,
+        canonical_strings,
+    } = plan;
     let strings = sections[string_section_index];
     let old_string_end = strings
         .file_offset

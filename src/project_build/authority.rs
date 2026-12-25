@@ -1,6 +1,5 @@
 //! Signed owner-bound project declaration receiver. The configured canonical
 //! root is operator input, not a root or owner asserted by the remote caller.
-#![allow(dead_code)] // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -45,9 +44,6 @@ impl ProjectAuthorityConfig {
         })
     }
 
-    pub fn owner(&self) -> &str {
-        &self.owner
-    }
     pub fn root_file(&self) -> &Path {
         &self.root_file
     }

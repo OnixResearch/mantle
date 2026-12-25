@@ -236,6 +236,25 @@ fn target_tool_path() -> RecipeWord {
         ],
     }
 }
+struct MinicargoCompileRequest<'a> {
+    id: &'a str,
+    package: ArtifactRef,
+    path: &'a str,
+    name: &'a str,
+    filename: String,
+    kind: TranslationKind,
+    edition: &'a str,
+    tag: Option<&'a str>,
+    features: &'a BTreeSet<String>,
+    dependencies: &'a [(String, Compiled)],
+    search: Option<&'a ArtifactRef>,
+    env: BTreeMap<String, RecipeWord>,
+    metadata: Option<(ArtifactRef, ArtifactRef)>,
+    extra: BTreeMap<String, ArtifactRef>,
+    generated: BTreeMap<String, ArtifactRef>,
+    output_directory: &'a str,
+}
+
 struct Context<'a, 'b> {
     request: &'a AuthoringRequest<'b>,
     source: ArtifactRef,
@@ -567,18 +586,18 @@ impl Context<'_, '_> {
                 .get("llvm-native-controller")
                 .ok_or_else(|| error("missing original wrapper source controller"))?
                 .clone();
-            let workspace = super::successors::append_target_wrappers(
-                self.request,
-                &mut recipe,
-                "minicargo.target-wrappers",
-                package,
-                controller,
-                self.native_runtime.clone(),
-                true,
-                "phase-tools/cc",
-                "phase-tools/c++",
-                product(initial, "tree"),
-            )?;
+            let workspace =
+                super::successors::append_target_wrappers(&mut recipe, super::successors::TargetWrappersRequest {
+                    request: self.request,
+                    id: "minicargo.target-wrappers",
+                    package,
+                    controller,
+                    runtime_tree: self.native_runtime.clone(),
+                    first: true,
+                    cc_path: "phase-tools/cc",
+                    cxx_path: "phase-tools/c++",
+                    initial_workspace: product(initial, "tree"),
+                })?;
             self.steps.extend(recipe.steps);
             self.exports.extend(recipe.exports);
             let wrappers =
@@ -678,26 +697,25 @@ impl Context<'_, '_> {
             generated,
         })
     }
-    #[allow(clippy::too_many_arguments)]
-    fn compile(
-        &mut self,
-        id: &str,
-        package: ArtifactRef,
-        path: &str,
-        name: &str,
-        filename: String,
-        kind: TranslationKind,
-        edition: &str,
-        tag: Option<&str>,
-        features: &BTreeSet<String>,
-        dependencies: &[(String, Compiled)],
-        search: Option<&ArtifactRef>,
-        env: BTreeMap<String, RecipeWord>,
-        metadata: Option<(ArtifactRef, ArtifactRef)>,
-        extra: BTreeMap<String, ArtifactRef>,
-        mut generated: BTreeMap<String, ArtifactRef>,
-        output_directory: &str,
-    ) -> Result<Compiled, RunError> {
+    fn compile(&mut self, request: MinicargoCompileRequest<'_>) -> Result<Compiled, RunError> {
+        let MinicargoCompileRequest {
+            id,
+            package,
+            path,
+            name,
+            filename,
+            kind,
+            edition,
+            tag,
+            features,
+            dependencies,
+            search,
+            env,
+            metadata,
+            extra,
+            mut generated,
+            output_directory,
+        } = request;
         let mut inputs = self.runtime.clone();
         inputs.extend(extra);
         let mut env = env;
@@ -715,7 +733,6 @@ impl Context<'_, '_> {
             TranslationKind::Rlib => "rlib",
             TranslationKind::Bin | TranslationKind::BuildScript => "bin",
             TranslationKind::ProcMacro => "proc-macro",
-            TranslationKind::Dylib => "dylib",
         };
         let mut arguments = vec![
             input("package", super::resolve::normalize("", path)?),
@@ -1006,24 +1023,24 @@ fn graph(
                 let script_tree = package.clone();
                 let source_path = format!("rustc-1.90.0-src/{path}");
                 let deps = transitive(key, topology, &compiled, true);
-                let exe = c.compile(
-                    &format!("{id}.build-script"),
-                    script_tree.clone(),
-                    &source_path,
-                    "build",
-                    format!("build_{}_run", p.name),
-                    TranslationKind::BuildScript,
-                    &p.edition,
-                    None,
-                    &p.features,
-                    &deps,
-                    stdlib,
-                    package_env.clone(),
-                    None,
-                    package_inputs.clone(),
-                    BTreeMap::new(),
+                let exe = c.compile(MinicargoCompileRequest {
+                    id: &format!("{id}.build-script"),
+                    package: script_tree.clone(),
+                    path: &source_path,
+                    name: "build",
+                    filename: format!("build_{}_run", p.name),
+                    kind: TranslationKind::BuildScript,
+                    edition: &p.edition,
+                    tag: None,
+                    features: &p.features,
+                    dependencies: &deps,
+                    search: stdlib,
+                    env: package_env.clone(),
+                    metadata: None,
+                    extra: package_inputs.clone(),
+                    generated: BTreeMap::new(),
                     output_directory,
-                )?;
+                })?;
                 let mut generated = exe.generated;
                 for edge in &p.dependencies {
                     if let Some(dependency) = compiled.get(&edge.key) {
@@ -1085,18 +1102,21 @@ fn graph(
                         .map_err(|_| error("native source-file reservation hint exceeds u32"))?;
                 let slots_max = super::successors::native::reservation_slots_max(c.remaining_steps()?)?;
                 let slots = c.reservation_policy.native_slots(&format!("{id}.run-script"), source_files, slots_max)?;
-                let run = super::successors::native::schedule(
-                    c.request,
-                    &format!("{id}.run-script"),
-                    exe.artifact,
-                    script_tree.clone(),
-                    c.mrustc.clone(),
-                    c.native_helper.clone().ok_or_else(|| error("native helper not compiled after seed std"))?,
-                    env,
+                let run = super::successors::native::schedule(super::successors::native::NativeScheduleRequest {
+                    request: c.request,
+                    id: &format!("{id}.run-script"),
+                    executable: exe.artifact,
+                    package: script_tree.clone(),
+                    compiler: c.mrustc.clone(),
+                    helper: c
+                        .native_helper
+                        .clone()
+                        .ok_or_else(|| error("native helper not compiled after seed std"))?,
+                    environment: env,
                     inputs,
                     slots,
-                    &generated,
-                )?;
+                    generated: &generated,
+                })?;
                 c.steps.extend(run.steps);
                 c.capture_generated(&format!("{id}.run-script"), run.generated_tmp, &mut generated)?;
                 if generated.insert(run.logical_out.clone(), run.out_dir.clone()).is_some() {
@@ -1135,24 +1155,24 @@ fn graph(
                 format!("lib{name}{suffix}.rlib")
             };
             let source_path = format!("rustc-1.90.0-src/{}/{path}", p.directory);
-            let result = c.compile(
-                &format!("{id}.library"),
-                metadata.world,
-                &source_path,
-                &name,
+            let result = c.compile(MinicargoCompileRequest {
+                id: &format!("{id}.library"),
+                package: metadata.world,
+                path: &source_path,
+                name: &name,
                 filename,
                 kind,
-                &p.edition,
-                Some(resolve::suffix(p).trim_start_matches('-')),
-                &p.features,
-                &deps,
-                stdlib,
+                edition: &p.edition,
+                tag: Some(resolve::suffix(p).trim_start_matches('-')),
+                features: &p.features,
+                dependencies: &deps,
+                search: stdlib,
                 env,
-                Some((metadata.arguments, metadata.environment)),
-                package_inputs,
-                metadata.generated,
+                metadata: Some((metadata.arguments, metadata.environment)),
+                extra: package_inputs,
+                generated: metadata.generated,
                 output_directory,
-            )?;
+            })?;
             compiled.insert(key.clone(), result);
         }
         if let Some(script) = own {
@@ -1361,24 +1381,24 @@ pub(crate) fn author(
             entries: BTreeMap::from([("helper.rs".into(), "source".into())]),
         },
     });
-    let helper = c.compile(
-        "minicargo.native-helper",
-        product(source_id, "tree"),
-        "helper.rs",
-        "minicargo_native_helper",
-        "minicargo-native-helper".into(),
-        TranslationKind::Bin,
-        "2021",
-        None,
-        &BTreeSet::new(),
-        &[],
-        Some(&seed_tree),
-        BTreeMap::new(),
-        None,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        "output",
-    )?;
+    let helper = c.compile(MinicargoCompileRequest {
+        id: "minicargo.native-helper",
+        package: product(source_id, "tree"),
+        path: "helper.rs",
+        name: "minicargo_native_helper",
+        filename: "minicargo-native-helper".into(),
+        kind: TranslationKind::Bin,
+        edition: "2021",
+        tag: None,
+        features: &BTreeSet::new(),
+        dependencies: &[],
+        search: Some(&seed_tree),
+        env: BTreeMap::new(),
+        metadata: None,
+        extra: BTreeMap::new(),
+        generated: BTreeMap::new(),
+        output_directory: "output",
+    })?;
     c.native_helper = Some(helper.artifact.clone());
     let mut cc_sources = BTreeSet::new();
     let mut script_sources = BTreeSet::new();
@@ -1443,24 +1463,24 @@ pub(crate) fn author(
         ArtifactKind::Tree,
     );
     let (name, path, kind) = library(p, &proc_sources).ok_or_else(|| error("original proc_macro has no library"))?;
-    let proc = c.compile(
-        "minicargo.proc-macro",
+    let proc = c.compile(MinicargoCompileRequest {
+        id: "minicargo.proc-macro",
         package,
-        &path,
-        &name,
-        "libproc_macro.rlib".into(),
+        path: &path,
+        name: &name,
+        filename: "libproc_macro.rlib".into(),
         kind,
-        &p.edition,
-        Some(resolve::suffix(p).trim_start_matches('-')),
-        &p.features,
-        &[],
-        Some(&seed_tree),
-        environment(p, ""),
-        None,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        "output",
-    )?;
+        edition: &p.edition,
+        tag: Some(resolve::suffix(p).trim_start_matches('-')),
+        features: &p.features,
+        dependencies: &[],
+        search: Some(&seed_tree),
+        env: environment(p, ""),
+        metadata: None,
+        extra: BTreeMap::new(),
+        generated: BTreeMap::new(),
+        output_directory: "output",
+    })?;
     merge_generated(&mut standard_generated, &proc.generated);
     std_bundles.push(proc.bundle);
     let stdlib = c.merge("minicargo.stdlib-provider", std_bundles);
@@ -1515,24 +1535,24 @@ pub(crate) fn author(
                 env.insert("OUT_DIR".into(), logical_output(&script.logical_out));
             }
             let source_path = format!("rustc-1.90.0-src/{}/{path}", p.directory);
-            let binary = c.compile(
-                &id,
-                metadata.world,
-                &source_path,
-                &name,
-                name.clone(),
-                TranslationKind::Bin,
-                &p.edition,
-                Some(resolve::suffix(p).trim_start_matches('-')),
-                &p.features,
-                &deps,
-                Some(&stdlib),
+            let binary = c.compile(MinicargoCompileRequest {
+                id: &id,
+                package: metadata.world,
+                path: &source_path,
+                name: &name,
+                filename: name.clone(),
+                kind: TranslationKind::Bin,
+                edition: &p.edition,
+                tag: Some(resolve::suffix(p).trim_start_matches('-')),
+                features: &p.features,
+                dependencies: &deps,
+                search: Some(&stdlib),
                 env,
-                Some((metadata.arguments, metadata.environment)),
-                field_inputs,
-                metadata.generated,
-                &format!("output/{label}-build"),
-            )?;
+                metadata: Some((metadata.arguments, metadata.environment)),
+                extra: field_inputs,
+                generated: metadata.generated,
+                output_directory: &format!("output/{label}-build"),
+            })?;
             if (label == "rustc" && name == "rustc_main") || (label == "cargo" && name == "cargo") {
                 binaries.insert(label.to_string(), binary.artifact);
             }

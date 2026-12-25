@@ -5,16 +5,16 @@
 //! Instead of re-walking and re-hashing an entire repository on every edit, [`MerkleDirCache`]
 //! maintains per-file BLAKE3 leaf digests plus per-directory Merkle chaining values (CVs).
 //!
-//! - [`MerkleDirCache::build`] performs a deterministic full walk of a root directory,
-//!   computing leaf BLAKE3 hashes for regular files, target-path hashes for symlinks, and
-//!   sorted directory CVs using `blake3::Hasher::new_derive_key("mantle.v1.merkle-dir.v1")`.
+//! - [`MerkleDirCache::build`] performs a deterministic full walk of a root directory, computing
+//!   leaf BLAKE3 hashes for regular files, target-path hashes for symlinks, and sorted directory
+//!   CVs using `blake3::Hasher::new_derive_key("mantle.v1.merkle-dir.v1")`.
 //! - [`MerkleDirCache::invalidate_paths`] accepts absolute or root-relative paths reported by
-//!   `inotify` (or another file watcher), re-stats and re-hashes **only** the affected paths,
-//!   and recomputes **only** the `O(depth)` ancestor directory CVs up to root.
-//! - [`MerkleDirCache::dir_digest`] provides O(1) subtree digest lookups for individual crates
-//!   or packages without touching sibling subtrees.
-//! - [`MerkleDirCache::refresh_stat_scan`] provides a fallback stat-based scan that skips
-//!   reading files whose `(ino, len, mtime_sec, mtime_nsec, mode)` metadata is unchanged.
+//!   `inotify` (or another file watcher), re-stats and re-hashes **only** the affected paths, and
+//!   recomputes **only** the `O(depth)` ancestor directory CVs up to root.
+//! - [`MerkleDirCache::dir_digest`] provides O(1) subtree digest lookups for individual crates or
+//!   packages without touching sibling subtrees.
+//! - [`MerkleDirCache::refresh_stat_scan`] provides a fallback stat-based scan that skips reading
+//!   files whose `(ino, len, mtime_sec, mtime_nsec, mode)` metadata is unchanged.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -118,6 +118,15 @@ struct RawStat {
     ino: u64,
 }
 
+struct InvalidationBatch {
+    read_buf: Vec<u8>,
+    dirty_by_depth: BTreeMap<usize, BTreeSet<PathBuf>>,
+    processed_in_batch: HashSet<PathBuf>,
+    files_rehashed: usize,
+    dirs_recomputed: usize,
+    stat_cache_hits: usize,
+}
+
 impl MerkleDirCache {
     /// Build a fresh Merkle-Directory cache by walking `root` deterministically,
     /// skipping [`DEFAULT_IGNORED_NAMES`] (`.git`, `target`).
@@ -132,17 +141,10 @@ impl MerkleDirCache {
         ignored_names: impl IntoIterator<Item = String>,
     ) -> Result<(Self, IncrementalUpdateStats), RunError> {
         let start = Instant::now();
-        let meta = fs::symlink_metadata(root).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to stat merkle root {}: {err}",
-                root.display()
-            ))
-        })?;
+        let meta = fs::symlink_metadata(root)
+            .map_err(|err| RunError::Internal(format!("failed to stat merkle root {}: {err}", root.display())))?;
         if !meta.is_dir() {
-            return Err(RunError::Internal(format!(
-                "merkle root is not a directory: {}",
-                root.display()
-            )));
+            return Err(RunError::Internal(format!("merkle root is not a directory: {}", root.display())));
         }
 
         let mut cache = Self {
@@ -156,12 +158,7 @@ impl MerkleDirCache {
         let mut dirs_recomputed = 0usize;
         let mut read_buf = vec![0u8; FILE_READ_BUFFER_BYTES];
 
-        cache.scan_subtree_cold(
-            Path::new(""),
-            &mut read_buf,
-            &mut files_rehashed,
-            &mut dirs_recomputed,
-        )?;
+        cache.scan_subtree_cold(Path::new(""), &mut read_buf, &mut files_rehashed, &mut dirs_recomputed)?;
 
         let root_digest = cache.root_digest();
         let stats = IncrementalUpdateStats {
@@ -199,9 +196,7 @@ impl MerkleDirCache {
 
     /// Lowercase 64-character hex encoding of [`Self::root_digest`].
     pub fn root_digest_hex(&self) -> String {
-        blake3::Hash::from_bytes(self.root_digest())
-            .to_hex()
-            .to_string()
+        blake3::Hash::from_bytes(self.root_digest()).to_hex().to_string()
     }
 
     /// O(1) lookup of the cached Merkle-Directory CV for a root-relative (or absolute under root)
@@ -227,10 +222,7 @@ impl MerkleDirCache {
     ///
     /// Re-stats and re-hashes only the affected paths and recomputes only the `O(depth)` ancestor
     /// directory CVs up to root, never touching unaffected sibling files or directories.
-    pub fn invalidate_paths(
-        &mut self,
-        changed_paths: &[PathBuf],
-    ) -> Result<IncrementalUpdateStats, RunError> {
+    pub fn invalidate_paths(&mut self, changed_paths: &[PathBuf]) -> Result<IncrementalUpdateStats, RunError> {
         let start = Instant::now();
 
         // Zero-allocation fast path for the common 1-file `inotify` edit case:
@@ -258,10 +250,8 @@ impl MerkleDirCache {
                     ino: raw.ino,
                     blake3,
                 });
-                let prev = self
-                    .dirs
-                    .get_mut(&parent_buf)
-                    .and_then(|node| node.entries.insert(name_str.to_owned(), new_child));
+                let prev =
+                    self.dirs.get_mut(&parent_buf).and_then(|node| node.entries.insert(name_str.to_owned(), new_child));
                 match prev {
                     Some(DirChild::File(_)) => {}
                     Some(DirChild::Directory { .. }) => {
@@ -285,8 +275,7 @@ impl MerkleDirCache {
                     let child_name_owned = child_name.to_owned();
                     let mut changed_parent = false;
                     if let Some(parent_node) = self.dirs.get_mut(&anc_parent_buf)
-                        && let Some(DirChild::Directory { digest, .. }) =
-                            parent_node.entries.get_mut(&child_name_owned)
+                        && let Some(DirChild::Directory { digest, .. }) = parent_node.entries.get_mut(&child_name_owned)
                         && *digest != new_digest
                     {
                         *digest = new_digest;
@@ -328,35 +317,29 @@ impl MerkleDirCache {
         // before any child events reported in the same batch.
         normalized_paths.sort_by(|a, b| path_depth(a).cmp(&path_depth(b)).then_with(|| a.cmp(b)));
 
-        let mut files_rehashed = 0usize;
-        let mut dirs_recomputed = 0usize;
-        let mut stat_cache_hits = 0usize;
-        let mut dirty_by_depth: BTreeMap<usize, BTreeSet<PathBuf>> = BTreeMap::new();
-        let mut processed_in_batch: HashSet<PathBuf> = HashSet::new();
-        let mut read_buf = vec![0u8; FILE_READ_BUFFER_BYTES];
+        let mut batch = InvalidationBatch {
+            read_buf: vec![0u8; FILE_READ_BUFFER_BYTES],
+            dirty_by_depth: BTreeMap::new(),
+            processed_in_batch: HashSet::new(),
+            files_rehashed: 0,
+            dirs_recomputed: 0,
+            stat_cache_hits: 0,
+        };
 
         for rel in normalized_paths {
-            if processed_in_batch.contains(&rel) {
+            if batch.processed_in_batch.contains(&rel) {
                 continue;
             }
-            self.apply_single_invalidation(
-                &rel,
-                &mut read_buf,
-                &mut dirty_by_depth,
-                &mut processed_in_batch,
-                &mut files_rehashed,
-                &mut dirs_recomputed,
-                &mut stat_cache_hits,
-            )?;
+            self.apply_single_invalidation(&rel, &mut batch)?;
         }
 
-        self.recompute_dirty_ancestors(&mut dirty_by_depth, &mut dirs_recomputed);
+        self.recompute_dirty_ancestors(&mut batch.dirty_by_depth, &mut batch.dirs_recomputed);
 
         let root_digest = self.root_digest();
         Ok(IncrementalUpdateStats {
-            files_rehashed,
-            dirs_recomputed,
-            stat_cache_hits,
+            files_rehashed: batch.files_rehashed,
+            dirs_recomputed: batch.dirs_recomputed,
+            stat_cache_hits: batch.stat_cache_hits,
             total_files: self.total_files,
             root_digest,
             elapsed_us: elapsed_micros(start),
@@ -368,17 +351,10 @@ impl MerkleDirCache {
     /// unchanged.
     pub fn refresh_stat_scan(&mut self) -> Result<IncrementalUpdateStats, RunError> {
         let start = Instant::now();
-        let meta = fs::symlink_metadata(&self.root).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to stat merkle root {}: {err}",
-                self.root.display()
-            ))
-        })?;
+        let meta = fs::symlink_metadata(&self.root)
+            .map_err(|err| RunError::Internal(format!("failed to stat merkle root {}: {err}", self.root.display())))?;
         if !meta.is_dir() {
-            return Err(RunError::Internal(format!(
-                "merkle root is not a directory: {}",
-                self.root.display()
-            )));
+            return Err(RunError::Internal(format!("merkle root is not a directory: {}", self.root.display())));
         }
 
         let old_dirs = std::mem::take(&mut self.dirs);
@@ -409,8 +385,8 @@ impl MerkleDirCache {
         })
     }
 
-    /// Normalize an absolute or root-relative path to a clean relative `PathBuf` inside `self.root`.
-    /// Returns `None` if the path escapes `self.root`.
+    /// Normalize an absolute or root-relative path to a clean relative `PathBuf` inside
+    /// `self.root`. Returns `None` if the path escapes `self.root`.
     fn normalize_rel_path(&self, input: &Path) -> Option<PathBuf> {
         let stripped: PathBuf = if input.is_absolute() {
             if let Ok(rel) = input.strip_prefix(&self.root) {
@@ -476,40 +452,26 @@ impl MerkleDirCache {
         dirs_recomputed: &mut usize,
     ) -> Result<[u8; 32], RunError> {
         let abs_dir = self.abs_path(rel_dir);
-        let read_dir = fs::read_dir(&abs_dir).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read directory {}: {err}",
-                abs_dir.display()
-            ))
-        })?;
+        let read_dir = fs::read_dir(&abs_dir)
+            .map_err(|err| RunError::Internal(format!("failed to read directory {}: {err}", abs_dir.display())))?;
 
         let mut entries: BTreeMap<String, DirChild> = BTreeMap::new();
         for entry_res in read_dir {
             let entry = entry_res.map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to iterate directory {}: {err}",
-                    abs_dir.display()
-                ))
+                RunError::Internal(format!("failed to iterate directory {}: {err}", abs_dir.display()))
             })?;
             let os_name = entry.file_name();
-            let name = os_name.to_str().ok_or_else(|| {
-                RunError::Internal(format!(
-                    "non-UTF-8 directory entry under {}",
-                    abs_dir.display()
-                ))
-            })?;
+            let name = os_name
+                .to_str()
+                .ok_or_else(|| RunError::Internal(format!("non-UTF-8 directory entry under {}", abs_dir.display())))?;
             if self.is_ignored_name(name) {
                 continue;
             }
 
             let child_rel = join_rel(rel_dir, name);
             let child_abs = abs_dir.join(name);
-            let meta = fs::symlink_metadata(&child_abs).map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to stat {}: {err}",
-                    child_abs.display()
-                ))
-            })?;
+            let meta = fs::symlink_metadata(&child_abs)
+                .map_err(|err| RunError::Internal(format!("failed to stat {}: {err}", child_abs.display())))?;
             let file_type = meta.file_type();
             let raw = extract_raw_stat(&meta);
 
@@ -526,19 +488,11 @@ impl MerkleDirCache {
                     }),
                 );
             } else if file_type.is_dir() {
-                let child_digest = self.scan_subtree_cold(
-                    &child_rel,
-                    read_buf,
-                    files_rehashed,
-                    dirs_recomputed,
-                )?;
-                entries.insert(
-                    name.to_owned(),
-                    DirChild::Directory {
-                        mode: raw.mode,
-                        digest: child_digest,
-                    },
-                );
+                let child_digest = self.scan_subtree_cold(&child_rel, read_buf, files_rehashed, dirs_recomputed)?;
+                entries.insert(name.to_owned(), DirChild::Directory {
+                    mode: raw.mode,
+                    digest: child_digest,
+                });
             } else if file_type.is_file() {
                 let blake3 = hash_file_contents(&child_abs, read_buf)?;
                 *files_rehashed += 1;
@@ -559,8 +513,7 @@ impl MerkleDirCache {
 
         let digest = compute_dir_digest(&entries);
         *dirs_recomputed += 1;
-        self.dirs
-            .insert(rel_dir.to_path_buf(), DirNode { entries, digest });
+        self.dirs.insert(rel_dir.to_path_buf(), DirNode { entries, digest });
         Ok(digest)
     }
 
@@ -574,12 +527,8 @@ impl MerkleDirCache {
         stat_cache_hits: &mut usize,
     ) -> Result<[u8; 32], RunError> {
         let abs_dir = self.abs_path(rel_dir);
-        let read_dir = fs::read_dir(&abs_dir).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read directory {}: {err}",
-                abs_dir.display()
-            ))
-        })?;
+        let read_dir = fs::read_dir(&abs_dir)
+            .map_err(|err| RunError::Internal(format!("failed to read directory {}: {err}", abs_dir.display())))?;
 
         let old_node = old_dirs.get(rel_dir);
         let mut entries: BTreeMap<String, DirChild> = BTreeMap::new();
@@ -587,30 +536,20 @@ impl MerkleDirCache {
 
         for entry_res in read_dir {
             let entry = entry_res.map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to iterate directory {}: {err}",
-                    abs_dir.display()
-                ))
+                RunError::Internal(format!("failed to iterate directory {}: {err}", abs_dir.display()))
             })?;
             let os_name = entry.file_name();
-            let name = os_name.to_str().ok_or_else(|| {
-                RunError::Internal(format!(
-                    "non-UTF-8 directory entry under {}",
-                    abs_dir.display()
-                ))
-            })?;
+            let name = os_name
+                .to_str()
+                .ok_or_else(|| RunError::Internal(format!("non-UTF-8 directory entry under {}", abs_dir.display())))?;
             if self.is_ignored_name(name) {
                 continue;
             }
 
             let child_rel = join_rel(rel_dir, name);
             let child_abs = abs_dir.join(name);
-            let meta = fs::symlink_metadata(&child_abs).map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to stat {}: {err}",
-                    child_abs.display()
-                ))
-            })?;
+            let meta = fs::symlink_metadata(&child_abs)
+                .map_err(|err| RunError::Internal(format!("failed to stat {}: {err}", child_abs.display())))?;
             let file_type = meta.file_type();
             let raw = extract_raw_stat(&meta);
             let prev_child = old_node.and_then(|node| node.entries.get(name));
@@ -690,50 +629,31 @@ impl MerkleDirCache {
             any_entry_changed = true;
         }
 
-        let digest = if !any_entry_changed
-            && let Some(prev_node) = old_node
-        {
+        let digest = if !any_entry_changed && let Some(prev_node) = old_node {
             prev_node.digest
         } else {
             *dirs_recomputed += 1;
             compute_dir_digest(&entries)
         };
 
-        self.dirs
-            .insert(rel_dir.to_path_buf(), DirNode { entries, digest });
+        self.dirs.insert(rel_dir.to_path_buf(), DirNode { entries, digest });
         Ok(digest)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_single_invalidation(
-        &mut self,
-        rel: &Path,
-        read_buf: &mut [u8],
-        dirty_by_depth: &mut BTreeMap<usize, BTreeSet<PathBuf>>,
-        processed_in_batch: &mut HashSet<PathBuf>,
-        files_rehashed: &mut usize,
-        dirs_recomputed: &mut usize,
-        stat_cache_hits: &mut usize,
-    ) -> Result<(), RunError> {
+    fn apply_single_invalidation(&mut self, rel: &Path, batch: &mut InvalidationBatch) -> Result<(), RunError> {
         let abs = self.abs_path(rel);
         let meta_opt = match fs::symlink_metadata(&abs) {
             Ok(meta) => Some(meta),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => {
-                return Err(RunError::Internal(format!(
-                    "failed to stat {}: {err}",
-                    abs.display()
-                )));
+                return Err(RunError::Internal(format!("failed to stat {}: {err}", abs.display())));
             }
         };
 
         // Root directory invalidation.
         if rel.as_os_str().is_empty() {
             let Some(meta) = meta_opt else {
-                return Err(RunError::Internal(format!(
-                    "merkle root no longer exists: {}",
-                    self.root.display()
-                )));
+                return Err(RunError::Internal(format!("merkle root no longer exists: {}", self.root.display())));
             };
             if !meta.is_dir() {
                 return Err(RunError::Internal(format!(
@@ -741,15 +661,7 @@ impl MerkleDirCache {
                     self.root.display()
                 )));
             }
-            return self.reconcile_existing_dir(
-                Path::new(""),
-                read_buf,
-                dirty_by_depth,
-                processed_in_batch,
-                files_rehashed,
-                dirs_recomputed,
-                stat_cache_hits,
-            );
+            return self.reconcile_existing_dir(Path::new(""), batch);
         }
 
         let Some((parent_rel, name_str)) = split_parent_and_name(rel) else {
@@ -760,8 +672,8 @@ impl MerkleDirCache {
 
         // Deletion case.
         let Some(meta) = meta_opt else {
-            self.remove_entry_from_parent(&parent_rel, &name, rel, dirty_by_depth);
-            processed_in_batch.insert(rel.to_path_buf());
+            self.remove_entry_from_parent(&parent_rel, &name, rel, &mut batch.dirty_by_depth);
+            batch.processed_in_batch.insert(rel.to_path_buf());
             return Ok(());
         };
 
@@ -771,19 +683,16 @@ impl MerkleDirCache {
             let highest_missing = self.highest_missing_dir_ancestor(&parent_rel);
             let highest_abs = self.abs_path(&highest_missing);
             let highest_meta = fs::symlink_metadata(&highest_abs).map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to stat new ancestor directory {}: {err}",
-                    highest_abs.display()
-                ))
+                RunError::Internal(format!("failed to stat new ancestor directory {}: {err}", highest_abs.display()))
             })?;
             if highest_meta.is_dir() {
                 let raw_dir = extract_raw_stat(&highest_meta);
                 let sub_digest = self.scan_subtree_cold_recording(
                     &highest_missing,
-                    read_buf,
-                    processed_in_batch,
-                    files_rehashed,
-                    dirs_recomputed,
+                    &mut batch.read_buf,
+                    &mut batch.processed_in_batch,
+                    &mut batch.files_rehashed,
+                    &mut batch.dirs_recomputed,
                 )?;
                 if let Some((anc_parent, anc_name)) = split_parent_and_name(&highest_missing) {
                     let anc_parent_buf = anc_parent.to_path_buf();
@@ -796,7 +705,7 @@ impl MerkleDirCache {
                             mode: raw_dir.mode,
                             digest: sub_digest,
                         },
-                        dirty_by_depth,
+                        &mut batch.dirty_by_depth,
                     );
                 }
             }
@@ -807,8 +716,8 @@ impl MerkleDirCache {
         let raw = extract_raw_stat(&meta);
 
         if file_type.is_file() {
-            let blake3 = hash_file_contents(&abs, read_buf)?;
-            *files_rehashed += 1;
+            let blake3 = hash_file_contents(&abs, &mut batch.read_buf)?;
+            batch.files_rehashed += 1;
             let new_child = DirChild::File(CachedFileStat {
                 len: raw.len,
                 mtime_sec: raw.mtime_sec,
@@ -817,8 +726,8 @@ impl MerkleDirCache {
                 ino: raw.ino,
                 blake3,
             });
-            self.replace_parent_entry(&parent_rel, &name, rel, new_child, dirty_by_depth);
-            processed_in_batch.insert(rel.to_path_buf());
+            self.replace_parent_entry(&parent_rel, &name, rel, new_child, &mut batch.dirty_by_depth);
+            batch.processed_in_batch.insert(rel.to_path_buf());
         } else if file_type.is_symlink() {
             let target_blake3 = hash_symlink_target(&abs)?;
             let new_child = DirChild::Symlink(CachedSymlinkStat {
@@ -828,27 +737,19 @@ impl MerkleDirCache {
                 ino: raw.ino,
                 target_blake3,
             });
-            self.replace_parent_entry(&parent_rel, &name, rel, new_child, dirty_by_depth);
-            processed_in_batch.insert(rel.to_path_buf());
+            self.replace_parent_entry(&parent_rel, &name, rel, new_child, &mut batch.dirty_by_depth);
+            batch.processed_in_batch.insert(rel.to_path_buf());
         } else if file_type.is_dir() {
             if self.dirs.contains_key(rel) {
-                self.reconcile_existing_dir(
-                    rel,
-                    read_buf,
-                    dirty_by_depth,
-                    processed_in_batch,
-                    files_rehashed,
-                    dirs_recomputed,
-                    stat_cache_hits,
-                )?;
+                self.reconcile_existing_dir(rel, batch)?;
             } else {
                 // Path was previously absent, a file, or a symlink, and is now a directory.
                 let sub_digest = self.scan_subtree_cold_recording(
                     rel,
-                    read_buf,
-                    processed_in_batch,
-                    files_rehashed,
-                    dirs_recomputed,
+                    &mut batch.read_buf,
+                    &mut batch.processed_in_batch,
+                    &mut batch.files_rehashed,
+                    &mut batch.dirs_recomputed,
                 )?;
                 self.replace_parent_entry(
                     &parent_rel,
@@ -858,14 +759,14 @@ impl MerkleDirCache {
                         mode: raw.mode,
                         digest: sub_digest,
                     },
-                    dirty_by_depth,
+                    &mut batch.dirty_by_depth,
                 );
             }
-            processed_in_batch.insert(rel.to_path_buf());
+            batch.processed_in_batch.insert(rel.to_path_buf());
         } else {
             // Non-regular special file (FIFO, socket, device): not tracked.
-            self.remove_entry_from_parent(&parent_rel, &name, rel, dirty_by_depth);
-            processed_in_batch.insert(rel.to_path_buf());
+            self.remove_entry_from_parent(&parent_rel, &name, rel, &mut batch.dirty_by_depth);
+            batch.processed_in_batch.insert(rel.to_path_buf());
         }
 
         Ok(())
@@ -873,51 +774,36 @@ impl MerkleDirCache {
 
     /// Reconcile a single existing cached directory's direct children against disk without
     /// descending into unchanged existing subdirectories or re-reading stat-unchanged files.
-    #[allow(clippy::too_many_arguments)]
-    fn reconcile_existing_dir(
-        &mut self,
-        rel_dir: &Path,
-        read_buf: &mut [u8],
-        dirty_by_depth: &mut BTreeMap<usize, BTreeSet<PathBuf>>,
-        processed_in_batch: &mut HashSet<PathBuf>,
-        files_rehashed: &mut usize,
-        dirs_recomputed: &mut usize,
-        stat_cache_hits: &mut usize,
-    ) -> Result<(), RunError> {
+    fn reconcile_existing_dir(&mut self, rel_dir: &Path, batch: &mut InvalidationBatch) -> Result<(), RunError> {
+        let InvalidationBatch {
+            read_buf,
+            dirty_by_depth,
+            processed_in_batch,
+            files_rehashed,
+            dirs_recomputed,
+            stat_cache_hits,
+        } = batch;
         let abs_dir = self.abs_path(rel_dir);
-        let read_dir = fs::read_dir(&abs_dir).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read directory {}: {err}",
-                abs_dir.display()
-            ))
-        })?;
+        let read_dir = fs::read_dir(&abs_dir)
+            .map_err(|err| RunError::Internal(format!("failed to read directory {}: {err}", abs_dir.display())))?;
 
         let mut disk_names: HashSet<String> = HashSet::new();
         for entry_res in read_dir {
             let entry = entry_res.map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to iterate directory {}: {err}",
-                    abs_dir.display()
-                ))
+                RunError::Internal(format!("failed to iterate directory {}: {err}", abs_dir.display()))
             })?;
             let os_name = entry.file_name();
-            let name = os_name.to_str().ok_or_else(|| {
-                RunError::Internal(format!(
-                    "non-UTF-8 directory entry under {}",
-                    abs_dir.display()
-                ))
-            })?;
+            let name = os_name
+                .to_str()
+                .ok_or_else(|| RunError::Internal(format!("non-UTF-8 directory entry under {}", abs_dir.display())))?;
             if self.is_ignored_name(name) {
                 continue;
             }
             disk_names.insert(name.to_owned());
         }
 
-        let existing_names: Vec<String> = self
-            .dirs
-            .get(rel_dir)
-            .map(|node| node.entries.keys().cloned().collect())
-            .unwrap_or_default();
+        let existing_names: Vec<String> =
+            self.dirs.get(rel_dir).map(|node| node.entries.keys().cloned().collect()).unwrap_or_default();
 
         let mut dir_modified = false;
         for old_name in existing_names {
@@ -938,19 +824,12 @@ impl MerkleDirCache {
                 Ok(meta) => meta,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
-                    return Err(RunError::Internal(format!(
-                        "failed to stat {}: {err}",
-                        child_abs.display()
-                    )));
+                    return Err(RunError::Internal(format!("failed to stat {}: {err}", child_abs.display())));
                 }
             };
             let file_type = meta.file_type();
             let raw = extract_raw_stat(&meta);
-            let existing_child = self
-                .dirs
-                .get(rel_dir)
-                .and_then(|node| node.entries.get(&name))
-                .cloned();
+            let existing_child = self.dirs.get(rel_dir).and_then(|node| node.entries.get(&name)).cloned();
 
             if file_type.is_file() {
                 match existing_child {
@@ -1008,9 +887,7 @@ impl MerkleDirCache {
                     }
                 }
             } else if file_type.is_dir() {
-                if !matches!(existing_child, Some(DirChild::Directory { .. }))
-                    || !self.dirs.contains_key(&child_rel)
-                {
+                if !matches!(existing_child, Some(DirChild::Directory { .. })) || !self.dirs.contains_key(&child_rel) {
                     let sub_digest = self.scan_subtree_cold_recording(
                         &child_rel,
                         read_buf,
@@ -1051,40 +928,26 @@ impl MerkleDirCache {
         dirs_recomputed: &mut usize,
     ) -> Result<[u8; 32], RunError> {
         let abs_dir = self.abs_path(rel_dir);
-        let read_dir = fs::read_dir(&abs_dir).map_err(|err| {
-            RunError::Internal(format!(
-                "failed to read directory {}: {err}",
-                abs_dir.display()
-            ))
-        })?;
+        let read_dir = fs::read_dir(&abs_dir)
+            .map_err(|err| RunError::Internal(format!("failed to read directory {}: {err}", abs_dir.display())))?;
 
         let mut entries: BTreeMap<String, DirChild> = BTreeMap::new();
         for entry_res in read_dir {
             let entry = entry_res.map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to iterate directory {}: {err}",
-                    abs_dir.display()
-                ))
+                RunError::Internal(format!("failed to iterate directory {}: {err}", abs_dir.display()))
             })?;
             let os_name = entry.file_name();
-            let name = os_name.to_str().ok_or_else(|| {
-                RunError::Internal(format!(
-                    "non-UTF-8 directory entry under {}",
-                    abs_dir.display()
-                ))
-            })?;
+            let name = os_name
+                .to_str()
+                .ok_or_else(|| RunError::Internal(format!("non-UTF-8 directory entry under {}", abs_dir.display())))?;
             if self.is_ignored_name(name) {
                 continue;
             }
 
             let child_rel = join_rel(rel_dir, name);
             let child_abs = abs_dir.join(name);
-            let meta = fs::symlink_metadata(&child_abs).map_err(|err| {
-                RunError::Internal(format!(
-                    "failed to stat {}: {err}",
-                    child_abs.display()
-                ))
-            })?;
+            let meta = fs::symlink_metadata(&child_abs)
+                .map_err(|err| RunError::Internal(format!("failed to stat {}: {err}", child_abs.display())))?;
             let file_type = meta.file_type();
             let raw = extract_raw_stat(&meta);
 
@@ -1109,13 +972,10 @@ impl MerkleDirCache {
                     files_rehashed,
                     dirs_recomputed,
                 )?;
-                entries.insert(
-                    name.to_owned(),
-                    DirChild::Directory {
-                        mode: raw.mode,
-                        digest: child_digest,
-                    },
-                );
+                entries.insert(name.to_owned(), DirChild::Directory {
+                    mode: raw.mode,
+                    digest: child_digest,
+                });
             } else if file_type.is_file() {
                 let blake3 = hash_file_contents(&child_abs, read_buf)?;
                 *files_rehashed += 1;
@@ -1137,8 +997,7 @@ impl MerkleDirCache {
 
         let digest = compute_dir_digest(&entries);
         *dirs_recomputed += 1;
-        self.dirs
-            .insert(rel_dir.to_path_buf(), DirNode { entries, digest });
+        self.dirs.insert(rel_dir.to_path_buf(), DirNode { entries, digest });
         processed_in_batch.insert(rel_dir.to_path_buf());
         Ok(digest)
     }
@@ -1166,10 +1025,7 @@ impl MerkleDirCache {
         dirty_by_depth: &mut BTreeMap<usize, BTreeSet<PathBuf>>,
     ) {
         let is_new_file = matches!(new_child, DirChild::File(_));
-        let prev = self
-            .dirs
-            .get_mut(parent_rel)
-            .and_then(|node| node.entries.insert(name.to_owned(), new_child));
+        let prev = self.dirs.get_mut(parent_rel).and_then(|node| node.entries.insert(name.to_owned(), new_child));
 
         match prev {
             Some(DirChild::File(_)) => {
@@ -1181,9 +1037,7 @@ impl MerkleDirCache {
                 // Only purge if the new entry is NOT a directory (if it is a directory, the
                 // caller has already populated the new subtree at `child_rel`).
                 if !matches!(
-                    self.dirs
-                        .get(parent_rel)
-                        .and_then(|n| n.entries.get(name)),
+                    self.dirs.get(parent_rel).and_then(|n| n.entries.get(name)),
                     Some(DirChild::Directory { .. })
                 ) {
                     self.purge_dir_subtree(child_rel);
@@ -1209,10 +1063,7 @@ impl MerkleDirCache {
         child_rel: &Path,
         dirty_by_depth: &mut BTreeMap<usize, BTreeSet<PathBuf>>,
     ) {
-        let removed = self
-            .dirs
-            .get_mut(parent_rel)
-            .and_then(|node| node.entries.remove(name));
+        let removed = self.dirs.get_mut(parent_rel).and_then(|node| node.entries.remove(name));
 
         match removed {
             Some(DirChild::File(_)) => {
@@ -1266,8 +1117,7 @@ impl MerkleDirCache {
                 if let Some((parent_path, child_name)) = split_parent_and_name(&dir_path) {
                     let parent_buf = parent_path.to_path_buf();
                     if let Some(parent_node) = self.dirs.get_mut(&parent_buf)
-                        && let Some(DirChild::Directory { digest, .. }) =
-                            parent_node.entries.get_mut(child_name)
+                        && let Some(DirChild::Directory { digest, .. }) = parent_node.entries.get_mut(child_name)
                         && *digest != new_digest
                     {
                         *digest = new_digest;
@@ -1285,11 +1135,7 @@ fn compute_dir_digest(entries: &BTreeMap<String, DirChild>) -> [u8; 32] {
         let (kind_tag, canonical_mode, child_cv) = match child {
             DirChild::File(stat) => (KIND_TAG_FILE, canonical_file_mode(stat.mode), &stat.blake3),
             DirChild::Directory { digest, .. } => (KIND_TAG_DIR, CANONICAL_DIR_MODE, digest),
-            DirChild::Symlink(stat) => (
-                KIND_TAG_SYMLINK,
-                CANONICAL_SYMLINK_MODE,
-                &stat.target_blake3,
-            ),
+            DirChild::Symlink(stat) => (KIND_TAG_SYMLINK, CANONICAL_SYMLINK_MODE, &stat.target_blake3),
         };
         let name_len = u64::try_from(entry_name.len()).unwrap_or(u64::MAX);
         hasher.update(&name_len.to_le_bytes());
@@ -1326,14 +1172,13 @@ fn hash_file_fast_adaptive(path: &Path, len: u64) -> Result<[u8; 32], RunError> 
 }
 
 fn hash_file_contents(path: &Path, read_buf: &mut [u8]) -> Result<[u8; 32], RunError> {
-    let mut file = fs::File::open(path).map_err(|err| {
-        RunError::Internal(format!("failed to open file {}: {err}", path.display()))
-    })?;
+    let mut file = fs::File::open(path)
+        .map_err(|err| RunError::Internal(format!("failed to open file {}: {err}", path.display())))?;
     let mut hasher = blake3::Hasher::new();
     loop {
-        let n = file.read(read_buf).map_err(|err| {
-            RunError::Internal(format!("failed to read file {}: {err}", path.display()))
-        })?;
+        let n = file
+            .read(read_buf)
+            .map_err(|err| RunError::Internal(format!("failed to read file {}: {err}", path.display())))?;
         if n == 0 {
             break;
         }
@@ -1343,9 +1188,8 @@ fn hash_file_contents(path: &Path, read_buf: &mut [u8]) -> Result<[u8; 32], RunE
 }
 
 fn hash_symlink_target(path: &Path) -> Result<[u8; 32], RunError> {
-    let target = fs::read_link(path).map_err(|err| {
-        RunError::Internal(format!("failed to read symlink {}: {err}", path.display()))
-    })?;
+    let target = fs::read_link(path)
+        .map_err(|err| RunError::Internal(format!("failed to read symlink {}: {err}", path.display())))?;
     let mut hasher = blake3::Hasher::new_derive_key(MERKLE_SYMLINK_DERIVE_CONTEXT);
     hasher.update(target.as_os_str().as_encoded_bytes());
     Ok(*hasher.finalize().as_bytes())
@@ -1369,12 +1213,7 @@ fn extract_raw_stat(meta: &fs::Metadata) -> RawStat {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| {
-            (
-                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                d.subsec_nanos(),
-            )
-        });
+        .map_or((0, 0), |d| (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), d.subsec_nanos()));
     let mode = if meta.is_dir() {
         CANONICAL_DIR_MODE
     } else {
@@ -1443,9 +1282,11 @@ fn elapsed_micros(start: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::fs;
+
     use tempfile::TempDir;
+
+    use super::*;
 
     /// Generate a realistic 50-crate / 1,000-file monorepo workspace:
     /// `crates/crate_00/src/mod_00.rs` .. `crates/crate_49/src/mod_19.rs`
@@ -1458,23 +1299,18 @@ mod tests {
         fs::create_dir_all(root.join(".git/objects")).expect("mkdir .git");
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write .git/HEAD");
         fs::create_dir_all(root.join("target/debug")).expect("mkdir target");
-        fs::write(root.join("target/debug/noise.bin"), vec![0xABu8; 4096])
-            .expect("write target noise");
+        fs::write(root.join("target/debug/noise.bin"), vec![0xABu8; 4096]).expect("write target noise");
 
         let mut file_paths = Vec::with_capacity(1000);
         for crate_idx in 0..50usize {
-            let src_dir = root
-                .join("crates")
-                .join(format!("crate_{crate_idx:02}"))
-                .join("src");
+            let src_dir = root.join("crates").join(format!("crate_{crate_idx:02}")).join("src");
             fs::create_dir_all(&src_dir).expect("mkdir crate src");
             for file_idx in 0..20usize {
                 let file_path = src_dir.join(format!("mod_{file_idx:02}.rs"));
                 let body = format!(
                     "// crate {crate_idx:02}, module {file_idx:02}\npub fn val_{crate_idx}_{file_idx}() -> u64 {{ {} }}\n{}",
                     crate_idx * 100 + file_idx,
-                    "const PADDING: &str = \"mantle-merkle-dir-cache-benchmark-payload\";\n"
-                        .repeat(32)
+                    "const PADDING: &str = \"mantle-merkle-dir-cache-benchmark-payload\";\n".repeat(32)
                 );
                 fs::write(&file_path, body).expect("write source file");
                 file_paths.push(file_path);
@@ -1496,17 +1332,11 @@ mod tests {
 
         // Edit a single file deep inside crate_23/src/mod_11.rs.
         let edited = &files[23 * 20 + 11];
-        fs::write(
-            edited,
-            "// edited file\npub fn val_23_11() -> u64 { 999_999 }\n",
-        )
-        .expect("edit one file");
+        fs::write(edited, "// edited file\npub fn val_23_11() -> u64 { 999_999 }\n").expect("edit one file");
 
         // Measure incremental update vs cold rebuild in nanoseconds for accurate speedup ratio.
         let inc_start = Instant::now();
-        let inc_stats = cache
-            .invalidate_paths(std::slice::from_ref(edited))
-            .expect("incremental invalidate");
+        let inc_stats = cache.invalidate_paths(std::slice::from_ref(edited)).expect("incremental invalidate");
         let inc_ns = inc_start.elapsed().as_nanos().max(1);
 
         let cold_start = Instant::now();
@@ -1543,8 +1373,7 @@ mod tests {
         fs::create_dir_all(root.join("pkg_a/sub")).expect("mkdir pkg_a/sub");
         fs::create_dir_all(root.join("pkg_b")).expect("mkdir pkg_b");
         fs::write(root.join("pkg_a/lib.rs"), "pub fn a() {}\n").expect("write pkg_a/lib.rs");
-        fs::write(root.join("pkg_a/sub/helper.sh"), "#!/bin/sh\necho hi\n")
-            .expect("write helper.sh");
+        fs::write(root.join("pkg_a/sub/helper.sh"), "#!/bin/sh\necho hi\n").expect("write helper.sh");
         fs::write(root.join("pkg_b/lib.rs"), "pub fn b() {}\n").expect("write pkg_b/lib.rs");
 
         let (mut cache, _) = MerkleDirCache::build(root).expect("initial build");
@@ -1553,9 +1382,7 @@ mod tests {
         // 1. File creation (both in existing dir and in a brand-new nested dir).
         let created_existing = root.join("pkg_a/new_file.rs");
         fs::write(&created_existing, "pub const X: u32 = 7;\n").expect("create file");
-        let stats = cache
-            .invalidate_paths(std::slice::from_ref(&created_existing))
-            .expect("invalidate created file");
+        let stats = cache.invalidate_paths(std::slice::from_ref(&created_existing)).expect("invalidate created file");
         assert_eq!(stats.files_rehashed, 1);
         let (cold, _) = MerkleDirCache::build(root).expect("cold after create");
         assert_eq!(cache.root_digest(), cold.root_digest());
@@ -1565,9 +1392,7 @@ mod tests {
         let created_nested = root.join("pkg_c/deep/item.rs");
         fs::create_dir_all(created_nested.parent().expect("parent")).expect("mkdir pkg_c/deep");
         fs::write(&created_nested, "pub const NESTED: bool = true;\n").expect("write nested");
-        cache
-            .invalidate_paths(std::slice::from_ref(&created_nested))
-            .expect("invalidate nested create");
+        cache.invalidate_paths(std::slice::from_ref(&created_nested)).expect("invalidate nested create");
         let (cold, _) = MerkleDirCache::build(root).expect("cold after nested create");
         assert_eq!(cache.root_digest(), cold.root_digest());
         assert_eq!(cache.total_files(), cold.total_files());
@@ -1582,33 +1407,23 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&script, perms).expect("chmod +x");
 
-            let stats = cache
-                .invalidate_paths(std::slice::from_ref(&script))
-                .expect("invalidate chmod +x");
+            let stats = cache.invalidate_paths(std::slice::from_ref(&script)).expect("invalidate chmod +x");
             assert_eq!(stats.files_rehashed, 1);
             let (cold, _) = MerkleDirCache::build(root).expect("cold after chmod +x");
             assert_eq!(cache.root_digest(), cold.root_digest());
-            assert_ne!(
-                cache.root_digest(),
-                before_chmod,
-                "chmod +x must change root_digest"
-            );
+            assert_ne!(cache.root_digest(), before_chmod, "chmod +x must change root_digest");
 
             // Flip executable bit back off -> must restore exact previous digest.
             let mut perms = fs::metadata(&script).expect("meta").permissions();
             perms.set_mode(0o644);
             fs::set_permissions(&script, perms).expect("chmod -x");
-            cache
-                .invalidate_paths(std::slice::from_ref(&script))
-                .expect("invalidate chmod -x");
+            cache.invalidate_paths(std::slice::from_ref(&script)).expect("invalidate chmod -x");
             assert_eq!(cache.root_digest(), before_chmod);
         }
 
         // 3. File deletion.
         fs::remove_file(&created_existing).expect("remove file");
-        let stats = cache
-            .invalidate_paths(std::slice::from_ref(&created_existing))
-            .expect("invalidate deleted file");
+        let stats = cache.invalidate_paths(std::slice::from_ref(&created_existing)).expect("invalidate deleted file");
         assert_eq!(stats.files_rehashed, 0);
         let (cold, _) = MerkleDirCache::build(root).expect("cold after delete");
         assert_eq!(cache.root_digest(), cold.root_digest());
@@ -1618,23 +1433,16 @@ mod tests {
         let old_sub = root.join("pkg_a/sub");
         let new_sub = root.join("pkg_a/sub_renamed");
         fs::rename(&old_sub, &new_sub).expect("rename subdir");
-        cache
-            .invalidate_paths(&[old_sub.clone(), new_sub.clone()])
-            .expect("invalidate renamed subdir");
+        cache.invalidate_paths(&[old_sub.clone(), new_sub.clone()]).expect("invalidate renamed subdir");
         let (cold, _) = MerkleDirCache::build(root).expect("cold after subdir rename");
         assert_eq!(cache.root_digest(), cold.root_digest());
         assert_eq!(cache.total_files(), cold.total_files());
         assert!(cache.dir_digest(Path::new("pkg_a/sub")).is_none());
-        assert_eq!(
-            cache.dir_digest(Path::new("pkg_a/sub_renamed")),
-            cold.dir_digest(Path::new("pkg_a/sub_renamed"))
-        );
+        assert_eq!(cache.dir_digest(Path::new("pkg_a/sub_renamed")), cold.dir_digest(Path::new("pkg_a/sub_renamed")));
 
         // Rename back and invalidate via parent directory path (`pkg_a`).
         fs::rename(&new_sub, &old_sub).expect("rename subdir back");
-        cache
-            .invalidate_paths(&[PathBuf::from("pkg_a")])
-            .expect("invalidate parent dir after rename");
+        cache.invalidate_paths(&[PathBuf::from("pkg_a")]).expect("invalidate parent dir after rename");
         let (cold, _) = MerkleDirCache::build(root).expect("cold after parent-dir rename");
         assert_eq!(cache.root_digest(), cold.root_digest());
         assert_eq!(cache.total_files(), cold.total_files());
@@ -1646,23 +1454,15 @@ mod tests {
         let root = tmp.path();
         let (mut cache, _) = MerkleDirCache::build(root).expect("build");
 
-        let crate_00_before = cache
-            .dir_digest(Path::new("crates/crate_00"))
-            .expect("crate_00 digest");
-        let crate_01_before = cache
-            .dir_digest(Path::new("crates/crate_01"))
-            .expect("crate_01 digest");
-        let crate_49_before = cache
-            .dir_digest(Path::new("crates/crate_49"))
-            .expect("crate_49 digest");
+        let crate_00_before = cache.dir_digest(Path::new("crates/crate_00")).expect("crate_00 digest");
+        let crate_01_before = cache.dir_digest(Path::new("crates/crate_01")).expect("crate_01 digest");
+        let crate_49_before = cache.dir_digest(Path::new("crates/crate_49")).expect("crate_49 digest");
         let root_before = cache.root_digest();
 
         // Edit a file inside crate_01 only.
         let crate_01_file = &files[20 + 5];
         fs::write(crate_01_file, "// modified crate_01\n").expect("modify crate_01");
-        cache
-            .invalidate_paths(std::slice::from_ref(crate_01_file))
-            .expect("invalidate crate_01 file");
+        cache.invalidate_paths(std::slice::from_ref(crate_01_file)).expect("invalidate crate_01 file");
 
         assert_eq!(
             cache.dir_digest(Path::new("crates/crate_00")),
@@ -1682,14 +1482,8 @@ mod tests {
         assert_ne!(cache.root_digest(), root_before);
 
         // Lookup also works with `./` prefix and absolute paths.
-        assert_eq!(
-            cache.dir_digest(Path::new("./crates/crate_00/")),
-            Some(crate_00_before)
-        );
-        assert_eq!(
-            cache.dir_digest(&root.join("crates/crate_00")),
-            Some(crate_00_before)
-        );
+        assert_eq!(cache.dir_digest(Path::new("./crates/crate_00/")), Some(crate_00_before));
+        assert_eq!(cache.dir_digest(&root.join("crates/crate_00")), Some(crate_00_before));
         assert_eq!(cache.dir_digest(Path::new(".")), Some(cache.root_digest()));
         assert_eq!(cache.dir_digest(Path::new("")), Some(cache.root_digest()));
     }
@@ -1706,8 +1500,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("a.rs", root.join("src/link_a")).expect("symlink");
-            std::os::unix::fs::symlink("/nonexistent/dangling", root.join("src/dangling"))
-                .expect("dangling symlink");
+            std::os::unix::fs::symlink("/nonexistent/dangling", root.join("src/dangling")).expect("dangling symlink");
         }
 
         let (mut cache, _) = MerkleDirCache::build(root).expect("build");
@@ -1730,21 +1523,14 @@ mod tests {
         // Type transitions at the same path: file -> symlink -> directory -> deleted.
         let morph = root.join("src/morph");
         fs::write(&morph, "initial file").expect("create morph file");
-        cache
-            .invalidate_paths(std::slice::from_ref(&morph))
-            .expect("morph file");
-        assert_eq!(
-            cache.root_digest(),
-            MerkleDirCache::build(root).expect("cold").0.root_digest()
-        );
+        cache.invalidate_paths(std::slice::from_ref(&morph)).expect("morph file");
+        assert_eq!(cache.root_digest(), MerkleDirCache::build(root).expect("cold").0.root_digest());
 
         #[cfg(unix)]
         {
             fs::remove_file(&morph).expect("rm morph file");
             std::os::unix::fs::symlink("b.rs", &morph).expect("morph symlink");
-            cache
-                .invalidate_paths(std::slice::from_ref(&morph))
-                .expect("morph symlink");
+            cache.invalidate_paths(std::slice::from_ref(&morph)).expect("morph symlink");
             let (cold, _) = MerkleDirCache::build(root).expect("cold symlink");
             assert_eq!(cache.root_digest(), cold.root_digest());
             assert_eq!(cache.total_files(), cold.total_files());
@@ -1758,25 +1544,20 @@ mod tests {
 
         fs::create_dir_all(morph.join("inner")).expect("morph dir");
         fs::write(morph.join("inner/leaf.txt"), "leaf").expect("write leaf");
-        cache
-            .invalidate_paths(std::slice::from_ref(&morph))
-            .expect("morph dir");
+        cache.invalidate_paths(std::slice::from_ref(&morph)).expect("morph dir");
         let (cold, _) = MerkleDirCache::build(root).expect("cold morph dir");
         assert_eq!(cache.root_digest(), cold.root_digest());
         assert_eq!(cache.total_files(), cold.total_files());
 
         fs::remove_dir_all(&morph).expect("rm morph dir");
-        cache
-            .invalidate_paths(std::slice::from_ref(&morph))
-            .expect("delete morph dir");
+        cache.invalidate_paths(std::slice::from_ref(&morph)).expect("delete morph dir");
         let (cold, _) = MerkleDirCache::build(root).expect("cold delete morph dir");
         assert_eq!(cache.root_digest(), cold.root_digest());
         assert_eq!(cache.total_files(), cold.total_files());
 
         // Serde JSON round-trip preserves full cache state and continues updating accurately.
         let json = serde_json::to_string(&cache).expect("serialize cache");
-        let mut restored: MerkleDirCache =
-            serde_json::from_str(&json).expect("deserialize cache");
+        let mut restored: MerkleDirCache = serde_json::from_str(&json).expect("deserialize cache");
         assert_eq!(restored, cache);
 
         // Mutate a file on disk without notify, then verify refresh_stat_scan catches it.

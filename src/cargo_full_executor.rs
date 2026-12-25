@@ -5,33 +5,37 @@
 //! via `rustc` (without invoking `cargo`):
 //!
 //! 1. **Stage 1 (`build.rs`)**: compiles and runs custom build scripts against their
-//!    `[build-dependencies]` with full Cargo environment variables, parses `cargo:` /
-//!    `cargo::` directives, and caches directives + `OUT_DIR` under
-//!    `out_dir/.cas/build_script/<key>/`.
-//! 2. **Stage 2 (`proc-macro`)**: compiles proc-macro crates with
-//!    `--crate-type proc-macro --extern proc_macro` and `-C metadata=<pkg>-<ver>`
-//!    into shared libraries cached under `out_dir/.cas/crate/<key>/`.
-//! 3. **Stage 3 (`lib` crates)**: compiles external registry (`~/.cargo/registry/src/*`)
-//!    and workspace library crates in parallel topological waves with feature `--cfg`
-//!    flags, `--cap-lints allow` for external crates, `OUT_DIR` + `build.rs`
-//!    `rustc-cfg`/`rustc-env`, and `.cas/crate/<key>/` hardlink/copy caching.
-//! 4. **Stage 4 (`bin` crates)**: links workspace binaries to `out_dir/bin/<bin_name>`
-//!    with transitive library search paths, `build.rs` `link-lib`/`link-search` flags,
-//!    and `.cas/bin/<key>/` caching.
+//!    `[build-dependencies]` with full Cargo environment variables, parses `cargo:` / `cargo::`
+//!    directives, and caches directives + `OUT_DIR` under `out_dir/.cas/build_script/<key>/`.
+//! 2. **Stage 2 (`proc-macro`)**: compiles proc-macro crates with `--crate-type proc-macro --extern
+//!    proc_macro` and `-C metadata=<pkg>-<ver>` into shared libraries cached under
+//!    `out_dir/.cas/crate/<key>/`.
+//! 3. **Stage 3 (`lib` crates)**: compiles external registry (`~/.cargo/registry/src/*`) and
+//!    workspace library crates in parallel topological waves with feature `--cfg` flags,
+//!    `--cap-lints allow` for external crates, `OUT_DIR` + `build.rs` `rustc-cfg`/`rustc-env`, and
+//!    `.cas/crate/<key>/` hardlink/copy caching.
+//! 4. **Stage 4 (`bin` crates)**: links workspace binaries to `out_dir/bin/<bin_name>` with
+//!    transitive library search paths, `build.rs` `link-lib`/`link-search` flags, and
+//!    `.cas/bin/<key>/` caching.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
-use crate::cargo_lock_lowering::{
-    CargoLoweredCrate, CargoLoweredWorkspace, lower_cargo_lock_crates, normalize_crate_ident,
-};
+use crate::cargo_lock_lowering::CargoLoweredCrate;
+use crate::cargo_lock_lowering::CargoLoweredWorkspace;
+use crate::cargo_lock_lowering::lower_cargo_lock_crates;
+use crate::cargo_lock_lowering::normalize_crate_ident;
 use crate::errors::RunError;
 
 const BUILD_SCRIPT_CAS_DOMAIN: &str = "mantle.cargo-exec.build-script.v1";
@@ -174,24 +178,13 @@ fn detect_fast_linker_args() -> (String, Vec<String>) {
                 "ld.lld" => "lld".to_owned(),
                 _ => trimmed.to_owned(),
             };
-            return (
-                format!("fuse-ld={fuse_arg}"),
-                vec!["-C".to_owned(), format!("link-arg=-fuse-ld={fuse_arg}")],
-            );
+            return (format!("fuse-ld={fuse_arg}"), vec!["-C".to_owned(), format!("link-arg=-fuse-ld={fuse_arg}")]);
         }
     }
 
-    for (bin_name, fuse_name) in [
-        ("wild", "wild"),
-        ("mold", "mold"),
-        ("ld.lld", "lld"),
-        ("lld", "lld"),
-    ] {
+    for (bin_name, fuse_name) in [("wild", "wild"), ("mold", "mold"), ("ld.lld", "lld"), ("lld", "lld")] {
         if find_executable_in_path(bin_name) {
-            return (
-                format!("fuse-ld={fuse_name}"),
-                vec!["-C".to_owned(), format!("link-arg=-fuse-ld={fuse_name}")],
-            );
+            return (format!("fuse-ld={fuse_name}"), vec!["-C".to_owned(), format!("link-arg=-fuse-ld={fuse_name}")]);
         }
     }
 
@@ -214,9 +207,7 @@ fn probe_rustc_toolchain() -> Result<RustcToolchain, RunError> {
         .find_map(|line| line.strip_prefix("host:").map(str::trim))
         .unwrap_or("x86_64-unknown-linux-gnu")
         .to_owned();
-    let num_jobs = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4);
+    let num_jobs = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
     let (fast_linker_tag, fast_linker_args) = detect_fast_linker_args();
 
     Ok(RustcToolchain {
@@ -257,8 +248,7 @@ fn short_id_hash(id: &str) -> String {
 }
 
 fn hash_file(path: &Path) -> Result<String, RunError> {
-    let bytes = fs::read(path)
-        .map_err(|err| internal(format!("failed to read {}: {err}", path.display())))?;
+    let bytes = fs::read(path).map_err(|err| internal(format!("failed to read {}: {err}", path.display())))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
@@ -268,13 +258,12 @@ fn collect_sorted_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), RunEr
     }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|err| internal(format!("failed to read dir {}: {err}", dir.display())))?;
+        let entries =
+            fs::read_dir(&dir).map_err(|err| internal(format!("failed to read dir {}: {err}", dir.display())))?;
         let mut children = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|err| {
-                internal(format!("failed to read dir entry in {}: {err}", dir.display()))
-            })?;
+            let entry =
+                entry.map_err(|err| internal(format!("failed to read dir entry in {}: {err}", dir.display())))?;
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && (name == "target" || name == ".git" || name == ".cas")
@@ -310,8 +299,7 @@ fn hash_directory_tree(dir: &Path) -> Result<String, RunError> {
     for file in files {
         let rel = file.strip_prefix(dir).unwrap_or(&file);
         feed_str(&mut hasher, &rel.to_string_lossy());
-        let bytes = fs::read(&file)
-            .map_err(|err| internal(format!("failed to read {}: {err}", file.display())))?;
+        let bytes = fs::read(&file).map_err(|err| internal(format!("failed to read {}: {err}", file.display())))?;
         feed(&mut hasher, &bytes);
     }
     Ok(hasher.finalize().to_hex().to_string())
@@ -357,8 +345,8 @@ fn hash_crate_sources(crate_info: &CargoLoweredCrate, extra_files: &[PathBuf]) -
     for file in files {
         let rel = file.strip_prefix(&crate_info.manifest_dir).unwrap_or(&file);
         feed_str(&mut hasher, &rel.to_string_lossy());
-        let bytes = fs::read(&file)
-            .map_err(|err| internal(format!("failed to read source {}: {err}", file.display())))?;
+        let bytes =
+            fs::read(&file).map_err(|err| internal(format!("failed to read source {}: {err}", file.display())))?;
         feed(&mut hasher, &bytes);
     }
     Ok(hasher.finalize().to_hex().to_string())
@@ -366,12 +354,8 @@ fn hash_crate_sources(crate_info: &CargoLoweredCrate, extra_files: &[PathBuf]) -
 
 fn link_or_copy_file(src: &Path, dst: &Path) -> Result<(), RunError> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            internal(format!(
-                "failed to create parent directory {}: {err}",
-                parent.display()
-            ))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| internal(format!("failed to create parent directory {}: {err}", parent.display())))?;
     }
     if dst.exists() {
         let _ = fs::remove_file(dst);
@@ -379,31 +363,18 @@ fn link_or_copy_file(src: &Path, dst: &Path) -> Result<(), RunError> {
     if fs::hard_link(src, dst).is_ok() {
         return Ok(());
     }
-    fs::copy(src, dst).map_err(|err| {
-        internal(format!(
-            "failed to copy {} -> {}: {err}",
-            src.display(),
-            dst.display()
-        ))
-    })?;
+    fs::copy(src, dst)
+        .map_err(|err| internal(format!("failed to copy {} -> {}: {err}", src.display(), dst.display())))?;
     Ok(())
 }
 
 fn sync_dir_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), RunError> {
     if dst_dir.exists() {
-        fs::remove_dir_all(dst_dir).map_err(|err| {
-            internal(format!(
-                "failed to clear directory {}: {err}",
-                dst_dir.display()
-            ))
-        })?;
+        fs::remove_dir_all(dst_dir)
+            .map_err(|err| internal(format!("failed to clear directory {}: {err}", dst_dir.display())))?;
     }
-    fs::create_dir_all(dst_dir).map_err(|err| {
-        internal(format!(
-            "failed to create directory {}: {err}",
-            dst_dir.display()
-        ))
-    })?;
+    fs::create_dir_all(dst_dir)
+        .map_err(|err| internal(format!("failed to create directory {}: {err}", dst_dir.display())))?;
     if !src_dir.is_dir() {
         return Ok(());
     }
@@ -511,9 +482,7 @@ fn collect_reachable_crates(workspace: &CargoLoweredWorkspace) -> BTreeSet<Strin
             continue;
         };
         for dep in info.normal_deps.iter().chain(info.build_deps.iter()) {
-            if workspace.crates.contains_key(&dep.target_id)
-                && reachable.insert(dep.target_id.clone())
-            {
+            if workspace.crates.contains_key(&dep.target_id) && reachable.insert(dep.target_id.clone()) {
                 queue.push_back(dep.target_id.clone());
             }
         }
@@ -521,10 +490,7 @@ fn collect_reachable_crates(workspace: &CargoLoweredWorkspace) -> BTreeSet<Strin
     reachable
 }
 
-fn collect_transitive_dep_ids(
-    start_id: &str,
-    workspace: &CargoLoweredWorkspace,
-) -> BTreeSet<String> {
+fn collect_transitive_dep_ids(start_id: &str, workspace: &CargoLoweredWorkspace) -> BTreeSet<String> {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     queue.push_back(start_id.to_owned());
@@ -574,12 +540,10 @@ fn execute_build_script_action(
     deps_dir: &Path,
     compiled_artifacts: &BTreeMap<String, CompiledArtifact>,
 ) -> Result<(ResolvedBuildScript, bool), RunError> {
-    let build_script_path = crate_info.build_script.as_ref().ok_or_else(|| {
-        internal(format!(
-            "crate {} scheduled for build.rs without build_script path",
-            crate_info.id
-        ))
-    })?;
+    let build_script_path = crate_info
+        .build_script
+        .as_ref()
+        .ok_or_else(|| internal(format!("crate {} scheduled for build.rs without build_script path", crate_info.id)))?;
 
     let mut build_dep_hashes = Vec::new();
     let mut build_dep_externs = Vec::new();
@@ -596,23 +560,15 @@ fn execute_build_script_action(
     let cas_directives_path = cas_entry.join("directives.json");
     let cas_out_dir = cas_entry.join("out_dir");
 
-    let build_work_dir = out_dir
-        .join("build")
-        .join(sanitize_path_component(&crate_info.id));
+    let build_work_dir = out_dir.join("build").join(sanitize_path_component(&crate_info.id));
     let script_out_dir = build_work_dir.join("out");
 
     if cas_directives_path.is_file() && cas_out_dir.is_dir() {
         let json = fs::read_to_string(&cas_directives_path).map_err(|err| {
-            internal(format!(
-                "failed to read cached build.rs directives {}: {err}",
-                cas_directives_path.display()
-            ))
+            internal(format!("failed to read cached build.rs directives {}: {err}", cas_directives_path.display()))
         })?;
         let directives: BuildScriptDirectives = serde_json::from_str(&json).map_err(|err| {
-            internal(format!(
-                "failed to parse cached build.rs directives {}: {err}",
-                cas_directives_path.display()
-            ))
+            internal(format!("failed to parse cached build.rs directives {}: {err}", cas_directives_path.display()))
         })?;
         sync_dir_tree(&cas_out_dir, &script_out_dir)?;
         return Ok((
@@ -624,26 +580,14 @@ fn execute_build_script_action(
         ));
     }
 
-    fs::create_dir_all(&build_work_dir).map_err(|err| {
-        internal(format!(
-            "failed to create build script dir {}: {err}",
-            build_work_dir.display()
-        ))
-    })?;
+    fs::create_dir_all(&build_work_dir)
+        .map_err(|err| internal(format!("failed to create build script dir {}: {err}", build_work_dir.display())))?;
     if script_out_dir.exists() {
-        fs::remove_dir_all(&script_out_dir).map_err(|err| {
-            internal(format!(
-                "failed to reset OUT_DIR {}: {err}",
-                script_out_dir.display()
-            ))
-        })?;
+        fs::remove_dir_all(&script_out_dir)
+            .map_err(|err| internal(format!("failed to reset OUT_DIR {}: {err}", script_out_dir.display())))?;
     }
-    fs::create_dir_all(&script_out_dir).map_err(|err| {
-        internal(format!(
-            "failed to create OUT_DIR {}: {err}",
-            script_out_dir.display()
-        ))
-    })?;
+    fs::create_dir_all(&script_out_dir)
+        .map_err(|err| internal(format!("failed to create OUT_DIR {}: {err}", script_out_dir.display())))?;
 
     let script_bin = build_work_dir.join("build_script_build");
     let mut compile_cmd = Command::new(&toolchain.rustc);
@@ -667,24 +611,16 @@ fn execute_build_script_action(
         compile_cmd.arg("--cfg").arg(format!("feature=\"{feat}\""));
     }
     for (extern_name, art_path) in &build_dep_externs {
-        compile_cmd
-            .arg("--extern")
-            .arg(format!("{extern_name}={}", art_path.display()));
+        compile_cmd.arg("--extern").arg(format!("{extern_name}={}", art_path.display()));
     }
     apply_cargo_pkg_env(&mut compile_cmd, crate_info);
 
-    let compile_out = compile_cmd.output().map_err(|err| {
-        internal(format!(
-            "failed to spawn rustc for build.rs of {}: {err}",
-            crate_info.id
-        ))
-    })?;
+    let compile_out = compile_cmd
+        .output()
+        .map_err(|err| internal(format!("failed to spawn rustc for build.rs of {}: {err}", crate_info.id)))?;
     if !compile_out.status.success() {
         let stderr = String::from_utf8_lossy(&compile_out.stderr);
-        return Err(internal(format!(
-            "failed to compile build.rs for {}: {stderr}",
-            crate_info.id
-        )));
+        return Err(internal(format!("failed to compile build.rs for {}: {stderr}", crate_info.id)));
     }
 
     let mut run_cmd = Command::new(&script_bin);
@@ -712,12 +648,9 @@ fn execute_build_script_action(
         run_cmd.env(feature_env_key(feat), "1");
     }
 
-    let run_out = run_cmd.output().map_err(|err| {
-        internal(format!(
-            "failed to execute build.rs for {}: {err}",
-            crate_info.id
-        ))
-    })?;
+    let run_out = run_cmd
+        .output()
+        .map_err(|err| internal(format!("failed to execute build.rs for {}: {err}", crate_info.id)))?;
     if !run_out.status.success() {
         let stderr = String::from_utf8_lossy(&run_out.stderr);
         let stdout = String::from_utf8_lossy(&run_out.stdout);
@@ -732,20 +665,13 @@ fn execute_build_script_action(
     directives.out_dir_hash = hash_directory_tree(&script_out_dir)?;
 
     // Store in CAS.
-    fs::create_dir_all(&cas_entry).map_err(|err| {
-        internal(format!(
-            "failed to create CAS dir {}: {err}",
-            cas_entry.display()
-        ))
-    })?;
+    fs::create_dir_all(&cas_entry)
+        .map_err(|err| internal(format!("failed to create CAS dir {}: {err}", cas_entry.display())))?;
     sync_dir_tree(&script_out_dir, &cas_out_dir)?;
     let directives_json = serde_json::to_string_pretty(&directives)
         .map_err(|err| internal(format!("failed to serialize build.rs directives: {err}")))?;
     fs::write(&cas_directives_path, directives_json).map_err(|err| {
-        internal(format!(
-            "failed to write cached directives {}: {err}",
-            cas_directives_path.display()
-        ))
+        internal(format!("failed to write cached directives {}: {err}", cas_directives_path.display()))
     })?;
 
     Ok((
@@ -771,14 +697,7 @@ fn compute_crate_cas_key(
     feed_str(&mut hasher, &crate_info.id);
     feed_str(&mut hasher, &crate_info.crate_name);
     feed_str(&mut hasher, &crate_info.edition);
-    feed_str(
-        &mut hasher,
-        if crate_info.is_proc_macro {
-            "proc-macro"
-        } else {
-            "lib"
-        },
-    );
+    feed_str(&mut hasher, if crate_info.is_proc_macro { "proc-macro" } else { "lib" });
     feed_str(
         &mut hasher,
         if crate_info.is_external {
@@ -816,12 +735,10 @@ fn execute_compile_crate_action(
     build_script: Option<&ResolvedBuildScript>,
     compiled_artifacts: &BTreeMap<String, CompiledArtifact>,
 ) -> Result<(CompiledArtifact, bool), RunError> {
-    let lib_root = crate_info.lib_root.as_ref().ok_or_else(|| {
-        internal(format!(
-            "crate {} scheduled for lib compilation without lib_root",
-            crate_info.id
-        ))
-    })?;
+    let lib_root = crate_info
+        .lib_root
+        .as_ref()
+        .ok_or_else(|| internal(format!("crate {} scheduled for lib compilation without lib_root", crate_info.id)))?;
 
     let mut dep_hashes = Vec::new();
     let mut dep_externs = Vec::new();
@@ -850,16 +767,10 @@ fn execute_compile_crate_action(
 
     if cas_meta_path.is_file() && cas_artifact_path.is_file() {
         let meta_json = fs::read_to_string(&cas_meta_path).map_err(|err| {
-            internal(format!(
-                "failed to read cached crate metadata {}: {err}",
-                cas_meta_path.display()
-            ))
+            internal(format!("failed to read cached crate metadata {}: {err}", cas_meta_path.display()))
         })?;
         let meta: CachedCrateMeta = serde_json::from_str(&meta_json).map_err(|err| {
-            internal(format!(
-                "failed to parse cached crate metadata {}: {err}",
-                cas_meta_path.display()
-            ))
+            internal(format!("failed to parse cached crate metadata {}: {err}", cas_meta_path.display()))
         })?;
         let restored_path = deps_dir.join(&meta.filename);
         link_or_copy_file(&cas_artifact_path, &restored_path)?;
@@ -888,10 +799,7 @@ fn execute_compile_crate_action(
         .arg(format!("dependency={}", deps_dir.display()));
 
     if crate_info.is_proc_macro {
-        cmd.arg("--crate-type")
-            .arg("proc-macro")
-            .arg("--extern")
-            .arg("proc_macro");
+        cmd.arg("--crate-type").arg("proc-macro").arg("--extern").arg("proc_macro");
     } else {
         cmd.arg("--crate-type").arg("lib");
     }
@@ -905,8 +813,7 @@ fn execute_compile_crate_action(
     }
 
     for (extern_name, art_path) in &dep_externs {
-        cmd.arg("--extern")
-            .arg(format!("{extern_name}={}", art_path.display()));
+        cmd.arg("--extern").arg(format!("{extern_name}={}", art_path.display()));
     }
 
     apply_cargo_pkg_env(&mut cmd, crate_info);
@@ -923,27 +830,17 @@ fn execute_compile_crate_action(
         }
     }
 
-    let output = cmd.output().map_err(|err| {
-        internal(format!(
-            "failed to spawn rustc for {}: {err}",
-            crate_info.id
-        ))
-    })?;
+    let output = cmd
+        .output()
+        .map_err(|err| internal(format!("failed to spawn rustc for {}: {err}", crate_info.id)))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(internal(format!(
-            "rustc failed compiling {}: {stderr}",
-            crate_info.id
-        )));
+        return Err(internal(format!("rustc failed compiling {}: {stderr}", crate_info.id)));
     }
 
     let artifact_hash = hash_file(&dst_path)?;
-    fs::create_dir_all(&cas_entry).map_err(|err| {
-        internal(format!(
-            "failed to create CAS dir {}: {err}",
-            cas_entry.display()
-        ))
-    })?;
+    fs::create_dir_all(&cas_entry)
+        .map_err(|err| internal(format!("failed to create CAS dir {}: {err}", cas_entry.display())))?;
     link_or_copy_file(&dst_path, &cas_artifact_path)?;
     let meta = CachedCrateMeta {
         filename: artifact_filename,
@@ -951,12 +848,8 @@ fn execute_compile_crate_action(
     };
     let meta_json = serde_json::to_string_pretty(&meta)
         .map_err(|err| internal(format!("failed to serialize crate CAS metadata: {err}")))?;
-    fs::write(&cas_meta_path, meta_json).map_err(|err| {
-        internal(format!(
-            "failed to write crate CAS metadata {}: {err}",
-            cas_meta_path.display()
-        ))
-    })?;
+    fs::write(&cas_meta_path, meta_json)
+        .map_err(|err| internal(format!("failed to write crate CAS metadata {}: {err}", cas_meta_path.display())))?;
 
     Ok((
         CompiledArtifact {
@@ -967,18 +860,30 @@ fn execute_compile_crate_action(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_link_bin_action(
-    toolchain: &RustcToolchain,
-    workspace: &CargoLoweredWorkspace,
-    crate_info: &CargoLoweredCrate,
-    bin_name: &str,
-    bin_root: &Path,
-    out_dir: &Path,
-    deps_dir: &Path,
-    build_scripts: &BTreeMap<String, ResolvedBuildScript>,
-    compiled_artifacts: &BTreeMap<String, CompiledArtifact>,
-) -> Result<(PathBuf, bool), RunError> {
+struct LinkBinRequest<'a> {
+    toolchain: &'a RustcToolchain,
+    workspace: &'a CargoLoweredWorkspace,
+    crate_info: &'a CargoLoweredCrate,
+    bin_name: &'a str,
+    bin_root: &'a Path,
+    out_dir: &'a Path,
+    deps_dir: &'a Path,
+    build_scripts: &'a BTreeMap<String, ResolvedBuildScript>,
+    compiled_artifacts: &'a BTreeMap<String, CompiledArtifact>,
+}
+
+fn execute_link_bin_action(request: LinkBinRequest<'_>) -> Result<(PathBuf, bool), RunError> {
+    let LinkBinRequest {
+        toolchain,
+        workspace,
+        crate_info,
+        bin_name,
+        bin_root,
+        out_dir,
+        deps_dir,
+        build_scripts,
+        compiled_artifacts,
+    } = request;
     let bin_crate_name = normalize_crate_ident(bin_name);
     let own_bs = build_scripts.get(&crate_info.id);
 
@@ -1056,12 +961,8 @@ fn execute_link_bin_action(
     }
 
     if let Some(parent) = dst_bin_path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            internal(format!(
-                "failed to create bin output dir {}: {err}",
-                parent.display()
-            ))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| internal(format!("failed to create bin output dir {}: {err}", parent.display())))?;
     }
 
     let mut cmd = Command::new(&toolchain.rustc);
@@ -1081,8 +982,7 @@ fn execute_link_bin_action(
         cmd.arg("--cfg").arg(format!("feature=\"{feat}\""));
     }
     for (extern_name, art_path) in &direct_externs {
-        cmd.arg("--extern")
-            .arg(format!("{extern_name}={}", art_path.display()));
+        cmd.arg("--extern").arg(format!("{extern_name}={}", art_path.display()));
     }
     for search in &link_search {
         cmd.arg("-L").arg(search);
@@ -1105,25 +1005,15 @@ fn execute_link_bin_action(
     }
 
     let output = cmd.output().map_err(|err| {
-        internal(format!(
-            "failed to spawn rustc linking bin `{bin_name}` of {}: {err}",
-            crate_info.id
-        ))
+        internal(format!("failed to spawn rustc linking bin `{bin_name}` of {}: {err}", crate_info.id))
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(internal(format!(
-            "rustc failed linking bin `{bin_name}` of {}: {stderr}",
-            crate_info.id
-        )));
+        return Err(internal(format!("rustc failed linking bin `{bin_name}` of {}: {stderr}", crate_info.id)));
     }
 
-    fs::create_dir_all(&cas_entry).map_err(|err| {
-        internal(format!(
-            "failed to create bin CAS dir {}: {err}",
-            cas_entry.display()
-        ))
-    })?;
+    fs::create_dir_all(&cas_entry)
+        .map_err(|err| internal(format!("failed to create bin CAS dir {}: {err}", cas_entry.display())))?;
     link_or_copy_file(&dst_bin_path, &cas_bin_path)?;
 
     Ok((dst_bin_path, false))
@@ -1143,18 +1033,10 @@ pub fn execute_cargo_lock_workspace_build(
 
     let deps_dir = out_dir.join("deps");
     let bin_dir = out_dir.join("bin");
-    fs::create_dir_all(&deps_dir).map_err(|err| {
-        internal(format!(
-            "failed to create deps dir {}: {err}",
-            deps_dir.display()
-        ))
-    })?;
-    fs::create_dir_all(&bin_dir).map_err(|err| {
-        internal(format!(
-            "failed to create bin dir {}: {err}",
-            bin_dir.display()
-        ))
-    })?;
+    fs::create_dir_all(&deps_dir)
+        .map_err(|err| internal(format!("failed to create deps dir {}: {err}", deps_dir.display())))?;
+    fs::create_dir_all(&bin_dir)
+        .map_err(|err| internal(format!("failed to create bin dir {}: {err}", bin_dir.display())))?;
 
     let reachable = collect_reachable_crates(&workspace);
 
@@ -1253,15 +1135,9 @@ pub fn execute_cargo_lock_workspace_build(
     let total_actions = actions.len();
 
     while completed < total_actions {
-        let wave: Vec<ActionId> = in_degree
-            .iter()
-            .filter(|(_, deg)| **deg == 0)
-            .map(|(act, _)| act.clone())
-            .collect();
+        let wave: Vec<ActionId> = in_degree.iter().filter(|(_, deg)| **deg == 0).map(|(act, _)| act.clone()).collect();
         if wave.is_empty() {
-            return Err(internal(
-                "cycle detected in Cargo workspace build action graph",
-            ));
+            return Err(internal("cycle detected in Cargo workspace build action graph"));
         }
 
         for act in &wave {
@@ -1279,11 +1155,11 @@ pub fn execute_cargo_lock_workspace_build(
                 let deps_ref = deps_dir.as_path();
                 handles.push(scope.spawn(move || match act {
                     ActionId::BuildScript(crate_id) => {
-                        let info = ws.crates.get(crate_id).ok_or_else(|| {
-                            internal(format!("missing crate {crate_id} in workspace"))
-                        })?;
-                        let (result, cas_hit) =
-                            execute_build_script_action(tc, info, out_dir, deps_ref, art_map)?;
+                        let info = ws
+                            .crates
+                            .get(crate_id)
+                            .ok_or_else(|| internal(format!("missing crate {crate_id} in workspace")))?;
+                        let (result, cas_hit) = execute_build_script_action(tc, info, out_dir, deps_ref, art_map)?;
                         Ok(ActionOutcome::BuildScript {
                             crate_id: crate_id.clone(),
                             result,
@@ -1291,9 +1167,10 @@ pub fn execute_cargo_lock_workspace_build(
                         })
                     }
                     ActionId::CompileCrate(crate_id) => {
-                        let info = ws.crates.get(crate_id).ok_or_else(|| {
-                            internal(format!("missing crate {crate_id} in workspace"))
-                        })?;
+                        let info = ws
+                            .crates
+                            .get(crate_id)
+                            .ok_or_else(|| internal(format!("missing crate {crate_id} in workspace")))?;
                         let bs = bs_map.get(crate_id);
                         let (artifact, cas_hit) =
                             execute_compile_crate_action(tc, info, out_dir, deps_ref, bs, art_map)?;
@@ -1310,12 +1187,21 @@ pub fn execute_cargo_lock_workspace_build(
                         bin_name,
                         bin_root,
                     } => {
-                        let info = ws.crates.get(crate_id).ok_or_else(|| {
-                            internal(format!("missing crate {crate_id} in workspace"))
+                        let info = ws
+                            .crates
+                            .get(crate_id)
+                            .ok_or_else(|| internal(format!("missing crate {crate_id} in workspace")))?;
+                        let (bin_path, cas_hit) = execute_link_bin_action(LinkBinRequest {
+                            toolchain: tc,
+                            workspace: ws,
+                            crate_info: info,
+                            bin_name,
+                            bin_root,
+                            out_dir,
+                            deps_dir: deps_ref,
+                            build_scripts: bs_map,
+                            compiled_artifacts: art_map,
                         })?;
-                        let (bin_path, cas_hit) = execute_link_bin_action(
-                            tc, ws, info, bin_name, bin_root, out_dir, deps_ref, bs_map, art_map,
-                        )?;
                         Ok(ActionOutcome::LinkBin {
                             bin_name: bin_name.clone(),
                             bin_path,
@@ -1568,18 +1454,14 @@ dependencies = [
         .expect("write Cargo.lock");
 
         // Cold build.
-        let cold = execute_cargo_lock_workspace_build(&ws, &out_dir, &[])
-            .expect("cold full cargo workspace build");
+        let cold = execute_cargo_lock_workspace_build(&ws, &out_dir, &[]).expect("cold full cargo workspace build");
         assert_eq!(cold.executed_build_scripts, 1);
         assert_eq!(cold.compiled_proc_macros, 1);
         assert_eq!(cold.compiled_workspace_libs, 1);
         assert_eq!(cold.linked_bins, 1);
         assert_eq!(cold.cas_hits, 0);
 
-        let bin_path = cold
-            .binary_outputs
-            .get("demo-app")
-            .expect("demo-app binary output");
+        let bin_path = cold.binary_outputs.get("demo-app").expect("demo-app binary output");
         assert!(bin_path.is_file(), "binary must exist at {}", bin_path.display());
 
         let run = Command::new(bin_path).output().expect("run demo-app");
@@ -1593,37 +1475,22 @@ dependencies = [
         assert_eq!(stdout.trim(), "ans=42 bonus=100 tag=v99 mode=TURBO_ON");
 
         // Warm re-run: 0 compiles, all CAS hits!
-        let warm = execute_cargo_lock_workspace_build(&ws, &out_dir, &[])
-            .expect("warm full cargo workspace build");
+        let warm = execute_cargo_lock_workspace_build(&ws, &out_dir, &[]).expect("warm full cargo workspace build");
         assert_eq!(warm.executed_build_scripts, 0);
         assert_eq!(warm.compiled_proc_macros, 0);
         assert_eq!(warm.compiled_external_crates, 0);
         assert_eq!(warm.compiled_workspace_libs, 0);
         assert_eq!(warm.linked_bins, 0);
-        assert!(
-            warm.cas_hits >= 4,
-            "expected >= 4 CAS hits on warm re-run, got {}",
-            warm.cas_hits
-        );
+        assert!(warm.cas_hits >= 4, "expected >= 4 CAS hits on warm re-run, got {}", warm.cas_hits);
 
-        let run_warm = Command::new(
-            warm.binary_outputs
-                .get("demo-app")
-                .expect("demo-app binary output on warm run"),
-        )
-        .output()
-        .expect("run warm demo-app");
+        let run_warm = Command::new(warm.binary_outputs.get("demo-app").expect("demo-app binary output on warm run"))
+            .output()
+            .expect("run warm demo-app");
         assert!(run_warm.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&run_warm.stdout).trim(),
-            "ans=42 bonus=100 tag=v99 mode=TURBO_ON"
-        );
+        assert_eq!(String::from_utf8_lossy(&run_warm.stdout).trim(), "ans=42 bonus=100 tag=v99 mode=TURBO_ON");
     }
 
-    fn find_installed_registry_crate(
-        registry_dirs: &[PathBuf],
-        crate_name: &str,
-    ) -> Option<String> {
+    fn find_installed_registry_crate(registry_dirs: &[PathBuf], crate_name: &str) -> Option<String> {
         let prefix = format!("{crate_name}-");
         for dir in registry_dirs {
             let Ok(entries) = fs::read_dir(dir) else {
@@ -1694,9 +1561,7 @@ fn main() {
                     "itoa=123456789".to_owned(),
                 )
             } else {
-                panic!(
-                    "expected `adler2` or `itoa` in default Cargo registry dirs: {registry_dirs:?}"
-                );
+                panic!("expected `adler2` or `itoa` in default Cargo registry dirs: {registry_dirs:?}");
             };
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1750,16 +1615,9 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
         assert_eq!(cold.linked_bins, 1);
         assert_eq!(cold.cas_hits, 0);
 
-        let bin_path = cold
-            .binary_outputs
-            .get("registry-demo")
-            .expect("registry-demo binary");
+        let bin_path = cold.binary_outputs.get("registry-demo").expect("registry-demo binary");
         let run = Command::new(bin_path).output().expect("run registry-demo");
-        assert!(
-            run.status.success(),
-            "registry-demo failed: {}",
-            String::from_utf8_lossy(&run.stderr)
-        );
+        assert!(run.status.success(), "registry-demo failed: {}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected_stdout);
 
         // Warm re-run: 0 compiles, all CAS hits!
@@ -1770,10 +1628,6 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
         assert_eq!(warm.compiled_external_crates, 0);
         assert_eq!(warm.compiled_workspace_libs, 0);
         assert_eq!(warm.linked_bins, 0);
-        assert!(
-            warm.cas_hits >= 2,
-            "expected >= 2 CAS hits on warm re-run, got {}",
-            warm.cas_hits
-        );
+        assert!(warm.cas_hits >= 2, "expected >= 2 CAS hits on warm re-run, got {}", warm.cas_hits);
     }
 }

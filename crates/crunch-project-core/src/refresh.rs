@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -56,11 +57,9 @@ pub struct StaleReport {
     pub failed: Vec<RefreshFailure>,
 }
 
-// Preserve the allocation-free public result shape used by no-std consumers.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefreshOutcome {
-    Updated(ResolvedInput),
+    Updated(Box<ResolvedInput>),
     Unchanged { name: String },
     Frozen { name: String },
     Skipped { name: String, reason: String },
@@ -68,11 +67,9 @@ pub enum RefreshOutcome {
     Failed { name: String, reason: String },
 }
 
-// Preserve the allocation-free public result shape used by no-std consumers.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedInputState {
-    Resolved(ResolvedInput),
+    Resolved(Box<ResolvedInput>),
     Failed(RefreshFailure),
 }
 
@@ -100,11 +97,9 @@ pub struct PatchResolutionPlanRequest {
     pub outcomes: Vec<RefreshOutcome>,
 }
 
-// Preserve the allocation-free public result shape used by no-std consumers.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum PatchResolution {
-    Resolved { name: String, patch: LockedPatch },
+    Resolved { name: String, patch: Box<LockedPatch> },
     Failed { name: String, reason: String },
 }
 
@@ -211,7 +206,7 @@ pub fn apply_outcomes(request: ApplyOutcomesRequest) -> ApplyResult {
         let patch_name = patch_def.name.clone();
         match patch_resolution_map.get(patch_name.as_str()) {
             Some(PatchResolution::Resolved { patch, .. }) => {
-                match trusted_locked_patch(&patch_def, patch.clone(), &request.trust_facts) {
+                match trusted_locked_patch(&patch_def, (**patch).clone(), &request.trust_facts) {
                     Ok(trusted_patch) => {
                         new_lock.patches.insert(patch_name, trusted_patch);
                         is_patch_changed = true;
@@ -351,7 +346,7 @@ fn refresh_generation_material(
 ) -> RefreshOutcome {
     match resolutions.get(input.name.as_str()) {
         Some(ResolvedInputState::Resolved(resolved)) => {
-            match trusted_resolved_input(input, resolved.clone(), trust_facts) {
+            match trusted_resolved_input(input, (**resolved).clone(), trust_facts) {
                 Ok(trusted) => unchanged_or_updated(input, lock, trusted),
                 Err(error) => RefreshOutcome::Failed {
                     name: input.name.clone(),
@@ -420,7 +415,7 @@ fn unchanged_or_updated(input: &ManifestInput, lock: &Lockfile, resolved: Resolv
             name: input.name.clone(),
         };
     }
-    RefreshOutcome::Updated(resolved)
+    RefreshOutcome::Updated(Box::new(resolved))
 }
 
 fn trusted_resolved_input(
@@ -691,6 +686,7 @@ fn refresh_failures_from_outcomes(outcomes: &[RefreshOutcome]) -> Vec<RefreshFai
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
     use alloc::format;
     use alloc::vec;
@@ -748,7 +744,7 @@ mod tests {
     }
 
     fn resolved_file(name: &str, url: &str, hash: &str) -> ResolvedInputState {
-        ResolvedInputState::Resolved(ResolvedInput {
+        ResolvedInputState::Resolved(Box::new(ResolvedInput {
             name: name.to_string(),
             entry: LockEntry {
                 kind: LockedKind::File { url: url.to_string() },
@@ -762,7 +758,7 @@ mod tests {
                 freshness: None,
                 trust: None,
             },
-        })
+        }))
     }
 
     fn freshness_decision(name: &str, kind: FreshnessDecisionKind, reason: &str) -> FreshnessDecision {
@@ -1052,7 +1048,7 @@ mod tests {
             }],
             retention: crate::InputRetentionPolicy::Untracked,
         };
-        let outcomes = vec![RefreshOutcome::Updated(ResolvedInput {
+        let outcomes = vec![RefreshOutcome::Updated(Box::new(ResolvedInput {
             name: "pkg".into(),
             entry: LockEntry {
                 kind: LockedKind::File {
@@ -1068,7 +1064,7 @@ mod tests {
                 freshness: None,
                 trust: None,
             },
-        })];
+        }))];
         let patch_plan = plan_patch_resolutions(PatchResolutionPlanRequest {
             manifest: manifest.clone(),
             lock: empty_lock(),
@@ -1081,7 +1077,7 @@ mod tests {
             outcomes,
             patch_resolutions: vec![PatchResolution::Resolved {
                 name: "fix1".into(),
-                patch: LockedPatch {
+                patch: Box::new(LockedPatch {
                     source: LockedPatchSource::Local {
                         path: "patches/fix1.patch".into(),
                     },
@@ -1090,7 +1086,7 @@ mod tests {
                         value: "sha256-patchhash=".into(),
                     },
                     trust: None,
-                },
+                }),
             }],
             trust_facts: Vec::new(),
         });
@@ -1128,7 +1124,7 @@ mod tests {
             }],
             retention: crate::InputRetentionPolicy::Untracked,
         };
-        let outcomes = vec![RefreshOutcome::Updated(ResolvedInput {
+        let outcomes = vec![RefreshOutcome::Updated(Box::new(ResolvedInput {
             name: "pkg".into(),
             entry: LockEntry {
                 kind: LockedKind::File {
@@ -1144,7 +1140,7 @@ mod tests {
                 freshness: None,
                 trust: None,
             },
-        })];
+        }))];
 
         let result = apply_outcomes(ApplyOutcomesRequest {
             manifest,
@@ -1180,7 +1176,7 @@ mod tests {
         let result = apply_outcomes(ApplyOutcomesRequest {
             manifest,
             lock,
-            outcomes: vec![RefreshOutcome::Updated(ResolvedInput {
+            outcomes: vec![RefreshOutcome::Updated(Box::new(ResolvedInput {
                 name: "pkg".into(),
                 entry: LockEntry {
                     kind: LockedKind::File {
@@ -1196,7 +1192,7 @@ mod tests {
                     freshness: None,
                     trust: None,
                 },
-            })],
+            }))],
             patch_resolutions: Vec::new(),
             trust_facts: Vec::new(),
         });
@@ -1258,7 +1254,7 @@ mod tests {
             },
             trust: Some(trust_policy()),
         }];
-        let outcomes = vec![RefreshOutcome::Updated(ResolvedInput {
+        let outcomes = vec![RefreshOutcome::Updated(Box::new(ResolvedInput {
             name: "pkg".to_string(),
             entry: LockEntry {
                 kind: LockedKind::File {
@@ -1274,14 +1270,14 @@ mod tests {
                 freshness: None,
                 trust: None,
             },
-        })];
+        }))];
         let result = apply_outcomes(ApplyOutcomesRequest {
             manifest,
             lock: empty_lock(),
             outcomes,
             patch_resolutions: vec![PatchResolution::Resolved {
                 name: "fix".to_string(),
-                patch: LockedPatch {
+                patch: Box::new(LockedPatch {
                     source: LockedPatchSource::Local {
                         path: "patches/fix.patch".to_string(),
                     },
@@ -1290,7 +1286,7 @@ mod tests {
                         value: "sha256-fix=".to_string(),
                     },
                     trust: None,
-                },
+                }),
             }],
             trust_facts: Vec::new(),
         });

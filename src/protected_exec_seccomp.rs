@@ -35,9 +35,9 @@ mod linux {
 
     const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
     const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
-    const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xC050_2100;
-    const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xC018_2101;
-    const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::c_ulong = 0x4008_2102;
+    const SECCOMP_IOCTL_NOTIF_RECV: libc::Ioctl = 0xC050_2100_u32 as libc::Ioctl;
+    const SECCOMP_IOCTL_NOTIF_SEND: libc::Ioctl = 0xC018_2101_u32 as libc::Ioctl;
+    const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::Ioctl = 0x4008_2102_u32 as libc::Ioctl;
     const SECCOMP_DATA_NR_OFFSET: u32 = 0;
     const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
     const MAX_REMOTE_PATH_BYTES: usize = 4096;
@@ -422,8 +422,7 @@ mod linux {
     ) {
         while listener_is_open(listener_fd) {
             let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-            #[allow(clippy::unnecessary_cast)]
-            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV as libc::Ioctl, &mut notif) };
+            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) };
             if recv_rc != 0 {
                 let err = io::Error::last_os_error();
                 if matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::ENOENT)) {
@@ -434,8 +433,9 @@ mod linux {
             if event_limit_reached(&audit_events, DIAGNOSTIC_EXEC_EVENT_COUNT_MAX) {
                 // Deny-response send failure is best-effort: the tracee is already
                 // blocked and the supervisor loop must keep draining notifications.
-                #[allow(tigerstyle::ignored_result)]
-                let _ = send_response(listener_fd, notif.id, false);
+                if let Err(err) = send_response(listener_fd, notif.id, false) {
+                    tracing::debug!(error = %err, "best-effort diagnostic seccomp deny response failed");
+                }
                 continue;
             }
             let decision = classify_diagnostic_notification(listener_fd, &allowed_paths, &notif);
@@ -478,8 +478,7 @@ mod linux {
     ) {
         while listener_is_open(listener_fd) {
             let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-            #[allow(clippy::unnecessary_cast)]
-            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV as libc::Ioctl, &mut notif) };
+            let recv_rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) };
             if recv_rc != 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -493,8 +492,9 @@ mod linux {
             if event_limit_reached(&audit_events, PROTECTED_EXEC_EVENT_COUNT_MAX) {
                 // Deny-response send failure is best-effort: the tracee is already
                 // blocked and the supervisor loop must keep draining notifications.
-                #[allow(tigerstyle::ignored_result)]
-                let _ = send_response(listener_fd, notif.id, false);
+                if let Err(err) = send_response(listener_fd, notif.id, false) {
+                    tracing::debug!(error = %err, "best-effort protected seccomp deny response failed");
+                }
                 continue;
             }
             let decision = match shared_policy.read() {
@@ -940,8 +940,7 @@ mod linux {
 
     fn validate_notification_id(listener_fd: RawFd, id: u64) -> Result<(), String> {
         let mut id_value = id;
-        #[allow(clippy::unnecessary_cast)]
-        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID as libc::Ioctl, &mut id_value) };
+        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id_value) };
         if rc == 0 {
             return Ok(());
         }
@@ -957,8 +956,7 @@ mod linux {
         } else {
             resp.error = -libc::EACCES;
         }
-        #[allow(clippy::unnecessary_cast)]
-        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_SEND as libc::Ioctl, &mut resp) };
+        let rc = unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
         if rc == 0 {
             return Ok(());
         }
@@ -1867,7 +1865,6 @@ mod linux {
     }
 }
 
-#[allow(unused_imports)]
 #[cfg(target_os = "linux")]
 pub use linux::*;
 

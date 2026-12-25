@@ -71,22 +71,20 @@ pub enum NetworkPolicy {
     Offline,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClaimStrength {
     Practical,
+    #[cfg(test)]
     StrongActionCorrectness,
-    ReleaseFacing,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UploadClass {
     Source,
     StoreObject,
-    Proof,
+    #[cfg(test)]
     SecretDescriptor,
 }
 
@@ -95,7 +93,7 @@ impl UploadClass {
         match self {
             Self::Source => policy.allow_sources,
             Self::StoreObject => policy.allow_store_objects,
-            Self::Proof => policy.allow_proofs,
+            #[cfg(test)]
             Self::SecretDescriptor => false,
         }
     }
@@ -117,7 +115,7 @@ impl UploadPolicy {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn allow_sources_and_store_objects() -> Self {
         Self {
             allow_sources: true,
@@ -257,13 +255,11 @@ impl RouteCandidateFacts {
         self
     }
 
-    #[allow(dead_code)]
     pub fn practical_only(mut self) -> Self {
         self.proves_strong_action_correctness = false;
         self
     }
 
-    #[allow(dead_code)]
     pub fn with_upload_summary(mut self, summary: UploadSummary) -> Self {
         self.upload_summary = Some(summary);
         self

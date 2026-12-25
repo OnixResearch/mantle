@@ -199,18 +199,17 @@ impl Context<'_, '_> {
                 .get("llvm-native-controller")
                 .ok_or_else(|| error("original wrapper source-shell controller absent"))?
                 .clone();
-            let workspace = super::append_target_wrappers(
-                self.request,
-                &mut recipe,
-                &format!("{id}.target-wrappers"),
+            let workspace = super::append_target_wrappers(&mut recipe, super::TargetWrappersRequest {
+                request: self.request,
+                id: &format!("{id}.target-wrappers"),
                 package,
                 controller,
-                self.runtime["tree"].clone(),
-                false,
-                "phase-tools/cc",
-                "phase-tools/c++",
-                initial,
-            )?;
+                runtime_tree: self.runtime["tree"].clone(),
+                first: false,
+                cc_path: "phase-tools/cc",
+                cxx_path: "phase-tools/c++",
+                initial_workspace: initial,
+            })?;
             self.steps.extend(recipe.steps);
             let wrappers =
                 self.select(&format!("{id}.wrapper-directory"), workspace, "tmp/target-wrappers", ArtifactKind::Tree);
@@ -537,19 +536,19 @@ impl Context<'_, '_> {
                     self.provider = self.host_provider.clone();
                     let previous_override = self.build_override;
                     self.build_override = true;
-                    let executable = self.compile_program(
-                        &script_id,
-                        package_source.clone(),
-                        &format!("{}/{script_path}", self.top),
-                        "build_script_build",
-                        "bin",
-                        &package.edition,
-                        &script_dependencies,
-                        script_environment,
-                        script_inputs,
-                        script_arguments,
-                        &script_generated,
-                    )?;
+                    let executable = self.compile_program(super::CompileProgramRequest {
+                        id: &script_id,
+                        tree: package_source.clone(),
+                        source_path: &format!("{}/{script_path}", self.top),
+                        crate_name: "build_script_build",
+                        crate_type: "bin",
+                        edition: &package.edition,
+                        dependencies: &script_dependencies,
+                        environment: script_environment,
+                        extra_inputs: script_inputs,
+                        extra_args: script_arguments,
+                        generated: &script_generated,
+                    })?;
                     self.build_override = previous_override;
                     self.provider = old;
                     let script_generated = executable.generated.clone();
@@ -578,18 +577,18 @@ impl Context<'_, '_> {
                     environment.insert("MANTLE_CAIRN_SCRIPT_ENV".into(), input("metadata", "compiler.env"));
                     let slots =
                         source_schedule_bound(self.reservations, &format!("{script_id}.run"), sources, package)?;
-                    let run = super::native::schedule(
-                        self.request,
-                        &format!("{script_id}.run"),
-                        executable.artifact,
-                        package_source,
-                        self.compiler.clone(),
-                        self.helper.clone(),
-                        environment.clone(),
-                        runtime_inputs,
+                    let run = super::native::schedule(super::native::NativeScheduleRequest {
+                        request: self.request,
+                        id: &format!("{script_id}.run"),
+                        executable: executable.artifact,
+                        package: package_source,
+                        compiler: self.compiler.clone(),
+                        helper: self.helper.clone(),
+                        environment: environment.clone(),
+                        inputs: runtime_inputs,
                         slots,
-                        &script_generated,
-                    )?;
+                        generated: &script_generated,
+                    })?;
                     self.steps.extend(run.steps);
                     let mut roots = script_generated;
                     roots.insert(run.logical_out.clone(), run.out_dir.clone());
@@ -648,19 +647,19 @@ impl Context<'_, '_> {
                     }
                     let previous_override = self.build_override;
                     self.build_override = key.host;
-                    let compiled = self.compile_program(
-                        &format!("{unit_id}.lib.{}", label_component(&kind)?),
-                        package_source.clone(),
-                        &format!("{}/{}/{path}", self.top, package.directory),
-                        &crate_name,
-                        &kind,
-                        &package.edition,
-                        &dependencies,
-                        environment.clone(),
-                        extra.clone(),
-                        arguments.clone(),
-                        &generated,
-                    )?;
+                    let compiled = self.compile_program(super::CompileProgramRequest {
+                        id: &format!("{unit_id}.lib.{}", label_component(&kind)?),
+                        tree: package_source.clone(),
+                        source_path: &format!("{}/{}/{path}", self.top, package.directory),
+                        crate_name: &crate_name,
+                        crate_type: &kind,
+                        edition: &package.edition,
+                        dependencies: &dependencies,
+                        environment: environment.clone(),
+                        extra_inputs: extra.clone(),
+                        extra_args: arguments.clone(),
+                        generated: &generated,
+                    })?;
                     self.build_override = previous_override;
                     self.provider = old;
                     if !key.host {
@@ -714,19 +713,19 @@ impl Context<'_, '_> {
                     }
                     self.search_inputs(&own, &mut inputs, &mut args);
                 }
-                let compiled = self.compile_program(
-                    &format!("{unit_id}.bin.{binary}"),
-                    package_source.clone(),
-                    &format!("{}/{}/{path}", self.top, package.directory),
-                    &binary.replace('-', "_"),
-                    "bin",
-                    &package.edition,
-                    &direct,
-                    environment.clone(),
-                    inputs,
-                    args,
-                    &generated,
-                )?;
+                let compiled = self.compile_program(super::CompileProgramRequest {
+                    id: &format!("{unit_id}.bin.{binary}"),
+                    tree: package_source.clone(),
+                    source_path: &format!("{}/{}/{path}", self.top, package.directory),
+                    crate_name: &binary.replace('-', "_"),
+                    crate_type: "bin",
+                    edition: &package.edition,
+                    dependencies: &direct,
+                    environment: environment.clone(),
+                    extra_inputs: inputs,
+                    extra_args: args,
+                    generated: &generated,
+                })?;
                 programs.insert(format!("{manifest}:{binary}"), compiled);
             }
         }
@@ -755,21 +754,36 @@ fn source_schedule_bound(
     policy.native_slots(phase, files, crate::source_built_recipe::STEP_COUNT_MAX as u32)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn author_version(
-    request: &AuthoringRequest<'_>,
-    version: &str,
-    source_tree: ArtifactRef,
-    bootstrap_compiler: ArtifactRef,
-    bootstrap_provider: ArtifactRef,
-    llvm_exports: &BTreeMap<String, ArtifactRef>,
-    runtime_members: &BTreeMap<String, ArtifactRef>,
-    source_utility: ArtifactRef,
-    bootstrap_helper: ArtifactRef,
-    mrustc_source: ArtifactRef,
-    reservations: &crate::source_built_program_authoring::ContinuationReservationPolicy,
-    translator: ArtifactRef,
-) -> Result<Fragment, RunError> {
+pub(crate) struct AuthorVersionRequest<'a> {
+    pub(crate) request: &'a AuthoringRequest<'a>,
+    pub(crate) version: &'a str,
+    pub(crate) source_tree: ArtifactRef,
+    pub(crate) bootstrap_compiler: ArtifactRef,
+    pub(crate) bootstrap_provider: ArtifactRef,
+    pub(crate) llvm_exports: &'a BTreeMap<String, ArtifactRef>,
+    pub(crate) runtime_members: &'a BTreeMap<String, ArtifactRef>,
+    pub(crate) source_utility: ArtifactRef,
+    pub(crate) bootstrap_helper: ArtifactRef,
+    pub(crate) mrustc_source: ArtifactRef,
+    pub(crate) reservations: &'a crate::source_built_program_authoring::ContinuationReservationPolicy,
+    pub(crate) translator: ArtifactRef,
+}
+
+pub(crate) fn author_version(params: AuthorVersionRequest<'_>) -> Result<Fragment, RunError> {
+    let AuthorVersionRequest {
+        request,
+        version,
+        source_tree,
+        bootstrap_compiler,
+        bootstrap_provider,
+        llvm_exports,
+        runtime_members,
+        source_utility,
+        bootstrap_helper,
+        mrustc_source,
+        reservations,
+        translator,
+    } = params;
     let route = crate::source_built_rust_programs::source_route(request.source_roots)?;
     if !route.stages.iter().any(|stage| stage.rust_version == version) {
         return Err(error(format!("release {version} is outside admitted original route")));
@@ -927,19 +941,19 @@ pub(crate) fn author_version(
     let previous_profile = std::mem::take(&mut context.profile_arguments);
     let previous_incremental = context.incremental;
     context.incremental = false;
-    let helper = context.compile_program(
-        &format!("{prefix}.source-helper"),
-        product(&helper_world, "tree"),
-        "helper.rs",
-        "mantle_rust_source_helper",
-        "bin",
-        "2021",
-        &[],
-        BTreeMap::from([("CARGO_MANIFEST_DIR".into(), input("package", ""))]),
-        BTreeMap::new(),
-        Vec::new(),
-        &BTreeMap::new(),
-    )?;
+    let helper = context.compile_program(super::CompileProgramRequest {
+        id: &format!("{prefix}.source-helper"),
+        tree: product(&helper_world, "tree"),
+        source_path: "helper.rs",
+        crate_name: "mantle_rust_source_helper",
+        crate_type: "bin",
+        edition: "2021",
+        dependencies: &[],
+        environment: BTreeMap::from([("CARGO_MANIFEST_DIR".into(), input("package", ""))]),
+        extra_inputs: BTreeMap::new(),
+        extra_args: Vec::new(),
+        generated: &BTreeMap::new(),
+    })?;
     context.profile_arguments = previous_profile;
     context.incremental = previous_incremental;
     context.helper = helper.artifact.clone();

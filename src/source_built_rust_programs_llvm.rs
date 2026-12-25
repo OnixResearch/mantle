@@ -570,18 +570,30 @@ fn configured_overrides(source: &str) -> Result<BTreeMap<String, String>, RunErr
 /// Complete original first/successor LLVM graph. `remaining_steps` is the
 /// caller's actual remaining immutable recipe capacity, not a per-stage reset.
 /// `cmake_phase` and its matching installed root are genuine NativeHost products.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn author(
-    request: &AuthoringRequest<'_>,
-    version: &str,
-    source_tree: ArtifactRef,
-    original_mrustc: ArtifactRef,
-    runtime_members: &BTreeMap<String, ArtifactRef>,
-    reservations: &ContinuationReservationPolicy,
-    cmake_phase: ArtifactRef,
-    cmake_phase_root: ArtifactRef,
-    remaining_steps: usize,
-) -> Result<Fragment, RunError> {
+pub(crate) struct LlvmAuthorRequest<'a> {
+    pub(crate) request: &'a AuthoringRequest<'a>,
+    pub(crate) version: &'a str,
+    pub(crate) source_tree: ArtifactRef,
+    pub(crate) original_mrustc: ArtifactRef,
+    pub(crate) runtime_members: &'a BTreeMap<String, ArtifactRef>,
+    pub(crate) reservations: &'a ContinuationReservationPolicy,
+    pub(crate) cmake_phase: ArtifactRef,
+    pub(crate) cmake_phase_root: ArtifactRef,
+    pub(crate) remaining_steps: usize,
+}
+
+pub(crate) fn author(params: LlvmAuthorRequest<'_>) -> Result<Fragment, RunError> {
+    let LlvmAuthorRequest {
+        request,
+        version,
+        source_tree,
+        original_mrustc,
+        runtime_members,
+        reservations,
+        cmake_phase,
+        cmake_phase_root,
+        remaining_steps,
+    } = params;
     for reference in [&source_tree, &original_mrustc, &cmake_phase, &cmake_phase_root] {
         require(reference)?;
     }

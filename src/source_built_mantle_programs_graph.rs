@@ -136,22 +136,24 @@ impl Stage<'_> {
         let runtime_mounts = self.runtime_mounts()?;
         let mut program = self.take_program();
         let product = crate::source_built_rust_programs::translation::append_link_response(
-            self.request,
             &mut program,
-            id,
-            inputs,
-            link_work,
-            rust_runtime,
-            runtime_mounts,
-            output_name,
-            ArtifactKind::Executable,
-            &BTreeMap::new(),
-            Some(input("mantle-source", "")),
-            readonly_trees,
-            native_controller,
-            native_helper,
-            &format!("{id}/{output_name}"),
-            commands_max,
+            crate::source_built_rust_programs::translation::LinkResponseRequest {
+                request: self.request,
+                id,
+                inputs,
+                link_work,
+                native_runtime: rust_runtime,
+                runtime_mounts,
+                output_name,
+                output_kind: ArtifactKind::Executable,
+                generated: &BTreeMap::new(),
+                native_cwd: Some(input("mantle-source", "")),
+                readonly_input_roots: readonly_trees,
+                native_controller,
+                native_helper,
+                logical_output: &format!("{id}/{output_name}"),
+                commands_max,
+            },
         )?;
         self.steps = program.steps;
         self.timeout_groups = program.timeout_groups;

@@ -54,19 +54,17 @@ impl fmt::Display for ParityAxis {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-#[allow(dead_code)]
 pub enum StageStatus {
     Complete,
     Partial,
     Placeholder,
     Blocked,
-    OutOfScopeReplaced,
     NotStarted,
 }
 
 impl StageStatus {
     fn blocks_parity(self) -> bool {
-        !matches!(self, Self::Complete | Self::OutOfScopeReplaced)
+        !matches!(self, Self::Complete)
     }
 }
 
@@ -77,7 +75,6 @@ impl fmt::Display for StageStatus {
             Self::Partial => write!(f, "partial"),
             Self::Placeholder => write!(f, "placeholder"),
             Self::Blocked => write!(f, "blocked"),
-            Self::OutOfScopeReplaced => write!(f, "out-of-scope-replaced"),
             Self::NotStarted => write!(f, "not-started"),
         }
     }

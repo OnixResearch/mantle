@@ -85,7 +85,6 @@ pub fn encode_detached_signature(signature: &DetachedSignature) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::release::RebuildEnvironmentSummary;
     use crate::release::Workflow;
 
     #[test]
@@ -136,14 +135,5 @@ mod tests {
                 digest: "aa".repeat(32),
             }],
         })
-    }
-
-    #[allow(dead_code)]
-    fn _sample_env() -> RebuildEnvironmentSummary {
-        RebuildEnvironmentSummary {
-            system: "x86_64-linux".to_string(),
-            toolchain: "rust-1.91.1".to_string(),
-            host_class: "nixos-25.05".to_string(),
-        }
     }
 }

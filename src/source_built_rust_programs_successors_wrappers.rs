@@ -96,19 +96,33 @@ fn write_script(script: &mut String, path: &str, body: &str) {
 /// Run the unchanged original generator. The returned whole workspace contains
 /// tmp/target-wrappers; callers project that subtree with their existing helper.
 /// Embedded runtime paths bind the final package Tree, not the temporary writer.
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct TargetWrappersRequest<'a> {
+    pub(crate) request: &'a AuthoringRequest<'a>,
+    pub(crate) id: &'a str,
+    pub(crate) package: ArtifactRef,
+    pub(crate) controller: ArtifactRef,
+    pub(crate) runtime_tree: ArtifactRef,
+    pub(crate) first: bool,
+    pub(crate) cc_path: &'a str,
+    pub(crate) cxx_path: &'a str,
+    pub(crate) initial_workspace: ArtifactRef,
+}
+
 pub(crate) fn append_target_wrappers(
-    request: &AuthoringRequest<'_>,
     recipe: &mut SourceRecipe,
-    id: &str,
-    package: ArtifactRef,
-    controller: ArtifactRef,
-    runtime_tree: ArtifactRef,
-    first: bool,
-    cc_path: &str,
-    cxx_path: &str,
-    initial_workspace: ArtifactRef,
+    params: TargetWrappersRequest<'_>,
 ) -> Result<ArtifactRef, RunError> {
+    let TargetWrappersRequest {
+        request,
+        id,
+        package,
+        controller,
+        runtime_tree,
+        first,
+        cc_path,
+        cxx_path,
+        initial_workspace,
+    } = params;
     for path in [cc_path, cxx_path] {
         crate::source_built_recipe::relative(path, false)?;
     }

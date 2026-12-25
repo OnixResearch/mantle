@@ -8,17 +8,17 @@
 //!    `host_store_root` / `user_store_dir` (adopted into the store), or substitutable from the
 //!    configured binary caches -> `AlreadyValid` / `Substituted` with exact output PathInfos.
 //! 2. Build path: materialise the input closure, run `drv.builder` with a clean Nix-compatible
-//!    environment inside an isolated `NIX_BUILD_TOP`, either directly against a writable
-//!    physical store (`Direct`) or inside an unprivileged user+mount namespace with an overlayfs
-//!    mounted over the logical store prefix (`UserNamespaceOverlay`), honouring
-//!    `build_timeout` / `max_silent_time`.
+//!    environment inside an isolated `NIX_BUILD_TOP`, either directly against a writable physical
+//!    store (`Direct`) or inside an unprivileged user+mount namespace with an overlayfs mounted
+//!    over the logical store prefix (`UserNamespaceOverlay`), honouring `build_timeout` /
+//!    `max_silent_time`.
 //! 3. Builder stdout/stderr lines are forwarded in real time to an optional observer channel,
 //!    persisted to `build_logs_dir/<drv>.log` (served by `GetBuildLog`), and returned as
 //!    `BuildDerivationChunk::log_line` events.
 //! 4. Outputs are verified (fixed-output hashes included), reference-scanned, hashed with
-//!    `crunch_nar` (cross-checked against the castore NAR rendering so `FetchNars` is
-//!    byte-exact), ingested into the [`StoreHandle`], and exported to `host_store_root` (if
-//!    writable) or `user_store_dir`.
+//!    `crunch_nar` (cross-checked against the castore NAR rendering so `FetchNars` is byte-exact),
+//!    ingested into the [`StoreHandle`], and exported to `host_store_root` (if writable) or
+//!    `user_store_dir`.
 //!
 //! Every build failure is reported as a clean [`WireBuildResult`] (`PermanentFailure`,
 //! `TimedOut`, `OutputRejected`, `LogLimitExceeded`, `MiscFailure`); only malformed requests
@@ -387,10 +387,25 @@ enum OutputSpecError {
     Unsupported(String),
 }
 
+struct BuilderRunContext<'a> {
+    drv_abs: &'a str,
+    drv: &'a WireBasicDerivation,
+    env: &'a BTreeMap<String, String>,
+    scratch: &'a ScratchDir,
+    plan: &'a ExecPlan,
+    request: &'a BuildDerivationHookRequest,
+}
+
 #[derive(Clone, Debug)]
 enum ExecPlan {
-    Direct { store_root: PathBuf },
-    Overlay { target: PathBuf, lowers: Vec<PathBuf>, materialize_root: PathBuf },
+    Direct {
+        store_root: PathBuf,
+    },
+    Overlay {
+        target: PathBuf,
+        lowers: Vec<PathBuf>,
+        materialize_root: PathBuf,
+    },
 }
 
 impl ExecPlan {
@@ -648,7 +663,8 @@ impl MantleBuildDerivationHook {
         self
     }
 
-    /// Nix system double this builder executes natively (defaults to the host, e.g. `x86_64-linux`).
+    /// Nix system double this builder executes natively (defaults to the host, e.g.
+    /// `x86_64-linux`).
     #[must_use]
     pub fn with_system(mut self, system: impl Into<String>) -> Self {
         self.system = system.into();
@@ -727,9 +743,7 @@ impl MantleBuildDerivationHook {
     pub async fn realise(&self, request: &BuildDerivationHookRequest) -> Result<MantleBuildReport, Status> {
         let drv_sp = self.parse_store_path(&request.drv_path).map_err(Status::invalid_argument)?;
         if !drv_sp.name().ends_with(".drv") {
-            return Err(Status::invalid_argument(format!(
-                "BuildDerivation drv_path '{drv_sp}' must end with '.drv'"
-            )));
+            return Err(Status::invalid_argument(format!("BuildDerivation drv_path '{drv_sp}' must end with '.drv'")));
         }
         let drv = if request.drv_wire_bytes.is_empty() {
             request.parsed_drv.clone()
@@ -881,7 +895,9 @@ impl MantleBuildDerivationHook {
             match VerifyingKey::parse(trimmed) {
                 Ok(key) => trusted.push(key),
                 Err(err) => {
-                    tracing::warn!("nix_grpc_builder: invalid trusted public key '{trimmed}': {err}; skipping substitution");
+                    tracing::warn!(
+                        "nix_grpc_builder: invalid trusted public key '{trimmed}': {err}; skipping substitution"
+                    );
                     return;
                 }
             }
@@ -927,8 +943,7 @@ impl MantleBuildDerivationHook {
             }
         }
         let node = self.ingest_tree(physical, None).await?.0;
-        self.register(sp, physical, node, references, deriver, fixed.and_then(FixedOutput::ca_hash))
-            .await
+        self.register(sp, physical, node, references, deriver, fixed.and_then(FixedOutput::ca_hash)).await
     }
 
     async fn ingest_tree(
@@ -1125,7 +1140,9 @@ impl MantleBuildDerivationHook {
         let lines = std::mem::take(&mut log.lines);
         let log_path = log.path.clone();
         match outcome {
-            Ok(infos) => self.success_report(build_status::BUILT, outputs, &infos, Some((lines, log_path)), (start, stop)),
+            Ok(infos) => {
+                self.success_report(build_status::BUILT, outputs, &infos, Some((lines, log_path)), (start, stop))
+            }
             Err(failure) => failure_report(failure, lines, log_path, start, stop),
         }
     }
@@ -1169,8 +1186,9 @@ impl MantleBuildDerivationHook {
         let plan = self.resolve_exec_plan(drv)?;
         let closure = self.ensure_inputs(drv, &plan).await?;
         let scratch_base = self.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let scratch = ScratchDir::create(&scratch_base, matches!(plan, ExecPlan::Overlay { .. }))
-            .map_err(|err| BuildFailure::transient(format!("creating build scratch under '{}': {err}", scratch_base.display())))?;
+        let scratch = ScratchDir::create(&scratch_base, matches!(plan, ExecPlan::Overlay { .. })).map_err(|err| {
+            BuildFailure::transient(format!("creating build scratch under '{}': {err}", scratch_base.display()))
+        })?;
 
         if let ExecPlan::Direct { store_root } = &plan {
             for out in outputs {
@@ -1183,11 +1201,21 @@ impl MantleBuildDerivationHook {
             }
         }
 
-        let env = self.builder_env(drv, outputs, &scratch.top).map_err(|err| {
-            BuildFailure::transient(format!("preparing builder environment for '{drv_abs}': {err}"))
-        })?;
+        let env = self
+            .builder_env(drv, outputs, &scratch.top)
+            .map_err(|err| BuildFailure::transient(format!("preparing builder environment for '{drv_abs}': {err}")))?;
         let run = self
-            .run_builder(&drv_abs, drv, &env, &scratch, &plan, request, log)
+            .run_builder(
+                BuilderRunContext {
+                    drv_abs: &drv_abs,
+                    drv,
+                    env: &env,
+                    scratch: &scratch,
+                    plan: &plan,
+                    request,
+                },
+                log,
+            )
             .await
             .and_then(|()| self.collect_outputs(drv_sp, outputs, &closure, &plan, &scratch));
         let produced = match run {
@@ -1291,13 +1319,7 @@ impl MantleBuildDerivationHook {
                     }
                     match self.lookup_all_registered_outputs(outputs).await {
                         Ok(infos) => {
-                            return self.success_report(
-                                wire_result.status,
-                                outputs,
-                                &infos,
-                                None,
-                                (start, unix_now()),
-                            );
+                            return self.success_report(wire_result.status, outputs, &infos, None, (start, unix_now()));
                         }
                         Err(err) => {
                             peer_errors.push(format!("{peer}: post-fetch store lookup failed: {err}"));
@@ -1305,10 +1327,7 @@ impl MantleBuildDerivationHook {
                     }
                 }
                 Ok((wire_result, _)) => {
-                    peer_errors.push(format!(
-                        "{peer}: status={} ({})",
-                        wire_result.status, wire_result.error_msg
-                    ));
+                    peer_errors.push(format!("{peer}: status={} ({})", wire_result.status, wire_result.error_msg));
                 }
                 Err(err) => {
                     tracing::warn!("nix_grpc_builder: remote offload to '{peer}' failed for '{drv_abs}': {err}");
@@ -1457,8 +1476,8 @@ impl MantleBuildDerivationHook {
 
         let (quorum_report, agreeing_peers) = evaluate_quorum_verdicts(required, &declared_basenames, verdicts);
         let has_divergence = !quorum_report.mismatched_outputs.is_empty();
-        let quorum_passed = quorum_report.agreed >= required
-            && (!self.quorum_mesh.require_bit_exact_quorum || !has_divergence);
+        let quorum_passed =
+            quorum_report.agreed >= required && (!self.quorum_mesh.require_bit_exact_quorum || !has_divergence);
 
         if !quorum_passed {
             if let Some(staged) = staged_local {
@@ -1653,12 +1672,14 @@ impl MantleBuildDerivationHook {
         })
     }
 
-    async fn ensure_inputs(&self, drv: &WireBasicDerivation, plan: &ExecPlan) -> Result<Vec<StorePath<String>>, BuildFailure> {
+    async fn ensure_inputs(
+        &self,
+        drv: &WireBasicDerivation,
+        plan: &ExecPlan,
+    ) -> Result<Vec<StorePath<String>>, BuildFailure> {
         let mut queue = VecDeque::with_capacity(drv.input_srcs.len());
         for raw in &drv.input_srcs {
-            let sp = self
-                .parse_store_path(raw)
-                .map_err(|err| BuildFailure::new(build_status::INPUT_REJECTED, err))?;
+            let sp = self.parse_store_path(raw).map_err(|err| BuildFailure::new(build_status::INPUT_REJECTED, err))?;
             queue.push_back(sp);
         }
         let mut seen: BTreeSet<StorePath<String>> = BTreeSet::new();
@@ -1670,9 +1691,7 @@ impl MantleBuildDerivationHook {
                     continue;
                 }
                 if seen.len() > MAX_INPUT_CLOSURE_PATHS {
-                    return Err(BuildFailure::misc(format!(
-                        "input closure exceeds {MAX_INPUT_CLOSURE_PATHS} paths"
-                    )));
+                    return Err(BuildFailure::misc(format!("input closure exceeds {MAX_INPUT_CLOSURE_PATHS} paths")));
                 }
                 let mut registered = self.lookup_registered(&sp).await.map_err(BuildFailure::transient)?;
                 let base = sp.to_string();
@@ -1681,9 +1700,7 @@ impl MantleBuildDerivationHook {
                         && let Some(physical) = self.physical_candidate(&sp)
                     {
                         registered = Some(
-                            self.adopt_physical(&sp, &physical, None, None)
-                                .await
-                                .map_err(BuildFailure::transient)?,
+                            self.adopt_physical(&sp, &physical, None, None).await.map_err(BuildFailure::transient)?,
                         );
                     }
                     let Some(pi) = registered.as_ref() else {
@@ -1749,11 +1766,8 @@ impl MantleBuildDerivationHook {
         env.insert("NIX_STORE".to_string(), self.store_prefix.clone());
         env.insert("NIX_BUILD_CORES".to_string(), self.build_cores.to_string());
 
-        let pass_as_file: BTreeSet<&str> = drv
-            .env
-            .get("passAsFile")
-            .map(|v| v.split_whitespace().collect())
-            .unwrap_or_default();
+        let pass_as_file: BTreeSet<&str> =
+            drv.env.get("passAsFile").map(|v| v.split_whitespace().collect()).unwrap_or_default();
         let top_str = top.to_string_lossy().into_owned();
         for (key, value) in &drv.env {
             if pass_as_file.contains(key.as_str()) {
@@ -1776,17 +1790,15 @@ impl MantleBuildDerivationHook {
         Ok(env)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_builder(
-        &self,
-        drv_abs: &str,
-        drv: &WireBasicDerivation,
-        env: &BTreeMap<String, String>,
-        scratch: &ScratchDir,
-        plan: &ExecPlan,
-        request: &BuildDerivationHookRequest,
-        log: &mut BuildLogSink<'_>,
-    ) -> Result<(), BuildFailure> {
+    async fn run_builder(&self, ctx: BuilderRunContext<'_>, log: &mut BuildLogSink<'_>) -> Result<(), BuildFailure> {
+        let BuilderRunContext {
+            drv_abs,
+            drv,
+            env,
+            scratch,
+            plan,
+            request,
+        } = ctx;
         let mut cmd = tokio::process::Command::new(&drv.builder);
         cmd.args(&drv.args)
             .env_clear()
@@ -1800,9 +1812,9 @@ impl MantleBuildDerivationHook {
         if let ExecPlan::Overlay { target, lowers, .. } = plan {
             install_overlay_pre_exec(&mut cmd, target, lowers, &scratch.upper, &scratch.work)?;
         }
-        let mut child = cmd.spawn().map_err(|err| {
-            BuildFailure::misc(format!("executing builder '{}' for '{drv_abs}': {err}", drv.builder))
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| BuildFailure::misc(format!("executing builder '{}' for '{drv_abs}': {err}", drv.builder)))?;
         let pgid = child.id();
 
         let (line_tx, mut line_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -1874,7 +1886,10 @@ impl MantleBuildDerivationHook {
                 if !log.push(line).await {
                     verdict = Some(BuildFailure::new(
                         build_status::LOG_LIMIT_EXCEEDED,
-                        format!("builder for '{drv_abs}' exceeded the maximum log size of {} bytes", self.max_log_bytes),
+                        format!(
+                            "builder for '{drv_abs}' exceeded the maximum log size of {} bytes",
+                            self.max_log_bytes
+                        ),
                     ));
                     break;
                 }
@@ -1941,10 +1956,7 @@ impl MantleBuildDerivationHook {
         candidates.extend(outputs.iter().map(|o| o.path.clone()));
         candidates.sort();
         candidates.dedup();
-        let patterns: Vec<Vec<u8>> = candidates
-            .iter()
-            .map(|sp| nixbase32::encode(sp.digest()).into_bytes())
-            .collect();
+        let patterns: Vec<Vec<u8>> = candidates.iter().map(|sp| nixbase32::encode(sp.digest()).into_bytes()).collect();
         let output_paths: BTreeSet<StorePath<String>> = outputs.iter().map(|o| o.path.clone()).collect();
         let closure_set: BTreeSet<&StorePath<String>> = closure.iter().collect();
 
@@ -1952,12 +1964,8 @@ impl MantleBuildDerivationHook {
         for (out, location) in outputs.iter().zip(&produced) {
             let scanner = ReferenceScanner::new(patterns.clone());
             let (node, matches) = self.ingest_tree(location, Some(&scanner)).await.map_err(BuildFailure::transient)?;
-            let mut references: BTreeSet<StorePath<String>> = candidates
-                .iter()
-                .zip(matches)
-                .filter(|(_, hit)| *hit)
-                .map(|(sp, _)| sp.clone())
-                .collect();
+            let mut references: BTreeSet<StorePath<String>> =
+                candidates.iter().zip(matches).filter(|(_, hit)| *hit).map(|(sp, _)| sp.clone()).collect();
             let textual = scan_prefixed_references_blocking(location.clone(), self.store_prefix.clone())
                 .await
                 .map_err(BuildFailure::transient)?;
@@ -2076,10 +2084,7 @@ fn normalize_grpc_peer_url(peer_url: &str) -> Result<String, String> {
 }
 
 fn is_success_build_status(status: u64) -> bool {
-    matches!(
-        status,
-        build_status::BUILT | build_status::SUBSTITUTED | build_status::ALREADY_VALID
-    )
+    matches!(status, build_status::BUILT | build_status::SUBSTITUTED | build_status::ALREADY_VALID)
 }
 
 fn normalize_output_basename(raw: &str, store_prefix: &str) -> String {
@@ -2122,10 +2127,7 @@ fn evaluate_quorum_verdicts(
             match verdict.output_nar_hashes.get(base) {
                 Some(hash) if !hash.is_empty() => {
                     let normalized = hash.to_ascii_lowercase();
-                    hash_sets_by_output
-                        .entry(base.clone())
-                        .or_default()
-                        .insert(normalized.clone());
+                    hash_sets_by_output.entry(base.clone()).or_default().insert(normalized.clone());
                     fingerprint.insert(base.clone(), normalized);
                 }
                 _ => {
@@ -2145,10 +2147,7 @@ fn evaluate_quorum_verdicts(
         .map(|(base, _)| base)
         .collect();
 
-    let agreeing_peers = groups
-        .into_values()
-        .max_by_key(Vec::len)
-        .unwrap_or_default();
+    let agreeing_peers = groups.into_values().max_by_key(Vec::len).unwrap_or_default();
     let agreed = agreeing_peers.len();
 
     (
@@ -2230,10 +2229,7 @@ pub async fn dispatch_build_to_grpc_peer(
         if !timeout.is_zero() {
             endpoint = endpoint.connect_timeout(timeout).timeout(timeout);
         }
-        let channel = endpoint
-            .connect()
-            .await
-            .map_err(|err| format!("connecting to gRPC peer '{peer_url}': {err}"))?;
+        let channel = endpoint.connect().await.map_err(|err| format!("connecting to gRPC peer '{peer_url}': {err}"))?;
         let mut client = NixRemoteClient::new(channel);
         let mut stream = client
             .build_derivation(proto_req)
@@ -2320,14 +2316,11 @@ pub async fn fetch_outputs_from_grpc_peer(
     .await
     .map_err(|err| format!("FetchNars decompression task panicked: {err}"))??;
 
-    let expected_total: usize = outputs
-        .iter()
-        .try_fold(0usize, |acc, o| {
-            let sz = usize::try_from(o.info.nar_size)
-                .map_err(|_| format!("NAR size {} overflows usize for '{}'", o.info.nar_size, o.path))?;
-            acc.checked_add(sz)
-                .ok_or_else(|| format!("total FetchNars size overflow at '{}'", o.path))
-        })?;
+    let expected_total: usize = outputs.iter().try_fold(0usize, |acc, o| {
+        let sz = usize::try_from(o.info.nar_size)
+            .map_err(|_| format!("NAR size {} overflows usize for '{}'", o.info.nar_size, o.path))?;
+        acc.checked_add(sz).ok_or_else(|| format!("total FetchNars size overflow at '{}'", o.path))
+    })?;
     if decompressed.len() != expected_total {
         return Err(format!(
             "FetchNars from '{peer_url}' size mismatch: expected {expected_total} bytes across {} output(s), got {}",
@@ -2384,14 +2377,10 @@ pub async fn fetch_outputs_from_grpc_peer(
         }
 
         let mut cursor = Cursor::new(nar_bytes);
-        let (node, ingested_sha256, ingested_size) = ingest_nar_and_hash(
-            store.blob_service(),
-            store.directory_service(),
-            &mut cursor,
-            &ca,
-        )
-        .await
-        .map_err(|err| format!("ingesting NAR for '{}' from '{peer_url}': {err}", output.path))?;
+        let (node, ingested_sha256, ingested_size) =
+            ingest_nar_and_hash(store.blob_service(), store.directory_service(), &mut cursor, &ca)
+                .await
+                .map_err(|err| format!("ingesting NAR for '{}' from '{peer_url}': {err}", output.path))?;
 
         if ingested_size != output.info.nar_size || ingested_sha256 != actual_sha256 {
             return Err(format!(
@@ -2449,9 +2438,8 @@ fn parse_fixed_output(hash_algo: &str, hash: &str) -> Result<Option<FixedOutput>
     } else {
         (FixedHashMode::Flat, hash_algo)
     };
-    let algo: HashAlgo = algo_text
-        .parse()
-        .map_err(|err| format!("invalid output hash algorithm '{hash_algo}': {err}"))?;
+    let algo: HashAlgo =
+        algo_text.parse().map_err(|err| format!("invalid output hash algorithm '{hash_algo}': {err}"))?;
     if hash.is_empty() {
         return Err(format!(
             "output hash algorithm '{hash_algo}' without a hash (floating content-addressed outputs are not supported)"
@@ -2467,22 +2455,28 @@ fn parse_fixed_output(hash_algo: &str, hash: &str) -> Result<Option<FixedOutput>
 async fn verify_fixed_output(path: &Path, fixed: &FixedOutput) -> Result<(), String> {
     let algo = fixed.hash.algo();
     let observed = match fixed.mode {
-        FixedHashMode::Nar => crunch_nar::observe_path_blocking(
-            path.to_path_buf(),
-            FilesystemNarRequest::new(algo, CaseHackPolicy::native(), MAX_OUTPUT_NAR_BYTES),
-        )
-        .await
-        .map_err(|err| format!("hashing '{}': {err}", path.display()))?
-        .digest,
+        FixedHashMode::Nar => {
+            crunch_nar::observe_path_blocking(
+                path.to_path_buf(),
+                FilesystemNarRequest::new(algo, CaseHackPolicy::native(), MAX_OUTPUT_NAR_BYTES),
+            )
+            .await
+            .map_err(|err| format!("hashing '{}': {err}", path.display()))?
+            .digest
+        }
         FixedHashMode::Flat | FixedHashMode::Text => {
             let owned = path.to_path_buf();
             tokio::task::spawn_blocking(move || -> Result<NixHash, String> {
-                let meta = fs::symlink_metadata(&owned).map_err(|err| format!("stating '{}': {err}", owned.display()))?;
+                let meta =
+                    fs::symlink_metadata(&owned).map_err(|err| format!("stating '{}': {err}", owned.display()))?;
                 if !meta.is_file() {
                     return Err(format!("flat-hashed output '{}' must be a regular file", owned.display()));
                 }
                 if meta.len() > MAX_FLAT_OUTPUT_BYTES {
-                    return Err(format!("flat-hashed output '{}' exceeds {MAX_FLAT_OUTPUT_BYTES} bytes", owned.display()));
+                    return Err(format!(
+                        "flat-hashed output '{}' exceeds {MAX_FLAT_OUTPUT_BYTES} bytes",
+                        owned.display()
+                    ));
                 }
                 let bytes = fs::read(&owned).map_err(|err| format!("reading '{}': {err}", owned.display()))?;
                 Ok(crunch_nar::digest_bytes(&bytes, algo))
@@ -2501,7 +2495,10 @@ async fn verify_fixed_output(path: &Path, fixed: &FixedOutput) -> Result<(), Str
     Ok(())
 }
 
-async fn scan_prefixed_references_blocking(root: PathBuf, store_prefix: String) -> Result<BTreeSet<StorePath<String>>, String> {
+async fn scan_prefixed_references_blocking(
+    root: PathBuf,
+    store_prefix: String,
+) -> Result<BTreeSet<StorePath<String>>, String> {
     tokio::task::spawn_blocking(move || scan_prefixed_references(&root, &store_prefix))
         .await
         .map_err(|err| format!("reference scan worker failed: {err}"))?
@@ -2536,7 +2533,8 @@ fn scan_prefixed_references(root: &Path, store_prefix: &str) -> Result<BTreeSet<
             let mut window: Vec<u8> = Vec::with_capacity(REFERENCE_SCAN_CHUNK_BYTES + overlap);
             let mut chunk = vec![0u8; REFERENCE_SCAN_CHUNK_BYTES];
             loop {
-                let read = io::Read::read(&mut file, &mut chunk).map_err(|err| format!("reading '{}': {err}", path.display()))?;
+                let read = io::Read::read(&mut file, &mut chunk)
+                    .map_err(|err| format!("reading '{}': {err}", path.display()))?;
                 if read == 0 {
                     break;
                 }
@@ -2569,7 +2567,10 @@ fn collect_store_refs(haystack: &[u8], needle: &[u8], out: &mut BTreeSet<StorePa
             && haystack[hash_end] == b'-'
         {
             let mut end = hash_end + 1;
-            while end < haystack.len() && end - hash_end <= STORE_PATH_NAME_MAX_BYTES && is_store_name_char(haystack[end]) {
+            while end < haystack.len()
+                && end - hash_end <= STORE_PATH_NAME_MAX_BYTES
+                && is_store_name_char(haystack[end])
+            {
                 end += 1;
             }
             // Store names may legally contain '.', so try progressively shorter names until one
@@ -2713,14 +2714,7 @@ fn install_overlay_pre_exec(
             write_proc_file_raw(&setgroups_path, &setgroups_bytes, true)?;
             write_proc_file_raw(&uid_map_path, &uid_map_bytes, false)?;
             write_proc_file_raw(&gid_map_path, &gid_map_bytes, false)?;
-            if libc::mount(
-                fs_type.as_ptr(),
-                target_c.as_ptr(),
-                fs_type.as_ptr(),
-                0,
-                options_c.as_ptr().cast(),
-            ) != 0
-            {
+            if libc::mount(fs_type.as_ptr(), target_c.as_ptr(), fs_type.as_ptr(), 0, options_c.as_ptr().cast()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -2839,10 +2833,8 @@ fn current_nix_system() -> String {
 /// Escape one `ExecStart=` argument for systemd (specifiers, variables, quoting).
 fn systemd_exec_arg(raw: &str) -> String {
     let escaped = raw.replace('%', "%%").replace('$', "$$");
-    let needs_quotes = escaped.is_empty()
-        || escaped
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'));
+    let needs_quotes =
+        escaped.is_empty() || escaped.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'));
     if needs_quotes {
         format!("\"{}\"", escaped.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -3064,7 +3056,6 @@ pub async fn start_nix_grpc_server_on_listener(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use crunch_store::StoreBackend;
     use crunch_store::StoreConfig;
@@ -3158,12 +3149,7 @@ mod tests {
         }
 
         async fn registered(&self, sp: &StorePath<String>) -> Option<PathInfo> {
-            self.store
-                .pathinfo_service()
-                .get(*sp.digest())
-                .await
-                .unwrap()
-                .filter(|pi| pi.store_path == *sp)
+            self.store.pathinfo_service().get(*sp.digest()).await.unwrap().filter(|pi| pi.store_path == *sp)
         }
     }
 
@@ -3173,7 +3159,13 @@ mod tests {
         let store_path = root.join("store");
         let user_store = root.join("user-store");
         let logs = root.join("logs");
-        for dir in [&store_path, &user_store, &logs, &root.join("state"), &root.join("output")] {
+        for dir in [
+            &store_path,
+            &user_store,
+            &logs,
+            &root.join("state"),
+            &root.join("output"),
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
         let store_dir = store_path.to_string_lossy().into_owned();
@@ -3272,14 +3264,10 @@ mod tests {
             build_logs_dir: Some(fx.logs.clone()),
             ..NixGrpcServerConfig::for_store(&fx.store)
         };
-        let handle = start_nix_grpc_server_with_hook(
-            Arc::clone(&fx.store),
-            config,
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            hook,
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_nix_grpc_server_with_hook(Arc::clone(&fx.store), config, SocketAddr::from(([127, 0, 0, 1], 0)), hook)
+                .await
+                .unwrap();
         let mut client = connect(handle.http_url()).await;
 
         let out = sp("hello", 0x11);
@@ -3334,13 +3322,10 @@ mod tests {
             .into_inner();
         assert_eq!(infos.infos.len(), 1);
         let queried = decode_unkeyed_valid_path_info(&mut Cursor::new(&infos.infos[0].info)).unwrap();
-        assert_eq!(
-            queried,
-            WireUnkeyedValidPathInfo {
-                ultimate: false,
-                ..info.clone()
-            }
-        );
+        assert_eq!(queried, WireUnkeyedValidPathInfo {
+            ultimate: false,
+            ..info.clone()
+        });
 
         // FetchNars exact parity: digest/size match the advertised info and crunch_nar.
         let mut frames = client
@@ -3602,10 +3587,7 @@ mod tests {
         );
         let report = hook.realise(&fx.request(&sp("ovl.drv", 0x43), &drv, 60, 0)).await.unwrap();
         assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
-        assert_eq!(
-            fs::read(fx.user_store.join(out.to_string()).join("data")).unwrap(),
-            b"from-user-store\n"
-        );
+        assert_eq!(fs::read(fx.user_store.join(out.to_string()).join("data")).unwrap(), b"from-user-store\n");
         assert!(
             fs::symlink_metadata(fx.physical(&out)).is_err(),
             "overlay builds must not write into the lower store prefix"
@@ -3683,8 +3665,11 @@ mod tests {
 
     #[test]
     fn nix_grpc_builder_renders_systemd_user_units() {
-        let (socket, service) =
-            render_grpc_systemd_user_units(Path::new("/opt/mantle/bin/mantle"), "127.0.0.1:50051", Path::new("/nix/store"));
+        let (socket, service) = render_grpc_systemd_user_units(
+            Path::new("/opt/mantle/bin/mantle"),
+            "127.0.0.1:50051",
+            Path::new("/nix/store"),
+        );
         assert!(socket.contains("\n[Socket]\nListenStream=127.0.0.1:50051\n"), "{socket}");
         assert!(socket.contains("\nAccept=no\n"));
         assert!(socket.contains("\nService=mantle-grpc-store.service\n"));
@@ -3744,11 +3729,8 @@ mod tests {
         payload: &[u8],
     ) {
         fs::create_dir_all(cache_dir.join("nar")).unwrap();
-        fs::write(
-            cache_dir.join("nix-cache-info"),
-            format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 30\n"),
-        )
-        .unwrap();
+        fs::write(cache_dir.join("nix-cache-info"), format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 30\n"))
+            .unwrap();
         let mut writer = store.blob_service().open_write().await;
         tokio::io::AsyncWriteExt::write_all(&mut writer, payload).await.unwrap();
         let digest = writer.close().await.unwrap();
@@ -3826,7 +3808,10 @@ mod tests {
         assert_eq!(fs::read(fx.physical(&built_out).join("copied")).unwrap(), b"input-from-cache\n");
     }
 
-    async fn open_isolated_peer_store(peer_root: &Path, logical_store_dir: &str) -> (Arc<StoreHandle>, PathBuf, PathBuf) {
+    async fn open_isolated_peer_store(
+        peer_root: &Path,
+        logical_store_dir: &str,
+    ) -> (Arc<StoreHandle>, PathBuf, PathBuf) {
         let peer_user_store = peer_root.join("user-store");
         let peer_logs = peer_root.join("logs");
         for dir in [
@@ -3924,10 +3909,7 @@ mod tests {
             Vec::new(),
         );
 
-        let report = primary_hook
-            .realise(&fx.request(&drv_sp, &drv, 60, 0))
-            .await
-            .unwrap();
+        let report = primary_hook.realise(&fx.request(&drv_sp, &drv, 60, 0)).await.unwrap();
         assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
         assert_eq!(report.outputs.len(), 1);
         assert_eq!(report.outputs[0].path, fx.abs(&out));
@@ -3944,10 +3926,7 @@ mod tests {
 
         let registered = fx.registered(&out).await.expect("quorum-verified output must be registered");
         assert_eq!(data_encoding::HEXLOWER.encode(&registered.nar_sha256), *expected_hash);
-        assert_eq!(
-            fs::read(fx.physical(&out).join("bin/app")).unwrap(),
-            b"quorum-bit-exact-v1\n"
-        );
+        assert_eq!(fs::read(fx.physical(&out).join("bin/app")).unwrap(), b"quorum-bit-exact-v1\n");
 
         peer_handle.shutdown().await.unwrap();
     }
@@ -3998,10 +3977,7 @@ mod tests {
             Vec::new(),
         );
 
-        let report = primary_hook
-            .realise(&fx.request(&drv_sp, &drv, 60, 0))
-            .await
-            .unwrap();
+        let report = primary_hook.realise(&fx.request(&drv_sp, &drv, 60, 0)).await.unwrap();
         assert_eq!(
             report.result.status,
             build_status::OUTPUT_REJECTED,
@@ -4032,10 +4008,7 @@ mod tests {
         assert!(report.result.error_msg.contains(peer_hash));
 
         // Fail-closed admission guarantee: local StoreHandle and disk store MUST NOT contain output.
-        assert!(
-            fx.registered(&out).await.is_none(),
-            "divergent output must NOT be admitted into local StoreHandle"
-        );
+        assert!(fx.registered(&out).await.is_none(), "divergent output must NOT be admitted into local StoreHandle");
         assert!(
             fs::symlink_metadata(fx.physical(&out)).is_err(),
             "divergent output must be cleaned from local physical store"
@@ -4097,10 +4070,7 @@ mod tests {
             Vec::new(),
         );
 
-        let report = primary_hook
-            .realise(&fx.request(&drv_sp, &drv, 60, 0))
-            .await
-            .unwrap();
+        let report = primary_hook.realise(&fx.request(&drv_sp, &drv, 60, 0)).await.unwrap();
         assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
         assert_eq!(report.outputs.len(), 1);
         assert!(
@@ -4112,10 +4082,7 @@ mod tests {
             .registered(&out)
             .await
             .expect("offloaded output must be ingested into local StoreHandle via FetchNars");
-        assert_eq!(
-            data_encoding::HEXLOWER.encode(&registered.nar_sha256),
-            report.outputs[0].info.nar_hash_hex
-        );
+        assert_eq!(data_encoding::HEXLOWER.encode(&registered.nar_sha256), report.outputs[0].info.nar_hash_hex);
         assert_eq!(
             fs::read(fx.user_store.join(out.to_string()).join("payload.txt")).unwrap(),
             b"built-on-remote-peer\n"
@@ -4144,16 +4111,10 @@ mod tests {
             Vec::new(),
         );
 
-        let report = primary_hook
-            .realise(&fx.request(&drv_sp, &drv, 60, 0))
-            .await
-            .unwrap();
+        let report = primary_hook.realise(&fx.request(&drv_sp, &drv, 60, 0)).await.unwrap();
         assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
         assert!(fx.registered(&out).await.is_some());
-        assert_eq!(
-            fs::read(fx.physical(&out).join("msg")).unwrap(),
-            b"local-fallback-ok\n"
-        );
+        assert_eq!(fs::read(fx.physical(&out).join("msg")).unwrap(), b"local-fallback-ok\n");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4242,12 +4203,8 @@ in {{ inherit a b c; }}
             build_logs_dir: Some(grpc_logs),
         };
         let grpc_hook: Arc<dyn BuildDerivationHook> = Arc::new(
-            MantleBuildDerivationHook::from_grpc_config(
-                Arc::clone(&grpc_store),
-                &grpc_cfg,
-                &grpc_user_store,
-            )
-            .with_sandbox_mode(BuildSandboxMode::UserNamespaceOverlay),
+            MantleBuildDerivationHook::from_grpc_config(Arc::clone(&grpc_store), &grpc_cfg, &grpc_user_store)
+                .with_sandbox_mode(BuildSandboxMode::UserNamespaceOverlay),
         );
         let grpc_handle = start_nix_grpc_server_with_hook(
             Arc::clone(&grpc_store),
@@ -4286,10 +4243,7 @@ in {{ inherit a b c; }}
             "unexpected gRPC output path: {grpc_stdout:?}"
         );
         let grpc_base = grpc_stdout.strip_prefix("/nix/store/").unwrap();
-        assert_eq!(
-            fs::read_to_string(grpc_user_store.join(grpc_base)).unwrap(),
-            "c:b:a:hello-from-mantle-iets-e2e\n"
-        );
+        assert_eq!(fs::read_to_string(grpc_user_store.join(grpc_base)).unwrap(), "c:b:a:hello-from-mantle-iets-e2e\n");
         grpc_handle.shutdown().await.unwrap();
 
         // ── 2. Live `iets build` over Unix nix-daemon (`BuildPathsWithResults` op 46) ──
@@ -4331,9 +4285,7 @@ in {{ inherit a b c; }}
             .with_sandbox_mode(BuildSandboxMode::UserNamespaceOverlay),
         );
         let unix_handle =
-            start_nix_daemon_server_with_arc(Arc::clone(&unix_store), unix_cfg, Some(unix_hook))
-                .await
-                .unwrap();
+            start_nix_daemon_server_with_arc(Arc::clone(&unix_store), unix_cfg, Some(unix_hook)).await.unwrap();
 
         let unix_url = unix_handle.unix_url();
         let unix_cache = tmp.path().join("iets-unix-cache");
@@ -4358,14 +4310,8 @@ in {{ inherit a b c; }}
             "iets build over unix:// failed ({}): stdout={unix_stdout:?} stderr={unix_stderr}",
             unix_out.status
         );
-        assert_eq!(
-            unix_stdout, grpc_stdout,
-            "unix:// and grpc:// must produce the exact same store path"
-        );
-        assert_eq!(
-            fs::read_to_string(unix_user_store.join(grpc_base)).unwrap(),
-            "c:b:a:hello-from-mantle-iets-e2e\n"
-        );
+        assert_eq!(unix_stdout, grpc_stdout, "unix:// and grpc:// must produce the exact same store path");
+        assert_eq!(fs::read_to_string(unix_user_store.join(grpc_base)).unwrap(), "c:b:a:hello-from-mantle-iets-e2e\n");
         unix_handle.shutdown().await.unwrap();
     }
 }

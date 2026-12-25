@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::function_length)]
-
 //! Bootstrap logic: resolve Nix packages and generate seed.ncl.
 //!
 //! Two modes:
@@ -31,10 +26,8 @@ const UNIX_OWNER_DIRECTORY_ACCESS_MODE: u32 = 0o700;
 /// Resolve packages to store paths using the given resolver function.
 ///
 /// `resolve` takes a package name and returns its store path or an error.
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-#[allow(dead_code)]
-pub fn resolve_packages<F>(packages: &[String], resolve: F) -> Result<Vec<(String, String)>, RunError>
-where F: Fn(&str) -> Result<String, RunError> {
+pub fn resolve_packages<F>(packages: &[String], mut resolve: F) -> Result<Vec<(String, String)>, RunError>
+where F: FnMut(&str) -> Result<String, RunError> {
     let mut entries = Vec::with_capacity(packages.len());
     for pkg in packages {
         let store_path = resolve(pkg)?;
@@ -436,37 +429,51 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
-#[allow(tigerstyle::no_recursion)] // filesystem tree walk bounded by actual directory depth
 fn copy_path_recursively(src: &Path, dst: &Path) -> Result<(), RunError> {
+    const MAX_WALK_ENTRIES: usize = 1_000_000;
     debug_assert!(src.is_absolute() || !src.as_os_str().is_empty());
     debug_assert!(dst.is_absolute() || !dst.as_os_str().is_empty());
-    let metadata =
-        std::fs::symlink_metadata(src).map_err(|e| RunError::Internal(format!("stat {}: {e}", src.display())))?;
-    let file_type = metadata.file_type();
 
-    if file_type.is_symlink() {
-        return copy_symlink(src, dst);
-    }
-    if file_type.is_file() {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| RunError::Internal(format!("creating {}: {e}", parent.display())))?;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    let mut dir_permissions: Vec<(PathBuf, std::fs::Permissions)> = Vec::new();
+    for _ in 0..MAX_WALK_ENTRIES {
+        let Some((cur_src, cur_dst)) = stack.pop() else {
+            for (dir_path, perms) in dir_permissions.into_iter().rev() {
+                std::fs::set_permissions(&dir_path, perms)
+                    .map_err(|e| RunError::Internal(format!("chmod {}: {e}", dir_path.display())))?;
+            }
+            return Ok(());
+        };
+        let metadata = std::fs::symlink_metadata(&cur_src)
+            .map_err(|e| RunError::Internal(format!("stat {}: {e}", cur_src.display())))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            copy_symlink(&cur_src, &cur_dst)?;
+            continue;
         }
-        remove_path_if_exists(dst)?;
-        std::fs::copy(src, dst).map_err(|e| RunError::Internal(format!("copying {}: {e}", src.display())))?;
-        std::fs::set_permissions(dst, metadata.permissions())
-            .map_err(|e| RunError::Internal(format!("chmod {}: {e}", dst.display())))?;
-        return Ok(());
+        if file_type.is_file() {
+            if let Some(parent) = cur_dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| RunError::Internal(format!("creating {}: {e}", parent.display())))?;
+            }
+            remove_path_if_exists(&cur_dst)?;
+            std::fs::copy(&cur_src, &cur_dst)
+                .map_err(|e| RunError::Internal(format!("copying {}: {e}", cur_src.display())))?;
+            std::fs::set_permissions(&cur_dst, metadata.permissions())
+                .map_err(|e| RunError::Internal(format!("chmod {}: {e}", cur_dst.display())))?;
+            continue;
+        }
+        std::fs::create_dir_all(&cur_dst)
+            .map_err(|e| RunError::Internal(format!("creating {}: {e}", cur_dst.display())))?;
+        dir_permissions.push((cur_dst.clone(), metadata.permissions()));
+        for entry in std::fs::read_dir(&cur_src)
+            .map_err(|e| RunError::Internal(format!("reading {}: {e}", cur_src.display())))?
+        {
+            let entry = entry.map_err(|e| RunError::Internal(format!("reading {}: {e}", cur_src.display())))?;
+            stack.push((entry.path(), cur_dst.join(entry.file_name())));
+        }
     }
-
-    std::fs::create_dir_all(dst).map_err(|e| RunError::Internal(format!("creating {}: {e}", dst.display())))?;
-    for entry in std::fs::read_dir(src).map_err(|e| RunError::Internal(format!("reading {}: {e}", src.display())))? {
-        let entry = entry.map_err(|e| RunError::Internal(format!("reading {}: {e}", src.display())))?;
-        copy_path_recursively(&entry.path(), &dst.join(entry.file_name()))?;
-    }
-    std::fs::set_permissions(dst, metadata.permissions())
-        .map_err(|e| RunError::Internal(format!("chmod {}: {e}", dst.display())))?;
-    Ok(())
+    Err(RunError::Internal(format!("copy tree exceeded {MAX_WALK_ENTRIES} entries under {}", src.display())))
 }
 
 fn remove_path_if_exists(path: &Path) -> Result<(), RunError> {
@@ -484,23 +491,34 @@ fn remove_path_if_exists(path: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
-#[allow(tigerstyle::no_recursion)] // filesystem tree walk bounded by actual directory depth
 fn directory_size_bytes(path: &Path) -> Result<u64, RunError> {
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(|e| RunError::Internal(format!("stat {}: {e}", path.display())))?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() || file_type.is_file() {
-        return Ok(metadata.len());
-    }
-
+    const MAX_WALK_ENTRIES: usize = 1_000_000;
+    let mut stack = vec![path.to_path_buf()];
     let mut total_bytes: u64 = 0;
-    for entry in std::fs::read_dir(path).map_err(|e| RunError::Internal(format!("reading {}: {e}", path.display())))? {
-        let entry = entry.map_err(|e| RunError::Internal(format!("reading {}: {e}", path.display())))?;
-        total_bytes = total_bytes
-            .checked_add(directory_size_bytes(&entry.path())?)
-            .ok_or_else(|| RunError::Internal(format!("directory size overflow for {}", path.display())))?;
+    for _ in 0..MAX_WALK_ENTRIES {
+        let Some(current) = stack.pop() else {
+            return Ok(total_bytes);
+        };
+        let metadata = std::fs::symlink_metadata(&current)
+            .map_err(|e| RunError::Internal(format!("stat {}: {e}", current.display())))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() || file_type.is_file() {
+            total_bytes = total_bytes
+                .checked_add(metadata.len())
+                .ok_or_else(|| RunError::Internal(format!("directory size overflow for {}", path.display())))?;
+            continue;
+        }
+        for entry in std::fs::read_dir(&current)
+            .map_err(|e| RunError::Internal(format!("reading {}: {e}", current.display())))?
+        {
+            let entry = entry.map_err(|e| RunError::Internal(format!("reading {}: {e}", current.display())))?;
+            stack.push(entry.path());
+        }
     }
-    Ok(total_bytes)
+    Err(RunError::Internal(format!(
+        "directory size scan exceeded {MAX_WALK_ENTRIES} entries under {}",
+        path.display()
+    )))
 }
 
 fn copy_if_exists(src: &Path, dst: &Path) -> Result<(), RunError> {
@@ -804,35 +822,42 @@ struct FetchRawSeedRequest<'a> {
     source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
 }
 
-async fn fetch_raw_seed(request: FetchRawSeedRequest<'_>) -> Result<String, RunError> {
+async fn open_bootstrap_seed_store(
+    request: &FetchRawSeedRequest<'_>,
+) -> Result<(crunch_store::StoreMutationGuard, crunch_store::StoreHandle), RunError> {
     let store_config = crunch_store::StoreConfig::new(
         request.backend,
         request.state_dir.to_path_buf(),
         request.store_dir.to_path_buf(),
         LOGICAL_STORE_DIR.to_string(),
     );
-    debug_assert!(request.store_dir.is_absolute());
-    debug_assert!(!request.display_prefix.is_empty());
-
     store_config
         .preflight_backend_identity()
         .map_err(|error| RunError::Internal(format!("opening bootstrap store: {error}")))?;
-    let _mutation_guard = crunch_store::StoreMutationGuard::acquire_wait(request.state_dir)
+    let mutation_guard = crunch_store::StoreMutationGuard::acquire_wait(request.state_dir)
         .map_err(|error| RunError::Internal(format!("acquiring store mutation lock: {error}")))?;
-    let source_policy = if request.source_fetch_overrides.is_empty() {
-        crunch_build::FetchSourcePolicy::AllowNetwork
-    } else {
-        crunch_build::FetchSourcePolicy::RequireOverride
-    };
     let mut store = crunch_store::StoreHandle::open(store_config)
         .await
         .map_err(|error| RunError::Internal(format!("opening bootstrap store: {error}")))?;
     if request.backend == crunch_store::StoreBackend::Casita {
         store
-            .recover_casita_gc_under_guard(&_mutation_guard)
+            .recover_casita_gc_under_guard(&mutation_guard)
             .await
             .map_err(|error| RunError::Internal(format!("recovering Casita GC before bootstrap build: {error}")))?;
     }
+    Ok((mutation_guard, store))
+}
+
+async fn fetch_raw_seed(request: FetchRawSeedRequest<'_>) -> Result<String, RunError> {
+    debug_assert!(request.store_dir.is_absolute());
+    debug_assert!(!request.display_prefix.is_empty());
+
+    let (_mutation_guard, store) = open_bootstrap_seed_store(&request).await?;
+    let source_policy = if request.source_fetch_overrides.is_empty() {
+        crunch_build::FetchSourcePolicy::AllowNetwork
+    } else {
+        crunch_build::FetchSourcePolicy::RequireOverride
+    };
     let crunch_store::PipelineStoreParts {
         build_store,
         action_results,

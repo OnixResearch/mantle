@@ -74,15 +74,14 @@ pub(crate) fn resolve_packages(output: &Path, packages: &[String]) -> Result<(),
     let mut port = BootstrapPort::new(&effects)?;
     eprintln!("Resolving store paths for {} packages...", packages.len());
     let result = (|| {
-        let mut entries = Vec::with_capacity(packages.len());
-        for package in packages {
+        let entries = crate::bootstrap::resolve_packages(packages, |package| {
             let path = port.call(ResolvePackages, || crate::bootstrap::nix_resolve(package))?;
             port.call(ReadInput, || std::fs::metadata(&path)).map_err(|error| {
                 RunError::Build(format!("resolved package {package} output {path} is unavailable: {error}"))
             })?;
             eprintln!("  {package} -> {path}");
-            entries.push((package.clone(), path));
-        }
+            Ok(path)
+        })?;
         let ncl = crate::bootstrap::generate_seed_ncl(&entries);
         port.call(WriteOutput, || crate::generated_file_write::write_generated_text(output, &ncl))?;
         port.verify_bytes(output, ncl.as_bytes())

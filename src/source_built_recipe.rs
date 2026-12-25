@@ -530,8 +530,6 @@ pub(crate) struct RecipeRun {
     pub completions: Vec<crate::source_built_recipe_exec::RecipeCompletion>,
     // Pending wiring in the source-only preparation path (Cairn
     // prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub phase_outcomes: BTreeMap<String, crate::source_built_fixed_point_action_trust::PhaseOutcome>,
 }
 impl PreparedRecipe {
     pub(crate) fn adapter(&self) -> &StageActionAdapter {
@@ -1781,21 +1779,36 @@ fn prior_stage_output(
     Ok(reference.clone())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct LowerStageContext<'a> {
+    pub(super) proof: &'a SourceBuiltFixedPointPlan,
+    pub(super) stage_id: &'a str,
+    pub(super) stage_inputs: &'a [StageAuthorityInput],
+    pub(super) prior: &'a [&'a PreparedRecipe],
+    pub(super) paths: &'a RecipePaths<'a>,
+    pub(super) cache: &'a Path,
+    pub(super) host_mantle_digest: &'a str,
+    pub(super) sandbox_digest: &'a str,
+    pub(super) source_inputs: &'a [ActionInput],
+    pub(super) stage_outputs: &'a [ArtifactRef],
+}
+
 fn lower_step(
-    proof: &SourceBuiltFixedPointPlan,
-    stage_id: &str,
-    stage_inputs: &[StageAuthorityInput],
-    prior: &[&PreparedRecipe],
-    paths: &RecipePaths<'_>,
-    cache: &Path,
-    host_mantle_digest: &str,
-    sandbox_digest: &str,
-    source_inputs: &[ActionInput],
-    stage_outputs: &[ArtifactRef],
+    ctx: &LowerStageContext<'_>,
     step: &RecipeStep,
     bindings: &mut impl MutableArtifactBindings,
 ) -> Result<Vec<ActionSpec>, RunError> {
+    let LowerStageContext {
+        proof,
+        stage_id,
+        stage_inputs,
+        prior,
+        paths,
+        cache,
+        host_mantle_digest,
+        sandbox_digest,
+        source_inputs,
+        stage_outputs,
+    } = *ctx;
     let mut adapters = Vec::new();
     let id = action_id(stage_id, &step.id);
     let mut inputs = source_inputs.to_vec();
@@ -2127,23 +2140,22 @@ pub(crate) fn prepare_from_reference(
         }
     }
     let mut reachable_ids = BTreeSet::new();
+    let stage_ctx = LowerStageContext {
+        proof,
+        stage_id,
+        stage_inputs: &stage.inputs,
+        prior,
+        paths,
+        cache: cache.path(),
+        host_mantle_digest,
+        sandbox_digest: &sandbox_digest,
+        source_inputs: &source_inputs,
+        stage_outputs: &stage_outputs,
+    };
     let mut controllers = Vec::new();
     for step in &recipe.steps {
         if let RecipeOperation::Controller { specification, .. } = &step.operation {
-            let mut controller = controller::lower(
-                proof,
-                stage_id,
-                &stage.inputs,
-                prior,
-                paths,
-                cache.path(),
-                host_mantle_digest,
-                &sandbox_digest,
-                &source_inputs,
-                &stage_outputs,
-                specification,
-                &mut bindings,
-            )?;
+            let mut controller = controller::lower(&stage_ctx, specification, &mut bindings)?;
             controller.guard = lower_guard(step)?;
             for (output_id, output) in &step.outputs {
                 let reference = ArtifactRef::Produced {
@@ -2163,20 +2175,7 @@ pub(crate) fn prepare_from_reference(
             controllers.push(controller);
             continue;
         }
-        let lowered = lower_step(
-            proof,
-            stage_id,
-            &stage.inputs,
-            prior,
-            paths,
-            cache.path(),
-            host_mantle_digest,
-            &sandbox_digest,
-            &source_inputs,
-            &stage_outputs,
-            step,
-            &mut bindings,
-        )?;
+        let lowered = lower_step(&stage_ctx, step, &mut bindings)?;
         reachable_ids.extend(lowered.iter().map(|action| action.id.clone()));
         adapters.extend(lowered);
     }
@@ -2298,21 +2297,26 @@ mod tests {
                 bytes_max: contract.bytes_max,
             });
         }
+        let paths = RecipePaths {
+            source_roots: &BTreeMap::new(),
+            runtime_root: root.path(),
+            sandbox_binary: root.path(),
+        };
+        let host_digest = "a".repeat(64);
+        let sandbox_digest = "b".repeat(64);
         lower_step(
-            &proof,
-            &recipe.stage_id,
-            &[],
-            &[],
-            &RecipePaths {
-                source_roots: &BTreeMap::new(),
-                runtime_root: root.path(),
-                sandbox_binary: root.path(),
+            &LowerStageContext {
+                proof: &proof,
+                stage_id: &recipe.stage_id,
+                stage_inputs: &[],
+                prior: &[],
+                paths: &paths,
+                cache: root.path(),
+                host_mantle_digest: &host_digest,
+                sandbox_digest: &sandbox_digest,
+                source_inputs: &[],
+                stage_outputs: &[],
             },
-            root.path(),
-            &"a".repeat(64),
-            &"b".repeat(64),
-            &[],
-            &[],
             step,
             &mut bindings,
         )
@@ -2511,16 +2515,18 @@ mod tests {
             };
             let mut bindings = BTreeMap::new();
             let actions = lower_step(
-                &proof,
-                &stage.stage_id,
-                &stage.inputs,
-                &[],
-                &paths,
-                cache.path(),
-                &host_digest,
-                &host_digest,
-                &[],
-                &[],
+                &LowerStageContext {
+                    proof: &proof,
+                    stage_id: &stage.stage_id,
+                    stage_inputs: &stage.inputs,
+                    prior: &[],
+                    paths: &paths,
+                    cache: cache.path(),
+                    host_mantle_digest: &host_digest,
+                    sandbox_digest: &host_digest,
+                    source_inputs: &[],
+                    stage_outputs: &[],
+                },
                 &step,
                 &mut bindings,
             )
@@ -2529,16 +2535,18 @@ mod tests {
             assert_eq!(fs::read(&bindings[&helper].path).unwrap(), b"fn main() {}\n");
             let undeclared = stage.inputs.iter().copied().filter(|input| input != &authority).collect::<Vec<_>>();
             let failure = lower_step(
-                &proof,
-                &stage.stage_id,
-                &undeclared,
-                &[],
-                &paths,
-                cache.path(),
-                &host_digest,
-                &host_digest,
-                &[],
-                &[],
+                &LowerStageContext {
+                    proof: &proof,
+                    stage_id: &stage.stage_id,
+                    stage_inputs: &undeclared,
+                    prior: &[],
+                    paths: &paths,
+                    cache: cache.path(),
+                    host_mantle_digest: &host_digest,
+                    sandbox_digest: &host_digest,
+                    source_inputs: &[],
+                    stage_outputs: &[],
+                },
                 &step,
                 &mut bindings,
             )

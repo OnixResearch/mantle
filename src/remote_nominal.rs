@@ -93,6 +93,6 @@ mod tests {
     /// let endpoint = RemoteEndpointId::new("builder-a").unwrap();
     /// requires_request(endpoint);
     /// ```
-    #[allow(dead_code)]
+    #[test]
     fn role_separation_compile_fixture() {}
 }

@@ -1,26 +1,23 @@
 //! `.rmeta`-pipelined Rust build planning with interface-hash early cutoff, plus
 //! header-cutoff primitives for C/C++ actions.
 //!
-//! - **Pipelined graph**: every `lib` crate `A` is split into `A:rmeta`
-//!   (`rustc --emit=metadata`) and `A:link` (`rustc --emit=link`). Downstream
-//!   `B:rmeta` depends only on `A:rmeta`; `B:link` depends on `B:rmeta` plus
-//!   `A:link`. Type-checking therefore never waits for upstream code generation.
-//! - **Early cutoff**: `execute_pipelined_rust_with_early_cutoff` runs real
-//!   `rustc --emit=metadata` in topological order and hashes each `.rmeta`
-//!   with BLAKE3. A crate whose own sources and dependency interface hashes are
-//!   unchanged is not recompiled, even when an upstream crate was re-emitted
-//!   (private body edit => identical interface hash => downstream skipped).
-//! - **Interface hash**: raw `.rmeta` bytes embed the crate SVH (a hash of the
-//!   whole crate including private bodies) and the SHA-256 of every source
-//!   file. Those provenance bytes are masked before hashing so the digest
-//!   covers only the exported interface (items, signatures, inlinable MIR,
-//!   line tables). If masking is impossible the raw BLAKE3 is used, which is
-//!   conservative (more rebuilds, never fewer).
-//!   Generic and `const fn` bodies are encoded in `.rmeta` (MIR), so editing
-//!   them correctly counts as an interface change; non-inlinable private
+//! - **Pipelined graph**: every `lib` crate `A` is split into `A:rmeta` (`rustc --emit=metadata`)
+//!   and `A:link` (`rustc --emit=link`). Downstream `B:rmeta` depends only on `A:rmeta`; `B:link`
+//!   depends on `B:rmeta` plus `A:link`. Type-checking therefore never waits for upstream code
+//!   generation.
+//! - **Early cutoff**: `execute_pipelined_rust_with_early_cutoff` runs real `rustc --emit=metadata`
+//!   in topological order and hashes each `.rmeta` with BLAKE3. A crate whose own sources and
+//!   dependency interface hashes are unchanged is not recompiled, even when an upstream crate was
+//!   re-emitted (private body edit => identical interface hash => downstream skipped).
+//! - **Interface hash**: raw `.rmeta` bytes embed the crate SVH (a hash of the whole crate
+//!   including private bodies) and the SHA-256 of every source file. Those provenance bytes are
+//!   masked before hashing so the digest covers only the exported interface (items, signatures,
+//!   inlinable MIR, line tables). If masking is impossible the raw BLAKE3 is used, which is
+//!   conservative (more rebuilds, never fewer). Generic and `const fn` bodies are encoded in
+//!   `.rmeta` (MIR), so editing them correctly counts as an interface change; non-inlinable private
 //!   bodies are cut off.
-//! - **C/C++**: `parse_makefile_depfile` and `compute_c_header_digest` give a
-//!   header-content cutoff key for `-MD`/`-MMD` depfiles.
+//! - **C/C++**: `parse_makefile_depfile` and `compute_c_header_digest` give a header-content cutoff
+//!   key for `-MD`/`-MMD` depfiles.
 //!
 //! Soundness note: this module only skips the *metadata* stage. A consumer that
 //! also skips downstream `:link` actions must make sure the dependent
@@ -29,16 +26,25 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::BinaryHeap;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::io::BufRead;
+use std::io::BufReader;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::errors::RunError;
 
@@ -763,14 +769,12 @@ fn is_safe_builtin_outer_attr(tokens: &[RustToken], start: usize, end: usize) ->
     if start + 2 >= end {
         return false;
     }
-    let name_idx = if start + 4 < end
-        && is_ident(tokens.get(start + 2), "unsafe")
-        && is_punct(tokens.get(start + 3), '(')
-    {
-        start + 4
-    } else {
-        start + 2
-    };
+    let name_idx =
+        if start + 4 < end && is_ident(tokens.get(start + 2), "unsafe") && is_punct(tokens.get(start + 3), '(') {
+            start + 4
+        } else {
+            start + 2
+        };
     let Some(RustToken::Ident(name)) = tokens.get(name_idx) else {
         return false;
     };
@@ -826,10 +830,7 @@ fn extract_semantic_items(
 
     while i < len {
         // Inner attribute `#![...]` always affects crate/module semantics.
-        if is_punct(tokens.get(i), '#')
-            && is_punct(tokens.get(i + 1), '!')
-            && is_punct(tokens.get(i + 2), '[')
-        {
+        if is_punct(tokens.get(i), '#') && is_punct(tokens.get(i + 1), '!') && is_punct(tokens.get(i + 2), '[') {
             let close = find_matching_delim(tokens, i + 2, '[', ']');
             out.extend_from_slice(&tokens[i..=close]);
             i = close + 1;
@@ -894,7 +895,9 @@ fn extract_semantic_items(
                 i += 1;
                 continue;
             }
-            if is_ident(tokens.get(i), "unsafe") || is_ident(tokens.get(i), "default") || is_ident(tokens.get(i), "auto")
+            if is_ident(tokens.get(i), "unsafe")
+                || is_ident(tokens.get(i), "default")
+                || is_ident(tokens.get(i), "auto")
             {
                 i += 1;
                 continue;
@@ -910,8 +913,7 @@ fn extract_semantic_items(
             break;
         }
 
-        let exported_sym = attr_has_name(tokens, &attrs, "no_mangle")
-            || attr_has_name(tokens, &attrs, "export_name");
+        let exported_sym = attr_has_name(tokens, &attrs, "no_mangle") || attr_has_name(tokens, &attrs, "export_name");
         let macro_export = attr_has_name(tokens, &attrs, "macro_export");
         let inlineable = has_inlineable_attr(tokens, &attrs);
 
@@ -958,19 +960,13 @@ fn extract_semantic_items(
             }
             if is_punct(tokens.get(scan), '(') {
                 let close_paren = find_matching_delim(tokens, scan, '(', ')');
-                if tokens[scan..=close_paren]
-                    .iter()
-                    .any(|t| matches!(t, RustToken::Ident(s) if s == "impl"))
-                {
+                if tokens[scan..=close_paren].iter().any(|t| matches!(t, RustToken::Ident(s) if s == "impl")) {
                     fn_is_generic = true;
                 }
                 let mut r = close_paren + 1;
                 let mut saw_arrow = false;
                 while r < sig_end {
-                    if !saw_arrow
-                        && is_punct(tokens.get(r), '-')
-                        && is_punct(tokens.get(r + 1), '>')
-                    {
+                    if !saw_arrow && is_punct(tokens.get(r), '-') && is_punct(tokens.get(r + 1), '>') {
                         saw_arrow = true;
                         r += 2;
                         continue;
@@ -1011,10 +1007,7 @@ fn extract_semantic_items(
             continue;
         }
 
-        if is_ident(tokens.get(i), "struct")
-            || is_ident(tokens.get(i), "enum")
-            || is_ident(tokens.get(i), "union")
-        {
+        if is_ident(tokens.get(i), "struct") || is_ident(tokens.get(i), "enum") || is_ident(tokens.get(i), "union") {
             let delim = scan_to_brace_or_semicolon(tokens, i + 1);
             let end = if is_punct(tokens.get(delim), '{') {
                 find_matching_delim(tokens, delim, '{', '}')
@@ -1378,7 +1371,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
 
 fn sanitize_cas_key(key: &str) -> String {
     key.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -1436,12 +1435,7 @@ pub fn execute_pipelined_rust_with_early_cutoff(
     let mut waves: Vec<Vec<usize>> = Vec::new();
     for &i in &order {
         let spec = &crates[i];
-        let level = spec
-            .deps
-            .iter()
-            .filter_map(|d| level_by_name.get(d.as_str()).copied())
-            .max()
-            .map_or(0, |m| m + 1);
+        let level = spec.deps.iter().filter_map(|d| level_by_name.get(d.as_str()).copied()).max().map_or(0, |m| m + 1);
         level_by_name.insert(spec.crate_name.as_str(), level);
         if waves.len() <= level {
             waves.resize_with(level + 1, Vec::new);
@@ -1473,8 +1467,8 @@ pub fn execute_pipelined_rust_with_early_cutoff(
         let wave_results: Vec<Result<CrateOutcome, RunError>> = if wave.len() <= 1 {
             wave.iter()
                 .map(|&i| {
-                    execute_one_rmeta_crate(&crates[i], out_dir, prev_rmeta_hashes, hashes_ref, upstream_ref)
-                        .map(|(interface, compiled, upstream_touched)| {
+                    execute_one_rmeta_crate(&crates[i], out_dir, prev_rmeta_hashes, hashes_ref, upstream_ref).map(
+                        |(interface, compiled, upstream_touched)| {
                             let name = crates[i].crate_name.clone();
                             if compiled {
                                 CrateOutcome::Compiled { name, interface }
@@ -1485,7 +1479,8 @@ pub fn execute_pipelined_rust_with_early_cutoff(
                                     upstream_touched,
                                 }
                             }
-                        })
+                        },
+                    )
                 })
                 .collect()
         } else {
@@ -1514,10 +1509,7 @@ pub fn execute_pipelined_rust_with_early_cutoff(
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .map_err(|_| internal("parallel rustc worker thread panicked"))?
-                    })
+                    .map(|h| h.join().map_err(|_| internal("parallel rustc worker thread panicked"))?)
                     .collect()
             })
         };
@@ -1646,16 +1638,12 @@ fn parse_ar_archive(bytes: &[u8]) -> Result<Vec<ArMember>, RunError> {
         }
         let mut raw_name = [0u8; 16];
         raw_name.copy_from_slice(&header[0..16]);
-        let size_str = std::str::from_utf8(&header[48..58])
-            .map_err(|_| internal("non-UTF8 member size in .rlib"))?
-            .trim();
-        let size: usize = size_str
-            .parse()
-            .map_err(|e| internal(format!("invalid member size `{size_str}` in .rlib: {e}")))?;
+        let size_str =
+            std::str::from_utf8(&header[48..58]).map_err(|_| internal("non-UTF8 member size in .rlib"))?.trim();
+        let size: usize =
+            size_str.parse().map_err(|e| internal(format!("invalid member size `{size_str}` in .rlib: {e}")))?;
         let payload_start = pos + AR_HEADER_LEN;
-        let payload_end = payload_start
-            .checked_add(size)
-            .ok_or_else(|| internal("member size overflow in .rlib"))?;
+        let payload_end = payload_start.checked_add(size).ok_or_else(|| internal("member size overflow in .rlib"))?;
         if payload_end > bytes.len() {
             return Err(internal("truncated GNU ar member payload in .rlib"));
         }
@@ -1721,8 +1709,8 @@ fn replace_ar_member(archive_bytes: &[u8], target_name: &str, new_payload: &[u8]
                         m.payload[off + 3],
                     ]) as usize;
                     if let Some(&new_off) = old_to_new.get(&old_off) {
-                        let new_u32 = u32::try_from(new_off)
-                            .map_err(|_| internal("ar symbol table offset exceeded u32::MAX"))?;
+                        let new_u32 =
+                            u32::try_from(new_off).map_err(|_| internal("ar symbol table offset exceeded u32::MAX"))?;
                         m.payload[off..off + 4].copy_from_slice(&new_u32.to_be_bytes());
                     }
                 }
@@ -1753,8 +1741,8 @@ fn replace_ar_member(archive_bytes: &[u8], target_name: &str, new_payload: &[u8]
                         m.payload[off + 7],
                     ]) as usize;
                     if let Some(&new_off) = old_to_new.get(&old_off) {
-                        let new_u64 = u64::try_from(new_off)
-                            .map_err(|_| internal("ar sym64 offset exceeded u64::MAX"))?;
+                        let new_u64 =
+                            u64::try_from(new_off).map_err(|_| internal("ar sym64 offset exceeded u64::MAX"))?;
                         m.payload[off..off + 8].copy_from_slice(&new_u64.to_be_bytes());
                     }
                 }
@@ -1777,9 +1765,7 @@ fn replace_ar_member(archive_bytes: &[u8], target_name: &str, new_payload: &[u8]
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    fs::metadata(path).map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0)).unwrap_or(false)
 }
 
 #[cfg(not(unix))]
@@ -1796,20 +1782,13 @@ fn find_in_path(binary: &str) -> bool {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn probe_cc_file_name(name: &str) -> Option<PathBuf> {
-    let out = Command::new("cc")
-        .arg(format!("-print-file-name={name}"))
-        .output()
-        .ok()?;
+    let out = Command::new("cc").arg(format!("-print-file-name={name}")).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let trimmed = String::from_utf8(out.stdout).ok()?.trim().to_string();
     let p = PathBuf::from(&trimmed);
-    if p.is_absolute() && p.is_file() {
-        Some(p)
-    } else {
-        None
-    }
+    if p.is_absolute() && p.is_file() { Some(p) } else { None }
 }
 
 /// Probes for `rustc`'s bundled `rust-lld` + host CRT objects so binary linking
@@ -1818,10 +1797,7 @@ fn probe_cc_file_name(name: &str) -> Option<PathBuf> {
 /// `None` on non-glibc / non-x86_64 environments.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn probe_direct_rust_lld_args() -> Option<Vec<String>> {
-    let sysroot_out = Command::new(rustc_binary())
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()?;
+    let sysroot_out = Command::new(rustc_binary()).args(["--print", "sysroot"]).output().ok()?;
     if !sysroot_out.status.success() {
         return None;
     }
@@ -2167,13 +2143,7 @@ fn populate_pipelined_lib_cas(
     }
 }
 
-fn try_restore_bin_from_cas(
-    out_dir: &Path,
-    name: &str,
-    key: &str,
-    bin_out: &Path,
-    side: &Path,
-) -> Option<BinSidecar> {
+fn try_restore_bin_from_cas(out_dir: &Path, name: &str, key: &str, bin_out: &Path, side: &Path) -> Option<BinSidecar> {
     let cas_dir = cas_entry_dir(out_dir, "bin", key);
     if !cas_dir.is_dir() {
         return None;
@@ -2201,8 +2171,7 @@ fn populate_bin_cas(out_dir: &Path, name: &str, bin_out: &Path, sidecar: &BinSid
     let cas_sidecar_path = cas_dir.join("sidecar.json");
     let cas_bin = cas_dir.join(name);
     if read_bin_sidecar(&cas_sidecar_path).is_some_and(|existing| {
-        existing.input_key == sidecar.input_key
-            && existing.bin_raw_blake3 == sidecar.bin_raw_blake3
+        existing.input_key == sidecar.input_key && existing.bin_raw_blake3 == sidecar.bin_raw_blake3
     }) && raw_hash(&cas_bin).ok().as_deref() == Some(sidecar.bin_raw_blake3.as_str())
     {
         return;
@@ -2252,8 +2221,7 @@ fn populate_leaf_lib_cas(out_dir: &Path, name: &str, rlib_out: &Path, sidecar: &
     let cas_sidecar_path = cas_dir.join("sidecar.json");
     let cas_rlib = cas_dir.join(format!("lib{name}.rlib"));
     if read_leaf_lib_sidecar(&cas_sidecar_path).is_some_and(|existing| {
-        existing.input_key == sidecar.input_key
-            && existing.rlib_raw_blake3 == sidecar.rlib_raw_blake3
+        existing.input_key == sidecar.input_key && existing.rlib_raw_blake3 == sidecar.rlib_raw_blake3
     }) && raw_hash(&cas_rlib).ok().as_deref() == Some(sidecar.rlib_raw_blake3.as_str())
     {
         return;
@@ -2311,11 +2279,8 @@ fn collect_transitive_lib_deps(
     index_by_name: &BTreeMap<&str, usize>,
 ) -> BTreeSet<usize> {
     let mut visited = BTreeSet::new();
-    let mut stack: Vec<usize> = crates[crate_idx]
-        .deps
-        .iter()
-        .filter_map(|d| index_by_name.get(d.as_str()).copied())
-        .collect();
+    let mut stack: Vec<usize> =
+        crates[crate_idx].deps.iter().filter_map(|d| index_by_name.get(d.as_str()).copied()).collect();
     while let Some(idx) = stack.pop() {
         if visited.insert(idx) {
             for dep in &crates[idx].deps {
@@ -2338,27 +2303,37 @@ fn collect_transitive_lib_deps(
 /// or rewriting occurs; on private-body early-cutoff edits, `lib.rmeta` is
 /// lazily extracted from the existing on-disk `.rlib` to preserve the canonical
 /// SVH without any `.rlib.stub` files.
-#[allow(clippy::too_many_arguments)]
-fn execute_full_pipelined_lib_action<F>(
-    spec: &PipelinedCrateSpec,
-    out_dir: &Path,
-    rmeta_dir: &Path,
-    rlib_dir: &Path,
-    prev_rmeta_hashes: &BTreeMap<String, String>,
-    dep_rmeta_raw_hashes: &BTreeMap<String, String>,
+struct PipelinedLibActionContext<'a> {
+    spec: &'a PipelinedCrateSpec,
+    out_dir: &'a Path,
+    rmeta_dir: &'a Path,
+    rlib_dir: &'a Path,
+    prev_rmeta_hashes: &'a BTreeMap<String, String>,
+    dep_rmeta_raw_hashes: &'a BTreeMap<String, String>,
     upstream_touched: bool,
     upstream_svh_changed: bool,
+}
+
+fn execute_full_pipelined_lib_action<F>(
+    ctx: PipelinedLibActionContext<'_>,
     mut on_rmeta_ready: F,
 ) -> Result<FullActionOutcome, RunError>
 where
     F: FnMut(String, String, bool),
 {
+    let PipelinedLibActionContext {
+        spec,
+        out_dir,
+        rmeta_dir,
+        rlib_dir,
+        prev_rmeta_hashes,
+        dep_rmeta_raw_hashes,
+        upstream_touched,
+        upstream_svh_changed,
+    } = ctx;
     let name = spec.crate_name.as_str();
     let sources = hash_sources(spec)?;
-    let dep_ref: BTreeMap<&str, &str> = dep_rmeta_raw_hashes
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let dep_ref: BTreeMap<&str, &str> = dep_rmeta_raw_hashes.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let key = compute_input_key(spec, &sources, &dep_ref);
 
     let rmeta_out = rmeta_path(rmeta_dir, name);
@@ -2392,9 +2367,7 @@ where
     } else {
         None
     };
-    if let Some(restored) =
-        try_restore_pipelined_lib_from_cas(out_dir, name, &key, &rmeta_out, &rlib_out, &side)
-    {
+    if let Some(restored) = try_restore_pipelined_lib_from_cas(out_dir, name, &key, &rmeta_out, &rlib_out, &side) {
         let svh_changed = old_rmeta_raw.as_deref() != Some(restored.rmeta_raw_blake3.as_str());
         return Ok(FullActionOutcome::PipelinedLibReused {
             name: spec.crate_name.clone(),
@@ -2410,39 +2383,32 @@ where
     // is impossible; defer `syn::parse_file` (`rust_semantic_api_hash`) until AFTER
     // `rustc` is spawned so syntax parsing overlaps with `rustc` startup on another core!
     let mut precomputed_interface: Option<String> = None;
-    let canonical_lib_rmeta: Option<Vec<u8>> = if !upstream_svh_changed
-        && prev_rmeta_hashes.contains_key(name)
-        && rmeta_out.is_file()
-        && rlib_out.is_file()
-    {
-        let iface = rust_semantic_api_hash(spec)?;
-        let eligible = prev_rmeta_hashes.get(name) == Some(&iface)
-            && existing_sidecar.as_ref().is_some_and(|s| {
-                s.rmeta_interface_blake3 == iface
-                    && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
-                    && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
-            });
-        precomputed_interface = Some(iface);
-        if eligible {
-            fs::read(&rlib_out)
-                .ok()
-                .and_then(|existing_bytes| extract_ar_member(&existing_bytes, "lib.rmeta").ok())
+    let canonical_lib_rmeta: Option<Vec<u8>> =
+        if !upstream_svh_changed && prev_rmeta_hashes.contains_key(name) && rmeta_out.is_file() && rlib_out.is_file() {
+            let iface = rust_semantic_api_hash(spec)?;
+            let eligible = prev_rmeta_hashes.get(name) == Some(&iface)
+                && existing_sidecar.as_ref().is_some_and(|s| {
+                    s.rmeta_interface_blake3 == iface
+                        && raw_hash(&rmeta_out).is_ok_and(|h| h == s.rmeta_raw_blake3)
+                        && raw_hash(&rlib_out).is_ok_and(|h| h == s.rlib_raw_blake3)
+                });
+            precomputed_interface = Some(iface);
+            if eligible {
+                fs::read(&rlib_out)
+                    .ok()
+                    .and_then(|existing_bytes| extract_ar_member(&existing_bytes, "lib.rmeta").ok())
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let preserve_canonical_svh = canonical_lib_rmeta.is_some();
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let rmeta_new = rmeta_dir.join(format!("tmp-{}-{seq}-lib{name}.rmeta", std::process::id()));
     let rlib_new = rlib_dir.join(format!("tmp-{}-{seq}-lib{name}.rlib", std::process::id()));
-    let rmeta_new_fname = rmeta_new
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
+    let rmeta_new_fname = rmeta_new.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
 
     let emit = format!("--emit=metadata={},link={}", rmeta_new.display(), rlib_new.display());
     let argv = base_argv(spec, rmeta_dir, &emit, false);
@@ -2462,10 +2428,7 @@ where
         None => rust_semantic_api_hash(spec)?,
     };
 
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| internal("failed to capture rustc stderr pipe"))?;
+    let stderr = child.stderr.take().ok_or_else(|| internal("failed to capture rustc stderr pipe"))?;
 
     let mut diagnostics = String::new();
     let mut rmeta_unlocked = false;
@@ -2506,9 +2469,10 @@ where
             if msg.message_type.as_deref() == Some("artifact") {
                 if !rmeta_unlocked
                     && msg.emit.as_deref() == Some("metadata")
-                    && msg.artifact.as_deref().is_some_and(|art| {
-                        Path::new(art) == rmeta_new || art.ends_with(&rmeta_new_fname)
-                    })
+                    && msg
+                        .artifact
+                        .as_deref()
+                        .is_some_and(|art| Path::new(art) == rmeta_new || art.ends_with(&rmeta_new_fname))
                 {
                     match finalize_rmeta(
                         &rmeta_new,
@@ -2542,26 +2506,16 @@ where
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| internal(format!("wait rustc for `{name}`: {e}")))?;
+    let status = child.wait().map_err(|e| internal(format!("wait rustc for `{name}`: {e}")))?;
     if !status.success() {
         let _ = fs::remove_file(&rmeta_new);
         let _ = fs::remove_file(&rlib_new);
-        return Err(RunError::Build(format!(
-            "rustc pipelined build failed for `{name}`: {diagnostics}"
-        )));
+        return Err(RunError::Build(format!("rustc pipelined build failed for `{name}`: {diagnostics}")));
     }
 
     let rmeta_raw_blake3 = match rmeta_raw_blake3 {
         Some(raw) => raw,
-        None => finalize_rmeta(
-            &rmeta_new,
-            &rmeta_out,
-            preserve_canonical_svh,
-            &interface,
-            &mut on_rmeta_ready,
-        )?,
+        None => finalize_rmeta(&rmeta_new, &rmeta_out, preserve_canonical_svh, &interface, &mut on_rmeta_ready)?,
     };
     let _ = fs::remove_file(&rmeta_new);
 
@@ -2569,8 +2523,7 @@ where
         // Patch the newly compiled `.rlib` with the pre-validated canonical
         // SVH-preserving `lib.rmeta` — zero `.stub` files on disk and zero `ar`
         // work on cold builds or API-changing edits.
-        let raw_rlib_bytes =
-            fs::read(&rlib_new).map_err(|e| internal(format!("read {}: {e}", rlib_new.display())))?;
+        let raw_rlib_bytes = fs::read(&rlib_new).map_err(|e| internal(format!("read {}: {e}", rlib_new.display())))?;
         let patched_rlib_bytes = replace_ar_member(&raw_rlib_bytes, "lib.rmeta", &canonical_lib_rmeta)?;
         fs::write(&rlib_new, &patched_rlib_bytes)
             .map_err(|e| internal(format!("write patched {}: {e}", rlib_new.display())))?;
@@ -2693,11 +2646,7 @@ fn execute_full_bin_action(
 ) -> Result<FullActionOutcome, RunError> {
     let name = spec.crate_name.as_str();
     let sources = hash_sources(spec)?;
-    let linker_args = if spec
-        .extra_flags
-        .iter()
-        .any(|f| f.contains("fuse-ld=") || f.starts_with("linker="))
-    {
+    let linker_args = if spec.extra_flags.iter().any(|f| f.contains("fuse-ld=") || f.starts_with("linker=")) {
         &[][..]
     } else {
         detect_fast_linker_args()
@@ -2709,10 +2658,7 @@ fn execute_full_bin_action(
 
     let prev_ok = !prev_rmeta_hashes.is_empty() || spec.deps.is_empty();
     let reusable = read_bin_sidecar(&side).filter(|s| {
-        prev_ok
-            && s.input_key == key
-            && bin_out.is_file()
-            && raw_hash(&bin_out).is_ok_and(|h| h == s.bin_raw_blake3)
+        prev_ok && s.input_key == key && bin_out.is_file() && raw_hash(&bin_out).is_ok_and(|h| h == s.bin_raw_blake3)
     });
 
     if reusable.is_some() {
@@ -2777,16 +2723,15 @@ fn execute_full_bin_action(
 /// Rust build across CPU cores with span-independent early cutoff and auto
 /// fast-linker detection (`wild` -> `mold` -> `lld`).
 ///
-/// - Every non-leaf `"lib"` crate `A` runs a SINGLE `rustc` process emitting
-///   both `.rmeta` and `.rlib` with `--error-format=json --json=artifacts`. The
-///   exact millisecond `rustc` emits `A`'s `.rmeta`, all dependent `"lib"`
-///   crates are unlocked while `A`'s `rustc` finishes LLVM codegen in parallel.
+/// - Every non-leaf `"lib"` crate `A` runs a SINGLE `rustc` process emitting both `.rmeta` and
+///   `.rlib` with `--error-format=json --json=artifacts`. The exact millisecond `rustc` emits `A`'s
+///   `.rmeta`, all dependent `"lib"` crates are unlocked while `A`'s `rustc` finishes LLVM codegen
+///   in parallel.
 /// - Every leaf `"lib"` crate emits `.rlib` directly in one `rustc` pass.
-/// - Every `"bin"` crate `B` links `<out_dir>/<B>` once all of its transitive
-///   library `.rlib`s are ready, keying its sidecar on the raw BLAKE3 hashes of
-///   every transitive `.rlib` and active linker flags so private-body edits in
-///   any root library always re-link `B` while skipping all unchanged downstream
-///   library crates.
+/// - Every `"bin"` crate `B` links `<out_dir>/<B>` once all of its transitive library `.rlib`s are
+///   ready, keying its sidecar on the raw BLAKE3 hashes of every transitive `.rlib` and active
+///   linker flags so private-body edits in any root library always re-link `B` while skipping all
+///   unchanged downstream library crates.
 pub fn execute_full_pipelined_rust_build(
     crates: &[PipelinedCrateSpec],
     out_dir: &Path,
@@ -2813,11 +2758,8 @@ pub fn execute_full_pipelined_rust_build(
         });
     }
 
-    let index_by_name: BTreeMap<&str, usize> = crates
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.crate_name.as_str(), i))
-        .collect();
+    let index_by_name: BTreeMap<&str, usize> =
+        crates.iter().enumerate().map(|(i, c)| (c.crate_name.as_str(), i)).collect();
 
     // Compute critical_path_depth[i] = longest path (in crate edges) from crate i to a sink.
     let mut crate_dependents: Vec<Vec<usize>> = vec![Vec::new(); crates.len()];
@@ -2830,11 +2772,8 @@ pub fn execute_full_pipelined_rust_build(
     }
     let mut critical_path_depth = vec![0usize; crates.len()];
     for &i in order.iter().rev() {
-        critical_path_depth[i] = crate_dependents[i]
-            .iter()
-            .map(|&child| critical_path_depth[child] + 1)
-            .max()
-            .unwrap_or(0);
+        critical_path_depth[i] =
+            crate_dependents[i].iter().map(|&child| critical_path_depth[child] + 1).max().unwrap_or(0);
     }
 
     let mut in_degree: BTreeMap<FullActionId, usize> = BTreeMap::new();
@@ -2849,8 +2788,7 @@ pub fn execute_full_pipelined_rust_build(
         .iter()
         .enumerate()
         .map(|(i, spec)| {
-            spec.crate_type == "lib"
-                && !crate_dependents[i].iter().any(|&child| crates[child].crate_type == "lib")
+            spec.crate_type == "lib" && !crate_dependents[i].iter().any(|&child| crates[child].crate_type == "lib")
         })
         .collect();
 
@@ -2941,10 +2879,7 @@ pub fn execute_full_pipelined_rust_build(
         Condvar::new(),
     );
 
-    let worker_count = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4)
-        .min(crates.len().max(1));
+    let worker_count = std::thread::available_parallelism().map(usize::from).unwrap_or(4).min(crates.len().max(1));
 
     let lib_dependents_ref = &lib_dependents;
     let bin_dependents_ref = &bin_dependents;
@@ -2998,10 +2933,7 @@ pub fn execute_full_pipelined_rust_build(
                                     .iter()
                                     .filter_map(|&dep_idx| {
                                         let dep_name = &crates[dep_idx].crate_name;
-                                        guard
-                                            .rlib_raw_hashes
-                                            .get(dep_name)
-                                            .map(|h| (dep_name.clone(), h.clone()))
+                                        guard.rlib_raw_hashes.get(dep_name).map(|h| (dep_name.clone(), h.clone()))
                                     })
                                     .collect();
                                 (action, trans_rlibs, false, false)
@@ -3014,14 +2946,16 @@ pub fn execute_full_pipelined_rust_build(
                         FullActionId::PipelinedLib(idx) => {
                             let crate_name = crates[idx].crate_name.clone();
                             execute_full_pipelined_lib_action(
-                                &crates[idx],
-                                out_dir,
-                                rmeta_dir_ref,
-                                rlib_dir_ref,
-                                prev_rmeta_hashes,
-                                &dep_map,
-                                upstream_touched,
-                                upstream_svh_changed,
+                                PipelinedLibActionContext {
+                                    spec: &crates[idx],
+                                    out_dir,
+                                    rmeta_dir: rmeta_dir_ref,
+                                    rlib_dir: rlib_dir_ref,
+                                    prev_rmeta_hashes,
+                                    dep_rmeta_raw_hashes: &dep_map,
+                                    upstream_touched,
+                                    upstream_svh_changed,
+                                },
                                 |interface, rmeta_raw_blake3, svh_changed| {
                                     let mut guard = match lock.lock() {
                                         Ok(g) => g,
@@ -3049,13 +2983,9 @@ pub fn execute_full_pipelined_rust_build(
                             upstream_touched,
                             upstream_svh_changed,
                         ),
-                        FullActionId::Bin(idx) => execute_full_bin_action(
-                            &crates[idx],
-                            out_dir,
-                            rlib_dir_ref,
-                            prev_rmeta_hashes,
-                            &dep_map,
-                        ),
+                        FullActionId::Bin(idx) => {
+                            execute_full_bin_action(&crates[idx], out_dir, rlib_dir_ref, prev_rmeta_hashes, &dep_map)
+                        }
                     };
 
                     let mut guard = match lock.lock() {
@@ -3100,10 +3030,7 @@ pub fn execute_full_pipelined_rust_build(
                                     unlock_actions(&mut guard, &lib_dependents_ref[idx], critical_path_depth_ref);
                                     unlock_actions(&mut guard, &bin_dependents_ref[idx], critical_path_depth_ref);
                                 }
-                                FullActionOutcome::PipelinedLibCompiled {
-                                    name,
-                                    rlib_raw_blake3,
-                                } => {
+                                FullActionOutcome::PipelinedLibCompiled { name, rlib_raw_blake3 } => {
                                     let FullActionId::PipelinedLib(idx) = action else {
                                         unreachable!();
                                     };
@@ -3649,26 +3576,11 @@ mod tests {
             &root.join("crate_00/lib.rs"),
             "pub fn root_val() -> &'static str { private_impl() }\n#[inline(never)]\nfn private_impl() -> &'static str { \"val_1\" }\n",
         );
-        write(
-            &root.join("mid_1/lib.rs"),
-            "pub fn left() -> &'static str { crate_00::root_val() }\n",
-        );
-        write(
-            &root.join("mid_2/lib.rs"),
-            "pub fn right() -> usize { crate_00::root_val().len() }\n",
-        );
-        write(
-            &root.join("indep_a/lib.rs"),
-            "pub fn a() -> u32 { 10 }\n",
-        );
-        write(
-            &root.join("indep_b/lib.rs"),
-            "pub fn b() -> u32 { indep_a::a() + 1 }\n",
-        );
-        write(
-            &root.join("app_bin/main.rs"),
-            "fn main() { println!(\"{}:{}\", mid_1::left(), mid_2::right()); }\n",
-        );
+        write(&root.join("mid_1/lib.rs"), "pub fn left() -> &'static str { crate_00::root_val() }\n");
+        write(&root.join("mid_2/lib.rs"), "pub fn right() -> usize { crate_00::root_val().len() }\n");
+        write(&root.join("indep_a/lib.rs"), "pub fn a() -> u32 { 10 }\n");
+        write(&root.join("indep_b/lib.rs"), "pub fn b() -> u32 { indep_a::a() + 1 }\n");
+        write(&root.join("app_bin/main.rs"), "fn main() { println!(\"{}:{}\", mid_1::left(), mid_2::right()); }\n");
 
         let mut app_spec = spec(root, "app_bin", &["mid_1", "mid_2"]);
         app_spec.crate_type = "bin".to_string();
@@ -3705,10 +3617,9 @@ mod tests {
         assert_eq!(noop.skipped_rlib_via_early_cutoff, 0);
         assert_eq!(noop.rmeta_hashes, cold.rmeta_hashes);
 
-        // 3) Private-body edit in crate_00 (public API unchanged):
-        //    ONLY crate_00:rmeta, crate_00:rlib, and app_bin run!
-        //    mid_1 and mid_2 skip BOTH rmeta AND rlib via early cutoff!
-        //    Executing app_bin reflects the new private body (`val_2`)!
+        // 3) Private-body edit in crate_00 (public API unchanged): ONLY crate_00:rmeta, crate_00:rlib, and
+        //    app_bin run! mid_1 and mid_2 skip BOTH rmeta AND rlib via early cutoff! Executing app_bin
+        //    reflects the new private body (`val_2`)!
         write(
             &root.join("crate_00/lib.rs"),
             "pub fn root_val() -> &'static str { private_impl() }\n#[inline(never)]\nfn private_impl() -> &'static str { \"val_2\" }\n",
@@ -3757,22 +3668,10 @@ mod tests {
             &root.join("c0/lib.rs"),
             "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(1) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
         );
-        write(
-            &root.join("c1/lib.rs"),
-            "pub fn c1(x: u64) -> u64 { c0::c0(x) + 1 }\n",
-        );
-        write(
-            &root.join("c2/lib.rs"),
-            "pub fn c2(x: u64) -> u64 { c1::c1(x) + 2 }\n",
-        );
-        write(
-            &root.join("c3/lib.rs"),
-            "pub fn c3(x: u64) -> u64 { c2::c2(x) + 3 }\n",
-        );
-        write(
-            &root.join("app/main.rs"),
-            "fn main() { println!(\"res={}\", c3::c3(10)); }\n",
-        );
+        write(&root.join("c1/lib.rs"), "pub fn c1(x: u64) -> u64 { c0::c0(x) + 1 }\n");
+        write(&root.join("c2/lib.rs"), "pub fn c2(x: u64) -> u64 { c1::c1(x) + 2 }\n");
+        write(&root.join("c3/lib.rs"), "pub fn c3(x: u64) -> u64 { c2::c2(x) + 3 }\n");
+        write(&root.join("app/main.rs"), "fn main() { println!(\"res={}\", c3::c3(10)); }\n");
 
         let crates = vec![
             spec(&root, "c0", &[]),
@@ -3794,8 +3693,8 @@ mod tests {
         assert!(out1.status.success());
         assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "res=17");
 
-        // 1) Span/length-shifting private edit (`1` -> `101`) hits full 3-layer early cutoff
-        //    with span-independent `rust_semantic_api_hash` (only c0 + app rebuild, 0 E0460)!
+        // 1) Span/length-shifting private edit (`1` -> `101`) hits full 3-layer early cutoff with
+        //    span-independent `rust_semantic_api_hash` (only c0 + app rebuild, 0 E0460)!
         write(
             &root.join("c0/lib.rs"),
             "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(101) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\n",
@@ -3810,8 +3709,8 @@ mod tests {
         assert!(out2.status.success());
         assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "res=117");
 
-        // 2) Public API edit in c0 changes c0's semantic API hash and SVH;
-        //    c1, c2, c3 must all propagate the new SVH so app links without E0460/E0463.
+        // 2) Public API edit in c0 changes c0's semantic API hash and SVH; c1, c2, c3 must all propagate
+        //    the new SVH so app links without E0460/E0463.
         write(
             &root.join("c0/lib.rs"),
             "#[inline(never)]\nfn priv_f(x: u64) -> u64 { x.wrapping_add(102) }\npub fn c0(x: u64) -> u64 { priv_f(x) }\npub fn c0_extra() -> u64 { 0 }\n",
@@ -3837,16 +3736,13 @@ mod tests {
         heap.push(ScheduledAction::new(FullActionId::PipelinedLib(1), &depths));
         heap.push(ScheduledAction::new(FullActionId::PipelinedLib(0), &depths));
         let popped: Vec<FullActionId> = std::iter::from_fn(|| heap.pop().map(|s| s.action)).collect();
-        assert_eq!(
-            popped,
-            vec![
-                FullActionId::PipelinedLib(0),
-                FullActionId::PipelinedLib(1),
-                FullActionId::LeafLib(0),
-                FullActionId::LeafLib(1),
-                FullActionId::Bin(2),
-            ]
-        );
+        assert_eq!(popped, vec![
+            FullActionId::PipelinedLib(0),
+            FullActionId::PipelinedLib(1),
+            FullActionId::LeafLib(0),
+            FullActionId::LeafLib(1),
+            FullActionId::Bin(2),
+        ]);
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -3856,18 +3752,9 @@ mod tests {
         let root_b = "pub fn tag() -> &'static str { \"branch_b_v2\" }\npub fn extra_api() -> u32 { 42 }\n";
 
         write(&root.join("root_lib/lib.rs"), root_a);
-        write(
-            &root.join("mid_a/lib.rs"),
-            "pub fn label() -> &'static str { root_lib::tag() }\n",
-        );
-        write(
-            &root.join("mid_b/lib.rs"),
-            "pub fn size() -> usize { root_lib::tag().len() }\n",
-        );
-        write(
-            &root.join("app_bin/main.rs"),
-            "fn main() { println!(\"{}:{}\", mid_a::label(), mid_b::size()); }\n",
-        );
+        write(&root.join("mid_a/lib.rs"), "pub fn label() -> &'static str { root_lib::tag() }\n");
+        write(&root.join("mid_b/lib.rs"), "pub fn size() -> usize { root_lib::tag().len() }\n");
+        write(&root.join("app_bin/main.rs"), "fn main() { println!(\"{}:{}\", mid_a::label(), mid_b::size()); }\n");
 
         let mut app_spec = spec(root, "app_bin", &["mid_a", "mid_b"]);
         app_spec.crate_type = "bin".to_string();
@@ -3929,18 +3816,9 @@ mod tests {
         let root = tmp.path();
         let out = root.join("out");
 
-        write(
-            &root.join("crate_00/lib.rs"),
-            "pub fn compute(x: u64) -> u64 {\n    x + 1\n}\n",
-        );
-        write(
-            &root.join("mid_1/lib.rs"),
-            "pub fn wrap_1(x: u64) -> u64 { crate_00::compute(x) * 2 }\n",
-        );
-        write(
-            &root.join("mid_2/lib.rs"),
-            "pub fn wrap_2(x: u64) -> u64 { crate_00::compute(x) + 10 }\n",
-        );
+        write(&root.join("crate_00/lib.rs"), "pub fn compute(x: u64) -> u64 {\n    x + 1\n}\n");
+        write(&root.join("mid_1/lib.rs"), "pub fn wrap_1(x: u64) -> u64 { crate_00::compute(x) * 2 }\n");
+        write(&root.join("mid_2/lib.rs"), "pub fn wrap_2(x: u64) -> u64 { crate_00::compute(x) + 10 }\n");
         write(
             &root.join("app_bin/main.rs"),
             "fn main() { println!(\"{}:{}\", mid_1::wrap_1(5), mid_2::wrap_2(5)); }\n",
@@ -4036,10 +3914,7 @@ pub fn compute(x: u64) -> u64 {
             &root.join("mid_lib/lib.rs"),
             "pub fn run(x: u64) -> u64 { core_lib::generic_id(x, 0) + core_lib::inline_add(x) + core_lib::always_inline_mul(x) + core_lib::never_inline_bias(x) }\n",
         );
-        write(
-            &root.join("app_bin/main.rs"),
-            "fn main() { println!(\"{}\", mid_lib::run(10)); }\n",
-        );
+        write(&root.join("app_bin/main.rs"), "fn main() { println!(\"{}\", mid_lib::run(10)); }\n");
 
         let mut app_spec = spec(root, "app_bin", &["mid_lib"]);
         app_spec.crate_type = "bin".to_string();
@@ -4131,30 +4006,17 @@ pub fn compute(x: u64) -> u64 {
         let lib_spec = spec(root, "rpit_lib", &[]);
 
         // 1) Direct RPIT body change: Send (`u32`) -> !Send (`Rc<u32>`).
-        write(
-            &root.join("rpit_lib/lib.rs"),
-            "pub fn make() -> impl Clone {\n    1u32\n}\n",
-        );
+        write(&root.join("rpit_lib/lib.rs"), "pub fn make() -> impl Clone {\n    1u32\n}\n");
         let h1 = rust_semantic_api_hash(&lib_spec).unwrap();
 
-        write(
-            &root.join("rpit_lib/lib.rs"),
-            "pub fn make() -> impl Clone {\n    std::rc::Rc::new(1u32)\n}\n",
-        );
+        write(&root.join("rpit_lib/lib.rs"), "pub fn make() -> impl Clone {\n    std::rc::Rc::new(1u32)\n}\n");
         let h2 = rust_semantic_api_hash(&lib_spec).unwrap();
-        assert_ne!(
-            h1, h2,
-            "changing the body of a `pub fn -> impl Trait` MUST change rust_semantic_api_hash"
-        );
+        assert_ne!(h1, h2, "changing the body of a `pub fn -> impl Trait` MUST change rust_semantic_api_hash");
 
         // 2) RPIT-sensitive crate: changing a private struct definition MUST also invalidate.
         write(
             &root.join("rpit_lib/lib.rs"),
-            concat!(
-                "#[derive(Clone)]\n",
-                "struct Hidden(u32);\n",
-                "pub fn make() -> impl Clone { Hidden(1) }\n",
-            ),
+            concat!("#[derive(Clone)]\n", "struct Hidden(u32);\n", "pub fn make() -> impl Clone { Hidden(1) }\n",),
         );
         let h3 = rust_semantic_api_hash(&lib_spec).unwrap();
 
@@ -4191,10 +4053,7 @@ pub fn compute(x: u64) -> u64 {
             ),
         );
         let h6 = rust_semantic_api_hash(&lib_spec).unwrap();
-        assert_ne!(
-            h5, h6,
-            "private struct field change in an RPIT-sensitive crate MUST change rust_semantic_api_hash"
-        );
+        assert_ne!(h5, h6, "private struct field change in an RPIT-sensitive crate MUST change rust_semantic_api_hash");
     }
 
     #[test]
@@ -4203,21 +4062,12 @@ pub fn compute(x: u64) -> u64 {
         let root = tmp.path();
         let lib_spec = spec(root, "layout_lib", &[]);
 
-        write(
-            &root.join("layout_lib/lib.rs"),
-            "pub struct S {\n    x: u32,\n}\n",
-        );
+        write(&root.join("layout_lib/lib.rs"), "pub struct S {\n    x: u32,\n}\n");
         let h1 = rust_semantic_api_hash(&lib_spec).unwrap();
 
-        write(
-            &root.join("layout_lib/lib.rs"),
-            "pub struct S {\n    x: u64,\n}\n",
-        );
+        write(&root.join("layout_lib/lib.rs"), "pub struct S {\n    x: u64,\n}\n");
         let h2 = rust_semantic_api_hash(&lib_spec).unwrap();
-        assert_ne!(
-            h1, h2,
-            "changing a private field type on a `pub struct` MUST change rust_semantic_api_hash"
-        );
+        assert_ne!(h1, h2, "changing a private field type on a `pub struct` MUST change rust_semantic_api_hash");
 
         // Also verify tuple struct private field and `pub union` private field.
         write(&root.join("layout_lib/lib.rs"), "pub struct T(u32);\n");
@@ -4295,29 +4145,18 @@ pub fn compute(x: u64) -> u64 {
             ),
         );
         let mac2_commented = rust_semantic_api_hash(&lib_spec).unwrap();
-        assert_eq!(
-            mac2, mac2_commented,
-            "conservative full-crate fallback must remain comment/whitespace-normalized"
-        );
+        assert_eq!(mac2, mac2_commented, "conservative full-crate fallback must remain comment/whitespace-normalized");
 
         // 3) Non-builtin outer attribute (e.g. proc-macro attribute) triggers conservative fallback.
         write(
             &root.join("macro_lib/lib.rs"),
-            concat!(
-                "#[my_proc_macro::generate]\n",
-                "pub struct S;\n",
-                "fn priv_helper() -> u32 { 1 }\n",
-            ),
+            concat!("#[my_proc_macro::generate]\n", "pub struct S;\n", "fn priv_helper() -> u32 { 1 }\n",),
         );
         let attr1 = rust_semantic_api_hash(&lib_spec).unwrap();
 
         write(
             &root.join("macro_lib/lib.rs"),
-            concat!(
-                "#[my_proc_macro::generate]\n",
-                "pub struct S;\n",
-                "fn priv_helper() -> u32 { 2 }\n",
-            ),
+            concat!("#[my_proc_macro::generate]\n", "pub struct S;\n", "fn priv_helper() -> u32 { 2 }\n",),
         );
         let attr2 = rust_semantic_api_hash(&lib_spec).unwrap();
         assert_ne!(
@@ -4331,18 +4170,15 @@ pub fn compute(x: u64) -> u64 {
         // 1) Verify linker resolution semantics for MANTLE_LINKER overrides and auto-detection.
         assert!(resolve_fast_linker_args(Some("default")).is_empty());
         assert!(resolve_fast_linker_args(Some("none")).is_empty());
-        assert_eq!(
-            resolve_fast_linker_args(Some("wild")),
-            vec!["-C".to_string(), "link-arg=-fuse-ld=wild".to_string()]
-        );
-        assert_eq!(
-            resolve_fast_linker_args(Some("mold")),
-            vec!["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()]
-        );
-        assert_eq!(
-            resolve_fast_linker_args(Some("lld")),
-            vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()]
-        );
+        assert_eq!(resolve_fast_linker_args(Some("wild")), vec![
+            "-C".to_string(),
+            "link-arg=-fuse-ld=wild".to_string()
+        ]);
+        assert_eq!(resolve_fast_linker_args(Some("mold")), vec![
+            "-C".to_string(),
+            "link-arg=-fuse-ld=mold".to_string()
+        ]);
+        assert_eq!(resolve_fast_linker_args(Some("lld")), vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()]);
         let detected = detect_fast_linker_args();
         if cfg!(target_os = "linux") && find_in_path("mold") && !find_in_path("wild") {
             assert!(
@@ -4360,14 +4196,8 @@ pub fn compute(x: u64) -> u64 {
             &root.join("base_lib/lib.rs"),
             "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 40 }\n",
         );
-        write(
-            &root.join("mid_lib/lib.rs"),
-            "pub fn wrapped() -> u64 { base_lib::value() + 2 }\n",
-        );
-        write(
-            &root.join("app_bin/main.rs"),
-            "fn main() { println!(\"ans={}\", mid_lib::wrapped()); }\n",
-        );
+        write(&root.join("mid_lib/lib.rs"), "pub fn wrapped() -> u64 { base_lib::value() + 2 }\n");
+        write(&root.join("app_bin/main.rs"), "fn main() { println!(\"ans={}\", mid_lib::wrapped()); }\n");
 
         let mut app_spec = spec(root, "app_bin", &["mid_lib"]);
         app_spec.crate_type = "bin".to_string();
@@ -4375,12 +4205,10 @@ pub fn compute(x: u64) -> u64 {
 
         let sources = hash_sources(&app_spec).unwrap();
         let k_default = compute_bin_input_key(&app_spec, &sources, &BTreeMap::new(), &[]);
-        let k_mold = compute_bin_input_key(
-            &app_spec,
-            &sources,
-            &BTreeMap::new(),
-            &["-C".to_string(), "link-arg=-fuse-ld=mold".to_string()],
-        );
+        let k_mold = compute_bin_input_key(&app_spec, &sources, &BTreeMap::new(), &[
+            "-C".to_string(),
+            "link-arg=-fuse-ld=mold".to_string(),
+        ]);
         assert_ne!(k_default, k_mold, "changing linker flags must invalidate binary input key");
 
         let crates = vec![
@@ -4412,12 +4240,10 @@ pub fn compute(x: u64) -> u64 {
                 }
             }
         }
-        assert!(
-            stub_files.is_empty(),
-            "single-pass pipelining must produce zero .stub files, found: {stub_files:?}"
-        );
+        assert!(stub_files.is_empty(), "single-pass pipelining must produce zero .stub files, found: {stub_files:?}");
 
-        // 4) Private-body edit in base_lib: lazy `ar` patch from existing `rlib_out`, early cutoff on mid_lib.
+        // 4) Private-body edit in base_lib: lazy `ar` patch from existing `rlib_out`, early cutoff on
+        //    mid_lib.
         write(
             &root.join("base_lib/lib.rs"),
             "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 98 }\n",
@@ -4433,17 +4259,11 @@ pub fn compute(x: u64) -> u64 {
         assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "ans=100");
 
         // 5) Compile error on non-leaf lib preserves `E0308` diagnostic verbatim through JSON stderr.
-        write(
-            &root.join("base_lib/lib.rs"),
-            "pub fn value() -> u64 { \"not_a_u64\" }\n",
-        );
+        write(&root.join("base_lib/lib.rs"), "pub fn value() -> u64 { \"not_a_u64\" }\n");
         let err = execute_full_pipelined_rust_build(&crates, &out, &inc.rmeta_hashes).unwrap_err();
         match err {
             RunError::Build(msg) => {
-                assert!(
-                    msg.contains("E0308"),
-                    "expected E0308 in rendered JSON diagnostic, got: {msg}"
-                );
+                assert!(msg.contains("E0308"), "expected E0308 in rendered JSON diagnostic, got: {msg}");
             }
             other => panic!("expected RunError::Build with E0308, got {other:?}"),
         }
@@ -4459,14 +4279,8 @@ pub fn compute(x: u64) -> u64 {
             &root.join("base_lib/lib.rs"),
             "pub fn value() -> u64 { helper() }\n#[inline(never)]\nfn helper() -> u64 { 40 }\n",
         );
-        write(
-            &root.join("mid_lib/lib.rs"),
-            "pub fn wrapped() -> u64 { base_lib::value() + 2 }\n",
-        );
-        write(
-            &root.join("app_bin/main.rs"),
-            "fn main() { println!(\"ans={}\", mid_lib::wrapped()); }\n",
-        );
+        write(&root.join("mid_lib/lib.rs"), "pub fn wrapped() -> u64 { base_lib::value() + 2 }\n");
+        write(&root.join("app_bin/main.rs"), "fn main() { println!(\"ans={}\", mid_lib::wrapped()); }\n");
 
         let mut app_spec = spec(root, "app_bin", &["mid_lib"]);
         app_spec.crate_type = "bin".to_string();

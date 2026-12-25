@@ -599,12 +599,9 @@ const REPLAY_FRAME_BYTES_MAX: usize = 64 * 1024 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-// Replay frames are serialized directly; keeping the variants unboxed preserves
-// the single-message wire shape that the replay reader admits.
-#[allow(clippy::large_enum_variant)]
 enum ReplayMessage {
     Event {
-        event: crate::source_built_fixed_point_action_trust::ActionExecutionEvent,
+        event: Box<crate::source_built_fixed_point_action_trust::ActionExecutionEvent>,
     },
     Completed {
         completions: Vec<crate::source_built_recipe_exec::RecipeCompletion>,
@@ -745,7 +742,7 @@ pub(crate) fn replay_stage(
     };
     let transport = replay_transport_plan()?;
     let result = source_built_recipe::run(&actions.recipes[index], &mut |event| {
-        send_message(stream, &ReplayMessage::Event { event }, &transport)
+        send_message(stream, &ReplayMessage::Event { event: Box::new(event) }, &transport)
     })?;
     send_message(
         stream,
@@ -895,6 +892,7 @@ fn run_stage(
                 .map_err(|error| failure(format!("decoding live replay frame: {error}")))?;
             let admitted = match message {
                 ReplayMessage::Event { event } => {
+                    let event = *event;
                     if !stage_action_ids.contains(event.action_id.as_str()) {
                         // Preserve unknown events in the root journal before admission fails.
                         emit(event)?;

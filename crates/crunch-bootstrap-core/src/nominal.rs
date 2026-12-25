@@ -223,7 +223,7 @@ mod tests {
     /// let artifact = StagexArtifactId::new("same-text").unwrap();
     /// requires_stage(artifact);
     /// ```
-    #[allow(dead_code)]
+    #[test]
     fn role_separation_compile_fixture() {
         let _ = VALID_STAGE_ID.to_string();
     }

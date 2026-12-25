@@ -207,10 +207,6 @@ impl SelectedResources {
     }
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
     // I3).
-    #[allow(dead_code)]
-    pub(crate) fn action_family(&self) -> &str {
-        &self.action_family
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,10 +246,9 @@ impl ResourceUsageSummary {
 }
 
 #[derive(Debug, Clone, Copy)]
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-#[allow(dead_code)]
+// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
+// I3).
 pub(crate) enum PendingUsage {
-    Missing,
     Partial,
     WorkerLost,
     Cancelled,
@@ -830,7 +825,7 @@ impl ResourcePolicyHost {
         }
         self.record_missing_observation(binding, &entry.reservation, reason, now_unix_s)?;
         let event = match reason {
-            PendingUsage::Missing | PendingUsage::Partial => quota::UsageEvent::Partial,
+            PendingUsage::Partial => quota::UsageEvent::Partial,
             PendingUsage::WorkerLost => quota::UsageEvent::WorkerLost,
             PendingUsage::Cancelled => quota::UsageEvent::Cancelled,
         };
@@ -853,7 +848,7 @@ impl ResourcePolicyHost {
         let (outcome, reason_code) = match reason {
             PendingUsage::WorkerLost => (policy::Outcome::WorkerLost, "worker-lost"),
             PendingUsage::Cancelled => (policy::Outcome::Cancelled, "cancelled-without-final-usage"),
-            PendingUsage::Partial | PendingUsage::Missing => (policy::Outcome::Unknown, "usage-incomplete"),
+            PendingUsage::Partial => (policy::Outcome::Unknown, "usage-incomplete"),
         };
         let observation = policy::Observation {
             schema: policy::OBSERVATION_SCHEMA.into(),
@@ -1016,10 +1011,6 @@ impl ResourcePolicyHost {
 
     /// Plans only: the coordinator must durably create the linked new fenced
     /// attempt, reserve it, acquire its lease and dispatch through normal admission.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Explicit coordinator fence, live leases and authenticated worker evidence"
-    )]
     pub(crate) fn plan_oom_retry(
         &self,
         prior: &SelectedResources,

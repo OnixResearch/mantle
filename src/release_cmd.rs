@@ -2814,17 +2814,17 @@ fn cmd_release_witness_rebuild(
                 finished_unix_ms: execution.finished_unix_ms,
                 output: execution.output,
             };
-            let created = create_witness_attestation(
-                &plan.scratch_layout.verification_dir,
-                &success.rebuilt_output_paths,
-                command.identity.as_deref(),
-                &metadata.system,
-                &metadata.toolchain,
-                &metadata.host_class,
-                source_acquisition_mode_for_plan(&plan),
-                command.signing_key.as_deref(),
-                context.state_dir,
-            )?;
+            let created = create_witness_attestation(crate::release_attestation::WitnessAttestationRequest {
+                verification_dir: &plan.scratch_layout.verification_dir,
+                rebuilt_binary_paths: &success.rebuilt_output_paths,
+                witness_identity: command.identity.as_deref(),
+                system: &metadata.system,
+                toolchain: &metadata.toolchain,
+                host_class: &metadata.host_class,
+                source_acquisition_mode: source_acquisition_mode_for_plan(&plan),
+                signing_key_path: command.signing_key.as_deref(),
+                state_dir: context.state_dir,
+            })?;
             let audit_meta =
                 build_success_audit_meta(&plan, &success, &created.attestation_path, &created.signature_path)?;
             write_audit_meta(&audit_meta_path(&plan), &audit_meta)?;

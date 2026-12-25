@@ -16,11 +16,8 @@ use crate::cargo_build_bundle::MANIFEST_FILE;
 use crate::errors::RunError;
 use crate::portable_receipt::TrustVerificationContext;
 
-// The CLI output enum stays unboxed by design: both variants are owned for the
-// duration of one command and boxing would obscure the wire-shaped surface.
-#[allow(clippy::large_enum_variant)]
 enum BundleCommandOutput {
-    Manifest(Manifest),
+    Manifest(Box<Manifest>),
     Report(BundleReport),
 }
 
@@ -147,7 +144,9 @@ async fn execute_cargo_build_bundle(action: CargoBuildBundleAction) -> Result<Bu
     match action {
         CargoBuildBundleAction::Inspect { from, compatibility } => {
             let expected = read_json(&compatibility)?;
-            Ok(BundleCommandOutput::Manifest(crate::cargo_build_bundle::inspect_bundle(&from, &expected)?))
+            Ok(BundleCommandOutput::Manifest(Box::new(crate::cargo_build_bundle::inspect_bundle(
+                &from, &expected,
+            )?)))
         }
         CargoBuildBundleAction::Verify { from, verification } => {
             let (expected, trust) = verification_context(&verification)?;

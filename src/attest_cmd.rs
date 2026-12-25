@@ -591,16 +591,37 @@ pub fn cmd_attest(
     rt.block_on(cmd_attest_async(action, context, plan))
 }
 
-// Exhaustive enum dispatch is intentionally centralized so every attestation
-// action shares the same path, store, and output-mode context.
-#[allow(
-    tigerstyle::function_length,
-    reason = "single exhaustive AttestAction dispatcher keeps CLI authority centralized"
-)]
 async fn cmd_attest_async(
     action: crate::AttestAction,
     context: AttestCommandContext<'_>,
     plan: AttestPlan,
+) -> Result<(), RunError> {
+    // This descriptor comes from the arguments actually dispatched into the
+    // port, independently of the earlier admitted plan. Store and publication
+    // receipts further replace its output authority with returned facts.
+    let (actual, authority_bytes) = attest_request_for_action(&action, context);
+    let plan = AttestInvocation {
+        plan,
+        actual,
+        result_entries: 0,
+        authority_bytes,
+    };
+    debug_assert!(!context.store_dir.is_empty());
+    debug_assert!(Path::new(context.store_dir).is_absolute());
+    match action {
+        crate::AttestAction::Show { .. }
+        | crate::AttestAction::Closure { .. }
+        | crate::AttestAction::Verify { .. }
+        | crate::AttestAction::Diff { .. }
+        | crate::AttestAction::Project { .. } => dispatch_store_attest_action(action, context, plan).await,
+        _ => dispatch_release_attest_action(action, context, plan),
+    }
+}
+
+async fn dispatch_store_attest_action(
+    action: crate::AttestAction,
+    context: AttestCommandContext<'_>,
+    plan: AttestInvocation,
 ) -> Result<(), RunError> {
     let AttestCommandContext {
         current_dir,
@@ -610,21 +631,8 @@ async fn cmd_attest_async(
         store_dir,
         base_state_dirs,
         source_admission,
-        is_json,
+        ..
     } = context;
-    // This descriptor comes from the arguments actually dispatched into the
-    // port, independently of the earlier admitted plan. Store and publication
-    // receipts further replace its output authority with returned facts.
-    let (actual, authority_bytes) = attest_request_for_action(&action, context);
-    let result_entries = 0;
-    let plan = AttestInvocation {
-        plan,
-        actual,
-        result_entries,
-        authority_bytes,
-    };
-    debug_assert!(!store_dir.is_empty());
-    debug_assert!(Path::new(store_dir).is_absolute());
     match action {
         crate::AttestAction::Show { path } => {
             cmd_show(
@@ -689,6 +697,22 @@ async fn cmd_attest_async(
             )
             .await
         }
+        _ => Err(RunError::Internal("unexpected non-store attestation action".to_string())),
+    }
+}
+
+fn dispatch_release_attest_action(
+    action: crate::AttestAction,
+    context: AttestCommandContext<'_>,
+    plan: AttestInvocation,
+) -> Result<(), RunError> {
+    let AttestCommandContext {
+        current_dir,
+        state_dir,
+        is_json,
+        ..
+    } = context;
+    match action {
         crate::AttestAction::ReleaseShow { verification_dir } => {
             let (selected, bytes) = attest_fingerprint(&verification_dir);
             let plan = plan.with_port_selection(AttestTarget::VerificationDirectory(selected), bytes, 1);
@@ -760,6 +784,7 @@ async fn cmd_attest_async(
             verification_dir,
             trusted_public_keys,
         } => cmd_release_verify(&verification_dir, &trusted_public_keys, state_dir, is_json, plan),
+        _ => Err(RunError::Internal("unexpected store attestation action".to_string())),
     }
 }
 
@@ -980,17 +1005,17 @@ fn cmd_witness_create(request: WitnessCreateCommand<'_>, plan: AttestInvocation)
     let plan = plan.with_port_selection(AttestTarget::WitnessCreate(selected), bytes, input_count);
     let resolved_verification_dir = resolve_cli_path(request.current_dir, request.verification_dir);
     let resolved_binaries = resolve_cli_paths(request.current_dir, request.rebuilt_binary);
-    let created = create_witness_attestation(
-        &resolved_verification_dir,
-        &resolved_binaries,
-        request.identity,
-        request.system,
-        request.toolchain,
-        request.host_class,
-        WITNESS_SOURCE_ACQUISITION_MODE_MANUAL,
-        request.signing_key,
-        request.state_dir,
-    )
+    let created = create_witness_attestation(crate::release_attestation::WitnessAttestationRequest {
+        verification_dir: &resolved_verification_dir,
+        rebuilt_binary_paths: &resolved_binaries,
+        witness_identity: request.identity,
+        system: request.system,
+        toolchain: request.toolchain,
+        host_class: request.host_class,
+        source_acquisition_mode: WITNESS_SOURCE_ACQUISITION_MODE_MANUAL,
+        signing_key_path: request.signing_key,
+        state_dir: request.state_dir,
+    })
     .map_err(|error| attest_failed(plan, AttestProgress::PublishFailed, error))?;
     let returned_directory = matching_publication_directory(&created.attestation_path, &created.signature_path)?;
     let plan = plan.returned_output(returned_directory, 2);

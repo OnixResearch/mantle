@@ -144,6 +144,7 @@ fn project_value(value: &str, prefix: &str, kind: &str) -> bool {
 
 impl GatewaySession {
     /// Original signed declaration retained through the effect and revalidation.
+    #[cfg(test)]
     pub fn project_declaration(&self) -> Option<&str> {
         self.project_filter.as_ref().map(|filter| filter.original.as_str())
     }
@@ -228,7 +229,7 @@ impl GatewayVerifier {
     /// Produces the exact request/resource to be signed, using current operator
     /// policy. This discloses no token/proof material and grants no authority.
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn enforcement(&self, request: &OperationRequest, now: u64) -> Result<basalt::EnforcementRequest, Error> {
         self.load(now)?.verifier().enforcement(request)
     }
@@ -245,7 +246,7 @@ impl GatewayVerifier {
     /// Verify the original owner-bound declaration against its exact final goal.
     /// Capability, issuer, holder signature and replay checks remain canonical.
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn verify_project_declaration(
         &self,
         request: OperationRequest,

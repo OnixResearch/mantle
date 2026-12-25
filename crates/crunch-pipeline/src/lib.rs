@@ -401,12 +401,13 @@ pub fn parse_fod_mismatch_error(err: &str) -> Option<FodMismatch> {
     })
 }
 
-#[allow(tigerstyle::no_recursion)]
-fn eval_error_is_deserialize(err: &crunch_eval::Error) -> bool {
-    match err {
-        crunch_eval::Error::Eval(_) | crunch_eval::Error::Io(_) => false,
-        crunch_eval::Error::Boundary(_) | crunch_eval::Error::Serde(_) => true,
-        crunch_eval::Error::Labeled { source, .. } => eval_error_is_deserialize(source),
+fn eval_error_is_deserialize(mut err: &crunch_eval::Error) -> bool {
+    loop {
+        match err {
+            crunch_eval::Error::Eval(_) | crunch_eval::Error::Io(_) => return false,
+            crunch_eval::Error::Boundary(_) | crunch_eval::Error::Serde(_) => return true,
+            crunch_eval::Error::Labeled { source, .. } => err = source,
+        }
     }
 }
 

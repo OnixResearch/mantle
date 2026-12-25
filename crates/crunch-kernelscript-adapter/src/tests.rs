@@ -194,7 +194,17 @@ fn fixture(include_module: bool) -> Fixture {
     let archive_bytes = fs::read(&archive).unwrap();
     let archive_blake3 = blake3::hash(&archive_bytes).to_hex().to_string();
     let archive_sha256 = format!("{:x}", Sha256::digest(&archive_bytes));
-    let mut request = request(source, archive, compiler, closure, btf, headers, config, archive_sha256, archive_blake3);
+    let mut request = request(FixtureRequestInputs {
+        source,
+        archive,
+        compiler,
+        closure,
+        btf,
+        headers,
+        config,
+        archive_sha256,
+        archive_blake3,
+    });
     if include_module {
         request.output_classes.push(ArtifactOutputClass::KernelModule);
         request.expected_generated_files.push(expected("demo.mod.c", GeneratedFileClass::ModuleC));
@@ -213,8 +223,7 @@ fn fixture(include_module: bool) -> Fixture {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn request(
+struct FixtureRequestInputs {
     source: String,
     archive: String,
     compiler: String,
@@ -224,7 +233,20 @@ fn request(
     config: String,
     archive_sha256: String,
     archive_blake3: String,
-) -> CoreAdapterRequest {
+}
+
+fn request(inputs: FixtureRequestInputs) -> CoreAdapterRequest {
+    let FixtureRequestInputs {
+        source,
+        archive,
+        compiler,
+        closure,
+        btf,
+        headers,
+        config,
+        archive_sha256,
+        archive_blake3,
+    } = inputs;
     CoreAdapterRequest {
         schema: String::from(ADAPTER_REQUEST_SCHEMA),
         experiment_id: String::from("adapter-parity-fixture"),

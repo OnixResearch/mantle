@@ -91,14 +91,7 @@ struct RealizationEffectPlanHint {
     #[serde(default)]
     realization_route: Option<String>,
     #[serde(default)]
-    roots: Vec<RealizationEffectPlanRootHint>,
-}
-
-#[derive(Deserialize)]
-struct RealizationEffectPlanRootHint {
-    #[serde(default)]
-    #[allow(dead_code)]
-    target_derivation: String,
+    roots: Vec<serde::de::IgnoredAny>,
 }
 const PRODUCE_ATERM_COMMAND: &str = "produce-aterm";
 const PRODUCE_BACKEND_COMMAND: &str = "produce-backend";
@@ -2834,11 +2827,7 @@ fn parse_prefixed_drv_file_spec(
         return Err(diagnostic(diagnostic_code, None, format_hint));
     };
     if logical_path.is_empty() || file_path.is_empty() {
-        return Err(diagnostic(
-            diagnostic_code,
-            None,
-            "--drv logical path and file path must both be non-empty",
-        ));
+        return Err(diagnostic(diagnostic_code, None, "--drv logical path and file path must both be non-empty"));
     }
     Ok((logical_path.to_string(), PathBuf::from(file_path)))
 }

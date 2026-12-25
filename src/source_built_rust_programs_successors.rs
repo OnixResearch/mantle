@@ -25,25 +25,15 @@ pub(crate) use crate::source_built_rust_programs::resolve;
 mod std_process;
 #[path = "source_built_rust_programs_successors_wrappers.rs"]
 mod wrappers;
+pub(crate) use graph::AuthorVersionRequest;
 pub(crate) use graph::author_version;
+pub(super) use wrappers::TargetWrappersRequest;
 pub(super) use wrappers::append_target_wrappers;
 pub(crate) fn helper_source() -> String {
     helper::source()
 }
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
-pub(crate) fn process_replay_source() -> String {
-    helper::process_source()
-}
 pub(crate) fn std_process_module_source() -> String {
     std_process::module_source()
-}
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
-pub(crate) fn std_process_replacements() -> [(String, String); 2] {
-    std_process::replacements()
 }
 pub(crate) fn std_process_patch_descriptor() -> String {
     let mut words = vec![
@@ -65,8 +55,20 @@ const TRIPLE: &str = "x86_64-unknown-linux-musl";
 const HELPER_PATH: &str = "cairn/rust/successors/helper.rs";
 // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
 // I3).
-#[allow(dead_code)]
-const METADATA_PATH: &str = "cairn/rust/successors/metadata.rs";
+pub(super) struct CompileProgramRequest<'a> {
+    pub(super) id: &'a str,
+    pub(super) tree: ArtifactRef,
+    pub(super) source_path: &'a str,
+    pub(super) crate_name: &'a str,
+    pub(super) crate_type: &'a str,
+    pub(super) edition: &'a str,
+    pub(super) dependencies: &'a [(String, ArtifactRef, String)],
+    pub(super) environment: BTreeMap<String, RecipeWord>,
+    pub(super) extra_inputs: BTreeMap<String, ArtifactRef>,
+    pub(super) extra_args: Vec<RecipeWord>,
+    pub(super) generated: &'a BTreeMap<String, ArtifactRef>,
+}
+
 pub(crate) struct Fragment {
     pub steps: Vec<RecipeStep>,
     pub files: BTreeMap<String, String>,
@@ -270,21 +272,20 @@ impl Context<'_, '_> {
         }
         Ok(result)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn compile_program(
-        &mut self,
-        id: &str,
-        tree: ArtifactRef,
-        source_path: &str,
-        crate_name: &str,
-        crate_type: &str,
-        edition: &str,
-        dependencies: &[(String, ArtifactRef, String)],
-        mut environment: BTreeMap<String, RecipeWord>,
-        mut extra_inputs: BTreeMap<String, ArtifactRef>,
-        extra_args: Vec<RecipeWord>,
-        generated: &BTreeMap<String, ArtifactRef>,
-    ) -> Result<Compiled, RunError> {
+    pub(super) fn compile_program(&mut self, request: CompileProgramRequest<'_>) -> Result<Compiled, RunError> {
+        let CompileProgramRequest {
+            id,
+            tree,
+            source_path,
+            crate_name,
+            crate_type,
+            edition,
+            dependencies,
+            mut environment,
+            mut extra_inputs,
+            extra_args,
+            generated,
+        } = request;
         let generated = self.current_generated(generated);
         let generated = &generated;
         let metadata_id = id.rsplit_once(".lib.").map_or(id, |(unit, _)| unit);
@@ -470,28 +471,28 @@ impl Context<'_, '_> {
             } else {
                 filename.clone()
             };
-            let artifact = super::translation::append_link_response(
-                self.request,
-                &mut recipe,
-                &link_id,
-                extra_inputs,
-                product(&compile, "link-work"),
-                self.runtime["tree"].clone(),
-                BTreeMap::from([("/mantle-rust-runtime".into(), "rust-runtime".into())]),
-                "artifact",
-                if crate_type == "bin" {
-                    ArtifactKind::Executable
-                } else {
-                    ArtifactKind::Object
-                },
-                &compiled_generated,
-                native_cwd,
-                readonly_input_roots.into_iter().collect(),
-                controller,
-                self.translator.clone(),
-                &logical_output,
-                commands_max,
-            )?;
+            let artifact =
+                super::translation::append_link_response(&mut recipe, super::translation::LinkResponseRequest {
+                    request: self.request,
+                    id: &link_id,
+                    inputs: extra_inputs,
+                    link_work: product(&compile, "link-work"),
+                    native_runtime: self.runtime["tree"].clone(),
+                    runtime_mounts: BTreeMap::from([("/mantle-rust-runtime".into(), "rust-runtime".into())]),
+                    output_name: "artifact",
+                    output_kind: if crate_type == "bin" {
+                        ArtifactKind::Executable
+                    } else {
+                        ArtifactKind::Object
+                    },
+                    generated: &compiled_generated,
+                    native_cwd,
+                    readonly_input_roots: readonly_input_roots.into_iter().collect(),
+                    native_controller: controller,
+                    native_helper: self.translator.clone(),
+                    logical_output: &logical_output,
+                    commands_max,
+                })?;
             self.steps.extend(recipe.steps);
             let generated = if compiled_generated.is_empty() {
                 BTreeMap::new()

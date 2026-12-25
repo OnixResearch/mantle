@@ -353,16 +353,26 @@ pub enum DeltaSubstitutionError {
     Attestation(String),
 }
 
-#[allow(tigerstyle::too_many_parameters)] // fallback path threading the same trust/storage context as the caller
+struct FallbackContext<'a> {
+    authority: &'a InMemoryDeltaAuthority,
+    request: &'a DeltaFetchRequest,
+    trusted_keys: &'a [VerifyingKey],
+    state_dir: &'a Path,
+    store_dir: &'a str,
+}
+
 async fn full_artifact_fallback(
-    authority: &InMemoryDeltaAuthority,
-    request: &DeltaFetchRequest,
-    trusted_keys: &[VerifyingKey],
-    state_dir: &Path,
-    store_dir: &str,
+    ctx: &FallbackContext<'_>,
     reason: DeltaFallbackReason,
     full_transfer_bytes: u64,
 ) -> Result<DeltaFetchOutcome, DeltaSubstitutionError> {
+    let FallbackContext {
+        authority,
+        request,
+        trusted_keys,
+        state_dir,
+        store_dir,
+    } = *ctx;
     debug_assert!(full_transfer_bytes > 0);
     let path_info = authority
         .full_artifact_fetch(request)?
@@ -395,34 +405,24 @@ pub async fn substitute_from_authority(
     state_dir: &Path,
     store_dir: &str,
 ) -> Result<DeltaFetchOutcome, DeltaSubstitutionError> {
+    let fallback_ctx = FallbackContext {
+        authority,
+        request,
+        trusted_keys,
+        state_dir,
+        store_dir,
+    };
     let full_transfer_bytes = closure_full_transfer_bytes(&authority.sender);
     debug_assert!(full_transfer_bytes > 0);
     let Some(_capabilities) = authority.capabilities() else {
-        return full_artifact_fallback(
-            authority,
-            request,
-            trusted_keys,
-            state_dir,
-            store_dir,
-            DeltaFallbackReason::LegacyCache,
-            full_transfer_bytes,
-        )
-        .await;
+        return full_artifact_fallback(&fallback_ctx, DeltaFallbackReason::LegacyCache, full_transfer_bytes).await;
     };
 
     let candidate = match authority.request_candidates(request, client_offer) {
         Ok(Some(candidate)) => candidate,
         Ok(None) | Err(DeltaSubstitutionError::Negotiation(_)) => {
-            return full_artifact_fallback(
-                authority,
-                request,
-                trusted_keys,
-                state_dir,
-                store_dir,
-                DeltaFallbackReason::NegotiationFailed,
-                full_transfer_bytes,
-            )
-            .await;
+            return full_artifact_fallback(&fallback_ctx, DeltaFallbackReason::NegotiationFailed, full_transfer_bytes)
+                .await;
         }
         Err(err) => return Err(err),
     };
@@ -442,16 +442,8 @@ pub async fn substitute_from_authority(
     }
 
     if verify_pathinfo_trusted(&path_info, trusted_keys).is_err() {
-        return full_artifact_fallback(
-            authority,
-            request,
-            trusted_keys,
-            state_dir,
-            store_dir,
-            DeltaFallbackReason::UntrustedDeltaPathInfo,
-            full_transfer_bytes,
-        )
-        .await;
+        return full_artifact_fallback(&fallback_ctx, DeltaFallbackReason::UntrustedDeltaPathInfo, full_transfer_bytes)
+            .await;
     }
 
     debug_assert!(!request.output_name.is_empty());
@@ -499,7 +491,6 @@ fn receive_delta_frames(
     Ok((final_path_info, stats))
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn stream_missing_node<F>(
     node: &crate::ArtifactNode,
     manifest: &ReceiverManifest,
@@ -510,73 +501,75 @@ fn stream_missing_node<F>(
 where
     F: FnMut(DeltaTransferFrame) -> Result<(), DeltaSubstitutionError>,
 {
-    match node {
-        crate::ArtifactNode::Directory(directory) => {
-            let directory_digest = b3_digest_from_delta(directory.digest);
-            if manifest_has_known_directory(manifest, directory_digest) {
-                return Ok(());
-            }
-            for child in &directory.children {
-                stream_missing_node(child, manifest, catalog, stats, on_frame)?;
-            }
-            Ok(())
-        }
-        crate::ArtifactNode::Blob(blob) => {
-            let blob_digest = b3_digest_from_delta(blob.digest);
-            if manifest_has_known_blob(manifest, blob_digest) {
-                return Ok(());
-            }
-            if blob.chunks.is_empty() {
-                let bytes = catalog
-                    .full_blobs
-                    .get(&blob_digest)
-                    .cloned()
-                    .ok_or(DeltaSubstitutionError::MissingSenderBlob(blob_digest))?;
-                stats.record_blob(bytes.len());
-                on_frame(DeltaTransferFrame::Blob {
-                    digest: blob_digest,
-                    bytes,
-                })?;
-                return Ok(());
-            }
-
-            let mut has_sent_any_chunk = false;
-            for (chunk_index, chunk) in blob.chunks.iter().enumerate() {
-                let chunk_digest = b3_digest_from_delta(chunk.digest);
-                if manifest_has_known_chunk(manifest, chunk_digest) {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            crate::ArtifactNode::Directory(directory) => {
+                let directory_digest = b3_digest_from_delta(directory.digest);
+                if manifest_has_known_directory(manifest, directory_digest) {
                     continue;
                 }
-                let chunk_bytes = catalog
-                    .chunks
-                    .get(&blob_digest)
-                    .and_then(|chunks| chunks.get(chunk_index))
-                    .cloned()
-                    .ok_or(DeltaSubstitutionError::MissingSenderChunk(chunk_digest))?;
-                stats.record_chunk(chunk_bytes.len());
-                on_frame(DeltaTransferFrame::Chunk {
-                    parent_digest: blob_digest,
-                    chunk_digest,
-                    chunk_index: chunk_index as u32,
-                    bytes: chunk_bytes,
-                })?;
-                has_sent_any_chunk = true;
+                for child in directory.children.iter().rev() {
+                    stack.push(child);
+                }
             }
-            if !has_sent_any_chunk && !manifest_has_known_blob(manifest, blob_digest) {
-                let bytes = catalog
-                    .full_blobs
-                    .get(&blob_digest)
-                    .cloned()
-                    .ok_or(DeltaSubstitutionError::MissingSenderBlob(blob_digest))?;
-                stats.record_blob(bytes.len());
-                on_frame(DeltaTransferFrame::Blob {
-                    digest: blob_digest,
-                    bytes,
-                })?;
+            crate::ArtifactNode::Blob(blob) => {
+                let blob_digest = b3_digest_from_delta(blob.digest);
+                if manifest_has_known_blob(manifest, blob_digest) {
+                    continue;
+                }
+                if blob.chunks.is_empty() {
+                    let bytes = catalog
+                        .full_blobs
+                        .get(&blob_digest)
+                        .cloned()
+                        .ok_or(DeltaSubstitutionError::MissingSenderBlob(blob_digest))?;
+                    stats.record_blob(bytes.len());
+                    on_frame(DeltaTransferFrame::Blob {
+                        digest: blob_digest,
+                        bytes,
+                    })?;
+                    continue;
+                }
+
+                let mut has_sent_any_chunk = false;
+                for (chunk_index, chunk) in blob.chunks.iter().enumerate() {
+                    let chunk_digest = b3_digest_from_delta(chunk.digest);
+                    if manifest_has_known_chunk(manifest, chunk_digest) {
+                        continue;
+                    }
+                    let chunk_bytes = catalog
+                        .chunks
+                        .get(&blob_digest)
+                        .and_then(|chunks| chunks.get(chunk_index))
+                        .cloned()
+                        .ok_or(DeltaSubstitutionError::MissingSenderChunk(chunk_digest))?;
+                    stats.record_chunk(chunk_bytes.len());
+                    on_frame(DeltaTransferFrame::Chunk {
+                        parent_digest: blob_digest,
+                        chunk_digest,
+                        chunk_index: chunk_index as u32,
+                        bytes: chunk_bytes,
+                    })?;
+                    has_sent_any_chunk = true;
+                }
+                if !has_sent_any_chunk && !manifest_has_known_blob(manifest, blob_digest) {
+                    let bytes = catalog
+                        .full_blobs
+                        .get(&blob_digest)
+                        .cloned()
+                        .ok_or(DeltaSubstitutionError::MissingSenderBlob(blob_digest))?;
+                    stats.record_blob(bytes.len());
+                    on_frame(DeltaTransferFrame::Blob {
+                        digest: blob_digest,
+                        bytes,
+                    })?;
+                }
             }
-            Ok(())
+            crate::ArtifactNode::Symlink { .. } => {}
         }
-        crate::ArtifactNode::Symlink { .. } => Ok(()),
     }
+    Ok(())
 }
 
 fn ensure_fixture_content_available(outputs: &[OutputFixture], retained: &RetainedContentStore) -> Option<()> {
@@ -586,57 +579,57 @@ fn ensure_fixture_content_available(outputs: &[OutputFixture], retained: &Retain
     Some(())
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn ensure_node_content_available(node: &crate::ArtifactNode, retained: &RetainedContentStore) -> Option<()> {
-    match node {
-        crate::ArtifactNode::Directory(directory) => {
-            for child in &directory.children {
-                ensure_node_content_available(child, retained)?;
-            }
-            Some(())
-        }
-        crate::ArtifactNode::Blob(blob) => {
-            let blob_digest = b3_digest_from_delta(blob.digest);
-            if retained.has_blob(&blob_digest) {
-                return Some(());
-            }
-            if blob.chunks.is_empty() {
-                return None;
-            }
-            for chunk in &blob.chunks {
-                let chunk_digest = b3_digest_from_delta(chunk.digest);
-                if !retained.has_chunk(&chunk_digest) {
-                    return None;
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            crate::ArtifactNode::Directory(directory) => {
+                for child in directory.children.iter().rev() {
+                    stack.push(child);
                 }
             }
-            Some(())
+            crate::ArtifactNode::Blob(blob) => {
+                let blob_digest = b3_digest_from_delta(blob.digest);
+                if retained.has_blob(&blob_digest) {
+                    continue;
+                }
+                if blob.chunks.is_empty() {
+                    return None;
+                }
+                for chunk in &blob.chunks {
+                    let chunk_digest = b3_digest_from_delta(chunk.digest);
+                    if !retained.has_chunk(&chunk_digest) {
+                        return None;
+                    }
+                }
+            }
+            crate::ArtifactNode::Symlink { .. } => {}
         }
-        crate::ArtifactNode::Symlink { .. } => Some(()),
     }
+    Some(())
 }
 
 fn output_root_node(outputs: &[OutputFixture], output_name: &str) -> Option<Node> {
     outputs
         .iter()
         .find(|output| output.output_id == output_name)
-        .map(|output| fixture_node(&output.root))
+        .and_then(|output| fixture_node(&output.root))
 }
 
-#[allow(tigerstyle::no_unwrap)] // fixture construction with hardcoded valid values
-fn fixture_node(node: &crate::ArtifactNode) -> Node {
+fn fixture_node(node: &crate::ArtifactNode) -> Option<Node> {
     match node {
-        crate::ArtifactNode::Directory(directory) => Node::Directory {
+        crate::ArtifactNode::Directory(directory) => Some(Node::Directory {
             digest: b3_digest_from_delta(directory.digest),
             size: directory.children.len() as u64,
-        },
-        crate::ArtifactNode::Blob(blob) => Node::File {
+        }),
+        crate::ArtifactNode::Blob(blob) => Some(Node::File {
             digest: b3_digest_from_delta(blob.digest),
             size: blob.size_bytes,
             executable: false,
-        },
-        crate::ArtifactNode::Symlink { target } => Node::Symlink {
-            target: snix_castore::SymlinkTarget::try_from(target.as_str()).expect("fixture symlink target"),
-        },
+        }),
+        crate::ArtifactNode::Symlink { target } => Some(Node::Symlink {
+            target: snix_castore::SymlinkTarget::try_from(target.as_str()).ok()?,
+        }),
     }
 }
 
@@ -752,7 +745,7 @@ mod tests {
     ) -> PathInfo {
         let mut path_info = PathInfo {
             store_path,
-            node: fixture_node(root),
+            node: fixture_node(root).expect("fixture node"),
             references: vec![],
             nar_size: crate::model::artifact_full_transfer_bytes(root),
             nar_sha256: [7u8; 32],

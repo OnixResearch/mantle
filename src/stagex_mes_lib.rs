@@ -741,18 +741,18 @@ fn build_mes_runtime_libraries(
         if library.name == "crt1.o" {
             let source = library.source_paths.first().expect("crt1 source is nonempty");
             let object = build_root.join("crt1.o");
-            compile_mes_source(
-                &mes,
-                &mescc,
-                &m1,
-                &blood_elf,
-                request.mes_source_root,
-                &build_root,
-                source,
-                &object,
-                &load_path,
-                compile_count,
-            )?;
+            compile_mes_source(MesCompileRequest {
+                mes: &mes,
+                mescc: &mescc,
+                m1: &m1,
+                blood_elf: &blood_elf,
+                source_root: request.mes_source_root,
+                build_root: &build_root,
+                source_relative: source,
+                object: &object,
+                load_path: &load_path,
+                compile_index: compile_count,
+            })?;
             compile_count = compile_count
                 .checked_add(1)
                 .ok_or_else(|| MesLibraryPlanError::Limit("Mes compile count overflow".to_string()))?;
@@ -769,18 +769,18 @@ fn build_mes_runtime_libraries(
                 paths.clone()
             } else {
                 let object = build_root.join(object_name_for_source(source)?);
-                compile_mes_source(
-                    &mes,
-                    &mescc,
-                    &m1,
-                    &blood_elf,
-                    request.mes_source_root,
-                    &build_root,
-                    source,
-                    &object,
-                    &load_path,
-                    compile_count,
-                )?;
+                compile_mes_source(MesCompileRequest {
+                    mes: &mes,
+                    mescc: &mescc,
+                    m1: &m1,
+                    blood_elf: &blood_elf,
+                    source_root: request.mes_source_root,
+                    build_root: &build_root,
+                    source_relative: source,
+                    object: &object,
+                    load_path: &load_path,
+                    compile_index: compile_count,
+                })?;
                 let assembly = object.with_extension("s");
                 if !assembly.is_file() {
                     return Err(MesLibraryPlanError::Parse(format!(
@@ -822,19 +822,32 @@ fn build_mes_runtime_libraries(
     Ok((compile_count, archive_count))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_mes_source(
-    mes: &Path,
-    mescc: &Path,
-    m1: &Path,
-    blood_elf: &Path,
-    source_root: &Path,
-    build_root: &Path,
-    source_relative: &str,
-    object: &Path,
-    load_path: &str,
+struct MesCompileRequest<'a> {
+    mes: &'a Path,
+    mescc: &'a Path,
+    m1: &'a Path,
+    blood_elf: &'a Path,
+    source_root: &'a Path,
+    build_root: &'a Path,
+    source_relative: &'a str,
+    object: &'a Path,
+    load_path: &'a str,
     compile_index: u32,
-) -> Result<(), MesLibraryPlanError> {
+}
+
+fn compile_mes_source(request: MesCompileRequest<'_>) -> Result<(), MesLibraryPlanError> {
+    let MesCompileRequest {
+        mes,
+        mescc,
+        m1,
+        blood_elf,
+        source_root,
+        build_root,
+        source_relative,
+        object,
+        load_path,
+        compile_index,
+    } = request;
     let source = source_root.join(source_relative);
     if !source.is_file() || !object.starts_with(build_root) {
         return Err(MesLibraryPlanError::Parse(format!(

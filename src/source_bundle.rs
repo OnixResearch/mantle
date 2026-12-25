@@ -6869,17 +6869,19 @@ fn cmd_refresh_mantle_source(
     port: &mut impl SourceBundleEffectPort,
 ) -> Result<(), RunError> {
     cmd_refresh_profile_record(
-        from,
-        mantle_source,
-        SourceRecordRefreshProfile {
-            kind: SourceRecordKind::LocalPath,
-            class: BOOTSTRAP_PROFILE_CLASS_MANTLE_SOURCE,
-            planner: plan_source_built_mantle_source_refresh,
+        RefreshProfileRecordRequest {
+            from,
+            replacement_path: mantle_source,
+            profile: SourceRecordRefreshProfile {
+                kind: SourceRecordKind::LocalPath,
+                class: BOOTSTRAP_PROFILE_CLASS_MANTLE_SOURCE,
+                planner: plan_source_built_mantle_source_refresh,
+            },
+            include_bundles,
+            to,
+            context,
+            plan,
         },
-        include_bundles,
-        to,
-        context,
-        plan,
         port,
     )
 }
@@ -6894,17 +6896,19 @@ fn cmd_refresh_vendor_inputs(
     port: &mut impl SourceBundleEffectPort,
 ) -> Result<(), RunError> {
     cmd_refresh_profile_record(
-        from,
-        vendor_inputs,
-        SourceRecordRefreshProfile {
-            kind: SourceRecordKind::PackageMirror,
-            class: BOOTSTRAP_PROFILE_CLASS_VENDOR_DEPS,
-            planner: plan_source_built_vendor_inputs_refresh,
+        RefreshProfileRecordRequest {
+            from,
+            replacement_path: vendor_inputs,
+            profile: SourceRecordRefreshProfile {
+                kind: SourceRecordKind::PackageMirror,
+                class: BOOTSTRAP_PROFILE_CLASS_VENDOR_DEPS,
+                planner: plan_source_built_vendor_inputs_refresh,
+            },
+            include_bundles,
+            to,
+            context,
+            plan,
         },
-        include_bundles,
-        to,
-        context,
-        plan,
         port,
     )
 }
@@ -6915,17 +6919,29 @@ struct SourceRecordRefreshProfile {
     planner: ProfileRecordRefresh,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_refresh_profile_record(
-    from: &Path,
-    replacement_path: &Path,
+struct RefreshProfileRecordRequest<'a> {
+    from: &'a Path,
+    replacement_path: &'a Path,
     profile: SourceRecordRefreshProfile,
-    include_bundles: &[PathBuf],
-    to: &Path,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
+    include_bundles: &'a [PathBuf],
+    to: &'a Path,
+    context: &'a SourceBundleCliContext<'a>,
+    plan: &'a mantle_application_contract::EffectPlan,
+}
+
+fn cmd_refresh_profile_record(
+    request: RefreshProfileRecordRequest<'_>,
     port: &mut impl SourceBundleEffectPort,
 ) -> Result<(), RunError> {
+    let RefreshProfileRecordRequest {
+        from,
+        replacement_path,
+        profile,
+        include_bundles,
+        to,
+        context,
+        plan,
+    } = request;
     if from == to {
         return Err(RunError::Internal("source-built profile refresh input and output paths must differ".to_string()));
     }

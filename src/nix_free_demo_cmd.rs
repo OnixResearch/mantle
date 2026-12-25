@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+use clap::Args;
 use clap::Subcommand;
 use mantle_application_contract::ApplicationOutcome;
 use mantle_application_contract::CapabilityError;
@@ -56,8 +57,61 @@ const GUARD_PART_COUNT: usize = 3;
 
 const _: () = assert!(DIGEST_PART_COUNT > 0);
 
-// CLI variants retain complete clap payloads to preserve flag and help compatibility.
-#[allow(clippy::large_enum_variant)]
+#[derive(Args, Debug, Clone)]
+pub(crate) struct GenerateNixFreeDemoArgs {
+    /// Output directory to create or reuse if empty
+    #[arg(long)]
+    out: PathBuf,
+
+    /// Proof status, for example `success` or `blocked`
+    #[arg(long = "proof-status")]
+    proof_status: String,
+
+    /// Source-root identity recorded in the generated summary
+    #[arg(long = "source-root-identity")]
+    source_root_identity: String,
+
+    /// BLAKE3 digest of the toolchain policy
+    #[arg(long = "toolchain-policy-digest-blake3")]
+    toolchain_policy_digest_blake3: String,
+
+    /// Optional stage1 Mantle binary BLAKE3 digest
+    #[arg(long = "stage1-binary-blake3")]
+    stage1_binary_blake3: Option<String>,
+
+    /// Optional stage2 Mantle binary BLAKE3 digest
+    #[arg(long = "stage2-binary-blake3")]
+    stage2_binary_blake3: Option<String>,
+
+    /// Guard evidence as `guard:status:diagnostic`; repeat for each guard
+    #[arg(long = "guard")]
+    guards: Vec<String>,
+
+    /// Transcript file to copy into the bundle; repeat for each transcript
+    #[arg(long = "transcript")]
+    transcripts: Vec<PathBuf>,
+
+    /// Receipt digest as `name:blake3`; repeat for each receipt
+    #[arg(long = "receipt-digest")]
+    receipt_digests: Vec<String>,
+
+    /// Artifact digest as `name:blake3`; repeat for each artifact
+    #[arg(long = "artifact-digest")]
+    artifact_digests: Vec<String>,
+
+    /// Replay hint to include in the summary; repeat for each hint
+    #[arg(long = "replay-hint")]
+    replay_hints: Vec<String>,
+
+    /// Explicit non-claim text; repeat for each non-claim
+    #[arg(long = "non-claim")]
+    non_claims: Vec<String>,
+
+    /// Mark the generated evidence as synthetic or fixture-derived
+    #[arg(long)]
+    synthetic: bool,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum NixFreeDemoAction {
     /// Validate a Nix-free demo bundle machine summary JSON file
@@ -73,59 +127,7 @@ pub(crate) enum NixFreeDemoAction {
     },
 
     /// Generate a self-contained Nix-free demo bundle from explicit evidence inputs
-    Generate {
-        /// Output directory to create or reuse if empty
-        #[arg(long)]
-        out: PathBuf,
-
-        /// Proof status, for example `success` or `blocked`
-        #[arg(long = "proof-status")]
-        proof_status: String,
-
-        /// Source-root identity recorded in the generated summary
-        #[arg(long = "source-root-identity")]
-        source_root_identity: String,
-
-        /// BLAKE3 digest of the toolchain policy
-        #[arg(long = "toolchain-policy-digest-blake3")]
-        toolchain_policy_digest_blake3: String,
-
-        /// Optional stage1 Mantle binary BLAKE3 digest
-        #[arg(long = "stage1-binary-blake3")]
-        stage1_binary_blake3: Option<String>,
-
-        /// Optional stage2 Mantle binary BLAKE3 digest
-        #[arg(long = "stage2-binary-blake3")]
-        stage2_binary_blake3: Option<String>,
-
-        /// Guard evidence as `guard:status:diagnostic`; repeat for each guard
-        #[arg(long = "guard")]
-        guards: Vec<String>,
-
-        /// Transcript file to copy into the bundle; repeat for each transcript
-        #[arg(long = "transcript")]
-        transcripts: Vec<PathBuf>,
-
-        /// Receipt digest as `name:blake3`; repeat for each receipt
-        #[arg(long = "receipt-digest")]
-        receipt_digests: Vec<String>,
-
-        /// Artifact digest as `name:blake3`; repeat for each artifact
-        #[arg(long = "artifact-digest")]
-        artifact_digests: Vec<String>,
-
-        /// Replay hint to include in the summary; repeat for each hint
-        #[arg(long = "replay-hint")]
-        replay_hints: Vec<String>,
-
-        /// Explicit non-claim text; repeat for each non-claim
-        #[arg(long = "non-claim")]
-        non_claims: Vec<String>,
-
-        /// Mark the generated evidence as synthetic or fixture-derived
-        #[arg(long)]
-        synthetic: bool,
-    },
+    Generate(Box<GenerateNixFreeDemoArgs>),
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -201,28 +203,14 @@ pub(crate) fn cmd_nix_free_demo(action: NixFreeDemoAction, json: bool) -> Result
     match action {
         NixFreeDemoAction::Validate { summary } => run_validate(&summary, json),
         NixFreeDemoAction::Readme { summary } => run_readme(&summary, json),
-        NixFreeDemoAction::Generate {
-            out,
-            proof_status,
-            source_root_identity,
-            toolchain_policy_digest_blake3,
-            stage1_binary_blake3,
-            stage2_binary_blake3,
-            guards,
-            transcripts,
-            receipt_digests,
-            artifact_digests,
-            replay_hints,
-            non_claims,
-            synthetic,
-        } => run_generate(
-            GenerateOptions {
-                out: &out,
+        NixFreeDemoAction::Generate(args) => {
+            let GenerateNixFreeDemoArgs {
+                out,
                 proof_status,
-                stage1_binary_blake3,
-                stage2_binary_blake3,
                 source_root_identity,
                 toolchain_policy_digest_blake3,
+                stage1_binary_blake3,
+                stage2_binary_blake3,
                 guards,
                 transcripts,
                 receipt_digests,
@@ -230,9 +218,26 @@ pub(crate) fn cmd_nix_free_demo(action: NixFreeDemoAction, json: bool) -> Result
                 replay_hints,
                 non_claims,
                 synthetic,
-            },
-            json,
-        ),
+            } = *args;
+            run_generate(
+                GenerateOptions {
+                    out: &out,
+                    proof_status,
+                    stage1_binary_blake3,
+                    stage2_binary_blake3,
+                    source_root_identity,
+                    toolchain_policy_digest_blake3,
+                    guards,
+                    transcripts,
+                    receipt_digests,
+                    artifact_digests,
+                    replay_hints,
+                    non_claims,
+                    synthetic,
+                },
+                json,
+            )
+        }
     }
 }
 

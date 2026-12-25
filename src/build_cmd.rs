@@ -166,7 +166,7 @@ pub fn cmd_build(
     source_admission: Option<std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
     pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
 ) -> Result<(), RunError> {
-    cmd_build_with_source_fetch_overrides(
+    cmd_build_with_source_fetch_overrides_and_fix_hashes(
         file,
         import_paths,
         output_dir,
@@ -176,6 +176,7 @@ pub fn cmd_build(
         backend,
         verbose,
         fix,
+        None,
         max_jobs,
         substituter_urls,
         signing_key_path,
@@ -197,70 +198,6 @@ pub fn cmd_build(
 
 /// Maximum number of `--fix-hashes` rewrite-and-retry passes per `mantle build`.
 pub(crate) const MAX_FIX_HASHES_RETRIES: usize = 3;
-
-// Stable CLI shell: source-fetch overrides extend the same compatibility boundary.
-#[allow(
-    clippy::too_many_arguments,
-    tigerstyle::ambiguous_params,
-    tigerstyle::too_many_parameters,
-    reason = "stable positional CLI adapter delegates immediately to the named BuildConfig boundary"
-)]
-pub fn cmd_build_with_source_fetch_overrides(
-    file: &Path,
-    import_paths: &[OsString],
-    output_dir: &Path,
-    state_dir: &Path,
-    logs_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    verbose: bool,
-    fix: bool,
-    max_jobs: u32,
-    substituter_urls: &[String],
-    signing_key_path: Option<&Path>,
-    trusted_public_keys: Option<&[nix_compat::narinfo::VerifyingKey]>,
-    trust_unsigned: bool,
-    hermeticity_mode: HermeticityMode,
-    output_mode: BuildOutputMode,
-    interchange_dir: Option<&Path>,
-    causal_trace: bool,
-    source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
-    base_state_dirs: Vec<PathBuf>,
-    root_registration: Option<crunch_store::RootRegistration>,
-    compile_driver_runtime: Option<crunch_build::compile_driver::CompileDriverRuntime>,
-    rust_wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
-    source_admission: Option<std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
-) -> Result<(), RunError> {
-    cmd_build_with_source_fetch_overrides_and_fix_hashes(
-        file,
-        import_paths,
-        output_dir,
-        state_dir,
-        logs_dir,
-        store_dir,
-        backend,
-        verbose,
-        fix,
-        None,
-        max_jobs,
-        substituter_urls,
-        signing_key_path,
-        trusted_public_keys,
-        trust_unsigned,
-        hermeticity_mode,
-        output_mode,
-        interchange_dir,
-        causal_trace,
-        source_fetch_overrides,
-        base_state_dirs,
-        root_registration,
-        compile_driver_runtime,
-        rust_wait_runtime,
-        source_admission,
-        pool_executor_factory,
-    )
-}
 
 #[allow(
     clippy::too_many_arguments,
@@ -397,9 +334,8 @@ pub(crate) fn cmd_build_with_source_fetch_overrides_and_fix_hashes(
                 );
             }
         }
-        let (result, prebuild_report) = last_result.ok_or_else(|| {
-            RunError::Internal("fix-hashes retry loop completed without a build result".to_string())
-        })?;
+        let (result, prebuild_report) = last_result
+            .ok_or_else(|| RunError::Internal("fix-hashes retry loop completed without a build result".to_string()))?;
         return report_build_result_with_substitution(
             &config,
             &result,
@@ -892,10 +828,8 @@ async fn run_pool_build_cancellable(config: &BuildConfig) -> Result<PipelineResu
     }
 }
 
-// Keep the completed pipeline inline rather than allocating on every successful test build.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum TestBuildCompletion {
-    Completed(PipelineResult),
+    Completed(Box<PipelineResult>),
     CancelledAfterTeardown,
 }
 
@@ -1010,13 +944,19 @@ async fn run_test_build_owned(config: &BuildConfig) -> Result<TestBuildCompletio
     if cancellation.is_requested() {
         return Ok(TestBuildCompletion::CancelledAfterTeardown);
     }
-    Ok(TestBuildCompletion::Completed(result))
+    Ok(TestBuildCompletion::Completed(Box::new(result)))
 }
 
 fn run_build_with_causal_trace(
     config: &BuildConfig,
-) -> Result<(PipelineResult, CausalTraceObservation, Option<crate::cache_substitution::PreBuildSubstitutionReport>), RunError>
-{
+) -> Result<
+    (
+        PipelineResult,
+        CausalTraceObservation,
+        Option<crate::cache_substitution::PreBuildSubstitutionReport>,
+    ),
+    RunError,
+> {
     let plan = crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Build)?;
     let completed = (|| {
         let rt =
@@ -1036,10 +976,8 @@ fn run_build_with_causal_trace(
         Ok((result, observation, prebuild_report))
     })();
     match completed {
-        Ok((result, observation, prebuild_report)) => {
-            crate::build_observation::pipeline(&plan, config, Ok(result))
-                .map(|result| (result, observation, prebuild_report))
-        }
+        Ok((result, observation, prebuild_report)) => crate::build_observation::pipeline(&plan, config, Ok(result))
+            .map(|result| (result, observation, prebuild_report)),
         Err(error) => {
             crate::build_observation::classify(
                 &plan,
@@ -2446,16 +2384,13 @@ mod tests {
         }];
         let mut prebuild = crate::cache_substitution::PreBuildSubstitutionReport::disabled();
         prebuild.is_substitution_enabled = true;
-        prebuild.substituted_outputs.insert(
-            out_path,
-            crunch_store::OutputSubstitutionReport {
-                mode: crunch_store::OutputSubstitutionMode::Full,
-                transferred_bytes: 128,
-                reused_bytes: 0,
-                metadata_reused: false,
-                fallback_reason: None,
-            },
-        );
+        prebuild.substituted_outputs.insert(out_path, crunch_store::OutputSubstitutionReport {
+            mode: crunch_store::OutputSubstitutionMode::Full,
+            transferred_bytes: 128,
+            reused_bytes: 0,
+            metadata_reused: false,
+            fallback_reason: None,
+        });
         apply_prebuild_substitution_reports_to_outcomes(&mut outcomes, &prebuild);
         let attached = outcomes[0].substitutions.get("out").expect("attached report");
         assert_eq!(attached.mode, crunch_store::OutputSubstitutionMode::Full);

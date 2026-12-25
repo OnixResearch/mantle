@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::no_unwrap)]
-
 //! Error types for the crunch CLI.
 //!
 //! `RunError` classifies all failures into eval, build, or internal errors.
@@ -110,26 +105,26 @@ impl RunError {
             RunError::Internal(_) | RunError::UnmetWorkerDemand { .. } => 3,
             RunError::Reported(_) => 4,
         };
-        let Some(record) = self.remediation() else {
-            let escaped = self
-                .message()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            return format!(r#"{{"error":"{}","code":{},"kind":"{}"}}"#, escaped, code, self.kind());
-        };
-        let remediation_json = render_remediation_json(&record).expect("remediation record must serialize");
-        let remediation_value: serde_json::Value =
-            serde_json::from_str(&remediation_json).expect("rendered remediation must be valid JSON");
-        let value = serde_json::json!({
-            "error": self.message(),
-            "code": code,
-            "kind": self.kind(),
-            "remediation": remediation_value,
-        });
-        serde_json::to_string(&value).expect("error envelope must serialize")
+        if let Some(record) = self.remediation()
+            && let Ok(remediation_json) = render_remediation_json(&record)
+            && let Ok(remediation_value) = serde_json::from_str::<serde_json::Value>(&remediation_json)
+            && let Ok(rendered) = serde_json::to_string(&serde_json::json!({
+                "error": self.message(),
+                "code": code,
+                "kind": self.kind(),
+                "remediation": remediation_value,
+            }))
+        {
+            return rendered;
+        }
+        let escaped = self
+            .message()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
+        format!(r#"{{"error":"{}","code":{},"kind":"{}"}}"#, escaped, code, self.kind())
     }
 
     fn remediation(&self) -> Option<RemediationRecord> {

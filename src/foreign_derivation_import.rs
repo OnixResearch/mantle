@@ -3932,15 +3932,16 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::assertions_on_constants)]
     fn graph_node_bound_matches_the_producer_tool_derivation_contract_value() {
         // The bridge's `producer` module is private; ADR 0166 records 32,768 as the contract value.
         const PRODUCER_TOOL_DERIVATIONS: usize = 32_768;
 
-        assert_eq!(MAX_GRAPH_NODES, PRODUCER_TOOL_DERIVATIONS);
-        assert_eq!(MAX_ATERM_BUNDLE_DERIVATIONS, PRODUCER_TOOL_DERIVATIONS);
-        assert!(MAX_HASH_DOMAIN_RECORDS >= PRODUCER_TOOL_DERIVATIONS);
-        assert!(MAX_GRAPH_NODES < 65_536, "graph node bound must stay below the inspection contract ceiling");
+        const _: () = {
+            assert!(MAX_GRAPH_NODES == PRODUCER_TOOL_DERIVATIONS);
+            assert!(MAX_ATERM_BUNDLE_DERIVATIONS == PRODUCER_TOOL_DERIVATIONS);
+            assert!(MAX_HASH_DOMAIN_RECORDS >= PRODUCER_TOOL_DERIVATIONS);
+            assert!(MAX_GRAPH_NODES < 65_536);
+        };
     }
 
     #[test]

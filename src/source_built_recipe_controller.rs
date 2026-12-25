@@ -123,9 +123,7 @@ pub(crate) fn append(recipe: &mut SourceRecipe, s: ControllerSpec) -> Result<Con
     let result = ControllerResult {
         checkpoint: reference("checkpoint"),
         workspace: reference("workspace"),
-        times: reference("times"),
         generated: reference("generated"),
-        status: reference("exit-status"),
     };
     recipe.steps.push(step);
     Ok(result)
@@ -232,21 +230,12 @@ pub(crate) fn instantiate(
     Ok(step)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn lower(
-    proof: &SourceBuiltFixedPointPlan,
-    stage: &str,
-    stage_inputs: &[StageAuthorityInput],
-    prior: &[&PreparedRecipe],
-    paths: &RecipePaths<'_>,
-    cache: &Path,
-    host: &str,
-    sandbox: &str,
-    source_inputs: &[ActionInput],
-    stage_outputs: &[ArtifactRef],
+    ctx: &super::LowerStageContext<'_>,
     s: &ControllerSpec,
     bindings: &mut BTreeMap<ArtifactRef, ArtifactBinding>,
 ) -> Result<ActionControllerSpec, RunError> {
+    let stage = ctx.stage_id;
     let templates = step_templates(stage, s)?;
     let mut local = MutableBindingOverlay {
         base: bindings,
@@ -254,20 +243,7 @@ pub(super) fn lower(
     };
     let mut actions = Vec::new();
     for template in &templates {
-        let lowered = lower_step(
-            proof,
-            stage,
-            stage_inputs,
-            prior,
-            paths,
-            cache,
-            host,
-            sandbox,
-            source_inputs,
-            stage_outputs,
-            &template.step,
-            &mut local,
-        )?;
+        let lowered = lower_step(ctx, &template.step, &mut local)?;
         for mut action in lowered {
             let sandbox = action.id.ends_with(".sandbox");
             if sandbox {

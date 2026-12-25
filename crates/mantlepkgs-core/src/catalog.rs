@@ -301,17 +301,17 @@ pub fn plan_catalog(
     let is_batch_complete = diagnostics.is_empty()
         && packages.iter().all(|package| matches!(package.disposition, PackageDisposition::Buildable { .. }));
     let non_claims = mantlepkgs_non_claims();
-    let plan_identity = plan_identity(
-        &normalized,
-        &manifest_digest,
+    let plan_identity = plan_identity(PlanIdentityInput {
+        manifest: &normalized,
+        manifest_digest: &manifest_digest,
         producer,
-        &packages,
-        &shared_nodes,
-        &source_requirements,
-        is_batch_complete,
-        &diagnostics,
-        &non_claims,
-    )?;
+        packages: &packages,
+        nodes: &shared_nodes,
+        sources: &source_requirements,
+        batch_complete: is_batch_complete,
+        diagnostics: &diagnostics,
+        non_claims: &non_claims,
+    })?;
     debug_assert_eq!(packages.len(), normalized.selectors.len());
     debug_assert_eq!(is_batch_complete, diagnostics.is_empty() && packages.iter().all(is_buildable));
     Ok(CatalogPlan {
@@ -965,20 +965,30 @@ fn validate_selection_receipts(plan: &CatalogPlan, selections: &[ProducerSelecti
     }
 }
 
-// Canonical preimage fields stay explicit to prevent accidental identity omissions.
-#[allow(clippy::too_many_arguments)]
-#[allow(tigerstyle::too_many_parameters)] // Canonical preimage fields map one-to-one into the local typed struct.
-fn plan_identity(
-    manifest: &MantlepkgsManifest,
-    manifest_digest: &str,
-    producer: &ProducerObservation,
-    packages: &[PlannedPackage],
-    nodes: &[MergedNodeFact],
-    sources: &[MergedSourceRequirement],
+struct PlanIdentityInput<'a> {
+    manifest: &'a MantlepkgsManifest,
+    manifest_digest: &'a str,
+    producer: &'a ProducerObservation,
+    packages: &'a [PlannedPackage],
+    nodes: &'a [MergedNodeFact],
+    sources: &'a [MergedSourceRequirement],
     batch_complete: bool,
-    diagnostics: &[Diagnostic],
-    non_claims: &[String],
-) -> Result<String, CoreFailure> {
+    diagnostics: &'a [Diagnostic],
+    non_claims: &'a [String],
+}
+
+fn plan_identity(input: PlanIdentityInput<'_>) -> Result<String, CoreFailure> {
+    let PlanIdentityInput {
+        manifest,
+        manifest_digest,
+        producer,
+        packages,
+        nodes,
+        sources,
+        batch_complete,
+        diagnostics,
+        non_claims,
+    } = input;
     #[derive(Serialize)]
     struct Preimage<'a> {
         schema: &'a str,

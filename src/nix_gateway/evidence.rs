@@ -288,17 +288,6 @@ impl<'a> GatewayEvidence<'a> {
 
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
     // I3).
-    #[allow(dead_code)]
-    pub fn attempt_identity(&self) -> &str {
-        &self.attempt_identity
-    }
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-    // I3).
-    #[allow(dead_code)]
-    pub fn request_identity(&self) -> &str {
-        &self.request_identity
-    }
-
     pub fn record_durable_facts(&mut self) -> Result<(), Error> {
         if self.gateway.reuse.is_some() {
             return Err(Error("gateway-evidence-reuse-not-execution"));
@@ -714,7 +703,7 @@ impl<'a> GatewayEvidence<'a> {
     // r[impl remote_builds.positive_oom_retry]
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
     // I3).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn record_retry(&mut self, facts: RetryFacts<'_>) -> Result<(), Error> {
         self.record_retry_inner(facts, None)
     }
@@ -810,7 +799,7 @@ impl<'a> GatewayEvidence<'a> {
     // r[impl remote_builds.authorized_result_sharing]
     // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
     // I3).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn record_reuse(&mut self, facts: ReuseFacts<'_>) -> Result<(), Error> {
         validate(facts.producer_bundle)?;
         let result = facts
@@ -940,27 +929,24 @@ impl<'a> GatewayEvidence<'a> {
                 return Err(Error("gateway-evidence-retry-chain-missing"));
             }
         }
-        let report = validate(&self.bundle)?;
+        let _report = validate(&self.bundle)?;
         let bytes = serde_json::to_vec(&self.bundle).map_err(|_| Error("gateway-evidence-encoding"))?;
         if bytes.len() > MAX_EVIDENCE_BYTES {
             return Err(Error("gateway-evidence-byte-limit"));
         }
         let digest = blake3::hash(&bytes).to_hex().to_string();
         Ok(Export {
+            #[cfg(test)]
             bundle: self.bundle,
-            report,
             bytes,
             digest_blake3: digest,
         })
     }
 }
 
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
 pub struct Export {
+    #[cfg(test)]
     pub bundle: v::BuildServiceBundle,
-    pub report: v::BuildServiceReport,
     pub bytes: Vec<u8>,
     pub digest_blake3: String,
 }
@@ -1354,9 +1340,7 @@ pub struct RetryFacts<'a> {
     pub policy: resource::EscalationPolicy,
     pub plan: &'a resource::EscalationPlan,
 }
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct ReuseFacts<'a> {
     pub producer_bundle: &'a v::BuildServiceBundle,
     pub producer_result_identity: &'a str,

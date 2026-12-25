@@ -363,9 +363,6 @@ pub(crate) enum ScriptProcessKind {
     Output,
     Status,
     AbsentSpawn,
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    AbsentOutput,
 }
 #[derive(Clone)]
 pub(crate) struct ScriptProcessBoundary {
@@ -609,22 +606,6 @@ fn prepare_overlay(stage: &str, id: &str, overlay: &mut ScriptOverlay) -> Result
     Ok(())
 }
 
-/// Preserve original library module identities and exact source transforms.
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-#[allow(dead_code)]
-pub(crate) fn library_overlays(
-    stage: &str,
-    id: &str,
-    executable: ArtifactRef,
-    sources: &[LibraryOverlaySource],
-    runtime_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
-) -> Result<ScriptOverlay, RunError> {
-    let mut overlay = unprepared_library_overlays(stage, id, executable, sources, runtime_inputs, runtime_mounts)?;
-    prepare_overlay(stage, id, &mut overlay)?;
-    Ok(overlay)
-}
-
 /// Compose source-exact module repairs and the original script entry hook in a
 /// single compiler frame. Every module is still read from admitted original
 /// source by the produced helper; no preparation-time transformed source wins.
@@ -658,7 +639,6 @@ pub(crate) fn script_and_library_overlays(
                     ScriptProcessKind::Output => "--output",
                     ScriptProcessKind::Status => "--status",
                     ScriptProcessKind::AbsentSpawn => "--absent-spawn",
-                    ScriptProcessKind::AbsentOutput => "--absent-output",
                 }));
                 combined.push(literal(&boundary.receiver));
             }

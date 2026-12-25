@@ -16,10 +16,6 @@ use crate::source_built_recipe::SourceRecipe;
 use crate::source_built_recipe::WordPart;
 
 const STAGE: &str = "full-source-rust-provider";
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
-pub(crate) const RUNTIME_PATH: &str = "/mantle-rust-runtime";
 const LFS_SOURCE: &str = "cairn/rust/musl-lfs-compat.c";
 const ATOMIC_SOURCE: &str = "cairn/rust/mantle-libatomic-shim.c";
 const GCC_LIB: &str = "lib/gcc/x86_64-unknown-linux-musl/10.5.0";

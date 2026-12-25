@@ -871,8 +871,16 @@ fn compile_source_closure(
                 Error::Materialization(format!("creating native musl object parent {}: {error}", parent.display()))
             })?;
         }
-        let object_rewrite_count =
-            compile_one(request, root, relative, &object, route, &selfhost, &predecessor, index)?;
+        let object_rewrite_count = compile_one(MuslCompileRequest {
+            request,
+            root,
+            relative,
+            object: &object,
+            route,
+            selfhost: &selfhost,
+            predecessor: &predecessor,
+            index,
+        })?;
         canonical_rewrite_count = canonical_rewrite_count
             .checked_add(object_rewrite_count)
             .ok_or_else(|| Error::Materialization("native musl canonical rewrite count overflow".to_string()))?;
@@ -932,17 +940,28 @@ fn compiler_route(relative: &str) -> CompilerRoute {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_one(
-    request: &InventoryRequest<'_>,
-    root: &Path,
-    relative: &str,
-    object: &Path,
+struct MuslCompileRequest<'a> {
+    request: &'a InventoryRequest<'a>,
+    root: &'a Path,
+    relative: &'a str,
+    object: &'a Path,
     route: CompilerRoute,
-    selfhost: &Path,
-    predecessor: &Path,
+    selfhost: &'a Path,
+    predecessor: &'a Path,
     index: usize,
-) -> Result<u32, Error> {
+}
+
+fn compile_one(params: MuslCompileRequest<'_>) -> Result<u32, Error> {
+    let MuslCompileRequest {
+        request,
+        root,
+        relative,
+        object,
+        route,
+        selfhost,
+        predecessor,
+        index,
+    } = params;
     let (compiler, source_argument) = match route {
         CompilerRoute::SelfHosted => (selfhost, relative.to_string()),
         CompilerRoute::Predecessor if relative.ends_with(".s") => {

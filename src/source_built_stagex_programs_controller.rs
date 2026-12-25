@@ -73,13 +73,7 @@ pub(crate) struct ControllerSpec {
 pub(crate) struct ControllerResult {
     pub checkpoint: ArtifactRef,
     pub workspace: ArtifactRef,
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub times: ArtifactRef,
     pub generated: ArtifactRef,
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub status: ArtifactRef,
 }
 fn spec(kind: ArtifactKind, bytes_max: u64) -> RecipeOutput {
     RecipeOutput { kind, bytes_max }
@@ -622,9 +616,7 @@ fn build_templates(recipe: &mut SourceRecipe, specification: ControllerSpec) -> 
     Ok(ControllerResult {
         checkpoint: done["checkpoint"].clone(),
         workspace: done["workspace"].clone(),
-        times: done["times"].clone(),
         generated: done["generated"].clone(),
-        status: done["exit-status"].clone(),
     })
 }
 

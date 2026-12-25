@@ -623,10 +623,6 @@ impl GatewayHost {
         self.reconcile(&record).map(|_| ())
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Exact current fence, verified usage and existing runner context"
-    )]
     fn retry_after_oom(
         &self,
         state: &mut remote_build::RemoteCoordinatorState,

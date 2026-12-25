@@ -34,18 +34,6 @@ pub(crate) fn perl_controller_source() -> String {
     )
     .into()
 }
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
-pub(crate) fn perl_controller_hooks(source: &str) -> crate::source_built_native_programs::host::ControllerHooks<'_> {
-    crate::source_built_native_programs::host::ControllerHooks {
-        source,
-        external: "mantle_perl_controller_external",
-        prepare: "mantle_perl_controller_prepare",
-        environment: "mantle_perl_controller_environment",
-    }
-}
-
 fn error(message: impl Into<String>) -> RunError {
     RunError::Build(format!("original native GNU source expansion: {}", message.into()))
 }

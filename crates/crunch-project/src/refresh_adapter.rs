@@ -385,10 +385,10 @@ fn resolve_manifest_input(
     freshness_observation: Option<&FreshnessObservation>,
 ) -> ResolvedInputState {
     match resolve_input(input, resolver, freshness_observation) {
-        Ok(entry) => ResolvedInputState::Resolved(ResolvedInput {
+        Ok(entry) => ResolvedInputState::Resolved(Box::new(ResolvedInput {
             name: input.name.clone(),
             entry,
-        }),
+        })),
         Err(err) => ResolvedInputState::Failed(RefreshFailure {
             name: input.name.clone(),
             reason: err.to_string(),
@@ -880,7 +880,7 @@ fn resolve_patch_def(def: &PatchDef, resolver: &dyn RefreshResolver) -> PatchRes
     match resolve_patch(def, resolver) {
         Ok(patch) => PatchResolution::Resolved {
             name: def.name.clone(),
-            patch,
+            patch: Box::new(patch),
         },
         Err(err) => PatchResolution::Failed {
             name: def.name.clone(),

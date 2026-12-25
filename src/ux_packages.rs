@@ -1685,18 +1685,23 @@ fn build_tree_lines(
         return lines;
     }
 
+    let tree_ctx = TreeRenderContext {
+        nodes_by_path,
+        total_closure_bytes,
+        max_depth,
+        color,
+    };
     let children = sorted_children(&root_node.direct_refs, nodes_by_path);
     for (idx, child) in children.iter().enumerate() {
         let is_last = idx + 1 == children.len();
         render_tree_branch(
             child,
-            nodes_by_path,
-            total_closure_bytes,
-            "",
-            is_last,
-            1,
-            max_depth,
-            color,
+            &tree_ctx,
+            TreeBranchPosition {
+                prefix: "",
+                is_last,
+                depth: 1,
+            },
             &mut expanded,
             &mut lines,
         );
@@ -1704,19 +1709,33 @@ fn build_tree_lines(
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_tree_branch(
-    path: &Path,
-    nodes_by_path: &HashMap<PathBuf, ClosureNode>,
+struct TreeRenderContext<'a> {
+    nodes_by_path: &'a HashMap<PathBuf, ClosureNode>,
     total_closure_bytes: u64,
-    prefix: &str,
-    is_last: bool,
-    depth: usize,
     max_depth: usize,
     color: bool,
+}
+
+struct TreeBranchPosition<'a> {
+    prefix: &'a str,
+    is_last: bool,
+    depth: usize,
+}
+
+fn render_tree_branch(
+    path: &Path,
+    ctx: &TreeRenderContext<'_>,
+    pos: TreeBranchPosition<'_>,
     expanded: &mut HashSet<PathBuf>,
     lines: &mut Vec<String>,
 ) {
+    let TreeRenderContext {
+        nodes_by_path,
+        total_closure_bytes,
+        max_depth,
+        color,
+    } = *ctx;
+    let TreeBranchPosition { prefix, is_last, depth } = pos;
     let Some(node) = nodes_by_path.get(path) else {
         return;
     };
@@ -1751,13 +1770,12 @@ fn render_tree_branch(
         let child_is_last = idx + 1 == children.len();
         render_tree_branch(
             child,
-            nodes_by_path,
-            total_closure_bytes,
-            &child_prefix,
-            child_is_last,
-            depth + 1,
-            max_depth,
-            color,
+            ctx,
+            TreeBranchPosition {
+                prefix: &child_prefix,
+                is_last: child_is_last,
+                depth: depth + 1,
+            },
             expanded,
             lines,
         );

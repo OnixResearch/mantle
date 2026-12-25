@@ -21,33 +21,14 @@ use crate::source_built_recipe::RecipeOperation;
 use crate::source_built_recipe::RecipeStep;
 use crate::source_built_recipe::RecipeWord;
 
-// Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
-// I3).
-#[allow(dead_code)]
 pub(crate) enum Gcc4LinkSeam {
-    /// gcc-4.0-native: indexed libc, dropped CRT/libgcc artifacts, real TCC
-    /// runtime supplement and the original compiled compatibility object.
-    Native,
-    /// gcc-4.0-musl-pass3's seed compiler, before its own libgcc exists.
-    SeedPass3,
-    /// Installed pass3/pass5/pass6/C++ and the pass4/5/6/C++ build compiler.
-    Standard,
-    /// Installed pass4 resolves other -l arguments against earlier -L options.
-    InstalledPass4,
     /// Generator bundle additionally rebases absolute libgcc and CRT paths.
     GeneratorBase,
-    /// The initial GCC4 assembler wrapper drops exactly the original -Qy.
-    NativeAssembler,
 }
 impl Gcc4LinkSeam {
     fn mode(&self) -> &'static str {
         match self {
-            Self::Native => "native",
-            Self::SeedPass3 => "seed-pass3",
-            Self::Standard => "standard",
-            Self::InstalledPass4 => "installed-pass4",
             Self::GeneratorBase => "generator-base",
-            Self::NativeAssembler => "native-as",
         }
     }
 }
@@ -83,9 +64,6 @@ pub(crate) struct Gcc4LinkSeamExpansion {
     /// Guarded: consumers must retain the invocation guard, then require the
     /// actual adaptation status zero before reading this query or invoking ld.
     pub query: ArtifactRef,
-    // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
-    #[allow(dead_code)]
-    pub status: ArtifactRef,
     /// Always available, including when the preceding compiler probe skipped.
     pub outcome: ArtifactRef,
 }
@@ -183,7 +161,6 @@ pub(crate) fn append_gcc4_link_seam(
     };
     Ok(Gcc4LinkSeamExpansion {
         query: produced(&id, "result"),
-        status: produced(&id, "exit-status"),
         outcome,
     })
 }
