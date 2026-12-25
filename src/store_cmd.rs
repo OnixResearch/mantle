@@ -74,6 +74,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
         | Action::AddPath { .. }
         | Action::Adopt { .. }
         | Action::Relocate { .. }
+        | Action::GraduateClosure { .. }
         | Action::VerifyTcb { .. }
         | Action::VerifyGuestImage { .. }
         | Action::PublishUserStore { .. } => StoreLeaf::List,
@@ -645,6 +646,38 @@ async fn cmd_store_mutation_or_transfer(
                 hw_digest: hw_digest.as_deref(),
                 signing_key_file: signing_key_file.as_deref(),
                 preserve_basename,
+                adopt_state_dir: adopt.then_some(context.state_dir),
+                backend: context.backend,
+                base_state_dirs: context.base_state_dirs,
+                source_admission: context.source_admission,
+                is_json_output: context.is_json_output,
+            })
+            .await
+        }
+        crate::StoreAction::GraduateClosure {
+            root_paths,
+            dest_store,
+            source_stores,
+            stamp_hw_kind,
+            hw_digest,
+            signing_key_file,
+            allowlist_out,
+            jobs,
+            max_entries,
+            max_allowlist_digests,
+            adopt,
+        } => {
+            cmd_store_graduate_closure_async(StoreGraduateClosureCliRequest {
+                root_paths: &root_paths,
+                dest_store: &dest_store,
+                source_stores: &source_stores,
+                stamp_hw_kind: stamp_hw_kind.as_deref(),
+                hw_digest: hw_digest.as_deref(),
+                signing_key_file: signing_key_file.as_deref(),
+                allowlist_out: allowlist_out.as_deref(),
+                max_jobs: jobs.unwrap_or_else(crate::closure_graduate::default_worker_jobs),
+                max_entries,
+                max_allowlist_digests,
                 adopt_state_dir: adopt.then_some(context.state_dir),
                 backend: context.backend,
                 base_state_dirs: context.base_state_dirs,
@@ -5505,6 +5538,139 @@ async fn cmd_store_relocate_async(request: StoreRelocateCliRequest<'_>) -> Resul
         println!("{json}");
     } else {
         println!("{}", receipt.dest_path.display());
+    }
+    Ok(())
+}
+
+pub(crate) struct StoreGraduateClosureCliRequest<'a> {
+    pub(crate) root_paths: &'a [PathBuf],
+    pub(crate) dest_store: &'a Path,
+    pub(crate) source_stores: &'a [PathBuf],
+    pub(crate) stamp_hw_kind: Option<&'a str>,
+    pub(crate) hw_digest: Option<&'a str>,
+    pub(crate) signing_key_file: Option<&'a Path>,
+    pub(crate) allowlist_out: Option<&'a Path>,
+    pub(crate) max_jobs: usize,
+    pub(crate) max_entries: usize,
+    pub(crate) max_allowlist_digests: usize,
+    pub(crate) adopt_state_dir: Option<&'a Path>,
+    pub(crate) backend: crunch_store::StoreBackend,
+    pub(crate) base_state_dirs: &'a [PathBuf],
+    pub(crate) source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    pub(crate) is_json_output: bool,
+}
+
+#[derive(Serialize)]
+struct GraduateClosureCliJsonReceipt<'a> {
+    #[serde(flatten)]
+    witness: &'a crate::closure_graduate::VerifiedClosureGraduation,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    adopted: Vec<crunch_store::AdoptPathEntry>,
+}
+
+pub(crate) fn cmd_store_graduate_closure(request: StoreGraduateClosureCliRequest<'_>) -> Result<(), RunError> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
+    rt.block_on(cmd_store_graduate_closure_async(request))
+}
+
+async fn cmd_store_graduate_closure_async(request: StoreGraduateClosureCliRequest<'_>) -> Result<(), RunError> {
+    let signing_key = if request.stamp_hw_kind.is_some() {
+        let mut hints: Vec<String> = request
+            .root_paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .collect();
+        hints.sort();
+        hints.dedup();
+        let hint = hints.join(",");
+        Some(crate::store_relocate::load_or_derive_signing_key(request.signing_key_file, &hint)?)
+    } else {
+        None
+    };
+
+    let provenance = match (request.stamp_hw_kind, signing_key.as_ref()) {
+        (Some(raw_kind), Some(key)) => Some(crate::store_relocate::RelocateProvenanceOptions {
+            hw_attestation_kind: crate::store_relocate::parse_hw_attestation_kind(raw_kind)?,
+            hw_attestation_digest: request.hw_digest,
+            signing_key: key,
+        }),
+        _ => None,
+    };
+
+    let witness = crate::closure_graduate::graduate_closure(&crate::closure_graduate::GraduateClosureRequest {
+        root_paths: request.root_paths,
+        dest_store: request.dest_store,
+        extra_source_stores: request.source_stores,
+        provenance,
+        allowlist_out: request.allowlist_out,
+        max_entries: request.max_entries,
+        max_jobs: request.max_jobs,
+        max_allowlist_digests: request.max_allowlist_digests,
+    })?;
+
+    let mut adopted: Vec<crunch_store::AdoptPathEntry> = Vec::new();
+    if let Some(adopt_state_dir) = request.adopt_state_dir {
+        let adopt_paths: Vec<String> = witness
+            .graduated_entries()
+            .iter()
+            .map(|rec| {
+                rec.receipt
+                    .dest_path
+                    .to_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| RunError::Internal("graduated dest_path is not valid UTF-8".to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !adopt_paths.is_empty() {
+            let dest_store_str = witness
+                .dest_store()
+                .to_str()
+                .ok_or_else(|| RunError::Internal("graduated dest_store is not valid UTF-8".to_string()))?;
+            let adopt_ctx = StoreCommandContext {
+                output_dir: witness.dest_store(),
+                state_dir: adopt_state_dir,
+                backend: request.backend,
+                store_dir: dest_store_str,
+                base_state_dirs: request.base_state_dirs,
+                source_admission: request.source_admission,
+                view: None,
+                is_json_output: request.is_json_output,
+                plan: StoreCommandPlan {
+                    operation: StorePlan::new(StoreLeaf::List),
+                    selection: None,
+                },
+            };
+            let guard = store_mutation_guard(adopt_ctx, "store-graduate-closure-adopt")?;
+            let store = open_store_under_guard(adopt_ctx, &guard).await?;
+            let report = crunch_store::adopt_store_paths(&store, &adopt_paths, None)
+                .await
+                .map_err(|error| RunError::Build(format!("store graduate-closure auto-adopt failed: {error}")))?;
+            adopted = report.paths;
+        }
+    }
+
+    if request.is_json_output {
+        let output = GraduateClosureCliJsonReceipt {
+            witness: &witness,
+            adopted,
+        };
+        let json = serde_json::to_string_pretty(&output)
+            .map_err(|error| RunError::Internal(format!("serializing store graduate-closure JSON: {error}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "graduated {} entries (skipped {} existing, {} total, {} ELF64 verified, {} stamped digests) into {}",
+            witness.graduated_count(),
+            witness.skipped_existing_count(),
+            witness.total_entries(),
+            witness.elf_files_verified(),
+            witness.stamped_elf_digests().len(),
+            witness.dest_store().display(),
+        );
     }
     Ok(())
 }

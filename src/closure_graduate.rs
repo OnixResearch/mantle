@@ -1,0 +1,2364 @@
+//! Pure-Rust parallel recursive transitive closure graduation engine
+//! (`mantle store graduate-closure`) and sealed linear
+//! [`VerifiedClosureGraduation`] witness.
+//!
+//! Turns one or more `/nix/store/<32>-<name>` (or `/mantle/store/<32>-<name>`)
+//! root store paths into a complete, immutable, prefix-relocated, optionally
+//! TPM2/Ed25519 provenance-stamped and BPF-LSM-allowlisted `--dest-store`
+//! (default `/mantle/store`) closure in a single deterministic pure-Rust pass
+//! without invoking `patchelf`, `readelf`, `ldd`, `nix`, or any subprocess:
+//!
+//! 1. **Bounded deterministic transitive closure discovery:** walks symlinks, ELF64 `PT_INTERP` /
+//!    `DT_RUNPATH` / `DT_RPATH` / `DT_NEEDED`, UTF-8 `#!` scripts, and
+//!    `lib/systemd/**/*.{service,socket,timer,target,path}` unit files across all reachable store
+//!    entries, rejecting any `..` symlink escape fail-closed and producing a cycle-safe topological
+//!    ordering.
+//! 2. **Parallel immutable relocation:** relocates every entry missing from `--dest-store` across a
+//!    bounded [`std::thread::scope`] worker pool using
+//!    [`crate::store_relocate::relocate_store_entry_immutable`], skipping entries already present
+//!    in `--dest-store` without ever mutating them in place.
+//! 3. **Post-relocation RUNPATH completeness verification:** re-verifies every ELF64 binary across
+//!    the entire graduated closure via [`crate::elf_relocate::verify_relocatable_elf64_file`] (zero
+//!    `/nix/store/` references remain) and asserts that every relocated `PT_INTERP` file,
+//!    `DT_RUNPATH` / `DT_RPATH` directory, and absolute `DT_NEEDED` file exists inside
+//!    `--dest-store`.
+//! 4. **TPM2/Ed25519 `MANTLEPROV01` digest verification & atomic BPF-LSM allowlist emission:**
+//!    cryptographically verifies every `MANTLEPROV01` trailer across newly graduated and existing
+//!    ELFs via [`crate::elf_provenance::verify_elf_provenance`], enforces the hard `16,384` BPF map
+//!    entry ceiling ([`MAX_BPF_LSM_ALLOWLIST_DIGESTS`]), and atomically writes sorted unique
+//!    lowercase 64-hex digests (`0644`).
+//! 5. **Linear witness sealing:** mints [`VerifiedClosureGraduation`] only after every invariant
+//!    holds.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::io::Write;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use crunch_store::validate_nix_store_name;
+use data_encoding::HEXLOWER;
+use ed25519_dalek::VerifyingKey;
+use serde::Serialize;
+
+use crate::elf_provenance::ELF64_HEADER_SIZE_BYTES;
+pub use crate::elf_provenance::HwAttestationKind;
+use crate::elf_provenance::TRAILER_MAGIC;
+use crate::elf_provenance::TRAILER_SIZE_BYTES;
+use crate::elf_provenance::decode_elf_note_section;
+use crate::elf_provenance::verify_elf_provenance;
+use crate::elf_relocate::RelocateMode;
+use crate::elf_relocate::relocate_elf64_bytes;
+use crate::elf_relocate::verify_relocatable_elf64_file;
+use crate::errors::RunError;
+pub use crate::store_relocate::DEFAULT_DEST_STORE;
+pub use crate::store_relocate::RelocateProvenanceOptions;
+pub use crate::store_relocate::RelocateStoreEntryReceipt;
+use crate::store_relocate::RelocateStoreEntryRequest;
+pub use crate::store_relocate::SigningKey;
+pub use crate::store_relocate::StoreRelocateError;
+use crate::store_relocate::relocate_store_entry_immutable;
+
+/// Canonical JSON receipt schema for `mantle store graduate-closure --json`.
+pub const CLOSURE_GRADUATE_RECEIPT_SCHEMA_V1: &str = "mantle.store-graduate-closure-receipt.v1";
+
+/// Hard BPF-LSM map ceiling for unique `MANTLEPROV01` ELF code BLAKE3 digests.
+pub const MAX_BPF_LSM_ALLOWLIST_DIGESTS: usize = 16_384;
+
+/// Default maximum number of store entries permitted in a single closure graduation.
+pub const DEFAULT_MAX_CLOSURE_ENTRIES: usize = 16_384;
+
+/// Hard upper bound on closure entries allowed by `--max-entries`.
+pub const MAX_CLOSURE_ENTRIES_HARD: usize = 65_536;
+
+/// Hard upper bound on parallel relocation worker threads.
+pub const MAX_WORKER_THREADS: usize = 64;
+
+const NIX_STORE_PREFIX: &str = "/nix/store";
+const NIX_STORE_SLASH: &str = "/nix/store/";
+const MANTLE_STORE_PREFIX: &str = "/mantle/store";
+const MANTLE_STORE_SLASH: &str = "/mantle/store/";
+const PROBE_DEST_STORE: &str = "/__mantle_closure_graduate_probe__";
+const PROBE_DEST_SLASH: &str = "/__mantle_closure_graduate_probe__/";
+const CLOSURE_DIGEST_DOMAIN_V1: &[u8] = b"mantle.closure-graduation.v1\0";
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELF64_PHDR_BYTES: usize = 56;
+const ET_EXEC: u16 = 2;
+const PT_INTERP: u32 = 3;
+const STORE_HASH_CHARS: usize = 32;
+const MAX_STORE_PREFIX_BYTES: usize = 512;
+const MAX_WALK_DEPTH: usize = 64;
+const MAX_ENTRY_NODES: usize = 100_000;
+const MAX_TEXT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const ALLOWLIST_FILE_MODE: u32 = 0o644;
+
+static ALLOWLIST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a bounded default concurrency level for parallel closure relocation.
+pub fn default_worker_jobs() -> usize {
+    std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(1, 32)
+}
+
+/// Request parameters for [`graduate_closure`].
+pub struct GraduateClosureRequest<'a> {
+    /// One or more concrete root store paths (e.g. `/nix/store/<32>-<name>` or
+    /// `/mantle/store/<32>-<name>`).
+    pub root_paths: &'a [PathBuf],
+    /// Destination store prefix (default `/mantle/store`; never `/nix/store`).
+    pub dest_store: &'a Path,
+    /// Optional additional source store directories searched when resolving
+    /// transitive references (parent directories of `root_paths` are always
+    /// searched automatically).
+    pub extra_source_stores: &'a [PathBuf],
+    /// Optional TPM2 / Apple m1n1 / software-ephemeral provenance stamping
+    /// options passed to [`relocate_store_entry_immutable`].
+    pub provenance: Option<RelocateProvenanceOptions<'a>>,
+    /// Optional output file for sorted unique 64-hex `MANTLEPROV01` digests
+    /// written atomically (`0644`).
+    pub allowlist_out: Option<&'a Path>,
+    /// Maximum number of transitive store entries permitted (`1..=MAX_CLOSURE_ENTRIES_HARD`).
+    pub max_entries: usize,
+    /// Maximum number of worker threads in the bounded `std::thread::scope` pool
+    /// (`1..=MAX_WORKER_THREADS`).
+    pub max_jobs: usize,
+    /// Maximum unique `MANTLEPROV01` digests permitted in the BPF-LSM allowlist
+    /// (`1..=MAX_BPF_LSM_ALLOWLIST_DIGESTS`).
+    pub max_allowlist_digests: usize,
+}
+
+/// One discovered store entry in [`DiscoveredClosureGraph`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ClosureGraphNode {
+    /// Store entry basename (`<32-char-hash>-<name>`).
+    pub entry_name: String,
+    /// Concrete path inspected during discovery (in `dest_store` if already
+    /// present, otherwise in its resolved source store).
+    pub source_path: PathBuf,
+    /// Whether `<dest_store>/<entry_name>` already existed before graduation.
+    pub already_in_dest: bool,
+    /// Direct in-closure dependency entry basenames (sorted, deduplicated).
+    pub dependencies: Vec<String>,
+}
+
+/// Deterministic cycle-safe transitive closure graph produced by
+/// [`discover_transitive_closure`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DiscoveredClosureGraph {
+    /// Root store entry basenames (sorted, deduplicated).
+    pub root_entries: Vec<String>,
+    /// All discovered entry basenames in deterministic dependency-first
+    /// topological order.
+    pub topological_entries: Vec<String>,
+    /// Number of cycle edges deterministically broken while computing
+    /// `topological_entries`.
+    pub cycles_broken: usize,
+    /// Map of every discovered store entry basename to its graph metadata.
+    pub nodes: BTreeMap<String, ClosureGraphNode>,
+    /// Any store entry basenames referenced by closure files that were not
+    /// present on disk in any configured store directory.
+    pub unresolved_references: BTreeMap<String, Vec<String>>,
+}
+
+/// Deterministic record for one newly graduated store entry inside
+/// [`VerifiedClosureGraduation`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct GraduatedEntryRecord {
+    /// Store entry basename (`<32-char-hash>-<name>`).
+    pub entry_name: String,
+    /// Immutable relocation receipt returned by [`relocate_store_entry_immutable`].
+    pub receipt: RelocateStoreEntryReceipt,
+}
+
+/// Fail-closed error returned by [`discover_transitive_closure`],
+/// [`graduate_closure`], and [`write_bpf_lsm_allowlist_atomic`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClosureGraduateError {
+    /// Caller supplied zero root store paths.
+    EmptyRootPaths,
+    /// Destination store prefix is invalid or targets `/nix/store`.
+    InvalidDestStore(String),
+    /// A root store path is missing, contains `..`, or is a symlink/special file.
+    InvalidRootPath(String),
+    /// A store entry basename does not match `<32-char-hash>-<name>`.
+    InvalidStoreEntryName(String),
+    /// A configured bound (`max_entries`, `max_jobs`, or `max_allowlist_digests`)
+    /// is zero or exceeds its hard ceiling.
+    InvalidLimit(String),
+    /// Symlink escapes its store entry root via `..` or contains unsafe bytes.
+    UnsafeSymlink { path: String, target: String },
+    /// Directory walk depth, node count, or file type violated safety bounds.
+    InvalidTreeStructure(String),
+    /// Transitive closure size exceeded the configured `max_entries` bound.
+    MaxEntriesExceeded { limit: usize },
+    /// Pure-Rust ELF64 inspection or post-relocation verification failed.
+    ElfInspectionFailed { path: String, detail: String },
+    /// Immutable relocation of a closure entry failed.
+    RelocationFailed {
+        entry_name: String,
+        source: StoreRelocateError,
+    },
+    /// A relocated ELF binary's `PT_INTERP` path does not exist inside `dest_store`.
+    MissingInterpDependency { elf_path: PathBuf, interp: String },
+    /// A relocated ELF binary's `DT_RUNPATH`/`DT_RPATH` directory does not exist inside
+    /// `dest_store`.
+    MissingRunpathDependency { elf_path: PathBuf, runpath_dir: String },
+    /// A relocated ELF binary's absolute `DT_NEEDED` file does not exist inside `dest_store`.
+    MissingNeededDependency { elf_path: PathBuf, needed: String },
+    /// Cryptographic `MANTLEPROV01` provenance verification failed on an ELF in the closure.
+    ProvenanceVerificationFailed { path: PathBuf, detail: String },
+    /// Unique `MANTLEPROV01` digest count exceeded the BPF-LSM map ceiling.
+    AllowlistLimitExceeded { count: usize, limit: usize },
+    /// A digest submitted for BPF-LSM allowlist output was not 64 lowercase hex chars.
+    InvalidAllowlistDigest(String),
+    /// Filesystem I/O failure.
+    Io { path: String, detail: String },
+}
+
+impl fmt::Display for ClosureGraduateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyRootPaths => write!(f, "graduate-closure requires at least one root store path"),
+            Self::InvalidDestStore(msg) => write!(f, "invalid dest_store: {msg}"),
+            Self::InvalidRootPath(msg) => write!(f, "invalid root store path: {msg}"),
+            Self::InvalidStoreEntryName(msg) => write!(f, "invalid store entry basename: {msg}"),
+            Self::InvalidLimit(msg) => write!(f, "invalid closure graduation bound: {msg}"),
+            Self::UnsafeSymlink { path, target } => {
+                write!(f, "unsafe symlink rejected at {path} -> {target}")
+            }
+            Self::InvalidTreeStructure(msg) => write!(f, "invalid store entry tree: {msg}"),
+            Self::MaxEntriesExceeded { limit } => {
+                write!(f, "transitive closure exceeded maximum entries bound ({limit})")
+            }
+            Self::ElfInspectionFailed { path, detail } => {
+                write!(f, "ELF64 inspection/verification failed for {path}: {detail}")
+            }
+            Self::RelocationFailed { entry_name, source } => {
+                write!(f, "immutable relocation failed for closure entry '{entry_name}': {source}")
+            }
+            Self::MissingInterpDependency { elf_path, interp } => write!(
+                f,
+                "RUNPATH completeness failed: ELF '{}' references missing PT_INTERP '{}'",
+                elf_path.display(),
+                interp
+            ),
+            Self::MissingRunpathDependency { elf_path, runpath_dir } => write!(
+                f,
+                "RUNPATH completeness failed: ELF '{}' references missing RUNPATH/RPATH directory '{}'",
+                elf_path.display(),
+                runpath_dir
+            ),
+            Self::MissingNeededDependency { elf_path, needed } => write!(
+                f,
+                "RUNPATH completeness failed: ELF '{}' references missing absolute DT_NEEDED '{}'",
+                elf_path.display(),
+                needed
+            ),
+            Self::ProvenanceVerificationFailed { path, detail } => {
+                write!(f, "MANTLEPROV01 provenance verification failed for '{}': {detail}", path.display())
+            }
+            Self::AllowlistLimitExceeded { count, limit } => {
+                write!(f, "BPF-LSM allowlist digest count ({count}) exceeds hard map ceiling ({limit})")
+            }
+            Self::InvalidAllowlistDigest(digest) => {
+                write!(f, "invalid BPF-LSM allowlist digest '{digest}': expected 64 lowercase hexadecimal chars")
+            }
+            Self::Io { path, detail } => write!(f, "filesystem error at {path}: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ClosureGraduateError {}
+
+impl From<ClosureGraduateError> for RunError {
+    fn from(err: ClosureGraduateError) -> Self {
+        Self::Build(err.to_string())
+    }
+}
+
+/// Non-forgeable linear witness proving an entire transitive store closure has
+/// been discovered within bounds, immutably graduated into `--dest-store`
+/// without mutating existing entries, verified free of `/nix/store/` ELF
+/// references with complete `PT_INTERP` / `DT_RUNPATH` / `DT_RPATH` resolution,
+/// and (when configured) stamped and emitted to an atomic BPF-LSM allowlist
+/// within the `16,384`-digest map ceiling.
+///
+/// External callers cannot struct-construct, clone, copy, default-construct,
+/// or deserialize this witness; it is constructible exclusively inside
+/// `src/closure_graduate.rs` by [`graduate_closure`].
+///
+/// ```compile_fail
+/// use std::path::PathBuf;
+/// use mantle::closure_graduate::VerifiedClosureGraduation;
+///
+/// let _forged = VerifiedClosureGraduation {
+///     schema: String::from("mantle.store-graduate-closure-receipt.v1"),
+///     root_paths: vec![PathBuf::from("/nix/store/0000000000000000000000000000000a-forged")],
+///     dest_store: PathBuf::from("/mantle/store"),
+///     topological_entries: Vec::new(),
+///     graduated_entries: Vec::new(),
+///     skipped_existing_entries: Vec::new(),
+///     total_entries: 0,
+///     graduated_count: 0,
+///     skipped_existing_count: 0,
+///     cycles_broken: 0,
+///     elf_files_verified: 0,
+///     runpath_dirs_verified: 0,
+///     interp_paths_verified: 0,
+///     stamped_elf_digests: Vec::new(),
+///     allowlist_out: None,
+///     hw_attestation_kind: None,
+///     signer_pubkey_hex: None,
+///     closure_blake3_hex: String::new(),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use mantle::closure_graduate::VerifiedClosureGraduation;
+///
+/// fn duplicate_witness(w: &VerifiedClosureGraduation) -> VerifiedClosureGraduation {
+///     w.clone()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use mantle::closure_graduate::VerifiedClosureGraduation;
+///
+/// fn assert_default<T: Default>() {}
+/// assert_default::<VerifiedClosureGraduation>();
+/// ```
+///
+/// ```compile_fail
+/// use mantle::closure_graduate::VerifiedClosureGraduation;
+///
+/// let _forged: VerifiedClosureGraduation = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct VerifiedClosureGraduation {
+    schema: String,
+    root_paths: Vec<PathBuf>,
+    dest_store: PathBuf,
+    topological_entries: Vec<String>,
+    graduated_entries: Vec<GraduatedEntryRecord>,
+    skipped_existing_entries: Vec<String>,
+    total_entries: usize,
+    graduated_count: usize,
+    skipped_existing_count: usize,
+    cycles_broken: usize,
+    elf_files_verified: usize,
+    runpath_dirs_verified: usize,
+    interp_paths_verified: usize,
+    stamped_elf_digests: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowlist_out: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hw_attestation_kind: Option<HwAttestationKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer_pubkey_hex: Option<String>,
+    closure_blake3_hex: String,
+    #[serde(skip)]
+    _sealed: (),
+}
+
+impl VerifiedClosureGraduation {
+    /// Canonical JSON receipt schema version (`mantle.store-graduate-closure-receipt.v1`).
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Normalized root store paths submitted to [`graduate_closure`].
+    pub fn root_paths(&self) -> &[PathBuf] {
+        &self.root_paths
+    }
+
+    /// Verified destination store root (never `/nix/store`).
+    pub fn dest_store(&self) -> &Path {
+        &self.dest_store
+    }
+
+    /// All closure store entry basenames in deterministic dependency-first
+    /// topological order.
+    pub fn topological_entries(&self) -> &[String] {
+        &self.topological_entries
+    }
+
+    /// Newly graduated store entries (sorted deterministically by entry name).
+    pub fn graduated_entries(&self) -> &[GraduatedEntryRecord] {
+        &self.graduated_entries
+    }
+
+    /// Store entry basenames that already existed in `dest_store` and were
+    /// skipped without in-place mutation (sorted deterministically).
+    pub fn skipped_existing_entries(&self) -> &[String] {
+        &self.skipped_existing_entries
+    }
+
+    /// Total number of store entries in the graduated closure.
+    pub const fn total_entries(&self) -> usize {
+        self.total_entries
+    }
+
+    /// Count of entries newly relocated into `dest_store`.
+    pub const fn graduated_count(&self) -> usize {
+        self.graduated_count
+    }
+
+    /// Count of entries skipped because they already existed in `dest_store`.
+    pub const fn skipped_existing_count(&self) -> usize {
+        self.skipped_existing_count
+    }
+
+    /// Count of cycle edges deterministically broken during topological sorting.
+    pub const fn cycles_broken(&self) -> usize {
+        self.cycles_broken
+    }
+
+    /// Count of ELF64 binaries verified free of `/nix/store/` references across the closure.
+    pub const fn elf_files_verified(&self) -> usize {
+        self.elf_files_verified
+    }
+
+    /// Count of relocated `DT_RUNPATH`/`DT_RPATH` store directories verified present.
+    pub const fn runpath_dirs_verified(&self) -> usize {
+        self.runpath_dirs_verified
+    }
+
+    /// Count of relocated `PT_INTERP` paths verified present inside `dest_store`.
+    pub const fn interp_paths_verified(&self) -> usize {
+        self.interp_paths_verified
+    }
+
+    /// Sorted unique lowercase 64-hex `MANTLEPROV01` code BLAKE3 digests
+    /// verified across all graduated and existing ELFs in the closure.
+    pub fn stamped_elf_digests(&self) -> &[String] {
+        &self.stamped_elf_digests
+    }
+
+    /// Optional BPF-LSM allowlist file written atomically (`0644`).
+    pub fn allowlist_out(&self) -> Option<&Path> {
+        self.allowlist_out.as_deref()
+    }
+
+    /// Hardware attestation root-of-trust kind used during stamping, if enabled.
+    pub const fn hw_attestation_kind(&self) -> Option<HwAttestationKind> {
+        self.hw_attestation_kind
+    }
+
+    /// Lowercase 64-hex Ed25519 verifying key used for stamping, if enabled.
+    pub fn signer_pubkey_hex(&self) -> Option<&str> {
+        self.signer_pubkey_hex.as_deref()
+    }
+
+    /// Deterministic BLAKE3 digest binding the verified closure graph and
+    /// verified ELF digests.
+    pub fn closure_blake3_hex(&self) -> &str {
+        &self.closure_blake3_hex
+    }
+}
+
+/// Discovers the bounded deterministic transitive closure reachable from
+/// `root_paths` by scanning symlinks, ELF64 `PT_INTERP` / `DT_RUNPATH` /
+/// `DT_RPATH` / `DT_NEEDED`, UTF-8 `#!` scripts, and
+/// `lib/systemd/**/*.{service,socket,timer,target,path}` unit files.
+pub fn discover_transitive_closure(
+    root_paths: &[PathBuf],
+    dest_store: &Path,
+    extra_source_stores: &[PathBuf],
+    max_entries: usize,
+) -> Result<DiscoveredClosureGraph, ClosureGraduateError> {
+    if root_paths.is_empty() {
+        return Err(ClosureGraduateError::EmptyRootPaths);
+    }
+    if max_entries == 0 || max_entries > MAX_CLOSURE_ENTRIES_HARD {
+        return Err(ClosureGraduateError::InvalidLimit(format!(
+            "max_entries ({max_entries}) must be within 1..={MAX_CLOSURE_ENTRIES_HARD}"
+        )));
+    }
+    let normalized_dest = validate_dest_store(dest_store)?;
+    let dest_store_path = PathBuf::from(&normalized_dest);
+
+    let (roots, search_stores) = prepare_roots_and_search_stores(root_paths, &dest_store_path, extra_source_stores)?;
+    let scan_prefixes = build_scan_prefixes(&normalized_dest, &search_stores);
+
+    let mut nodes: BTreeMap<String, ClosureGraphNode> = BTreeMap::new();
+    let mut unresolved_references: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut root_entries: Vec<String> = Vec::with_capacity(roots.len());
+
+    for (entry_name, concrete_root) in roots {
+        let dest_candidate = dest_store_path.join(&entry_name);
+        let already_in_dest = path_exists_lstat(&dest_candidate)?;
+        let inspect_path = if already_in_dest { dest_candidate } else { concrete_root };
+        if !nodes.contains_key(&entry_name) {
+            if nodes.len() >= max_entries {
+                return Err(ClosureGraduateError::MaxEntriesExceeded { limit: max_entries });
+            }
+            nodes.insert(entry_name.clone(), ClosureGraphNode {
+                entry_name: entry_name.clone(),
+                source_path: inspect_path,
+                already_in_dest,
+                dependencies: Vec::new(),
+            });
+            queue.push_back(entry_name.clone());
+        }
+        root_entries.push(entry_name);
+    }
+    root_entries.sort();
+    root_entries.dedup();
+
+    let mut popped_count: usize = 0;
+    while let Some(current_name) = queue.pop_front() {
+        popped_count = popped_count.saturating_add(1);
+        assert!(popped_count <= max_entries, "BFS queue visits bounded by max_entries");
+
+        let inspect_path = nodes.get(&current_name).map(|n| n.source_path.clone()).ok_or_else(|| {
+            ClosureGraduateError::InvalidTreeStructure(format!("missing graph node '{current_name}'"))
+        })?;
+
+        let referenced = scan_entry_for_store_references(&inspect_path, &scan_prefixes)?;
+        let mut in_closure_deps: BTreeSet<String> = BTreeSet::new();
+        let mut missing_deps: BTreeSet<String> = BTreeSet::new();
+
+        for dep_name in referenced {
+            if dep_name == current_name {
+                continue;
+            }
+            if nodes.contains_key(&dep_name) {
+                in_closure_deps.insert(dep_name);
+                continue;
+            }
+            if let Some((dep_path, dep_in_dest)) =
+                resolve_dependency_on_disk(&dep_name, &dest_store_path, &search_stores)?
+            {
+                if nodes.len() >= max_entries {
+                    return Err(ClosureGraduateError::MaxEntriesExceeded { limit: max_entries });
+                }
+                nodes.insert(dep_name.clone(), ClosureGraphNode {
+                    entry_name: dep_name.clone(),
+                    source_path: dep_path,
+                    already_in_dest: dep_in_dest,
+                    dependencies: Vec::new(),
+                });
+                queue.push_back(dep_name.clone());
+                in_closure_deps.insert(dep_name);
+            } else {
+                missing_deps.insert(dep_name);
+            }
+        }
+
+        if let Some(node) = nodes.get_mut(&current_name) {
+            node.dependencies = in_closure_deps.into_iter().collect();
+        }
+        if !missing_deps.is_empty() {
+            unresolved_references.insert(current_name, missing_deps.into_iter().collect());
+        }
+    }
+
+    let (topological_entries, cycles_broken) = compute_cycle_safe_topological_order(&nodes);
+    assert_eq!(topological_entries.len(), nodes.len());
+
+    Ok(DiscoveredClosureGraph {
+        root_entries,
+        topological_entries,
+        cycles_broken,
+        nodes,
+        unresolved_references,
+    })
+}
+
+/// Runs the complete parallel recursive transitive closure graduation pipeline
+/// and mints a sealed linear [`VerifiedClosureGraduation`] witness iff every
+/// discovery, immutable relocation, RUNPATH completeness, provenance, and
+/// BPF-LSM allowlist invariant succeeds.
+pub fn graduate_closure(
+    request: &GraduateClosureRequest<'_>,
+) -> Result<VerifiedClosureGraduation, ClosureGraduateError> {
+    validate_request_bounds(request)?;
+    let normalized_dest = validate_dest_store(request.dest_store)?;
+    let dest_store_path = PathBuf::from(&normalized_dest);
+
+    let normalized_roots: Vec<PathBuf> = request.root_paths.iter().map(|p| strip_trailing_slashes(p)).collect();
+    let graph = discover_transitive_closure(
+        &normalized_roots,
+        &dest_store_path,
+        request.extra_source_stores,
+        request.max_entries,
+    )?;
+
+    fs::create_dir_all(&dest_store_path).map_err(|err| ClosureGraduateError::Io {
+        path: normalized_dest.clone(),
+        detail: err.to_string(),
+    })?;
+
+    let mut skipped_existing_entries: Vec<String> = Vec::new();
+    let mut work_items: Vec<ClosureGraphNode> = Vec::new();
+
+    for entry_name in &graph.topological_entries {
+        let node = graph
+            .nodes
+            .get(entry_name)
+            .ok_or_else(|| ClosureGraduateError::InvalidTreeStructure(format!("missing node '{entry_name}'")))?;
+        let dest_entry = dest_store_path.join(entry_name);
+        if node.already_in_dest || path_exists_lstat(&dest_entry)? {
+            skipped_existing_entries.push(entry_name.clone());
+        } else {
+            work_items.push(node.clone());
+        }
+    }
+    skipped_existing_entries.sort();
+
+    let graduated_entries =
+        relocate_entries_in_parallel(&work_items, &dest_store_path, request.provenance.as_ref(), request.max_jobs)?;
+    let newly_graduated_set: BTreeSet<String> = graduated_entries.iter().map(|rec| rec.entry_name.clone()).collect();
+
+    let expected_signer_vk = request.provenance.as_ref().map(|prov| prov.signing_key.verifying_key());
+    let verification = verify_closure_post_graduation(
+        &graph.topological_entries,
+        &newly_graduated_set,
+        &dest_store_path,
+        &normalized_dest,
+        expected_signer_vk.as_ref(),
+        request.provenance.is_some(),
+    )?;
+
+    if verification.stamped_digests.len() > request.max_allowlist_digests {
+        return Err(ClosureGraduateError::AllowlistLimitExceeded {
+            count: verification.stamped_digests.len(),
+            limit: request.max_allowlist_digests,
+        });
+    }
+
+    if let Some(out_path) = request.allowlist_out {
+        let written =
+            write_bpf_lsm_allowlist_atomic(out_path, &verification.stamped_digests, request.max_allowlist_digests)?;
+        assert_eq!(written, verification.stamped_digests.len());
+    }
+
+    let stamped_elf_digests: Vec<String> = verification.stamped_digests.into_iter().collect();
+    let closure_blake3_hex =
+        compute_closure_digest(&graph.topological_entries, &verification.verified_elf_digests, &stamped_elf_digests);
+
+    let total_entries = graph.topological_entries.len();
+    let graduated_count = graduated_entries.len();
+    let skipped_existing_count = skipped_existing_entries.len();
+    assert_eq!(graduated_count.saturating_add(skipped_existing_count), total_entries);
+
+    Ok(VerifiedClosureGraduation {
+        schema: CLOSURE_GRADUATE_RECEIPT_SCHEMA_V1.to_string(),
+        root_paths: normalized_roots,
+        dest_store: dest_store_path,
+        topological_entries: graph.topological_entries,
+        graduated_entries,
+        skipped_existing_entries,
+        total_entries,
+        graduated_count,
+        skipped_existing_count,
+        cycles_broken: graph.cycles_broken,
+        elf_files_verified: verification.elf_files_verified,
+        runpath_dirs_verified: verification.runpath_dirs_verified,
+        interp_paths_verified: verification.interp_paths_verified,
+        stamped_elf_digests,
+        allowlist_out: request.allowlist_out.map(Path::to_path_buf),
+        hw_attestation_kind: request.provenance.as_ref().map(|p| p.hw_attestation_kind),
+        signer_pubkey_hex: expected_signer_vk.map(|vk| HEXLOWER.encode(vk.as_bytes())),
+        closure_blake3_hex,
+        _sealed: (),
+    })
+}
+
+/// Validates and atomically writes sorted unique lowercase 64-hex `MANTLEPROV01`
+/// digests (`0644`) to `out_path`, enforcing `max_digests <= MAX_BPF_LSM_ALLOWLIST_DIGESTS`.
+pub fn write_bpf_lsm_allowlist_atomic(
+    out_path: &Path,
+    digests: &BTreeSet<String>,
+    max_digests: usize,
+) -> Result<usize, ClosureGraduateError> {
+    if max_digests == 0 || max_digests > MAX_BPF_LSM_ALLOWLIST_DIGESTS {
+        return Err(ClosureGraduateError::InvalidLimit(format!(
+            "max_allowlist_digests ({max_digests}) must be within 1..={MAX_BPF_LSM_ALLOWLIST_DIGESTS}"
+        )));
+    }
+    if digests.len() > max_digests {
+        return Err(ClosureGraduateError::AllowlistLimitExceeded {
+            count: digests.len(),
+            limit: max_digests,
+        });
+    }
+    for digest in digests {
+        if !is_valid_lower_hex64(digest) {
+            return Err(ClosureGraduateError::InvalidAllowlistDigest(digest.clone()));
+        }
+    }
+
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| ClosureGraduateError::Io {
+        path: parent.display().to_string(),
+        detail: err.to_string(),
+    })?;
+
+    let mut payload = String::with_capacity(digests.len().saturating_mul(65));
+    for digest in digests {
+        payload.push_str(digest);
+        payload.push('\n');
+    }
+
+    let seq = ALLOWLIST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".tmp-mantle-allowlist-{}-{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        set_path_mode(&tmp_path, ALLOWLIST_FILE_MODE)?;
+        fs::rename(&tmp_path, out_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ClosureGraduateError::Io {
+            path: out_path.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+
+    fsync_directory(parent)?;
+    Ok(digests.len())
+}
+
+// ---------------------------------------------------------------------------
+// Validation & discovery helpers
+// ---------------------------------------------------------------------------
+
+fn validate_request_bounds(request: &GraduateClosureRequest<'_>) -> Result<(), ClosureGraduateError> {
+    if request.root_paths.is_empty() {
+        return Err(ClosureGraduateError::EmptyRootPaths);
+    }
+    if request.max_entries == 0 || request.max_entries > MAX_CLOSURE_ENTRIES_HARD {
+        return Err(ClosureGraduateError::InvalidLimit(format!(
+            "max_entries ({}) must be within 1..={MAX_CLOSURE_ENTRIES_HARD}",
+            request.max_entries
+        )));
+    }
+    if request.max_jobs == 0 || request.max_jobs > MAX_WORKER_THREADS {
+        return Err(ClosureGraduateError::InvalidLimit(format!(
+            "max_jobs ({}) must be within 1..={MAX_WORKER_THREADS}",
+            request.max_jobs
+        )));
+    }
+    if request.max_allowlist_digests == 0 || request.max_allowlist_digests > MAX_BPF_LSM_ALLOWLIST_DIGESTS {
+        return Err(ClosureGraduateError::InvalidLimit(format!(
+            "max_allowlist_digests ({}) must be within 1..={MAX_BPF_LSM_ALLOWLIST_DIGESTS}",
+            request.max_allowlist_digests
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dest_store(dest_store: &Path) -> Result<String, ClosureGraduateError> {
+    let raw = dest_store.to_str().ok_or_else(|| {
+        ClosureGraduateError::InvalidDestStore("destination store path must be valid UTF-8".to_string())
+    })?;
+    if raw.len() < 2 || raw.len() > MAX_STORE_PREFIX_BYTES {
+        return Err(ClosureGraduateError::InvalidDestStore(format!(
+            "destination store path length out of bounds: {raw:?}"
+        )));
+    }
+    if !raw.starts_with('/') {
+        return Err(ClosureGraduateError::InvalidDestStore(format!(
+            "destination store must be an absolute path: {raw:?}"
+        )));
+    }
+    if raw.contains("//") || raw.contains("..") {
+        return Err(ClosureGraduateError::InvalidDestStore(format!(
+            "destination store must not contain '//' or '..': {raw:?}"
+        )));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'@' | b'+'))
+    {
+        return Err(ClosureGraduateError::InvalidDestStore(format!(
+            "destination store contains unsafe characters: {raw:?}"
+        )));
+    }
+    for comp in dest_store.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return Err(ClosureGraduateError::InvalidDestStore(format!(
+                "destination store must not contain '.' or '..': {raw:?}"
+            )));
+        }
+    }
+    let normalized = raw.trim_end_matches('/');
+    if normalized.is_empty() || normalized == "/" {
+        return Err(ClosureGraduateError::InvalidDestStore("destination store cannot be '/'".to_string()));
+    }
+    if normalized == NIX_STORE_PREFIX || normalized.starts_with(NIX_STORE_SLASH) || normalized == "/nix" {
+        return Err(ClosureGraduateError::InvalidDestStore(format!(
+            "destination store must not target /nix/store (got {raw:?})"
+        )));
+    }
+    assert!(normalized.starts_with('/'));
+    assert!(!normalized.ends_with('/'));
+    Ok(normalized.to_string())
+}
+
+fn prepare_roots_and_search_stores(
+    root_paths: &[PathBuf],
+    dest_store_path: &Path,
+    extra_source_stores: &[PathBuf],
+) -> Result<(Vec<(String, PathBuf)>, Vec<PathBuf>), ClosureGraduateError> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::with_capacity(root_paths.len());
+    let mut search_stores: Vec<PathBuf> = Vec::new();
+    let mut seen_stores: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for extra in extra_source_stores {
+        let cleaned = strip_trailing_slashes(extra);
+        if seen_stores.insert(cleaned.clone()) {
+            search_stores.push(cleaned);
+        }
+    }
+
+    let mut uses_real_mantle_store = dest_store_path == Path::new(MANTLE_STORE_PREFIX);
+    for raw_root in root_paths {
+        let cleaned = strip_trailing_slashes(raw_root);
+        validate_concrete_store_entry_path(&cleaned)?;
+        let entry_name = parse_store_entry_basename(&cleaned)?;
+        if let Some(parent) = cleaned.parent() {
+            let parent_cleaned = strip_trailing_slashes(parent);
+            if parent_cleaned == Path::new(MANTLE_STORE_PREFIX) {
+                uses_real_mantle_store = true;
+            }
+            if !parent_cleaned.as_os_str().is_empty() && seen_stores.insert(parent_cleaned.clone()) {
+                search_stores.push(parent_cleaned);
+            }
+        }
+        roots.push((entry_name, cleaned));
+    }
+
+    if uses_real_mantle_store {
+        let nix_path = PathBuf::from(NIX_STORE_PREFIX);
+        if seen_stores.insert(nix_path.clone()) {
+            search_stores.push(nix_path);
+        }
+    }
+
+    roots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((roots, search_stores))
+}
+
+fn build_scan_prefixes(normalized_dest: &str, search_stores: &[PathBuf]) -> Vec<String> {
+    let mut prefixes: BTreeSet<String> = BTreeSet::new();
+    prefixes.insert(NIX_STORE_SLASH.to_string());
+    prefixes.insert(MANTLE_STORE_SLASH.to_string());
+    prefixes.insert(PROBE_DEST_SLASH.to_string());
+    prefixes.insert(format!("{normalized_dest}/"));
+    for store in search_stores {
+        if let Some(s) = store.to_str() {
+            let trimmed = s.trim_end_matches('/');
+            if !trimmed.is_empty() && trimmed != "/" {
+                prefixes.insert(format!("{trimmed}/"));
+            }
+        }
+    }
+    prefixes.into_iter().collect()
+}
+
+fn validate_concrete_store_entry_path(path: &Path) -> Result<fs::Metadata, ClosureGraduateError> {
+    if path.as_os_str().is_empty() {
+        return Err(ClosureGraduateError::InvalidRootPath("root store path must not be empty".to_string()));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(ClosureGraduateError::InvalidRootPath(format!(
+                "root store path must not contain '..' traversal: {}",
+                path.display()
+            )));
+        }
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| ClosureGraduateError::InvalidRootPath(format!("cannot stat '{}': {err}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(ClosureGraduateError::InvalidRootPath(format!(
+            "root store path '{}' must not be a raw symlink; pass the concrete store entry path",
+            path.display()
+        )));
+    }
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(ClosureGraduateError::InvalidRootPath(format!(
+            "root store path '{}' must be a directory or regular file",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
+fn parse_store_entry_basename(path: &Path) -> Result<String, ClosureGraduateError> {
+    let basename = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        ClosureGraduateError::InvalidStoreEntryName(format!("path '{}' has no valid UTF-8 basename", path.display()))
+    })?;
+    if is_valid_store_entry_name(basename) {
+        Ok(basename.to_string())
+    } else {
+        Err(ClosureGraduateError::InvalidStoreEntryName(format!(
+            "store entry basename '{basename}' must match <32-char-lowercase-alnum>-<valid-nix-name>"
+        )))
+    }
+}
+
+fn is_valid_store_entry_name(basename: &str) -> bool {
+    let Some((hash_part, name_part)) = basename.split_once('-') else {
+        return false;
+    };
+    if hash_part.len() != STORE_HASH_CHARS {
+        return false;
+    }
+    if !hash_part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return false;
+    }
+    validate_nix_store_name(name_part).is_ok()
+}
+
+fn resolve_dependency_on_disk(
+    entry_name: &str,
+    dest_store: &Path,
+    search_stores: &[PathBuf],
+) -> Result<Option<(PathBuf, bool)>, ClosureGraduateError> {
+    let dest_candidate = dest_store.join(entry_name);
+    if path_exists_lstat(&dest_candidate)? {
+        let meta = fs::symlink_metadata(&dest_candidate).map_err(|err| ClosureGraduateError::Io {
+            path: dest_candidate.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if meta.is_dir() || meta.is_file() {
+            return Ok(Some((dest_candidate, true)));
+        }
+    }
+
+    for store_dir in search_stores {
+        let candidate = store_dir.join(entry_name);
+        if path_exists_lstat(&candidate)? {
+            let meta = fs::symlink_metadata(&candidate).map_err(|err| ClosureGraduateError::Io {
+                path: candidate.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            if meta.is_dir() || meta.is_file() {
+                return Ok(Some((candidate, false)));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn scan_entry_for_store_references(
+    entry_path: &Path,
+    scan_prefixes: &[String],
+) -> Result<BTreeSet<String>, ClosureGraduateError> {
+    let meta = fs::symlink_metadata(entry_path).map_err(|err| ClosureGraduateError::Io {
+        path: entry_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let mut refs: BTreeSet<String> = BTreeSet::new();
+
+    if meta.is_file() {
+        scan_regular_file_for_references(entry_path, None, scan_prefixes, &mut refs)?;
+        return Ok(refs);
+    }
+    if !meta.is_dir() {
+        return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+            "unsupported store entry node type at '{}'",
+            entry_path.display()
+        )));
+    }
+
+    let mut node_count: usize = 0;
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(entry_path.to_path_buf(), PathBuf::new(), 0)];
+
+    while let Some((abs_dir, rel_dir, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                "directory nesting exceeded maximum depth ({MAX_WALK_DEPTH}) at '{}'",
+                abs_dir.display()
+            )));
+        }
+        let child_names = read_sorted_dir_names(&abs_dir)?;
+        let mut subdirs: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+
+        for name in child_names {
+            node_count = node_count.saturating_add(1);
+            if node_count > MAX_ENTRY_NODES {
+                return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                    "store entry '{}' exceeded maximum node limit ({MAX_ENTRY_NODES})",
+                    entry_path.display()
+                )));
+            }
+            let abs_child = abs_dir.join(&name);
+            let rel_child = rel_dir.join(&name);
+            let child_meta = fs::symlink_metadata(&abs_child).map_err(|err| ClosureGraduateError::Io {
+                path: abs_child.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            let ft = child_meta.file_type();
+            if ft.is_symlink() {
+                let raw_target = fs::read_link(&abs_child).map_err(|err| ClosureGraduateError::Io {
+                    path: abs_child.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+                validate_symlink_safety(&rel_child, &raw_target)?;
+                if let Some(target_str) = raw_target.to_str() {
+                    extract_store_entries_from_text(target_str, scan_prefixes, &mut refs);
+                }
+            } else if ft.is_dir() {
+                subdirs.push((abs_child, rel_child, depth.saturating_add(1)));
+            } else if ft.is_file() {
+                let rel_posix = path_to_posix_string(&rel_child)?;
+                scan_regular_file_for_references(&abs_child, Some(&rel_posix), scan_prefixes, &mut refs)?;
+            } else {
+                return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                    "unsupported special file at '{}'",
+                    abs_child.display()
+                )));
+            }
+        }
+
+        // Push subdirectories in reverse order so popping visits them lexicographically.
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    Ok(refs)
+}
+
+fn scan_regular_file_for_references(
+    file_path: &Path,
+    rel_posix: Option<&str>,
+    scan_prefixes: &[String],
+    refs: &mut BTreeSet<String>,
+) -> Result<(), ClosureGraduateError> {
+    if has_elf_magic(file_path)? {
+        scan_elf64_references(file_path, scan_prefixes, refs)?;
+        return Ok(());
+    }
+
+    let is_systemd = rel_posix.is_some_and(is_systemd_unit_rel_path);
+    if is_systemd {
+        scan_utf8_text_file_for_references(file_path, false, scan_prefixes, refs)?;
+    } else if starts_with_shebang(file_path)? {
+        scan_utf8_text_file_for_references(file_path, true, scan_prefixes, refs)?;
+    }
+    Ok(())
+}
+
+fn scan_elf64_references(
+    elf_path: &Path,
+    scan_prefixes: &[String],
+    refs: &mut BTreeSet<String>,
+) -> Result<(), ClosureGraduateError> {
+    let bytes = fs::read(elf_path).map_err(|err| ClosureGraduateError::Io {
+        path: elf_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let probe_mode = RelocateMode::Prefix {
+        dest_store: PROBE_DEST_STORE.to_string(),
+    };
+    let (_relocated, report, witness) = relocate_elf64_bytes(&bytes, elf_path, &probe_mode).map_err(|err| {
+        ClosureGraduateError::ElfInspectionFailed {
+            path: elf_path.display().to_string(),
+            detail: err.to_string(),
+        }
+    })?;
+
+    if let Some(ref interp) = report.orig_interp {
+        extract_store_entries_from_elf_value(interp, scan_prefixes, refs);
+    }
+    if let Some(ref runpath) = report.orig_runpath {
+        for segment in runpath.split(':') {
+            extract_store_entries_from_elf_value(segment, scan_prefixes, refs);
+        }
+    }
+    if let Some(ref rpath) = report.orig_rpath {
+        for segment in rpath.split(':') {
+            extract_store_entries_from_elf_value(segment, scan_prefixes, refs);
+        }
+    }
+    for needed in witness.needed() {
+        extract_store_entries_from_elf_value(needed, scan_prefixes, refs);
+    }
+    Ok(())
+}
+
+fn extract_store_entries_from_elf_value(value: &str, scan_prefixes: &[String], refs: &mut BTreeSet<String>) {
+    extract_store_entries_from_text(value, scan_prefixes, refs);
+    if let Some(rest) = value.strip_prefix("$ORIGIN/") {
+        let mut trimmed = rest;
+        while let Some(next) = trimmed.strip_prefix("../") {
+            trimmed = next;
+        }
+        if let Some(entry_name) = parse_leading_store_entry(trimmed) {
+            refs.insert(entry_name);
+        }
+    }
+}
+
+fn scan_utf8_text_file_for_references(
+    path: &Path,
+    require_shebang: bool,
+    scan_prefixes: &[String],
+    refs: &mut BTreeSet<String>,
+) -> Result<(), ClosureGraduateError> {
+    let meta = fs::metadata(path).map_err(|err| ClosureGraduateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if meta.len() > MAX_TEXT_SCAN_BYTES {
+        return Ok(());
+    }
+    let bytes = fs::read(path).map_err(|err| ClosureGraduateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if bytes.contains(&0u8) {
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(());
+    };
+    if require_shebang && !text.starts_with("#!") {
+        return Ok(());
+    }
+    extract_store_entries_from_text(text, scan_prefixes, refs);
+    Ok(())
+}
+
+fn extract_store_entries_from_text(text: &str, scan_prefixes: &[String], refs: &mut BTreeSet<String>) {
+    for prefix in scan_prefixes {
+        let mut cursor = text;
+        while let Some(pos) = cursor.find(prefix.as_str()) {
+            let after_prefix_idx = pos.saturating_add(prefix.len());
+            let after_prefix = match cursor.get(after_prefix_idx..) {
+                Some(slice) => slice,
+                None => break,
+            };
+            if let Some(entry_name) = parse_leading_store_entry(after_prefix) {
+                refs.insert(entry_name);
+            }
+            cursor = after_prefix;
+        }
+    }
+}
+
+fn parse_leading_store_entry(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    if bytes.len() <= STORE_HASH_CHARS + 1 {
+        return None;
+    }
+    if !bytes[..STORE_HASH_CHARS].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return None;
+    }
+    if bytes[STORE_HASH_CHARS] != b'-' {
+        return None;
+    }
+    let name_start = STORE_HASH_CHARS + 1;
+    let mut name_end = name_start;
+    while name_end < bytes.len() {
+        let b = bytes[name_end];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=') {
+            name_end = name_end.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if name_end == name_start {
+        return None;
+    }
+    let name_part = input.get(name_start..name_end)?;
+    if validate_nix_store_name(name_part).is_err() {
+        return None;
+    }
+    input.get(..name_end).map(str::to_string)
+}
+
+fn validate_symlink_safety(rel_link_path: &Path, raw_target: &Path) -> Result<(), ClosureGraduateError> {
+    let target_display = raw_target.to_string_lossy().into_owned();
+    if target_display.is_empty() || target_display.as_bytes().contains(&0) {
+        return Err(ClosureGraduateError::UnsafeSymlink {
+            path: rel_link_path.display().to_string(),
+            target: target_display,
+        });
+    }
+    if raw_target.is_absolute() {
+        if raw_target.components().any(|comp| matches!(comp, Component::ParentDir)) {
+            return Err(ClosureGraduateError::UnsafeSymlink {
+                path: rel_link_path.display().to_string(),
+                target: target_display,
+            });
+        }
+        return Ok(());
+    }
+
+    let rel_parent_depth = rel_link_path
+        .parent()
+        .map(|parent| parent.components().filter(|c| matches!(c, Component::Normal(_))).count())
+        .unwrap_or(0);
+    if !validate_relative_symlink_no_escape(rel_parent_depth, raw_target) {
+        return Err(ClosureGraduateError::UnsafeSymlink {
+            path: rel_link_path.display().to_string(),
+            target: target_display,
+        });
+    }
+    Ok(())
+}
+
+fn validate_relative_symlink_no_escape(rel_parent_depth: usize, target: &Path) -> bool {
+    let Ok(mut depth) = isize::try_from(rel_parent_depth) else {
+        return false;
+    };
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                let Some(next) = depth.checked_add(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn compute_cycle_safe_topological_order(nodes: &BTreeMap<String, ClosureGraphNode>) -> (Vec<String>, usize) {
+    let mut remaining_deps: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (name, node) in nodes {
+        let mut count: usize = 0;
+        for dep in &node.dependencies {
+            if nodes.contains_key(dep) && dep != name {
+                count = count.saturating_add(1);
+                dependents.entry(dep.clone()).or_default().push(name.clone());
+            }
+        }
+        remaining_deps.insert(name.clone(), count);
+    }
+
+    let mut ready: BTreeSet<String> =
+        remaining_deps.iter().filter_map(|(name, &deg)| (deg == 0).then(|| name.clone())).collect();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<String> = Vec::with_capacity(nodes.len());
+    let mut cycles_broken: usize = 0;
+
+    let max_steps = nodes.len().saturating_mul(2).saturating_add(1);
+    for _ in 0..max_steps {
+        if order.len() == nodes.len() {
+            break;
+        }
+        let next = if let Some(ready_node) = ready.pop_first() {
+            ready_node
+        } else {
+            // Deterministically break the cycle by picking the lexicographically
+            // smallest un-emitted entry.
+            let Some(fallback) = nodes.keys().find(|k| !emitted.contains(*k)).cloned() else {
+                break;
+            };
+            cycles_broken = cycles_broken.saturating_add(1);
+            fallback
+        };
+
+        if !emitted.insert(next.clone()) {
+            continue;
+        }
+        order.push(next.clone());
+
+        if let Some(parents) = dependents.get(&next) {
+            for parent in parents {
+                if emitted.contains(parent) {
+                    continue;
+                }
+                if let Some(deg) = remaining_deps.get_mut(parent) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(parent.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(order.len(), nodes.len(), "topological sort must emit every closure node");
+    (order, cycles_broken)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel immutable relocation pool
+// ---------------------------------------------------------------------------
+
+fn relocate_entries_in_parallel(
+    work_items: &[ClosureGraphNode],
+    dest_store_path: &Path,
+    provenance: Option<&RelocateProvenanceOptions<'_>>,
+    max_jobs: usize,
+) -> Result<Vec<GraduatedEntryRecord>, ClosureGraduateError> {
+    if work_items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let worker_count = max_jobs.min(work_items.len()).clamp(1, MAX_WORKER_THREADS);
+    let next_idx = AtomicUsize::new(0);
+    let abort_flag = AtomicBool::new(false);
+
+    let per_worker_results: Vec<Vec<(String, Result<RelocateStoreEntryReceipt, StoreRelocateError>)>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let next_idx_ref = &next_idx;
+                let abort_ref = &abort_flag;
+                handles.push(scope.spawn(move || {
+                    let mut local_out = Vec::new();
+                    loop {
+                        if abort_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx_ref.fetch_add(1, Ordering::AcqRel);
+                        let Some(item) = work_items.get(idx) else {
+                            break;
+                        };
+                        let prov_req = provenance.map(|p| RelocateProvenanceOptions {
+                            hw_attestation_kind: p.hw_attestation_kind,
+                            hw_attestation_digest: p.hw_attestation_digest,
+                            signing_key: p.signing_key,
+                        });
+                        let res = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+                            source_path: &item.source_path,
+                            dest_store: dest_store_path,
+                            preserve_basename: true,
+                            provenance: prov_req,
+                        });
+                        if res.is_err() {
+                            abort_ref.store(true, Ordering::Release);
+                        }
+                        local_out.push((item.entry_name.clone(), res));
+                    }
+                    local_out
+                }));
+            }
+
+            let mut collected = Vec::with_capacity(worker_count);
+            for handle in handles {
+                match handle.join() {
+                    Ok(batch) => collected.push(batch),
+                    Err(_) => {
+                        abort_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+            collected
+        });
+
+    let mut flat: Vec<(String, Result<RelocateStoreEntryReceipt, StoreRelocateError>)> =
+        per_worker_results.into_iter().flatten().collect();
+    flat.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut records: Vec<GraduatedEntryRecord> = Vec::with_capacity(flat.len());
+    for (entry_name, res) in flat {
+        match res {
+            Ok(receipt) => records.push(GraduatedEntryRecord { entry_name, receipt }),
+            Err(source) => {
+                return Err(ClosureGraduateError::RelocationFailed { entry_name, source });
+            }
+        }
+    }
+
+    assert_eq!(records.len(), work_items.len(), "every queued entry must have a deterministic receipt");
+    Ok(records)
+}
+
+// ---------------------------------------------------------------------------
+// Post-relocation RUNPATH completeness & MANTLEPROV01 digest verification
+// ---------------------------------------------------------------------------
+
+struct PostGraduationVerification {
+    elf_files_verified: usize,
+    runpath_dirs_verified: usize,
+    interp_paths_verified: usize,
+    stamped_digests: BTreeSet<String>,
+    verified_elf_digests: BTreeMap<PathBuf, String>,
+}
+
+fn verify_closure_post_graduation(
+    topological_entries: &[String],
+    newly_graduated: &BTreeSet<String>,
+    dest_store_path: &Path,
+    normalized_dest: &str,
+    expected_signer_vk: Option<&VerifyingKey>,
+    stamping_enabled: bool,
+) -> Result<PostGraduationVerification, ClosureGraduateError> {
+    let dest_slash = format!("{normalized_dest}/");
+    let mut sorted_entries: Vec<&String> = topological_entries.iter().collect();
+    sorted_entries.sort();
+
+    let mut elf_files_verified: usize = 0;
+    let mut runpath_dirs_verified: usize = 0;
+    let mut interp_paths_verified: usize = 0;
+    let mut stamped_digests: BTreeSet<String> = BTreeSet::new();
+    let mut verified_elf_digests: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for entry_name in sorted_entries {
+        let entry_root = dest_store_path.join(entry_name);
+        let is_newly_graduated = newly_graduated.contains(entry_name);
+        let regular_files = collect_sorted_entry_files(&entry_root)?;
+
+        for (abs_file, rel_posix) in regular_files {
+            if !has_elf_magic(&abs_file)? {
+                continue;
+            }
+            let witness =
+                verify_relocatable_elf64_file(&abs_file).map_err(|err| ClosureGraduateError::ElfInspectionFailed {
+                    path: abs_file.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+            elf_files_verified = elf_files_verified.saturating_add(1);
+
+            if let Some(interp) = witness.interp() {
+                verify_interp_present(&abs_file, interp, dest_store_path, &dest_slash)?;
+                if interp.starts_with(&dest_slash) || interp.starts_with("$ORIGIN/") {
+                    interp_paths_verified = interp_paths_verified.saturating_add(1);
+                }
+            }
+
+            if let Some(runpath) = witness.runpath() {
+                let checked = verify_runpath_list_present(&abs_file, runpath, dest_store_path, &dest_slash)?;
+                runpath_dirs_verified = runpath_dirs_verified.saturating_add(checked);
+            }
+            if let Some(rpath) = witness.rpath() {
+                let checked = verify_runpath_list_present(&abs_file, rpath, dest_store_path, &dest_slash)?;
+                runpath_dirs_verified = runpath_dirs_verified.saturating_add(checked);
+            }
+
+            for needed in witness.needed() {
+                if needed.starts_with(&dest_slash) {
+                    verify_dest_file_exists(&abs_file, needed, dest_store_path, false)?;
+                }
+            }
+
+            let rel_key = abs_file.strip_prefix(dest_store_path).unwrap_or(&abs_file).to_path_buf();
+            verified_elf_digests.insert(rel_key, witness.blake3_hex().to_string());
+
+            if let Some(code_digest) = extract_and_verify_provenance_digest(
+                &abs_file,
+                rel_posix.as_deref(),
+                is_newly_graduated && stamping_enabled,
+                expected_signer_vk,
+            )? {
+                stamped_digests.insert(code_digest);
+            }
+        }
+    }
+
+    Ok(PostGraduationVerification {
+        elf_files_verified,
+        runpath_dirs_verified,
+        interp_paths_verified,
+        stamped_digests,
+        verified_elf_digests,
+    })
+}
+
+fn verify_interp_present(
+    elf_path: &Path,
+    interp: &str,
+    dest_store_path: &Path,
+    dest_slash: &str,
+) -> Result<(), ClosureGraduateError> {
+    if interp.starts_with(dest_slash) {
+        return verify_dest_file_exists(elf_path, interp, dest_store_path, true);
+    }
+    if let Some(resolved) = resolve_origin_path(elf_path, interp, dest_store_path) {
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        return verify_dest_file_exists(elf_path, &resolved_str, dest_store_path, true);
+    }
+    Ok(())
+}
+
+fn verify_dest_file_exists(
+    elf_path: &Path,
+    target_str: &str,
+    dest_store_path: &Path,
+    is_interp: bool,
+) -> Result<(), ClosureGraduateError> {
+    let target = Path::new(target_str);
+    if target.components().any(|c| matches!(c, Component::ParentDir)) || !target.starts_with(dest_store_path) {
+        return Err(if is_interp {
+            ClosureGraduateError::MissingInterpDependency {
+                elf_path: elf_path.to_path_buf(),
+                interp: target_str.to_string(),
+            }
+        } else {
+            ClosureGraduateError::MissingNeededDependency {
+                elf_path: elf_path.to_path_buf(),
+                needed: target_str.to_string(),
+            }
+        });
+    }
+    match fs::metadata(target) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        _ => Err(if is_interp {
+            ClosureGraduateError::MissingInterpDependency {
+                elf_path: elf_path.to_path_buf(),
+                interp: target_str.to_string(),
+            }
+        } else {
+            ClosureGraduateError::MissingNeededDependency {
+                elf_path: elf_path.to_path_buf(),
+                needed: target_str.to_string(),
+            }
+        }),
+    }
+}
+
+fn verify_runpath_list_present(
+    elf_path: &Path,
+    colon_list: &str,
+    dest_store_path: &Path,
+    dest_slash: &str,
+) -> Result<usize, ClosureGraduateError> {
+    let mut verified_count: usize = 0;
+    for raw_dir in colon_list.split(':') {
+        if raw_dir.is_empty() {
+            continue;
+        }
+        let candidate: Option<PathBuf> = if raw_dir.starts_with(dest_slash) {
+            let path = PathBuf::from(raw_dir);
+            if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(ClosureGraduateError::MissingRunpathDependency {
+                    elf_path: elf_path.to_path_buf(),
+                    runpath_dir: raw_dir.to_string(),
+                });
+            }
+            Some(path)
+        } else if raw_dir.starts_with("$ORIGIN") {
+            resolve_origin_path(elf_path, raw_dir, dest_store_path)
+        } else {
+            None
+        };
+
+        if let Some(dir_path) = candidate {
+            let is_valid_dir =
+                dir_path.starts_with(dest_store_path) && fs::metadata(&dir_path).map(|m| m.is_dir()).unwrap_or(false);
+            if !is_valid_dir {
+                return Err(ClosureGraduateError::MissingRunpathDependency {
+                    elf_path: elf_path.to_path_buf(),
+                    runpath_dir: raw_dir.to_string(),
+                });
+            }
+            verified_count = verified_count.saturating_add(1);
+        }
+    }
+    Ok(verified_count)
+}
+
+fn resolve_origin_path(elf_path: &Path, value: &str, dest_store_path: &Path) -> Option<PathBuf> {
+    let suffix = if value == "$ORIGIN" {
+        ""
+    } else {
+        value.strip_prefix("$ORIGIN/")?
+    };
+    let mut cur = elf_path.parent()?.to_path_buf();
+    for comp in Path::new(suffix).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => cur.push(seg),
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if cur.starts_with(dest_store_path) {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+fn extract_and_verify_provenance_digest(
+    elf_path: &Path,
+    rel_posix: Option<&str>,
+    require_stamped_if_executable: bool,
+    expected_signer_vk: Option<&VerifyingKey>,
+) -> Result<Option<String>, ClosureGraduateError> {
+    let bytes = fs::read(elf_path).map_err(|err| ClosureGraduateError::Io {
+        path: elf_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+
+    let min_len = ELF64_HEADER_SIZE_BYTES.saturating_add(TRAILER_SIZE_BYTES);
+    let has_trailer_magic = bytes.len() >= min_len
+        && bytes.get(
+            bytes.len().saturating_sub(TRAILER_SIZE_BYTES)
+                ..bytes.len().saturating_sub(TRAILER_SIZE_BYTES).saturating_add(12),
+        ) == Some(&TRAILER_MAGIC[..]);
+
+    if !has_trailer_magic {
+        if require_stamped_if_executable && is_executable_elf64_candidate(&bytes, rel_posix) {
+            return Err(ClosureGraduateError::ProvenanceVerificationFailed {
+                path: elf_path.to_path_buf(),
+                detail: "executable ELF64 missing expected MANTLEPROV01 provenance trailer".to_string(),
+            });
+        }
+        return Ok(None);
+    }
+
+    let trailer_start = bytes.len().saturating_sub(TRAILER_SIZE_BYTES);
+    let payload_len_bytes = read_u32_le(&bytes, trailer_start.saturating_add(12)).ok_or_else(|| {
+        ClosureGraduateError::ProvenanceVerificationFailed {
+            path: elf_path.to_path_buf(),
+            detail: "truncated MANTLEPROV01 trailer payload_len".to_string(),
+        }
+    })? as usize;
+
+    let note_start = trailer_start.checked_sub(payload_len_bytes).ok_or_else(|| {
+        ClosureGraduateError::ProvenanceVerificationFailed {
+            path: elf_path.to_path_buf(),
+            detail: format!("MANTLEPROV01 payload_len ({payload_len_bytes}) out of bounds"),
+        }
+    })?;
+    let note_slice =
+        bytes
+            .get(note_start..trailer_start)
+            .ok_or_else(|| ClosureGraduateError::ProvenanceVerificationFailed {
+                path: elf_path.to_path_buf(),
+                detail: "MANTLEPROV01 note slice out of bounds".to_string(),
+            })?;
+
+    let decoded_note =
+        decode_elf_note_section(note_slice).map_err(|err| ClosureGraduateError::ProvenanceVerificationFailed {
+            path: elf_path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+
+    let trusted_key = if require_stamped_if_executable {
+        match expected_signer_vk {
+            Some(vk) => *vk,
+            None => parse_verifying_key_hex(&decoded_note.signer_pubkey_hex, elf_path)?,
+        }
+    } else {
+        parse_verifying_key_hex(&decoded_note.signer_pubkey_hex, elf_path)?
+    };
+
+    let verified = verify_elf_provenance(&bytes, &[trusted_key]).map_err(|err| {
+        ClosureGraduateError::ProvenanceVerificationFailed {
+            path: elf_path.to_path_buf(),
+            detail: err.to_string(),
+        }
+    })?;
+
+    let code_digest = verified.note().blake3_code_digest.clone();
+    if !is_valid_lower_hex64(&code_digest) {
+        return Err(ClosureGraduateError::ProvenanceVerificationFailed {
+            path: elf_path.to_path_buf(),
+            detail: format!("invalid blake3_code_digest '{code_digest}'"),
+        });
+    }
+    Ok(Some(code_digest))
+}
+
+fn parse_verifying_key_hex(pubkey_hex: &str, elf_path: &Path) -> Result<VerifyingKey, ClosureGraduateError> {
+    if !is_valid_lower_hex64(pubkey_hex) {
+        return Err(ClosureGraduateError::ProvenanceVerificationFailed {
+            path: elf_path.to_path_buf(),
+            detail: "invalid signer_pubkey_hex in MANTLEPROV01 note".to_string(),
+        });
+    }
+    let decoded =
+        HEXLOWER
+            .decode(pubkey_hex.as_bytes())
+            .map_err(|err| ClosureGraduateError::ProvenanceVerificationFailed {
+                path: elf_path.to_path_buf(),
+                detail: format!("decoding signer_pubkey_hex: {err}"),
+            })?;
+    let arr: [u8; 32] = decoded.try_into().map_err(|_| ClosureGraduateError::ProvenanceVerificationFailed {
+        path: elf_path.to_path_buf(),
+        detail: "signer_pubkey_hex did not decode to 32 bytes".to_string(),
+    })?;
+    VerifyingKey::from_bytes(&arr).map_err(|err| ClosureGraduateError::ProvenanceVerificationFailed {
+        path: elf_path.to_path_buf(),
+        detail: format!("invalid Ed25519 verifying key: {err}"),
+    })
+}
+
+fn is_executable_elf64_candidate(elf_bytes: &[u8], rel_posix: Option<&str>) -> bool {
+    if elf_bytes.len() < ELF64_HEADER_SIZE_BYTES {
+        return false;
+    }
+    if read_u16_le(elf_bytes, 16) == Some(ET_EXEC) {
+        return true;
+    }
+    if elf64_has_pt_interp(elf_bytes) {
+        return true;
+    }
+    let Some(rel) = rel_posix else {
+        return true;
+    };
+    let in_exec_dir = rel.starts_with("bin/")
+        || rel.starts_with("sbin/")
+        || rel.starts_with("libexec/")
+        || rel.starts_with("usr/bin/")
+        || rel.starts_with("usr/sbin/")
+        || rel.starts_with("usr/libexec/");
+    let is_shared_lib = rel.ends_with(".so") || rel.contains(".so.");
+    in_exec_dir && !is_shared_lib
+}
+
+fn elf64_has_pt_interp(elf_bytes: &[u8]) -> bool {
+    let Some(phoff_u64) = read_u64_le(elf_bytes, 32) else {
+        return false;
+    };
+    let Ok(phoff) = usize::try_from(phoff_u64) else {
+        return false;
+    };
+    let Some(phentsize) = read_u16_le(elf_bytes, 54).map(usize::from) else {
+        return false;
+    };
+    let Some(phnum) = read_u16_le(elf_bytes, 56).map(usize::from) else {
+        return false;
+    };
+    if phnum == 0 || phentsize < ELF64_PHDR_BYTES {
+        return false;
+    }
+    for idx in 0..phnum {
+        let Some(off) = idx.checked_mul(phentsize).and_then(|d| phoff.checked_add(d)) else {
+            return false;
+        };
+        if read_u32_le(elf_bytes, off) == Some(PT_INTERP) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_closure_digest(
+    topological_entries: &[String],
+    verified_elf_digests: &BTreeMap<PathBuf, String>,
+    stamped_digests: &[String],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CLOSURE_DIGEST_DOMAIN_V1);
+    for entry in topological_entries {
+        hasher.update(b"entry:");
+        hasher.update(entry.as_bytes());
+        hasher.update(b"\n");
+    }
+    for (rel_path, digest) in verified_elf_digests {
+        hasher.update(b"elf:");
+        hasher.update(rel_path.to_string_lossy().as_bytes());
+        hasher.update(b"=");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    for digest in stamped_digests {
+        hasher.update(b"prov:");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Low-level filesystem & byte helpers
+// ---------------------------------------------------------------------------
+
+fn collect_sorted_entry_files(entry_root: &Path) -> Result<Vec<(PathBuf, Option<String>)>, ClosureGraduateError> {
+    let meta = fs::symlink_metadata(entry_root).map_err(|err| ClosureGraduateError::Io {
+        path: entry_root.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if meta.is_file() {
+        return Ok(vec![(entry_root.to_path_buf(), None)]);
+    }
+    if !meta.is_dir() {
+        return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+            "graduated entry '{}' is neither directory nor regular file",
+            entry_root.display()
+        )));
+    }
+
+    let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(entry_root.to_path_buf(), PathBuf::new(), 0)];
+
+    while let Some((abs_dir, rel_dir, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                "directory nesting exceeded maximum depth ({MAX_WALK_DEPTH}) at '{}'",
+                abs_dir.display()
+            )));
+        }
+        let child_names = read_sorted_dir_names(&abs_dir)?;
+        let mut subdirs: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+        for name in child_names {
+            let abs_child = abs_dir.join(&name);
+            let rel_child = rel_dir.join(&name);
+            let child_meta = fs::symlink_metadata(&abs_child).map_err(|err| ClosureGraduateError::Io {
+                path: abs_child.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() {
+                subdirs.push((abs_child, rel_child, depth.saturating_add(1)));
+            } else if child_meta.is_file() {
+                let rel_posix = path_to_posix_string(&rel_child)?;
+                out.push((abs_child, Some(rel_posix)));
+                if out.len() > MAX_ENTRY_NODES {
+                    return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                        "graduated entry '{}' exceeded maximum file limit ({MAX_ENTRY_NODES})",
+                        entry_root.display()
+                    )));
+                }
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn read_sorted_dir_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, ClosureGraduateError> {
+    let mut names = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|err| ClosureGraduateError::Io {
+        path: dir.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| ClosureGraduateError::Io {
+            path: dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn path_exists_lstat(path: &Path) -> Result<bool, ClosureGraduateError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ClosureGraduateError::Io {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        }),
+    }
+}
+
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
+    if !rel_posix.starts_with("lib/systemd/") {
+        return false;
+    }
+    matches!(
+        Path::new(rel_posix).extension().and_then(|ext| ext.to_str()),
+        Some("service" | "socket" | "timer" | "target" | "path")
+    )
+}
+
+fn has_elf_magic(path: &Path) -> Result<bool, ClosureGraduateError> {
+    let mut file = fs::File::open(path).map_err(|err| ClosureGraduateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).map_err(|err| ClosureGraduateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    Ok(n == 4 && magic == ELF_MAGIC)
+}
+
+fn starts_with_shebang(path: &Path) -> Result<bool, ClosureGraduateError> {
+    let mut file = fs::File::open(path).map_err(|err| ClosureGraduateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let mut header = [0u8; 2];
+    let n = file.read(&mut header).map_err(|err| ClosureGraduateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    Ok(n == 2 && header == *b"#!")
+}
+
+fn path_to_posix_string(rel_path: &Path) -> Result<String, ClosureGraduateError> {
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let text = part.to_str().ok_or_else(|| {
+                    ClosureGraduateError::InvalidTreeStructure(format!(
+                        "non-UTF-8 component in '{}'",
+                        rel_path.display()
+                    ))
+                })?;
+                parts.push(text);
+            }
+            _ => {
+                return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                    "non-normalized relative path '{}'",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(ClosureGraduateError::InvalidTreeStructure("empty relative path".to_string()));
+    }
+    Ok(parts.join("/"))
+}
+
+fn is_valid_lower_hex64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let arr: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(arr))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn fsync_directory(dir: &Path) -> Result<(), ClosureGraduateError> {
+    let handle = fs::File::open(dir).map_err(|err| ClosureGraduateError::Io {
+        path: dir.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    handle.sync_all().map_err(|err| ClosureGraduateError::Io {
+        path: dir.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_path_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_path_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const ET_DYN: u16 = 3;
+    const EM_X86_64: u16 = 62;
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const PT_PHDR: u32 = 6;
+    const PF_R: u32 = 4;
+    const SHT_STRTAB: u32 = 3;
+    const SHT_DYNAMIC: u32 = 6;
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_STRTAB: u64 = 5;
+    const DT_STRSZ: u64 = 10;
+    const DT_RUNPATH: u64 = 29;
+    const ELF64_SHDR_BYTES: usize = 64;
+    const ELF64_DYN_BYTES: usize = 16;
+
+    fn align_up(val: u64, align: u64) -> u64 {
+        let rem = val % align;
+        if rem == 0 { val } else { val + (align - rem) }
+    }
+
+    fn write_u16_le(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u64_le(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_phdr(buf: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_offset: u64, p_size: u64, p_align: u64) {
+        write_u32_le(buf, off, p_type);
+        write_u32_le(buf, off + 4, p_flags);
+        write_u64_le(buf, off + 8, p_offset);
+        write_u64_le(buf, off + 16, p_offset);
+        write_u64_le(buf, off + 24, p_offset);
+        write_u64_le(buf, off + 32, p_size);
+        write_u64_le(buf, off + 40, p_size);
+        write_u64_le(buf, off + 48, p_align);
+    }
+
+    fn build_synthetic_elf64(e_machine: u16, interp: Option<&str>, runpath: Option<&str>, needed: &[&str]) -> Vec<u8> {
+        let mut dynstr: Vec<u8> = vec![0];
+        let mut needed_offs = Vec::new();
+        for item in needed {
+            let off = dynstr.len() as u64;
+            dynstr.extend_from_slice(item.as_bytes());
+            dynstr.push(0);
+            needed_offs.push(off);
+        }
+        let runpath_off = runpath.map(|rp| {
+            let off = dynstr.len() as u64;
+            dynstr.extend_from_slice(rp.as_bytes());
+            dynstr.push(0);
+            off
+        });
+
+        let ph_count: u16 = if interp.is_some() { 4 } else { 3 };
+        let phoff: u64 = 64;
+        let ph_size: u64 = u64::from(ph_count) * ELF64_PHDR_BYTES as u64;
+        let mut cursor = align_up(phoff + ph_size, 16);
+
+        let interp_span = interp.map(|s| {
+            let start = cursor;
+            let len = (s.len() + 1) as u64;
+            cursor = align_up(start + len, 16);
+            (start, len, s)
+        });
+
+        let dynstr_off = cursor;
+        let dynstr_len = dynstr.len() as u64;
+        cursor = align_up(dynstr_off + dynstr_len, 16);
+
+        let mut dyn_entries = Vec::new();
+        for off in needed_offs {
+            dyn_entries.push((DT_NEEDED, off));
+        }
+        if let Some(off) = runpath_off {
+            dyn_entries.push((DT_RUNPATH, off));
+        }
+        dyn_entries.push((DT_STRTAB, dynstr_off));
+        dyn_entries.push((DT_STRSZ, dynstr_len));
+        dyn_entries.push((DT_NULL, 0));
+
+        let dyn_off = cursor;
+        let dyn_len = (dyn_entries.len() * ELF64_DYN_BYTES) as u64;
+        cursor = align_up(dyn_off + dyn_len, 16);
+
+        let load_size = cursor;
+        let shoff = align_up(load_size, 8);
+        let shnum: u16 = 4;
+        let total_size = (shoff as usize) + usize::from(shnum) * ELF64_SHDR_BYTES;
+        let mut img = vec![0u8; total_size];
+
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[5] = ELFDATA2LSB;
+        img[6] = 1;
+        write_u16_le(&mut img, 16, ET_DYN);
+        write_u16_le(&mut img, 18, e_machine);
+        write_u32_le(&mut img, 20, 1);
+        write_u64_le(&mut img, 32, phoff);
+        write_u64_le(&mut img, 40, shoff);
+        write_u16_le(&mut img, 52, ELF64_HEADER_SIZE_BYTES as u16);
+        write_u16_le(&mut img, 54, ELF64_PHDR_BYTES as u16);
+        write_u16_le(&mut img, 56, ph_count);
+        write_u16_le(&mut img, 58, ELF64_SHDR_BYTES as u16);
+        write_u16_le(&mut img, 60, shnum);
+
+        let mut ph_idx = 0usize;
+        write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_BYTES, PT_PHDR, PF_R, phoff, ph_size, 8);
+        ph_idx += 1;
+
+        if let Some((ioff, ilen, istr)) = interp_span {
+            img[ioff as usize..(ioff as usize) + istr.len()].copy_from_slice(istr.as_bytes());
+            img[(ioff as usize) + istr.len()] = 0;
+            write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_BYTES, PT_INTERP, PF_R, ioff, ilen, 1);
+            ph_idx += 1;
+        }
+
+        write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_BYTES, PT_LOAD, PF_R, 0, load_size, 0x1000);
+        ph_idx += 1;
+
+        write_phdr(&mut img, (phoff as usize) + ph_idx * ELF64_PHDR_BYTES, PT_DYNAMIC, PF_R, dyn_off, dyn_len, 8);
+
+        img[dynstr_off as usize..(dynstr_off + dynstr_len) as usize].copy_from_slice(&dynstr);
+        for (idx, (tag, val)) in dyn_entries.iter().enumerate() {
+            let base = (dyn_off as usize) + idx * ELF64_DYN_BYTES;
+            write_u64_le(&mut img, base, *tag);
+            write_u64_le(&mut img, base + 8, *val);
+        }
+
+        if let Some((ioff, ilen, _)) = interp_span {
+            let s1 = (shoff as usize) + ELF64_SHDR_BYTES;
+            write_u32_le(&mut img, s1 + 4, 1);
+            write_u64_le(&mut img, s1 + 16, ioff);
+            write_u64_le(&mut img, s1 + 24, ioff);
+            write_u64_le(&mut img, s1 + 32, ilen);
+        }
+        let s2 = (shoff as usize) + 2 * ELF64_SHDR_BYTES;
+        write_u32_le(&mut img, s2 + 4, SHT_STRTAB);
+        write_u64_le(&mut img, s2 + 16, dynstr_off);
+        write_u64_le(&mut img, s2 + 24, dynstr_off);
+        write_u64_le(&mut img, s2 + 32, dynstr_len);
+
+        let s3 = (shoff as usize) + 3 * ELF64_SHDR_BYTES;
+        write_u32_le(&mut img, s3 + 4, SHT_DYNAMIC);
+        write_u64_le(&mut img, s3 + 16, dyn_off);
+        write_u64_le(&mut img, s3 + 24, dyn_off);
+        write_u64_le(&mut img, s3 + 32, dyn_len);
+        write_u32_le(&mut img, s3 + 40, 2);
+        write_u64_le(&mut img, s3 + 56, ELF64_DYN_BYTES as u64);
+
+        img
+    }
+
+    fn unlock_writable_recursive(path: &Path) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            let _ = set_path_mode(path, 0o755);
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    unlock_writable_recursive(&entry.path());
+                }
+            }
+        } else {
+            let _ = set_path_mode(path, 0o644);
+        }
+    }
+
+    #[test]
+    fn discover_closure_handles_cycles_deterministically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+
+        let entry_a = "aaaa1111aaaa1111aaaa1111aaaa1111-cycle-a-1.0";
+        let entry_b = "bbbb2222bbbb2222bbbb2222bbbb2222-cycle-b-1.0";
+        fs::create_dir_all(fake_nix.join(entry_a).join("bin")).expect("mkdir a");
+        fs::create_dir_all(fake_nix.join(entry_b).join("bin")).expect("mkdir b");
+
+        fs::write(fake_nix.join(entry_a).join("bin/run-a"), format!("#!/nix/store/{entry_b}/bin/run-b\n"))
+            .expect("write a");
+        fs::write(fake_nix.join(entry_b).join("bin/run-b"), format!("#!/nix/store/{entry_a}/bin/run-a\n"))
+            .expect("write b");
+
+        let graph =
+            discover_transitive_closure(&[fake_nix.join(entry_a)], &dest_store, &[], DEFAULT_MAX_CLOSURE_ENTRIES)
+                .expect("cycle-safe discovery must succeed");
+
+        assert_eq!(graph.topological_entries.len(), 2);
+        assert_eq!(graph.cycles_broken, 1);
+        assert_eq!(graph.topological_entries, vec![entry_a.to_string(), entry_b.to_string()]);
+    }
+
+    #[test]
+    fn allowlist_writer_enforces_hard_bpf_ceiling_and_writes_0644_sorted_digests() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_file = temp.path().join("trusted-digests.txt");
+
+        let mut too_many: BTreeSet<String> = BTreeSet::new();
+        for idx in 0..=MAX_BPF_LSM_ALLOWLIST_DIGESTS {
+            too_many.insert(format!("{idx:064x}"));
+        }
+        let err = write_bpf_lsm_allowlist_atomic(&out_file, &too_many, MAX_BPF_LSM_ALLOWLIST_DIGESTS)
+            .expect_err("16,385 digests must fail closed");
+        assert_eq!(err, ClosureGraduateError::AllowlistLimitExceeded {
+            count: MAX_BPF_LSM_ALLOWLIST_DIGESTS + 1,
+            limit: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        });
+        assert!(!out_file.exists(), "allowlist file must not be created on cap failure");
+
+        let mut valid: BTreeSet<String> = BTreeSet::new();
+        valid.insert("b".repeat(64));
+        valid.insert("a".repeat(64));
+        let count = write_bpf_lsm_allowlist_atomic(&out_file, &valid, MAX_BPF_LSM_ALLOWLIST_DIGESTS)
+            .expect("valid allowlist must write atomically");
+        assert_eq!(count, 2);
+
+        let content = fs::read_to_string(&out_file).expect("read allowlist");
+        assert_eq!(content, format!("{}\n{}\n", "a".repeat(64), "b".repeat(64)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_file).expect("stat allowlist").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+    }
+
+    #[test]
+    fn graduate_closure_rejects_nix_store_dest_and_max_entries_overflow() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let entry_a = "aaaa1111aaaa1111aaaa1111aaaa1111-app-1.0";
+        let entry_b = "bbbb2222bbbb2222bbbb2222bbbb2222-dep-1.0";
+        fs::create_dir_all(fake_nix.join(entry_a).join("bin")).expect("mkdir a");
+        fs::create_dir_all(fake_nix.join(entry_b).join("bin")).expect("mkdir b");
+        fs::write(fake_nix.join(entry_a).join("bin/wrapper"), format!("#!/nix/store/{entry_b}/bin/helper\n"))
+            .expect("write wrapper");
+        fs::write(fake_nix.join(entry_b).join("bin/helper"), "#!/bin/sh\necho ok\n").expect("write helper");
+
+        let root_vec = vec![fake_nix.join(entry_a)];
+        let nix_err = graduate_closure(&GraduateClosureRequest {
+            root_paths: &root_vec,
+            dest_store: Path::new("/nix/store"),
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 16,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("targeting /nix/store must fail closed");
+        assert!(matches!(nix_err, ClosureGraduateError::InvalidDestStore(_)));
+
+        let bound_err = graduate_closure(&GraduateClosureRequest {
+            root_paths: &root_vec,
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 1,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("exceeding max_entries must fail closed");
+        assert_eq!(bound_err, ClosureGraduateError::MaxEntriesExceeded { limit: 1 });
+    }
+
+    #[test]
+    fn graduate_closure_end_to_end_and_missing_runpath_fails_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let allowlist = temp.path().join("trusted-digests.txt");
+
+        let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+        let openssl = "bbbb2222bbbb2222bbbb2222bbbb2222-openssl-3.6.3";
+        let app = "cccc3333cccc3333cccc3333cccc3333-app-1.0";
+
+        fs::create_dir_all(fake_nix.join(glibc).join("lib")).expect("mkdir glibc");
+        let ld_elf = build_synthetic_elf64(EM_X86_64, None, None, &[]);
+        fs::write(fake_nix.join(glibc).join("lib/ld-linux-x86-64.so.2"), &ld_elf).expect("write ld");
+
+        fs::create_dir_all(fake_nix.join(app).join("bin")).expect("mkdir app");
+        let app_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{glibc}/lib:/nix/store/{openssl}/lib")),
+            &["libc.so.6", "libcrypto.so.3"],
+        );
+        fs::write(fake_nix.join(app).join("bin/app"), &app_elf).expect("write app");
+        let _ = set_path_mode(&fake_nix.join(app).join("bin/app"), 0o755);
+
+        let key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let roots = vec![fake_nix.join(app)];
+
+        // Negative: openssl-3.6.3 is missing -> RUNPATH completeness fails closed.
+        let missing_err = graduate_closure(&GraduateClosureRequest {
+            root_paths: &roots,
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: Some(RelocateProvenanceOptions {
+                hw_attestation_kind: HwAttestationKind::Tpm2,
+                hw_attestation_digest: None,
+                signing_key: &key,
+            }),
+            allowlist_out: Some(&allowlist),
+            max_entries: 128,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("missing openssl-3.6.3 RUNPATH dir must fail closed");
+        assert!(matches!(missing_err, ClosureGraduateError::MissingRunpathDependency { .. }));
+        assert!(!allowlist.exists(), "allowlist must not be emitted on RUNPATH failure");
+
+        // Now materialize openssl-3.6.3 and re-run: app & glibc are skipped without mutation,
+        // openssl is graduated, RUNPATH completeness passes, and allowlist is written.
+        fs::create_dir_all(fake_nix.join(openssl).join("lib")).expect("mkdir openssl");
+        let ssl_so = build_synthetic_elf64(EM_X86_64, None, Some(&format!("/nix/store/{glibc}/lib")), &["libc.so.6"]);
+        fs::write(fake_nix.join(openssl).join("lib/libcrypto.so.3"), &ssl_so).expect("write libcrypto");
+
+        let witness = graduate_closure(&GraduateClosureRequest {
+            root_paths: &roots,
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: Some(RelocateProvenanceOptions {
+                hw_attestation_kind: HwAttestationKind::Tpm2,
+                hw_attestation_digest: None,
+                signing_key: &key,
+            }),
+            allowlist_out: Some(&allowlist),
+            max_entries: 128,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect("closure graduation must succeed once openssl-3.6.3 exists");
+
+        assert_eq!(witness.total_entries(), 3);
+        assert_eq!(witness.graduated_count(), 1);
+        assert_eq!(witness.skipped_existing_count(), 2);
+        assert_eq!(witness.elf_files_verified(), 3);
+        assert_eq!(witness.interp_paths_verified(), 1);
+        assert_eq!(witness.runpath_dirs_verified(), 3);
+        assert_eq!(witness.stamped_elf_digests().len(), 1);
+        assert!(allowlist.is_file());
+
+        unlock_writable_recursive(&dest_store);
+    }
+}

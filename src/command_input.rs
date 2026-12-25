@@ -118,6 +118,7 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
         | StoreAction::AddPath { .. }
         | StoreAction::Adopt { .. }
         | StoreAction::Relocate { .. }
+        | StoreAction::GraduateClosure { .. }
         | StoreAction::VerifyTcb { .. }
         | StoreAction::VerifyGuestImage { .. }
         | StoreAction::PublishUserStore { .. }

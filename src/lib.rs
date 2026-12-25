@@ -1861,6 +1861,7 @@ pub mod ca_tree_cmd;
 pub mod cargo_full_executor;
 pub mod cargo_lock_lowering;
 pub mod cas_test_runner;
+pub mod closure_graduate;
 pub mod closure_minify;
 pub mod composefs_store;
 pub mod cpp_abi_pipeline;

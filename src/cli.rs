@@ -5420,6 +5420,59 @@ pub enum StoreAction {
         #[arg(long)]
         adopt: bool,
     },
+    /// Discover, immutably relocate in parallel, RUNPATH-verify, optionally TPM2-stamp &
+    /// BPF-LSM-allowlist, and adopt a complete transitive store closure into `--dest-store`
+    #[command(name = "graduate-closure")]
+    GraduateClosure {
+        /// One or more concrete root store paths (e.g. `/nix/store/<32>-<name>` or
+        /// `/mantle/store/<32>-<name>`)
+        #[arg(required = true, num_args = 1..)]
+        root_paths: Vec<PathBuf>,
+
+        /// Destination store root (default `/mantle/store`; never `/nix/store`)
+        #[arg(long = "dest-store", default_value = "/mantle/store")]
+        dest_store: PathBuf,
+
+        /// Optional additional source store directory searched for transitive dependencies
+        /// (repeatable; parent directories of root paths are searched automatically)
+        #[arg(long = "source-store")]
+        source_stores: Vec<PathBuf>,
+
+        /// Optional hardware attestation root kind (`tpm2`, `apple_m1n1`, `software_ephemeral`) to
+        /// stamp executable ELF64 binaries with `.note.mantle.provenance` + `MANTLEPROV01`
+        #[arg(long = "stamp-hw-kind", value_parser = ["tpm2", "apple_m1n1", "software_ephemeral"])]
+        stamp_hw_kind: Option<String>,
+
+        /// Optional 64-hex BLAKE3 hardware attestation digest (defaults to BLAKE3 of final path)
+        #[arg(long = "hw-digest")]
+        hw_digest: Option<String>,
+
+        /// Optional Ed25519 signing key file (32 raw bytes or 64 hex chars) for `--stamp-hw-kind`
+        #[arg(long = "signing-key-file")]
+        signing_key_file: Option<PathBuf>,
+
+        /// Atomically write sorted unique lowercase 64-hex `MANTLEPROV01` digests (`0644`) for
+        /// BPF-LSM allowlisting (enforces the 16,384 map ceiling fail-closed)
+        #[arg(long = "allowlist-out")]
+        allowlist_out: Option<PathBuf>,
+
+        /// Bounded worker thread count for parallel relocation (`1..=64`)
+        #[arg(short = 'j', long = "jobs")]
+        jobs: Option<usize>,
+
+        /// Maximum transitive closure entries permitted (`1..=65536`)
+        #[arg(long = "max-entries", default_value_t = crate::closure_graduate::DEFAULT_MAX_CLOSURE_ENTRIES)]
+        max_entries: usize,
+
+        /// Maximum unique `MANTLEPROV01` digests permitted in the BPF-LSM allowlist (`1..=16384`)
+        #[arg(long = "max-allowlist-digests", default_value_t = crate::closure_graduate::MAX_BPF_LSM_ALLOWLIST_DIGESTS)]
+        max_allowlist_digests: usize,
+
+        /// Automatically adopt all newly graduated entries into Mantle's local `pathinfo.redb`
+        /// state directory (also enabled automatically whenever `--state-dir` is passed)
+        #[arg(long)]
+        adopt: bool,
+    },
     /// Verify a Mantle CA-store Fleet Security TCB directory (`fleet-tcb-pins.json` + all 4 fat
     /// `.npkg` v3 bundles) fail-closed
     VerifyTcb {
@@ -7079,6 +7132,7 @@ fn store_command_label(action: &StoreAction) -> &'static str {
         StoreAction::AddPath { .. } => "store.add-path",
         StoreAction::Adopt { .. } => "store.adopt",
         StoreAction::Relocate { .. } => "store.relocate",
+        StoreAction::GraduateClosure { .. } => "store.graduate-closure",
         StoreAction::VerifyTcb { .. } => "store.verify-tcb",
         StoreAction::VerifyGuestImage { .. } => "store.verify-guest-image",
         StoreAction::PublishUserStore { .. } => "store.publish-user-store",
@@ -7617,6 +7671,39 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
                 hw_digest: hw_digest.as_deref(),
                 signing_key_file: signing_key_file.as_deref(),
                 preserve_basename: *preserve_basename,
+                adopt_state_dir: if args.state_dir.is_some() || *adopt {
+                    Some(&ctx.resolved_state_dir)
+                } else {
+                    None
+                },
+                backend: ctx.store_backend,
+                base_state_dirs: &ctx.base_state_dirs,
+                source_admission: ctx.store_source_admission().as_ref(),
+                is_json_output: ctx.json,
+            }),
+            StoreAction::GraduateClosure {
+                root_paths,
+                dest_store,
+                source_stores,
+                stamp_hw_kind,
+                hw_digest,
+                signing_key_file,
+                allowlist_out,
+                jobs,
+                max_entries,
+                max_allowlist_digests,
+                adopt,
+            } => store_cmd::cmd_store_graduate_closure(store_cmd::StoreGraduateClosureCliRequest {
+                root_paths,
+                dest_store,
+                source_stores,
+                stamp_hw_kind: stamp_hw_kind.as_deref(),
+                hw_digest: hw_digest.as_deref(),
+                signing_key_file: signing_key_file.as_deref(),
+                allowlist_out: allowlist_out.as_deref(),
+                max_jobs: jobs.unwrap_or_else(crate::closure_graduate::default_worker_jobs),
+                max_entries: *max_entries,
+                max_allowlist_digests: *max_allowlist_digests,
                 adopt_state_dir: if args.state_dir.is_some() || *adopt {
                     Some(&ctx.resolved_state_dir)
                 } else {
@@ -21551,6 +21638,47 @@ mod eval_cache_cli_tests {
         assert!(matches!(relocate_alias.command, Command::Store {
             action: StoreAction::Relocate { .. }
         }));
+
+        let graduate = parse_eval_args(&[
+            "mantle",
+            "store",
+            "graduate-closure",
+            "/nix/store/0000000000000000000000000000000a-demo",
+            "--dest-store",
+            "/mantle/store",
+            "--stamp-hw-kind",
+            "tpm2",
+            "--allowlist-out",
+            "/tmp/trusted-digests.txt",
+            "--jobs",
+            "4",
+            "--state-dir",
+            "/tmp/mantle-state",
+            "--json",
+        ])
+        .expect("store graduate-closure must parse");
+        assert!(graduate.json);
+        assert_eq!(graduate.state_dir, Some(PathBuf::from("/tmp/mantle-state")));
+        match graduate.command {
+            Command::Store {
+                action:
+                    StoreAction::GraduateClosure {
+                        root_paths,
+                        dest_store,
+                        stamp_hw_kind,
+                        allowlist_out,
+                        jobs,
+                        ..
+                    },
+            } => {
+                assert_eq!(root_paths, vec![PathBuf::from("/nix/store/0000000000000000000000000000000a-demo")]);
+                assert_eq!(dest_store, PathBuf::from("/mantle/store"));
+                assert_eq!(stamp_hw_kind.as_deref(), Some("tpm2"));
+                assert_eq!(allowlist_out, Some(PathBuf::from("/tmp/trusted-digests.txt")));
+                assert_eq!(jobs, Some(4));
+            }
+            other => panic!("expected StoreAction::GraduateClosure, got {other:?}"),
+        }
 
         let verify_tcb = parse_eval_args(&[
             "mantle",
