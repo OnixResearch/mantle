@@ -1,0 +1,206 @@
+{
+  "schema": "mantle.v4-benchmark-report.v1",
+  "repo": "OnixResearch/mantle",
+  "git_rev": "0b38bd767",
+  "git_rev_full": "0b38bd7675f97b76f91dedf14f575ecd143da687",
+  "timestamp_utc": "2026-12-25T20:26:09Z",
+  "host": {
+    "hostname": "britton-desktop",
+    "os": "NixOS",
+    "kernel": "6.18.60",
+    "cpu_logical_cores": 32
+  },
+  "mantle_binary": {
+    "path": "/tmp/m9-bench-target/release/mantle",
+    "version": "mantle 0.1.0",
+    "build_profile": "release"
+  },
+  "nix_invocations": 0,
+  "ephemeral_workspace_cleaned": true,
+  "total_suite_elapsed_ms": 3908.841,
+  "ok": true,
+  "benchmarks": {
+    "b1_batched_parallel_store_adopt": {
+      "id": "B1_batched_parallel_store_adopt",
+      "milestone": "M2",
+      "entry_count": 256,
+      "sequential_comparison_count": 32,
+      "fixture_generation_ms": 959.487,
+      "total_nar_bytes": 11901632,
+      "total_nar_mb": 11.902,
+      "total_nar_mib": 11.35,
+      "total_cross_references_detected": 765,
+      "cold_batch": {
+        "entries_adopted": 256,
+        "entries_skipped": 0,
+        "elapsed_ms": 85.396,
+        "ms_per_path": 0.334,
+        "paths_per_sec": 2997.798,
+        "mb_per_sec": 139.37,
+        "mib_per_sec": 132.913
+      },
+      "warm_readopt_skip": {
+        "entries_adopted": 0,
+        "entries_skipped": 256,
+        "elapsed_ms": 9.59,
+        "ms_per_path": 0.037,
+        "paths_per_sec": 26694.473,
+        "speedup_vs_cold_x": 8.905
+      },
+      "sequential_single_path": {
+        "entries_adopted": 32,
+        "total_nar_bytes": 1486528,
+        "elapsed_ms": 245.025,
+        "ms_per_path": 7.657,
+        "paths_per_sec": 130.599,
+        "mb_per_sec": 6.067,
+        "projected_256_entries_ms": 1960.192
+      },
+      "batch_speedup_vs_sequential_x": 22.954,
+      "ok": true
+    },
+    "b2_parallel_transitive_closure_graduation": {
+      "id": "B2_parallel_transitive_closure_graduation",
+      "milestone": "M1",
+      "root_store_path": "/nix/store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin",
+      "root_package": "9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin",
+      "stamp_hw_kind": "software_ephemeral",
+      "receipt_schema": "mantle.store-graduate-closure-receipt.v1",
+      "closure_blake3_hex": "9ef5d182df04a13e4dd2eb220cc0697508ac1e354d5160e71864dc47c695a2e0",
+      "cold_graduation": {
+        "total_entries": 4,
+        "graduated_count": 4,
+        "skipped_existing_count": 0,
+        "cycles_broken": 0,
+        "adopted_count": 4,
+        "topological_entries": [
+          "pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57",
+          "90slnrlyxdl8yamw602y236fa8jcyxwd-oniguruma-6.9.10-lib",
+          "hcagcif4hcac22rrspzgg8p9g0aqs741-jq-1.8.2",
+          "9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin"
+        ],
+        "total_nar_bytes": 36830944,
+        "total_nar_mb": 36.831,
+        "elf_files_processed": 289,
+        "elf_files_relocated": 7,
+        "elf_files_verified": 289,
+        "elf_executables_stamped": 5,
+        "runpath_dirs_verified": 20,
+        "interp_paths_verified": 5,
+        "scripts_rewritten": 0,
+        "symlinks_retargeted": 0,
+        "allowlist_digest_count": 3,
+        "elapsed_ms": 411.238,
+        "entries_per_sec": 9.727,
+        "mb_per_sec": 89.561,
+        "graduated_binary_exec_verified": true,
+        "graduated_binary_exec_probe": "/tmp/mantle-v4-bench-20261225152605287153480/b2/mantle-store/9l0j15jg8634hkb6d4c9y95mpxl0nhrd-jq-1.8.2-bin/bin/jq --version"
+      },
+      "warm_idempotent_skip": {
+        "total_entries": 4,
+        "graduated_count": 0,
+        "skipped_existing_count": 4,
+        "elapsed_ms": 27.58,
+        "entries_per_sec": 145.033,
+        "speedup_vs_cold_x": 14.911
+      },
+      "ok": true
+    },
+    "b3_immutable_single_entry_relocation": {
+      "id": "B3_immutable_single_entry_relocation",
+      "milestone": "M1-M3",
+      "source_path": "/nix/store/yn2n603bacr51pigr0d9ldx7bcd51vlh-ripgrep-15.2.0",
+      "source_package": "yn2n603bacr51pigr0d9ldx7bcd51vlh-ripgrep-15.2.0",
+      "dest_path": "/tmp/mantle-v4-bench-20261225152605287153480/b3/mantle-store/y531vml1j3wx0m58dkr60d6gipbflz21-ripgrep-15.2.0",
+      "receipt_schema": "mantle.store-relocate-receipt.v1",
+      "nar_size": 7074864,
+      "nar_mb": 7.075,
+      "nar_blake3": "168398830476ef153d48b1d9d9028cf1fc13dd07c17481343465a10eebbeb6cf",
+      "elf_files_processed": 1,
+      "elf_files_relocated": 1,
+      "scripts_rewritten": 0,
+      "symlinks_retargeted": 0,
+      "non_elf_files_copied": 4,
+      "read_only_enforced": true,
+      "elapsed_ms": 19.404,
+      "mb_per_sec": 364.609,
+      "source_immutable_verified": true,
+      "source_main_bin_sha256": "514daa0b0038c7bfd3b0cd6606807f8f065a4982802b0e67d6e63bfdbf0dc5e8",
+      "fail_closed_rerun_collision": {
+        "verified": true,
+        "exit_code": 1,
+        "elapsed_ms": 35.946,
+        "dest_preserved": true,
+        "error_excerpt": "{\"error\":\"refusing to overwrite existing store entry '/tmp/mantle-v4-bench-20261225152605287153480/b3/mantle-store/y531vml1j3wx0m58dkr60d6gipbflz21-ripgrep-15.2.0' (strict immutability: in-place mutation is forbidden)\",\"code\":1,\"kind\":\"build\"}"
+      },
+      "ok": true
+    },
+    "b4_zero_nix_devshell_and_nickel_eval": {
+      "id": "B4_zero_nix_devshell_and_nickel_eval",
+      "milestone": "M5",
+      "nix_invocations": 0,
+      "devshell_ncl": "mantle.devshell.ncl",
+      "mantle_shell_nu": "benchmarks/mantle_shell.nu",
+      "nickel_bin": "/nix/store/pac5iqpjwzikq5gagg3vp3bcr6fj6ahh-nickel-1.18.0/bin/nickel",
+      "devshell_cold": {
+        "ok": true,
+        "nix_invocations": 0,
+        "config_source": "nickel_export",
+        "cache_hit": false,
+        "wall_ms": 537.157,
+        "internal_elapsed_ms": 514.291
+      },
+      "devshell_warm": {
+        "all_cache_hit": true,
+        "nix_invocations": 0,
+        "wall": {
+          "runs": 5,
+          "samples_ms": [
+            44.673,
+            25.757,
+            23.241,
+            21.85,
+            19.838
+          ],
+          "min_ms": 19.838,
+          "median_ms": 23.241,
+          "mean_ms": 27.072,
+          "max_ms": 44.673
+        },
+        "internal": {
+          "runs": 5,
+          "samples_ms": [
+            16.749,
+            11.007,
+            10.23,
+            10.184,
+            9.241
+          ],
+          "min_ms": 9.241,
+          "median_ms": 10.23,
+          "mean_ms": 11.482,
+          "max_ms": 16.749
+        }
+      },
+      "nickel_typecheck_and_eval": {
+        "nix_invocations": 0,
+        "cold_wall_ms": 15.045,
+        "warm_wall": {
+          "runs": 5,
+          "samples_ms": [
+            15.496,
+            14.135,
+            13.824,
+            13.759,
+            13.714
+          ],
+          "min_ms": 13.714,
+          "median_ms": 13.824,
+          "mean_ms": 14.186,
+          "max_ms": 15.496
+        }
+      },
+      "ok": true
+    }
+  }
+}
