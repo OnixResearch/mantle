@@ -34,6 +34,7 @@ use tokio::task::JoinSet;
 use tracing::info;
 
 use crate::Error;
+use crate::EvalParallelismLimits;
 use crate::derivation_file;
 use crate::resolve_eval_parallelism;
 
@@ -221,7 +222,10 @@ impl<'a> EvalStreamState<'a> {
         root_set: RootSet,
         file_resolver: derivation_file::DerivationFileResolver,
     ) -> Result<Self, Error> {
-        let eval_parallelism_u32 = resolve_eval_parallelism(request.max_jobs, root_set.root_count());
+        let eval_parallelism_u32 = resolve_eval_parallelism(EvalParallelismLimits {
+            max_jobs: request.max_jobs,
+            requested_root_count: root_set.root_count(),
+        });
         let eval_parallelism = usize::try_from(eval_parallelism_u32)
             .map_err(|_| Error::Internal("evaluation parallelism does not fit usize".to_string()))?;
         let selected_roots = root_set.roots();

@@ -189,7 +189,15 @@ fn whole_output_hit_case() -> BenchCase {
         store_prefix: "/crunch/store".to_owned(),
         outputs: vec![sender_output],
     };
-    build_case("whole-output-hit", sender, receiver, receiver_store, Vec::new(), HashSet::new(), 0)
+    build_case(BenchCaseSpec {
+        name: "whole-output-hit",
+        sender,
+        receiver,
+        receiver_store,
+        receiver_frontiers: Vec::new(),
+        frontier_complete_outputs: HashSet::new(),
+        expected_coarse_bytes: 0,
+    })
 }
 
 fn subtree_unmatched_dirs() -> Vec<ArtifactNode> {
@@ -248,15 +256,15 @@ fn subtree_hit_case() -> BenchCase {
         .extend(shared_a_nested_dirs.iter().map(|node| frontier_summary(&receiver_output.output_id, node)));
     receiver_frontiers
         .extend(shared_b_nested_dirs.iter().map(|node| frontier_summary(&receiver_output.output_id, node)));
-    build_case(
-        "subtree-hit",
+    build_case(BenchCaseSpec {
+        name: "subtree-hit",
         sender,
         receiver,
         receiver_store,
         receiver_frontiers,
-        HashSet::from([receiver_output.output_id.clone()]),
-        16_384,
-    )
+        frontier_complete_outputs: HashSet::from([receiver_output.output_id.clone()]),
+        expected_coarse_bytes: 16_384,
+    })
 }
 
 fn blob_hit_case() -> BenchCase {
@@ -299,15 +307,15 @@ fn blob_hit_case() -> BenchCase {
         frontier_summary(&receiver_output.output_id, &unmatched_d),
     ];
     debug_assert_eq!(receiver_frontiers.len(), 5);
-    build_case(
-        "blob-hit",
+    build_case(BenchCaseSpec {
+        name: "blob-hit",
         sender,
         receiver,
         receiver_store,
         receiver_frontiers,
-        HashSet::from([receiver_output.output_id.clone()]),
-        32_768,
-    )
+        frontier_complete_outputs: HashSet::from([receiver_output.output_id.clone()]),
+        expected_coarse_bytes: 32_768,
+    })
 }
 
 fn chunk_hit_case() -> BenchCase {
@@ -356,15 +364,15 @@ fn chunk_hit_case() -> BenchCase {
         frontier_summary(&receiver_output.output_id, &unmatched_c),
     ];
     debug_assert_eq!(receiver_frontiers.len(), 4);
-    build_case(
-        "chunk-hit",
+    build_case(BenchCaseSpec {
+        name: "chunk-hit",
         sender,
         receiver,
         receiver_store,
         receiver_frontiers,
-        HashSet::from([receiver_output.output_id.clone()]),
-        262_144,
-    )
+        frontier_complete_outputs: HashSet::from([receiver_output.output_id.clone()]),
+        expected_coarse_bytes: 262_144,
+    })
 }
 
 fn cross_output_case() -> BenchCase {
@@ -418,19 +426,18 @@ fn cross_output_case() -> BenchCase {
         frontier_summary(&output_b.output_id, &unmatched_b),
         frontier_summary(&output_b.output_id, &local_shared_inner_b),
     ];
-    build_case(
-        "cross-output",
+    build_case(BenchCaseSpec {
+        name: "cross-output",
         sender,
         receiver,
         receiver_store,
         receiver_frontiers,
-        HashSet::from([output_a.output_id.clone(), output_b.output_id.clone()]),
-        139_264,
-    )
+        frontier_complete_outputs: HashSet::from([output_a.output_id.clone(), output_b.output_id.clone()]),
+        expected_coarse_bytes: 139_264,
+    })
 }
 
-#[allow(tigerstyle::too_many_parameters)] // fixture constructor threading test scenario parts
-fn build_case(
+struct BenchCaseSpec {
     name: &'static str,
     sender: ClosureFixture,
     receiver: ReceiverManifest,
@@ -438,25 +445,30 @@ fn build_case(
     receiver_frontiers: Vec<ReceiverFrontierSummary>,
     frontier_complete_outputs: HashSet<String>,
     expected_coarse_bytes: u64,
-) -> BenchCase {
-    let expected_full_bytes = closure_full_transfer_bytes(&sender);
-    let receiver_lossy_frontiers = receiver_frontiers.iter().map(lossy_frontier_summary).collect::<Vec<_>>();
+}
+
+fn build_case(spec: BenchCaseSpec) -> BenchCase {
+    let expected_full_bytes = closure_full_transfer_bytes(&spec.sender);
+    let receiver_lossy_frontiers = spec.receiver_frontiers.iter().map(lossy_frontier_summary).collect::<Vec<_>>();
     let receiver_probabilistic_frontiers =
-        receiver_frontiers.iter().map(probabilistic_frontier_summary).collect::<Vec<_>>();
-    assert!(expected_full_bytes >= expected_coarse_bytes, "coarse plan must not exceed full transfer");
-    assert_eq!(sender.store_prefix, receiver.store_prefix, "benchmark case prefixes must match");
-    assert_eq!(sender.store_prefix, receiver_store.store_prefix, "receiver store prefix must match sender");
+        spec.receiver_frontiers.iter().map(probabilistic_frontier_summary).collect::<Vec<_>>();
+    assert!(expected_full_bytes >= spec.expected_coarse_bytes, "coarse plan must not exceed full transfer");
+    assert_eq!(spec.sender.store_prefix, spec.receiver.store_prefix, "benchmark case prefixes must match");
+    assert_eq!(
+        spec.sender.store_prefix, spec.receiver_store.store_prefix,
+        "receiver store prefix must match sender"
+    );
     BenchCase {
-        name,
-        sender,
-        receiver,
-        receiver_store,
-        receiver_frontiers,
+        name: spec.name,
+        sender: spec.sender,
+        receiver: spec.receiver,
+        receiver_store: spec.receiver_store,
+        receiver_frontiers: spec.receiver_frontiers,
         receiver_lossy_frontiers,
         receiver_probabilistic_frontiers,
-        frontier_complete_outputs,
+        frontier_complete_outputs: spec.frontier_complete_outputs,
         expected_full_bytes,
-        expected_coarse_bytes,
+        expected_coarse_bytes: spec.expected_coarse_bytes,
     }
 }
 
@@ -536,7 +548,10 @@ impl BenchCase {
     }
 }
 
-#[allow(tigerstyle::platform_dependent_cast)] // known-bounded fixture values
+fn usize_to_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
 fn grouped_output_header_bytes(output: &OutputFixture, summaries: &[&ReceiverProbabilisticFrontierSummary]) -> u64 {
     debug_assert!(!summaries.is_empty());
     debug_assert!(!output.output_id.is_empty());
@@ -544,24 +559,22 @@ fn grouped_output_header_bytes(output: &OutputFixture, summaries: &[&ReceiverPro
         GroupedOutputHeaderMode::SeparateModeByte => 1u64,
         GroupedOutputHeaderMode::PackedModeInSummaryCount => 0u64,
     };
-    let summary_count_bytes = u64_varint_bytes(summaries.len() as u64);
+    let summary_count_bytes = u64_varint_bytes(usize_to_u64(summaries.len()));
     let coverage_count_bytes = explicit_complete_coverage_bytes(output, summaries);
     let split_count_bytes = mixed_root_child_split_count_bytes(output, summaries);
+    let header_counts = GroupedHeaderCounts {
+        split_count_bytes,
+        coverage_count_bytes,
+    };
     let nested_parent_ref_bytes = uniform_nested_parent_ordinal_bytes(output, summaries);
     let nested_descendant_stream_mode_bytes = nested_descendant_stream_mode_bytes(output, summaries);
     if can_pack_uniform_optional_filter_tag_in_small_header(output, summaries) {
         return 1u64.saturating_add(coverage_count_bytes);
     }
-    if can_pack_large_uniform_optional_filter_tag_in_grouped_header(summaries, split_count_bytes, coverage_count_bytes)
-    {
+    if can_pack_large_uniform_optional_filter_tag_in_grouped_header(summaries, header_counts) {
         return 1;
     }
-    if can_pack_large_uniform_optional_filter_tag_and_split_in_grouped_header(
-        output,
-        summaries,
-        split_count_bytes,
-        coverage_count_bytes,
-    ) {
+    if can_pack_large_uniform_optional_filter_tag_and_split_in_grouped_header(output, summaries, header_counts) {
         return 1;
     }
     if DEFAULT_GROUPED_OUTPUT_HEADER_MODE == GroupedOutputHeaderMode::PackedModeInSummaryCount
@@ -584,8 +597,6 @@ fn grouped_output_header_bytes(output: &OutputFixture, summaries: &[&ReceiverPro
         .saturating_add(nested_descendant_stream_mode_bytes)
 }
 
-#[allow(tigerstyle::platform_dependent_cast)] // known-bounded fixture values
-#[allow(tigerstyle::raw_arithmetic_overflow)] // wire-size calculations with known-valid ordering
 fn grouped_output_entry_bytes(output: &OutputFixture, summaries: &[&ReceiverProbabilisticFrontierSummary]) -> u64 {
     debug_assert!(!summaries.is_empty());
     debug_assert!(!output.output_id.is_empty());
@@ -594,8 +605,9 @@ fn grouped_output_entry_bytes(output: &OutputFixture, summaries: &[&ReceiverProb
             .iter()
             .fold(0u64, |total, summary| total.saturating_add(summary.wire_payload_bytes_with_ref_bytes(0)));
     }
-    if let Some(root_child_prefix_len) = complete_root_child_prefix_len(output, summaries) {
-        let root_child_prefix_len = root_child_prefix_len as usize;
+    if let Some(root_child_prefix_len) = complete_root_child_prefix_len(output, summaries)
+        && let Ok(root_child_prefix_len) = usize::try_from(root_child_prefix_len)
+    {
         let prefix_bytes = summaries[..root_child_prefix_len]
             .iter()
             .fold(0u64, |total, summary| total.saturating_add(summary.wire_payload_bytes_with_ref_bytes(0)));
@@ -639,6 +651,12 @@ fn grouped_output_entry_bytes(output: &OutputFixture, summaries: &[&ReceiverProb
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GroupedHeaderCounts {
+    split_count_bytes: u64,
+    coverage_count_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NestedSummaryRelativeRef {
     root_child_ordinal: u64,
     descendant_ordinal: u64,
@@ -653,7 +671,7 @@ fn nested_summary_relative_refs(output: &OutputFixture) -> Option<HashMap<B3Dige
         let mut descendant_ordinal = 0u64;
         collect_nested_summary_relative_refs(
             child,
-            root_child_ordinal as u64,
+            usize_to_u64(root_child_ordinal),
             &mut descendant_ordinal,
             &mut refs_by_digest,
         )?;
@@ -661,19 +679,19 @@ fn nested_summary_relative_refs(output: &OutputFixture) -> Option<HashMap<B3Dige
     Some(refs_by_digest)
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn collect_nested_summary_relative_refs(
-    node: &ArtifactNode,
+    root_node: &ArtifactNode,
     root_child_ordinal: u64,
     descendant_ordinal: &mut u64,
     refs_by_digest: &mut HashMap<B3Digest, NestedSummaryRelativeRef>,
 ) -> Option<()> {
     debug_assert!(*descendant_ordinal < u64::MAX);
     debug_assert!(refs_by_digest.len() < 1_000_000);
-    let ArtifactNode::Directory(directory) = node else {
+    let ArtifactNode::Directory(root_dir) = root_node else {
         return Some(());
     };
-    for child in &directory.children {
+    let mut stack: Vec<&ArtifactNode> = root_dir.children.iter().rev().collect();
+    while let Some(child) = stack.pop() {
         let ArtifactNode::Directory(child_directory) = child else {
             continue;
         };
@@ -685,7 +703,9 @@ fn collect_nested_summary_relative_refs(
             return None;
         }
         *descendant_ordinal = descendant_ordinal.saturating_add(1);
-        collect_nested_summary_relative_refs(child, root_child_ordinal, descendant_ordinal, refs_by_digest)?;
+        for grandchild in child_directory.children.iter().rev() {
+            stack.push(grandchild);
+        }
     }
     Some(())
 }
@@ -697,7 +717,6 @@ fn nested_summary_relative_ref_bytes(relative_ref: &NestedSummaryRelativeRef) ->
     u64_varint_bytes(relative_ref.root_child_ordinal).saturating_add(u64_varint_bytes(relative_ref.descendant_ordinal))
 }
 
-#[allow(tigerstyle::platform_dependent_cast)] // known-bounded fixture values
 fn uniform_nested_parent_ordinal_bytes(
     output: &OutputFixture,
     summaries: &[&ReceiverProbabilisticFrontierSummary],
@@ -708,15 +727,17 @@ fn uniform_nested_parent_ordinal_bytes(
     let Some(root_child_prefix_len) = complete_root_child_prefix_len(output, summaries) else {
         return 0;
     };
+    let Ok(root_child_prefix_len) = usize::try_from(root_child_prefix_len) else {
+        return 0;
+    };
     let Some(parent_ordinal) =
-        uniform_nested_parent_ordinal(&relative_refs_by_digest, summaries, root_child_prefix_len as usize)
+        uniform_nested_parent_ordinal(&relative_refs_by_digest, summaries, root_child_prefix_len)
     else {
         return 0;
     };
     u64_varint_bytes(parent_ordinal)
 }
 
-#[allow(tigerstyle::platform_dependent_cast)] // known-bounded fixture values
 fn nested_descendant_stream_mode_bytes(
     output: &OutputFixture,
     summaries: &[&ReceiverProbabilisticFrontierSummary],
@@ -727,7 +748,9 @@ fn nested_descendant_stream_mode_bytes(
     let Some(root_child_prefix_len) = complete_root_child_prefix_len(output, summaries) else {
         return 0;
     };
-    let root_child_prefix_len = root_child_prefix_len as usize;
+    let Ok(root_child_prefix_len) = usize::try_from(root_child_prefix_len) else {
+        return 0;
+    };
     if delta_coded_nested_descendant_ref_bytes(&relative_refs_by_digest, summaries, root_child_prefix_len).is_some() {
         return 1;
     }
@@ -736,7 +759,6 @@ fn nested_descendant_stream_mode_bytes(
     )
 }
 
-#[allow(tigerstyle::raw_arithmetic_overflow)] // wire-size delta with known-valid ordering
 fn delta_coded_nested_descendant_ref_bytes(
     relative_refs_by_digest: &HashMap<B3Digest, NestedSummaryRelativeRef>,
     summaries: &[&ReceiverProbabilisticFrontierSummary],
@@ -757,7 +779,7 @@ fn delta_coded_nested_descendant_ref_bytes(
                 if relative_ref.descendant_ordinal <= previous_descendant_ordinal {
                     return None;
                 }
-                relative_ref.descendant_ordinal - previous_descendant_ordinal
+                relative_ref.descendant_ordinal.saturating_sub(previous_descendant_ordinal)
             }
             None => relative_ref.descendant_ordinal,
         };
@@ -767,7 +789,6 @@ fn delta_coded_nested_descendant_ref_bytes(
     Some(total_ref_bytes)
 }
 
-#[allow(tigerstyle::raw_arithmetic_overflow)] // wire-size delta with known-valid ordering
 fn run_coded_nested_descendant_ref_bytes(
     relative_refs_by_digest: &HashMap<B3Digest, NestedSummaryRelativeRef>,
     summaries: &[&ReceiverProbabilisticFrontierSummary],
@@ -797,7 +818,7 @@ fn run_coded_nested_descendant_ref_bytes(
         if relative_ref.descendant_ordinal <= previous_descendant_ordinal_value {
             return None;
         }
-        let delta = relative_ref.descendant_ordinal - previous_descendant_ordinal_value;
+        let delta = relative_ref.descendant_ordinal.saturating_sub(previous_descendant_ordinal_value);
         total_ref_bytes = total_ref_bytes.saturating_add(u64_varint_bytes(delta));
         previous_descendant_ordinal = Some(relative_ref.descendant_ordinal);
     }
@@ -826,7 +847,6 @@ fn uniform_nested_parent_ordinal(
     shared_parent_ordinal
 }
 
-#[allow(tigerstyle::platform_dependent_cast)] // known-bounded fixture values
 fn complete_root_child_prefix_len(
     output: &OutputFixture,
     summaries: &[&ReceiverProbabilisticFrontierSummary],
@@ -834,14 +854,14 @@ fn complete_root_child_prefix_len(
     let ArtifactNode::Directory(directory) = &output.root else {
         return None;
     };
-    let root_child_count = directory.children.len() as u64;
-    if summaries.len() as u64 <= root_child_count {
+    let root_child_count = usize_to_u64(directory.children.len());
+    if usize_to_u64(summaries.len()) <= root_child_count {
         return None;
     }
     let root_child_ordinals = root_child_ordinal_map(output, root_child_count)?;
-    for (index, summary) in summaries.iter().take(root_child_count as usize).enumerate() {
+    for (index, summary) in summaries.iter().take(directory.children.len()).enumerate() {
         let ordinal = root_child_ordinals.get(&summary.directory_digest).copied()?;
-        if ordinal != index as u64 {
+        if ordinal != usize_to_u64(index) {
             return None;
         }
     }
@@ -936,39 +956,37 @@ fn grouped_optional_filter_tag_bytes(summaries: &[&ReceiverProbabilisticFrontier
 
 fn can_pack_large_uniform_optional_filter_tag_in_grouped_header(
     summaries: &[&ReceiverProbabilisticFrontierSummary],
-    split_count_bytes: u64,
-    coverage_count_bytes: u64,
+    counts: GroupedHeaderCounts,
 ) -> bool {
     if DEFAULT_GROUPED_OUTPUT_HEADER_MODE != GroupedOutputHeaderMode::PackedModeInSummaryCount {
         return false;
     }
-    if split_count_bytes != 0 {
+    if counts.split_count_bytes != 0 {
         return false;
     }
-    if coverage_count_bytes != 0 {
+    if counts.coverage_count_bytes != 0 {
         return false;
     }
     if shared_uniform_optional_filter_tag_bytes(summaries) != Some(1) {
         return false;
     }
-    (summaries.len() as u64) <= 31
+    usize_to_u64(summaries.len()) <= 31
 }
 
 fn can_pack_large_uniform_optional_filter_tag_and_split_in_grouped_header(
     output: &OutputFixture,
     summaries: &[&ReceiverProbabilisticFrontierSummary],
-    split_count_bytes: u64,
-    coverage_count_bytes: u64,
+    counts: GroupedHeaderCounts,
 ) -> bool {
     debug_assert!(!summaries.is_empty());
     debug_assert!(!output.output_id.is_empty());
     if DEFAULT_GROUPED_OUTPUT_HEADER_MODE != GroupedOutputHeaderMode::PackedModeInSummaryCount {
         return false;
     }
-    if split_count_bytes == 0 {
+    if counts.split_count_bytes == 0 {
         return false;
     }
-    if coverage_count_bytes != 0 {
+    if counts.coverage_count_bytes != 0 {
         return false;
     }
     if shared_uniform_optional_filter_tag_bytes(summaries) != Some(1) {
@@ -977,7 +995,7 @@ fn can_pack_large_uniform_optional_filter_tag_and_split_in_grouped_header(
     let Some(split_count) = complete_root_child_prefix_len(output, summaries) else {
         return false;
     };
-    let summary_count = summaries.len() as u64;
+    let summary_count = usize_to_u64(summaries.len());
     if summary_count > 7 {
         return false;
     }
@@ -1116,45 +1134,44 @@ fn optional_probabilistic_filter_bits<'a>(
     Some(probabilistic_filter_bits(digest_list.into_iter(), filter_config))
 }
 
-#[allow(tigerstyle::no_panic)] // fixture-only invariant enforced by caller
 fn frontier_summary(owner_output_id: &str, node: &ArtifactNode) -> ReceiverFrontierSummary {
-    let ArtifactNode::Directory(directory) = node else {
-        panic!("frontier summaries require directory nodes");
-    };
+    debug_assert!(matches!(node, ArtifactNode::Directory(_)), "frontier summaries require directory nodes");
     let mut directory_digests = HashSet::new();
     let mut blob_digests = HashSet::new();
     let mut chunk_digests = HashSet::new();
     collect_summary_digests(node, &mut directory_digests, &mut blob_digests, &mut chunk_digests);
     ReceiverFrontierSummary {
         owner_output_id: owner_output_id.to_owned(),
-        directory_digest: b3_digest_from_delta(directory.digest),
+        directory_digest: b3_digest_from_delta(digest_of(node)),
         directory_digests,
         blob_digests,
         chunk_digests,
     }
 }
 
-#[allow(tigerstyle::no_recursion)] // tree walk bounded by fixture tree depth
 fn collect_summary_digests(
     node: &ArtifactNode,
     directory_digests: &mut HashSet<B3Digest>,
     blob_digests: &mut HashSet<B3Digest>,
     chunk_digests: &mut HashSet<B3Digest>,
 ) {
-    match node {
-        ArtifactNode::Directory(directory) => {
-            directory_digests.insert(b3_digest_from_delta(directory.digest));
-            for child in &directory.children {
-                collect_summary_digests(child, directory_digests, blob_digests, chunk_digests);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            ArtifactNode::Directory(directory) => {
+                directory_digests.insert(b3_digest_from_delta(directory.digest));
+                for child in directory.children.iter().rev() {
+                    stack.push(child);
+                }
             }
-        }
-        ArtifactNode::Blob(blob) => {
-            blob_digests.insert(b3_digest_from_delta(blob.digest));
-            for chunk in &blob.chunks {
-                chunk_digests.insert(b3_digest_from_delta(chunk.digest));
+            ArtifactNode::Blob(blob) => {
+                blob_digests.insert(b3_digest_from_delta(blob.digest));
+                for chunk in &blob.chunks {
+                    chunk_digests.insert(b3_digest_from_delta(chunk.digest));
+                }
             }
+            ArtifactNode::Symlink { .. } => {}
         }
-        ArtifactNode::Symlink { .. } => {}
     }
 }
 
@@ -1206,18 +1223,18 @@ fn dir_node(label: &str, children: Vec<ArtifactNode>) -> ArtifactNode {
     })
 }
 
-#[allow(tigerstyle::platform_dependent_cast)] // count is u32, always fits in usize
-fn numbered_leaf_dirs(label_prefix: &str, count: u32, blob_size_bytes: u64) -> Vec<ArtifactNode> {
+fn numbered_leaf_dirs(label_prefix: &str, count: u16, blob_size_bytes: u64) -> Vec<ArtifactNode> {
     assert!(count > 0, "count must be positive");
     assert!(blob_size_bytes > 0, "blob size must be positive");
-    let mut nodes = Vec::with_capacity(count as usize);
+    let expected_len = usize::from(count);
+    let mut nodes = Vec::with_capacity(expected_len);
     for index in 0..count {
         nodes.push(dir_node(&format!("{label_prefix}-{index}"), vec![blob_node(
             &format!("{label_prefix}-blob-{index}"),
             blob_size_bytes,
         )]));
     }
-    assert_eq!(nodes.len(), count as usize, "generated node count mismatch");
+    assert_eq!(nodes.len(), expected_len, "generated node count mismatch");
     nodes
 }
 

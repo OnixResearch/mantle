@@ -458,13 +458,13 @@ fn attach_observed_binding_claim(
     Ok(())
 }
 
-// Accepted plans are the common case; boxing one would allocate on every producer.
-#[allow(clippy::large_enum_variant)]
+struct AcceptedNativePlanBinding {
+    plan: CanonicalNativePlan,
+    registered_units: BTreeMap<UnitId, StorePath<String>>,
+}
+
 enum NativePlanBindingFact {
-    Accepted {
-        plan: CanonicalNativePlan,
-        registered_units: BTreeMap<UnitId, StorePath<String>>,
-    },
+    Accepted(Box<AcceptedNativePlanBinding>),
     Rejected,
 }
 
@@ -2553,9 +2553,9 @@ impl Worker {
                 .native_plan_binding_facts
                 .get(&(producer_key.clone(), binding.record.plan_output.as_str().to_owned()))
             {
-                Some(NativePlanBindingFact::Accepted { plan, registered_units }) => {
-                    binding.plan_digest = Some(plan.digest().to_owned());
-                    match bind_accepted_plan_root(&binding.record, plan, registered_units) {
+                Some(NativePlanBindingFact::Accepted(accepted)) => {
+                    binding.plan_digest = Some(accepted.plan.digest().to_owned());
+                    match bind_accepted_plan_root(&binding.record, &accepted.plan, &accepted.registered_units) {
                         Ok(root) => binding.root = Some(root),
                         Err(failure) => binding.failure = Some(failure),
                     }
@@ -3342,8 +3342,9 @@ impl Worker {
         let mut pending: VecDeque<String> =
             self.registry.iter().map(|(_, goal)| goal.drv_path.to_absolute_path_with_prefix(prefix)).collect();
         for fact in self.native_plan_binding_facts.values() {
-            if let NativePlanBindingFact::Accepted { registered_units, .. } = fact {
-                pending.extend(registered_units.values().map(|path| path.to_absolute_path_with_prefix(prefix)));
+            if let NativePlanBindingFact::Accepted(accepted) = fact {
+                pending
+                    .extend(accepted.registered_units.values().map(|path| path.to_absolute_path_with_prefix(prefix)));
             }
         }
         for bindings in self.plan_output_bindings.values() {
@@ -4359,10 +4360,10 @@ impl Worker {
         debug_assert!(registered.unit_drv_paths.len() >= accepted.plan.roots().len());
         self.native_plan_binding_facts.insert(
             (accepted.producer_key, accepted.output_name),
-            NativePlanBindingFact::Accepted {
+            NativePlanBindingFact::Accepted(Box::new(AcceptedNativePlanBinding {
                 plan: accepted.plan,
                 registered_units: registered.unit_drv_paths,
-            },
+            })),
         );
         Ok(())
     }
@@ -7004,12 +7005,12 @@ pub(crate) mod tests {
         let root_key = root.to_absolute_path();
         worker.native_plan_binding_facts.insert(
             (producer_key.clone(), "plan".to_owned()),
-            NativePlanBindingFact::Accepted {
+            NativePlanBindingFact::Accepted(Box::new(AcceptedNativePlanBinding {
                 plan: CanonicalNativePlan::V1(
                     decode_validated_plan_v1(&valid_native_plan_bytes(), kp.store_dir()).unwrap(),
                 ),
                 registered_units: BTreeMap::from([(UnitId::new("unit.main").unwrap(), root.clone())]),
-            },
+            })),
         );
         worker.resolve_binding_states(&consumer_key, &kp).unwrap();
         worker.attach_binding_roots(&consumer_key).unwrap();
@@ -7109,12 +7110,12 @@ pub(crate) mod tests {
             binding.record.unit_output = OutputName::new(output_name).unwrap();
             worker.native_plan_binding_facts.insert(
                 (producer.to_absolute_path(), "plan".to_owned()),
-                NativePlanBindingFact::Accepted {
+                NativePlanBindingFact::Accepted(Box::new(AcceptedNativePlanBinding {
                     plan: CanonicalNativePlan::V1(
                         decode_validated_plan_v1(&valid_native_plan_bytes(), kp.store_dir()).unwrap(),
                     ),
                     registered_units: BTreeMap::new(),
-                },
+                })),
             );
             worker.resolve_binding_states(&consumer_key, &kp).unwrap();
             let row = &worker.binding_reports()[0];

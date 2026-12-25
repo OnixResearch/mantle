@@ -522,16 +522,13 @@ pub enum PeerDeltaTransferMode {
 }
 
 /// Wire frame emitted by a sender peer in response to [`PeerDeltaPullRequest`].
-// Wire protocol enum deliberately keeps the delta envelope unboxed so callers can
-// match frames directly without indirection.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum PeerDeltaWireFrame {
     /// Fast-path: receiver's advertised `base_digest` matches `target_digest`.
     Identical,
     /// FastCDC verified chunk delta envelope achieving at least `min_savings_bps`.
-    VerifiedDelta(StoreDeltaTransferEnvelope),
+    VerifiedDelta(Box<StoreDeltaTransferEnvelope>),
     /// Clean fallback to a full BLAKE3-verified target blob.
     FullBlob {
         target_blake3: [u8; 32],
@@ -675,7 +672,7 @@ impl FastCdcPeerDeltaNegotiator {
         debug_assert_eq!(envelope.target_blake3, request.target_digest);
 
         if envelope.savings_bps >= request.min_savings_bps {
-            return Ok(PeerDeltaWireFrame::VerifiedDelta(envelope));
+            return Ok(PeerDeltaWireFrame::VerifiedDelta(Box::new(envelope)));
         }
         Ok(full_blob_frame(
             request.target_digest,
@@ -1229,7 +1226,7 @@ fn decode_frame_body(
         }
         PEER_DELTA_FRAME_TAG_VERIFIED_DELTA => {
             let envelope = decode_verified_delta_body(body, max_payload_bytes)?;
-            Ok(PeerDeltaWireFrame::VerifiedDelta(envelope))
+            Ok(PeerDeltaWireFrame::VerifiedDelta(Box::new(envelope)))
         }
         PEER_DELTA_FRAME_TAG_FULL_BLOB => decode_full_blob_body(body, max_payload_bytes),
         _ => Err(StoreDeltaTransferError::PeerProtocolViolation {

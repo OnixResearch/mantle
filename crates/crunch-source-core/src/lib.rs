@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]

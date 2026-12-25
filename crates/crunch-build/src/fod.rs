@@ -6,34 +6,36 @@ use snix_castore::Node;
 
 use crate::Error;
 
+/// Inputs required to verify a fixed-output derivation hash.
+pub(crate) struct FodHashVerification<'a> {
+    pub(crate) drv_name: &'a str,
+    pub(crate) output_name: &'a str,
+    pub(crate) expected_ca: &'a CAHash,
+    pub(crate) nar_sha256: &'a [u8; 32],
+    pub(crate) node: &'a Node,
+}
+
 /// Verify that a fixed-output derivation produced the expected hash.
 ///
 /// Flat mode: hash the raw file bytes with the declared algorithm.
 /// NAR mode: hash the NAR serialization with the declared algorithm.
 /// Text mode: equivalent to NAR sha256 for verification purposes.
-#[allow(tigerstyle::ambiguous_params)] // drv_name vs output_name: distinct derivation fields
-#[allow(tigerstyle::too_many_parameters)] // FOD verification requires hash context and derivation context
 pub(crate) async fn verify_fod_hash(
-    drv_name: &str,
-    _output_name: &str,
-    expected_ca: &CAHash,
-    _nar_size: u64,
-    nar_sha256: &[u8; 32],
-    node: &Node,
+    req: &FodHashVerification<'_>,
     store: &crunch_store::BuildStore,
 ) -> Result<(), Error> {
     // Tiger Style: assert preconditions.
-    debug_assert!(!drv_name.is_empty(), "drv_name must not be empty for FOD verification");
-    debug_assert!(!_output_name.is_empty(), "output_name must not be empty for FOD verification");
+    debug_assert!(!req.drv_name.is_empty(), "drv_name must not be empty for FOD verification");
+    debug_assert!(!req.output_name.is_empty(), "output_name must not be empty for FOD verification");
 
-    match expected_ca {
-        CAHash::Flat(expected_hash) => verify_flat_fod_hash(drv_name, expected_hash, node, store).await,
+    match req.expected_ca {
+        CAHash::Flat(expected_hash) => verify_flat_fod_hash(req.drv_name, expected_hash, req.node, store).await,
         CAHash::Nar(NixHash::Sha256(expected_digest)) | CAHash::Text(expected_digest) => {
-            if nar_sha256 != expected_digest {
+            if req.nar_sha256 != expected_digest {
                 let expected_h = NixHash::Sha256(*expected_digest);
-                let actual_h = NixHash::Sha256(*nar_sha256);
+                let actual_h = NixHash::Sha256(*req.nar_sha256);
                 return Err(Error::FodHashMismatch {
-                    name: drv_name.to_string(),
+                    name: req.drv_name.to_string(),
                     expected_sri: crate::fetcher::nix_hash_to_sri(&expected_h),
                     actual_sri: crate::fetcher::nix_hash_to_sri(&actual_h),
                 });
@@ -42,12 +44,12 @@ pub(crate) async fn verify_fod_hash(
         }
         CAHash::Nar(expected_hash) => {
             let actual = store
-                .nar_hash(node, expected_hash.algo())
+                .nar_hash(req.node, expected_hash.algo())
                 .await
                 .map_err(|error| Error::Store(format!("hashing fixed-output NAR: {error}")))?;
             if actual.digest_as_bytes() != expected_hash.digest_as_bytes() {
                 return Err(Error::FodHashMismatch {
-                    name: drv_name.to_string(),
+                    name: req.drv_name.to_string(),
                     expected_sri: crate::fetcher::nix_hash_to_sri(expected_hash),
                     actual_sri: crate::fetcher::nix_hash_to_sri(&actual),
                 });
@@ -156,14 +158,24 @@ mod tests {
         drv_name: &str,
         output_name: &str,
         expected_ca: &CAHash,
-        nar_size: u64,
+        _nar_size: u64,
         nar_sha256: &[u8; 32],
         node: &Node,
         blob_service: &MemoryBlobService,
         directory_service: &RedbDirectoryService,
     ) -> Result<(), Error> {
         let parts = crate::test_support::pipeline_store_parts(blob_service.clone(), directory_service.clone());
-        super::verify_fod_hash(drv_name, output_name, expected_ca, nar_size, nar_sha256, node, &parts.build_store).await
+        super::verify_fod_hash(
+            &super::FodHashVerification {
+                drv_name,
+                output_name,
+                expected_ca,
+                nar_sha256,
+                node,
+            },
+            &parts.build_store,
+        )
+        .await
     }
 
     async fn nar_hash(

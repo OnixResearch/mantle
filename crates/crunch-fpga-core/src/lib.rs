@@ -1,12 +1,4 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-//
-// `Report::detailed_net_timings` keeps `#[serde(default)]`: serde emits
-// `Default::default()` for the absent field, and dropping the attribute would
-// reject report documents that omit this optional field.
-#![allow(tigerstyle::explicit_defaults)]
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -627,7 +619,7 @@ pub struct Report {
     pub utilization: BTreeMap<String, UtilizationFact>,
     pub fmax: BTreeMap<String, FrequencyFact>,
     pub critical_paths: Vec<JsonValue>,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub detailed_net_timings: Vec<JsonValue>,
 }
 

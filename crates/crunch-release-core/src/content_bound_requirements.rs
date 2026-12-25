@@ -613,7 +613,7 @@ pub fn build_content_bound_release_evidence(
     debug_assert!(issues.len() <= MAX_VALIDATION_ISSUE_COUNT);
     validate_release_input(&build.input, &mut issues);
     validate_evidence_rows(&build.evidence_rows, &mut issues);
-    validate_release_id(&build.release_id, "release_id", &mut issues);
+    validate_release_id(&build.release_id, FieldPath("release_id"), &mut issues);
     validate_binary_digest_values(&build.binary_digests_blake3, "binary_digests_blake3", &mut issues);
     sort_issues(&mut issues);
     if !issues.is_empty() {
@@ -886,14 +886,14 @@ fn validate_release_input(input: &ContentBoundReleaseInputV1, issues: &mut Vec<C
             "content-bound release input schema is unsupported",
         );
     }
-    validate_collection_count(input.registries.len(), MAX_REGISTRY_COUNT, "input.registries", issues);
+    validate_collection_count(input.registries.len(), MaxCount(MAX_REGISTRY_COUNT), "input.registries", issues);
     validate_collection_count(
         input.requirement_refs.len(),
-        MAX_REQUIREMENT_REFERENCE_COUNT,
+        MaxCount(MAX_REQUIREMENT_REFERENCE_COUNT),
         "input.requirement_refs",
         issues,
     );
-    validate_collection_count(input.coverage.len(), MAX_COVERAGE_ROW_COUNT, "input.coverage", issues);
+    validate_collection_count(input.coverage.len(), MaxCount(MAX_COVERAGE_ROW_COUNT), "input.coverage", issues);
     if input.registries.is_empty() || input.requirement_refs.is_empty() || input.coverage.is_empty() {
         push_issue(
             issues,
@@ -961,7 +961,7 @@ fn validate_cairn_registry(
             "supplied Cairn registry boundary is missing or changed",
         );
     }
-    validate_repository_id(&registry.repository_id, &format!("{prefix}.repository_id"), issues);
+    validate_repository_id(&registry.repository_id, FieldPath(&format!("{prefix}.repository_id")), issues);
     validate_cairn_revision(&registry.revision, &format!("{prefix}.revision"), issues);
     validate_required_non_claims(
         &registry.non_claims,
@@ -969,9 +969,13 @@ fn validate_cairn_registry(
         &format!("{prefix}.non_claims"),
         issues,
     );
-    validate_blake3(&registry.specification_set_blake3, &format!("{prefix}.specification_set_blake3"), issues);
-    validate_blake3(&registry.policy_blake3, &format!("{prefix}.policy_blake3"), issues);
-    validate_blake3(&registry.registry_blake3, &format!("{prefix}.registry_blake3"), issues);
+    validate_blake3(
+        &registry.specification_set_blake3,
+        FieldPath(&format!("{prefix}.specification_set_blake3")),
+        issues,
+    );
+    validate_blake3(&registry.policy_blake3, FieldPath(&format!("{prefix}.policy_blake3")), issues);
+    validate_blake3(&registry.registry_blake3, FieldPath(&format!("{prefix}.registry_blake3")), issues);
     validate_cairn_specifications(registry, prefix, issues);
     validate_cairn_rows(registry, prefix, issues);
     validate_cairn_registry_hash(registry, prefix, issues);
@@ -998,8 +1002,8 @@ fn validate_cairn_specifications(
     let mut seen = BTreeSet::new();
     for (index, specification) in registry.specifications.iter().enumerate() {
         let row = format!("{prefix}.specifications[{index}]");
-        validate_specification_path(&specification.path, &format!("{row}.path"), issues);
-        validate_blake3(&specification.content_blake3, &format!("{row}.content_blake3"), issues);
+        validate_specification_path(&specification.path, FieldPath(&format!("{row}.path")), issues);
+        validate_blake3(&specification.content_blake3, FieldPath(&format!("{row}.content_blake3")), issues);
         if !seen.insert(specification.path.as_str()) {
             push_issue(
                 issues,
@@ -1075,7 +1079,7 @@ fn validate_cairn_row<'a>(
 ) {
     debug_assert!(issues.capacity() >= issues.len());
     debug_assert!(issues.len() <= MAX_VALIDATION_ISSUE_COUNT);
-    validate_requirement_id(&row.requirement_id, &format!("{row_path}.requirement_id"), issues);
+    validate_requirement_id(&row.requirement_id, FieldPath(&format!("{row_path}.requirement_id")), issues);
     if !seen.insert(row.requirement_id.as_str()) {
         push_issue(
             issues,
@@ -1084,10 +1088,10 @@ fn validate_cairn_row<'a>(
             "registry requirement ID occurs more than once",
         );
     }
-    validate_specification_path(&row.specification_path, &format!("{row_path}.specification_path"), issues);
-    validate_blake3(&row.specification_blake3, &format!("{row_path}.specification_blake3"), issues);
-    validate_blake3(&row.requirement_body_blake3, &format!("{row_path}.requirement_body_blake3"), issues);
-    validate_blake3(&row.row_blake3, &format!("{row_path}.row_blake3"), issues);
+    validate_specification_path(&row.specification_path, FieldPath(&format!("{row_path}.specification_path")), issues);
+    validate_blake3(&row.specification_blake3, FieldPath(&format!("{row_path}.specification_blake3")), issues);
+    validate_blake3(&row.requirement_body_blake3, FieldPath(&format!("{row_path}.requirement_body_blake3")), issues);
+    validate_blake3(&row.row_blake3, FieldPath(&format!("{row_path}.row_blake3")), issues);
     if row.source_span.start_byte >= row.source_span.end_byte || row.source_span.start_line > row.source_span.end_line {
         push_issue(
             issues,
@@ -1176,7 +1180,7 @@ fn validate_cairn_receipt(
             "supplied Cairn registry receipt schema is unsupported",
         );
     }
-    validate_blake3(&receipt.receipt_blake3, &format!("{prefix}.receipt.receipt_blake3"), issues);
+    validate_blake3(&receipt.receipt_blake3, FieldPath(&format!("{prefix}.receipt.receipt_blake3")), issues);
     validate_required_non_claims(
         &receipt.non_claims,
         CAIRN_REGISTRY_NON_CLAIMS,
@@ -1238,10 +1242,14 @@ fn validate_requirement_ref(
             "Valence requirement reference schema is unsupported",
         );
     }
-    validate_repository_id(&reference.repository_id, &format!("{prefix}.repository_id"), issues);
+    validate_repository_id(&reference.repository_id, FieldPath(&format!("{prefix}.repository_id")), issues);
     validate_stack_revision(&reference.revision, &format!("{prefix}.revision"), issues);
-    validate_requirement_id(&reference.requirement_id, &format!("{prefix}.requirement_id"), issues);
-    validate_specification_path(&reference.specification_path, &format!("{prefix}.specification_path"), issues);
+    validate_requirement_id(&reference.requirement_id, FieldPath(&format!("{prefix}.requirement_id")), issues);
+    validate_specification_path(
+        &reference.specification_path,
+        FieldPath(&format!("{prefix}.specification_path")),
+        issues,
+    );
     for (digest, domain, field) in [
         (
             &reference.specification_identity,
@@ -1316,24 +1324,30 @@ fn compare_requirement_ref_to_registry(
         );
     }
     compare_digest(
-        &reference.policy_identity.blake3,
-        &registry.policy_blake3,
-        ContentBoundRequirementIssueCodeV1::StalePolicy,
-        &format!("{prefix}.policy_identity.blake3"),
+        DigestComparison {
+            actual: &reference.policy_identity.blake3,
+            expected: &registry.policy_blake3,
+            code: ContentBoundRequirementIssueCodeV1::StalePolicy,
+            field_path: &format!("{prefix}.policy_identity.blake3"),
+        },
         issues,
     );
     compare_digest(
-        &reference.registry_identity.blake3,
-        &registry.registry_blake3,
-        ContentBoundRequirementIssueCodeV1::StaleRegistry,
-        &format!("{prefix}.registry_identity.blake3"),
+        DigestComparison {
+            actual: &reference.registry_identity.blake3,
+            expected: &registry.registry_blake3,
+            code: ContentBoundRequirementIssueCodeV1::StaleRegistry,
+            field_path: &format!("{prefix}.registry_identity.blake3"),
+        },
         issues,
     );
     compare_digest(
-        &reference.registry_receipt_identity.blake3,
-        &registry.receipt.receipt_blake3,
-        ContentBoundRequirementIssueCodeV1::StaleRegistryReceipt,
-        &format!("{prefix}.registry_receipt_identity.blake3"),
+        DigestComparison {
+            actual: &reference.registry_receipt_identity.blake3,
+            expected: &registry.receipt.receipt_blake3,
+            code: ContentBoundRequirementIssueCodeV1::StaleRegistryReceipt,
+            field_path: &format!("{prefix}.registry_receipt_identity.blake3"),
+        },
         issues,
     );
     compare_requirement_ref_to_registry_row(reference, registry, prefix, issues);
@@ -1380,24 +1394,30 @@ fn compare_requirement_ref_to_registry_row(
         );
     }
     compare_digest(
-        &reference.specification_identity.blake3,
-        &row.specification_blake3,
-        ContentBoundRequirementIssueCodeV1::SpecificationStale,
-        &format!("{prefix}.specification_identity.blake3"),
+        DigestComparison {
+            actual: &reference.specification_identity.blake3,
+            expected: &row.specification_blake3,
+            code: ContentBoundRequirementIssueCodeV1::SpecificationStale,
+            field_path: &format!("{prefix}.specification_identity.blake3"),
+        },
         issues,
     );
     compare_digest(
-        &reference.requirement_body_identity.blake3,
-        &row.requirement_body_blake3,
-        ContentBoundRequirementIssueCodeV1::RequirementStale,
-        &format!("{prefix}.requirement_body_identity.blake3"),
+        DigestComparison {
+            actual: &reference.requirement_body_identity.blake3,
+            expected: &row.requirement_body_blake3,
+            code: ContentBoundRequirementIssueCodeV1::RequirementStale,
+            field_path: &format!("{prefix}.requirement_body_identity.blake3"),
+        },
         issues,
     );
     compare_digest(
-        &reference.row_identity.blake3,
-        &row.row_blake3,
-        ContentBoundRequirementIssueCodeV1::RowStale,
-        &format!("{prefix}.row_identity.blake3"),
+        DigestComparison {
+            actual: &reference.row_identity.blake3,
+            expected: &row.row_blake3,
+            code: ContentBoundRequirementIssueCodeV1::RowStale,
+            field_path: &format!("{prefix}.row_identity.blake3"),
+        },
         issues,
     );
 }
@@ -1408,7 +1428,7 @@ fn validate_evidence_rows(
 ) {
     debug_assert!(issues.capacity() >= issues.len());
     debug_assert!(issues.len() <= MAX_VALIDATION_ISSUE_COUNT);
-    validate_collection_count(rows.len(), MAX_EVIDENCE_ROW_COUNT, "evidence_rows", issues);
+    validate_collection_count(rows.len(), MaxCount(MAX_EVIDENCE_ROW_COUNT), "evidence_rows", issues);
     if rows.is_empty() {
         push_issue(
             issues,
@@ -1457,14 +1477,19 @@ fn validate_evidence_row(
             "content-bound evidence row schema is unsupported",
         );
     }
-    validate_repository_id(&row.repository_id, &format!("{prefix}.repository_id"), issues);
+    validate_repository_id(&row.repository_id, FieldPath(&format!("{prefix}.repository_id")), issues);
     validate_safe_relative_path(
         &row.repository_relative_path,
-        &format!("{prefix}.repository_relative_path"),
+        FieldPath(&format!("{prefix}.repository_relative_path")),
         false,
         issues,
     );
-    validate_safe_relative_path(&row.bundle_relative_path, &format!("{prefix}.bundle_relative_path"), true, issues);
+    validate_safe_relative_path(
+        &row.bundle_relative_path,
+        FieldPath(&format!("{prefix}.bundle_relative_path")),
+        true,
+        issues,
+    );
     if row.size_bytes == 0 {
         push_issue(
             issues,
@@ -1831,7 +1856,7 @@ fn validate_coverage_rows(
 ) {
     debug_assert!(issues.capacity() >= issues.len());
     debug_assert!(issues.len() <= MAX_VALIDATION_ISSUE_COUNT);
-    validate_collection_count(rows.len(), MAX_COVERAGE_ROW_COUNT, "coverage", issues);
+    validate_collection_count(rows.len(), MaxCount(MAX_COVERAGE_ROW_COUNT), "coverage", issues);
     let indexes = CoverageValidationIndexes {
         references: references
             .iter()
@@ -2333,14 +2358,35 @@ fn validate_content_digest(
     }
 }
 
-// Internal validator: semantic parameter names keep all local call sites explicit.
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_repository_id(repository_id: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+#[derive(Clone, Copy)]
+struct FieldPath<'a>(&'a str);
+
+#[derive(Clone, Copy)]
+struct MaxCount(usize);
+
+struct DigestComparison<'a> {
+    actual: &'a str,
+    expected: &'a str,
+    code: ContentBoundRequirementIssueCodeV1,
+    field_path: &'a str,
+}
+
+struct IssueSpec<'a> {
+    code: ContentBoundRequirementIssueCodeV1,
+    field_path: &'a str,
+    message: &'a str,
+}
+
+fn validate_repository_id(
+    repository_id: &str,
+    field_path: FieldPath<'_>,
+    issues: &mut Vec<ContentBoundRequirementIssueV1>,
+) {
     if crate::ContentBoundRepositoryId::validate(repository_id).is_err() {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::RepositoryIdInvalid,
-            field_path,
+            field_path.0,
             "repository identity is not a bounded portable identifier",
         );
     }
@@ -2352,9 +2398,9 @@ fn validate_cairn_revision(
     issues: &mut Vec<ContentBoundRequirementIssueV1>,
 ) {
     match revision.kind.as_str() {
-        "git" => validate_git_revision(&revision.value, field_path, issues),
-        "jujutsu" => validate_jujutsu_revision(&revision.value, field_path, issues),
-        "opaque" => validate_opaque_revision(&revision.value, field_path, issues),
+        "git" => validate_git_revision(&revision.value, FieldPath(field_path), issues),
+        "jujutsu" => validate_jujutsu_revision(&revision.value, FieldPath(field_path), issues),
+        "opaque" => validate_opaque_revision(&revision.value, FieldPath(field_path), issues),
         _ => push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::RevisionKindUnsupported,
@@ -2370,41 +2416,46 @@ fn validate_stack_revision(
     issues: &mut Vec<ContentBoundRequirementIssueV1>,
 ) {
     match revision.kind {
-        StackRevisionKindV1::Git => validate_git_revision(&revision.value, field_path, issues),
-        StackRevisionKindV1::Jujutsu => validate_jujutsu_revision(&revision.value, field_path, issues),
-        StackRevisionKindV1::Opaque => validate_opaque_revision(&revision.value, field_path, issues),
+        StackRevisionKindV1::Git => validate_git_revision(&revision.value, FieldPath(field_path), issues),
+        StackRevisionKindV1::Jujutsu => validate_jujutsu_revision(&revision.value, FieldPath(field_path), issues),
+        StackRevisionKindV1::Opaque => validate_opaque_revision(&revision.value, FieldPath(field_path), issues),
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_git_revision(revision: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_git_revision(revision: &str, field_path: FieldPath<'_>, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
     let has_valid_length_bytes = matches!(revision.len(), GIT_SHA1_HEX_LENGTH | GIT_SHA256_HEX_LENGTH);
     if !has_valid_length_bytes || !is_lower_hex(revision) {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::RevisionInvalid,
-            &format!("{field_path}.value"),
+            &format!("{}.value", field_path.0),
             "Git revision must be a complete lowercase hexadecimal identity",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_jujutsu_revision(revision: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_jujutsu_revision(
+    revision: &str,
+    field_path: FieldPath<'_>,
+    issues: &mut Vec<ContentBoundRequirementIssueV1>,
+) {
     let has_valid_length_bytes =
         (JUJUTSU_REVISION_MIN_HEX_LENGTH..=JUJUTSU_REVISION_MAX_HEX_LENGTH).contains(&revision.len());
     if !has_valid_length_bytes || !is_lower_hex(revision) {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::RevisionInvalid,
-            &format!("{field_path}.value"),
+            &format!("{}.value", field_path.0),
             "Jujutsu revision must be a bounded lowercase hexadecimal identity",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_opaque_revision(revision: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_opaque_revision(
+    revision: &str,
+    field_path: FieldPath<'_>,
+    issues: &mut Vec<ContentBoundRequirementIssueV1>,
+) {
     let is_valid = !revision.is_empty()
         && revision.len() <= MAX_OPAQUE_REVISION_BYTES
         && revision.trim() == revision
@@ -2413,40 +2464,45 @@ fn validate_opaque_revision(revision: &str, field_path: &str, issues: &mut Vec<C
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::RevisionInvalid,
-            &format!("{field_path}.value"),
+            &format!("{}.value", field_path.0),
             "opaque revision must be bounded, trimmed, and free of control characters",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_requirement_id(requirement_id: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_requirement_id(
+    requirement_id: &str,
+    field_path: FieldPath<'_>,
+    issues: &mut Vec<ContentBoundRequirementIssueV1>,
+) {
     if crate::ContentBoundRequirementId::validate(requirement_id).is_err() {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::RequirementIdInvalid,
-            field_path,
+            field_path.0,
             "requirement ID is not a bounded portable identifier",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_specification_path(path: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_specification_path(
+    path: &str,
+    field_path: FieldPath<'_>,
+    issues: &mut Vec<ContentBoundRequirementIssueV1>,
+) {
     if crate::ContentBoundSpecificationPath::validate(path).is_err() {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::SpecificationPathUnsafe,
-            field_path,
+            field_path.0,
             "specification path is not a safe accepted-spec path",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 fn validate_safe_relative_path(
     path: &str,
-    field_path: &str,
+    field_path: FieldPath<'_>,
     require_bundle_prefix: bool,
     issues: &mut Vec<ContentBoundRequirementIssueV1>,
 ) {
@@ -2459,7 +2515,7 @@ fn validate_safe_relative_path(
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::SpecificationPathUnsafe,
-            field_path,
+            field_path.0,
             "evidence path is not a safe normalized relative path",
         );
     }
@@ -2483,26 +2539,24 @@ fn validate_required_non_claims(
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_blake3(value: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_blake3(value: &str, field_path: FieldPath<'_>, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
     if crate::CheckedBlake3Hex::validate(value).is_err() {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::Blake3Invalid,
-            field_path,
+            field_path.0,
             "BLAKE3 identity must use 64 lowercase hexadecimal characters",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 fn validate_collection_count(
     observed: usize,
-    maximum: usize,
+    maximum: MaxCount,
     field_path: &str,
     issues: &mut Vec<ContentBoundRequirementIssueV1>,
 ) {
-    if observed > maximum {
+    if observed > maximum.0 {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::ReleaseInputEmpty,
@@ -2529,7 +2583,7 @@ fn validate_binary_digest_values(
     }
     let mut seen = BTreeSet::new();
     for (index, digest) in digests.iter().enumerate() {
-        validate_blake3(digest, &format!("{field_path}[{index}]"), issues);
+        validate_blake3(digest, FieldPath(&format!("{field_path}[{index}]")), issues);
         if !seen.insert(digest.as_str()) {
             push_issue(
                 issues,
@@ -2541,28 +2595,25 @@ fn validate_binary_digest_values(
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn validate_release_id(release_id: &str, field_path: &str, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+fn validate_release_id(release_id: &str, field_path: FieldPath<'_>, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
     if crate::ContentBoundReleaseId::validate(release_id).is_err() {
         push_issue(
             issues,
             ContentBoundRequirementIssueCodeV1::ReleaseIdMismatch,
-            field_path,
+            field_path.0,
             "release ID must be bounded, trimmed, and free of control characters",
         );
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn compare_digest(
-    actual: &str,
-    expected: &str,
-    code: ContentBoundRequirementIssueCodeV1,
-    field_path: &str,
-    issues: &mut Vec<ContentBoundRequirementIssueV1>,
-) {
-    if actual != expected {
-        push_issue(issues, code, field_path, "typed identity does not match its supplied producer artifact");
+fn compare_digest(comparison: DigestComparison<'_>, issues: &mut Vec<ContentBoundRequirementIssueV1>) {
+    if comparison.actual != comparison.expected {
+        push_issue(
+            issues,
+            comparison.code,
+            comparison.field_path,
+            "typed identity does not match its supplied producer artifact",
+        );
     }
 }
 
@@ -2589,18 +2640,18 @@ fn domain_hash_json<T: Serialize>(
     debug_assert!(!domain.is_empty());
     debug_assert!(!field_path.is_empty());
     let value = serde_json::to_value(value).map_err(|_error| {
-        vec![issue(
-            ContentBoundRequirementIssueCodeV1::CanonicalSerializationFailed,
+        vec![issue(IssueSpec {
+            code: ContentBoundRequirementIssueCodeV1::CanonicalSerializationFailed,
             field_path,
-            "canonical hash material could not be serialized",
-        )]
+            message: "canonical hash material could not be serialized",
+        })]
     })?;
     let bytes = serde_json::to_vec(&value).map_err(|_error| {
-        vec![issue(
-            ContentBoundRequirementIssueCodeV1::CanonicalSerializationFailed,
+        vec![issue(IssueSpec {
+            code: ContentBoundRequirementIssueCodeV1::CanonicalSerializationFailed,
             field_path,
-            "canonical hash material could not be encoded",
-        )]
+            message: "canonical hash material could not be encoded",
+        })]
     })?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain.as_bytes());
@@ -2609,12 +2660,11 @@ fn domain_hash_json<T: Serialize>(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn issue(code: ContentBoundRequirementIssueCodeV1, field_path: &str, message: &str) -> ContentBoundRequirementIssueV1 {
+fn issue(spec: IssueSpec<'_>) -> ContentBoundRequirementIssueV1 {
     ContentBoundRequirementIssueV1 {
-        code,
-        field_path: field_path.to_string(),
-        message: message.to_string(),
+        code: spec.code,
+        field_path: spec.field_path.to_string(),
+        message: spec.message.to_string(),
     }
 }
 
@@ -2626,15 +2676,19 @@ fn push_issue(
     message: &str,
 ) {
     if issues.len() < MAX_VALIDATION_ISSUE_COUNT_BEFORE_SENTINEL {
-        issues.push(issue(code, field_path, message));
+        issues.push(issue(IssueSpec {
+            code,
+            field_path,
+            message,
+        }));
         return;
     }
     if issues.len() == MAX_VALIDATION_ISSUE_COUNT_BEFORE_SENTINEL {
-        issues.push(issue(
-            ContentBoundRequirementIssueCodeV1::IssueLimitReached,
-            "validation",
-            "additional deterministic validation issues were omitted",
-        ));
+        issues.push(issue(IssueSpec {
+            code: ContentBoundRequirementIssueCodeV1::IssueLimitReached,
+            field_path: "validation",
+            message: "additional deterministic validation issues were omitted",
+        }));
     }
 }
 

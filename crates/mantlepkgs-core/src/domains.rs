@@ -531,12 +531,11 @@ fn public_package_record_capacity(manifest: &DomainCatalogManifest) -> usize {
 
 pub fn compose_domain_catalog(manifest: &DomainCatalogManifest) -> Result<DomainCatalog, CoreFailure> {
     let normalized = normalize_domain_manifest(manifest)?;
-    #[allow(tigerstyle::numeric_units)] // Vec capacity is measured in package-record items.
-    let package_capacity_items_count = public_package_record_capacity(&normalized);
+    let max_package_records = public_package_record_capacity(&normalized);
     let mut diagnostics = Vec::with_capacity(VALIDATION_DIAGNOSTIC_HEADROOM);
     let mut public_selectors = BTreeMap::<(String, String), PublicPackageRecord>::new();
     let mut package_identities = BTreeSet::new();
-    let mut packages = Vec::with_capacity(package_capacity_items_count);
+    let mut packages = Vec::with_capacity(max_package_records);
     for shard in &normalized.shards {
         compose_shard(shard, &mut public_selectors, &mut package_identities, &mut packages, &mut diagnostics);
     }
@@ -574,7 +573,7 @@ pub fn compose_domain_catalog(manifest: &DomainCatalogManifest) -> Result<Domain
         ),
         "domain-catalog-identity-serialization-failed",
     )?;
-    debug_assert!(packages.len() <= package_capacity_items_count);
+    debug_assert!(packages.len() <= max_package_records);
     debug_assert!(is_lower_hex_length(&identity, BLAKE3_HEX_LENGTH));
     Ok(DomainCatalog {
         schema: DOMAIN_CATALOG_SCHEMA.into(),
@@ -589,8 +588,13 @@ pub fn compose_domain_catalog(manifest: &DomainCatalogManifest) -> Result<Domain
 }
 
 pub fn validate_domain_catalog(catalog: &DomainCatalog) -> Result<(), CoreFailure> {
-    require_equal(&catalog.schema, DOMAIN_CATALOG_SCHEMA, "catalog.schema", "unsupported-domain-catalog-schema")?;
-    require_digest(&catalog.catalog_identity_blake3, "catalog.catalog_identity_blake3")?;
+    require_equal(ExactFieldCheck {
+        value: &catalog.schema,
+        expected: DOMAIN_CATALOG_SCHEMA,
+        path: "catalog.schema",
+        code: "unsupported-domain-catalog-schema",
+    })?;
+    require_digest(&catalog.catalog_identity_blake3, FieldPath("catalog.catalog_identity_blake3"))?;
     let manifest = DomainCatalogManifest {
         schema: DOMAIN_MANIFEST_SCHEMA.into(),
         name: catalog.name.clone(),
@@ -629,8 +633,14 @@ pub fn plan_validation_root(
                 "the selected validation root is absent from the domain catalog",
             ))
         })?;
-    let package = lookup_public_package(catalog, &root.system, &root.package_selector)?;
-    let validation_package = lookup_public_package(catalog, &root.system, &root.validation_selector)?;
+    let package = lookup_public_package(catalog, SelectorLookup {
+        system: &root.system,
+        selector: &root.package_selector,
+    })?;
+    let validation_package = lookup_public_package(catalog, SelectorLookup {
+        system: &root.system,
+        selector: &root.validation_selector,
+    })?;
     if package.package_identity_blake3 != root.package_identity_blake3
         || validation_package.package_identity_blake3 != root.validation_package_identity_blake3
     {
@@ -667,12 +677,12 @@ pub fn record_validation_observation(
 ) -> Result<ValidationReceipt, CoreFailure> {
     debug_assert!(plan.max_output_bytes > 0);
     debug_assert!(plan.timeout_seconds > 0);
-    require_equal(
-        &observation.schema,
-        VALIDATION_OBSERVATION_SCHEMA,
-        "observation.schema",
-        "unsupported-validation-observation-schema",
-    )?;
+    require_equal(ExactFieldCheck {
+        value: &observation.schema,
+        expected: VALIDATION_OBSERVATION_SCHEMA,
+        path: "observation.schema",
+        code: "unsupported-validation-observation-schema",
+    })?;
     if observation.validation_root_identity_blake3 != plan.validation_root_identity_blake3 {
         return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "validation-observation-plan-mismatch",
@@ -680,10 +690,10 @@ pub fn record_validation_observation(
             "the observation does not name the planned validation root",
         )));
     }
-    validate_validation_outcome(&observation.outcome, "observation.outcome")?;
-    require_digest(&observation.realization_receipt_blake3, "observation.realization_receipt_blake3")?;
+    validate_validation_outcome(&observation.outcome, FieldPath("observation.outcome"))?;
+    require_digest(&observation.realization_receipt_blake3, FieldPath("observation.realization_receipt_blake3"))?;
     if let Some(diagnostic) = &observation.diagnostic_digest_blake3 {
-        require_digest(diagnostic, "observation.diagnostic_digest_blake3")?;
+        require_digest(diagnostic, FieldPath("observation.diagnostic_digest_blake3"))?;
     }
     if observation.observed_output_bytes > plan.max_output_bytes {
         return Err(CoreFailure::from_diagnostic(Diagnostic::new(
@@ -739,7 +749,7 @@ pub fn seal_external_corpus_evidence(evidence: &ExternalCorpusEvidence) -> Resul
     sealed.non_claims.sort();
     sealed.non_claims.dedup();
     let observed = external_corpus_evidence_identity_blake3(&sealed)?;
-    seal_digest_field(&mut sealed.evidence_identity_blake3, &observed, "evidence.evidence_identity_blake3")?;
+    seal_digest_field(&mut sealed.evidence_identity_blake3, &observed, FieldPath("evidence.evidence_identity_blake3"))?;
     Ok(sealed)
 }
 
@@ -778,15 +788,17 @@ pub fn validate_external_corpus_evidence(
     debug_assert!(diagnostics.capacity() >= evidence.artifacts.len());
     debug_assert!(diagnostics.capacity() >= observations.len());
     require_equal_diagnostic(
-        &evidence.schema,
-        CORPUS_EVIDENCE_SCHEMA,
-        "evidence.schema",
-        "unsupported-corpus-evidence-schema",
+        ExactFieldCheck {
+            value: &evidence.schema,
+            expected: CORPUS_EVIDENCE_SCHEMA,
+            path: "evidence.schema",
+            code: "unsupported-corpus-evidence-schema",
+        },
         &mut diagnostics,
     );
-    validate_text(&evidence.repository, "evidence.repository", &mut diagnostics);
-    validate_text(&evidence.source_reference, "evidence.source_reference", &mut diagnostics);
-    validate_revision(&evidence.revision, "evidence.revision", &mut diagnostics);
+    validate_text(&evidence.repository, FieldPath("evidence.repository"), &mut diagnostics);
+    validate_text(&evidence.source_reference, FieldPath("evidence.source_reference"), &mut diagnostics);
+    validate_revision(&evidence.revision, FieldPath("evidence.revision"), &mut diagnostics);
     if !evidence.source_reference.contains(&evidence.revision) {
         diagnostics.push(Diagnostic::new(
             "floating-corpus-reference",
@@ -794,19 +806,21 @@ pub fn validate_external_corpus_evidence(
             "the corpus source reference does not contain the exact revision",
         ));
     }
-    validate_digest(&evidence.source_digest_blake3, "evidence.source_digest_blake3", &mut diagnostics);
+    validate_digest(&evidence.source_digest_blake3, FieldPath("evidence.source_digest_blake3"), &mut diagnostics);
     require_equal_diagnostic(
-        &evidence.observed_license,
-        CORPUS_LICENSE_MIT,
-        "evidence.observed_license",
-        "unsupported-corpus-license-record",
+        ExactFieldCheck {
+            value: &evidence.observed_license,
+            expected: CORPUS_LICENSE_MIT,
+            path: "evidence.observed_license",
+            code: "unsupported-corpus-license-record",
+        },
         &mut diagnostics,
     );
-    validate_relative_path(&evidence.license_path, "evidence.license_path", &mut diagnostics);
-    validate_digest(&evidence.license_digest_blake3, "evidence.license_digest_blake3", &mut diagnostics);
+    validate_relative_path(&evidence.license_path, FieldPath("evidence.license_path"), &mut diagnostics);
+    validate_digest(&evidence.license_digest_blake3, FieldPath("evidence.license_digest_blake3"), &mut diagnostics);
     validate_digest(
         &evidence.producer_policy_digest_blake3,
-        "evidence.producer_policy_digest_blake3",
+        FieldPath("evidence.producer_policy_digest_blake3"),
         &mut diagnostics,
     );
     validate_string_set(&evidence.selected_packages, "evidence.selected_packages", &mut diagnostics);
@@ -881,12 +895,12 @@ fn seal_variants(variants: &mut [PackageVariant], selectors: &mut SealedSelector
             seal_digest_field(
                 &mut variant.base_package_identity_blake3,
                 package_identity,
-                "variant.base_package_identity_blake3",
+                FieldPath("variant.base_package_identity_blake3"),
             )?;
             seal_digest_field(
                 &mut variant.base_root_identity_blake3,
                 root_identity,
-                "variant.base_root_identity_blake3",
+                FieldPath("variant.base_root_identity_blake3"),
             )?;
         }
         seal_variant_identity(variant)?;
@@ -908,7 +922,7 @@ fn seal_validation_roots(roots: &mut [ValidationRoot], selectors: &SealedSelecto
             seal_digest_field(
                 &mut root.package_identity_blake3,
                 package_identity,
-                "validation_root.package_identity_blake3",
+                FieldPath("validation_root.package_identity_blake3"),
             )?;
         }
         if let Some((validation_identity, _)) = selectors.get(&(root.system.clone(), root.validation_selector.clone()))
@@ -916,7 +930,7 @@ fn seal_validation_roots(roots: &mut [ValidationRoot], selectors: &SealedSelecto
             seal_digest_field(
                 &mut root.validation_package_identity_blake3,
                 validation_identity,
-                "validation_root.validation_package_identity_blake3",
+                FieldPath("validation_root.validation_package_identity_blake3"),
             )?;
         }
         seal_validation_root_identity(root)?;
@@ -947,17 +961,17 @@ fn register_seal_selector(
 
 fn seal_package_identity(package: &mut DomainPackage) -> Result<(), CoreFailure> {
     let observed = domain_package_identity_blake3(package)?;
-    seal_digest_field(&mut package.package_identity_blake3, &observed, "package.package_identity_blake3")
+    seal_digest_field(&mut package.package_identity_blake3, &observed, FieldPath("package.package_identity_blake3"))
 }
 
 fn seal_shard_identity(shard: &mut DomainShard) -> Result<(), CoreFailure> {
     let observed = domain_shard_identity_blake3(shard)?;
-    seal_digest_field(&mut shard.shard_identity_blake3, &observed, "shard.shard_identity_blake3")
+    seal_digest_field(&mut shard.shard_identity_blake3, &observed, FieldPath("shard.shard_identity_blake3"))
 }
 
 fn seal_variant_identity(variant: &mut PackageVariant) -> Result<(), CoreFailure> {
     let observed = package_variant_identity_blake3(variant)?;
-    seal_digest_field(&mut variant.variant_identity_blake3, &observed, "variant.variant_identity_blake3")
+    seal_digest_field(&mut variant.variant_identity_blake3, &observed, FieldPath("variant.variant_identity_blake3"))
 }
 
 fn seal_validation_root_identity(root: &mut ValidationRoot) -> Result<(), CoreFailure> {
@@ -965,12 +979,11 @@ fn seal_validation_root_identity(root: &mut ValidationRoot) -> Result<(), CoreFa
     seal_digest_field(
         &mut root.validation_root_identity_blake3,
         &observed,
-        "validation_root.validation_root_identity_blake3",
+        FieldPath("validation_root.validation_root_identity_blake3"),
     )
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Observed digest and diagnostic path are separate validated domains.
-fn seal_digest_field(field: &mut String, observed: &str, path: &str) -> Result<(), CoreFailure> {
+fn seal_digest_field(field: &mut String, observed: &str, path: FieldPath<'_>) -> Result<(), CoreFailure> {
     if field == &empty_digest() {
         *field = observed.into();
         return Ok(());
@@ -980,7 +993,7 @@ fn seal_digest_field(field: &mut String, observed: &str, path: &str) -> Result<(
     }
     Err(CoreFailure::from_diagnostic(Diagnostic::new(
         "declared-identity-mismatch",
-        path,
+        path.0,
         "the declared identity is neither the zero placeholder nor the canonical identity",
     )))
 }
@@ -1034,29 +1047,30 @@ struct DomainItemCounts {
 }
 
 fn validate_domain_manifest(manifest: &DomainCatalogManifest) -> Result<(), CoreFailure> {
-    #[allow(tigerstyle::numeric_units)] // Vec capacity is measured in diagnostic items.
-    let diagnostic_capacity_items_count = manifest.shards.len().saturating_add(VALIDATION_DIAGNOSTIC_HEADROOM);
-    let mut diagnostics = Vec::with_capacity(diagnostic_capacity_items_count);
+    let min_diagnostic_slots = manifest.shards.len().saturating_add(VALIDATION_DIAGNOSTIC_HEADROOM);
+    let mut diagnostics = Vec::with_capacity(min_diagnostic_slots);
     validate_manifest_header(manifest, &mut diagnostics);
     validate_manifest_collection_limits(manifest, &mut diagnostics);
     let counts = validate_manifest_shards(manifest, &mut diagnostics);
     validate_manifest_item_limits(manifest, &counts, &mut diagnostics);
     let expected_package_count =
         manifest.shards.iter().fold(0usize, |count, shard| count.saturating_add(shard.packages.len()));
-    debug_assert!(diagnostics.capacity() >= diagnostic_capacity_items_count);
+    debug_assert!(diagnostics.capacity() >= min_diagnostic_slots);
     debug_assert_eq!(counts.packages, expected_package_count);
     finish_diagnostics(diagnostics)
 }
 
 fn validate_manifest_header(manifest: &DomainCatalogManifest, diagnostics: &mut Vec<Diagnostic>) {
     require_equal_diagnostic(
-        &manifest.schema,
-        DOMAIN_MANIFEST_SCHEMA,
-        "manifest.schema",
-        "unsupported-domain-manifest-schema",
+        ExactFieldCheck {
+            value: &manifest.schema,
+            expected: DOMAIN_MANIFEST_SCHEMA,
+            path: "manifest.schema",
+            code: "unsupported-domain-manifest-schema",
+        },
         diagnostics,
     );
-    validate_text(&manifest.name, "manifest.name", diagnostics);
+    validate_text(&manifest.name, FieldPath("manifest.name"), diagnostics);
     validate_catalog_limits(&manifest.limits, diagnostics);
 }
 
@@ -1064,22 +1078,28 @@ fn validate_manifest_collection_limits(manifest: &DomainCatalogManifest, diagnos
     let initial_diagnostic_count = diagnostics.len();
     validate_count(
         manifest.shards.len(),
-        manifest.limits.max_shards,
-        MAX_DOMAIN_SHARDS,
+        CountBound {
+            policy_limit: manifest.limits.max_shards,
+            implementation_limit: MAX_DOMAIN_SHARDS,
+        },
         "manifest.shards",
         diagnostics,
     );
     validate_count(
         manifest.variants.len(),
-        manifest.limits.max_variants,
-        MAX_DOMAIN_VARIANTS,
+        CountBound {
+            policy_limit: manifest.limits.max_variants,
+            implementation_limit: MAX_DOMAIN_VARIANTS,
+        },
         "manifest.variants",
         diagnostics,
     );
     validate_count(
         manifest.validation_roots.len(),
-        manifest.limits.max_validation_roots,
-        MAX_DOMAIN_VALIDATION_ROOTS,
+        CountBound {
+            policy_limit: manifest.limits.max_validation_roots,
+            implementation_limit: MAX_DOMAIN_VALIDATION_ROOTS,
+        },
         "manifest.validation_roots",
         diagnostics,
     );
@@ -1145,12 +1165,22 @@ fn validate_manifest_item_limits(
 ) {
     validate_count(
         counts.packages,
-        manifest.limits.max_packages,
-        MAX_DOMAIN_PACKAGES,
+        CountBound {
+            policy_limit: manifest.limits.max_packages,
+            implementation_limit: MAX_DOMAIN_PACKAGES,
+        },
         "manifest.packages",
         diagnostics,
     );
-    validate_count(counts.aliases, manifest.limits.max_aliases, MAX_DOMAIN_ALIASES, "manifest.aliases", diagnostics);
+    validate_count(
+        counts.aliases,
+        CountBound {
+            policy_limit: manifest.limits.max_aliases,
+            implementation_limit: MAX_DOMAIN_ALIASES,
+        },
+        "manifest.aliases",
+        diagnostics,
+    );
     let validation_artifact_count = manifest.validation_roots.iter().fold(0usize, |count, root| {
         count
             .saturating_add(root.sources.len())
@@ -1160,8 +1190,10 @@ fn validate_manifest_item_limits(
     let artifact_count = counts.artifacts.saturating_add(validation_artifact_count);
     validate_count(
         artifact_count,
-        manifest.limits.max_artifacts,
-        MAX_DOMAIN_ARTIFACTS,
+        CountBound {
+            policy_limit: manifest.limits.max_artifacts,
+            implementation_limit: MAX_DOMAIN_ARTIFACTS,
+        },
         "manifest.artifacts",
         diagnostics,
     );
@@ -1171,33 +1203,34 @@ fn validate_manifest_item_limits(
 
 fn validate_shard(shard: &DomainShard, index: usize) -> Result<(), CoreFailure> {
     let base = format!("manifest.shards[{index}]");
-    #[allow(tigerstyle::numeric_units)] // Vec capacity is measured in diagnostic items.
-    let diagnostic_capacity_items_count = shard.packages.len().saturating_add(VALIDATION_DIAGNOSTIC_HEADROOM);
-    let mut diagnostics = Vec::with_capacity(diagnostic_capacity_items_count);
+    let min_diagnostic_slots = shard.packages.len().saturating_add(VALIDATION_DIAGNOSTIC_HEADROOM);
+    let mut diagnostics = Vec::with_capacity(min_diagnostic_slots);
     validate_shard_header(shard, &base, &mut diagnostics);
     validate_shard_counts(shard, &base, &mut diagnostics);
     validate_shard_packages(shard, &base, &mut diagnostics);
     validate_shard_identity(shard, &base, &mut diagnostics);
-    debug_assert!(diagnostics.capacity() >= diagnostic_capacity_items_count);
+    debug_assert!(diagnostics.capacity() >= min_diagnostic_slots);
     debug_assert!(diagnostics.capacity() >= diagnostics.len());
     finish_diagnostics(diagnostics)
 }
 
 fn validate_shard_header(shard: &DomainShard, base: &str, diagnostics: &mut Vec<Diagnostic>) {
     require_equal_diagnostic(
-        &shard.schema,
-        DOMAIN_SHARD_SCHEMA,
-        &format!("{base}.schema"),
-        "unsupported-domain-shard-schema",
+        ExactFieldCheck {
+            value: &shard.schema,
+            expected: DOMAIN_SHARD_SCHEMA,
+            path: &format!("{base}.schema"),
+            code: "unsupported-domain-shard-schema",
+        },
         diagnostics,
     );
-    validate_text(&shard.name, &format!("{base}.name"), diagnostics);
-    validate_domain_class(&shard.class, &format!("{base}.class"), diagnostics);
-    validate_text(&shard.owner_label, &format!("{base}.owner_label"), diagnostics);
+    validate_text(&shard.name, FieldPath(&format!("{base}.name")), diagnostics);
+    validate_domain_class(&shard.class, FieldPath(&format!("{base}.class")), diagnostics);
+    validate_text(&shard.owner_label, FieldPath(&format!("{base}.owner_label")), diagnostics);
     validate_source_lock(&shard.source, &format!("{base}.source"), diagnostics);
     validate_digest(
         &shard.source_catalog_identity_blake3,
-        &format!("{base}.source_catalog_identity_blake3"),
+        FieldPath(&format!("{base}.source_catalog_identity_blake3")),
         diagnostics,
     );
 }
@@ -1206,8 +1239,10 @@ fn validate_shard_counts(shard: &DomainShard, base: &str, diagnostics: &mut Vec<
     validate_shard_limits(&shard.limits, &format!("{base}.limits"), diagnostics);
     validate_count(
         shard.packages.len(),
-        shard.limits.max_packages,
-        MAX_DOMAIN_PACKAGES,
+        CountBound {
+            policy_limit: shard.limits.max_packages,
+            implementation_limit: MAX_DOMAIN_PACKAGES,
+        },
         &format!("{base}.packages"),
         diagnostics,
     );
@@ -1218,15 +1253,19 @@ fn validate_shard_counts(shard: &DomainShard, base: &str, diagnostics: &mut Vec<
     });
     validate_count(
         counts.aliases,
-        shard.limits.max_aliases,
-        MAX_DOMAIN_ALIASES,
+        CountBound {
+            policy_limit: shard.limits.max_aliases,
+            implementation_limit: MAX_DOMAIN_ALIASES,
+        },
         &format!("{base}.aliases"),
         diagnostics,
     );
     validate_count(
         counts.artifacts,
-        shard.limits.max_artifacts,
-        MAX_DOMAIN_ARTIFACTS,
+        CountBound {
+            policy_limit: shard.limits.max_artifacts,
+            implementation_limit: MAX_DOMAIN_ARTIFACTS,
+        },
         &format!("{base}.artifacts"),
         diagnostics,
     );
@@ -1265,11 +1304,11 @@ fn validate_shard_identity(shard: &DomainShard, base: &str, diagnostics: &mut Ve
 }
 
 fn validate_package(package: &DomainPackage, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    validate_text(&package.name, &format!("{path}.name"), diagnostics);
-    validate_selector(&package.public_selector, &format!("{path}.public_selector"), diagnostics);
-    validate_text(&package.system, &format!("{path}.system"), diagnostics);
-    validate_digest(&package.root_identity_blake3, &format!("{path}.root_identity_blake3"), diagnostics);
-    validate_digest(&package.policy_digest_blake3, &format!("{path}.policy_digest_blake3"), diagnostics);
+    validate_text(&package.name, FieldPath(&format!("{path}.name")), diagnostics);
+    validate_selector(&package.public_selector, FieldPath(&format!("{path}.public_selector")), diagnostics);
+    validate_text(&package.system, FieldPath(&format!("{path}.system")), diagnostics);
+    validate_digest(&package.root_identity_blake3, FieldPath(&format!("{path}.root_identity_blake3")), diagnostics);
+    validate_digest(&package.policy_digest_blake3, FieldPath(&format!("{path}.policy_digest_blake3")), diagnostics);
     validate_optional_string_set(&package.aliases, &format!("{path}.aliases"), diagnostics);
     validate_artifacts(&package.artifacts, &format!("{path}.artifacts"), diagnostics);
     match domain_package_identity_blake3(package) {
@@ -1418,23 +1457,31 @@ fn validate_variant(index: usize, variant: &PackageVariant, context: &mut Varian
 
 fn validate_variant_fields(variant: &PackageVariant, path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let initial_diagnostic_count = diagnostics.len();
-    validate_selector(&variant.public_selector, &format!("{path}.public_selector"), diagnostics);
-    validate_text(&variant.system, &format!("{path}.system"), diagnostics);
-    validate_selector(&variant.base_selector, &format!("{path}.base_selector"), diagnostics);
+    validate_selector(&variant.public_selector, FieldPath(&format!("{path}.public_selector")), diagnostics);
+    validate_text(&variant.system, FieldPath(&format!("{path}.system")), diagnostics);
+    validate_selector(&variant.base_selector, FieldPath(&format!("{path}.base_selector")), diagnostics);
     validate_digest(
         &variant.base_package_identity_blake3,
-        &format!("{path}.base_package_identity_blake3"),
+        FieldPath(&format!("{path}.base_package_identity_blake3")),
         diagnostics,
     );
-    validate_digest(&variant.base_root_identity_blake3, &format!("{path}.base_root_identity_blake3"), diagnostics);
-    validate_text(&variant.variant_name, &format!("{path}.variant_name"), diagnostics);
+    validate_digest(
+        &variant.base_root_identity_blake3,
+        FieldPath(&format!("{path}.base_root_identity_blake3")),
+        diagnostics,
+    );
+    validate_text(&variant.variant_name, FieldPath(&format!("{path}.variant_name")), diagnostics);
     validate_digest(
         &variant.changed_policy_digest_blake3,
-        &format!("{path}.changed_policy_digest_blake3"),
+        FieldPath(&format!("{path}.changed_policy_digest_blake3")),
         diagnostics,
     );
-    validate_digest(&variant.root_identity_blake3, &format!("{path}.root_identity_blake3"), diagnostics);
-    validate_digest(&variant.provenance_digest_blake3, &format!("{path}.provenance_digest_blake3"), diagnostics);
+    validate_digest(&variant.root_identity_blake3, FieldPath(&format!("{path}.root_identity_blake3")), diagnostics);
+    validate_digest(
+        &variant.provenance_digest_blake3,
+        FieldPath(&format!("{path}.provenance_digest_blake3")),
+        diagnostics,
+    );
     validate_optional_string_set(&variant.aliases, &format!("{path}.aliases"), diagnostics);
     match package_variant_identity_blake3(variant) {
         Ok(identity) if identity == variant.variant_identity_blake3 => {}
@@ -1481,20 +1528,20 @@ fn validate_validation_roots(
 
 fn validate_validation_root_fields(root: &ValidationRoot, path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let initial_diagnostic_count = diagnostics.len();
-    validate_text(&root.name, &format!("{path}.name"), diagnostics);
-    validate_text(&root.system, &format!("{path}.system"), diagnostics);
-    validate_selector(&root.package_selector, &format!("{path}.package_selector"), diagnostics);
-    validate_digest(&root.package_identity_blake3, &format!("{path}.package_identity_blake3"), diagnostics);
-    validate_selector(&root.validation_selector, &format!("{path}.validation_selector"), diagnostics);
+    validate_text(&root.name, FieldPath(&format!("{path}.name")), diagnostics);
+    validate_text(&root.system, FieldPath(&format!("{path}.system")), diagnostics);
+    validate_selector(&root.package_selector, FieldPath(&format!("{path}.package_selector")), diagnostics);
+    validate_digest(&root.package_identity_blake3, FieldPath(&format!("{path}.package_identity_blake3")), diagnostics);
+    validate_selector(&root.validation_selector, FieldPath(&format!("{path}.validation_selector")), diagnostics);
     validate_digest(
         &root.validation_package_identity_blake3,
-        &format!("{path}.validation_package_identity_blake3"),
+        FieldPath(&format!("{path}.validation_package_identity_blake3")),
         diagnostics,
     );
     validate_artifacts(&root.sources, &format!("{path}.sources"), diagnostics);
     validate_artifacts(&root.tools, &format!("{path}.tools"), diagnostics);
     validate_artifacts(&root.dependencies, &format!("{path}.dependencies"), diagnostics);
-    validate_digest(&root.policy_digest_blake3, &format!("{path}.policy_digest_blake3"), diagnostics);
+    validate_digest(&root.policy_digest_blake3, FieldPath(&format!("{path}.policy_digest_blake3")), diagnostics);
     if root.expected_outcome != EXPECTED_VALIDATION_PASS {
         diagnostics.push(Diagnostic::new(
             "unsupported-validation-expectation",
@@ -1505,22 +1552,28 @@ fn validate_validation_root_fields(root: &ValidationRoot, path: &str, diagnostic
     validate_validation_limits(&root.limits, &format!("{path}.limits"), diagnostics);
     validate_count(
         root.sources.len(),
-        root.limits.max_sources,
-        MAX_DOMAIN_ARTIFACTS,
+        CountBound {
+            policy_limit: root.limits.max_sources,
+            implementation_limit: MAX_DOMAIN_ARTIFACTS,
+        },
         &format!("{path}.sources"),
         diagnostics,
     );
     validate_count(
         root.tools.len(),
-        root.limits.max_tools,
-        MAX_DOMAIN_ARTIFACTS,
+        CountBound {
+            policy_limit: root.limits.max_tools,
+            implementation_limit: MAX_DOMAIN_ARTIFACTS,
+        },
         &format!("{path}.tools"),
         diagnostics,
     );
     validate_count(
         root.dependencies.len(),
-        root.limits.max_dependencies,
-        MAX_DOMAIN_ARTIFACTS,
+        CountBound {
+            policy_limit: root.limits.max_dependencies,
+            implementation_limit: MAX_DOMAIN_ARTIFACTS,
+        },
         &format!("{path}.dependencies"),
         diagnostics,
     );
@@ -1621,8 +1674,8 @@ fn validate_corpus_artifacts(
                 "the corpus evidence repeats an artifact path",
             ));
         }
-        validate_relative_path(&artifact.path, &format!("{path}.path"), diagnostics);
-        validate_digest(&artifact.digest_blake3, &format!("{path}.digest_blake3"), diagnostics);
+        validate_relative_path(&artifact.path, FieldPath(&format!("{path}.path")), diagnostics);
+        validate_digest(&artifact.digest_blake3, FieldPath(&format!("{path}.digest_blake3")), diagnostics);
         match observed.get(artifact.path.as_str()) {
             Some(observation)
                 if observation.digest_blake3 == artifact.digest_blake3 && observation.bytes == artifact.bytes => {}
@@ -1762,20 +1815,42 @@ fn has_variant_cycle(start: &PackageVariant, variants: &BTreeMap<(String, String
     true
 }
 
-#[allow(tigerstyle::ambiguous_params)] // System and selector are named parts of one catalog lookup key.
+#[derive(Clone, Copy)]
+struct FieldPath<'a>(&'a str);
+
+#[derive(Clone, Copy)]
+struct MaxLimit(u32);
+
+#[derive(Clone, Copy)]
+struct CountBound {
+    policy_limit: u32,
+    implementation_limit: u32,
+}
+
+struct ExactFieldCheck<'a> {
+    value: &'a str,
+    expected: &'a str,
+    path: &'a str,
+    code: &'a str,
+}
+
+struct SelectorLookup<'a> {
+    system: &'a str,
+    selector: &'a str,
+}
+
 fn lookup_public_package<'a>(
     catalog: &'a DomainCatalog,
-    system: &str,
-    selector: &str,
+    lookup: SelectorLookup<'_>,
 ) -> Result<&'a PublicPackageRecord, CoreFailure> {
     catalog
         .packages
         .iter()
-        .find(|package| package.system == system && package.public_selector == selector)
+        .find(|package| package.system == lookup.system && package.public_selector == lookup.selector)
         .ok_or_else(|| {
             CoreFailure::from_diagnostic(Diagnostic::new(
                 "public-package-not-found",
-                selector,
+                lookup.selector,
                 "the public package selector is absent from the domain catalog",
             ))
         })
@@ -1799,8 +1874,7 @@ fn inferred_catalog_limits(catalog: &DomainCatalog) -> DomainCatalogLimits {
             .saturating_add(root.dependencies.len())
     });
     let artifact_count = package_artifact_count.saturating_add(validation_artifact_count);
-    #[allow(tigerstyle::numeric_units)] // This value is a typed set of limits, not one numeric quantity.
-    let limits = DomainCatalogLimits {
+    let inferred_bounds = DomainCatalogLimits {
         max_shards: bounded_inferred_limit(catalog.shards.len(), MAX_DOMAIN_SHARDS),
         max_packages: bounded_inferred_limit(catalog.packages.len(), MAX_DOMAIN_PACKAGES),
         max_aliases: bounded_inferred_limit(alias_count, MAX_DOMAIN_ALIASES),
@@ -1808,9 +1882,9 @@ fn inferred_catalog_limits(catalog: &DomainCatalog) -> DomainCatalogLimits {
         max_validation_roots: bounded_inferred_limit(catalog.validation_roots.len(), MAX_DOMAIN_VALIDATION_ROOTS),
         max_artifacts: bounded_inferred_limit(artifact_count, MAX_DOMAIN_ARTIFACTS),
     };
-    debug_assert!(limits.max_shards >= MIN_ITEMS && limits.max_shards <= MAX_DOMAIN_SHARDS);
-    debug_assert!(limits.max_artifacts >= MIN_ITEMS && limits.max_artifacts <= MAX_DOMAIN_ARTIFACTS);
-    limits
+    debug_assert!(inferred_bounds.max_shards >= MIN_ITEMS && inferred_bounds.max_shards <= MAX_DOMAIN_SHARDS);
+    debug_assert!(inferred_bounds.max_artifacts >= MIN_ITEMS && inferred_bounds.max_artifacts <= MAX_DOMAIN_ARTIFACTS);
+    inferred_bounds
 }
 
 fn bounded_inferred_limit(observed: usize, maximum: u32) -> u32 {
@@ -1818,32 +1892,62 @@ fn bounded_inferred_limit(observed: usize, maximum: u32) -> u32 {
 }
 
 fn validate_catalog_limits(limits: &DomainCatalogLimits, diagnostics: &mut Vec<Diagnostic>) {
-    validate_named_limit(limits.max_shards, MAX_DOMAIN_SHARDS, "manifest.limits.max_shards", diagnostics);
-    validate_named_limit(limits.max_packages, MAX_DOMAIN_PACKAGES, "manifest.limits.max_packages", diagnostics);
-    validate_named_limit(limits.max_aliases, MAX_DOMAIN_ALIASES, "manifest.limits.max_aliases", diagnostics);
-    validate_named_limit(limits.max_variants, MAX_DOMAIN_VARIANTS, "manifest.limits.max_variants", diagnostics);
+    validate_named_limit(limits.max_shards, MaxLimit(MAX_DOMAIN_SHARDS), "manifest.limits.max_shards", diagnostics);
+    validate_named_limit(
+        limits.max_packages,
+        MaxLimit(MAX_DOMAIN_PACKAGES),
+        "manifest.limits.max_packages",
+        diagnostics,
+    );
+    validate_named_limit(limits.max_aliases, MaxLimit(MAX_DOMAIN_ALIASES), "manifest.limits.max_aliases", diagnostics);
+    validate_named_limit(
+        limits.max_variants,
+        MaxLimit(MAX_DOMAIN_VARIANTS),
+        "manifest.limits.max_variants",
+        diagnostics,
+    );
     validate_named_limit(
         limits.max_validation_roots,
-        MAX_DOMAIN_VALIDATION_ROOTS,
+        MaxLimit(MAX_DOMAIN_VALIDATION_ROOTS),
         "manifest.limits.max_validation_roots",
         diagnostics,
     );
-    validate_named_limit(limits.max_artifacts, MAX_DOMAIN_ARTIFACTS, "manifest.limits.max_artifacts", diagnostics);
+    validate_named_limit(
+        limits.max_artifacts,
+        MaxLimit(MAX_DOMAIN_ARTIFACTS),
+        "manifest.limits.max_artifacts",
+        diagnostics,
+    );
 }
 
 fn validate_shard_limits(limits: &DomainShardLimits, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    validate_named_limit(limits.max_packages, MAX_DOMAIN_PACKAGES, &format!("{path}.max_packages"), diagnostics);
-    validate_named_limit(limits.max_aliases, MAX_DOMAIN_ALIASES, &format!("{path}.max_aliases"), diagnostics);
-    validate_named_limit(limits.max_artifacts, MAX_DOMAIN_ARTIFACTS, &format!("{path}.max_artifacts"), diagnostics);
+    validate_named_limit(
+        limits.max_packages,
+        MaxLimit(MAX_DOMAIN_PACKAGES),
+        &format!("{path}.max_packages"),
+        diagnostics,
+    );
+    validate_named_limit(limits.max_aliases, MaxLimit(MAX_DOMAIN_ALIASES), &format!("{path}.max_aliases"), diagnostics);
+    validate_named_limit(
+        limits.max_artifacts,
+        MaxLimit(MAX_DOMAIN_ARTIFACTS),
+        &format!("{path}.max_artifacts"),
+        diagnostics,
+    );
 }
 
 fn validate_validation_limits(limits: &ValidationLimits, path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let initial_diagnostic_count = diagnostics.len();
-    validate_named_limit(limits.max_sources, MAX_DOMAIN_ARTIFACTS, &format!("{path}.max_sources"), diagnostics);
-    validate_named_limit(limits.max_tools, MAX_DOMAIN_ARTIFACTS, &format!("{path}.max_tools"), diagnostics);
+    validate_named_limit(
+        limits.max_sources,
+        MaxLimit(MAX_DOMAIN_ARTIFACTS),
+        &format!("{path}.max_sources"),
+        diagnostics,
+    );
+    validate_named_limit(limits.max_tools, MaxLimit(MAX_DOMAIN_ARTIFACTS), &format!("{path}.max_tools"), diagnostics);
     validate_named_limit(
         limits.max_dependencies,
-        MAX_DOMAIN_ARTIFACTS,
+        MaxLimit(MAX_DOMAIN_ARTIFACTS),
         &format!("{path}.max_dependencies"),
         diagnostics,
     );
@@ -1865,22 +1969,21 @@ fn validate_validation_limits(limits: &ValidationLimits, path: &str, diagnostics
     debug_assert!(diagnostics.capacity() >= diagnostics.len());
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_domain_class(class: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_domain_class(class: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if class != DOMAIN_CLASS_CORE && class != DOMAIN_CLASS_ECOSYSTEM {
         diagnostics.push(Diagnostic::new(
             "unknown-domain-class",
-            path,
+            path.0,
             "the domain class is neither core nor ecosystem",
         ));
     }
 }
 
 fn validate_source_lock(source: &DomainSourceLock, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    validate_text(&source.repository, &format!("{path}.repository"), diagnostics);
-    validate_text(&source.reference, &format!("{path}.reference"), diagnostics);
-    validate_revision(&source.revision, &format!("{path}.revision"), diagnostics);
-    validate_digest(&source.source_digest_blake3, &format!("{path}.source_digest_blake3"), diagnostics);
+    validate_text(&source.repository, FieldPath(&format!("{path}.repository")), diagnostics);
+    validate_text(&source.reference, FieldPath(&format!("{path}.reference")), diagnostics);
+    validate_revision(&source.revision, FieldPath(&format!("{path}.revision")), diagnostics);
+    validate_digest(&source.source_digest_blake3, FieldPath(&format!("{path}.source_digest_blake3")), diagnostics);
     if !source.reference.contains(&source.revision) {
         diagnostics.push(Diagnostic::new(
             "floating-domain-source",
@@ -1890,14 +1993,13 @@ fn validate_source_lock(source: &DomainSourceLock, path: &str, diagnostics: &mut
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_revision(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_revision(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let is_git = is_lower_hex_length(value, GIT_REVISION_HEX_LENGTH);
     let is_blake3 = is_lower_hex_length(value, BLAKE3_HEX_LENGTH);
     if !is_git && !is_blake3 {
         diagnostics.push(Diagnostic::new(
             "invalid-source-revision",
-            path,
+            path.0,
             "the source revision must be one exact lowercase hexadecimal identity",
         ));
     }
@@ -1906,8 +2008,8 @@ fn validate_revision(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>)
 fn validate_artifacts(artifacts: &[DomainArtifact], path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let mut roles = BTreeSet::new();
     for (index, artifact) in artifacts.iter().enumerate() {
-        validate_text(&artifact.role, &format!("{path}[{index}].role"), diagnostics);
-        validate_digest(&artifact.digest_blake3, &format!("{path}[{index}].digest_blake3"), diagnostics);
+        validate_text(&artifact.role, FieldPath(&format!("{path}[{index}].role")), diagnostics);
+        validate_digest(&artifact.digest_blake3, FieldPath(&format!("{path}[{index}].digest_blake3")), diagnostics);
         if !roles.insert(&artifact.role) {
             diagnostics.push(Diagnostic::new(
                 "duplicate-artifact-role",
@@ -1933,7 +2035,7 @@ fn validate_string_set(values: &[String], path: &str, diagnostics: &mut Vec<Diag
 fn validate_optional_string_set(values: &[String], path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = BTreeSet::new();
     for (index, value) in values.iter().enumerate() {
-        validate_text(value, &format!("{path}[{index}]"), diagnostics);
+        validate_text(value, FieldPath(&format!("{path}[{index}]")), diagnostics);
         if !seen.insert(value) {
             diagnostics.push(Diagnostic::new(
                 "duplicate-bounded-value",
@@ -1944,8 +2046,7 @@ fn validate_optional_string_set(values: &[String], path: &str, diagnostics: &mut
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_selector(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_selector(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     validate_text(value, path, diagnostics);
     let is_invalid = value.starts_with('.')
         || value.ends_with('.')
@@ -1955,14 +2056,13 @@ fn validate_selector(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>)
     if is_invalid {
         diagnostics.push(Diagnostic::new(
             "unsafe-public-selector",
-            path,
+            path.0,
             "the public selector is not normalized and confined",
         ));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_relative_path(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_relative_path(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     validate_text(value, path, diagnostics);
     let is_invalid = value.starts_with('/')
         || value.ends_with('/')
@@ -1971,37 +2071,34 @@ fn validate_relative_path(value: &str, path: &str, diagnostics: &mut Vec<Diagnos
     if is_invalid {
         diagnostics.push(Diagnostic::new(
             "unsafe-relative-path",
-            path,
+            path.0,
             "the path must be normalized, relative, and confined",
         ));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_text(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_text(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if value.is_empty() || value.len() > MAX_TEXT_BYTES || value.chars().any(char::is_control) {
         diagnostics.push(Diagnostic::new(
             "invalid-text-field",
-            path,
+            path.0,
             "the text field is empty, too large, or contains a control character",
         ));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_digest(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_digest(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if !is_lower_hex_length(value, BLAKE3_HEX_LENGTH) {
         diagnostics.push(Diagnostic::new(
             "invalid-blake3-digest",
-            path,
+            path.0,
             "the digest must be one lowercase BLAKE3 hexadecimal value",
         ));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Configured value and implementation maximum are distinct named bounds.
-fn validate_named_limit(value: u32, maximum: u32, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if value < MIN_ITEMS || value > maximum {
+fn validate_named_limit(value: u32, maximum: MaxLimit, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if value < MIN_ITEMS || value > maximum.0 {
         diagnostics.push(Diagnostic::new(
             "invalid-named-limit",
             path,
@@ -2010,14 +2107,7 @@ fn validate_named_limit(value: u32, maximum: u32, path: &str, diagnostics: &mut 
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Policy and implementation limits are distinct bounded counters.
-fn validate_count(
-    observed: usize,
-    policy_limit: u32,
-    implementation_limit: u32,
-    path: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn validate_count(observed: usize, bound: CountBound, path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let initial_diagnostic_count = diagnostics.len();
     let observed_count = match u32::try_from(observed) {
         Ok(observed_count) => observed_count,
@@ -2030,7 +2120,7 @@ fn validate_count(
             return;
         }
     };
-    if observed_count > policy_limit || observed_count > implementation_limit {
+    if observed_count > bound.policy_limit || observed_count > bound.implementation_limit {
         diagnostics.push(Diagnostic::new(
             "domain-count-limit-exceeded",
             path,
@@ -2041,8 +2131,7 @@ fn validate_count(
     debug_assert!(diagnostics.capacity() >= diagnostics.len());
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Internal validator names distinguish the field value from its diagnostic path.
-fn validate_validation_outcome(value: &str, path: &str) -> Result<(), CoreFailure> {
+fn validate_validation_outcome(value: &str, path: FieldPath<'_>) -> Result<(), CoreFailure> {
     let valid = [
         OBSERVED_VALIDATION_PASS,
         OBSERVED_VALIDATION_FAIL,
@@ -2054,40 +2143,37 @@ fn validate_validation_outcome(value: &str, path: &str) -> Result<(), CoreFailur
     } else {
         Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "unknown-validation-outcome",
-            path,
+            path.0,
             "the validation outcome is not supported",
         )))
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Contract value, expected value, path, and code have explicit semantic names.
-fn require_equal(value: &str, expected: &str, path: &str, code: &str) -> Result<(), CoreFailure> {
-    if value == expected {
+fn require_equal(check: ExactFieldCheck<'_>) -> Result<(), CoreFailure> {
+    if check.value == check.expected {
         Ok(())
     } else {
         Err(CoreFailure::from_diagnostic(Diagnostic::new(
-            code,
-            path,
+            check.code,
+            check.path,
             "the value does not match the supported contract",
         )))
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Contract value, expected value, path, and code have explicit semantic names.
-fn require_equal_diagnostic(value: &str, expected: &str, path: &str, code: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if value != expected {
-        diagnostics.push(Diagnostic::new(code, path, "the value does not match the supported contract"));
+fn require_equal_diagnostic(check: ExactFieldCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    if check.value != check.expected {
+        diagnostics.push(Diagnostic::new(check.code, check.path, "the value does not match the supported contract"));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Digest value and diagnostic path are separate validated domains.
-fn require_digest(value: &str, path: &str) -> Result<(), CoreFailure> {
+fn require_digest(value: &str, path: FieldPath<'_>) -> Result<(), CoreFailure> {
     if is_lower_hex_length(value, BLAKE3_HEX_LENGTH) {
         Ok(())
     } else {
         Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "invalid-blake3-digest",
-            path,
+            path.0,
             "the digest must be one lowercase BLAKE3 hexadecimal value",
         )))
     }

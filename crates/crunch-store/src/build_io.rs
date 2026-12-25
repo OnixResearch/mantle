@@ -136,7 +136,18 @@ async fn rewrite_leaf_to_root(
                 digest,
                 size,
                 executable,
-            } => rewrite_file_node(digest, *size, *executable, old_bytes, new_bytes, blob_service).await?,
+            } => {
+                rewrite_file_node(
+                    FileRewriteInput {
+                        digest,
+                        size_bytes: *size,
+                        is_executable: *executable,
+                    },
+                    RewriteBytes { old_bytes, new_bytes },
+                    blob_service,
+                )
+                .await?
+            }
             Node::Symlink { .. } => (item.node.clone(), false),
             Node::Directory { .. } => {
                 rebuild_directory(item_index, item, worklist, &mut results, directory_service).await?
@@ -196,15 +207,28 @@ async fn rebuild_directory(
     ))
 }
 
-#[allow(tigerstyle::too_many_parameters)]
-async fn rewrite_file_node(
-    digest: &snix_castore::B3Digest,
+struct FileRewriteInput<'a> {
+    digest: &'a snix_castore::B3Digest,
     size_bytes: u64,
     is_executable: bool,
-    old_bytes: &[u8],
-    new_bytes: &[u8],
+}
+
+struct RewriteBytes<'a> {
+    old_bytes: &'a [u8],
+    new_bytes: &'a [u8],
+}
+
+async fn rewrite_file_node(
+    file: FileRewriteInput<'_>,
+    bytes: RewriteBytes<'_>,
     blob_service: &dyn BlobService,
 ) -> Result<(Node, bool), Error> {
+    let FileRewriteInput {
+        digest,
+        size_bytes,
+        is_executable,
+    } = file;
+    let RewriteBytes { old_bytes, new_bytes } = bytes;
     assert!(!digest.as_slice().is_empty(), "blob digest must not be empty");
     assert!(!old_bytes.is_empty(), "rewrite needle must not be empty");
     assert_eq!(old_bytes.len(), new_bytes.len(), "rewrite byte lengths must match");

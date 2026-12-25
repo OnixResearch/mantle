@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 
 //! Pure validation and lowering of a declared Android APK plan. These records

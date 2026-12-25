@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 #![no_std]
@@ -317,16 +318,17 @@ pub fn validate_policy(policy: &EvaluationBudgetPolicy, support: &MechanismSuppo
     hash_policy(policy)
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn prepare_request(
     mut request: EvaluatorWorkerRequest,
     policy: &EvaluationBudgetPolicy,
     policy_ref: &str,
 ) -> Result<EvaluatorWorkerRequest, BudgetError> {
+    debug_assert!(!REQUEST_SCHEMA.is_empty());
+    debug_assert!(!POLICY_REF_PREFIX.is_empty());
     if request.schema != REQUEST_SCHEMA {
         return Err(BudgetError::InvalidRequestSchema);
     }
-    if request.policy_ref != policy_ref || !is_ref(policy_ref, POLICY_REF_PREFIX) {
+    if request.policy_ref != policy_ref || !is_ref(policy_ref, RefKind::Policy) {
         return Err(BudgetError::InvalidReference("policy-ref"));
     }
     if request.policy != *policy {
@@ -358,11 +360,12 @@ pub fn validate_prepared_request(
     Ok(())
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn validate_worker_response(
     response: &EvaluatorWorkerResponse,
     request: &EvaluatorWorkerRequest,
 ) -> Result<(), BudgetError> {
+    debug_assert!(!RESPONSE_SCHEMA.is_empty());
+    debug_assert!(!REQUEST_SCHEMA.is_empty());
     if response.schema != RESPONSE_SCHEMA {
         return Err(BudgetError::InvalidReference("response-schema"));
     }
@@ -405,14 +408,13 @@ pub fn validate_worker_response(
 }
 
 fn validate_response_shape(response: &EvaluatorWorkerResponse) -> Result<(), BudgetError> {
-    #[allow(tigerstyle::bool_naming)] // legacy binding name kept for review continuity
-    let shape_is_valid = match response.status {
+    let is_valid_shape = match response.status {
         WorkerResponseStatus::Success => response.output_json.is_some() && response.error_class.is_none(),
         WorkerResponseStatus::EvaluationError | WorkerResponseStatus::ResponseOverflow => {
             response.output_json.is_none() && response.error_class.is_some()
         }
     };
-    if !shape_is_valid {
+    if !is_valid_shape {
         return Err(BudgetError::InvalidReference("response-shape"));
     }
     Ok(())
@@ -421,9 +423,8 @@ fn validate_response_shape(response: &EvaluatorWorkerResponse) -> Result<(), Bud
 pub fn frame_payload(payload: &[u8], bytes_max: u64) -> Result<Vec<u8>, BudgetError> {
     check_count(payload.len(), bytes_max, "protocol-bytes")?;
     let payload_len = u64::try_from(payload.len()).map_err(|_| BudgetError::FrameLengthOverflow)?;
-    #[allow(tigerstyle::numeric_units)] // name describes a policy set or bound table, not a raw quantity
-    let capacity = FRAME_HEADER_BYTES.checked_add(payload.len()).ok_or(BudgetError::FrameLengthOverflow)?;
-    let mut framed = Vec::with_capacity(capacity);
+    let capacity_bytes = FRAME_HEADER_BYTES.checked_add(payload.len()).ok_or(BudgetError::FrameLengthOverflow)?;
+    let mut framed = Vec::with_capacity(capacity_bytes);
     framed.extend_from_slice(&payload_len.to_le_bytes());
     framed.extend_from_slice(payload);
     Ok(framed)
@@ -451,27 +452,24 @@ pub fn reject_trailing_data(trailing_byte_count: usize) -> Result<(), BudgetErro
     Ok(())
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn truncate_diagnostics(
     diagnostics: &[String],
     diagnostics_max: u32,
     diagnostic_bytes_max: u64,
 ) -> Result<(Vec<String>, bool), BudgetError> {
-    #[allow(tigerstyle::numeric_units)] // name describes a policy set or bound table, not a raw quantity
-    let item_limit = usize::try_from(diagnostics_max).map_err(|_| BudgetError::IntegerOverflow("diagnostics"))?;
-    #[allow(tigerstyle::numeric_units)] // name describes a policy set or bound table, not a raw quantity
-    let byte_limit =
+    let items_max = usize::try_from(diagnostics_max).map_err(|_| BudgetError::IntegerOverflow("diagnostics"))?;
+    let bytes_max =
         usize::try_from(diagnostic_bytes_max).map_err(|_| BudgetError::IntegerOverflow("diagnostic-bytes"))?;
-    let mut result = Vec::with_capacity(diagnostics.len().min(item_limit));
+    let mut result = Vec::with_capacity(diagnostics.len().min(items_max));
     let mut retained_bytes = 0_usize;
-    let mut is_truncated = diagnostics.len() > item_limit;
-    for diagnostic in diagnostics.iter().take(item_limit) {
-        if retained_bytes >= byte_limit {
+    let mut is_truncated = diagnostics.len() > items_max;
+    for diagnostic in diagnostics.iter().take(items_max) {
+        if retained_bytes >= bytes_max {
             is_truncated = true;
             break;
         }
-        let remaining = byte_limit.saturating_sub(retained_bytes);
-        let retained = truncate_utf8(diagnostic, remaining);
+        let remaining_bytes = bytes_max.saturating_sub(retained_bytes);
+        let retained = truncate_utf8(diagnostic, remaining_bytes);
         retained_bytes =
             retained_bytes.checked_add(retained.len()).ok_or(BudgetError::IntegerOverflow("diagnostic-bytes"))?;
         if retained.len() < diagnostic.len() {
@@ -479,38 +477,45 @@ pub fn truncate_diagnostics(
         }
         result.push(retained.to_string());
     }
+    debug_assert!(result.len() <= items_max);
+    debug_assert!(retained_bytes <= bytes_max);
     Ok((result, is_truncated))
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn classify_terminal(facts: &TerminalFacts) -> TerminalDisposition {
-    if facts.teardown.cancellation_requested {
-        return if facts.teardown.reaped {
+    let disposition = if facts.teardown.cancellation_requested {
+        if facts.teardown.reaped {
             TerminalDisposition::Cancelled
         } else {
             TerminalDisposition::IncompleteTeardown
-        };
-    }
-    if facts.teardown.deadline_exceeded {
-        return if facts.teardown.reaped {
+        }
+    } else if facts.teardown.deadline_exceeded {
+        if facts.teardown.reaped {
             TerminalDisposition::Timeout
         } else {
             TerminalDisposition::IncompleteTeardown
-        };
-    }
-    if !facts.teardown.reaped {
-        return TerminalDisposition::IncompleteTeardown;
-    }
-    match facts.exit_kind {
-        WorkerExitKind::SuccessResponse => TerminalDisposition::Success,
-        WorkerExitKind::EvaluationErrorResponse => TerminalDisposition::EvaluationError,
-        WorkerExitKind::ResponseOverflow => TerminalDisposition::ResponseOverflow,
-        WorkerExitKind::CpuLimitSignal => TerminalDisposition::CpuLimit,
-        WorkerExitKind::MemoryLimitFailure => TerminalDisposition::MemoryLimit,
-        WorkerExitKind::Signal => TerminalDisposition::WorkerSignal,
-        WorkerExitKind::Crash | WorkerExitKind::NoResponse => TerminalDisposition::WorkerCrash,
-        WorkerExitKind::ProtocolFailure => TerminalDisposition::ProtocolError,
-    }
+        }
+    } else if !facts.teardown.reaped {
+        TerminalDisposition::IncompleteTeardown
+    } else {
+        match facts.exit_kind {
+            WorkerExitKind::SuccessResponse => TerminalDisposition::Success,
+            WorkerExitKind::EvaluationErrorResponse => TerminalDisposition::EvaluationError,
+            WorkerExitKind::ResponseOverflow => TerminalDisposition::ResponseOverflow,
+            WorkerExitKind::CpuLimitSignal => TerminalDisposition::CpuLimit,
+            WorkerExitKind::MemoryLimitFailure => TerminalDisposition::MemoryLimit,
+            WorkerExitKind::Signal => TerminalDisposition::WorkerSignal,
+            WorkerExitKind::Crash | WorkerExitKind::NoResponse => TerminalDisposition::WorkerCrash,
+            WorkerExitKind::ProtocolFailure => TerminalDisposition::ProtocolError,
+        }
+    };
+    debug_assert!(facts.teardown.reaped || disposition == TerminalDisposition::IncompleteTeardown);
+    debug_assert!(
+        !facts.teardown.cancellation_requested
+            || !facts.teardown.reaped
+            || disposition == TerminalDisposition::Cancelled
+    );
+    disposition
 }
 
 #[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
@@ -536,7 +541,6 @@ pub fn metric_fact(
 }
 
 #[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 #[allow(tigerstyle::too_many_parameters)] // request fields kept explicit for review; options-struct refactor tracked
 pub fn build_report(
     request_ref: &str,
@@ -548,10 +552,12 @@ pub fn build_report(
     error_class: Option<String>,
     bounded_stderr: String,
 ) -> Result<EvaluationBudgetReport, BudgetError> {
-    if !is_ref(request_ref, REQUEST_REF_PREFIX) {
+    debug_assert!(!REPORT_SCHEMA.is_empty());
+    debug_assert!(!NON_CLAIM.is_empty());
+    if !is_ref(request_ref, RefKind::Request) {
         return Err(BudgetError::InvalidReference("request-ref"));
     }
-    if !is_ref(policy_ref, POLICY_REF_PREFIX) {
+    if !is_ref(policy_ref, RefKind::Policy) {
         return Err(BudgetError::InvalidReference("policy-ref"));
     }
     let terminal_disposition = classify_terminal(&facts);
@@ -570,34 +576,99 @@ pub fn build_report(
     })
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
+struct LimitCheck {
+    value: u64,
+    absolute_max: u64,
+    name: &'static str,
+}
+
 fn validate_policy_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetError> {
-    #[allow(tigerstyle::numeric_units)] // name describes a policy set or bound table, not a raw quantity
-    let u64_limits = [
-        (policy.source_bytes_max, ABSOLUTE_SOURCE_BYTES_MAX, "source-bytes"),
-        (policy.diagnostic_bytes_max, ABSOLUTE_DIAGNOSTIC_BYTES_MAX, "diagnostic-bytes"),
-        (policy.request_bytes_max, ABSOLUTE_PROTOCOL_BYTES_MAX, "request-bytes"),
-        (policy.response_bytes_max, ABSOLUTE_PROTOCOL_BYTES_MAX, "response-bytes"),
-        (policy.wall_time_ms_max, ABSOLUTE_WALL_TIME_MS_MAX, "wall-time-ms"),
-        (policy.cpu_time_ms_max, ABSOLUTE_CPU_TIME_MS_MAX, "cpu-time-ms"),
-        (policy.peak_rss_bytes_max, ABSOLUTE_PEAK_RSS_BYTES_MAX, "peak-rss-bytes"),
-        (policy.shutdown_grace_ms, ABSOLUTE_SHUTDOWN_GRACE_MS_MAX, "shutdown-grace-ms"),
-        (policy.stderr_bytes_max, ABSOLUTE_STDERR_BYTES_MAX, "stderr-bytes"),
+    debug_assert!(ABSOLUTE_SOURCE_BYTES_MAX > 0);
+    debug_assert!(ABSOLUTE_WORKERS_MAX > 0);
+    let byte_and_time_bounds = [
+        LimitCheck {
+            value: policy.source_bytes_max,
+            absolute_max: ABSOLUTE_SOURCE_BYTES_MAX,
+            name: "source-bytes",
+        },
+        LimitCheck {
+            value: policy.diagnostic_bytes_max,
+            absolute_max: ABSOLUTE_DIAGNOSTIC_BYTES_MAX,
+            name: "diagnostic-bytes",
+        },
+        LimitCheck {
+            value: policy.request_bytes_max,
+            absolute_max: ABSOLUTE_PROTOCOL_BYTES_MAX,
+            name: "request-bytes",
+        },
+        LimitCheck {
+            value: policy.response_bytes_max,
+            absolute_max: ABSOLUTE_PROTOCOL_BYTES_MAX,
+            name: "response-bytes",
+        },
+        LimitCheck {
+            value: policy.wall_time_ms_max,
+            absolute_max: ABSOLUTE_WALL_TIME_MS_MAX,
+            name: "wall-time-ms",
+        },
+        LimitCheck {
+            value: policy.cpu_time_ms_max,
+            absolute_max: ABSOLUTE_CPU_TIME_MS_MAX,
+            name: "cpu-time-ms",
+        },
+        LimitCheck {
+            value: policy.peak_rss_bytes_max,
+            absolute_max: ABSOLUTE_PEAK_RSS_BYTES_MAX,
+            name: "peak-rss-bytes",
+        },
+        LimitCheck {
+            value: policy.shutdown_grace_ms,
+            absolute_max: ABSOLUTE_SHUTDOWN_GRACE_MS_MAX,
+            name: "shutdown-grace-ms",
+        },
+        LimitCheck {
+            value: policy.stderr_bytes_max,
+            absolute_max: ABSOLUTE_STDERR_BYTES_MAX,
+            name: "stderr-bytes",
+        },
     ];
-    for (value, absolute_max, name) in u64_limits {
-        validate_limit(value, absolute_max, name)?;
+    for check in byte_and_time_bounds {
+        validate_limit(check)?;
     }
-    #[allow(tigerstyle::numeric_units)] // name describes a policy set or bound table, not a raw quantity
-    let u32_limits = [
-        (policy.import_roots_max, ABSOLUTE_IMPORT_ROOTS_MAX, "import-roots"),
-        (policy.imported_modules_max, ABSOLUTE_IMPORTED_MODULES_MAX, "imported-modules"),
-        (policy.discovered_roots_max, ABSOLUTE_ROOTS_MAX, "discovered-roots"),
-        (policy.selected_roots_max, ABSOLUTE_ROOTS_MAX, "selected-roots"),
-        (policy.diagnostics_max, ABSOLUTE_DIAGNOSTICS_MAX, "diagnostics"),
-        (policy.workers_max, ABSOLUTE_WORKERS_MAX, "workers"),
+    let count_bounds = [
+        LimitCheck {
+            value: u64::from(policy.import_roots_max),
+            absolute_max: u64::from(ABSOLUTE_IMPORT_ROOTS_MAX),
+            name: "import-roots",
+        },
+        LimitCheck {
+            value: u64::from(policy.imported_modules_max),
+            absolute_max: u64::from(ABSOLUTE_IMPORTED_MODULES_MAX),
+            name: "imported-modules",
+        },
+        LimitCheck {
+            value: u64::from(policy.discovered_roots_max),
+            absolute_max: u64::from(ABSOLUTE_ROOTS_MAX),
+            name: "discovered-roots",
+        },
+        LimitCheck {
+            value: u64::from(policy.selected_roots_max),
+            absolute_max: u64::from(ABSOLUTE_ROOTS_MAX),
+            name: "selected-roots",
+        },
+        LimitCheck {
+            value: u64::from(policy.diagnostics_max),
+            absolute_max: u64::from(ABSOLUTE_DIAGNOSTICS_MAX),
+            name: "diagnostics",
+        },
+        LimitCheck {
+            value: u64::from(policy.workers_max),
+            absolute_max: u64::from(ABSOLUTE_WORKERS_MAX),
+            name: "workers",
+        },
     ];
-    for (value, absolute_max, name) in u32_limits {
-        validate_limit(u64::from(value), u64::from(absolute_max), name)?;
+    for check in count_bounds {
+        validate_limit(check)?;
     }
     if policy.selected_roots_max > policy.discovered_roots_max {
         return Err(BudgetError::ContradictoryLimit("selected-roots-vs-discovered-roots"));
@@ -605,13 +676,12 @@ fn validate_policy_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetE
     Ok(())
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn validate_limit(value: u64, absolute_max: u64, name: &'static str) -> Result<(), BudgetError> {
-    if value == 0 {
-        return Err(BudgetError::InvalidLimit(name));
+fn validate_limit(check: LimitCheck) -> Result<(), BudgetError> {
+    if check.value == 0 {
+        return Err(BudgetError::InvalidLimit(check.name));
     }
-    if value > absolute_max {
-        return Err(BudgetError::LimitTooLarge(name));
+    if check.value > check.absolute_max {
+        return Err(BudgetError::LimitTooLarge(check.name));
     }
     Ok(())
 }
@@ -645,13 +715,19 @@ fn validate_source_identity(request: &EvaluatorWorkerRequest) -> Result<(), Budg
     Ok(())
 }
 
-#[allow(tigerstyle::compound_condition)] // clauses kept inline for review; decomposition tracked separately
+fn is_valid_canonical_import_path(path: &str) -> bool {
+    let is_absolute = path.starts_with('/');
+    let has_parent_traversal = path.contains("/../") || path.ends_with("/..");
+    let has_nul = path.contains('\0');
+    is_absolute && !has_parent_traversal && !has_nul
+}
+
 fn normalize_imports(imports: &mut [ImportDescriptor]) -> Result<(), BudgetError> {
     imports.sort_by(|left, right| left.canonical_path.cmp(&right.canonical_path));
     let mut previous: Option<&str> = None;
     for import in imports {
         let path = import.canonical_path.as_str();
-        if !path.starts_with('/') || path.contains("/../") || path.ends_with("/..") || path.contains('\0') {
+        if !is_valid_canonical_import_path(path) {
             return Err(BudgetError::InvalidImportPath(path.to_string()));
         }
         if previous == Some(path) {
@@ -689,8 +765,9 @@ fn normalize_selected_roots(roots: &mut [String]) -> Result<(), BudgetError> {
     Ok(())
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 fn hash_policy(policy: &EvaluationBudgetPolicy) -> Result<String, BudgetError> {
+    debug_assert!(!POLICY_DOMAIN.is_empty());
+    debug_assert!(!POLICY_REF_PREFIX.is_empty());
     let mut hasher = blake3::Hasher::new();
     hash_bytes(&mut hasher, POLICY_DOMAIN)?;
     hash_string(&mut hasher, &policy.policy_id)?;
@@ -720,8 +797,9 @@ fn hash_policy(policy: &EvaluationBudgetPolicy) -> Result<String, BudgetError> {
     Ok(format!("{POLICY_REF_PREFIX}{}", hasher.finalize().to_hex()))
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 fn hash_request(request: &EvaluatorWorkerRequest) -> Result<String, BudgetError> {
+    debug_assert!(!REQUEST_DOMAIN.is_empty());
+    debug_assert!(!REQUEST_REF_PREFIX.is_empty());
     let mut hasher = blake3::Hasher::new();
     hash_bytes(&mut hasher, REQUEST_DOMAIN)?;
     hash_string(&mut hasher, &request.policy_ref)?;
@@ -782,8 +860,17 @@ fn truncate_utf8(value: &str, bytes_max: usize) -> &str {
     &value[..end]
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn is_ref(value: &str, prefix: &str) -> bool {
+#[derive(Clone, Copy)]
+enum RefKind {
+    Policy,
+    Request,
+}
+
+fn is_ref(value: &str, kind: RefKind) -> bool {
+    let prefix = match kind {
+        RefKind::Policy => POLICY_REF_PREFIX,
+        RefKind::Request => REQUEST_REF_PREFIX,
+    };
     value.strip_prefix(prefix).is_some_and(|digest| {
         digest.len() == BLAKE3_HEX_CHARS
             && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))

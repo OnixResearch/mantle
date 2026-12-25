@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 
 //! Pure, bounded ordinary Rust differential evidence policy. No execution or

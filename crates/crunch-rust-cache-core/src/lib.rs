@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(not(kani), feature(register_tool))]
 #![register_tool(tigerstyle)]
 //! Pure bounded identity and admission logic for local Rust unit results.

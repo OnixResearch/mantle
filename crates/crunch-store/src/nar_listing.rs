@@ -84,7 +84,7 @@ pub enum NarListingNode {
     },
     Regular {
         size: u64,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         executable: bool,
         #[serde(default, rename = "narOffset")]
         nar_offset: u64,
@@ -92,11 +92,6 @@ pub enum NarListingNode {
     Symlink {
         target: String,
     },
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl NarListing {
@@ -137,7 +132,8 @@ pub async fn build_nar_listing(handle: &StoreHandle, root: &Node) -> Result<NarL
     Ok(listing)
 }
 
-/// Build a Nix-standard `.ls` NAR listing along with the exact computed uncompressed NAR byte length.
+/// Build a Nix-standard `.ls` NAR listing along with the exact computed uncompressed NAR byte
+/// length.
 pub async fn build_nar_listing_with_size(
     root: &Node,
     directory_service: &dyn DirectoryService,
@@ -406,20 +402,14 @@ mod tests {
         //     aligned.dat (regular, 16 bytes)
         //     zero.dat (regular, 0 bytes)
         let bin_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("app").unwrap(),
-                Node::File {
-                    digest: bin_digest,
-                    size: bin_content.len() as u64,
-                    executable: true,
-                },
-            ),
-            (
-                PathComponent::try_from("link").unwrap(),
-                Node::Symlink {
-                    target: "./app".try_into().unwrap(),
-                },
-            ),
+            (PathComponent::try_from("app").unwrap(), Node::File {
+                digest: bin_digest,
+                size: bin_content.len() as u64,
+                executable: true,
+            }),
+            (PathComponent::try_from("link").unwrap(), Node::Symlink {
+                target: "./app".try_into().unwrap(),
+            }),
         ])
         .unwrap();
         let bin_dir_size = bin_dir.size();
@@ -430,57 +420,39 @@ mod tests {
         let empty_dir_digest = handle.directory_service().put(empty_dir).await.unwrap();
 
         let lib_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("aligned.dat").unwrap(),
-                Node::File {
-                    digest: aligned_digest,
-                    size: aligned_content.len() as u64,
-                    executable: false,
-                },
-            ),
-            (
-                PathComponent::try_from("zero.dat").unwrap(),
-                Node::File {
-                    digest: empty_digest,
-                    size: 0,
-                    executable: false,
-                },
-            ),
+            (PathComponent::try_from("aligned.dat").unwrap(), Node::File {
+                digest: aligned_digest,
+                size: aligned_content.len() as u64,
+                executable: false,
+            }),
+            (PathComponent::try_from("zero.dat").unwrap(), Node::File {
+                digest: empty_digest,
+                size: 0,
+                executable: false,
+            }),
         ])
         .unwrap();
         let lib_dir_size = lib_dir.size();
         let lib_dir_digest = handle.directory_service().put(lib_dir).await.unwrap();
 
         let root_dir = Directory::try_from_iter([
-            (
-                PathComponent::try_from("README.md").unwrap(),
-                Node::File {
-                    digest: readme_digest,
-                    size: readme_content.len() as u64,
-                    executable: false,
-                },
-            ),
-            (
-                PathComponent::try_from("bin").unwrap(),
-                Node::Directory {
-                    digest: bin_dir_digest,
-                    size: bin_dir_size,
-                },
-            ),
-            (
-                PathComponent::try_from("empty").unwrap(),
-                Node::Directory {
-                    digest: empty_dir_digest,
-                    size: empty_dir_size,
-                },
-            ),
-            (
-                PathComponent::try_from("lib").unwrap(),
-                Node::Directory {
-                    digest: lib_dir_digest,
-                    size: lib_dir_size,
-                },
-            ),
+            (PathComponent::try_from("README.md").unwrap(), Node::File {
+                digest: readme_digest,
+                size: readme_content.len() as u64,
+                executable: false,
+            }),
+            (PathComponent::try_from("bin").unwrap(), Node::Directory {
+                digest: bin_dir_digest,
+                size: bin_dir_size,
+            }),
+            (PathComponent::try_from("empty").unwrap(), Node::Directory {
+                digest: empty_dir_digest,
+                size: empty_dir_size,
+            }),
+            (PathComponent::try_from("lib").unwrap(), Node::Directory {
+                digest: lib_dir_digest,
+                size: lib_dir_size,
+            }),
         ])
         .unwrap();
         let root_dir_size = root_dir.size();
@@ -611,7 +583,10 @@ mod tests {
         // Without narOffset (legacy / Harmonia-minimal .ls JSON)
         let without_offset = r#"{"version":1,"root":{"type":"directory","entries":{"README":{"type":"regular","size":19},"run":{"type":"regular","size":10,"executable":true}}}}"#;
         let parsed_without = NarListing::from_json_str(without_offset).expect("must parse .ls without narOffset");
-        let NarListingNode::Directory { entries: entries_no_off } = &parsed_without.root else {
+        let NarListingNode::Directory {
+            entries: entries_no_off,
+        } = &parsed_without.root
+        else {
             panic!("expected root directory");
         };
         assert_eq!(
@@ -646,11 +621,8 @@ mod tests {
         let (listing, computed_size) =
             build_nar_listing_with_size(&sym_node, handle.directory_service().as_ref()).await.unwrap();
         assert_eq!(computed_size, nar.len() as u64);
-        assert_eq!(
-            listing.root,
-            NarListingNode::Symlink {
-                target: "/nix/store/target-bin".to_string()
-            }
-        );
+        assert_eq!(listing.root, NarListingNode::Symlink {
+            target: "/nix/store/target-bin".to_string()
+        });
     }
 }

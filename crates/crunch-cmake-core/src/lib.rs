@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Bounded CMake authoring decisions; no filesystem, process, store or network authority.
 extern crate alloc;

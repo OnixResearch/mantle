@@ -693,9 +693,6 @@ fn validate_direct_requirements(request: &LockValidationRequest, blockers: &mut 
 
 type MaterializationKey = (String, String, String, crate::OciSha256Digest);
 
-// BTreeSet has no reserve API; the explicit materialization/lock guards below
-// bound each insertion before either index is built.
-#[allow(tigerstyle::unbounded_collection_growth)]
 fn validate_materializations(facts: &LockFacts, blockers: &mut Vec<ComponentBlocker>) {
     let blocker_count_before = blockers.len();
     if is_count_above_bound(facts.materializations.len(), MAX_PACKAGE_MATERIALIZATIONS)
@@ -714,19 +711,21 @@ fn validate_materializations(facts: &LockFacts, blockers: &mut Vec<ComponentBloc
         return;
     }
     let locked_keys = locked_materialization_keys(facts);
-    let mut materialization_keys = BTreeSet::new();
+    let mut materialization_keys = Vec::with_capacity(facts.materializations.len());
     blockers.reserve(facts.materializations.len());
     for materialization in &facts.materializations {
         validate_store_object(&materialization.object, &materialization.package, blockers);
         let key = materialization_key(materialization);
-        if !materialization_keys.insert(key.clone()) {
+        if materialization_keys.contains(&key) {
             blockers.push(blocker(
                 "duplicate-package-materialization",
                 &materialization.package,
                 "package materialization identity is duplicated",
             ));
+        } else {
+            materialization_keys.push(key.clone());
         }
-        if !locked_keys.contains(&key) {
+        if locked_keys.binary_search(&key).is_err() {
             blockers.push(blocker(
                 "unexpected-package-materialization",
                 &materialization.package,
@@ -734,18 +733,19 @@ fn validate_materializations(facts: &LockFacts, blockers: &mut Vec<ComponentBloc
             ));
         }
     }
+    materialization_keys.sort();
     validate_required_materializations(&locked_keys, &materialization_keys, blockers);
     debug_assert!(blockers.len() >= blocker_count_before);
     debug_assert!(blockers.iter().skip(blocker_count_before).all(|item| !item.code.is_empty()));
 }
 
 fn validate_required_materializations(
-    locked_keys: &BTreeSet<MaterializationKey>,
-    materialization_keys: &BTreeSet<MaterializationKey>,
+    locked_keys: &[MaterializationKey],
+    materialization_keys: &[MaterializationKey],
     blockers: &mut Vec<ComponentBlocker>,
 ) {
     for locked_key in locked_keys {
-        if !materialization_keys.contains(locked_key) {
+        if materialization_keys.binary_search(locked_key).is_err() {
             blockers.push(blocker(
                 "missing-package-materialization",
                 &locked_key.0,
@@ -755,14 +755,12 @@ fn validate_required_materializations(
     }
 }
 
-// BTreeSet has no reserve API; callers reject package/version counts above the
-// fixed lock bounds before constructing this index.
-#[allow(tigerstyle::unbounded_collection_growth)]
-fn locked_materialization_keys(facts: &LockFacts) -> BTreeSet<MaterializationKey> {
-    let mut keys = BTreeSet::new();
+fn locked_materialization_keys(facts: &LockFacts) -> Vec<MaterializationKey> {
+    let total_versions: usize = facts.lock.packages.iter().map(|pkg| pkg.versions.len()).sum();
+    let mut keys = Vec::with_capacity(total_versions);
     for package in &facts.lock.packages {
         for version in &package.versions {
-            keys.insert((
+            keys.push((
                 package.name.clone(),
                 package.registry.clone(),
                 version.version.clone(),
@@ -770,6 +768,8 @@ fn locked_materialization_keys(facts: &LockFacts) -> BTreeSet<MaterializationKey
             ));
         }
     }
+    keys.sort();
+    keys.dedup();
     keys
 }
 

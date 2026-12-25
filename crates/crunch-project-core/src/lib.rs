@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 
 //! `crunch-project-core`: compiler-enforced no-std home for extracted

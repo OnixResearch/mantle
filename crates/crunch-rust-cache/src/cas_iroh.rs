@@ -1839,21 +1839,7 @@ const fn remote_landlock_handled_fs_mask(abi: i32) -> u64 {
 #[cfg(target_os = "linux")]
 struct PreparedRemoteLandlockRules {
     handled_access_fs: u64,
-    entries: Vec<(i32, u64)>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for PreparedRemoteLandlockRules {
-    fn drop(&mut self) {
-        for &(fd, _) in &self.entries {
-            if fd >= 0 {
-                // SAFETY: `fd` was opened by `libc::open` in `prepare_remote_sandbox_rules`.
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-        }
-    }
+    entries: Vec<(fs::File, u64)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1892,7 +1878,7 @@ fn prepare_remote_sandbox_rules(
     stage_root: &Path,
     toolchain: &RemoteRustcToolchain,
 ) -> Result<PreparedRemoteLandlockRules, String> {
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let handled_access_fs = remote_landlock_handled_fs_mask(remote_landlock_abi_version());
     let mut allowlist: BTreeMap<PathBuf, u64> = BTreeMap::new();
@@ -1918,13 +1904,8 @@ fn prepare_remote_sandbox_rules(
     };
 
     for (path, allowed_access) in allowlist {
-        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            continue;
-        };
-        // SAFETY: `c_path` is a valid NUL-terminated path string; `O_PATH | O_CLOEXEC` opens a handle.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-        if fd >= 0 {
-            guard.entries.push((fd, allowed_access));
+        if let Ok(file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_CLOEXEC).open(&path) {
+            guard.entries.push((file, allowed_access));
         }
     }
 
@@ -1937,10 +1918,12 @@ fn prepare_remote_sandbox_rules(
 
 #[cfg(target_os = "linux")]
 fn install_remote_sandbox_pre_exec(cmd: &mut Command, prepared: &PreparedRemoteLandlockRules) {
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
     let handled_access_fs = prepared.handled_access_fs;
-    let child_rules: Vec<(i32, u64)> = prepared.entries.clone();
+    let child_rules: Vec<(i32, u64)> =
+        prepared.entries.iter().map(|(file, access)| (file.as_raw_fd(), *access)).collect();
     // SAFETY: Every path FD was pre-opened in the parent before `fork()`. Inside `pre_exec`,
     // only async-signal-safe syscalls (`unshare`, `prctl`, `syscall`, `open`, `close`) run on
     // pre-allocated slice data with zero heap allocations and zero locks.

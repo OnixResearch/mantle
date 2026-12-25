@@ -198,17 +198,15 @@ pub fn bind_portable_admission(request: PortableAdmissionRequest) -> PortableAdm
             blockers,
         };
     }
-    // A digest is an identity, not a numeric quantity.
-    #[allow(tigerstyle::numeric_units)]
-    let octet_report_digest = request.octet_validation.map(|binding| binding.report_blake3);
-    debug_assert!(!request.octet_required || octet_report_digest.is_some());
+    let octet_report_blake3 = request.octet_validation.map(|binding| binding.report_blake3);
+    debug_assert!(!request.octet_required || octet_report_blake3.is_some());
     debug_assert_eq!(request.build_validation.artifact_blake3, request.artifact.digest_blake3);
     PortableAdmissionResult {
         admission: Some(PortableAdmission {
             schema: String::from(PORTABLE_ADMISSION_SCHEMA),
             artifact: request.artifact,
             build_validation_report_blake3: request.build_validation.report_blake3,
-            octet_validation_report_blake3: octet_report_digest,
+            octet_validation_report_blake3: octet_report_blake3,
             admitted: true,
         }),
         blockers: Vec::new(),

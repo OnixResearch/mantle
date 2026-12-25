@@ -758,10 +758,10 @@ let Derivation = import "derivation.ncl" in
 
     #[test]
     fn eval_str_and_deserialize_type_mismatch_returns_serde_error() {
-        #[allow(dead_code)]
         #[derive(serde::Deserialize, Debug)]
         struct NeedsNumber {
-            x: i64,
+            #[serde(rename = "x")]
+            _x: i64,
         }
 
         let result = evaluate_str_and_deserialize::<NeedsNumber>(r#"{ x = "not a number" }"#, &[]);
@@ -788,10 +788,10 @@ let Derivation = import "derivation.ncl" in
     #[test]
     fn eval_and_deserialize_non_record_returns_serde() {
         // Evaluating a number and trying to deserialize as a struct
-        #[allow(dead_code)]
         #[derive(serde::Deserialize, Debug)]
         struct Rec {
-            field: String,
+            #[serde(rename = "field")]
+            _field: String,
         }
 
         let dir = tempfile::tempdir().unwrap();

@@ -791,14 +791,13 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::assertions_on_constants)]
     fn max_goals_admits_the_producer_tool_graph_contract() {
         // One goal per reachable derivation, so the bound is total units, not live goals.
         const PRODUCER_TOOL_DERIVATIONS: u32 = 32_768;
         const FROZEN_PRODUCER_DERIVATIONS: u32 = 11_565;
 
         assert_eq!(MAX_GOALS, PRODUCER_TOOL_DERIVATIONS);
-        assert!(FROZEN_PRODUCER_DERIVATIONS <= MAX_GOALS);
+        const { assert!(FROZEN_PRODUCER_DERIVATIONS <= MAX_GOALS) };
     }
 
     #[test]

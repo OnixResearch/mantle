@@ -276,21 +276,27 @@ pub fn plan_catalog(
             package_blockers.push(CatalogBlocker::new(&diagnostic.code, &diagnostic.path, &diagnostic.message));
         }
     }
-    let mut nodes = BTreeMap::<String, MergedNodeState>::new();
-    let mut sources = BTreeMap::<String, MergedSourceState>::new();
+    let mut merge_state = MergeState {
+        blockers,
+        nodes: BTreeMap::new(),
+        sources: BTreeMap::new(),
+    };
     for selector in &normalized.selectors {
         let key = selector_key(selector);
         match observations_by_key.get(&key) {
-            Some(observation) => {
-                merge_observation(&normalized, selector, observation, &mut blockers, &mut nodes, &mut sources)
-            }
-            None => blockers.entry(key).or_default().push(CatalogBlocker::new(
+            Some(observation) => merge_observation(&normalized, selector, observation, &mut merge_state),
+            None => merge_state.blockers.entry(key).or_default().push(CatalogBlocker::new(
                 "missing-producer-selection",
                 &selector.name,
                 "the producer did not return facts for this selector",
             )),
         }
     }
+    let MergeState {
+        mut blockers,
+        nodes,
+        sources,
+    } = merge_state;
     reject_extra_observations(&normalized, &observations_by_key, &mut diagnostics);
     let packages = planned_packages(&normalized.selectors, &observations_by_key, &mut blockers);
     let shared_nodes = merged_nodes(nodes);
@@ -399,7 +405,10 @@ pub fn finalize_catalog(
             "a failed package batch cannot publish a success catalog",
         )));
     }
-    require_digest(producer_receipt_digest, "producer_receipt_digest_blake3")?;
+    require_digest(DigestField {
+        value: producer_receipt_digest,
+        path: "producer_receipt_digest_blake3",
+    })?;
     let normalized_artifacts = normalize_artifacts(artifacts, required_catalog_roles())?;
     let shared_node_count = u32::try_from(plan.shared_nodes.len()).map_err(|_| {
         CoreFailure::from_diagnostic(Diagnostic::new(
@@ -415,13 +424,10 @@ pub fn finalize_catalog(
             "the source requirement count does not fit the catalog field",
         ))
     })?;
-    let identity = catalog_identity(
-        plan,
-        producer_receipt_digest,
-        &normalized_artifacts,
+    let identity = catalog_identity(plan, producer_receipt_digest, &normalized_artifacts, CatalogCounts {
         shared_node_count,
         source_requirement_count,
-    )?;
+    })?;
     debug_assert_eq!(usize::try_from(shared_node_count), Ok(plan.shared_nodes.len()));
     debug_assert_eq!(normalized_artifacts.len(), REQUIRED_ARTIFACT_ROLE_COUNT);
     Ok(MantlepkgsCatalog {
@@ -450,9 +456,18 @@ pub fn validate_catalog_identity(catalog: &MantlepkgsCatalog) -> Result<(), Core
             "the catalog schema is not supported",
         )));
     }
-    require_digest(&catalog.plan_identity_blake3, "catalog.plan_identity_blake3")?;
-    require_digest(&catalog.manifest_digest_blake3, "catalog.manifest_digest_blake3")?;
-    require_digest(&catalog.producer_receipt_digest_blake3, "catalog.producer_receipt_digest_blake3")?;
+    require_digest(DigestField {
+        value: &catalog.plan_identity_blake3,
+        path: "catalog.plan_identity_blake3",
+    })?;
+    require_digest(DigestField {
+        value: &catalog.manifest_digest_blake3,
+        path: "catalog.manifest_digest_blake3",
+    })?;
+    require_digest(DigestField {
+        value: &catalog.producer_receipt_digest_blake3,
+        path: "catalog.producer_receipt_digest_blake3",
+    })?;
     debug_assert_eq!(catalog.schema, CATALOG_SCHEMA);
     debug_assert!(is_digest(&catalog.producer_receipt_digest_blake3));
     let observed = standalone_catalog_identity(catalog)?;
@@ -474,7 +489,7 @@ pub fn validate_catalog_artifacts(
     let observed = observations.iter().map(|item| (item.path.as_str(), item)).collect::<BTreeMap<_, _>>();
     let mut diagnostics = Vec::with_capacity(catalog.artifacts.len().saturating_add(1));
     for artifact in &catalog.artifacts {
-        validate_relative_artifact_path(&artifact.path, &artifact.role, &mut diagnostics);
+        validate_relative_artifact_path(artifact, &mut diagnostics);
         match observed.get(artifact.path.as_str()) {
             Some(item) if item.digest_blake3 == artifact.digest_blake3 && item.bytes == artifact.bytes => {}
             Some(_) => diagnostics.push(Diagnostic::new(
@@ -603,30 +618,37 @@ fn collect_observations(
     collected
 }
 
-#[allow(tigerstyle::too_many_parameters)] // The pure merge threads one manifest, one observation, and three canonical output maps.
+struct MergeState {
+    blockers: BTreeMap<PackageKey, Vec<CatalogBlocker>>,
+    nodes: BTreeMap<String, MergedNodeState>,
+    sources: BTreeMap<String, MergedSourceState>,
+}
+
 fn merge_observation(
     manifest: &MantlepkgsManifest,
     selector: &PackageSelector,
     observation: &PackageGraphObservation,
-    blockers: &mut BTreeMap<PackageKey, Vec<CatalogBlocker>>,
-    nodes: &mut BTreeMap<String, MergedNodeState>,
-    sources: &mut BTreeMap<String, MergedSourceState>,
+    state: &mut MergeState,
 ) {
     let key = selector_key(selector);
-    let package_blockers = blockers.entry(key.clone()).or_default();
+    let package_blockers = state.blockers.entry(key.clone()).or_default();
     package_blockers.extend(observation.blockers.clone());
     compare_digest_pair(
-        &observation.producer_graph_digest_blake3,
-        &observation.observed_graph_digest_blake3,
-        "stale-graph-digest",
-        &selector.name,
+        DigestComparison {
+            expected: &observation.producer_graph_digest_blake3,
+            observed: &observation.observed_graph_digest_blake3,
+            code: "stale-graph-digest",
+            subject: &selector.name,
+        },
         package_blockers,
     );
     compare_digest_pair(
-        &observation.producer_index_digest_blake3,
-        &observation.observed_index_digest_blake3,
-        "stale-index-digest",
-        &selector.name,
+        DigestComparison {
+            expected: &observation.producer_index_digest_blake3,
+            observed: &observation.observed_index_digest_blake3,
+            code: "stale-index-digest",
+            subject: &selector.name,
+        },
         package_blockers,
     );
     if observation.nodes.is_empty() {
@@ -650,10 +672,10 @@ fn merge_observation(
             "the selected package root is absent from its graph",
         ));
     }
-    merge_nodes(&key, &observation.nodes, blockers, nodes);
-    merge_sources(&key, &observation.source_requirements, blockers, sources);
-    debug_assert!(blockers.contains_key(&key));
-    debug_assert!(nodes.values().all(|state| !state.owners.is_empty()));
+    merge_nodes(&key, &observation.nodes, &mut state.blockers, &mut state.nodes);
+    merge_sources(&key, &observation.source_requirements, &mut state.blockers, &mut state.sources);
+    debug_assert!(state.blockers.contains_key(&key));
+    debug_assert!(state.nodes.values().all(|state| !state.owners.is_empty()));
 }
 
 fn merge_nodes(
@@ -875,7 +897,7 @@ fn normalize_artifacts(
     let mut roles = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for artifact in &normalized {
-        validate_relative_artifact_path(&artifact.path, &artifact.role, &mut diagnostics);
+        validate_relative_artifact_path(artifact, &mut diagnostics);
         if !roles.insert(artifact.role.as_str()) {
             diagnostics.push(Diagnostic::new(
                 "duplicate-artifact-role",
@@ -1022,13 +1044,17 @@ fn plan_identity(input: PlanIdentityInput<'_>) -> Result<String, CoreFailure> {
     )
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Shared-node and source counts name distinct catalog fields checked against the plan.
+#[derive(Clone, Copy)]
+struct CatalogCounts {
+    shared_node_count: u32,
+    source_requirement_count: u32,
+}
+
 fn catalog_identity(
     plan: &CatalogPlan,
     producer_receipt_digest: &str,
     artifacts: &[ArtifactBinding],
-    shared_node_count: u32,
-    source_requirement_count: u32,
+    counts: CatalogCounts,
 ) -> Result<String, CoreFailure> {
     #[derive(Serialize)]
     struct Preimage<'a> {
@@ -1046,8 +1072,8 @@ fn catalog_identity(
         max_artifact_bytes: u64,
         non_claims: &'a [String],
     }
-    debug_assert_eq!(usize::try_from(shared_node_count), Ok(plan.shared_nodes.len()));
-    debug_assert_eq!(usize::try_from(source_requirement_count), Ok(plan.source_requirements.len()));
+    debug_assert_eq!(usize::try_from(counts.shared_node_count), Ok(plan.shared_nodes.len()));
+    debug_assert_eq!(usize::try_from(counts.source_requirement_count), Ok(plan.source_requirements.len()));
     digest_serializable(
         CATALOG_DOMAIN,
         &Preimage {
@@ -1060,8 +1086,8 @@ fn catalog_identity(
             packages: &plan.packages,
             artifacts,
             producer_receipt_digest_blake3: producer_receipt_digest,
-            shared_node_count,
-            source_requirement_count,
+            shared_node_count: counts.shared_node_count,
+            source_requirement_count: counts.source_requirement_count,
             max_artifact_bytes: plan.manifest.limits.max_artifact_bytes,
             non_claims: &plan.non_claims,
         },
@@ -1124,12 +1150,19 @@ fn digest_serializable<T: Serialize>(domain: &[u8], value: &T, code: &str) -> Re
     Ok(hasher.finalize().to_hex().as_str().into())
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Expected, observed, diagnostic code, and subject are separate comparison roles.
-fn compare_digest_pair(expected: &str, observed: &str, code: &str, subject: &str, blockers: &mut Vec<CatalogBlocker>) {
-    if !is_digest(expected) || !is_digest(observed) || expected != observed {
+struct DigestComparison<'a> {
+    expected: &'a str,
+    observed: &'a str,
+    code: &'a str,
+    subject: &'a str,
+}
+
+fn compare_digest_pair(comparison: DigestComparison<'_>, blockers: &mut Vec<CatalogBlocker>) {
+    if !is_digest(comparison.expected) || !is_digest(comparison.observed) || comparison.expected != comparison.observed
+    {
         blockers.push(CatalogBlocker::new(
-            code,
-            subject,
+            comparison.code,
+            comparison.subject,
             "the producer digest does not match the observed artifact digest",
         ));
     }
@@ -1167,8 +1200,8 @@ fn is_buildable(package: &PlannedPackage) -> bool {
     matches!(package.disposition, PackageDisposition::Buildable { .. })
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Artifact path and role map directly to separate diagnostic fields.
-fn validate_relative_artifact_path(path: &str, role: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_relative_artifact_path(artifact: &ArtifactBinding, diagnostics: &mut Vec<Diagnostic>) {
+    let path = artifact.path.as_str();
     let is_unsafe_path = path.is_empty()
         || path.starts_with('/')
         || path.ends_with('/')
@@ -1177,20 +1210,24 @@ fn validate_relative_artifact_path(path: &str, role: &str, diagnostics: &mut Vec
     if is_unsafe_path {
         diagnostics.push(Diagnostic::new(
             "unsafe-artifact-path",
-            role,
+            &artifact.role,
             "the artifact path must be normalized, relative, and confined",
         ));
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Digest value and field path are distinct validation inputs.
-fn require_digest(value: &str, path: &str) -> Result<(), CoreFailure> {
-    if is_digest(value) {
+struct DigestField<'a> {
+    value: &'a str,
+    path: &'a str,
+}
+
+fn require_digest(field: DigestField<'_>) -> Result<(), CoreFailure> {
+    if is_digest(field.value) {
         Ok(())
     } else {
         Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "invalid-blake3-digest",
-            path,
+            field.path,
             "the digest is not a lowercase BLAKE3 hexadecimal value",
         )))
     }
@@ -1334,12 +1371,16 @@ mod tests {
         }
     }
 
-    #[allow(tigerstyle::ambiguous_params)] // Fixture package name and root identity are distinct test data.
-    fn observation(name: &str, root: &str, nodes: Vec<ForeignNodeFact>) -> PackageGraphObservation {
+    struct ObservationSpec<'a> {
+        name: &'a str,
+        root: &'a str,
+    }
+
+    fn observation(spec: ObservationSpec<'_>, nodes: Vec<ForeignNodeFact>) -> PackageGraphObservation {
         PackageGraphObservation {
-            selector_name: name.into(),
+            selector_name: spec.name.into(),
             system: SUPPORTED_SYSTEM_X86_64_LINUX.into(),
-            root_node_id: root.into(),
+            root_node_id: spec.root.into(),
             producer_graph_digest_blake3: DIGEST_A.into(),
             observed_graph_digest_blake3: DIGEST_A.into(),
             producer_index_digest_blake3: DIGEST_B.into(),
@@ -1350,46 +1391,104 @@ mod tests {
         }
     }
 
-    #[allow(tigerstyle::ambiguous_params)] // Fixture foreign identity, node ID, and digest map to separate fields.
-    fn node(identity: &str, node_id: &str, digest: &str) -> ForeignNodeFact {
+    struct NodeSpec<'a> {
+        identity: &'a str,
+        node_id: &'a str,
+        digest: &'a str,
+    }
+
+    fn node(spec: NodeSpec<'_>) -> ForeignNodeFact {
         ForeignNodeFact {
-            foreign_identity: identity.into(),
-            node_id: node_id.into(),
-            canonical_digest_blake3: digest.into(),
+            foreign_identity: spec.identity.into(),
+            node_id: spec.node_id.into(),
+            canonical_digest_blake3: spec.digest.into(),
         }
     }
 
     fn artifacts(include_receipt: bool) -> Vec<ArtifactBinding> {
         let mut artifacts = alloc::vec![
-            artifact(ROLE_SHARED_GRAPH, SHARED_GRAPH_PATH, DIGEST_A),
-            artifact(ROLE_PACKAGE_INDEX, PACKAGE_INDEX_PATH, DIGEST_B),
-            artifact(ROLE_SOURCE_INVENTORY, SOURCE_INVENTORY_PATH, DIGEST_C),
-            artifact(ROLE_TRANSLATION_POLICY, TRANSLATION_POLICY_PATH, DIGEST_A),
-            artifact(ROLE_EXECUTION_PROFILE, EXECUTION_PROFILE_PATH, DIGEST_B),
+            artifact(ArtifactSpec {
+                role: ROLE_SHARED_GRAPH,
+                path: SHARED_GRAPH_PATH,
+                digest: DIGEST_A,
+            }),
+            artifact(ArtifactSpec {
+                role: ROLE_PACKAGE_INDEX,
+                path: PACKAGE_INDEX_PATH,
+                digest: DIGEST_B,
+            }),
+            artifact(ArtifactSpec {
+                role: ROLE_SOURCE_INVENTORY,
+                path: SOURCE_INVENTORY_PATH,
+                digest: DIGEST_C,
+            }),
+            artifact(ArtifactSpec {
+                role: ROLE_TRANSLATION_POLICY,
+                path: TRANSLATION_POLICY_PATH,
+                digest: DIGEST_A,
+            }),
+            artifact(ArtifactSpec {
+                role: ROLE_EXECUTION_PROFILE,
+                path: EXECUTION_PROFILE_PATH,
+                digest: DIGEST_B,
+            }),
         ];
         if include_receipt {
-            artifacts.push(artifact(ROLE_PRODUCER_RECEIPT, PRODUCER_RECEIPT_PATH, DIGEST_C));
+            artifacts.push(artifact(ArtifactSpec {
+                role: ROLE_PRODUCER_RECEIPT,
+                path: PRODUCER_RECEIPT_PATH,
+                digest: DIGEST_C,
+            }));
         }
         artifacts
     }
 
-    #[allow(tigerstyle::ambiguous_params)] // Fixture role, path, and digest map to separate artifact fields.
-    fn artifact(role: &str, path: &str, digest: &str) -> ArtifactBinding {
+    struct ArtifactSpec<'a> {
+        role: &'a str,
+        path: &'a str,
+        digest: &'a str,
+    }
+
+    fn artifact(spec: ArtifactSpec<'_>) -> ArtifactBinding {
         ArtifactBinding {
-            role: role.into(),
-            path: path.into(),
-            digest_blake3: digest.into(),
+            role: spec.role.into(),
+            path: spec.path.into(),
+            digest_blake3: spec.digest.into(),
             bytes: ARTIFACT_BYTES,
         }
     }
 
     #[test]
     fn catalog_plan_deduplicates_shared_nodes_and_is_order_independent() {
-        let app = observation("app", "app-node", alloc::vec![
-            node("/nix/store/shared.drv", "shared", DIGEST_A),
-            node("/nix/store/app.drv", "app-node", DIGEST_B)
-        ]);
-        let library = observation("lib", "shared", alloc::vec![node("/nix/store/shared.drv", "shared", DIGEST_A)]);
+        let app = observation(
+            ObservationSpec {
+                name: "app",
+                root: "app-node",
+            },
+            alloc::vec![
+                node(NodeSpec {
+                    identity: "/nix/store/shared.drv",
+                    node_id: "shared",
+                    digest: DIGEST_A,
+                }),
+                node(NodeSpec {
+                    identity: "/nix/store/app.drv",
+                    node_id: "app-node",
+                    digest: DIGEST_B,
+                }),
+            ],
+        );
+        let library = observation(
+            ObservationSpec {
+                name: "lib",
+                root: "shared",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/shared.drv",
+                node_id: "shared",
+                digest: DIGEST_A,
+            })],
+        );
 
         let first = plan_catalog(&manifest(), &producer(), &[app.clone(), library.clone()]).expect("catalog plans");
         let second = plan_catalog(&manifest(), &producer(), &[library, app]).expect("reordered catalog plans");
@@ -1401,8 +1500,28 @@ mod tests {
 
     #[test]
     fn catalog_plan_blocks_conflicts_stale_digests_and_missing_roots() {
-        let app = observation("app", "missing", alloc::vec![node("/nix/store/shared.drv", "shared", DIGEST_A)]);
-        let mut library = observation("lib", "other", alloc::vec![node("/nix/store/shared.drv", "other", DIGEST_B)]);
+        let app = observation(
+            ObservationSpec {
+                name: "app",
+                root: "missing",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/shared.drv",
+                node_id: "shared",
+                digest: DIGEST_A,
+            })],
+        );
+        let mut library = observation(
+            ObservationSpec {
+                name: "lib",
+                root: "other",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/shared.drv",
+                node_id: "other",
+                digest: DIGEST_B,
+            })],
+        );
         library.observed_graph_digest_blake3 = DIGEST_C.into();
 
         let plan = plan_catalog(&manifest(), &producer(), &[app, library]).expect("blocked catalog still plans");
@@ -1427,8 +1546,28 @@ mod tests {
 
     #[test]
     fn complete_plan_finalizes_and_artifact_tampering_fails() {
-        let app = observation("app", "app", alloc::vec![node("/nix/store/app.drv", "app", DIGEST_A)]);
-        let library = observation("lib", "lib", alloc::vec![node("/nix/store/lib.drv", "lib", DIGEST_B)]);
+        let app = observation(
+            ObservationSpec {
+                name: "app",
+                root: "app",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/app.drv",
+                node_id: "app",
+                digest: DIGEST_A,
+            })],
+        );
+        let library = observation(
+            ObservationSpec {
+                name: "lib",
+                root: "lib",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/lib.drv",
+                node_id: "lib",
+                digest: DIGEST_B,
+            })],
+        );
         let plan = plan_catalog(&manifest(), &producer(), &[app, library]).expect("catalog plans");
         let selections = alloc::vec![
             ProducerSelectionReceipt {
@@ -1472,8 +1611,28 @@ mod tests {
 
     #[test]
     fn stale_producer_lock_blocks_the_complete_selection() {
-        let app = observation("app", "app", alloc::vec![node("/nix/store/app.drv", "app", DIGEST_A)]);
-        let library = observation("lib", "lib", alloc::vec![node("/nix/store/lib.drv", "lib", DIGEST_B)]);
+        let app = observation(
+            ObservationSpec {
+                name: "app",
+                root: "app",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/app.drv",
+                node_id: "app",
+                digest: DIGEST_A,
+            })],
+        );
+        let library = observation(
+            ObservationSpec {
+                name: "lib",
+                root: "lib",
+            },
+            alloc::vec![node(NodeSpec {
+                identity: "/nix/store/lib.drv",
+                node_id: "lib",
+                digest: DIGEST_B,
+            })],
+        );
         let mut stale = producer();
         stale.source_lock.revision = "1111111111111111111111111111111111111111".into();
         stale.source_lock.reference = "github:NixOS/nixpkgs/1111111111111111111111111111111111111111".into();

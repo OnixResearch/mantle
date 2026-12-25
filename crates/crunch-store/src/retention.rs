@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::assertion_density)]
-
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -195,16 +189,18 @@ fn core_owner_scope_rules(rules: &StoreRetentionRules) -> BTreeMap<RootClass, Ve
 
 pub fn records_to_core(records: &[GcRootRecord]) -> Result<Vec<RetentionRoot>, Error> {
     let current_policy = store_retention_policy_blake3();
-    if records.len() > store_retention_runtime_policy().limits.max_roots {
-        return Err(Error::RootRegistry(format!(
-            "root count exceeds retention policy limit {}",
-            store_retention_runtime_policy().limits.max_roots
-        )));
+    let max_roots = store_retention_runtime_policy().limits.max_roots;
+    debug_assert!(!current_policy.is_empty());
+    debug_assert!(max_roots > 0);
+    if records.len() > max_roots {
+        return Err(Error::RootRegistry(format!("root count exceeds retention policy limit {}", max_roots)));
     }
     records.iter().map(|record| record_to_core(record, &current_policy)).collect()
 }
 
 fn record_to_core(record: &GcRootRecord, current_policy: &str) -> Result<RetentionRoot, Error> {
+    debug_assert!(!current_policy.is_empty());
+    debug_assert!(!record.logical_path.is_empty());
     if record.policy_blake3 != current_policy {
         return Err(Error::RootRegistry(format!(
             "root policy identity is stale for {}: expected {current_policy}, observed {}",

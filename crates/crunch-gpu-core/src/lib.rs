@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Offline HIP authoring policy, with no filesystem, process or device authority.
 extern crate alloc;

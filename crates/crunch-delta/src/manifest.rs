@@ -128,8 +128,14 @@ async fn build_receiver_manifest_with_store(
             }
             continue;
         }
-        walk_local_node(&output.root, frontiers, services, &candidates, &chunk_profile, &mut traversal, &mut manifest)
-            .await?;
+        let mut walk_ctx = LocalWalkCtx {
+            services,
+            candidates: &candidates,
+            chunk_profile: &chunk_profile,
+            traversal: &mut traversal,
+            manifest: &mut manifest,
+        };
+        walk_local_node(&output.root, frontiers, &mut walk_ctx).await?;
     }
 
     let probes = services.finish_counts(output_checks);
@@ -175,18 +181,21 @@ async fn build_receiver_manifest_lossy_with_store(
             continue;
         }
         let lossy_frontiers = lossy_frontier_index.get(output.output_id.as_str());
+        let mut walk_ctx = LocalWalkCtx {
+            services,
+            candidates: &exact_candidates,
+            chunk_profile: &chunk_profile,
+            traversal: &mut traversal,
+            manifest: &mut manifest,
+        };
         if case.frontier_complete_outputs.contains(&output.output_id)
             && let Some(lossy_frontiers) = lossy_frontiers
         {
             walk_local_nodes_lossy(
                 frontier_seed_nodes_lossy(lossy_frontiers),
                 Some(lossy_frontiers),
-                services,
-                &exact_candidates,
                 &lossy_candidates,
-                &chunk_profile,
-                &mut traversal,
-                &mut manifest,
+                &mut walk_ctx,
             )
             .await?;
             continue;
@@ -194,12 +203,8 @@ async fn build_receiver_manifest_lossy_with_store(
         walk_local_nodes_lossy(
             seed_child_node(&output.root).into_iter().collect(),
             lossy_frontiers,
-            services,
-            &exact_candidates,
             &lossy_candidates,
-            &chunk_profile,
-            &mut traversal,
-            &mut manifest,
+            &mut walk_ctx,
         )
         .await?;
     }
@@ -246,18 +251,21 @@ async fn build_receiver_manifest_probabilistic_with_store(
             continue;
         }
         let probabilistic_frontiers = probabilistic_frontier_index.get(output.output_id.as_str());
+        let mut walk_ctx = LocalWalkCtx {
+            services,
+            candidates: &exact_candidates,
+            chunk_profile: &chunk_profile,
+            traversal: &mut traversal,
+            manifest: &mut manifest,
+        };
         if case.frontier_complete_outputs.contains(&output.output_id)
             && let Some(probabilistic_frontiers) = probabilistic_frontiers
         {
             walk_local_nodes_probabilistic(
                 frontier_seed_nodes_probabilistic(probabilistic_frontiers),
                 Some(probabilistic_frontiers),
-                services,
-                &exact_candidates,
                 &probabilistic_candidates,
-                &chunk_profile,
-                &mut traversal,
-                &mut manifest,
+                &mut walk_ctx,
             )
             .await?;
             continue;
@@ -265,12 +273,8 @@ async fn build_receiver_manifest_probabilistic_with_store(
         walk_local_nodes_probabilistic(
             seed_child_node(&output.root).into_iter().collect(),
             probabilistic_frontiers,
-            services,
-            &exact_candidates,
             &probabilistic_candidates,
-            &chunk_profile,
-            &mut traversal,
-            &mut manifest,
+            &mut walk_ctx,
         )
         .await?;
     }
@@ -515,37 +519,40 @@ async fn load_seeded_chunk_metadata_if_present(
     services.blob_service.chunks(&digest).await.map_err(|_| ManifestError::MissingBlob(digest))
 }
 
-#[allow(tigerstyle::too_many_parameters)] // manifest walk threads shared state through recursive traversal
+struct LocalWalkCtx<'a> {
+    services: &'a FixtureManifestStore,
+    candidates: &'a SenderCandidates,
+    chunk_profile: &'a ChunkProfile,
+    traversal: &'a mut TraversalMemo,
+    manifest: &'a mut ReceiverManifest,
+}
+
 async fn walk_local_node(
     node: &ArtifactNode,
     frontiers: Option<&HashMap<B3Digest, &ReceiverFrontierSummary>>,
-    services: &FixtureManifestStore,
-    candidates: &SenderCandidates,
-    chunk_profile: &ChunkProfile,
-    traversal: &mut TraversalMemo,
-    manifest: &mut ReceiverManifest,
+    ctx: &mut LocalWalkCtx<'_>,
 ) -> Result<(), ManifestError> {
-    debug_assert!(chunk_profile.min_chunk_bytes > 0);
-    debug_assert!(!manifest.store_prefix.is_empty());
+    debug_assert!(ctx.chunk_profile.min_chunk_bytes > 0);
+    debug_assert!(!ctx.manifest.store_prefix.is_empty());
     let mut pending: Vec<Node> = seed_child_node(node).into_iter().collect();
     while let Some(next) = pending.pop() {
         match next {
             Node::Directory { digest, .. } => {
-                if candidates.directory_digests.contains(&digest) {
-                    manifest_insert_known_directory(manifest, digest);
+                if ctx.candidates.directory_digests.contains(&digest) {
+                    manifest_insert_known_directory(ctx.manifest, digest);
                     continue;
                 }
                 if let Some(summary) = frontiers.and_then(|frontiers| frontiers.get(&digest)) {
-                    if !frontier_has_overlap(summary, candidates) {
+                    if !frontier_has_overlap(summary, ctx.candidates) {
                         continue;
                     }
-                    apply_frontier_hits(summary, candidates, manifest);
+                    apply_frontier_hits(summary, ctx.candidates, ctx.manifest);
                     continue;
                 }
-                if !traversal.seen_directories.insert(digest) {
+                if !ctx.traversal.seen_directories.insert(digest) {
                     continue;
                 }
-                let Some(resolved) = load_seeded_directory_if_present(services, digest).await? else {
+                let Some(resolved) = load_seeded_directory_if_present(ctx.services, digest).await? else {
                     continue;
                 };
                 for (_name, child) in resolved.nodes() {
@@ -562,7 +569,7 @@ async fn walk_local_node(
                     size_bytes: size,
                     chunks: Vec::new(),
                 };
-                record_local_blob(&blob, services, candidates, chunk_profile, traversal, manifest).await?;
+                record_local_blob(&blob, ctx).await?;
             }
             Node::Symlink { .. } => {}
         }
@@ -594,25 +601,20 @@ fn frontier_seed_nodes_probabilistic(
     seeds
 }
 
-#[allow(tigerstyle::too_many_parameters)] // manifest walk threads shared state through recursive traversal
 async fn walk_local_nodes_lossy(
     seeds: Vec<Node>,
     lossy_frontiers: Option<&HashMap<B3Digest, &ReceiverLossyFrontierSummary>>,
-    services: &FixtureManifestStore,
-    exact_candidates: &SenderCandidates,
     lossy_candidates: &LossySenderCandidates,
-    chunk_profile: &ChunkProfile,
-    traversal: &mut TraversalMemo,
-    manifest: &mut ReceiverManifest,
+    ctx: &mut LocalWalkCtx<'_>,
 ) -> Result<(), ManifestError> {
-    debug_assert!(chunk_profile.min_chunk_bytes > 0);
-    debug_assert!(!manifest.store_prefix.is_empty());
+    debug_assert!(ctx.chunk_profile.min_chunk_bytes > 0);
+    debug_assert!(!ctx.manifest.store_prefix.is_empty());
     let mut pending = seeds;
     while let Some(next) = pending.pop() {
         match next {
             Node::Directory { digest, .. } => {
-                if exact_candidates.directory_digests.contains(&digest) {
-                    manifest_insert_known_directory(manifest, digest);
+                if ctx.candidates.directory_digests.contains(&digest) {
+                    manifest_insert_known_directory(ctx.manifest, digest);
                     continue;
                 }
                 if let Some(summary) = lossy_frontiers.and_then(|frontiers| frontiers.get(&digest))
@@ -620,10 +622,10 @@ async fn walk_local_nodes_lossy(
                 {
                     continue;
                 }
-                if !traversal.seen_directories.insert(digest) {
+                if !ctx.traversal.seen_directories.insert(digest) {
                     continue;
                 }
-                let Some(resolved) = load_seeded_directory_if_present(services, digest).await? else {
+                let Some(resolved) = load_seeded_directory_if_present(ctx.services, digest).await? else {
                     continue;
                 };
                 for (_name, child) in resolved.nodes() {
@@ -640,16 +642,7 @@ async fn walk_local_nodes_lossy(
                     size_bytes: size,
                     chunks: Vec::new(),
                 };
-                record_local_blob_lossy(
-                    &blob,
-                    services,
-                    exact_candidates,
-                    lossy_candidates,
-                    chunk_profile,
-                    traversal,
-                    manifest,
-                )
-                .await?;
+                record_local_blob_lossy(&blob, lossy_candidates, ctx).await?;
             }
             Node::Symlink { .. } => {}
         }
@@ -657,25 +650,20 @@ async fn walk_local_nodes_lossy(
     Ok(())
 }
 
-#[allow(tigerstyle::too_many_parameters)] // manifest walk threads shared state through recursive traversal
 async fn walk_local_nodes_probabilistic(
     seeds: Vec<Node>,
     probabilistic_frontiers: Option<&HashMap<B3Digest, &ReceiverProbabilisticFrontierSummary>>,
-    services: &FixtureManifestStore,
-    exact_candidates: &SenderCandidates,
     probabilistic_candidates: &ProbabilisticSenderCandidates,
-    chunk_profile: &ChunkProfile,
-    traversal: &mut TraversalMemo,
-    manifest: &mut ReceiverManifest,
+    ctx: &mut LocalWalkCtx<'_>,
 ) -> Result<(), ManifestError> {
-    debug_assert!(chunk_profile.min_chunk_bytes > 0);
-    debug_assert!(!manifest.store_prefix.is_empty());
+    debug_assert!(ctx.chunk_profile.min_chunk_bytes > 0);
+    debug_assert!(!ctx.manifest.store_prefix.is_empty());
     let mut pending = seeds;
     while let Some(next) = pending.pop() {
         match next {
             Node::Directory { digest, .. } => {
-                if exact_candidates.directory_digests.contains(&digest) {
-                    manifest_insert_known_directory(manifest, digest);
+                if ctx.candidates.directory_digests.contains(&digest) {
+                    manifest_insert_known_directory(ctx.manifest, digest);
                     continue;
                 }
                 if let Some(summary) = probabilistic_frontiers.and_then(|frontiers| frontiers.get(&digest))
@@ -683,10 +671,10 @@ async fn walk_local_nodes_probabilistic(
                 {
                     continue;
                 }
-                if !traversal.seen_directories.insert(digest) {
+                if !ctx.traversal.seen_directories.insert(digest) {
                     continue;
                 }
-                let Some(resolved) = load_seeded_directory_if_present(services, digest).await? else {
+                let Some(resolved) = load_seeded_directory_if_present(ctx.services, digest).await? else {
                     continue;
                 };
                 for (_name, child) in resolved.nodes() {
@@ -703,16 +691,7 @@ async fn walk_local_nodes_probabilistic(
                     size_bytes: size,
                     chunks: Vec::new(),
                 };
-                record_local_blob_probabilistic(
-                    &blob,
-                    services,
-                    exact_candidates,
-                    probabilistic_candidates,
-                    chunk_profile,
-                    traversal,
-                    manifest,
-                )
-                .await?;
+                record_local_blob_probabilistic(&blob, probabilistic_candidates, ctx).await?;
             }
             Node::Symlink { .. } => {}
         }
@@ -720,119 +699,101 @@ async fn walk_local_nodes_probabilistic(
     Ok(())
 }
 
-#[allow(tigerstyle::too_many_parameters)] // manifest walk threads shared state through recursive traversal
-async fn record_local_blob(
-    blob: &BlobNode,
-    services: &FixtureManifestStore,
-    candidates: &SenderCandidates,
-    chunk_profile: &ChunkProfile,
-    traversal: &mut TraversalMemo,
-    manifest: &mut ReceiverManifest,
-) -> Result<(), ManifestError> {
-    debug_assert!(chunk_profile.min_chunk_bytes > 0);
+async fn record_local_blob(blob: &BlobNode, ctx: &mut LocalWalkCtx<'_>) -> Result<(), ManifestError> {
+    debug_assert!(ctx.chunk_profile.min_chunk_bytes > 0);
     let blob_digest = b3_digest_from_delta(blob.digest);
     debug_assert!(!blob_digest.as_ref().is_empty());
-    if candidates.blob_digests.contains(&blob_digest) {
-        manifest_insert_known_blob(manifest, blob_digest);
+    if ctx.candidates.blob_digests.contains(&blob_digest) {
+        manifest_insert_known_blob(ctx.manifest, blob_digest);
         return Ok(());
     }
-    if !traversal.seen_blobs.insert(blob_digest) {
+    if !ctx.traversal.seen_blobs.insert(blob_digest) {
         return Ok(());
     }
-    if blob.size_bytes <= u64::from(chunk_profile.min_chunk_bytes) {
+    if blob.size_bytes <= u64::from(ctx.chunk_profile.min_chunk_bytes) {
         return Ok(());
     }
-    if candidates.chunk_digests.is_empty() {
+    if ctx.candidates.chunk_digests.is_empty() {
         return Ok(());
     }
 
-    let Some(chunk_meta) = load_seeded_chunk_metadata_if_present(services, blob_digest).await? else {
+    let Some(chunk_meta) = load_seeded_chunk_metadata_if_present(ctx.services, blob_digest).await? else {
         return Ok(());
     };
     for chunk in chunk_meta {
         let digest = B3Digest::try_from(chunk.digest.to_vec())
             .map_err(|_| ManifestError::InvalidChunkDigestLen(chunk.digest.len()))?;
-        if candidates.chunk_digests.contains(&digest) {
-            manifest_insert_known_chunk(manifest, digest);
+        if ctx.candidates.chunk_digests.contains(&digest) {
+            manifest_insert_known_chunk(ctx.manifest, digest);
         }
     }
     Ok(())
 }
 
-#[allow(tigerstyle::too_many_parameters)] // manifest walk threads shared state through recursive traversal
 async fn record_local_blob_lossy(
     blob: &BlobNode,
-    services: &FixtureManifestStore,
-    exact_candidates: &SenderCandidates,
     lossy_candidates: &LossySenderCandidates,
-    chunk_profile: &ChunkProfile,
-    traversal: &mut TraversalMemo,
-    manifest: &mut ReceiverManifest,
+    ctx: &mut LocalWalkCtx<'_>,
 ) -> Result<(), ManifestError> {
-    debug_assert!(chunk_profile.min_chunk_bytes > 0);
+    debug_assert!(ctx.chunk_profile.min_chunk_bytes > 0);
     let blob_digest = b3_digest_from_delta(blob.digest);
     debug_assert!(!blob_digest.as_ref().is_empty());
-    if exact_candidates.blob_digests.contains(&blob_digest) {
-        manifest_insert_known_blob(manifest, blob_digest);
+    if ctx.candidates.blob_digests.contains(&blob_digest) {
+        manifest_insert_known_blob(ctx.manifest, blob_digest);
         return Ok(());
     }
-    if !traversal.seen_blobs.insert(blob_digest) {
+    if !ctx.traversal.seen_blobs.insert(blob_digest) {
         return Ok(());
     }
-    if blob.size_bytes <= u64::from(chunk_profile.min_chunk_bytes) {
+    if blob.size_bytes <= u64::from(ctx.chunk_profile.min_chunk_bytes) {
         return Ok(());
     }
     if lossy_candidates.chunk_buckets.is_empty() {
         return Ok(());
     }
-    let Some(chunk_meta) = load_seeded_chunk_metadata_if_present(services, blob_digest).await? else {
+    let Some(chunk_meta) = load_seeded_chunk_metadata_if_present(ctx.services, blob_digest).await? else {
         return Ok(());
     };
     for chunk in chunk_meta {
         let digest = B3Digest::try_from(chunk.digest.to_vec())
             .map_err(|_| ManifestError::InvalidChunkDigestLen(chunk.digest.len()))?;
         let bucket = lossy_digest_bucket(&digest);
-        if lossy_candidates.chunk_buckets.contains(&bucket) && exact_candidates.chunk_digests.contains(&digest) {
-            manifest_insert_known_chunk(manifest, digest);
+        if lossy_candidates.chunk_buckets.contains(&bucket) && ctx.candidates.chunk_digests.contains(&digest) {
+            manifest_insert_known_chunk(ctx.manifest, digest);
         }
     }
     Ok(())
 }
 
-#[allow(tigerstyle::too_many_parameters)] // manifest walk threads shared state through recursive traversal
 async fn record_local_blob_probabilistic(
     blob: &BlobNode,
-    services: &FixtureManifestStore,
-    exact_candidates: &SenderCandidates,
     probabilistic_candidates: &ProbabilisticSenderCandidates,
-    chunk_profile: &ChunkProfile,
-    traversal: &mut TraversalMemo,
-    manifest: &mut ReceiverManifest,
+    ctx: &mut LocalWalkCtx<'_>,
 ) -> Result<(), ManifestError> {
-    debug_assert!(chunk_profile.min_chunk_bytes > 0);
+    debug_assert!(ctx.chunk_profile.min_chunk_bytes > 0);
     let blob_digest = b3_digest_from_delta(blob.digest);
     debug_assert!(!blob_digest.as_ref().is_empty());
-    if exact_candidates.blob_digests.contains(&blob_digest) {
-        manifest_insert_known_blob(manifest, blob_digest);
+    if ctx.candidates.blob_digests.contains(&blob_digest) {
+        manifest_insert_known_blob(ctx.manifest, blob_digest);
         return Ok(());
     }
-    if !traversal.seen_blobs.insert(blob_digest) {
+    if !ctx.traversal.seen_blobs.insert(blob_digest) {
         return Ok(());
     }
-    if blob.size_bytes <= u64::from(chunk_profile.min_chunk_bytes) {
+    if blob.size_bytes <= u64::from(ctx.chunk_profile.min_chunk_bytes) {
         return Ok(());
     }
     if probabilistic_candidates.chunk_digests.is_empty() {
         return Ok(());
     }
-    let Some(chunk_meta) = load_seeded_chunk_metadata_if_present(services, blob_digest).await? else {
+    let Some(chunk_meta) = load_seeded_chunk_metadata_if_present(ctx.services, blob_digest).await? else {
         return Ok(());
     };
     for chunk in chunk_meta {
         let digest = B3Digest::try_from(chunk.digest.to_vec())
             .map_err(|_| ManifestError::InvalidChunkDigestLen(chunk.digest.len()))?;
         if probabilistic_candidates.chunk_digests.contains(&digest) {
-            manifest_insert_known_chunk(manifest, digest);
+            manifest_insert_known_chunk(ctx.manifest, digest);
         }
     }
     Ok(())

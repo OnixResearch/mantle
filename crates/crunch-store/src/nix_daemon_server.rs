@@ -2357,7 +2357,8 @@ mod tests {
             socket_path: tmp.path().join("denied-nix-daemon.sock"),
             ..NixDaemonServerConfig::default()
         };
-        let my_uid = unsafe { libc::geteuid() };
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = std::fs::metadata(tmp.path()).unwrap().uid();
         let denied_policy = NixDaemonSecurityPolicy {
             allowed_uids: Some(vec![my_uid.wrapping_add(10_000)]),
             handshake_timeout: Duration::from_millis(200),

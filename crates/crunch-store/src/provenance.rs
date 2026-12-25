@@ -822,12 +822,10 @@ fn valid_elf_header(bytes: &[u8]) -> bool {
     if !matches!(bytes.get(ELF_DATA_OFFSET).copied(), Some(ELF_DATA_LITTLE_ENDIAN | ELF_DATA_BIG_ENDIAN)) {
         return false;
     }
-    #[allow(tigerstyle::catch_all_on_enum)]
-    // deny-by-default is the intended fail-closed behavior for unknown ELF classes
     match bytes.get(ELF_CLASS_OFFSET).copied() {
         Some(ELF_CLASS_32) => bytes.len() >= ELF32_HEADER_BYTES,
         Some(ELF_CLASS_64) => bytes.len() >= ELF64_HEADER_BYTES,
-        _ => false,
+        Some(_) | None => false,
     }
 }
 

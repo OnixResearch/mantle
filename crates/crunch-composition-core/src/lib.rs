@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
@@ -396,9 +397,7 @@ pub fn finalize_receipt(
     input_roots.sort();
     input_roots.dedup();
     debug_assert!(input_roots.len() <= prepared.bindings.len());
-    // Name describes the policy set, not a count; the unit-suffix lint does not apply.
-    #[allow(tigerstyle::numeric_units)]
-    let unsupported_metadata_class_exclusions = vec_of_strings(&[
+    let excluded_metadata_kinds = vec_of_strings(&[
         "ownership",
         "acl",
         "capability",
@@ -406,8 +405,7 @@ pub fn finalize_receipt(
         "hard-link",
         "device-node",
     ]);
-    let receipt_ref =
-        hash_receipt(prepared, outcome, &input_roots, &resulting_root, &unsupported_metadata_class_exclusions)?;
+    let receipt_ref = hash_receipt(prepared, outcome, &input_roots, &resulting_root, &excluded_metadata_kinds)?;
     Ok(RealizationReceipt {
         schema: RECEIPT_SCHEMA.to_string(),
         receipt_ref,
@@ -418,7 +416,7 @@ pub fn finalize_receipt(
         merge_outcomes: outcome.merge_outcomes.clone(),
         limit_usage: outcome.limit_usage.clone(),
         resulting_root,
-        unsupported_metadata_classes: unsupported_metadata_class_exclusions,
+        unsupported_metadata_classes: excluded_metadata_kinds,
         non_claim: NON_CLAIM.to_string(),
     })
 }
@@ -427,16 +425,14 @@ fn validate_policy(policy: &RealizationPolicy) -> Result<(), CompositionError> {
     if policy.schema != POLICY_SCHEMA {
         return Err(CompositionError::InvalidPolicySchema);
     }
-    // (bound_value, label) review table; "limit" names the policy, not a raw quantity.
-    #[allow(tigerstyle::numeric_units)]
-    let limit_check_table = [
+    let positive_bound_checks = [
         (policy.max_bindings, "bindings"),
         (policy.max_collision_decisions, "collision-decisions"),
         (policy.max_entries, "entries"),
         (policy.max_depth, "depth"),
         (policy.max_path_bytes, "path-bytes"),
     ];
-    for (value, name) in limit_check_table {
+    for (value, name) in positive_bound_checks {
         if value == 0 {
             return Err(CompositionError::LimitInvalid(name));
         }
@@ -447,15 +443,14 @@ fn validate_policy(policy: &RealizationPolicy) -> Result<(), CompositionError> {
     if policy.max_total_file_bytes == 0 {
         return Err(CompositionError::LimitInvalid("total-file-bytes"));
     }
-    #[allow(tigerstyle::numeric_units)]
-    let absolute_limit_check_table = [
+    let ceiling_bound_checks = [
         (policy.max_bindings, ABSOLUTE_BINDINGS_MAX, "bindings"),
         (policy.max_collision_decisions, ABSOLUTE_COLLISION_DECISIONS_MAX, "collision-decisions"),
         (policy.max_entries, ABSOLUTE_ENTRIES_MAX, "entries"),
         (policy.max_depth, ABSOLUTE_DEPTH_MAX, "depth"),
         (policy.max_path_bytes, ABSOLUTE_PATH_BYTES_MAX, "path-bytes"),
     ];
-    for (value, absolute_max, name) in absolute_limit_check_table {
+    for (value, absolute_max, name) in ceiling_bound_checks {
         if value > absolute_max {
             return Err(CompositionError::LimitExceeded(name));
         }
@@ -494,7 +489,7 @@ fn normalize_decision(
     let path = normalize_path(&decision.path, true)
         .map_err(|_| CompositionError::InvalidCollisionPath(decision.path.clone()))?;
     check_path_bound(&path, policy.max_path_bytes, "path-bytes")?;
-    if !is_ref(&decision.winner_binding_ref, BINDING_REF_PREFIX) {
+    if !is_binding_ref(&decision.winner_binding_ref) {
         return Err(CompositionError::InvalidBindingRef);
     }
     Ok(CollisionDecision {
@@ -645,16 +640,25 @@ fn validate_directory(
     let mut names = BTreeSet::new();
     for entry in entries {
         if normalize_path(&entry.name, false).is_err() || entry.name.contains(PATH_SEPARATOR) {
-            return Err(CompositionError::InvalidEntryName(join_path(path, &entry.name)));
+            return Err(CompositionError::InvalidEntryName(join_path(PathParts {
+                parent: path,
+                child: &entry.name,
+            })));
         }
         if !names.insert(entry.name.clone()) {
-            return Err(CompositionError::DuplicateEntry(join_path(path, &entry.name)));
+            return Err(CompositionError::DuplicateEntry(join_path(PathParts {
+                parent: path,
+                child: &entry.name,
+            })));
         }
         usage.entries = usage.entries.checked_add(1).ok_or(CompositionError::IntegerOverflow("entries"))?;
         if usage.entries > policy.max_entries {
             return Err(CompositionError::LimitExceeded("entries"));
         }
-        let child_path = join_path(path, &entry.name);
+        let child_path = join_path(PathParts {
+            parent: path,
+            child: &entry.name,
+        });
         let child_depth = depth.checked_add(1).ok_or(CompositionError::IntegerOverflow("depth"))?;
         validate_snapshot(&entry.node, &child_path, child_depth, policy, usage)?;
     }
@@ -725,7 +729,10 @@ fn merge_directories(
     }
     let mut entries = Vec::with_capacity(children.len());
     for (name, child_contributions) in children {
-        let child_path = join_path(path, &name);
+        let child_path = join_path(PathParts {
+            parent: path,
+            child: &name,
+        });
         entries.push(SnapshotEntry {
             name,
             node: merge_contributions(&child_path, child_contributions, decisions, used_decisions, outcomes)?,
@@ -918,20 +925,23 @@ fn count_u32(value: usize, field: &'static str) -> Result<u32, CompositionError>
     u32::try_from(value).map_err(|_| CompositionError::IntegerOverflow(field))
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn is_ref(value: &str, prefix: &str) -> bool {
-    value.strip_prefix(prefix).is_some_and(|digest| {
+fn is_binding_ref(value: &str) -> bool {
+    value.strip_prefix(BINDING_REF_PREFIX).is_some_and(|digest| {
         digest.len() == BLAKE3_HEX_CHARS
             && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn join_path(parent: &str, child: &str) -> String {
-    if parent.is_empty() {
-        child.to_string()
+struct PathParts<'a> {
+    parent: &'a str,
+    child: &'a str,
+}
+
+fn join_path(parts: PathParts<'_>) -> String {
+    if parts.parent.is_empty() {
+        parts.child.to_string()
     } else {
-        format!("{parent}/{child}")
+        format!("{}/{}", parts.parent, parts.child)
     }
 }
 

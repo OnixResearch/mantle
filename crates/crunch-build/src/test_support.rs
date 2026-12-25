@@ -291,15 +291,6 @@ pub fn build_and_register_multi(
     (drv_path, drv)
 }
 
-/// Like `build_and_register` but names the output with `.drv` suffix
-/// so the dynamic derivation detector picks it up.
-#[allow(dead_code)]
-pub fn build_and_register_producer(name: &str, kp: &mut DerivationRegistry) -> (StorePath<String>, Derivation) {
-    // Producer name ends with .drv so output path triggers detection.
-    let producer_name = format!("{name}.drv");
-    build_and_register(&producer_name, &[], kp)
-}
-
 /// A mock BuildService that produces `.drv` ATerm content for builds
 /// whose name contains a specific marker. All other builds get normal
 /// mock output.

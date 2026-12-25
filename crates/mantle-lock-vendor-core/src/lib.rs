@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 
 //! Bounded Cargo.lock-to-fixed-output-fetch planning. No filesystem, clock, or network access.

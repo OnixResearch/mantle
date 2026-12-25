@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Bounded pnpm input contract. pnpm, not Mantle, owns dependency resolution.
 extern crate alloc;

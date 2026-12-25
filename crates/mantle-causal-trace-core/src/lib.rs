@@ -1,8 +1,11 @@
+#![forbid(unsafe_code)]
 #![no_std]
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::{String, ToString};
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use serde::Deserialize;
@@ -373,24 +376,16 @@ pub fn diff_cache_outcomes(baseline: &Trace, candidate: &Trace) -> Result<TraceC
     let baseline_goals = summarize_goal_cache_outcomes(baseline);
     let candidate_goals = summarize_goal_cache_outcomes(candidate);
 
-    let all_goals: BTreeSet<&str> = baseline_goals
-        .keys()
-        .copied()
-        .chain(candidate_goals.keys().copied())
-        .collect();
+    let all_goals: BTreeSet<&str> = baseline_goals.keys().copied().chain(candidate_goals.keys().copied()).collect();
 
     let mut entries = Vec::new();
     let mut total_diff_count: usize = 0;
     let mut truncated_count: usize = 0;
 
     for goal in all_goals {
-        let base_outcome = baseline_goals
-            .get(goal)
-            .map_or(GoalCacheOutcome::NotChecked, |(outcome, _)| *outcome);
-        let (cand_outcome, cand_diag) = candidate_goals
-            .get(goal)
-            .copied()
-            .unwrap_or((GoalCacheOutcome::NotChecked, None));
+        let base_outcome = baseline_goals.get(goal).map_or(GoalCacheOutcome::NotChecked, |(outcome, _)| *outcome);
+        let (cand_outcome, cand_diag) =
+            candidate_goals.get(goal).copied().unwrap_or((GoalCacheOutcome::NotChecked, None));
 
         if base_outcome != cand_outcome {
             total_diff_count = total_diff_count.saturating_add(1);
@@ -727,15 +722,12 @@ mod tests {
         assert_eq!(diff.schema, CACHE_DIFF_SCHEMA);
         assert_eq!(diff.total_diff_count, 1);
         assert_eq!(diff.truncated_count, 0);
-        assert_eq!(
-            diff.entries,
-            vec![GoalCacheRegression {
-                goal_blake3: "b".repeat(HASH_HEX_BYTES),
-                baseline_outcome: GoalCacheOutcome::Hit,
-                candidate_outcome: GoalCacheOutcome::Miss,
-                candidate_diagnostic: Some("input-env-changed".to_string()),
-            }]
-        );
+        assert_eq!(diff.entries, vec![GoalCacheRegression {
+            goal_blake3: "b".repeat(HASH_HEX_BYTES),
+            baseline_outcome: GoalCacheOutcome::Hit,
+            candidate_outcome: GoalCacheOutcome::Miss,
+            candidate_diagnostic: Some("input-env-changed".to_string()),
+        }]);
 
         let json = export_cache_diff_json(&baseline, &candidate).expect("json export must succeed");
         let parsed: TraceCacheDiff = serde_json::from_str(&json).expect("exported json must parse");

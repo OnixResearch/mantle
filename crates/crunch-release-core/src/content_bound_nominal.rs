@@ -48,8 +48,7 @@ impl ContentBoundRepositoryId {
 
     pub(super) fn validate(value: &str) -> Result<(), ContentBoundNominalError> {
         let components = value.split('/');
-        #[allow(tigerstyle::bool_naming)] // legacy binding name kept for review continuity
-        let valid = !value.is_empty()
+        let is_valid = !value.is_empty()
             && value.len() <= MAX_REPOSITORY_ID_BYTES
             && value.trim() == value
             && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
@@ -57,7 +56,7 @@ impl ContentBoundRepositoryId {
             && components
                 .into_iter()
                 .all(|component| !component.is_empty() && component != "." && component != "..");
-        if !valid {
+        if !is_valid {
             return Err(ContentBoundNominalError::RepositoryIdInvalid);
         }
         Ok(())
@@ -78,14 +77,13 @@ impl ContentBoundRequirementId {
     }
 
     pub(super) fn validate(value: &str) -> Result<(), ContentBoundNominalError> {
-        #[allow(tigerstyle::bool_naming)] // legacy binding name kept for review continuity
-        let valid = !value.is_empty()
+        let is_valid = !value.is_empty()
             && value.len() <= MAX_REQUIREMENT_ID_BYTES
             && value.contains('.')
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-'));
-        if !valid {
+        if !is_valid {
             return Err(ContentBoundNominalError::RequirementIdInvalid);
         }
         Ok(())
@@ -106,12 +104,11 @@ impl ContentBoundReleaseId {
     }
 
     pub(super) fn validate(value: &str) -> Result<(), ContentBoundNominalError> {
-        #[allow(tigerstyle::bool_naming)] // legacy binding name kept for review continuity
-        let valid = !value.is_empty()
+        let is_valid = !value.is_empty()
             && value.len() <= MAX_RELEASE_ID_BYTES
             && value.trim() == value
             && !value.chars().any(char::is_control);
-        if !valid {
+        if !is_valid {
             return Err(ContentBoundNominalError::ReleaseIdInvalid);
         }
         Ok(())
@@ -132,12 +129,11 @@ impl ContentBoundSpecificationPath {
     }
 
     pub(super) fn validate(value: &str) -> Result<(), ContentBoundNominalError> {
-        #[allow(tigerstyle::bool_naming)] // legacy binding name kept for review continuity
-        let valid = safe_relative_path(value)
+        let is_valid = safe_relative_path(value)
             && value.len() <= MAX_RELATIVE_PATH_BYTES
             && value.starts_with("cairn/specs/")
             && value.ends_with("/spec.md");
-        if !valid {
+        if !is_valid {
             return Err(ContentBoundNominalError::SpecificationPathInvalid);
         }
         Ok(())

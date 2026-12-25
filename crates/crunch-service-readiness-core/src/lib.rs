@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Bounded readiness decisions over caller-observed facts; no process, clock,
 //! filesystem, transport, or evidence authority lives in this crate.

@@ -190,9 +190,7 @@ pub fn build_component_report(
         nodes: nodes.clone(),
         non_claims: non_claims.clone(),
     };
-    // A digest is an identity, not a numeric quantity.
-    #[allow(tigerstyle::numeric_units)]
-    let report_digest = match canonical_identity(identity_input) {
+    let report_identity = match canonical_identity(identity_input) {
         Ok(identity) => identity,
         Err(_) => {
             return ComponentBuildReportResult {
@@ -212,7 +210,7 @@ pub fn build_component_report(
             schema: String::from(COMPONENT_BUILD_REPORT_SCHEMA),
             nodes,
             non_claims,
-            report_identity_blake3: report_digest,
+            report_identity_blake3: report_identity,
         }),
         blockers: Vec::new(),
     }

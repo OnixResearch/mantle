@@ -1,5 +1,6 @@
 //! Pure, bounded watch-session goal-set decisions. The shell owns evaluation,
 //! scheduling, cancellation, clocks, file watching, and event publication.
+#![forbid(unsafe_code)]
 #![no_std]
 
 extern crate alloc;

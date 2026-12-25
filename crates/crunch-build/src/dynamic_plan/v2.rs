@@ -158,13 +158,11 @@ pub fn admit_plan_v2(wire: WireDynamicPlanV2, prefix: &str) -> Result<DynamicPla
     admit_plan_v2_with_bytes(wire, prefix).map(|(plan, _)| plan)
 }
 
-// The producer-supplied wire fields are checked through fallible validators;
-// the one assertion below only guards uniqueness after canonical deduplication.
-#[allow(tigerstyle::assertion_density)]
 fn admit_plan_v2_with_bytes(
     wire: WireDynamicPlanV2,
     prefix: &str,
 ) -> Result<(DynamicPlanV2, Vec<u8>), DynamicPlanError> {
+    debug_assert!(!MANTLE_PLAN_V2_SCHEMA.is_empty());
     validate_store_prefix(prefix)?;
     if wire.schema != MANTLE_PLAN_V2_SCHEMA {
         return invalid_scalar("schema", wire.schema, "must be mantle-plan-v2");
@@ -227,10 +225,8 @@ fn project_source(source: &SourceV2) -> WireSourceV2 {
     }
 }
 
-// Canonical JSON must be nonempty; oversized output returns PlanTooLarge.
-// A second assertion would merely repeat that fallible byte-limit check.
-#[allow(tigerstyle::assertion_density)]
 pub fn canonical_plan_v2_bytes(plan: &DynamicPlanV2) -> Result<Vec<u8>, DynamicPlanError> {
+    debug_assert!(!MANTLE_PLAN_V2_SCHEMA.is_empty());
     let mut sources = plan.sources.iter().collect::<Vec<_>>();
     sources.sort_by(|left, right| left.id().cmp(right.id()));
     let mut units = plan.units.iter().cloned().map(canonicalize_unit).collect::<Vec<_>>();

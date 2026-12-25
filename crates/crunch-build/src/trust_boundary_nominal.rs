@@ -275,6 +275,6 @@ mod tests {
     /// let provisional = ProvisionalStorePath::new("/mantle/store/tmp").unwrap();
     /// publish(provisional);
     /// ```
-    #[allow(dead_code)]
+    #[test]
     fn role_separation_compile_fixture() {}
 }

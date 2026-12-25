@@ -588,6 +588,34 @@ struct ResolvedOutput {
     ca: Option<nix_compat::nixhash::CAHash>,
 }
 
+struct CaFinalizeContext<'a> {
+    prepared: &'a PreparedBuild,
+    build_result: &'a snix_build::buildservice::BuildResult,
+    artifact_provenance: &'a ArtifactProvenance,
+    ca_plans: &'a [crate::ca_plan::CaOutputPlan],
+    intermediates: &'a [CaOutputIntermediate],
+}
+
+struct OutputItemContext<'a> {
+    output_name: &'a str,
+    output: &'a nix_compat::derivation::Output,
+    build_output: &'a snix_build::buildservice::BuildOutput,
+    artifact_provenance: &'a ArtifactProvenance,
+}
+
+struct PersistSignedOutput<'a> {
+    drv_path: &'a StorePath<String>,
+    output_name: &'a str,
+    output_path: &'a StorePath<String>,
+    final_node: Node,
+    references: Vec<StorePath<String>>,
+    nar_size: u64,
+    nar_sha256: [u8; 32],
+    ca: Option<nix_compat::nixhash::CAHash>,
+    provenance: Option<ArtifactProvenance>,
+    is_root: bool,
+}
+
 // r[impl store_transports.archive_export_closure]
 // r[impl store_transports.archive_import_idempotent]
 fn final_ca_path_info_facts(
@@ -1705,19 +1733,14 @@ where BServ: BuildService + 'static
 
                 let path_info = self
                     .process_output(
-                        &prepared.drv_path,
-                        &prepared.resolved_drv_path,
-                        &prepared.drv_name,
-                        output_name,
-                        output,
-                        build_output,
-                        &prepared.sandbox_inputs,
-                        &prepared.refscan_needles,
-                        &prepared.derivation,
+                        prepared,
+                        OutputItemContext {
+                            output_name,
+                            output,
+                            build_output,
+                            artifact_provenance: &artifact_provenance,
+                        },
                         known_paths,
-                        prepared.is_ca,
-                        &artifact_provenance,
-                        prepared.is_root,
                     )
                     .await?;
 
@@ -1799,8 +1822,17 @@ where BServ: BuildService + 'static
         );
 
         // Pass 2: replace markers with final paths, persist.
-        self.finalize_ca_outputs(prepared, build_result, known_paths, artifact_provenance, &ca_plans, &intermediates)
-            .await
+        self.finalize_ca_outputs(
+            CaFinalizeContext {
+                prepared,
+                build_result,
+                artifact_provenance,
+                ca_plans: &ca_plans,
+                intermediates: &intermediates,
+            },
+            known_paths,
+        )
+        .await
     }
 
     /// Pass 1: replace self-reference provisionals with markers, compute NAR
@@ -1855,16 +1887,16 @@ where BServ: BuildService + 'static
 
     /// Pass 2: replace markers with final CA paths, register outputs,
     /// persist PathInfo.
-    #[allow(tigerstyle::too_many_parameters)] // multi-CA output pipeline: groups are structurally coupled
     async fn finalize_ca_outputs(
         &mut self,
-        prepared: &PreparedBuild,
-        build_result: &snix_build::buildservice::BuildResult,
+        ctx: CaFinalizeContext<'_>,
         known_paths: &mut DerivationRegistry,
-        artifact_provenance: &ArtifactProvenance,
-        ca_plans: &[crate::ca_plan::CaOutputPlan],
-        intermediates: &[CaOutputIntermediate],
     ) -> Result<BTreeMap<String, PathInfo>, Error> {
+        let prepared = ctx.prepared;
+        let build_result = ctx.build_result;
+        let artifact_provenance = ctx.artifact_provenance;
+        let ca_plans = ctx.ca_plans;
+        let intermediates = ctx.intermediates;
         let final_rewrites: Vec<(&[u8], Vec<u8>)> = ca_plans
             .iter()
             .filter_map(|plan| {
@@ -1913,18 +1945,18 @@ where BServ: BuildService + 'static
                 .await?;
 
             let path_info = self
-                .persist_and_export_output(
-                    &prepared.resolved_drv_path,
-                    &intermediate.name,
-                    &intermediate.ca_path,
+                .persist_and_export_output(PersistSignedOutput {
+                    drv_path: &prepared.resolved_drv_path,
+                    output_name: &intermediate.name,
+                    output_path: &intermediate.ca_path,
                     final_node,
                     references,
-                    facts.final_nar_size,
-                    facts.final_nar_sha256,
-                    Some(facts.path_identity_ca),
-                    Some(artifact_provenance.clone()),
-                    prepared.is_root,
-                )
+                    nar_size: facts.final_nar_size,
+                    nar_sha256: facts.final_nar_sha256,
+                    ca: Some(facts.path_identity_ca),
+                    provenance: Some(artifact_provenance.clone()),
+                    is_root: prepared.is_root,
+                })
                 .await?;
 
             output_infos.insert(intermediate.name.clone(), path_info);
@@ -2128,80 +2160,50 @@ where BServ: BuildService + 'static
 
     /// Process a single build output: compute paths, verify fixed-output hashes,
     /// create signed PathInfo, persist, and export.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(tigerstyle::too_many_parameters)] // output pipeline threading derivation context through stages
     async fn process_output(
         &mut self,
-        drv_path: &StorePath<String>,
-        resolved_drv_path: &StorePath<String>,
-        drv_name: &str,
-        output_name: &str,
-        output: &nix_compat::derivation::Output,
-        build_output: &snix_build::buildservice::BuildOutput,
-        sandbox_inputs: &BTreeMap<StorePath<String>, Node>,
-        refscan_needles: &[String],
-        derivation: &Derivation,
+        prepared: &PreparedBuild,
+        item: OutputItemContext<'_>,
         known_paths: &mut DerivationRegistry,
-        is_ca: bool,
-        artifact_provenance: &ArtifactProvenance,
-        is_root: bool,
     ) -> Result<PathInfo, Error> {
         let resolved = self
-            .resolve_output_node(
-                drv_path,
-                drv_name,
-                output_name,
-                output,
-                &build_output.node,
-                derivation,
-                known_paths,
-                is_ca,
-            )
+            .resolve_output_node(prepared, item.output_name, item.output, &item.build_output.node, known_paths)
             .await?;
-        self.verify_output_hash_if_needed(
-            drv_name,
-            output_name,
-            output,
-            resolved.final_nar_size,
-            &resolved.final_nar_sha256,
-            &resolved.final_node,
-        )
-        .await?;
-        let references = resolve_references(&build_output.output_needles, refscan_needles, derivation, sandbox_inputs);
-        self.persist_and_export_output(
-            resolved_drv_path,
-            output_name,
-            &resolved.output_path,
-            resolved.final_node,
+        self.verify_output_hash_if_needed(&prepared.drv_name, item.output_name, item.output, &resolved)
+            .await?;
+        let references = resolve_references(
+            &item.build_output.output_needles,
+            &prepared.refscan_needles,
+            &prepared.derivation,
+            &prepared.sandbox_inputs,
+        );
+        self.persist_and_export_output(PersistSignedOutput {
+            drv_path: &prepared.resolved_drv_path,
+            output_name: item.output_name,
+            output_path: &resolved.output_path,
+            final_node: resolved.final_node,
             references,
-            resolved.final_nar_size,
-            resolved.final_nar_sha256,
-            resolved.ca,
-            Some(artifact_provenance.clone()),
-            is_root,
-        )
+            nar_size: resolved.final_nar_size,
+            nar_sha256: resolved.final_nar_sha256,
+            ca: resolved.ca,
+            provenance: Some(item.artifact_provenance.clone()),
+            is_root: prepared.is_root,
+        })
         .await
     }
 
     /// Resolve the final output path, node, and NAR hash for either a
     /// CA or input-addressed output.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(tigerstyle::too_many_parameters)] // subset of process_output context
     async fn resolve_output_node(
         &mut self,
-        drv_path: &StorePath<String>,
-        drv_name: &str,
+        prepared: &PreparedBuild,
         output_name: &str,
         output: &nix_compat::derivation::Output,
         working_node: &Node,
-        derivation: &Derivation,
         known_paths: &mut DerivationRegistry,
-        is_ca: bool,
     ) -> Result<ResolvedOutput, Error> {
-        if is_ca {
-            return self
-                .compute_ca_output(drv_path, drv_name, output_name, working_node, derivation, known_paths)
-                .await;
+        if prepared.is_ca {
+            return self.compute_ca_output(prepared, output_name, working_node, known_paths).await;
         }
 
         let output_path = output
@@ -2209,7 +2211,7 @@ where BServ: BuildService + 'static
             .as_ref()
             .ok_or_else(|| Error::OutputNoPath {
                 output: output_name.to_string(),
-                drv_name: drv_name.to_string(),
+                drv_name: prepared.drv_name.clone(),
             })?
             .clone();
         let (final_nar_size, final_nar_sha256) = self
@@ -2227,20 +2229,27 @@ where BServ: BuildService + 'static
     }
 
     /// Verify a fixed-output hash when the output declares one.
-    #[allow(tigerstyle::too_many_parameters)] // FOD verification threading hash context
     async fn verify_output_hash_if_needed(
         &self,
         drv_name: &str,
         output_name: &str,
         output: &nix_compat::derivation::Output,
-        nar_size: u64,
-        nar_sha256: &[u8; 32],
-        final_node: &Node,
+        resolved: &ResolvedOutput,
     ) -> Result<(), Error> {
         let Some(ca_hash) = &output.ca_hash else {
             return Ok(());
         };
-        verify_fod_hash(drv_name, output_name, ca_hash, nar_size, nar_sha256, final_node, &self.store).await
+        verify_fod_hash(
+            &crate::fod::FodHashVerification {
+                drv_name,
+                output_name,
+                expected_ca: ca_hash,
+                nar_sha256: &resolved.final_nar_sha256,
+                node: &resolved.final_node,
+            },
+            &self.store,
+        )
+        .await
     }
 
     /// Compute the final output path and node for a CA derivation output.
@@ -2250,16 +2259,16 @@ where BServ: BuildService + 'static
     /// 2. Hash the marker-replaced NAR for the content address
     /// 3. Compute the CA store path
     /// 4. Replace zero markers with the final path
-    #[allow(tigerstyle::too_many_parameters)] // CA self-reference rewrite pipeline threading derivation context
     async fn compute_ca_output(
         &mut self,
-        drv_path: &StorePath<String>,
-        drv_name: &str,
+        prepared: &PreparedBuild,
         output_name: &str,
         working_node: &Node,
-        derivation: &Derivation,
         known_paths: &mut DerivationRegistry,
     ) -> Result<ResolvedOutput, Error> {
+        let drv_path = &prepared.drv_path;
+        let drv_name = prepared.drv_name.as_str();
+        let derivation = &prepared.derivation;
         // 1. Get the provisional (input-addressed) path from the env.
         let provisional = derivation
             .environment
@@ -2338,21 +2347,19 @@ where BServ: BuildService + 'static
     }
 
     /// Build PathInfo, sign it, then delegate persistence to `BuildStore`.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(tigerstyle::too_many_parameters)] // PathInfo assembly threading hash + reference context
-    async fn persist_and_export_output(
-        &mut self,
-        drv_path: &StorePath<String>,
-        output_name: &str,
-        output_path: &StorePath<String>,
-        final_node: Node,
-        references: Vec<StorePath<String>>,
-        nar_size: u64,
-        nar_sha256: [u8; 32],
-        ca: Option<nix_compat::nixhash::CAHash>,
-        provenance: Option<ArtifactProvenance>,
-        is_root: bool,
-    ) -> Result<PathInfo, Error> {
+    async fn persist_and_export_output(&mut self, req: PersistSignedOutput<'_>) -> Result<PathInfo, Error> {
+        let PersistSignedOutput {
+            drv_path,
+            output_name,
+            output_path,
+            final_node,
+            references,
+            nar_size,
+            nar_sha256,
+            ca,
+            provenance,
+            is_root,
+        } = req;
         // Build the PathInfo locally so we can sign it before handing
         // it to the store for persistence.
         let mut path_info = PathInfo {

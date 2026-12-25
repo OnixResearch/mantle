@@ -114,13 +114,12 @@ pub struct ArchiveListedPath {
     pub payload_blake3: String,
 }
 
-/// Bounded wire frames stay inline so serde reads and writes one complete frame value.
-#[allow(clippy::large_enum_variant)]
+/// Bounded wire frames keep large path frames boxed to minimize enum footprint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "kebab-case")]
 enum ArchiveFrame {
     Header(ArchiveHeaderFrame),
-    Path(ArchivePathFrame),
+    Path(Box<ArchivePathFrame>),
     End(ArchiveEndFrame),
 }
 
@@ -252,12 +251,12 @@ pub async fn export_store_archive<W: AsyncWrite + Unpin + Send>(
         let canonical_path_info = canonicalize_export_path_info(path_info, options);
         write_frame(
             writer,
-            &ArchiveFrame::Path(ArchivePathFrame {
+            &ArchiveFrame::Path(Box::new(ArchivePathFrame {
                 path_info: canonical_path_info,
                 root: root_set.contains(&path_info.store_path.to_string()),
                 payload_len: rendered.payload_len,
                 payload_blake3: rendered.payload_blake3.clone(),
-            }),
+            })),
         )
         .await?;
         copy_payload_file(writer, &rendered.path).await?;
@@ -373,7 +372,15 @@ pub async fn import_store_archive<R: AsyncRead + Unpin + Send>(
                     options,
                     result: &mut archive_state,
                 };
-                import_or_skip_path(reader, ArchiveImportRecord { path_frame, listed }, &mut context).await?;
+                import_or_skip_path(
+                    reader,
+                    ArchiveImportRecord {
+                        path_frame: *path_frame,
+                        listed,
+                    },
+                    &mut context,
+                )
+                .await?;
                 handle.revalidate_overlay_bases()?;
             }
             ArchiveFrame::End(end) => {
@@ -1454,14 +1461,12 @@ mod tests {
         host_a.pathinfo_service().put(root_a.clone()).await.unwrap();
 
         let mut archive_a = Vec::new();
-        let report_a = export_store_archive(
-            &host_a,
-            &[root_a.clone(), dep_a1.clone()],
-            &mut archive_a,
-            &ArchiveExportOptions { trust_unsigned: true },
-        )
-        .await
-        .unwrap();
+        let report_a =
+            export_store_archive(&host_a, &[root_a.clone(), dep_a1.clone()], &mut archive_a, &ArchiveExportOptions {
+                trust_unsigned: true,
+            })
+            .await
+            .unwrap();
 
         // Advance wall-clock between initializing the two fresh stores.
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1485,14 +1490,12 @@ mod tests {
 
         let mut archive_b = Vec::new();
         // Reversed root argument order compared to host A.
-        let report_b = export_store_archive(
-            &host_b,
-            &[dep_b1.clone(), root_b.clone()],
-            &mut archive_b,
-            &ArchiveExportOptions { trust_unsigned: true },
-        )
-        .await
-        .unwrap();
+        let report_b =
+            export_store_archive(&host_b, &[dep_b1.clone(), root_b.clone()], &mut archive_b, &ArchiveExportOptions {
+                trust_unsigned: true,
+            })
+            .await
+            .unwrap();
 
         assert_eq!(report_a, report_b);
         assert_eq!(archive_a, archive_b, "unsigned archives across independent hosts must be bit-for-bit identical");
@@ -1500,7 +1503,8 @@ mod tests {
         let sha_b: [u8; 32] = sha2::Sha256::digest(&archive_b).into();
         assert_eq!(sha_a, sha_b);
 
-        // Signed exports with shared key material and different root/signature orderings also match bit-for-bit.
+        // Signed exports with shared key material and different root/signature orderings also match
+        // bit-for-bit.
         let mut sorted_refs = vec![dep_a2.store_path.clone(), dep_a1.store_path.clone()];
         sorted_refs.sort_by_key(|reference| reference.to_string());
         let mut signed_a = signed_pathinfo(&host_a, "det-signed-root", b"signed deterministic bytes").await;
@@ -2991,12 +2995,12 @@ mod tests {
                 let mut digest = [0u8; 20];
                 digest[0..8].copy_from_slice(&(index as u64).to_le_bytes());
                 entry.store_path = StorePath::from_name_and_digest_fixed("bound-item", digest).unwrap();
-                out.extend_from_slice(&encode_test_frame(&ArchiveFrame::Path(ArchivePathFrame {
+                out.extend_from_slice(&encode_test_frame(&ArchiveFrame::Path(Box::new(ArchivePathFrame {
                     path_info: entry,
                     root: true,
                     payload_len: nar.len() as u64,
                     payload_blake3: nar_blake3.clone(),
-                })));
+                }))));
                 out.extend_from_slice(&nar);
             }
             out.extend_from_slice(&encode_test_frame(&ArchiveFrame::End(ArchiveEndFrame {

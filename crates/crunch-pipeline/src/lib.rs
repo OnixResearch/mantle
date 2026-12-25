@@ -1469,11 +1469,16 @@ fn validate_stream_build_config(config: &BuildConfig, owned_cancellation: bool) 
     Ok(())
 }
 
-#[allow(tigerstyle::ambiguous_params)]
-fn resolve_eval_parallelism(max_jobs: u32, requested_root_count: u32) -> u32 {
-    assert!(max_jobs >= 1, "max_jobs must be at least 1");
-    assert!(requested_root_count >= 1, "requested_root_count must be at least 1");
-    max_jobs.min(requested_root_count).max(1)
+#[derive(Clone, Copy)]
+struct EvalParallelismLimits {
+    max_jobs: u32,
+    requested_root_count: u32,
+}
+
+fn resolve_eval_parallelism(limits: EvalParallelismLimits) -> u32 {
+    assert!(limits.max_jobs >= 1, "max_jobs must be at least 1");
+    assert!(limits.requested_root_count >= 1, "requested_root_count must be at least 1");
+    limits.max_jobs.min(limits.requested_root_count).max(1)
 }
 
 fn eval_failure_key(label: &str) -> String {
@@ -1744,9 +1749,27 @@ mod tests {
 
     #[test]
     fn resolve_eval_parallelism_stays_within_requested_roots() {
-        assert_eq!(resolve_eval_parallelism(1, 4), 1);
-        assert_eq!(resolve_eval_parallelism(4, 1), 1);
-        assert_eq!(resolve_eval_parallelism(4, 3), 3);
+        assert_eq!(
+            resolve_eval_parallelism(EvalParallelismLimits {
+                max_jobs: 1,
+                requested_root_count: 4
+            }),
+            1
+        );
+        assert_eq!(
+            resolve_eval_parallelism(EvalParallelismLimits {
+                max_jobs: 4,
+                requested_root_count: 1
+            }),
+            1
+        );
+        assert_eq!(
+            resolve_eval_parallelism(EvalParallelismLimits {
+                max_jobs: 4,
+                requested_root_count: 3
+            }),
+            3
+        );
     }
 
     #[test]

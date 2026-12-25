@@ -162,47 +162,90 @@ async fn load_root_snapshot(
     })
 }
 
-#[allow(tigerstyle::no_recursion)] // the self-call is a depth-bounded tree walk (max_depth checked above)
 fn snapshot_from_castore(
     node: &Node,
     directories: &HashMap<B3Digest, Directory>,
     depth: u32,
     max_depth: u32,
 ) -> Result<SnapshotNode, Error> {
-    match node {
-        Node::File {
-            digest,
-            size,
-            executable,
-        } => Ok(SnapshotNode::File {
-            digest_blake3: digest_hex(digest),
-            size_bytes: *size,
-            executable: *executable,
-        }),
-        Node::Symlink { target } => Ok(SnapshotNode::Symlink {
-            target: target.as_ref().to_vec(),
-        }),
-        Node::Directory { digest, .. } => {
-            if depth > max_depth {
-                return Err(Error::Composition("composition-limit-exceeded:depth".to_string()));
-            }
-            let directory = directories
-                .get(digest)
-                .ok_or_else(|| Error::Composition(format!("composition-missing-directory:{digest}")))?;
-            let mut entries = Vec::with_capacity(directory.nodes().count());
-            for (name, child) in directory.nodes() {
-                let name = std::str::from_utf8(name.as_ref())
-                    .map_err(|_| Error::Composition("composition-non-utf8-entry-name".to_string()))?
-                    .to_string();
-                let child_depth = depth
+    struct DirFrame<'a> {
+        pending: std::vec::IntoIter<(String, &'a Node)>,
+        entries: Vec<SnapshotEntry>,
+        current_name: String,
+        child_depth: u32,
+    }
+
+    let mut stack: Vec<DirFrame<'_>> = Vec::new();
+    let mut current_node = node;
+    let mut current_depth = depth;
+
+    loop {
+        let mut built = match current_node {
+            Node::File {
+                digest,
+                size,
+                executable,
+            } => SnapshotNode::File {
+                digest_blake3: digest_hex(digest),
+                size_bytes: *size,
+                executable: *executable,
+            },
+            Node::Symlink { target } => SnapshotNode::Symlink {
+                target: target.as_ref().to_vec(),
+            },
+            Node::Directory { digest, .. } => {
+                if current_depth > max_depth {
+                    return Err(Error::Composition("composition-limit-exceeded:depth".to_string()));
+                }
+                let directory = directories
+                    .get(digest)
+                    .ok_or_else(|| Error::Composition(format!("composition-missing-directory:{digest}")))?;
+                let child_depth = current_depth
                     .checked_add(1)
                     .ok_or_else(|| Error::Composition("composition-integer-overflow:depth".to_string()))?;
-                entries.push(SnapshotEntry {
-                    name,
-                    node: snapshot_from_castore(child, directories, child_depth, max_depth)?,
-                });
+                let mut children = Vec::with_capacity(directory.nodes().count());
+                for (name, child) in directory.nodes() {
+                    let name = std::str::from_utf8(name.as_ref())
+                        .map_err(|_| Error::Composition("composition-non-utf8-entry-name".to_string()))?
+                        .to_string();
+                    children.push((name, child));
+                }
+                let mut pending = children.into_iter();
+                let entries = Vec::with_capacity(pending.len());
+                if let Some((first_name, first_child)) = pending.next() {
+                    stack.push(DirFrame {
+                        pending,
+                        entries,
+                        current_name: first_name,
+                        child_depth,
+                    });
+                    current_node = first_child;
+                    current_depth = child_depth;
+                    continue;
+                }
+                SnapshotNode::Directory { entries }
             }
-            Ok(SnapshotNode::Directory { entries })
+        };
+
+        loop {
+            match stack.pop() {
+                None => return Ok(built),
+                Some(mut frame) => {
+                    frame.entries.push(SnapshotEntry {
+                        name: frame.current_name,
+                        node: built,
+                    });
+                    if let Some((next_name, next_child)) = frame.pending.next() {
+                        let next_depth = frame.child_depth;
+                        frame.current_name = next_name;
+                        stack.push(frame);
+                        current_node = next_child;
+                        current_depth = next_depth;
+                        break;
+                    }
+                    built = SnapshotNode::Directory { entries: frame.entries };
+                }
+            }
         }
     }
 }

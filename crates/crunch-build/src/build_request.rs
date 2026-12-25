@@ -714,21 +714,86 @@ fn structured_output_paths(
     Ok(paths)
 }
 
-#[allow(tigerstyle::no_recursion)] // recursion walks the JSON tree; depth is bounded by the input document
 fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Array(values) => {
-            serde_json::Value::Array(values.into_iter().map(canonicalize_json_value).collect())
-        }
-        serde_json::Value::Object(values) => {
-            let ordered = values.into_iter().collect::<BTreeMap<_, _>>();
-            let mut canonical = serde_json::Map::new();
-            for (key, value) in ordered {
-                canonical.insert(key, canonicalize_json_value(value));
+    enum Frame {
+        Array {
+            pending: std::vec::IntoIter<serde_json::Value>,
+            done: Vec<serde_json::Value>,
+        },
+        Object {
+            pending: std::vec::IntoIter<(String, serde_json::Value)>,
+            done: serde_json::Map<String, serde_json::Value>,
+            current_key: String,
+        },
+    }
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut current = value;
+
+    loop {
+        match current {
+            serde_json::Value::Array(values) => {
+                let mut pending = values.into_iter();
+                let done = Vec::with_capacity(pending.len());
+                if let Some(first) = pending.next() {
+                    stack.push(Frame::Array { pending, done });
+                    current = first;
+                    continue;
+                }
+                current = serde_json::Value::Array(done);
             }
-            serde_json::Value::Object(canonical)
+            serde_json::Value::Object(values) => {
+                let ordered: Vec<(String, serde_json::Value)> =
+                    values.into_iter().collect::<BTreeMap<_, _>>().into_iter().collect();
+                let mut pending = ordered.into_iter();
+                let done = serde_json::Map::with_capacity(pending.len());
+                if let Some((first_key, first_val)) = pending.next() {
+                    stack.push(Frame::Object {
+                        pending,
+                        done,
+                        current_key: first_key,
+                    });
+                    current = first_val;
+                    continue;
+                }
+                current = serde_json::Value::Object(done);
+            }
+            scalar => {
+                current = scalar;
+            }
         }
-        scalar => scalar,
+
+        loop {
+            match stack.pop() {
+                None => return current,
+                Some(Frame::Array { mut pending, mut done }) => {
+                    done.push(current);
+                    if let Some(next) = pending.next() {
+                        stack.push(Frame::Array { pending, done });
+                        current = next;
+                        break;
+                    }
+                    current = serde_json::Value::Array(done);
+                }
+                Some(Frame::Object {
+                    mut pending,
+                    mut done,
+                    current_key,
+                }) => {
+                    done.insert(current_key, current);
+                    if let Some((next_key, next_val)) = pending.next() {
+                        stack.push(Frame::Object {
+                            pending,
+                            done,
+                            current_key: next_key,
+                        });
+                        current = next_val;
+                        break;
+                    }
+                    current = serde_json::Value::Object(done);
+                }
+            }
+        }
     }
 }
 

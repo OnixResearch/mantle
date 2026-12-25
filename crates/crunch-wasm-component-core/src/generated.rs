@@ -100,14 +100,11 @@ struct OwnedInputFields<'a> {
 
 pub fn finalize_generated_inputs(mut candidates: Vec<GeneratedInputCandidate>) -> GeneratedInputPlanResult {
     let is_candidate_count_within_bound = is_count_within_bound(candidates.len(), MAX_GENERATED_INPUTS);
-    // Vec capacity is measured in blocker items, which this lint does not recognize as a unit.
-    #[allow(tigerstyle::numeric_units)]
-    let blocker_capacity_items_count = if is_candidate_count_within_bound {
+    let mut blockers = Vec::with_capacity(if is_candidate_count_within_bound {
         candidates.len()
     } else {
         1
-    };
-    let mut blockers = Vec::with_capacity(blocker_capacity_items_count);
+    });
     validate_candidates(&candidates, &mut blockers);
     if !blockers.is_empty() {
         return GeneratedInputPlanResult { plan: None, blockers };

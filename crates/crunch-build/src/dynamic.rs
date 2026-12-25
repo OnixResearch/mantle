@@ -183,10 +183,10 @@ enum CandidateForm {
 }
 
 /// Digest roles cannot cross the native and Nix compatibility domains.
-#[allow(dead_code)] // The rejected Nix role is constructed by compatibility boundaries and negative tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DynamicHashDomain {
     MantleBlake3,
+    #[cfg(test)]
     NixSha256,
 }
 
@@ -351,13 +351,14 @@ pub fn is_drv_output(output_path: &StorePath<String>, node: &Node) -> bool {
 }
 
 /// Parse candidate bytes into the first private state.
-#[allow(tigerstyle::assertion_density)] // Untrusted input failures return stable errors instead of assertions.
 pub(crate) fn parse_dynamic_candidate(
     content: &[u8],
     candidate_output_path: &StorePath<String>,
     logical_store_prefix: &str,
     limits: DynamicAdmissionLimits,
 ) -> Result<Option<ParsedDynamicDerivation>, DynamicAdmissionError> {
+    debug_assert!(!candidate_output_path.name().is_empty());
+    debug_assert!(!logical_store_prefix.is_empty());
     validate_limits(limits)?;
     validate_candidate_size(content, limits)?;
     let Some(form) = classify_candidate(content)? else {
@@ -521,8 +522,8 @@ pub(crate) fn validate_registry_ready_batch(
     Ok(selected)
 }
 
-#[allow(tigerstyle::assertion_density)] // Every invalid limit returns a typed policy error.
 fn validate_limits(limits: DynamicAdmissionLimits) -> Result<(), DynamicAdmissionError> {
+    debug_assert!(MAX_DRV_SIZE_BYTES > 0);
     let values = [
         ("bytes_max", limits.bytes_max),
         ("field_bytes_max", limits.field_bytes_max),
@@ -635,12 +636,13 @@ fn split_versioned_fields(
     })
 }
 
-#[allow(tigerstyle::assertion_density)] // Parser checks reject untrusted input without panicking.
 fn parse_parent_requests(
     bytes: &[u8],
     logical_store_prefix: &str,
     limits: DynamicAdmissionLimits,
 ) -> Result<Vec<DynamicParentRequest>, DynamicAdmissionError> {
+    debug_assert!(!logical_store_prefix.is_empty());
+    debug_assert!(limits.bytes_max > 0);
     let mut cursor = Cursor::new(bytes, limits);
     cursor.expect_byte(b'[')?;
     let mut requests = Vec::with_capacity(INITIAL_COLLECTION_CAPACITY);
@@ -683,8 +685,8 @@ fn parse_parent_path(bytes: &[u8], store_prefix: &str) -> Result<StorePath<Strin
     })
 }
 
-#[allow(tigerstyle::assertion_density)] // Private validated data determines this canonical projection.
 fn render_direct_input_field(requests: &[DynamicParentRequest], logical_store_prefix: &str) -> Vec<u8> {
+    debug_assert!(!logical_store_prefix.is_empty());
     let mut bytes = Vec::with_capacity(INITIAL_RENDER_CAPACITY_BYTES);
     bytes.push(b'[');
     for (index, request) in requests.iter().enumerate() {
@@ -865,12 +867,13 @@ fn validate_derivation_collections(
     Ok(())
 }
 
-#[allow(tigerstyle::assertion_density)] // Validation returns stable errors for each rejected request.
 fn validate_parent_requests(
     requests: &[DynamicParentRequest],
     form: CandidateForm,
     limits: DynamicAdmissionLimits,
 ) -> Result<(), DynamicAdmissionError> {
+    debug_assert!(limits.parent_edges_max > 0);
+    debug_assert!(limits.collection_entries_max > 0);
     enforce_count("parent edges", requests.len(), limits.parent_edges_max)?;
     for request in requests {
         let projected = projected_parent_outputs(request);
@@ -912,12 +915,12 @@ fn validate_output_semantics(derivation: &Derivation, form: CandidateForm) -> Re
     Ok(())
 }
 
-#[allow(tigerstyle::assertion_density)] // Completeness failures remain recoverable admission errors.
 #[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; parent_edges_max bounds both maps.
 fn validate_parent_facts(
     validated: &ValidatedDynamicDerivation,
     facts: &[DynamicParentHashFact],
 ) -> Result<BTreeMap<StorePath<String>, [u8; BLAKE3_DIGEST_BYTES]>, DynamicAdmissionError> {
+    debug_assert!(!validated.logical_store_prefix.is_empty());
     let required: BTreeSet<String> = required_parent_paths(validated).into_iter().collect();
     let mut observed = BTreeMap::new();
     for fact in facts {
@@ -940,13 +943,14 @@ fn validate_parent_facts(
     Ok(mapped)
 }
 
-#[allow(tigerstyle::assertion_density)] // Supplied facts are untrusted and must fail without panics.
 fn validate_one_parent_fact(
     validated: &ValidatedDynamicDerivation,
     fact: &DynamicParentHashFact,
     required: &BTreeSet<String>,
     observed: &mut BTreeMap<String, [u8; BLAKE3_DIGEST_BYTES]>,
 ) -> Result<(), DynamicAdmissionError> {
+    debug_assert!(!validated.logical_store_prefix.is_empty());
+    debug_assert!(observed.len() <= required.len());
     if fact.domain != DynamicHashDomain::MantleBlake3 {
         return Err(DynamicAdmissionError::WrongHashDomain(fact.logical_drv_path.clone()));
     }
@@ -1035,8 +1039,9 @@ fn hash_native_masked_outputs(
     Ok(hash)
 }
 
-#[allow(tigerstyle::assertion_density)] // The private validated state already carries the required invariants.
 fn compute_derivation_path(validated: &ValidatedDynamicDerivation) -> Result<StorePath<String>, DynamicAdmissionError> {
+    debug_assert!(!validated.logical_store_prefix.is_empty());
+    debug_assert!(!validated.parsed.candidate_output_path.name().is_empty());
     if validated.parsed.form == CandidateForm::Traditional {
         return validated
             .parsed

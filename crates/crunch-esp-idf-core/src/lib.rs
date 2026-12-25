@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! ESP-IDF release-specific, effect-free authoring and validation.
 extern crate alloc;

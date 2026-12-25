@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Bounded Rust libtest contract. Scheduling and signed reuse remain Mantle's.
 extern crate alloc;

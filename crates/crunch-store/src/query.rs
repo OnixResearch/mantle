@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone store-shell
-// hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::sentinel_fallback)]
-
 //! Store query operations: list, info, verify.
 //!
 //! These operate on a PathInfoService and are independent of the build
@@ -85,7 +79,10 @@ pub async fn store_list(svc: &dyn PathInfoService) -> Result<Vec<(String, String
     for _ in 0..MAX_LIST_ENTRIES {
         let Some(result) = stream.next().await else { break };
         let pi = result.map_err(|e| Error::PathInfoService(format!("listing: {e}")))?;
-        let deriver_name = pi.deriver.as_ref().map(|d| d.name().to_string()).unwrap_or_else(|| "-".to_string());
+        let deriver_name = match &pi.deriver {
+            Some(d) => d.name().to_string(),
+            None => "-".to_string(),
+        };
         results.push((pi.store_path.to_string(), deriver_name, pi.nar_size));
     }
     Ok(results)
@@ -187,7 +184,7 @@ pub async fn store_verify(
             });
         }
     }
-    assert!(results.len() <= usize::try_from(scanned_count).unwrap_or(usize::MAX));
+    assert!(u64::try_from(results.len()).is_ok_and(|len| len <= u64::from(scanned_count)));
     assert!(scanned_count <= MAX_VERIFY_ENTRIES);
     Ok(results)
 }

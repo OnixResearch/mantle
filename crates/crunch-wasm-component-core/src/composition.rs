@@ -1,6 +1,5 @@
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
-use alloc::collections::btree_map::Entry;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -159,9 +158,7 @@ fn validate_node(node: &CompositionNode, blockers: &mut Vec<ComponentBlocker>) {
         debug_assert!(blockers.iter().skip(blocker_count_before).all(|item| !item.code.is_empty()));
         return;
     }
-    // This is a set of typed imports, not a numeric quantity.
-    #[allow(tigerstyle::numeric_units)]
-    let mut required_import_entries = BTreeSet::new();
+    let mut seen_required_imports = BTreeSet::new();
     for required in &node.required_imports {
         if required.name.is_empty() || required.world.is_empty() {
             blockers.push(blocker(
@@ -170,7 +167,7 @@ fn validate_node(node: &CompositionNode, blockers: &mut Vec<ComponentBlocker>) {
                 "required import name and world must be non-empty",
             ));
         }
-        if !required_import_entries.insert(required.clone()) {
+        if !seen_required_imports.insert(required.clone()) {
             blockers.push(blocker("duplicate-required-import", &node.id, "required composition import is duplicated"));
         }
     }
@@ -270,54 +267,56 @@ fn validate_required_imports(composition: &Composition, blockers: &mut Vec<Compo
     }
 }
 
-// BTree collections have no reserve API; the explicit node/edge guards below
-// bound every insertion before either loop can execute.
-#[allow(tigerstyle::unbounded_collection_growth)]
 fn graph_has_cycle(composition: &Composition) -> bool {
     if is_count_above_bound(composition.nodes.len(), MAX_COMPOSITION_NODES)
         || is_count_above_bound(composition.edges.len(), MAX_COMPOSITION_EDGES)
     {
         return true;
     }
-    let mut indegree = BTreeMap::<String, u32>::new();
-    let mut adjacency = BTreeMap::<String, Vec<String>>::new();
+    let node_count = composition.nodes.len();
+    let mut node_ids: Vec<&str> = Vec::with_capacity(node_count);
     for node in &composition.nodes {
-        indegree.insert(node.id.clone(), 0);
+        node_ids.push(node.id.as_str());
     }
+    node_ids.sort_unstable();
+    node_ids.dedup();
+    if node_ids.len() != node_count {
+        return true;
+    }
+    let mut indegree: Vec<u32> = alloc::vec![0; node_count];
+    let mut adjacency: Vec<Vec<usize>> = (0..node_count).map(|_| Vec::new()).collect();
     for edge in &composition.edges {
-        match adjacency.entry(edge.provider_node.clone()) {
-            Entry::Occupied(mut entry) => entry.get_mut().push(edge.consumer_node.clone()),
-            Entry::Vacant(entry) => {
-                entry.insert(vec![edge.consumer_node.clone()]);
-            }
-        }
-        let degree = indegree.entry(edge.consumer_node.clone()).or_insert(0);
-        *degree = degree.saturating_add(1);
+        let Ok(provider_idx) = node_ids.binary_search(&edge.provider_node.as_str()) else {
+            return true;
+        };
+        let Ok(consumer_idx) = node_ids.binary_search(&edge.consumer_node.as_str()) else {
+            return true;
+        };
+        adjacency[provider_idx].push(consumer_idx);
+        indegree[consumer_idx] = indegree[consumer_idx].saturating_add(1);
     }
-    let mut ready: BTreeSet<String> = indegree
-        .iter()
-        .filter(|(_node, degree)| **degree == 0)
-        .map(|(node, _degree)| node.clone())
-        .collect();
+    let mut ready: Vec<usize> = Vec::with_capacity(node_count);
+    for (idx, degree) in indegree.iter().enumerate() {
+        if *degree == 0 {
+            ready.push(idx);
+        }
+    }
     let mut processed = 0usize;
-    while let Some(node) = ready.pop_first() {
+    while let Some(node_idx) = ready.pop() {
         processed = processed.saturating_add(1);
-        for consumer in adjacency.get(&node).into_iter().flatten() {
-            let Some(degree) = indegree.get_mut(consumer) else {
+        for &consumer_idx in &adjacency[node_idx] {
+            let Some(reduced_degree) = indegree[consumer_idx].checked_sub(1) else {
                 return true;
             };
-            let Some(reduced_degree) = degree.checked_sub(1) else {
-                return true;
-            };
-            *degree = reduced_degree;
-            if *degree == 0 {
-                ready.insert(consumer.clone());
+            indegree[consumer_idx] = reduced_degree;
+            if reduced_degree == 0 {
+                ready.push(consumer_idx);
             }
         }
     }
-    debug_assert!(processed <= composition.nodes.len());
+    debug_assert!(processed <= node_count);
     debug_assert!(is_count_within_bound(indegree.len(), MAX_COMPOSITION_NODES));
-    processed != composition.nodes.len()
+    processed != node_count
 }
 
 fn normalize(composition: &mut Composition) {

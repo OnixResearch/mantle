@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 
@@ -6,12 +7,6 @@
 //! runtime/store/network conversion while the no-std core crate grows under it.
 
 pub mod fastcdc;
-#[allow(tigerstyle::platform_dependent_cast)] // fixture code: all values are known-bounded fixture constants
-#[allow(tigerstyle::raw_arithmetic_overflow)] // fixture wire-size calculations with known-valid ordering
-#[allow(tigerstyle::no_panic)] // fixture construction panics on programmer error
-#[allow(tigerstyle::no_unwrap)] // fixture construction with hardcoded valid values
-#[allow(tigerstyle::no_recursion)] // fixture tree walks: bounded by fixture tree depth
-#[allow(tigerstyle::ambiguous_params)] // fixture functions: param names are descriptive
 mod fixtures;
 mod manifest;
 mod model;

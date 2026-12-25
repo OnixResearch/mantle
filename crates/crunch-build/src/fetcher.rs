@@ -1268,15 +1268,7 @@ fn extract_tar_entry<R: Read>(
         tar::EntryType::Symlink => {
             create_tar_symlink(entry, &resolved_dest, context.out_path, context.prefix_to_strip, &relative)
         }
-        tar::EntryType::Link => copy_tar_hardlink(
-            entry,
-            &resolved_dest,
-            context.out_path,
-            context.prefix_to_strip,
-            &relative,
-            context.deferred_hardlinks,
-            context.budget,
-        ),
+        tar::EntryType::Link => copy_tar_hardlink(entry, &resolved_dest, &relative, context),
         _ => Ok(()),
     }
 }
@@ -1342,27 +1334,23 @@ fn create_tar_symlink<R: Read>(
     Ok(())
 }
 
-#[allow(tigerstyle::too_many_parameters)] // tar extraction context: entry, destination, and prefix state
 fn copy_tar_hardlink<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     dest: &Path,
-    out_path: &Path,
-    prefix_to_strip: &Option<std::path::PathBuf>,
     relative: &Path,
-    deferred_hardlinks: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
-    budget: &mut ExtractionBudget,
+    context: &mut TarExtractionContext<'_>,
 ) -> Result<(), FetchError> {
     prepare_non_directory_entry_dest(dest)?;
     if let Some(link_target) = entry.link_name().map_err(|e| FetchError::TarError(e.to_string()))? {
-        let stripped_target = match prefix_to_strip {
+        let stripped_target = match context.prefix_to_strip {
             Some(pfx) => link_target.strip_prefix(pfx.as_path()).unwrap_or(link_target.as_ref()).to_path_buf(),
             None => link_target.into_owned(),
         };
-        let target_path = validate_hardlink_target(out_path, &stripped_target, relative)?;
+        let target_path = validate_hardlink_target(context.out_path, &stripped_target, relative)?;
         if target_path.exists() {
-            copy_existing_file_bounded(&target_path, dest, budget, "expanded hardlink")?;
+            copy_existing_file_bounded(&target_path, dest, context.budget, "expanded hardlink")?;
         } else {
-            deferred_hardlinks.push((target_path, dest.to_path_buf()));
+            context.deferred_hardlinks.push((target_path, dest.to_path_buf()));
         }
     }
     Ok(())
@@ -2041,7 +2029,7 @@ fn write_git_symlink(dest: &Path, entry: &mut gix::worktree::stream::Entry<'_>) 
         std::os::windows::fs::symlink_file(&target_path, dest)?;
         return Ok(());
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(any(unix, windows)))]
     Err(FetchError::GitError("git symlink materialization is unsupported on this platform".to_string()))
 }
 
@@ -2274,15 +2262,14 @@ mod tests {
         log_path: &Path,
         stop: &AtomicBool,
     ) -> Result<(), String> {
-        use std::os::fd::FromRawFd;
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::OwnedFd;
 
         const MAX_CHILD_WAIT_ATTEMPTS: u32 = 400;
         const CHILD_WAIT_SLEEP_MS: u64 = 25;
 
         let stdout_stream = stream.try_clone().map_err(|err| format!("failed to clone git socket: {err}"))?;
-        let stdin_file = unsafe { std::fs::File::from_raw_fd(stream.into_raw_fd()) };
-        let stdout_file = unsafe { std::fs::File::from_raw_fd(stdout_stream.into_raw_fd()) };
+        let stdin_file = std::fs::File::from(OwnedFd::from(stream));
+        let stdout_file = std::fs::File::from(OwnedFd::from(stdout_stream));
         let stderr_log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

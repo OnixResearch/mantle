@@ -132,8 +132,9 @@ impl fmt::Display for TreeCopyBlocker {
 /// # Errors
 ///
 /// Returns Mantle-compatible blockers when a retained limit is zero.
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn bounded_tree_limits(limits: TreeCopyLimits) -> Result<TreeCopyLimitValues, Vec<TreeCopyBlocker>> {
+    debug_assert!(FILE_BYTES_COMPATIBILITY_LIMIT > 0);
+    debug_assert!(TOTAL_BYTES_COMPATIBILITY_LIMIT >= FILE_BYTES_COMPATIBILITY_LIMIT);
     let mut blockers = Vec::new();
     if limits.entries_count_max == 0 {
         blockers.push(blocker(TreeCopyBlockerKind::InvalidEntryLimit, None, "tree copy entry limit must be positive"));
@@ -190,7 +191,7 @@ pub fn bounded_tree_plan(plan: &bounded_tree_core::TreePlan) -> Result<TreeCopyP
             fact.symlink_target().map(|target| String::from_utf8(target.to_vec())).transpose().map_err(|_| {
                 vec![path_blocker(
                     TreeCopyBlockerKind::SymlinkTargetInvalidCharacter,
-                    &relative_path,
+                    EntryPath(&relative_path),
                     "tree copy symlink target is not valid UTF-8",
                 )]
             })?;
@@ -230,28 +231,29 @@ pub fn bounded_tree_plan(plan: &bounded_tree_core::TreePlan) -> Result<TreeCopyP
 // r[impl mantle.release_provenance.bundle_tree_copy.plan.invalid]
 // r[impl mantle.release_provenance.bundle_tree_copy.symlink_policy]
 // r[impl mantle.bounded_tree_adoption.release_copy]
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn plan_tree_copy(
     observations: Vec<TreeEntryObservation>,
     limits: TreeCopyLimits,
 ) -> Result<TreeCopyPlan, Vec<TreeCopyBlocker>> {
-    #[allow(tigerstyle::numeric_units)] // name describes a policy set or bound table, not a raw quantity
-    let shared_limits = shared_tree_limits(limits)?;
-    let mut blockers = Vec::with_capacity(observations.len());
-    let mut shared_observations = Vec::with_capacity(observations.len());
+    let tree_bounds = shared_tree_limits(limits)?;
+    let observation_count = observations.len();
+    let mut blockers = Vec::with_capacity(observation_count);
+    let mut shared_observations = Vec::with_capacity(observation_count);
     for observation in observations {
         match to_shared_observation(observation) {
             Ok(observation) => shared_observations.push(observation),
             Err(blocker) => blockers.push(blocker),
         }
     }
+    debug_assert_eq!(shared_observations.len().saturating_add(blockers.len()), observation_count);
     blockers.sort_by(blocker_order);
     if !blockers.is_empty() {
         return Err(blockers);
     }
+    debug_assert_eq!(shared_observations.len(), observation_count);
     let request = bounded_tree_core::TreeRequest {
         observations: shared_observations,
-        limits: shared_limits,
+        limits: tree_bounds,
         symlink_policy: bounded_tree_core::SymlinkPolicy::PreserveInternal,
     };
     let plan = bounded_tree_core::plan_tree(request).map_err(|error| bounded_tree_blockers(&error))?;
@@ -286,29 +288,35 @@ fn to_shared_observation(
     })
 }
 
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 fn path_components(path: &str) -> Result<Vec<Vec<u8>>, TreeCopyBlocker> {
     if path.is_empty() {
-        return Err(path_blocker(TreeCopyBlockerKind::EmptyPath, path, "tree copy path must not be empty"));
+        return Err(path_blocker(TreeCopyBlockerKind::EmptyPath, EntryPath(path), "tree copy path must not be empty"));
     }
     if path.starts_with('/') {
-        return Err(path_blocker(TreeCopyBlockerKind::AbsolutePath, path, "tree copy path must be relative"));
+        return Err(path_blocker(
+            TreeCopyBlockerKind::AbsolutePath,
+            EntryPath(path),
+            "tree copy path must be relative",
+        ));
     }
     if looks_like_windows_prefix(path) {
         return Err(path_blocker(
             TreeCopyBlockerKind::WindowsPrefix,
-            path,
+            EntryPath(path),
             "tree copy path must not use a drive prefix",
         ));
     }
     if path.contains('\\') {
         return Err(path_blocker(
             TreeCopyBlockerKind::BackslashSeparator,
-            path,
+            EntryPath(path),
             "tree copy path must use '/' separators",
         ));
     }
-    Ok(path.split('/').map(|component| component.as_bytes().to_vec()).collect())
+    let components: Vec<Vec<u8>> = path.split('/').map(|component| component.as_bytes().to_vec()).collect();
+    debug_assert!(!components.is_empty());
+    debug_assert!(!path.starts_with('/'));
+    Ok(components)
 }
 
 fn validate_legacy_shape(observation: &TreeEntryObservation) -> Result<(), TreeCopyBlocker> {
@@ -316,24 +324,22 @@ fn validate_legacy_shape(observation: &TreeEntryObservation) -> Result<(), TreeC
         let target = observation.symlink_target.as_deref().ok_or_else(|| {
             path_blocker(
                 TreeCopyBlockerKind::MissingSymlinkTarget,
-                &observation.relative_path,
+                EntryPath(&observation.relative_path),
                 "tree copy symlink must record a target",
             )
         })?;
-        validate_legacy_target(&observation.relative_path, target)?;
+        validate_legacy_target(EntryPath(&observation.relative_path), target)?;
     } else if observation.symlink_target.is_some() {
         return Err(path_blocker(
             TreeCopyBlockerKind::UnexpectedSymlinkTarget,
-            &observation.relative_path,
+            EntryPath(&observation.relative_path),
             "non-symlink tree copy entry must not record a symlink target",
         ));
     }
     Ok(())
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-#[allow(tigerstyle::assertion_density)] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
-fn validate_legacy_target(relative_path: &str, target: &str) -> Result<(), TreeCopyBlocker> {
+fn validate_legacy_target(relative_path: EntryPath<'_>, target: &str) -> Result<(), TreeCopyBlocker> {
     if target.is_empty() || target.starts_with('/') {
         return Err(path_blocker(
             TreeCopyBlockerKind::AbsoluteSymlinkTarget,
@@ -355,6 +361,8 @@ fn validate_legacy_target(relative_path: &str, target: &str) -> Result<(), TreeC
             "tree copy symlink target must use '/' separators",
         ));
     }
+    debug_assert!(!target.is_empty());
+    debug_assert!(!target.starts_with('/'));
     Ok(())
 }
 
@@ -376,7 +384,7 @@ fn from_shared_operation(
             let target = String::from_utf8(target.clone()).map_err(|_| {
                 vec![path_blocker(
                     TreeCopyBlockerKind::SymlinkTargetInvalidCharacter,
-                    &relative_path,
+                    EntryPath(&relative_path),
                     "tree copy symlink target is not valid UTF-8",
                 )]
             })?;
@@ -511,9 +519,11 @@ fn blocker(kind: TreeCopyBlockerKind, relative_path: Option<String>, message: &s
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-fn path_blocker(kind: TreeCopyBlockerKind, path: &str, message: &str) -> TreeCopyBlocker {
-    blocker(kind, Some(path.to_string()), message)
+#[derive(Clone, Copy)]
+struct EntryPath<'a>(&'a str);
+
+fn path_blocker(kind: TreeCopyBlockerKind, path: EntryPath<'_>, message: &str) -> TreeCopyBlocker {
+    blocker(kind, Some(path.0.to_string()), message)
 }
 
 fn blocker_order(left: &TreeCopyBlocker, right: &TreeCopyBlocker) -> core::cmp::Ordering {

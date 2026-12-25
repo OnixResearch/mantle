@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Exact Zephyr firmware decisions. This crate grants no execution or store authority.
 extern crate alloc;

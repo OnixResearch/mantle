@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![no_std]
 //! Offline, bounded Llama/SentencePiece safetensors → GGUF v3/F32 → Q8_0.
 extern crate alloc;
