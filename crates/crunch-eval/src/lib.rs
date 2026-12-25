@@ -38,6 +38,7 @@ mod backend;
 pub(crate) mod cranelift_proto;
 pub mod eval_cache;
 pub mod hermetic_closure;
+pub mod hot_daemon;
 pub mod session;
 pub mod stdlib;
 pub mod watch_imports;
