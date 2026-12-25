@@ -6,26 +6,32 @@
 //! entry without ever mutating the source store entry in place:
 //!
 //! 1. Stages into a private temporary directory under `<dest-store>/.tmp-relocate-...`
-//!    (automatically rolled back on any failure, even after read-only chmod).
-//! 2. Deterministically copies the source tree into staging, retargeting symlinks pointing to
+//!    (automatically rolled back on any failure without ever touching source permissions).
+//! 2. Deterministically walks the source tree in a single pass, retargeting symlinks pointing to
 //!    `/nix/store/<x>` -> `<dest-store>/<x>`, preserving safe relative symlinks, and failing closed
 //!    on any `..` escape outside the entry root.
-//! 3. Runs pure-Rust prefix ELF64 relocation via [`crate::elf_relocate`] on every ELF64 binary,
-//!    verifying zero `/nix/store/` references remain in `PT_INTERP`, `DT_RUNPATH`, `DT_RPATH`, or
-//!    `DT_NEEDED`.
-//! 4. Rewrites `/nix/store/` -> `<dest-store>/` ONLY in `#!` UTF-8 text scripts (zero NUL bytes)
-//!    and `lib/systemd/**/*.{service,socket,timer,target,path}` UTF-8 unit files, never touching or
-//!    corrupting binary files.
-//! 5. Computes the deterministic 32-char nixbase32 fixed-output NAR store path via
+//! 3. Inspects each regular file BEFORE materializing:
+//!    - ELF64 binaries needing prefix relocation via [`crate::elf_relocate::relocate_elf64_bytes`]
+//!      or scheduled for `--stamp-hw-kind` provenance stamping are staged into freshly allocated
+//!      inodes (never hardlinked!), verifying zero `/nix/store/` references remain in `PT_INTERP`,
+//!      `DT_RUNPATH`, `DT_RPATH`, or `DT_NEEDED`.
+//!    - `#!` UTF-8 text scripts (zero NUL bytes) and
+//!      `lib/systemd/**/*.{service,socket,timer,target,path}` UTF-8 unit files containing
+//!      `/nix/store/` are staged as freshly rewritten bytes (never hardlinked!).
+//!    - Every untouched file (data files, headers, locales, unmodified unstamped ELFs, static
+//!      assets) is materialized zero-copy via `FICLONE` reflink -> canonical read-only hardlink
+//!      fallback -> byte copy, never writing or `chmod`ing through a hardlink.
+//! 4. Computes the deterministic 32-char nixbase32 fixed-output NAR store path via
 //!    [`crunch_nar::observe_path`] and [`crunch_store::derive_nix_fixed_nar_store_path`] (or
 //!    preserves the source basename when `--preserve-basename` is requested).
-//! 6. Fails closed if the destination path already exists (strict immutability — never overwrites
+//! 5. Fails closed if the destination path already exists (strict immutability — never overwrites
 //!    an existing store entry in place!).
-//! 7. Optionally stamps every executable ELF64 binary with signed `.note.mantle.provenance` +
+//! 6. Optionally stamps every executable ELF64 binary with signed `.note.mantle.provenance` +
 //!    `MANTLEPROV01` EOF trailer via [`crate::elf_provenance::stamp_elf_provenance`] bound to the
 //!    final destination store path.
-//! 8. Enforces read-only permissions (`0555` for directories/executables, `0444` for non-executable
-//!    files) bottom-up and atomically publishes via Linux `renameat2(RENAME_NOREPLACE)`.
+//! 7. Enforces read-only permissions (`0555` for directories/executables, `0444` for non-executable
+//!    files) bottom-up (skipping already-canonical hardlinked files) and atomically publishes via
+//!    Linux `renameat2(RENAME_NOREPLACE)`.
 
 #![forbid(unsafe_code)]
 
@@ -57,11 +63,12 @@ use crate::elf_provenance::parse_elf64_arch;
 use crate::elf_provenance::stamp_elf_provenance;
 use crate::elf_provenance::verify_elf_provenance;
 use crate::elf_relocate::RelocateMode;
-use crate::elf_relocate::relocate_elf64_file;
-use crate::elf_relocate::relocate_store_entry_dir;
+use crate::elf_relocate::relocate_elf64_bytes;
 use crate::elf_relocate::verify_relocatable_elf64;
 use crate::elf_relocate::verify_relocatable_elf64_file;
 use crate::errors::RunError;
+use crate::linux_rename::CowCloneOutcome;
+use crate::linux_rename::clone_file_cow;
 use crate::linux_rename::rename_path_no_replace;
 
 /// Canonical JSON receipt schema for `mantle store relocate --json`.
@@ -137,6 +144,10 @@ pub struct RelocateStoreEntryReceipt {
     pub symlinks_retargeted: usize,
     pub symlinks_preserved: usize,
     pub non_elf_files_copied: usize,
+    pub reflinked_files: u64,
+    pub hardlinked_files: u64,
+    pub copied_files: u64,
+    pub cow_bytes_saved: u64,
     pub read_only_enforced: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adopted: Option<crunch_store::AdoptPathEntry>,
@@ -315,27 +326,18 @@ fn relocate_directory_entry(
     stage: &mut StageDirGuard,
     request: &RelocateStoreEntryRequest<'_>,
 ) -> Result<RelocateStoreEntryReceipt, StoreRelocateError> {
-    let mut copy_stats = CopyStats::default();
-    copy_dir_tree_and_retarget_symlinks(
-        cleaned_source,
-        stage.path(),
-        Path::new(""),
-        0,
-        normalized_dest,
-        &mut copy_stats,
-    )?;
-
     let prefix_mode = RelocateMode::Prefix {
         dest_store: normalized_dest.to_string(),
     };
-    let elf_receipt = relocate_store_entry_dir(stage.path(), &prefix_mode).map_err(|err| {
-        StoreRelocateError::ElfRelocationFailed {
-            path: stage.path().display().to_string(),
-            detail: err.to_string(),
-        }
-    })?;
-
-    let text_stats = rewrite_selective_text_files_in_dir(stage.path(), normalized_dest)?;
+    let replacement_prefix = format!("{normalized_dest}/");
+    let stage_ctx = StageFileContext {
+        normalized_dest,
+        prefix_mode: &prefix_mode,
+        replacement_prefix: &replacement_prefix,
+        stamping_enabled: request.provenance.is_some(),
+    };
+    let mut stats = StageStats::default();
+    stage_dir_tree_with_cow(cleaned_source, stage.path(), Path::new(""), 0, &stage_ctx, &mut stats)?;
 
     let initial_nar = observe_nar_sha256_and_blake3(stage.path())?;
     let final_entry_name = resolve_final_entry_name(
@@ -350,7 +352,7 @@ fn relocate_directory_entry(
 
     let final_entry_prefix = format!("{normalized_dest}/{final_entry_name}");
     let elf_executables_stamped = if let Some(prov) = request.provenance.as_ref() {
-        stamp_staged_directory_executables(stage.path(), &final_entry_prefix, prov)?
+        stamp_pending_staged_executables(&stats.pending_stamp_targets, &final_entry_prefix, prov)?
     } else {
         0
     };
@@ -377,14 +379,18 @@ fn relocate_directory_entry(
         nar_size: final_nar.nar_size,
         nar_sha256: NixHash::Sha256(final_nar.sha256).to_sri_string(),
         nar_blake3: HEXLOWER.encode(&final_nar.blake3),
-        elf_files_processed: elf_receipt.processed_files,
-        elf_files_relocated: elf_receipt.relocated_files,
+        elf_files_processed: stats.elf_files_processed,
+        elf_files_relocated: stats.elf_files_relocated,
         elf_executables_stamped,
-        scripts_rewritten: text_stats.scripts_rewritten,
-        systemd_units_rewritten: text_stats.systemd_units_rewritten,
-        symlinks_retargeted: copy_stats.symlinks_retargeted,
-        symlinks_preserved: copy_stats.symlinks_preserved,
-        non_elf_files_copied: elf_receipt.skipped_non_elf,
+        scripts_rewritten: stats.scripts_rewritten,
+        systemd_units_rewritten: stats.systemd_units_rewritten,
+        symlinks_retargeted: stats.symlinks_retargeted,
+        symlinks_preserved: stats.symlinks_preserved,
+        non_elf_files_copied: stats.non_elf_files_copied,
+        reflinked_files: stats.reflinked_files,
+        hardlinked_files: stats.hardlinked_files,
+        copied_files: stats.copied_files,
+        cow_bytes_saved: stats.cow_bytes_saved,
         read_only_enforced: true,
         adopted: None,
     })
@@ -400,32 +406,23 @@ fn relocate_single_file_entry(
     request: &RelocateStoreEntryRequest<'_>,
 ) -> Result<RelocateStoreEntryReceipt, StoreRelocateError> {
     let staged_file = stage.path().join("entry");
-    let is_exec = copy_regular_file_writable(cleaned_source, &staged_file)?;
-
-    let mut elf_files_processed = 0usize;
-    let mut elf_files_relocated = 0usize;
-    let mut scripts_rewritten = 0usize;
-    let mut non_elf_files_copied = 0usize;
-
-    if has_elf_magic(&staged_file)? {
-        elf_files_processed = 1;
-        let mode = RelocateMode::Prefix {
-            dest_store: normalized_dest.to_string(),
-        };
-        let (report, _witness) =
-            relocate_elf64_file(&staged_file, None, &mode).map_err(|err| StoreRelocateError::ElfRelocationFailed {
-                path: staged_file.display().to_string(),
-                detail: err.to_string(),
-            })?;
-        if report.changed {
-            elf_files_relocated = 1;
-        }
-    } else {
-        non_elf_files_copied = 1;
-        if rewrite_shebang_script_if_applicable(&staged_file, normalized_dest)? {
-            scripts_rewritten = 1;
-        }
-    }
+    let src_meta = fs::symlink_metadata(cleaned_source).map_err(|err| StoreRelocateError::Io {
+        path: cleaned_source.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let is_exec = is_metadata_executable(&src_meta);
+    let prefix_mode = RelocateMode::Prefix {
+        dest_store: normalized_dest.to_string(),
+    };
+    let replacement_prefix = format!("{normalized_dest}/");
+    let stage_ctx = StageFileContext {
+        normalized_dest,
+        prefix_mode: &prefix_mode,
+        replacement_prefix: &replacement_prefix,
+        stamping_enabled: request.provenance.is_some(),
+    };
+    let mut stats = StageStats::default();
+    stage_regular_file_with_cow(cleaned_source, &staged_file, None, &src_meta, &stage_ctx, &mut stats)?;
 
     let initial_nar = observe_nar_sha256_and_blake3(&staged_file)?;
     let final_entry_name = resolve_final_entry_name(
@@ -439,7 +436,7 @@ fn relocate_single_file_entry(
     ensure_destination_absent(&final_dest_path)?;
 
     let elf_executables_stamped = if let Some(prov) = request.provenance.as_ref()
-        && elf_files_processed == 1
+        && !stats.pending_stamp_targets.is_empty()
     {
         let final_abs = format!("{normalized_dest}/{final_entry_name}");
         stamp_single_elf_in_place(&staged_file, &final_abs, prov)?;
@@ -459,7 +456,8 @@ fn relocate_single_file_entry(
     } else {
         MODE_FINAL_PLAIN_FILE
     };
-    set_path_mode(&staged_file, final_mode)?;
+    // Only chmod when mode differs (never chmod a hardlinked canonical read-only file).
+    ensure_file_mode_if_different(&staged_file, final_mode)?;
     publish_no_replace(&staged_file, &final_dest_path)?;
     // Leave StageDirGuard uncommitted so Drop removes the now-empty `.tmp-relocate-*` wrapper dir.
     fsync_directory(dest_store_path)?;
@@ -475,14 +473,18 @@ fn relocate_single_file_entry(
         nar_size: final_nar.nar_size,
         nar_sha256: NixHash::Sha256(final_nar.sha256).to_sri_string(),
         nar_blake3: HEXLOWER.encode(&final_nar.blake3),
-        elf_files_processed,
-        elf_files_relocated,
+        elf_files_processed: stats.elf_files_processed,
+        elf_files_relocated: stats.elf_files_relocated,
         elf_executables_stamped,
-        scripts_rewritten,
+        scripts_rewritten: stats.scripts_rewritten,
         systemd_units_rewritten: 0,
         symlinks_retargeted: 0,
         symlinks_preserved: 0,
-        non_elf_files_copied,
+        non_elf_files_copied: stats.non_elf_files_copied,
+        reflinked_files: stats.reflinked_files,
+        hardlinked_files: stats.hardlinked_files,
+        copied_files: stats.copied_files,
+        cow_bytes_saved: stats.cow_bytes_saved,
         read_only_enforced: true,
         adopted: None,
     })
@@ -527,17 +529,35 @@ impl Drop for StageDirGuard {
     }
 }
 
-#[derive(Default)]
-struct CopyStats {
-    node_count: usize,
-    symlinks_retargeted: usize,
-    symlinks_preserved: usize,
+struct StageFileContext<'a> {
+    normalized_dest: &'a str,
+    prefix_mode: &'a RelocateMode,
+    replacement_prefix: &'a str,
+    stamping_enabled: bool,
 }
 
 #[derive(Default)]
-struct TextRewriteStats {
+struct StageStats {
+    node_count: usize,
+    elf_files_processed: usize,
+    elf_files_relocated: usize,
     scripts_rewritten: usize,
     systemd_units_rewritten: usize,
+    symlinks_retargeted: usize,
+    symlinks_preserved: usize,
+    non_elf_files_copied: usize,
+    reflinked_files: u64,
+    hardlinked_files: u64,
+    copied_files: u64,
+    cow_bytes_saved: u64,
+    pending_stamp_targets: Vec<(String, PathBuf)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileHeaderKind {
+    Elf,
+    Shebang,
+    Other,
 }
 
 struct ObservedNarDigests {
@@ -699,13 +719,13 @@ fn resolve_final_entry_name(
     Ok(entry_name)
 }
 
-fn copy_dir_tree_and_retarget_symlinks(
+fn stage_dir_tree_with_cow(
     src_dir: &Path,
     dst_dir: &Path,
     rel_dir: &Path,
     depth: usize,
-    normalized_dest: &str,
-    stats: &mut CopyStats,
+    ctx: &StageFileContext<'_>,
+    stats: &mut StageStats,
 ) -> Result<(), StoreRelocateError> {
     if depth > MAX_WALK_DEPTH {
         return Err(StoreRelocateError::InvalidTreeStructure(format!(
@@ -748,7 +768,7 @@ fn copy_dir_tree_and_retarget_symlinks(
                 detail: err.to_string(),
             })?;
             let (final_target, was_retargeted) =
-                retarget_or_validate_symlink(&rel_child, &raw_target, normalized_dest)?;
+                retarget_or_validate_symlink(&rel_child, &raw_target, ctx.normalized_dest)?;
             create_symlink(&final_target, &dst_child)?;
             if was_retargeted {
                 stats.symlinks_retargeted = stats.symlinks_retargeted.saturating_add(1);
@@ -761,21 +781,147 @@ fn copy_dir_tree_and_retarget_symlinks(
                 detail: err.to_string(),
             })?;
             set_path_mode(&dst_child, MODE_STAGING_EXEC_FILE)?;
-            copy_dir_tree_and_retarget_symlinks(
-                &src_child,
-                &dst_child,
-                &rel_child,
-                depth.saturating_add(1),
-                normalized_dest,
-                stats,
-            )?;
+            stage_dir_tree_with_cow(&src_child, &dst_child, &rel_child, depth.saturating_add(1), ctx, stats)?;
         } else if file_type.is_file() {
-            let _is_exec = copy_regular_file_writable(&src_child, &dst_child)?;
+            let rel_posix = path_to_posix_string(&rel_child)?;
+            stage_regular_file_with_cow(&src_child, &dst_child, Some(&rel_posix), &meta, ctx, stats)?;
         } else {
             return Err(StoreRelocateError::InvalidTreeStructure(format!(
                 "unsupported special file at '{}'",
                 src_child.display()
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Inspects a regular source file BEFORE materialization:
+/// - Files needing ELF64 prefix relocation, provenance stamping, or `#!` / systemd unit rewriting
+///   are staged into freshly allocated inodes (never hardlinked!).
+/// - Every untouched file (including unmodified unstamped ELFs, headers, locales, data blobs,
+///   static assets) is zero-copy cloned via [`clone_file_cow`] (`Reflinked` -> `Hardlinked` ->
+///   `Copied`), never mutating or `chmod`ing through a hardlink to source.
+fn stage_regular_file_with_cow(
+    src: &Path,
+    dst: &Path,
+    rel_posix: Option<&str>,
+    src_meta: &fs::Metadata,
+    ctx: &StageFileContext<'_>,
+    stats: &mut StageStats,
+) -> Result<(), StoreRelocateError> {
+    let file_size = src_meta.len();
+    let is_exec = is_metadata_executable(src_meta);
+    let final_mode = if is_exec {
+        MODE_FINAL_EXEC_FILE
+    } else {
+        MODE_FINAL_PLAIN_FILE
+    };
+    let writable_mode = if is_exec {
+        MODE_STAGING_EXEC_FILE
+    } else {
+        MODE_STAGING_PLAIN_FILE
+    };
+
+    match sniff_file_header(src)? {
+        FileHeaderKind::Elf => {
+            stats.elf_files_processed = stats.elf_files_processed.saturating_add(1);
+            let src_bytes = fs::read(src).map_err(|err| StoreRelocateError::Io {
+                path: src.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            let (relocated_bytes, report, _witness) =
+                relocate_elf64_bytes(&src_bytes, src, ctx.prefix_mode).map_err(|err| {
+                    StoreRelocateError::ElfRelocationFailed {
+                        path: src.display().to_string(),
+                        detail: err.to_string(),
+                    }
+                })?;
+
+            let will_be_stamped = if !ctx.stamping_enabled {
+                false
+            } else if let Some(rel) = rel_posix {
+                is_executable_elf64(&relocated_bytes, rel)?
+            } else {
+                true
+            };
+
+            if report.changed {
+                stats.elf_files_relocated = stats.elf_files_relocated.saturating_add(1);
+                let stage_mode = if will_be_stamped { writable_mode } else { final_mode };
+                write_new_file_with_mode(dst, &relocated_bytes, stage_mode)?;
+                let _disk_witness =
+                    verify_relocatable_elf64_file(dst).map_err(|err| StoreRelocateError::ElfRelocationFailed {
+                        path: dst.display().to_string(),
+                        detail: err.to_string(),
+                    })?;
+                stats.copied_files = stats.copied_files.saturating_add(1);
+                if will_be_stamped {
+                    stats.pending_stamp_targets.push((rel_posix.unwrap_or_default().to_string(), dst.to_path_buf()));
+                }
+            } else if will_be_stamped {
+                // Unmodified ELF that WILL be provenance-stamped: NEVER hardlink to source!
+                write_new_file_with_mode(dst, &src_bytes, writable_mode)?;
+                stats.copied_files = stats.copied_files.saturating_add(1);
+                stats.pending_stamp_targets.push((rel_posix.unwrap_or_default().to_string(), dst.to_path_buf()));
+            } else {
+                stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
+            }
+        }
+        header_kind => {
+            stats.non_elf_files_copied = stats.non_elf_files_copied.saturating_add(1);
+            let is_systemd = rel_posix.is_some_and(is_systemd_unit_rel_path);
+            if is_systemd {
+                if let Some(rewritten) = prepare_utf8_text_rewrite(src, file_size, ctx.replacement_prefix, false)? {
+                    write_new_file_with_mode(dst, rewritten.as_bytes(), final_mode)?;
+                    stats.systemd_units_rewritten = stats.systemd_units_rewritten.saturating_add(1);
+                    stats.copied_files = stats.copied_files.saturating_add(1);
+                } else {
+                    stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
+                }
+            } else if header_kind == FileHeaderKind::Shebang {
+                if let Some(rewritten) = prepare_utf8_text_rewrite(src, file_size, ctx.replacement_prefix, true)? {
+                    write_new_file_with_mode(dst, rewritten.as_bytes(), final_mode)?;
+                    stats.scripts_rewritten = stats.scripts_rewritten.saturating_add(1);
+                    stats.copied_files = stats.copied_files.saturating_add(1);
+                } else {
+                    stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
+                }
+            } else {
+                stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn stage_untouched_file_cow(
+    src: &Path,
+    dst: &Path,
+    file_size: u64,
+    final_mode: u32,
+    stats: &mut StageStats,
+) -> Result<(), StoreRelocateError> {
+    let outcome = clone_file_cow(src, dst).map_err(|err| StoreRelocateError::Io {
+        path: dst.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    match outcome {
+        CowCloneOutcome::Reflinked => {
+            stats.reflinked_files = stats.reflinked_files.saturating_add(1);
+            stats.cow_bytes_saved = stats.cow_bytes_saved.saturating_add(file_size);
+            ensure_file_mode_if_different(dst, final_mode)?;
+        }
+        CowCloneOutcome::Hardlinked => {
+            // SAFETY INVARIANT: `clone_file_cow` only returns `Hardlinked` when `src` already
+            // carries canonical read-only mode (`0444` or `0555`). Never `chmod` or write through
+            // a hardlink to source.
+            stats.hardlinked_files = stats.hardlinked_files.saturating_add(1);
+            stats.cow_bytes_saved = stats.cow_bytes_saved.saturating_add(file_size);
+        }
+        CowCloneOutcome::Copied => {
+            stats.copied_files = stats.copied_files.saturating_add(1);
+            ensure_file_mode_if_different(dst, final_mode)?;
         }
     }
     Ok(())
@@ -849,33 +995,6 @@ fn validate_relative_symlink_no_escape(rel_parent_depth: usize, target: &Path) -
     true
 }
 
-fn rewrite_selective_text_files_in_dir(
-    stage_root: &Path,
-    normalized_dest: &str,
-) -> Result<TextRewriteStats, StoreRelocateError> {
-    let rel_files = collect_sorted_regular_files(stage_root)?;
-    let mut stats = TextRewriteStats::default();
-    let replacement_prefix = format!("{normalized_dest}/");
-
-    for rel_path in rel_files {
-        let abs_path = stage_root.join(&rel_path);
-        let rel_posix = path_to_posix_string(&rel_path)?;
-        let is_systemd_unit = is_systemd_unit_rel_path(&rel_posix);
-
-        if is_systemd_unit {
-            if rewrite_utf8_text_file_if_clean(&abs_path, &replacement_prefix, false)? {
-                stats.systemd_units_rewritten = stats.systemd_units_rewritten.saturating_add(1);
-            }
-        } else if starts_with_shebang(&abs_path)?
-            && rewrite_utf8_text_file_if_clean(&abs_path, &replacement_prefix, true)?
-        {
-            stats.scripts_rewritten = stats.scripts_rewritten.saturating_add(1);
-        }
-    }
-
-    Ok(stats)
-}
-
 fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
     if !rel_posix.starts_with("lib/systemd/") {
         return false;
@@ -886,61 +1005,36 @@ fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
     )
 }
 
-fn starts_with_shebang(path: &Path) -> Result<bool, StoreRelocateError> {
-    let mut file = fs::File::open(path).map_err(|err| StoreRelocateError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    let mut header = [0u8; 2];
-    let n = file.read(&mut header).map_err(|err| StoreRelocateError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    Ok(n == 2 && header == *b"#!")
-}
-
-fn rewrite_shebang_script_if_applicable(path: &Path, normalized_dest: &str) -> Result<bool, StoreRelocateError> {
-    if !starts_with_shebang(path)? {
-        return Ok(false);
-    }
-    let replacement_prefix = format!("{normalized_dest}/");
-    rewrite_utf8_text_file_if_clean(path, &replacement_prefix, true)
-}
-
-/// Rewrites `/nix/store/` -> `replacement_prefix` ONLY if the file is clean UTF-8 text with
-/// zero NUL bytes (never corrupting binary files). When `require_shebang` is true, also
-/// verifies the content starts with `#!`.
-fn rewrite_utf8_text_file_if_clean(
-    path: &Path,
+/// Inspects a source file BEFORE copying and returns rewritten UTF-8 text ONLY if the file is
+/// clean UTF-8 text (zero NUL bytes, `<= MAX_TEXT_REWRITE_BYTES`) containing `/nix/store/`
+/// (and starting with `#!` when `require_shebang` is true). Returns `Ok(None)` when the file
+/// needs zero modification so the caller can zero-copy clone it.
+fn prepare_utf8_text_rewrite(
+    src: &Path,
+    file_size: u64,
     replacement_prefix: &str,
     require_shebang: bool,
-) -> Result<bool, StoreRelocateError> {
-    let meta = fs::metadata(path).map_err(|err| StoreRelocateError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    if meta.len() > MAX_TEXT_REWRITE_BYTES {
-        return Ok(false);
+) -> Result<Option<String>, StoreRelocateError> {
+    if file_size > MAX_TEXT_REWRITE_BYTES {
+        return Ok(None);
     }
-    let bytes = fs::read(path).map_err(|err| StoreRelocateError::Io {
-        path: path.display().to_string(),
+    let bytes = fs::read(src).map_err(|err| StoreRelocateError::Io {
+        path: src.display().to_string(),
         detail: err.to_string(),
     })?;
     if bytes.contains(&0u8) {
-        return Ok(false);
+        return Ok(None);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(false);
+        return Ok(None);
     };
     if require_shebang && !text.starts_with("#!") {
-        return Ok(false);
+        return Ok(None);
     }
     if !text.contains(NIX_STORE_SLASH) {
-        return Ok(false);
+        return Ok(None);
     }
-    let rewritten = text.replace(NIX_STORE_SLASH, replacement_prefix);
-    write_file_preserving_perms(path, rewritten.as_bytes())?;
-    Ok(true)
+    Ok(Some(text.replace(NIX_STORE_SLASH, replacement_prefix)))
 }
 
 fn observe_nar_sha256_and_blake3(path: &Path) -> Result<ObservedNarDigests, StoreRelocateError> {
@@ -964,32 +1058,17 @@ fn observe_nar_sha256_and_blake3(path: &Path) -> Result<ObservedNarDigests, Stor
     })
 }
 
-fn stamp_staged_directory_executables(
-    stage_root: &Path,
+fn stamp_pending_staged_executables(
+    pending_targets: &[(String, PathBuf)],
     final_entry_prefix: &str,
     prov: &RelocateProvenanceOptions<'_>,
 ) -> Result<usize, StoreRelocateError> {
-    let rel_files = collect_sorted_regular_files(stage_root)?;
     let mut stamped_count = 0usize;
-
-    for rel_path in rel_files {
-        let abs_path = stage_root.join(&rel_path);
-        if !has_elf_magic(&abs_path)? {
-            continue;
-        }
-        let rel_posix = path_to_posix_string(&rel_path)?;
-        let bytes = fs::read(&abs_path).map_err(|err| StoreRelocateError::Io {
-            path: abs_path.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        if !is_executable_elf64(&bytes, &rel_posix)? {
-            continue;
-        }
+    for (rel_posix, abs_path) in pending_targets {
         let final_bin_store_path = format!("{final_entry_prefix}/{rel_posix}");
-        stamp_single_elf_in_place(&abs_path, &final_bin_store_path, prov)?;
+        stamp_single_elf_in_place(abs_path, &final_bin_store_path, prov)?;
         stamped_count = stamped_count.saturating_add(1);
     }
-
     Ok(stamped_count)
 }
 
@@ -1101,66 +1180,6 @@ fn elf64_has_pt_interp(elf_bytes: &[u8]) -> Result<bool, StoreRelocateError> {
     Ok(false)
 }
 
-fn collect_sorted_regular_files(root: &Path) -> Result<Vec<PathBuf>, StoreRelocateError> {
-    let mut out = Vec::new();
-    collect_regular_files_inner(root, root, 0, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
-fn collect_regular_files_inner(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), StoreRelocateError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(StoreRelocateError::InvalidTreeStructure(format!(
-            "directory nesting exceeded maximum depth ({MAX_WALK_DEPTH}) at {}",
-            dir.display()
-        )));
-    }
-    let mut names = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|err| StoreRelocateError::Io {
-        path: dir.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    for entry_res in entries {
-        let entry = entry_res.map_err(|err| StoreRelocateError::Io {
-            path: dir.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        names.push(entry.file_name());
-    }
-    names.sort();
-
-    for name in names {
-        let child = dir.join(&name);
-        let meta = fs::symlink_metadata(&child).map_err(|err| StoreRelocateError::Io {
-            path: child.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            collect_regular_files_inner(root, &child, depth.saturating_add(1), out)?;
-        } else if meta.file_type().is_file() {
-            let rel = child
-                .strip_prefix(root)
-                .map_err(|err| StoreRelocateError::InvalidTreeStructure(err.to_string()))?
-                .to_path_buf();
-            out.push(rel);
-            if out.len() > MAX_ENTRY_NODES {
-                return Err(StoreRelocateError::InvalidTreeStructure(format!(
-                    "entry exceeds maximum file count ({MAX_ENTRY_NODES})"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn enforce_read_only_tree_bottom_up(root: &Path) -> Result<(), StoreRelocateError> {
     enforce_read_only_inner(root, 0)
 }
@@ -1203,7 +1222,10 @@ fn enforce_read_only_inner(dir: &Path, depth: usize) -> Result<(), StoreRelocate
             } else {
                 MODE_FINAL_PLAIN_FILE
             };
-            set_path_mode(&child, mode)?;
+            // Never chmod already-canonical read-only files (critical for hardlinked files!).
+            if file_mode_bits(&meta) != mode {
+                set_path_mode(&child, mode)?;
+            }
         }
     }
 
@@ -1221,6 +1243,8 @@ fn make_tree_writable_best_effort(path: &Path, depth: usize) {
     if meta.file_type().is_symlink() {
         return;
     }
+    // Only unlock directories (never regular files!) so rolling back a staging directory
+    // containing hardlinked canonical read-only files never mutates source permissions.
     if meta.file_type().is_dir() {
         let _ = set_path_mode(path, MODE_STAGING_DIR);
         if let Ok(entries) = fs::read_dir(path) {
@@ -1228,8 +1252,6 @@ fn make_tree_writable_best_effort(path: &Path, depth: usize) {
                 make_tree_writable_best_effort(&entry.path(), depth.saturating_add(1));
             }
         }
-    } else if meta.file_type().is_file() {
-        let _ = set_path_mode(path, MODE_STAGING_PLAIN_FILE);
     }
 }
 
@@ -1258,23 +1280,38 @@ fn fsync_directory(dir: &Path) -> Result<(), StoreRelocateError> {
     Ok(())
 }
 
-fn copy_regular_file_writable(src: &Path, dst: &Path) -> Result<bool, StoreRelocateError> {
-    let src_meta = fs::symlink_metadata(src).map_err(|err| StoreRelocateError::Io {
-        path: src.display().to_string(),
+fn write_new_file_with_mode(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreRelocateError> {
+    let mut file =
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|err| StoreRelocateError::Io {
+                path: dst.display().to_string(),
+                detail: err.to_string(),
+            })?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(dst);
+        return Err(StoreRelocateError::Io {
+            path: dst.display().to_string(),
+            detail: err.to_string(),
+        });
+    }
+    drop(file);
+    set_path_mode(dst, mode)?;
+    Ok(())
+}
+
+fn ensure_file_mode_if_different(path: &Path, target_mode: u32) -> Result<(), StoreRelocateError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| StoreRelocateError::Io {
+        path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    let is_exec = is_metadata_executable(&src_meta);
-    fs::copy(src, dst).map_err(|err| StoreRelocateError::Io {
-        path: dst.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    let staging_mode = if is_exec {
-        MODE_STAGING_EXEC_FILE
-    } else {
-        MODE_STAGING_PLAIN_FILE
-    };
-    set_path_mode(dst, staging_mode)?;
-    Ok(is_exec)
+    if file_mode_bits(&meta) != target_mode {
+        set_path_mode(path, target_mode)?;
+    }
+    Ok(())
 }
 
 fn write_file_preserving_perms(path: &Path, bytes: &[u8]) -> Result<(), StoreRelocateError> {
@@ -1308,17 +1345,23 @@ fn write_file_preserving_perms(path: &Path, bytes: &[u8]) -> Result<(), StoreRel
     Ok(())
 }
 
-fn has_elf_magic(path: &Path) -> Result<bool, StoreRelocateError> {
+fn sniff_file_header(path: &Path) -> Result<FileHeaderKind, StoreRelocateError> {
     let mut file = fs::File::open(path).map_err(|err| StoreRelocateError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    let mut magic = [0u8; 4];
-    let n = file.read(&mut magic).map_err(|err| StoreRelocateError::Io {
+    let mut header = [0u8; 4];
+    let n = file.read(&mut header).map_err(|err| StoreRelocateError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    Ok(n == 4 && magic == ELF_MAGIC)
+    if n == 4 && header == ELF_MAGIC {
+        Ok(FileHeaderKind::Elf)
+    } else if n >= 2 && header[0] == b'#' && header[1] == b'!' {
+        Ok(FileHeaderKind::Shebang)
+    } else {
+        Ok(FileHeaderKind::Other)
+    }
 }
 
 fn path_to_posix_string(rel_path: &Path) -> Result<String, StoreRelocateError> {
@@ -1435,6 +1478,17 @@ fn is_metadata_executable(meta: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_metadata_executable(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(unix)]
+fn file_mode_bits(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn file_mode_bits(_meta: &fs::Metadata) -> u32 {
+    0
 }
 
 #[cfg(unix)]
@@ -1620,9 +1674,20 @@ mod tests {
 
     #[derive(Debug, Eq, PartialEq)]
     enum SnapshotNode {
-        Dir { mode: u32 },
-        File { mode: u32, bytes: Vec<u8> },
+        Dir { mode: u32, ino: u64 },
+        File { mode: u32, ino: u64, bytes: Vec<u8> },
         Symlink { target: PathBuf },
+    }
+
+    #[cfg(unix)]
+    fn file_ino(meta: &fs::Metadata) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    }
+
+    #[cfg(not(unix))]
+    fn file_ino(_meta: &fs::Metadata) -> u64 {
+        0
     }
 
     fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, SnapshotNode> {
@@ -1641,12 +1706,13 @@ mod tests {
         };
         #[cfg(not(unix))]
         let mode = 0;
+        let ino = file_ino(&meta);
 
         if meta.file_type().is_symlink() {
             let target = fs::read_link(current).expect("read_link");
             out.insert(rel, SnapshotNode::Symlink { target });
         } else if meta.file_type().is_dir() {
-            out.insert(rel, SnapshotNode::Dir { mode });
+            out.insert(rel, SnapshotNode::Dir { mode, ino });
             let mut entries: Vec<_> =
                 fs::read_dir(current).expect("read_dir").map(|e| e.expect("dir entry").path()).collect();
             entries.sort();
@@ -1655,7 +1721,7 @@ mod tests {
             }
         } else {
             let bytes = fs::read(current).expect("read file");
-            out.insert(rel, SnapshotNode::File { mode, bytes });
+            out.insert(rel, SnapshotNode::File { mode, ino, bytes });
         }
     }
 
@@ -2056,5 +2122,159 @@ mod tests {
         })
         .expect_err("/nix/store dest must be rejected");
         assert!(matches!(err, StoreRelocateError::InvalidDestStore(_)));
+    }
+
+    #[test]
+    fn cow_relocate_zero_copies_large_untouched_files_and_freshly_allocates_mutated_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let src_entry = fake_nix.join("00000000000000000000000000000011-cow-demo-1.0");
+        fs::create_dir_all(src_entry.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(src_entry.join("lib/systemd/system")).expect("mkdir systemd");
+        fs::create_dir_all(src_entry.join("share")).expect("mkdir share");
+
+        // 1. Untouched 2 MiB binary asset -> zero-copy (Reflinked or Hardlinked).
+        let large_blob = vec![0x5Au8; 2 * 1024 * 1024];
+        fs::write(src_entry.join("share/large-asset.bin"), &large_blob).expect("write 2mb blob");
+
+        // 2. Unmodified unstamped ELF64 shared library (zero /nix/store/ refs) -> zero-copy.
+        let clean_elf = build_synthetic_elf64(EM_X86_64, None, None, &["libc.so.6"]);
+        fs::write(src_entry.join("lib/libclean.so"), &clean_elf).expect("write clean elf");
+
+        // 3. Untouched #! script without /nix/store/ -> zero-copy.
+        fs::write(src_entry.join("bin/clean-script.sh"), "#!/bin/sh\necho untouched\n").expect("write clean script");
+        set_path_mode(&src_entry.join("bin/clean-script.sh"), 0o755).expect("chmod clean script");
+
+        // 4. Modified ELF64 binary with /nix/store/ PT_INTERP & DT_RUNPATH -> freshly allocated.
+        let dirty_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2"),
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"),
+            &["libc.so.6"],
+        );
+        fs::write(src_entry.join("bin/app"), &dirty_elf).expect("write dirty elf");
+        set_path_mode(&src_entry.join("bin/app"), 0o755).expect("chmod dirty elf");
+
+        // 5. Modified #! script referencing /nix/store/ -> freshly allocated.
+        fs::write(
+            src_entry.join("bin/wrapper.sh"),
+            "#!/nix/store/cccc3333cccc3333cccc3333cccc3333-bash-5.2/bin/bash\nexec /nix/store/00000000000000000000000000000011-cow-demo-1.0/bin/app\n",
+        )
+        .expect("write wrapper");
+        set_path_mode(&src_entry.join("bin/wrapper.sh"), 0o755).expect("chmod wrapper");
+
+        // 6. Modified systemd unit referencing /nix/store/ -> freshly allocated.
+        fs::write(
+            src_entry.join("lib/systemd/system/app.service"),
+            "[Service]\nExecStart=/nix/store/00000000000000000000000000000011-cow-demo-1.0/bin/app\n",
+        )
+        .expect("write service");
+
+        // Lock source entry to authentic canonical read-only store modes (0555/0444).
+        enforce_read_only_tree_bottom_up(&src_entry).expect("lock source read-only");
+        let source_before = snapshot_tree(&src_entry);
+
+        let receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &src_entry,
+            dest_store: &dest_store,
+            preserve_basename: false,
+            provenance: None,
+        })
+        .expect("cow relocate must succeed");
+
+        // Source store entry (every file's bytes, permissions, AND inode) is 100% untouched!
+        assert_eq!(source_before, snapshot_tree(&src_entry));
+
+        assert_eq!(receipt.elf_files_processed, 2);
+        assert_eq!(receipt.elf_files_relocated, 1);
+        assert_eq!(receipt.scripts_rewritten, 1);
+        assert_eq!(receipt.systemd_units_rewritten, 1);
+        assert_eq!(
+            receipt.reflinked_files + receipt.hardlinked_files,
+            3,
+            "large blob + clean ELF + clean script must be zero-copy CoW cloned"
+        );
+        assert_eq!(
+            receipt.copied_files, 3,
+            "only mutated ELF + wrapper script + systemd unit should be freshly allocated"
+        );
+        assert!(
+            receipt.cow_bytes_saved >= 2 * 1024 * 1024,
+            "expected >= 2 MiB saved via CoW, got {}",
+            receipt.cow_bytes_saved
+        );
+
+        // Mutated files MUST have strictly different inodes from source!
+        #[cfg(unix)]
+        for rel in ["bin/app", "bin/wrapper.sh", "lib/systemd/system/app.service"] {
+            let src_ino = file_ino(&fs::symlink_metadata(src_entry.join(rel)).expect("lstat src"));
+            let dst_ino = file_ino(&fs::symlink_metadata(receipt.dest_path.join(rel)).expect("lstat dst"));
+            assert_ne!(src_ino, dst_ino, "mutated file {rel} must be freshly allocated (distinct inode)");
+        }
+
+        // Verify untouched 2 MiB asset matches byte-for-byte.
+        assert_eq!(fs::read(receipt.dest_path.join("share/large-asset.bin")).expect("read dst blob"), large_blob);
+
+        cleanup_readonly_dir(&src_entry);
+        cleanup_readonly_dir(&receipt.dest_path);
+    }
+
+    #[test]
+    fn cow_relocate_with_provenance_stamping_never_hardlinks_stamped_unmodified_elf() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let src_entry = fake_nix.join("00000000000000000000000000000012-cow-stamp-1.0");
+        fs::create_dir_all(src_entry.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(src_entry.join("share")).expect("mkdir share");
+
+        // Executable ELF already free of /nix/store/ refs (prefix relocate does NOT modify it,
+        // but --stamp-hw-kind WILL stamp it -> MUST NOT be hardlinked!).
+        let clean_exec_elf = build_synthetic_elf64(EM_X86_64, None, None, &["libc.so.6"]);
+        fs::write(src_entry.join("bin/already-clean"), &clean_exec_elf).expect("write exec elf");
+        set_path_mode(&src_entry.join("bin/already-clean"), 0o755).expect("chmod exec elf");
+
+        // 2 MiB untouched data blob -> zero-copy CoW cloned.
+        let large_blob = vec![0x3Cu8; 2 * 1024 * 1024];
+        fs::write(src_entry.join("share/blob.bin"), &large_blob).expect("write 2mb blob");
+
+        enforce_read_only_tree_bottom_up(&src_entry).expect("lock source read-only");
+        let source_before = snapshot_tree(&src_entry);
+
+        let signing_key = SigningKey::from_bytes(&[0x6bu8; 32]);
+        let receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &src_entry,
+            dest_store: &dest_store,
+            preserve_basename: false,
+            provenance: Some(RelocateProvenanceOptions {
+                hw_attestation_kind: HwAttestationKind::Tpm2,
+                hw_attestation_digest: None,
+                signing_key: &signing_key,
+            }),
+        })
+        .expect("cow relocate with stamping must succeed");
+
+        assert_eq!(source_before, snapshot_tree(&src_entry), "source must stay 100% untouched and unstamped");
+        assert_eq!(receipt.elf_files_processed, 1);
+        assert_eq!(receipt.elf_files_relocated, 0);
+        assert_eq!(receipt.elf_executables_stamped, 1);
+        assert_eq!(receipt.copied_files, 1);
+        assert_eq!(receipt.reflinked_files + receipt.hardlinked_files, 1);
+        assert!(receipt.cow_bytes_saved >= 2 * 1024 * 1024);
+
+        #[cfg(unix)]
+        {
+            let src_ino = file_ino(&fs::symlink_metadata(src_entry.join("bin/already-clean")).expect("lstat src"));
+            let dst_ino =
+                file_ino(&fs::symlink_metadata(receipt.dest_path.join("bin/already-clean")).expect("lstat dst"));
+            assert_ne!(src_ino, dst_ino, "stamped unmodified ELF must have distinct inode from source");
+        }
+
+        let stamped_bytes = fs::read(receipt.dest_path.join("bin/already-clean")).expect("read stamped");
+        verify_elf_provenance(&stamped_bytes, &[signing_key.verifying_key()]).expect("provenance must verify");
+
+        cleanup_readonly_dir(&src_entry);
+        cleanup_readonly_dir(&receipt.dest_path);
     }
 }

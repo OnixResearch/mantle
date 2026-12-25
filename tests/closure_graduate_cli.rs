@@ -730,3 +730,131 @@ fn cli_graduate_closure_symlink_parent_escape_fails_closed() {
     assert!(!dest_store.join(app).exists(), "escaping entry must not be published");
     assert!(!allowlist_path.exists(), "allowlist must not be written on symlink escape");
 }
+
+#[test]
+fn cli_graduate_closure_cow_telemetry_zero_copies_large_assets_and_preserves_source_inodes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_nix = temp.path().join("nix-store");
+    let dest_store = temp.path().join("mantle-store");
+    let key_path = temp.path().join("signing.key");
+    let signing_key = SigningKey::from_bytes(&[0x6cu8; 32]);
+    fs::write(&key_path, signing_key.to_bytes()).expect("write signing key");
+
+    let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+    let app = "0000000000000000000000000000001a-cow-app-1.0";
+
+    // 1. glibc: unmodified ld-linux + libc + 2 MiB untouched locale-archive -> all zero-copy!
+    let glibc_dir = fake_nix.join(glibc);
+    fs::create_dir_all(glibc_dir.join("lib")).expect("mkdir glibc lib");
+    fs::create_dir_all(glibc_dir.join("share")).expect("mkdir glibc share");
+    fs::write(
+        glibc_dir.join("lib/ld-linux-x86-64.so.2"),
+        build_synthetic_elf64(EM_X86_64, None, None, &[], b"cow-glibc-ld"),
+    )
+    .expect("write ld");
+    set_mode(&glibc_dir.join("lib/ld-linux-x86-64.so.2"), 0o755);
+    fs::write(
+        glibc_dir.join("lib/libc.so.6"),
+        build_synthetic_elf64(EM_X86_64, None, None, &[], b"cow-glibc-libc"),
+    )
+    .expect("write libc");
+    let locale_blob = vec![0x7Eu8; 2 * 1024 * 1024];
+    fs::write(glibc_dir.join("share/locale-archive"), &locale_blob).expect("write locale-archive");
+
+    // 2. app: modified ELF + modified #! script + modified systemd unit (all freshly allocated)
+    //    + 2 MiB untouched data asset (zero-copy!).
+    let app_dir = fake_nix.join(app);
+    fs::create_dir_all(app_dir.join("bin")).expect("mkdir app bin");
+    fs::create_dir_all(app_dir.join("lib/systemd/system")).expect("mkdir app systemd");
+    fs::create_dir_all(app_dir.join("share")).expect("mkdir app share");
+    fs::write(
+        app_dir.join("bin/app"),
+        build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{glibc}/lib")),
+            &["libc.so.6"],
+            b"cow-app-exe",
+        ),
+    )
+    .expect("write app");
+    set_mode(&app_dir.join("bin/app"), 0o755);
+    fs::write(
+        app_dir.join("bin/run"),
+        format!("#!/nix/store/{app}/bin/app\n# wrapper referencing /nix/store/{glibc}/lib\n"),
+    )
+    .expect("write run");
+    set_mode(&app_dir.join("bin/run"), 0o755);
+    fs::write(
+        app_dir.join("lib/systemd/system/app.service"),
+        format!("[Service]\nExecStart=/nix/store/{app}/bin/app\n"),
+    )
+    .expect("write service");
+    let data_blob = vec![0x4Bu8; 2 * 1024 * 1024];
+    fs::write(app_dir.join("share/data.pak"), &data_blob).expect("write data.pak");
+
+    lock_readonly_recursive(&glibc_dir);
+    lock_readonly_recursive(&app_dir);
+    let glibc_before = snapshot_tree(&glibc_dir);
+    let app_before = snapshot_tree(&app_dir);
+
+    let out = mantle_cmd_hermetic_path()
+        .args(["store", "graduate-closure"])
+        .arg(&app_dir)
+        .args(["--dest-store"])
+        .arg(&dest_store)
+        .args(["--stamp-hw-kind", "tpm2"])
+        .args(["--signing-key-file"])
+        .arg(&key_path)
+        .args(["--jobs", "2", "--json"])
+        .output()
+        .expect("run mantle store graduate-closure");
+    assert!(out.status.success(), "graduate-closure failed: stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    // Source store entries (bytes, permissions, AND inodes) are 100% untouched!
+    assert_eq!(glibc_before, snapshot_tree(&glibc_dir));
+    assert_eq!(app_before, snapshot_tree(&app_dir));
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let reflinked = parsed["reflinked_files"].as_u64().expect("reflinked_files");
+    let hardlinked = parsed["hardlinked_files"].as_u64().expect("hardlinked_files");
+    let copied = parsed["copied_files"].as_u64().expect("copied_files");
+    let cow_bytes_saved = parsed["cow_bytes_saved"].as_u64().expect("cow_bytes_saved");
+
+    assert_eq!(
+        reflinked + hardlinked,
+        4,
+        "expected 4 zero-copy files (ld-linux, libc, locale-archive, data.pak), got reflinked={reflinked}, hardlinked={hardlinked}"
+    );
+    assert_eq!(copied, 3, "expected 3 freshly allocated mutated files (app, run, app.service), got {copied}");
+    assert!(
+        cow_bytes_saved >= 4 * 1024 * 1024,
+        "expected >= 4 MiB saved via CoW across closure, got {cow_bytes_saved}"
+    );
+
+    // Top-level totals must equal sum of per-entry receipts.
+    let entries = parsed["graduated_entries"].as_array().expect("graduated_entries");
+    let sum_reflinked: u64 = entries.iter().map(|e| e["receipt"]["reflinked_files"].as_u64().unwrap()).sum();
+    let sum_hardlinked: u64 = entries.iter().map(|e| e["receipt"]["hardlinked_files"].as_u64().unwrap()).sum();
+    let sum_copied: u64 = entries.iter().map(|e| e["receipt"]["copied_files"].as_u64().unwrap()).sum();
+    let sum_saved: u64 = entries.iter().map(|e| e["receipt"]["cow_bytes_saved"].as_u64().unwrap()).sum();
+    assert_eq!(reflinked, sum_reflinked);
+    assert_eq!(hardlinked, sum_hardlinked);
+    assert_eq!(copied, sum_copied);
+    assert_eq!(cow_bytes_saved, sum_saved);
+
+    // Mutated files MUST have strictly distinct inodes from source!
+    #[cfg(unix)]
+    for rel in ["bin/app", "bin/run", "lib/systemd/system/app.service"] {
+        let src_ino = file_ino(&fs::symlink_metadata(app_dir.join(rel)).expect("lstat src"));
+        let dst_ino = file_ino(&fs::symlink_metadata(dest_store.join(app).join(rel)).expect("lstat dst"));
+        assert_ne!(src_ino, dst_ino, "mutated file {rel} must be freshly allocated (distinct inode)");
+    }
+
+    assert_eq!(fs::read(dest_store.join(glibc).join("share/locale-archive")).expect("read locale"), locale_blob);
+    assert_eq!(fs::read(dest_store.join(app).join("share/data.pak")).expect("read data.pak"), data_blob);
+
+    unlock_writable_recursive(&glibc_dir);
+    unlock_writable_recursive(&app_dir);
+    unlock_writable_recursive(&dest_store);
+}

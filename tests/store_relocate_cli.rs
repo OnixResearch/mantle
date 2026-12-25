@@ -186,8 +186,8 @@ fn build_synthetic_elf64(e_machine: u16, interp: Option<&str>, runpath: Option<&
 
 #[derive(Debug, Eq, PartialEq)]
 enum TreeEntrySnapshot {
-    Dir { mode: u32 },
-    File { mode: u32, bytes: Vec<u8> },
+    Dir { mode: u32, ino: u64 },
+    File { mode: u32, ino: u64, bytes: Vec<u8> },
     Symlink { target: PathBuf },
 }
 
@@ -201,12 +201,13 @@ fn snapshot_inner(root: &Path, current: &Path, out: &mut BTreeMap<PathBuf, TreeE
     let meta = fs::symlink_metadata(current).expect("lstat");
     let rel = current.strip_prefix(root).expect("strip_prefix").to_path_buf();
     let mode = file_mode(&meta);
+    let ino = file_ino(&meta);
     if meta.file_type().is_symlink() {
         out.insert(rel, TreeEntrySnapshot::Symlink {
             target: fs::read_link(current).expect("read_link"),
         });
     } else if meta.file_type().is_dir() {
-        out.insert(rel, TreeEntrySnapshot::Dir { mode });
+        out.insert(rel, TreeEntrySnapshot::Dir { mode, ino });
         let mut children: Vec<_> = fs::read_dir(current).expect("read_dir").map(|e| e.expect("entry").path()).collect();
         children.sort();
         for child in children {
@@ -215,6 +216,7 @@ fn snapshot_inner(root: &Path, current: &Path, out: &mut BTreeMap<PathBuf, TreeE
     } else {
         out.insert(rel, TreeEntrySnapshot::File {
             mode,
+            ino,
             bytes: fs::read(current).expect("read"),
         });
     }
@@ -228,6 +230,17 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 
 #[cfg(not(unix))]
 fn file_mode(_meta: &fs::Metadata) -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn file_ino(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_ino(_meta: &fs::Metadata) -> u64 {
     0
 }
 
@@ -563,4 +576,85 @@ fn cli_store_relocate_preserve_basename_and_rejects_symlink_escape() {
     assert!(String::from_utf8_lossy(&bad_out.stderr).contains("unsafe symlink"));
 
     unlock_writable_recursive(&dest_store.join(basename));
+}
+
+#[test]
+fn cli_store_relocate_cow_telemetry_zero_copies_2mb_blob_and_isolates_mutated_inodes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_nix = temp.path().join("nix-store");
+    let dest_store = temp.path().join("mantle-store");
+    let src_entry = fake_nix.join("0000000000000000000000000000000e-cow-cli-1.0");
+    fs::create_dir_all(src_entry.join("bin")).expect("mkdir bin");
+    fs::create_dir_all(src_entry.join("lib/systemd/system")).expect("mkdir systemd");
+    fs::create_dir_all(src_entry.join("share")).expect("mkdir share");
+
+    // 2 MiB untouched data blob -> zero-copy (Reflinked or Hardlinked).
+    let large_blob = vec![0xD2u8; 2 * 1024 * 1024];
+    fs::write(src_entry.join("share/payload.bin"), &large_blob).expect("write 2mb blob");
+
+    // Modified ELF64 binary -> freshly allocated.
+    let elf = build_synthetic_elf64(
+        EM_X86_64,
+        Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2"),
+        Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"),
+        &["libc.so.6"],
+    );
+    fs::write(src_entry.join("bin/tool"), &elf).expect("write elf");
+    set_mode(&src_entry.join("bin/tool"), 0o755);
+
+    // Modified #! script -> freshly allocated.
+    fs::write(
+        src_entry.join("bin/tool.sh"),
+        "#!/nix/store/cccc3333cccc3333cccc3333cccc3333-bash-5.2/bin/bash\nexec /nix/store/0000000000000000000000000000000e-cow-cli-1.0/bin/tool\n",
+    )
+    .expect("write script");
+    set_mode(&src_entry.join("bin/tool.sh"), 0o755);
+
+    // Modified systemd unit -> freshly allocated.
+    fs::write(
+        src_entry.join("lib/systemd/system/tool.service"),
+        "[Service]\nExecStart=/nix/store/0000000000000000000000000000000e-cow-cli-1.0/bin/tool\n",
+    )
+    .expect("write unit");
+
+    lock_readonly_recursive(&src_entry);
+    let src_snapshot_before = snapshot_tree(&src_entry);
+
+    let out = mantle_cmd_hermetic_path()
+        .args(["store", "relocate", "--dest-store"])
+        .arg(&dest_store)
+        .arg("--json")
+        .arg(&src_entry)
+        .output()
+        .expect("run mantle store relocate");
+    assert!(out.status.success(), "relocate failed: stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    // Source store entry (every file's bytes, permissions, AND inode) is 100% untouched.
+    assert_eq!(src_snapshot_before, snapshot_tree(&src_entry));
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let reflinked = parsed["reflinked_files"].as_u64().expect("reflinked_files");
+    let hardlinked = parsed["hardlinked_files"].as_u64().expect("hardlinked_files");
+    let copied = parsed["copied_files"].as_u64().expect("copied_files");
+    let cow_bytes_saved = parsed["cow_bytes_saved"].as_u64().expect("cow_bytes_saved");
+
+    assert!(
+        reflinked + hardlinked >= 1,
+        "expected untouched 2 MiB blob to be reflinked or hardlinked, got reflinked={reflinked}, hardlinked={hardlinked}"
+    );
+    assert!(cow_bytes_saved >= 2_000_000, "expected cow_bytes_saved >= 2_000_000, got {cow_bytes_saved}");
+    assert_eq!(copied, 3, "expected exactly 3 freshly allocated mutated files, got {copied}");
+
+    let dest_path = PathBuf::from(parsed["dest_path"].as_str().expect("dest_path"));
+    assert_eq!(fs::read(dest_path.join("share/payload.bin")).expect("read dst blob"), large_blob);
+
+    #[cfg(unix)]
+    for rel in ["bin/tool", "bin/tool.sh", "lib/systemd/system/tool.service"] {
+        let src_ino = file_ino(&fs::symlink_metadata(src_entry.join(rel)).expect("lstat src"));
+        let dst_ino = file_ino(&fs::symlink_metadata(dest_path.join(rel)).expect("lstat dst"));
+        assert_ne!(src_ino, dst_ino, "mutated file {rel} must have distinct inode from source");
+    }
+
+    unlock_writable_recursive(&src_entry);
+    unlock_writable_recursive(&dest_path);
 }

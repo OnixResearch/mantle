@@ -315,6 +315,10 @@ impl From<ClosureGraduateError> for RunError {
 ///     elf_files_verified: 0,
 ///     runpath_dirs_verified: 0,
 ///     interp_paths_verified: 0,
+///     reflinked_files: 0,
+///     hardlinked_files: 0,
+///     copied_files: 0,
+///     cow_bytes_saved: 0,
 ///     stamped_elf_digests: Vec::new(),
 ///     allowlist_out: None,
 ///     hw_attestation_kind: None,
@@ -358,6 +362,10 @@ pub struct VerifiedClosureGraduation {
     elf_files_verified: usize,
     runpath_dirs_verified: usize,
     interp_paths_verified: usize,
+    reflinked_files: u64,
+    hardlinked_files: u64,
+    copied_files: u64,
+    cow_bytes_saved: u64,
     stamped_elf_digests: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowlist_out: Option<PathBuf>,
@@ -436,6 +444,30 @@ impl VerifiedClosureGraduation {
     /// Count of relocated `PT_INTERP` paths verified present inside `dest_store`.
     pub const fn interp_paths_verified(&self) -> usize {
         self.interp_paths_verified
+    }
+
+    /// Total untouched files materialized via kernel `FICLONE` CoW reflinks across newly graduated
+    /// entries.
+    pub const fn reflinked_files(&self) -> u64 {
+        self.reflinked_files
+    }
+
+    /// Total untouched read-only files materialized via zero-copy hardlinks across newly graduated
+    /// entries.
+    pub const fn hardlinked_files(&self) -> u64 {
+        self.hardlinked_files
+    }
+
+    /// Total files freshly allocated (rewritten ELFs, scripts, systemd units, or byte-copy
+    /// fallbacks) across newly graduated entries.
+    pub const fn copied_files(&self) -> u64 {
+        self.copied_files
+    }
+
+    /// Total bytes of disk writes avoided via CoW reflinks and zero-copy hardlinks across newly
+    /// graduated entries.
+    pub const fn cow_bytes_saved(&self) -> u64 {
+        self.cow_bytes_saved
     }
 
     /// Sorted unique lowercase 64-hex `MANTLEPROV01` code BLAKE3 digests
@@ -653,6 +685,17 @@ pub fn graduate_closure(
     let skipped_existing_count = skipped_existing_entries.len();
     assert_eq!(graduated_count.saturating_add(skipped_existing_count), total_entries);
 
+    let mut reflinked_files: u64 = 0;
+    let mut hardlinked_files: u64 = 0;
+    let mut copied_files: u64 = 0;
+    let mut cow_bytes_saved: u64 = 0;
+    for rec in &graduated_entries {
+        reflinked_files = reflinked_files.saturating_add(rec.receipt.reflinked_files);
+        hardlinked_files = hardlinked_files.saturating_add(rec.receipt.hardlinked_files);
+        copied_files = copied_files.saturating_add(rec.receipt.copied_files);
+        cow_bytes_saved = cow_bytes_saved.saturating_add(rec.receipt.cow_bytes_saved);
+    }
+
     Ok(VerifiedClosureGraduation {
         schema: CLOSURE_GRADUATE_RECEIPT_SCHEMA_V1.to_string(),
         root_paths: normalized_roots,
@@ -667,6 +710,10 @@ pub fn graduate_closure(
         elf_files_verified: verification.elf_files_verified,
         runpath_dirs_verified: verification.runpath_dirs_verified,
         interp_paths_verified: verification.interp_paths_verified,
+        reflinked_files,
+        hardlinked_files,
+        copied_files,
+        cow_bytes_saved,
         stamped_elf_digests,
         allowlist_out: request.allowlist_out.map(Path::to_path_buf),
         hw_attestation_kind: request.provenance.as_ref().map(|p| p.hw_attestation_kind),
