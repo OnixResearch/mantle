@@ -518,7 +518,17 @@ def main [repo_root: string = "."] {
     let m3_files = (
         (glob ($abs_root | path join "crates/crunch-build/src/**/*.rs"))
         | append (glob ($abs_root | path join "crates/crunch-glue/src/**/*.rs"))
-        | append [($abs_root | path join "src/shell_cmd.rs") ($abs_root | path join "src/store_delta_cmd.rs")]
+        | append [
+            ($abs_root | path join "src/shell_cmd.rs")
+            ($abs_root | path join "src/store_delta_cmd.rs")
+            ($abs_root | path join "src/ux_packages.rs")
+            ($abs_root | path join "src/ux_diagnostics.rs")
+            ($abs_root | path join "src/ux_setup_status.rs")
+            ($abs_root | path join "src/store_cmd.rs")
+            ($abs_root | path join "src/user_profile_cmd/admission.rs")
+            ($abs_root | path join "src/source_root_provider.rs")
+            ($abs_root | path join "src/source_toolchain_closure.rs")
+        ]
         | where {|f| not (($f | str ends-with "/tests.rs") or ($f | str contains "/tests/")) }
     )
     mut adhoc_store_hits = []
@@ -533,17 +543,17 @@ def main [repo_root: string = "."] {
     }
     if ($adhoc_store_hits | length) > 0 {
         let joined = ($adhoc_store_hits | str join '; ')
-        error make { msg: $"[tcb-ratchet] FAIL: ad-hoc /nix/store prefix checks in M3 collapsed modules: ($joined)" }
+        error make { msg: $"[tcb-ratchet] FAIL: ad-hoc /nix/store prefix checks in M3/M8 collapsed modules: ($joined)" }
     }
     let m3_count = ($m3_files | length)
     print $"  [PASS] Gate 22: CanonicalStorePrefix waist verified [0 ad-hoc /nix/store checks across ($m3_count) collapsed files]"
 
-    # Gate 23: Wave M4 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
+    # Gate 23: Wave M4+M6B+M7+M8 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 23: Monotonic #[allow(...)] Suppression Ceilings"
-    let max_src_allows = 224
-    let max_crates_allows = 264
-    let max_total_allows = 488
-    let max_crate_level_allows = 49
+    let max_src_allows = 214
+    let max_crates_allows = 96
+    let max_total_allows = 310
+    let max_crate_level_allows = 44
     let src_rs_files = (glob ($repo_root | path join "src/**/*.rs"))
     let crate_rs_files = (glob ($repo_root | path join "crates/*/src/**/*.rs"))
     let src_allows = ($src_rs_files | each {|f| (open --raw $f | lines | where {|l| $l =~ '#!?\[allow\(' } | length) } | math sum)
@@ -564,11 +574,15 @@ def main [repo_root: string = "."] {
     }
     print $"  [PASS] Gate 23: #[allow] ceilings locked [src=($src_allows)/($max_src_allows), crates=($crates_allows)/($max_crates_allows), total=($total_allows)/($max_total_allows), crate_level=($crate_level_allows)/($max_crate_level_allows)]"
 
-    # Gate 24: Wave M5 God-File FCIS Decomposition LOC Ceilings (Zero Headroom)
+    # Gate 24: Wave M5+M6+M8 God-File FCIS Decomposition LOC Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 24: God-File FCIS Decomposition LOC Ceilings"
     let god_file_caps = [
         { path: "src/remote_build.rs", max_loc: 9523 }
+        { path: "src/rust_plan.rs", max_loc: 6654 }
+        { path: "src/cli.rs", max_loc: 6338 }
+        { path: "src/source_bundle.rs", max_loc: 4367 }
         { path: "src/rust_source_provider.rs", max_loc: 3245 }
+        { path: "src/stagex_transition.rs", max_loc: 2243 }
         { path: "src/main.rs", max_loc: 16 }
     ]
     for cap in $god_file_caps {
@@ -578,7 +592,41 @@ def main [repo_root: string = "."] {
             error make { msg: $"[tcb-ratchet] FAIL: ($cap.path) LOC ($loc) exceeds FCIS ceiling ($cap.max_loc)" }
         }
     }
-    print "  [PASS] Gate 24: God-file FCIS LOC ceilings locked (remote_build.rs<=9523, rust_source_provider.rs<=3245, main.rs<=16)"
+    print "  [PASS] Gate 24: God-file FCIS LOC ceilings locked [7 decomposed roots <= exact zero-headroom caps]"
 
-    print "[tcb-ratchet] ALL 24 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 25: Wave M7 Monotonic Crate Unsafe Ceiling & #![forbid(unsafe_code)] Floor
+    print "[tcb-ratchet] Gate 25: Crate Unsafe Ceiling & #![forbid(unsafe_code)] Floor"
+    let min_forbid_roots = 59
+    let max_crate_unsafe = 140
+    let crate_root_files = ((glob ($repo_root | path join "crates/*/src/lib.rs")) | append (glob ($repo_root | path join "crates/*/src/main.rs")))
+    let forbid_roots = ($crate_root_files | where {|f| (open --raw $f | str contains "#![forbid(unsafe_code)]") } | length)
+    let crate_unsafe = ($crate_rs_files | each {|f| (open --raw $f | lines | where {|l| $l =~ '\bunsafe\s' } | length) } | math sum)
+    if $forbid_roots < $min_forbid_roots {
+        error make { msg: $"[tcb-ratchet] FAIL: forbid_unsafe_code crate roots ($forbid_roots) below floor ($min_forbid_roots)" }
+    }
+    if $crate_unsafe > $max_crate_unsafe {
+        error make { msg: $"[tcb-ratchet] FAIL: crates/*/src/ unsafe count ($crate_unsafe) exceeds ceiling ($max_crate_unsafe)" }
+    }
+    print $"  [PASS] Gate 25: forbid_unsafe_code crate roots=($forbid_roots)>=($min_forbid_roots), crates/*/src/ unsafe=($crate_unsafe)<=($max_crate_unsafe)"
+
+    # Gate 26: Wave M9 v4 Live Benchmark Pack Presence & Zero-Nix Schema
+    print "[tcb-ratchet] Gate 26: v4 Live Benchmark Pack & Zero-Nix Report"
+    let v4_script = ($repo_root | path join "benchmarks/run_v4_suite.nu")
+    let v4_report = ($repo_root | path join "benchmarks/results/v4-live-report.json")
+    if not ($v4_script | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required v4 benchmark script: ($v4_script)" }
+    }
+    if not ($v4_report | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required v4 benchmark report: ($v4_report)" }
+    }
+    let v4_json = (open $v4_report)
+    if ($v4_json.schema? | default "") != "mantle.v4-benchmark-report.v1" {
+        error make { msg: "[tcb-ratchet] FAIL: v4-live-report.json schema mismatch" }
+    }
+    if ($v4_json.nix_invocations? | default 1) != 0 {
+        error make { msg: "[tcb-ratchet] FAIL: v4-live-report.json must record nix_invocations == 0" }
+    }
+    print "  [PASS] Gate 26: v4 live benchmark pack verified [schema=mantle.v4-benchmark-report.v1, nix_invocations=0]"
+
+    print "[tcb-ratchet] ALL 26 MONOTONIC TCB RATCHETS PASSED."
 }
