@@ -13,7 +13,6 @@ use alloc::string::String;
 use alloc::string::ToString;
 
 use crate::attempt::MAX_REMOTE_ATTEMPT_EVENTS;
-use crate::attempt::MAX_REMOTE_ATTEMPT_ID_BYTES;
 use crate::attempt::RemoteAttemptAuthorizationFacts;
 use crate::attempt::RemoteAttemptPhase;
 use crate::attempt::RemoteAttemptReport;
@@ -21,6 +20,8 @@ use crate::attempt::RemoteAttemptReportKind;
 use crate::attempt::RemoteAttemptReportPayload;
 use crate::attempt::RemoteAttemptState;
 use crate::attempt::canonical_remote_attempt_payload_digest;
+use crate::attempt::persisted_identity_is_valid as valid_identity;
+use crate::is_canonical_blake3_hex as valid_digest;
 
 /// Maximum distinct values in each identity domain of one bounded trace.
 pub const MAX_TRELLIS_PROJECTION_IDENTITIES: usize = 4_096;
@@ -189,14 +190,6 @@ pub const fn project_kind(kind: RemoteAttemptReportKind) -> u8 {
         RemoteAttemptReportKind::Failure => 5,
         RemoteAttemptReportKind::Completion => 6,
     }
-}
-
-fn valid_identity(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_REMOTE_ATTEMPT_ID_BYTES && !value.chars().any(char::is_control)
-}
-
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn validate_state(state: &RemoteAttemptState) -> Result<(), ProjectionError> {

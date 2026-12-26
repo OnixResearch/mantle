@@ -1713,10 +1713,6 @@ fn elapsed_micros(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-fn is_valid_blake3_hex(hex: &str) -> bool {
-    hex.len() == BLAKE3_HEX_LEN && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn mint_receipt(
     key: EvalGraphKey,
     outcome: CacheOutcome,
@@ -1726,8 +1722,8 @@ fn mint_receipt(
     shell_export: Option<ShellExportPayload>,
     eval_elapsed_us: u64,
 ) -> VerifiedHotEvalReceipt {
-    debug_assert!(is_valid_blake3_hex(&key.input_closure_blake3));
-    debug_assert!(is_valid_blake3_hex(&output_blake3));
+    debug_assert!(crate::parse_blake3_hex(&key.input_closure_blake3).is_ok());
+    debug_assert!(crate::parse_blake3_hex(&output_blake3).is_ok());
     debug_assert!(!tracked_inputs.is_empty());
 
     VerifiedHotEvalReceipt {
@@ -1763,10 +1759,10 @@ fn verify_wire_receipt(
     if wire.schema != HOT_EVAL_SCHEMA_V1 {
         return Err(HotDaemonError::Protocol(format!("unexpected receipt schema '{}'", wire.schema)));
     }
-    if !is_valid_blake3_hex(&wire.key.input_closure_blake3) {
+    if crate::parse_blake3_hex(&wire.key.input_closure_blake3).is_err() {
         return Err(HotDaemonError::Protocol("receipt carries invalid input_closure_blake3".to_string()));
     }
-    if !is_valid_blake3_hex(&wire.output_blake3) {
+    if crate::parse_blake3_hex(&wire.output_blake3).is_err() {
         return Err(HotDaemonError::Protocol("receipt carries invalid output_blake3".to_string()));
     }
     let actual_output_blake3 = blake3::hash(wire.canonical_json.as_bytes()).to_hex();
@@ -1777,7 +1773,7 @@ fn verify_wire_receipt(
         return Err(HotDaemonError::Protocol("receipt must track at least one input file".to_string()));
     }
     for fp in &wire.tracked_inputs {
-        if !is_valid_blake3_hex(&fp.content_blake3) {
+        if crate::parse_blake3_hex(&fp.content_blake3).is_err() {
             return Err(HotDaemonError::Protocol("receipt tracked input carries invalid content_blake3".to_string()));
         }
     }

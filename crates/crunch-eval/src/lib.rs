@@ -48,6 +48,19 @@ pub const EVALUATOR_ID: &str = "nickel-lang";
 /// Cargo-selected Nickel evaluator version.
 pub const EVALUATOR_VERSION: &str = "2.0.0";
 
+/// Canonical length of a lowercase hexadecimal BLAKE3 digest in bytes.
+pub(crate) const BLAKE3_HEX_LEN: usize = 64;
+
+/// Parse a canonical 64-character lowercase hexadecimal BLAKE3 digest via
+/// [`blake3::Hash::from_hex`].
+pub(crate) fn parse_blake3_hex(value: &str) -> Result<blake3::Hash, Error> {
+    if value.len() != BLAKE3_HEX_LEN || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(Error::Boundary(format!("invalid canonical BLAKE3 hex digest: {value}")));
+    }
+    blake3::Hash::from_hex(value.as_bytes())
+        .map_err(|_| Error::Boundary(format!("invalid canonical BLAKE3 hex digest: {value}")))
+}
+
 /// Conservative failure scope visible at the evaluator adapter boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureScopeHint {

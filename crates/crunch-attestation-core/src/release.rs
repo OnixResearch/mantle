@@ -7,7 +7,9 @@ use serde::Serialize;
 
 use crate::AttestationDigest;
 use crate::Error;
+use crate::canonical::NamedField;
 use crate::canonical::to_canonical_bytes;
+use crate::canonical::validate_non_empty;
 
 pub const RELEASE_ATTESTATION_SCHEMA: &str = "mantle-release-attestation-v1";
 pub const WITNESS_ATTESTATION_SCHEMA: &str = "mantle-witness-attestation-v1";
@@ -653,11 +655,6 @@ struct SchemaTag<'a> {
     expected: &'static str,
 }
 
-struct NamedField<'a> {
-    name: &'static str,
-    value: &'a str,
-}
-
 fn validate_schema_tag(tag: SchemaTag<'_>) -> Result<(), Error> {
     if tag.actual == tag.expected {
         return Ok(());
@@ -665,15 +662,6 @@ fn validate_schema_tag(tag: SchemaTag<'_>) -> Result<(), Error> {
     Err(Error::SchemaTagMismatch {
         expected: tag.expected.to_string(),
         actual: tag.actual.to_string(),
-    })
-}
-
-fn validate_non_empty(field: NamedField<'_>) -> Result<(), Error> {
-    if !field.value.is_empty() {
-        return Ok(());
-    }
-    Err(Error::EmptyField {
-        field: field.name.to_string(),
     })
 }
 

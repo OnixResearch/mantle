@@ -50,6 +50,7 @@ pub use crunch_rust_cache_core::early_cutoff::canonicalize_downstream_dependenci
 pub use crunch_rust_cache_core::early_cutoff::compute_abi_cutoff_digest;
 pub use crunch_rust_cache_core::early_cutoff::evaluate_early_cutoff;
 pub use crunch_rust_cache_core::early_cutoff::validate_downstream_dependency;
+use crunch_rust_cache_core::is_valid_lower_hex64 as is_valid_blake3_hex;
 use crunch_rust_cache_core::validate_rust_action;
 pub use crunch_rust_cache_core::wrapper::WrapperAbiCutoffCacheKey;
 pub use crunch_rust_cache_core::wrapper::plan_wrapper_abi_cutoff_cache_key;
@@ -713,10 +714,6 @@ fn bounded_read_iterations(byte_count: u64, buffer_bytes: usize) -> Result<u64, 
         .checked_div(buffer_bytes)
         .and_then(|count| count.checked_add(EXTRA_EOF_READ_ITERATIONS))
         .ok_or_else(|| Error::Bound("read-iteration-limit-overflow".to_string()))
-}
-
-fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn core_err(error: EarlyCutoffError) -> Error {

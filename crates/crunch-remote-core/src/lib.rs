@@ -30,3 +30,21 @@ pub mod resource_policy;
 pub mod resource_quota;
 pub mod transfer;
 pub mod trellis_projection;
+
+/// Canonical length of a lowercase hexadecimal BLAKE3 digest in bytes.
+pub const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
+
+/// Parse a canonical 64-character lowercase hexadecimal BLAKE3 digest.
+#[must_use]
+pub fn parse_blake3_hex(value: &str) -> Option<blake3::Hash> {
+    if value.len() != BLAKE3_HEX_LENGTH_CHARS || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+    blake3::Hash::from_hex(value.as_bytes()).ok()
+}
+
+/// Returns `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
+#[must_use]
+pub fn is_canonical_blake3_hex(value: &str) -> bool {
+    parse_blake3_hex(value).is_some()
+}

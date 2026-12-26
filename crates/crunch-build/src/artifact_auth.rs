@@ -21,6 +21,7 @@ use crunch_action_result_core::artifact_auth::MantleArtifactAuthStatementInput;
 use crunch_action_result_core::artifact_auth::MantleSignerObservation;
 use crunch_action_result_core::artifact_auth::evaluate_mantle_artifact_auth;
 use crunch_action_result_core::artifact_auth::map_mantle_artifact_auth_statement;
+use crunch_remote_core::is_canonical_blake3_hex as valid_digest;
 use data_encoding::BASE64;
 use nix_compat::narinfo::Signature;
 use nix_compat::narinfo::VerifyingKey;
@@ -909,10 +910,6 @@ fn currentness_ref(digest_hex: &str) -> Result<String, MantleArtifactAuthShellEr
         return Err(MantleArtifactAuthShellError::CurrentnessMalformed);
     }
     Ok(format!("{BLAKE3_REF_PREFIX}{digest_hex}"))
-}
-
-fn valid_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 struct CarrierIdentityInput<'a> {

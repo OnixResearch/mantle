@@ -1,12 +1,13 @@
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 
+#[cfg(test)]
+use crate::BLAKE3_HEX_LENGTH_CHARS;
+pub use crate::is_canonical_blake3_hex as is_blake3_hex_digest;
 use crate::receipt::ExpectedOutputFacts;
 use crate::receipt::OrderedOutputReceipt;
 use crate::receipt::OutputReceiptFields;
 use crate::transfer::TransferMode;
-
-const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputBlocker {
@@ -351,11 +352,6 @@ pub struct NarSummaryFacts<'a> {
     /// Presence is structural; actual signature and content admission belong
     /// to the store adapter and cannot be inferred from this boolean.
     pub pathinfo_present: bool,
-}
-
-pub fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// Admit the summary's *shape* only; no output is trusted until its PathInfo,

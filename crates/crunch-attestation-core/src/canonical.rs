@@ -305,12 +305,12 @@ fn validate_edge_endpoint(node_id: &str, node_ids: &BTreeSet<String>) -> Result<
     })
 }
 
-struct NamedField<'a> {
-    name: &'static str,
-    value: &'a str,
+pub(crate) struct NamedField<'a> {
+    pub(crate) name: &'static str,
+    pub(crate) value: &'a str,
 }
 
-fn validate_non_empty(field: NamedField<'_>) -> Result<(), Error> {
+pub(crate) fn validate_non_empty(field: NamedField<'_>) -> Result<(), Error> {
     if !field.value.is_empty() {
         return Ok(());
     }

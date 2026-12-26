@@ -13,13 +13,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 
+use crate::BLAKE3_HEX_LENGTH_CHARS;
+use crate::is_canonical_blake3_hex as is_blake3_hex_digest;
+
 pub const MAX_REMOTE_ATTEMPT_EVENTS: usize = 1_024;
 pub const MAX_REMOTE_ATTEMPTS: u32 = 32;
 pub const MAX_REMOTE_ATTEMPT_ID_BYTES: usize = 128;
 pub const MAX_REMOTE_ATTEMPT_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_REMOTE_RETRY_DELAY_SECS: u64 = 3_600;
 pub const MAX_REMOTE_ATTEMPT_TIMEOUT_SECS: u64 = 86_400;
-const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
 const INITIAL_REMOTE_FENCE_GENERATION: u64 = 1;
 const INITIAL_REMOTE_ATTEMPT_COUNT: u32 = 1;
 const DEFAULT_REMOTE_MAX_ATTEMPTS: u32 = 3;
@@ -412,7 +414,7 @@ pub fn persisted_remote_attempt_is_valid(
             .all(|(event, digest)| persisted_identity_is_valid(event.as_str()) && is_blake3_hex_digest(digest.as_str()))
 }
 
-fn persisted_identity_is_valid(value: &str) -> bool {
+pub(crate) fn persisted_identity_is_valid(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_REMOTE_ATTEMPT_ID_BYTES && !value.chars().any(char::is_control)
 }
 
@@ -1182,11 +1184,6 @@ fn bounded_identity(value: String) -> Result<String, RemoteAttemptReasonCode> {
         return Err(RemoteAttemptReasonCode::IdentityInvalid);
     }
     Ok(value)
-}
-
-fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn hash_identity_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), RemoteAttemptReasonCode> {

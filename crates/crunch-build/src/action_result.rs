@@ -209,7 +209,7 @@ pub fn policy_refs_for_derivation(
     store_dir: &str,
     hermeticity_mode: HermeticityMode,
 ) -> Result<ActionPolicyRefs, String> {
-    let aterm_digest = domain_digest(ACTION_DOMAIN, &derivation.to_aterm_bytes_with_store_dir(store_dir));
+    let aterm_digest = domain_ref("", ACTION_DOMAIN, &derivation.to_aterm_bytes_with_store_dir(store_dir));
     let sandbox_bytes = serde_json::to_vec(&serde_json::json!({
         "schema": "mantle-action-result-sandbox-policy-v1",
         "derivation_aterm_blake3": aterm_digest,
@@ -981,15 +981,11 @@ fn runtime_non_claims() -> Vec<String> {
 }
 
 fn domain_ref(prefix: &str, domain: &[u8], bytes: &[u8]) -> String {
-    format!("{prefix}{}", domain_digest(domain, bytes))
-}
-
-fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&[DOMAIN_SEPARATOR]);
     hasher.update(bytes);
-    hasher.finalize().to_hex().to_string()
+    format!("{prefix}{}", hasher.finalize().to_hex())
 }
 
 #[cfg(test)]

@@ -664,9 +664,7 @@ pub fn check_anchor(
     Ok(())
 }
 
-pub fn digest_is_valid(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
+pub use crate::is_canonical_blake3_hex as digest_is_valid;
 
 pub fn dropped_usage(
     segments: impl IntoIterator<Item = (u32, u64)>,

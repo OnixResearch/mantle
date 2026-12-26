@@ -16,6 +16,7 @@ use crunch_remote_core::attempt::RemoteAttemptId;
 use crunch_remote_core::attempt::RemoteAttemptPhase;
 use crunch_remote_core::attempt::RemoteFenceGeneration;
 use crunch_remote_core::attempt::RemoteJobId;
+use crunch_remote_core::is_canonical_blake3_hex as is_blake3_digest;
 use crunch_remote_core::resource as resource_core;
 use serde::Deserialize;
 use serde::Serialize;
@@ -44,7 +45,6 @@ pub const MAX_REMOTE_CPU_UNITS: u32 = 1_048_576;
 pub const MAX_REMOTE_RESOURCE_COUNT: u32 = 1_048_576;
 pub const MAX_REMOTE_RESOURCE_BYTES: u64 = 1_125_899_906_842_624;
 pub const MAX_REMOTE_PLACEMENT_CANDIDATES: usize = 1_024;
-const BLAKE3_HEX_LENGTH: usize = 64;
 const REMOTE_LOCALITY_NON_CLAIMS: [&str; 5] = [
     "no global placement optimality",
     "no future content availability",
@@ -1043,10 +1043,6 @@ fn hash_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), RemoteResou
     hasher.update(&length_bytes.to_le_bytes());
     hasher.update(value.as_bytes());
     Ok(())
-}
-
-fn is_blake3_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn recovery_release() -> RemoteResourceRecoveryPlan {

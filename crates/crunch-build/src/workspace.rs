@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Component;
 use std::path::Path;
 
+use crunch_remote_core::is_canonical_blake3_hex as is_blake3_hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -1321,10 +1322,6 @@ fn sorted_unique(mut values: Vec<String>) -> Vec<String> {
     values.sort();
     values.dedup();
     values
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn hash_part(hasher: &mut blake3::Hasher, value: &str) -> Result<(), WorkspaceReasonCode> {

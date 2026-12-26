@@ -172,16 +172,9 @@ pub struct BuildScriptPeWitness {
     pub out_dir_file_count: u32,
 }
 
-fn is_valid_blake3_hex(value: &str) -> bool {
-    if value.len() != BLAKE3_HEX_LEN {
-        return false;
-    }
-    value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn require_blake3(value: &str, code: &str) -> Result<(), RustCacheError> {
     assert!(!code.is_empty(), "error code must not be empty");
-    if !is_valid_blake3_hex(value) {
+    if !crate::is_valid_lower_hex64(value) {
         return Err(RustCacheError::new(code));
     }
     assert_eq!(value.len(), BLAKE3_HEX_LEN);

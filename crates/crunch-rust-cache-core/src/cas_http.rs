@@ -184,9 +184,7 @@ pub struct CasObjectId(String);
 impl CasObjectId {
     /// Parse and strictly validate a 64-character lowercase hexadecimal BLAKE3 digest.
     pub fn parse(raw: &str) -> Result<Self, CasHttpError> {
-        let is_valid = raw.len() == BLAKE3_HEX_CHARS
-            && raw.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-        if !is_valid {
+        if !crate::is_valid_lower_hex64(raw) {
             return Err(CasHttpError::InvalidObjectId(raw.to_string()));
         }
         assert_eq!(raw.len(), BLAKE3_HEX_CHARS);
@@ -993,7 +991,7 @@ impl FromStr for CasPeerEndpoint {
 
 /// Strictly parse a bare 64-character lowercase hex Ed25519 endpoint ID into 32 bytes.
 pub fn parse_iroh_endpoint_hex(raw: &str) -> Result<[u8; IROH_ENDPOINT_ID_BYTES], CasHttpError> {
-    decode_strict_lower_hex_32(raw).ok_or_else(|| CasHttpError::InvalidIrohEndpoint(raw.to_string()))
+    crate::decode_lower_hex32(raw).ok_or_else(|| CasHttpError::InvalidIrohEndpoint(raw.to_string()))
 }
 
 /// Strictly parse an `iroh://<64-lowercase-hex>` URI into its 32-byte Ed25519 endpoint ID.
@@ -1001,36 +999,11 @@ pub fn parse_iroh_endpoint_id(uri: &str) -> Result<[u8; IROH_ENDPOINT_ID_BYTES],
     let Some(hex_id) = uri.strip_prefix(IROH_URI_SCHEME) else {
         return Err(CasHttpError::InvalidIrohEndpoint(uri.to_string()));
     };
-    decode_strict_lower_hex_32(hex_id).ok_or_else(|| CasHttpError::InvalidIrohEndpoint(uri.to_string()))
+    crate::decode_lower_hex32(hex_id).ok_or_else(|| CasHttpError::InvalidIrohEndpoint(uri.to_string()))
 }
 
 /// Return `true` if `raw` is strictly 64 lowercase ASCII hex characters.
-#[must_use]
-pub fn is_valid_iroh_endpoint_hex(raw: &str) -> bool {
-    raw.len() == IROH_ENDPOINT_ID_HEX_CHARS && raw.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn decode_strict_lower_hex_32(hex: &str) -> Option<[u8; IROH_ENDPOINT_ID_BYTES]> {
-    if !is_valid_iroh_endpoint_hex(hex) {
-        return None;
-    }
-    let bytes = hex.as_bytes();
-    let mut out = [0_u8; IROH_ENDPOINT_ID_BYTES];
-    for (index, slot) in out.iter_mut().enumerate() {
-        let hi = decode_lower_hex_nibble(bytes[index * 2])?;
-        let lo = decode_lower_hex_nibble(bytes[index * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
+pub use crate::is_valid_lower_hex64 as is_valid_iroh_endpoint_hex;
 
 fn encode_hex_lower(bytes: &[u8; IROH_ENDPOINT_ID_BYTES]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

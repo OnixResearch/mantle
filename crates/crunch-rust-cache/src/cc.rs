@@ -109,9 +109,7 @@ impl CcRecord {
     }
 }
 
-pub fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+pub use crunch_rust_cache_core::is_valid_lower_hex64 as valid_digest;
 
 impl RustCache {
     pub fn cc_lookup(&self, base_key: &str) -> Result<Option<CcRecord>, Error> {

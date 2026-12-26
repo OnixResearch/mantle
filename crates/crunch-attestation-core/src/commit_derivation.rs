@@ -122,9 +122,7 @@ impl fmt::Display for CommitDerivationReceiptError {
             Self::InvalidDigestHex { field, value } => {
                 write!(formatter, "field {field} must be 64 lowercase BLAKE3 hex characters: {value}")
             }
-            Self::UnpinnedFodReceipt => {
-                formatter.write_str("fod_inference receipt requires a pinned expected_tree_id")
-            }
+            Self::UnpinnedFodReceipt => formatter.write_str("fod_inference receipt requires a pinned expected_tree_id"),
             Self::UnexpectedFodExpectedTreeId => {
                 formatter.write_str("expected_tree_id is only admitted on fod_inference receipts")
             }
@@ -152,10 +150,7 @@ impl core::error::Error for CommitDerivationReceiptError {}
 /// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == COMMIT_DERIVATION_BLAKE3_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    AttestationDigest::parse_hex(value.to_string()).is_ok()
 }
 
 /// Validate inputs and emit a canonical `CommitDerivationReceiptV1`.
@@ -245,7 +240,8 @@ pub fn verify_commit_derivation_receipt(
     })
 }
 
-/// Verify a receipt and check that fresh-store replay matched `(expected_drv_id, observed_tree_id)`.
+/// Verify a receipt and check that fresh-store replay matched `(expected_drv_id,
+/// observed_tree_id)`.
 // r[impl mantle.derive_vcs.attestation]
 pub fn verify_commit_derivation_replay(
     receipt: &CommitDerivationReceiptV1,
@@ -428,10 +424,7 @@ mod tests {
         assert_eq!(hermetic.schema_version, COMMIT_DERIVATION_RECEIPT_SCHEMA_V1);
         let digest = verify_commit_derivation_receipt(&hermetic).unwrap();
         assert_eq!(digest.to_hex(), hermetic.receipt_digest);
-        assert_eq!(
-            verify_commit_derivation_replay(&hermetic, &hex_of('1'), &hex_of('2')).unwrap(),
-            digest
-        );
+        assert_eq!(verify_commit_derivation_replay(&hermetic, &hex_of('1'), &hex_of('2')).unwrap(), digest);
 
         let mut pijul_in = hermetic_input();
         pijul_in.mode = CommitDerivationMode::PijulResidual;
@@ -459,13 +452,10 @@ mod tests {
 
         let clean = emit_commit_derivation_receipt(&hermetic_input()).unwrap();
         let replay_err = verify_commit_derivation_replay(&clean, &hex_of('1'), &hex_of('9')).unwrap_err();
-        assert_eq!(
-            replay_err,
-            CommitDerivationReceiptError::TreeIdMismatch {
-                expected: hex_of('2'),
-                actual: hex_of('9'),
-            }
-        );
+        assert_eq!(replay_err, CommitDerivationReceiptError::TreeIdMismatch {
+            expected: hex_of('2'),
+            actual: hex_of('9'),
+        });
     }
 
     // r[verify mantle.derive_vcs.attestation]
@@ -502,13 +492,10 @@ mod tests {
         ));
 
         let replay_drv_err = verify_commit_derivation_replay(&base, &hex_of('8'), &hex_of('2')).unwrap_err();
-        assert_eq!(
-            replay_drv_err,
-            CommitDerivationReceiptError::DrvIdMismatch {
-                expected: hex_of('8'),
-                actual: hex_of('1'),
-            }
-        );
+        assert_eq!(replay_drv_err, CommitDerivationReceiptError::DrvIdMismatch {
+            expected: hex_of('8'),
+            actual: hex_of('1'),
+        });
     }
 
     // r[verify mantle.derive_vcs.attestation]
@@ -516,17 +503,11 @@ mod tests {
     fn unpinned_or_mismatched_fod_receipt_fails_closed() {
         let mut unpinned = fod_input();
         unpinned.expected_tree_id = None;
-        assert_eq!(
-            emit_commit_derivation_receipt(&unpinned),
-            Err(CommitDerivationReceiptError::UnpinnedFodReceipt)
-        );
+        assert_eq!(emit_commit_derivation_receipt(&unpinned), Err(CommitDerivationReceiptError::UnpinnedFodReceipt));
 
         let mut empty_pin = fod_input();
         empty_pin.expected_tree_id = Some(String::new());
-        assert_eq!(
-            emit_commit_derivation_receipt(&empty_pin),
-            Err(CommitDerivationReceiptError::UnpinnedFodReceipt)
-        );
+        assert_eq!(emit_commit_derivation_receipt(&empty_pin), Err(CommitDerivationReceiptError::UnpinnedFodReceipt));
 
         let mut mismatched_pin = fod_input();
         mismatched_pin.expected_tree_id = Some(hex_of('e'));

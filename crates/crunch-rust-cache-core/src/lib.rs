@@ -918,10 +918,27 @@ fn validate_bounded_text(value: &str, code: ValidationCode<'_>) -> Result<(), Ru
     Ok(())
 }
 
+/// Decode a strict 64-character lowercase hexadecimal digest into 32 bytes.
+#[must_use]
+pub fn decode_lower_hex32(value: &str) -> Option<[u8; 32]> {
+    if value.len() != BLAKE3_HEX_CHARS {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    match data_encoding::HEXLOWER.decode_mut(value.as_bytes(), &mut out) {
+        Ok(32) => Some(out),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `value` is a strict 64-character lowercase hexadecimal string.
+#[must_use]
+pub fn is_valid_lower_hex64(value: &str) -> bool {
+    decode_lower_hex32(value).is_some()
+}
+
 fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
-    let is_valid = value.len() == BLAKE3_HEX_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-    if !is_valid {
+    if !is_valid_lower_hex64(value) {
         return Err(RustCacheError::new(code.0.to_string()));
     }
     assert_eq!(value.len(), BLAKE3_HEX_CHARS);

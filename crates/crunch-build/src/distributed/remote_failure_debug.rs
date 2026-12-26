@@ -15,6 +15,7 @@ use std::path::Path;
 use crunch_remote_core::attempt::RemoteAttemptId;
 use crunch_remote_core::attempt::RemoteFenceGeneration;
 use crunch_remote_core::attempt::RemoteJobId;
+use crunch_remote_core::is_canonical_blake3_hex as is_blake3_hex_digest;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -1164,11 +1165,6 @@ fn hash_length_delimited(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 
 fn zero_digest() -> RemoteFailureDebugDigest {
     RemoteFailureDebugDigest("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
-}
-
-fn is_blake3_hex_digest(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn text_looks_secret_bearing(value: &str) -> bool {

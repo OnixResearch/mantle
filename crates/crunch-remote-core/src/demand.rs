@@ -218,9 +218,7 @@ fn validate_named(values: &[NamedQuantity]) -> Result<(), DemandError> {
     Ok(())
 }
 
-fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+use crate::is_canonical_blake3_hex as is_digest;
 
 /// Identity inputs for one worker demand requirement.
 struct RequirementIdentity<'a> {
