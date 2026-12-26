@@ -350,13 +350,7 @@ pub struct WorkspaceSnapshotManifest {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WorkspaceRetentionState {
-    Active,
-    Idle,
-    Quarantined,
-}
+pub type WorkspaceRetentionState = WorkspaceLeaseState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRetentionRecord {

@@ -716,7 +716,7 @@ fn validate_dynamic_derivation(derivation: &DynamicDerivation, store_prefix: &st
     validate_required_string("system", &derivation.system, store_prefix)?;
     validate_argument_strings(&derivation.args, store_prefix)?;
     validate_output_names("unit outputs", &derivation.outputs)?;
-    validate_environment(&derivation.env, store_prefix)?;
+    validate_string_map(&derivation.env, store_prefix, "environment key", "environment value")?;
     validate_inputs(&derivation.inputs, store_prefix)?;
     validate_dynamic_placeholders(derivation)?;
     validate_fixed_output(derivation.fixed_output.as_ref(), store_prefix)?;
@@ -823,11 +823,16 @@ fn validate_argument_strings(args: &[String], store_prefix: &str) -> Result<(), 
     Ok(())
 }
 
-fn validate_environment(env: &BTreeMap<String, String>, store_prefix: &str) -> Result<(), DynamicPlanError> {
-    for (key, value) in env {
-        validate_required_string("environment key", key, "")?;
-        validate_bounded_string("environment value", value)?;
-        validate_no_absolute_host_path("environment value", value, store_prefix)?;
+fn validate_string_map(
+    entries: &BTreeMap<String, String>,
+    store_prefix: &str,
+    key_field: &'static str,
+    value_field: &'static str,
+) -> Result<(), DynamicPlanError> {
+    for (key, value) in entries {
+        validate_required_string(key_field, key, "")?;
+        validate_bounded_string(value_field, value)?;
+        validate_no_absolute_host_path(value_field, value, store_prefix)?;
     }
     Ok(())
 }
@@ -1030,12 +1035,7 @@ fn validate_roots(roots: &[UnitId]) -> Result<(), DynamicPlanError> {
 }
 
 fn validate_provenance(provenance: &BTreeMap<String, String>, store_prefix: &str) -> Result<(), DynamicPlanError> {
-    for (key, value) in provenance {
-        validate_required_string("provenance key", key, "")?;
-        validate_bounded_string("provenance value", value)?;
-        validate_no_absolute_host_path("provenance value", value, store_prefix)?;
-    }
-    Ok(())
+    validate_string_map(provenance, store_prefix, "provenance key", "provenance value")
 }
 
 fn validate_plan_graph(plan: &DynamicPlanV1) -> Result<(), DynamicPlanError> {

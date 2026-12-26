@@ -1,19 +1,19 @@
 use std::collections::HashSet;
 
+pub use crunch_delta_core::ChunkProfile;
+pub use crunch_delta_core::TransferPlan;
+pub use crunch_delta_core::TransferTally;
+pub use crunch_delta_core::chunk_profile_v1;
 use snix_castore::B3Digest;
 
 const DIGEST_BYTES_LEN: usize = B3Digest::LENGTH;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChunkProfile {
-    pub min_chunk_bytes: u32,
-    pub avg_chunk_bytes: u32,
-    pub max_chunk_bytes: u32,
-}
-
-pub fn chunk_profile_v1() -> ChunkProfile {
-    chunk_profile_from_core(crunch_delta_core::chunk_profile_v1())
-}
+pub type ChunkRef = crunch_delta_core::ChunkRef<B3Digest>;
+pub type BlobNode = crunch_delta_core::BlobNode<B3Digest>;
+pub type DirectoryNode = crunch_delta_core::DirectoryNode<B3Digest>;
+pub type ArtifactNode = crunch_delta_core::ArtifactNode<B3Digest>;
+pub type OutputFixture = crunch_delta_core::OutputFixture<B3Digest>;
+pub type ClosureFixture = crunch_delta_core::ClosureFixture<B3Digest>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiverManifest {
@@ -38,117 +38,21 @@ impl ReceiverManifest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChunkRef {
-    pub digest: B3Digest,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlobNode {
-    pub digest: B3Digest,
-    pub size_bytes: u64,
-    pub chunks: Vec<ChunkRef>,
-}
-
-impl BlobNode {
-    pub fn chunked_size_bytes(&self) -> u64 {
-        blob_chunked_size_bytes(self)
-    }
-
-    pub fn validate(&self) {
-        validate_blob(self)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectoryNode {
-    pub digest: B3Digest,
-    pub children: Vec<ArtifactNode>,
-}
-
-impl DirectoryNode {
-    pub fn full_transfer_bytes(&self) -> u64 {
-        artifact_full_transfer_bytes(&ArtifactNode::Directory(self.clone()))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArtifactNode {
-    Directory(DirectoryNode),
-    Blob(BlobNode),
-    Symlink { target: String },
-}
-
-impl ArtifactNode {
-    pub fn full_transfer_bytes(&self) -> u64 {
-        artifact_full_transfer_bytes(self)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputFixture {
-    pub output_id: String,
-    pub root: ArtifactNode,
-}
-
-impl OutputFixture {
-    pub fn full_transfer_bytes(&self) -> u64 {
-        output_full_transfer_bytes(self)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClosureFixture {
-    pub store_prefix: String,
-    pub outputs: Vec<OutputFixture>,
-}
-
-impl ClosureFixture {
-    pub fn full_transfer_bytes(&self) -> u64 {
-        closure_full_transfer_bytes(self)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TransferTally {
-    pub reused_outputs: u32,
-    pub reused_directories: u32,
-    pub reused_blobs: u32,
-    pub reused_chunks: u32,
-    pub sent_blobs: u32,
-    pub sent_chunks: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferPlan {
-    pub transferred_bytes: u64,
-    pub full_transfer_bytes: u64,
-    pub tally: TransferTally,
-}
-
 pub(crate) fn new_receiver_manifest(store_prefix: &str) -> ReceiverManifest {
     ReceiverManifest::new(store_prefix)
 }
 
+#[cfg(test)]
 pub(crate) fn artifact_full_transfer_bytes(node: &ArtifactNode) -> u64 {
-    crunch_delta_core::artifact_full_transfer_bytes(core_artifact_node(node))
-}
-
-pub(crate) fn blob_chunked_size_bytes(blob: &BlobNode) -> u64 {
-    crunch_delta_core::blob_chunked_size_bytes(core_blob_node(blob))
+    node.full_transfer_bytes()
 }
 
 pub(crate) fn closure_full_transfer_bytes(fixture: &ClosureFixture) -> u64 {
-    crunch_delta_core::closure_full_transfer_bytes(core_closure_fixture(fixture))
-}
-
-pub(crate) fn output_full_transfer_bytes(output: &OutputFixture) -> u64 {
-    crunch_delta_core::output_full_transfer_bytes(core_output_fixture(output))
+    fixture.full_transfer_bytes()
 }
 
 pub(crate) fn validate_blob(blob: &BlobNode) {
-    crunch_delta_core::validate_blob(core_blob_node(blob));
+    blob.validate();
 }
 
 pub(crate) fn delta_digest_from_b3(digest: B3Digest) -> crunch_delta_core::DeltaDigest {
@@ -206,20 +110,8 @@ pub(crate) fn manifest_known_chunks_as_b3(manifest: &ReceiverManifest) -> HashSe
     manifest.known_chunks.clone()
 }
 
-pub(crate) fn chunk_profile_from_core(profile: crunch_delta_core::ChunkProfile) -> ChunkProfile {
-    ChunkProfile {
-        min_chunk_bytes: profile.min_chunk_bytes,
-        avg_chunk_bytes: profile.avg_chunk_bytes,
-        max_chunk_bytes: profile.max_chunk_bytes,
-    }
-}
-
 pub(crate) fn core_chunk_profile(profile: &ChunkProfile) -> crunch_delta_core::ChunkProfile {
-    crunch_delta_core::ChunkProfile {
-        min_chunk_bytes: profile.min_chunk_bytes,
-        avg_chunk_bytes: profile.avg_chunk_bytes,
-        max_chunk_bytes: profile.max_chunk_bytes,
-    }
+    *profile
 }
 
 pub(crate) fn core_receiver_manifest(manifest: &ReceiverManifest) -> crunch_delta_core::ReceiverManifest {
@@ -273,18 +165,7 @@ pub(crate) fn core_closure_fixture(fixture: &ClosureFixture) -> crunch_delta_cor
 }
 
 pub(crate) fn transfer_plan_from_core(plan: crunch_delta_core::TransferPlan) -> TransferPlan {
-    TransferPlan {
-        transferred_bytes: plan.transferred_bytes,
-        full_transfer_bytes: plan.full_transfer_bytes,
-        tally: TransferTally {
-            reused_outputs: plan.tally.reused_outputs,
-            reused_directories: plan.tally.reused_directories,
-            reused_blobs: plan.tally.reused_blobs,
-            reused_chunks: plan.tally.reused_chunks,
-            sent_blobs: plan.tally.sent_blobs,
-            sent_chunks: plan.tally.sent_chunks,
-        },
-    }
+    plan
 }
 
 fn core_output_fixture(output: &OutputFixture) -> crunch_delta_core::OutputFixture {

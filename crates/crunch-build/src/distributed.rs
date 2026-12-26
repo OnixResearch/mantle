@@ -26,11 +26,14 @@ pub use remote_transfer::*;
 pub use resource_policy::*;
 pub use resource_quota_store::*;
 
+#[cfg(test)]
 use crate::scheduling::ContentLocalityClass;
 use crate::scheduling::EligiblePreferenceFacts;
 use crate::scheduling::HardEligibilityFacts;
 use crate::scheduling::IneligibleReason;
+#[cfg(test)]
 use crate::scheduling::ResourceFitClass;
+#[cfg(test)]
 use crate::scheduling::TransferCostClass;
 use crate::scheduling::normalize_eligible_preference;
 
@@ -87,34 +90,13 @@ pub struct RealizationKeyRequest {
 
 impl RealizationKeyRequest {
     fn validate(&self) -> Result<(), RealizationKeyError> {
-        validate_non_empty(NonEmptyField {
-            field: "derivation.identity",
-            value: &self.derivation.identity,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "derivation.builder",
-            value: &self.derivation.builder,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "platform.system",
-            value: &self.platform.system,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "store.logical_prefix",
-            value: &self.store.logical_prefix,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "store.output_prefix",
-            value: &self.store.output_prefix,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "sandbox.hermeticity",
-            value: &self.sandbox.hermeticity,
-        })?;
-        validate_non_empty(NonEmptyField {
-            field: "realizer_profile.name",
-            value: &self.realizer_profile.name,
-        })?;
+        validate_non_empty("derivation.identity", &self.derivation.identity)?;
+        validate_non_empty("derivation.builder", &self.derivation.builder)?;
+        validate_non_empty("platform.system", &self.platform.system)?;
+        validate_non_empty("store.logical_prefix", &self.store.logical_prefix)?;
+        validate_non_empty("store.output_prefix", &self.store.output_prefix)?;
+        validate_non_empty("sandbox.hermeticity", &self.sandbox.hermeticity)?;
+        validate_non_empty("realizer_profile.name", &self.realizer_profile.name)?;
         validate_sorted_unique_by(&self.input_closure, |fact| fact.store_path.as_str(), "input_closure.store_path")?;
         validate_sorted_unique_by(&self.toolchains, |fact| fact.name.as_str(), "toolchains.name")?;
         validate_sorted_unique_by(
@@ -344,18 +326,14 @@ impl Default for DistributedProfileConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolverProfileConfig {
+pub struct ServiceProfileConfig {
     pub name: String,
     pub capabilities: Vec<String>,
     pub parameters: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublisherProfileConfig {
-    pub name: String,
-    pub capabilities: Vec<String>,
-    pub parameters: BTreeMap<String, String>,
-}
+pub type ResolverProfileConfig = ServiceProfileConfig;
+pub type PublisherProfileConfig = ServiceProfileConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealizerProfileConfig {
@@ -431,11 +409,7 @@ where S: snix_build::buildservice::BuildService + Send + Sync
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteBuildFallbackPolicy {
-    Never,
-    OnRemoteFailure,
-}
+pub use crunch_remote_core::provider::DispatchFallbackPolicy as RemoteBuildFallbackPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteBuildServiceDispatchError {
@@ -468,13 +442,7 @@ pub fn classify_remote_build_service_failure(
     reason: impl Into<String>,
 ) -> RemoteFailureDecision {
     let reason = reason.into();
-    let core_policy = match policy {
-        RemoteBuildFallbackPolicy::Never => crunch_remote_core::provider::DispatchFallbackPolicy::Never,
-        RemoteBuildFallbackPolicy::OnRemoteFailure => {
-            crunch_remote_core::provider::DispatchFallbackPolicy::OnRemoteFailure
-        }
-    };
-    match crunch_remote_core::provider::classify_dispatch_failure(core_policy) {
+    match crunch_remote_core::provider::classify_dispatch_failure(policy) {
         crunch_remote_core::provider::DispatchFailureDecision::ReturnFailure => {
             RemoteFailureDecision::ReturnFailure(RemoteBuildServiceDispatchError::Phase { phase, reason })
         }
@@ -979,23 +947,10 @@ pub struct ReadyDerivationGoal {
 
 /// Results of the existing hard route checks, normalized without provider
 /// names or transport-specific state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoteRouteEligibilityChecks {
-    pub capability_allowed: bool,
-    pub output_trust_allowed: bool,
-    pub upload_allowed: bool,
-    pub network_allowed: bool,
-    pub store_prefix_matches: bool,
-    pub hard_resource_fit: bool,
-}
+pub type RemoteRouteEligibilityChecks = HardEligibilityFacts;
 
 /// Provider-neutral preference facts admitted only after all hard route checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RemoteRoutePreferenceFacts {
-    pub resource_fit: ResourceFitClass,
-    pub content_locality: ContentLocalityClass,
-    pub transfer_cost: TransferCostClass,
-}
+pub type RemoteRoutePreferenceFacts = EligiblePreferenceFacts;
 
 /// Keep route eligibility as a hard gate before scheduler preference.
 ///
@@ -1004,16 +959,8 @@ pub fn normalize_remote_route_scheduling_facts(
     checks: RemoteRouteEligibilityChecks,
     preference: RemoteRoutePreferenceFacts,
 ) -> Result<EligiblePreferenceFacts, IneligibleReason> {
-    let eligibility = HardEligibilityFacts {
-        capability_allowed: checks.capability_allowed,
-        output_trust_allowed: checks.output_trust_allowed,
-        upload_allowed: checks.upload_allowed,
-        network_allowed: checks.network_allowed,
-        store_prefix_matches: checks.store_prefix_matches,
-        hard_resource_fit: checks.hard_resource_fit,
-    };
     let normalized = normalize_eligible_preference(
-        eligibility,
+        checks,
         preference.resource_fit,
         preference.content_locality,
         preference.transfer_cost,
@@ -1134,14 +1081,9 @@ pub enum RealizationKeyError {
     Serialize { source: serde_json::Error },
 }
 
-struct NonEmptyField<'a> {
-    field: &'static str,
-    value: &'a str,
-}
-
-fn validate_non_empty(input: NonEmptyField<'_>) -> Result<(), RealizationKeyError> {
-    if input.value.is_empty() {
-        return Err(RealizationKeyError::EmptyField { field: input.field });
+fn validate_non_empty(field: &'static str, value: &str) -> Result<(), RealizationKeyError> {
+    if value.is_empty() {
+        return Err(RealizationKeyError::EmptyField { field });
     }
     Ok(())
 }

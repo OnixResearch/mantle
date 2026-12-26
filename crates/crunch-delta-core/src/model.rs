@@ -51,41 +51,83 @@ impl ReceiverManifest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ChunkRef {
-    pub digest: DeltaDigest,
+pub struct ChunkRef<D = DeltaDigest> {
+    pub digest: D,
     pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlobNode {
-    pub digest: DeltaDigest,
+pub struct BlobNode<D = DeltaDigest> {
+    pub digest: D,
     pub size_bytes: u64,
-    pub chunks: Vec<ChunkRef>,
+    pub chunks: Vec<ChunkRef<D>>,
+}
+
+impl<D> BlobNode<D> {
+    pub fn chunked_size_bytes(&self) -> u64 {
+        self.chunks.iter().fold(0u64, |total, chunk| total.saturating_add(chunk.size_bytes))
+    }
+
+    pub fn validate(&self) {
+        assert!(self.size_bytes > 0, "blob size must be positive");
+        if self.chunks.is_empty() {
+            return;
+        }
+        assert_eq!(self.chunked_size_bytes(), self.size_bytes, "chunk sizes must sum to blob size");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectoryNode {
-    pub digest: DeltaDigest,
-    pub children: Vec<ArtifactNode>,
+pub struct DirectoryNode<D = DeltaDigest> {
+    pub digest: D,
+    pub children: Vec<ArtifactNode<D>>,
+}
+
+impl<D> DirectoryNode<D> {
+    pub fn full_transfer_bytes(&self) -> u64 {
+        self.children.iter().fold(0u64, |total, child| total.saturating_add(child.full_transfer_bytes()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArtifactNode {
-    Directory(DirectoryNode),
-    Blob(BlobNode),
+pub enum ArtifactNode<D = DeltaDigest> {
+    Directory(DirectoryNode<D>),
+    Blob(BlobNode<D>),
     Symlink { target: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputFixture {
-    pub output_id: String,
-    pub root: ArtifactNode,
+impl<D> ArtifactNode<D> {
+    pub fn full_transfer_bytes(&self) -> u64 {
+        match self {
+            Self::Directory(directory) => directory.full_transfer_bytes(),
+            Self::Blob(blob) => blob.size_bytes,
+            Self::Symlink { .. } => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClosureFixture {
+pub struct OutputFixture<D = DeltaDigest> {
+    pub output_id: String,
+    pub root: ArtifactNode<D>,
+}
+
+impl<D> OutputFixture<D> {
+    pub fn full_transfer_bytes(&self) -> u64 {
+        self.root.full_transfer_bytes()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureFixture<D = DeltaDigest> {
     pub store_prefix: String,
-    pub outputs: Vec<OutputFixture>,
+    pub outputs: Vec<OutputFixture<D>>,
+}
+
+impl<D> ClosureFixture<D> {
+    pub fn full_transfer_bytes(&self) -> u64 {
+        self.outputs.iter().fold(0u64, |total, output| total.saturating_add(output.full_transfer_bytes()))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,37 +148,23 @@ pub struct TransferPlan {
 }
 
 pub fn validate_blob(blob: BlobNode) {
-    assert!(blob.size_bytes > 0, "blob size must be positive");
-    if blob.chunks.is_empty() {
-        return;
-    }
-    assert_eq!(blob_chunked_size_bytes(blob.clone()), blob.size_bytes, "chunk sizes must sum to blob size");
+    blob.validate();
 }
 
 pub fn closure_full_transfer_bytes(fixture: ClosureFixture) -> u64 {
-    fixture
-        .outputs
-        .into_iter()
-        .fold(0u64, |total, output| total.saturating_add(output_full_transfer_bytes(output)))
+    fixture.full_transfer_bytes()
 }
 
 pub fn output_full_transfer_bytes(output: OutputFixture) -> u64 {
-    artifact_full_transfer_bytes(output.root)
+    output.full_transfer_bytes()
 }
 
 pub fn artifact_full_transfer_bytes(node: ArtifactNode) -> u64 {
-    match node {
-        ArtifactNode::Directory(directory) => directory
-            .children
-            .into_iter()
-            .fold(0u64, |total, child| total.saturating_add(artifact_full_transfer_bytes(child))),
-        ArtifactNode::Blob(blob) => blob.size_bytes,
-        ArtifactNode::Symlink { .. } => 0,
-    }
+    node.full_transfer_bytes()
 }
 
 pub fn blob_chunked_size_bytes(blob: BlobNode) -> u64 {
-    blob.chunks.into_iter().fold(0u64, |total, chunk| total.saturating_add(chunk.size_bytes))
+    blob.chunked_size_bytes()
 }
 
 #[cfg(test)]

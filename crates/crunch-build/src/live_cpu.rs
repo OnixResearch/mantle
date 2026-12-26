@@ -59,10 +59,20 @@ pub enum LiveCpuError {
     CapacityExceeded { max_count: u32 },
 }
 
-/// Non-zero monotonic generation token fencing an individual build attempt.
+const LIVE_CPU_QUANTITY_ATTEMPT_GENERATION: u8 = 1;
+const LIVE_CPU_QUANTITY_MONOTONIC_TIMESTAMP_USEC: u8 = 2;
+const LIVE_CPU_QUANTITY_CUMULATIVE_CPU_USEC: u8 = 3;
+const LIVE_CPU_QUANTITY_ALLOCATED_CORES: u8 = 4;
+const LIVE_CPU_QUANTITY_MILLI_CORES: u8 = 5;
+const LIVE_CPU_QUANTITY_UTILIZATION_PER_MILLE: u8 = 6;
+
+/// Transparent, unit-tagged live CPU diagnostic quantity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct AttemptGeneration(u64);
+pub struct LiveCpuQuantity<T, const KIND: u8>(T);
+
+/// Non-zero monotonic generation token fencing an individual build attempt.
+pub type AttemptGeneration = LiveCpuQuantity<u64, LIVE_CPU_QUANTITY_ATTEMPT_GENERATION>;
 
 impl AttemptGeneration {
     pub fn new(generation_count: u64) -> Result<Self, LiveCpuError> {
@@ -82,9 +92,7 @@ impl AttemptGeneration {
 }
 
 /// Explicit monotonic timestamp in microseconds supplied by caller or sampler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MonotonicTimestampUsec(u64);
+pub type MonotonicTimestampUsec = LiveCpuQuantity<u64, LIVE_CPU_QUANTITY_MONOTONIC_TIMESTAMP_USEC>;
 
 impl MonotonicTimestampUsec {
     pub const fn from_usec(timestamp_usec: u64) -> Self {
@@ -97,9 +105,7 @@ impl MonotonicTimestampUsec {
 }
 
 /// Cumulative CPU time counter in microseconds (e.g., cgroup-v2 `cpu.stat` `usage_usec`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CumulativeCpuUsec(u64);
+pub type CumulativeCpuUsec = LiveCpuQuantity<u64, LIVE_CPU_QUANTITY_CUMULATIVE_CPU_USEC>;
 
 impl CumulativeCpuUsec {
     pub const fn from_usec(cpu_usec: u64) -> Self {
@@ -112,9 +118,7 @@ impl CumulativeCpuUsec {
 }
 
 /// Explicit normalization denominator representing configured local build cores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AllocatedCores(u32);
+pub type AllocatedCores = LiveCpuQuantity<u32, LIVE_CPU_QUANTITY_ALLOCATED_CORES>;
 
 impl AllocatedCores {
     pub fn new(allocated_cores: u32) -> Result<Self, LiveCpuError> {
@@ -141,9 +145,7 @@ impl AllocatedCores {
 }
 
 /// Fixed-point logical cores used (`1_000` == 1.000 logical core).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MilliCores(u32);
+pub type MilliCores = LiveCpuQuantity<u32, LIVE_CPU_QUANTITY_MILLI_CORES>;
 
 impl MilliCores {
     pub const fn from_milli_cores(milli_cores: u32) -> Self {
@@ -156,9 +158,7 @@ impl MilliCores {
 }
 
 /// Fixed-point utilization relative to `allocated_cores` (`1_000` == 100.0%).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct UtilizationPerMille(u32);
+pub type UtilizationPerMille = LiveCpuQuantity<u32, LIVE_CPU_QUANTITY_UTILIZATION_PER_MILLE>;
 
 impl UtilizationPerMille {
     pub const fn from_per_mille(per_mille: u32) -> Self {
@@ -1217,7 +1217,7 @@ fn build_aggregate_summary(policy: &LiveCpuClassifierPolicy, counts: AggregateCo
         .unwrap_or(MAX_MILLI_CORES_BOUND);
     let observed_cores_used = MilliCores::from_milli_cores(bounded_milli);
     let denominator = AllocatedCores::new(counts.normalization_denominator_cores.min(MAX_ALLOCATED_CORES))
-        .unwrap_or(AllocatedCores(1));
+        .unwrap_or(LiveCpuQuantity(1));
     let util_raw = u128::from(bounded_milli).checked_div(u128::from(denominator.as_u32())).unwrap_or(0);
     let util_bounded = u32::try_from(util_raw.min(u128::from(MAX_PER_MILLE_BOUND))).unwrap_or(MAX_PER_MILLE_BOUND);
     let observed_utilization = UtilizationPerMille::from_per_mille(util_bounded);

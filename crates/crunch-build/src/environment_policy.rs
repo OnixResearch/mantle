@@ -58,7 +58,7 @@ pub struct BuildEnvironmentReport {
     pub determinism: Option<BuildDeterminismNormalizationReport>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuildEnvironmentRejection {
     pub variable: String,
     pub class: String,
@@ -94,12 +94,7 @@ pub struct BuildSearchPathAlias {
     pub real_tool_ref: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchPathEntryDeclaration {
-    pub path: String,
-    pub kind: String,
-    pub real_tool_ref: String,
-}
+pub type SearchPathEntryDeclaration = BuildSearchPathEntry;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchPathPlanRequest {
@@ -124,7 +119,7 @@ pub struct BuildDeterminismControl {
     pub enforcement: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuildOutputDivergenceDiagnostic {
     pub status: String,
     pub surface: String,
@@ -204,11 +199,7 @@ pub fn plan_receipt_bound_search_path(
         if !real_tool_refs.contains(&declaration.real_tool_ref) {
             real_tool_refs.push(declaration.real_tool_ref.clone());
         }
-        entries.push(BuildSearchPathEntry {
-            path: declaration.path,
-            kind: declaration.kind,
-            real_tool_ref: declaration.real_tool_ref,
-        });
+        entries.push(declaration);
     }
 
     let digest_blake3 = Some(search_path_digest_blake3(&entries, &aliases, &real_tool_refs));
