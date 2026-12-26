@@ -174,7 +174,7 @@ fn validate_source_and_compiler(profile: &ExperimentProfile, blockers: &mut Vec<
         },
         blockers,
     );
-    if !lower_hex(&compiler.source_revision, GIT_REVISION_HEX_LENGTH) {
+    if !crate::digest::is_lower_hex(&compiler.source_revision, GIT_REVISION_HEX_LENGTH) {
         blockers.push(blocker(
             "invalid-compiler-revision",
             "compiler.source_revision",
@@ -632,18 +632,14 @@ fn valid_kernel_build_identity(value: &str) -> bool {
 pub(crate) fn kernel_build_identity_has_onix_authority(value: &str) -> bool {
     value
         .strip_prefix(ONIX_KERNEL_BUILD_IDENTITY_PREFIX)
-        .is_some_and(|hex| lower_hex(hex, crate::BLAKE3_HEX_LENGTH))
+        .is_some_and(|hex| crate::digest::is_lower_hex(hex, crate::BLAKE3_HEX_LENGTH))
 }
 
 fn kernel_build_identity_digest(value: &str) -> Option<&str> {
     value
         .strip_prefix(ONIX_KERNEL_BUILD_IDENTITY_PREFIX)
         .or_else(|| value.strip_prefix(OBSERVATION_KERNEL_BUILD_IDENTITY_PREFIX))
-        .filter(|hex| lower_hex(hex, crate::BLAKE3_HEX_LENGTH))
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        .filter(|hex| crate::digest::is_lower_hex(hex, crate::BLAKE3_HEX_LENGTH))
 }
 
 fn tool_role_name(role: ToolRole) -> &'static str {

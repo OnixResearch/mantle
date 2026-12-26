@@ -6,12 +6,9 @@ use alloc::vec::Vec;
 
 use serde::Serialize;
 
-use crate::digest::BoundedValue;
 use crate::digest::COHORT_REF_PREFIX;
-use crate::digest::NamedValue;
 use crate::digest::OBJECT_REF_PREFIX;
 use crate::digest::PROFILE_REF_PREFIX;
-use crate::digest::TypedRefValidation;
 use crate::digest::digest_ref;
 use crate::digest::validate_blake3;
 use crate::digest::validate_git_revision;
@@ -263,21 +260,10 @@ fn validate_profile_header(profile: &HardwareProfile, diagnostics: &mut Vec<Stri
     if profile.schema != HARDWARE_PROFILE_SCHEMA {
         diagnostics.push(String::from("hardware-profile-schema-unsupported"));
     }
+    push_result(diagnostics, validate_identifier(&profile.profile_id, "profile-id", profile.bounds.max_text_bytes));
     push_result(
         diagnostics,
-        validate_identifier(BoundedValue {
-            value: &profile.profile_id,
-            field: "profile-id",
-            maximum_bytes: profile.bounds.max_text_bytes,
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_identifier(BoundedValue {
-            value: &profile.selected_target,
-            field: "selected-target",
-            maximum_bytes: profile.bounds.max_text_bytes,
-        }),
+        validate_identifier(&profile.selected_target, "selected-target", profile.bounds.max_text_bytes),
     );
     if profile.support_tier != "heavy-capability-gated" {
         diagnostics.push(String::from("hardware-support-tier-invalid"));
@@ -381,52 +367,19 @@ fn validate_sources(profile: &HardwareProfile, diagnostics: &mut Vec<String>) {
 
 fn validate_source_package(package: &SourcePackage, bounds: &HardwareBounds, diagnostics: &mut Vec<String>) {
     let diagnostics_before = diagnostics.len();
-    push_result(
-        diagnostics,
-        validate_identifier(BoundedValue {
-            value: &package.id,
-            field: "source-id",
-            maximum_bytes: bounds.max_text_bytes,
-        }),
-    );
+    push_result(diagnostics, validate_identifier(&package.id, "source-id", bounds.max_text_bytes));
     if !package.locator.starts_with("fixture-git://") {
         diagnostics.push(String::from("source-locator-not-pinned-local-git"));
     }
     push_result(diagnostics, validate_git_revision(&package.revision));
-    push_result(
-        diagnostics,
-        validate_blake3(NamedValue {
-            value: &package.recursive_blake3,
-            field: "source-recursive",
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_blake3(NamedValue {
-            value: &package.sentinel_blake3,
-            field: "source-sentinel",
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_typed_ref(TypedRefValidation {
-            value: &package.object_ref,
-            prefix: OBJECT_REF_PREFIX,
-            field: "source-object-ref",
-        }),
-    );
+    push_result(diagnostics, validate_blake3(&package.recursive_blake3, "source-recursive"));
+    push_result(diagnostics, validate_blake3(&package.sentinel_blake3, "source-sentinel"));
+    push_result(diagnostics, validate_typed_ref(&package.object_ref, OBJECT_REF_PREFIX, "source-object-ref"));
     if package.files.is_empty() {
         diagnostics.push(String::from("source-files-empty"));
     }
     for file in &package.files {
-        push_result(
-            diagnostics,
-            validate_relative_path(BoundedValue {
-                value: file,
-                field: "source-file",
-                maximum_bytes: bounds.max_text_bytes,
-            }),
-        );
+        push_result(diagnostics, validate_relative_path(file, "source-file", bounds.max_text_bytes));
     }
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
@@ -450,42 +403,17 @@ fn validate_targets(profile: &HardwareProfile, diagnostics: &mut Vec<String>) {
 
 fn validate_target(target: &HardwareTarget, bounds: &HardwareBounds, diagnostics: &mut Vec<String>) {
     let diagnostics_before = diagnostics.len();
-    push_result(
-        diagnostics,
-        validate_identifier(BoundedValue {
-            value: &target.id,
-            field: "target-id",
-            maximum_bytes: bounds.max_text_bytes,
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_identifier(BoundedValue {
-            value: &target.top_module,
-            field: "top-module",
-            maximum_bytes: bounds.max_text_bytes,
-        }),
-    );
+    push_result(diagnostics, validate_identifier(&target.id, "target-id", bounds.max_text_bytes));
+    push_result(diagnostics, validate_identifier(&target.top_module, "top-module", bounds.max_text_bytes));
     if target.source_packages.is_empty() || target.source_files.is_empty() {
         diagnostics.push(String::from("target-source-set-empty"));
     }
     for file in &target.source_files {
-        push_result(
-            diagnostics,
-            validate_relative_path(BoundedValue {
-                value: file,
-                field: "target-source-file",
-                maximum_bytes: bounds.max_text_bytes,
-            }),
-        );
+        push_result(diagnostics, validate_relative_path(file, "target-source-file", bounds.max_text_bytes));
     }
     push_result(
         diagnostics,
-        validate_relative_path(BoundedValue {
-            value: &target.reference_model,
-            field: "reference-model",
-            maximum_bytes: bounds.max_text_bytes,
-        }),
+        validate_relative_path(&target.reference_model, "reference-model", bounds.max_text_bytes),
     );
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
@@ -502,20 +430,8 @@ fn validate_tool_cohort(cohort: &ToolCohort, diagnostics: &mut Vec<String>) {
     if cohort.system != SYSTEM_X86_64_LINUX {
         diagnostics.push(String::from("tool-cohort-system-unsupported"));
     }
-    push_result(
-        diagnostics,
-        validate_blake3(NamedValue {
-            value: &cohort.identity_blake3,
-            field: "tool-cohort-identity",
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_blake3(NamedValue {
-            value: &cohort.closure_paths_blake3,
-            field: "tool-closure-paths",
-        }),
-    );
+    push_result(diagnostics, validate_blake3(&cohort.identity_blake3, "tool-cohort-identity"));
+    push_result(diagnostics, validate_blake3(&cohort.closure_paths_blake3, "tool-closure-paths"));
     let expected_identity = cohort_ref(cohort)
         .ok()
         .and_then(|reference| reference.strip_prefix(COHORT_REF_PREFIX).map(String::from));
@@ -538,28 +454,9 @@ fn validate_tool_member(member: &crate::model::ToolMember, diagnostics: &mut Vec
     if member.package.is_empty() || member.version.is_empty() {
         diagnostics.push(String::from("tool-member-identity-empty"));
     }
-    push_result(
-        diagnostics,
-        validate_store_path(NamedValue {
-            value: &member.store_path,
-            field: "tool-store-path",
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_relative_path(BoundedValue {
-            value: &member.executable,
-            field: "tool-executable",
-            maximum_bytes: HARD_MAX_TEXT_BYTES,
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_blake3(NamedValue {
-            value: &member.binary_blake3,
-            field: "tool-binary",
-        }),
-    );
+    push_result(diagnostics, validate_store_path(&member.store_path, "tool-store-path"));
+    push_result(diagnostics, validate_relative_path(&member.executable, "tool-executable", HARD_MAX_TEXT_BYTES));
+    push_result(diagnostics, validate_blake3(&member.binary_blake3, "tool-binary"));
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
 }
@@ -579,14 +476,7 @@ fn validate_options_and_cases(profile: &HardwareProfile, diagnostics: &mut Vec<S
         if !case_ids.insert(case.id.as_str()) {
             diagnostics.push(String::from("duplicate-smoke-case"));
         }
-        push_result(
-            diagnostics,
-            validate_identifier(BoundedValue {
-                value: &case.id,
-                field: "smoke-case-id",
-                maximum_bytes: profile.bounds.max_text_bytes,
-            }),
-        );
+        push_result(diagnostics, validate_identifier(&case.id, "smoke-case-id", profile.bounds.max_text_bytes));
         if case.input.is_empty() || case.expected.is_empty() || case.max_log_bytes == 0 {
             diagnostics.push(String::from("smoke-case-invalid"));
         }

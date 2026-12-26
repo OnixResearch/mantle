@@ -1693,15 +1693,17 @@ fn enforce_report_size(report: &MantlePackageImpactReport, max_bytes: u64) -> Re
     Ok(())
 }
 
+const REPORT_NON_CLAIMS: &[&str] = &[
+    "This report does not prove package correctness.",
+    "This report does not prove unchanged package behavior.",
+    "This report does not prove reproducibility.",
+    "This report does not prove deployment safety.",
+    "This report does not prove release eligibility.",
+    "This report does not grant forge, approval, publication, or network authority.",
+];
+
 fn report_non_claims() -> Vec<String> {
-    vec![
-        "This report does not prove package correctness.".into(),
-        "This report does not prove unchanged package behavior.".into(),
-        "This report does not prove reproducibility.".into(),
-        "This report does not prove deployment safety.".into(),
-        "This report does not prove release eligibility.".into(),
-        "This report does not grant forge, approval, publication, or network authority.".into(),
-    ]
+    crate::domains::owned_strings(REPORT_NON_CLAIMS)
 }
 
 fn normalize_reason_codes(codes: &mut Vec<String>, path: &str) -> Result<(), CoreFailure> {

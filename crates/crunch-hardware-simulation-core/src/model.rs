@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -204,14 +205,14 @@ pub struct MantlePlanV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanProducer {
-    pub logical_name: String,
-    pub goal_hint: Option<String>,
+    pub logical_name: Cow<'static, str>,
+    pub goal_hint: Option<Cow<'static, str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredSourceInput {
-    pub id: String,
+    pub id: Cow<'static, str>,
     pub path: String,
     pub nar_blake3: Option<String>,
 }
@@ -241,21 +242,28 @@ pub struct DynamicDerivation {
     pub dynamic_plan_outputs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnitPolicyValue {
+    Inherit,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DynamicUnitPolicy {
-    pub sandbox: String,
-    pub substitutions: String,
-    pub store_prefix: String,
-    pub host_paths: String,
+    pub sandbox: UnitPolicyValue,
+    pub substitutions: UnitPolicyValue,
+    pub store_prefix: UnitPolicyValue,
+    pub host_paths: UnitPolicyValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DynamicInput {
     StorePath { path: String },
-    Source { source: String },
-    UnitOutput { unit: String, output: String },
+    Source { source: Cow<'static, str> },
+    UnitOutput { unit: String, output: Cow<'static, str> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

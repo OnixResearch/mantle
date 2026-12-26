@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -6,12 +7,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::digest::ACTION_REF_PREFIX;
-use crate::digest::BoundedValue;
 use crate::digest::COHORT_REF_PREFIX;
-use crate::digest::NamedValue;
 use crate::digest::OBJECT_REF_PREFIX;
 use crate::digest::PROFILE_REF_PREFIX;
-use crate::digest::TypedRefValidation;
 use crate::digest::digest_ref;
 use crate::digest::domain_digest;
 use crate::digest::validate_blake3;
@@ -29,13 +27,12 @@ use crate::model::DynamicUnit;
 use crate::model::DynamicUnitPolicy;
 use crate::model::HardwarePlan;
 use crate::model::HardwarePlanRequest;
-use crate::model::INHERIT_POLICY;
 use crate::model::MANTLE_PLAN_SCHEMA;
 use crate::model::MantlePlanV1;
-use crate::model::NO_HOST_PATHS_POLICY;
 use crate::model::PlanProducer;
 use crate::model::SYSTEM_X86_64_LINUX;
 use crate::model::SandboxMode;
+use crate::model::UnitPolicyValue;
 
 const PLAN_DOMAIN: &[u8] = b"mantle.hardware.plan.v1";
 const ACTION_DOMAIN: &[u8] = b"mantle.hardware.action.v1";
@@ -78,11 +75,11 @@ pub fn build_hardware_plan(request: HardwarePlanRequest) -> Result<HardwarePlan,
     let plan = MantlePlanV1 {
         schema: String::from(MANTLE_PLAN_SCHEMA),
         producer: PlanProducer {
-            logical_name: String::from("hardware-simulation-generation"),
-            goal_hint: Some(String::from("selected-target")),
+            logical_name: Cow::Borrowed("hardware-simulation-generation"),
+            goal_hint: Some(Cow::Borrowed("selected-target")),
         },
         sources: vec![DeclaredSourceInput {
-            id: String::from(GENERATED_SOURCE_ID),
+            id: Cow::Borrowed(GENERATED_SOURCE_ID),
             path: request.generated_source_path.clone(),
             nar_blake3: Some(request.generated_source_blake3.clone()),
         }],
@@ -173,46 +170,13 @@ fn validate_request(request: &HardwarePlanRequest) -> Vec<String> {
 
 fn validate_request_identity(request: &HardwarePlanRequest, diagnostics: &mut Vec<String>) {
     let diagnostics_before = diagnostics.len();
-    push_result(
-        diagnostics,
-        validate_typed_ref(TypedRefValidation {
-            value: &request.profile_ref,
-            prefix: PROFILE_REF_PREFIX,
-            field: "profile-ref",
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_typed_ref(TypedRefValidation {
-            value: &request.cohort_ref,
-            prefix: COHORT_REF_PREFIX,
-            field: "cohort-ref",
-        }),
-    );
+    push_result(diagnostics, validate_typed_ref(&request.profile_ref, PROFILE_REF_PREFIX, "profile-ref"));
+    push_result(diagnostics, validate_typed_ref(&request.cohort_ref, COHORT_REF_PREFIX, "cohort-ref"));
     for source_ref in &request.source_refs {
-        push_result(
-            diagnostics,
-            validate_typed_ref(TypedRefValidation {
-                value: source_ref,
-                prefix: OBJECT_REF_PREFIX,
-                field: "source-ref",
-            }),
-        );
+        push_result(diagnostics, validate_typed_ref(source_ref, OBJECT_REF_PREFIX, "source-ref"));
     }
-    push_result(
-        diagnostics,
-        validate_store_path(NamedValue {
-            value: &request.generated_source_path,
-            field: "generated-source-path",
-        }),
-    );
-    push_result(
-        diagnostics,
-        validate_blake3(NamedValue {
-            value: &request.generated_source_blake3,
-            field: "generated-source",
-        }),
-    );
+    push_result(diagnostics, validate_store_path(&request.generated_source_path, "generated-source-path"));
+    push_result(diagnostics, validate_blake3(&request.generated_source_blake3, "generated-source"));
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
 }
@@ -225,13 +189,7 @@ fn validate_request_tool_paths(request: &HardwarePlanRequest, diagnostics: &mut 
         &request.linker_executable,
         &request.runtime_support_path,
     ] {
-        push_result(
-            diagnostics,
-            validate_store_path(NamedValue {
-                value: path,
-                field: "tool-path",
-            }),
-        );
+        push_result(diagnostics, validate_store_path(path, "tool-path"));
     }
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
@@ -244,29 +202,12 @@ fn validate_generated_unit_requests(request: &HardwarePlanRequest, diagnostics: 
         if !unit_ids.insert(unit.id.as_str()) {
             diagnostics.push(String::from("duplicate-generated-unit"));
         }
+        push_result(diagnostics, validate_identifier(&unit.id, "generated-unit-id", request.bounds.max_text_bytes));
         push_result(
             diagnostics,
-            validate_identifier(BoundedValue {
-                value: &unit.id,
-                field: "generated-unit-id",
-                maximum_bytes: request.bounds.max_text_bytes,
-            }),
+            validate_relative_path(&unit.relative_path, "generated-unit-path", request.bounds.max_text_bytes),
         );
-        push_result(
-            diagnostics,
-            validate_relative_path(BoundedValue {
-                value: &unit.relative_path,
-                field: "generated-unit-path",
-                maximum_bytes: request.bounds.max_text_bytes,
-            }),
-        );
-        push_result(
-            diagnostics,
-            validate_blake3(NamedValue {
-                value: &unit.source_blake3,
-                field: "generated-unit-source",
-            }),
-        );
+        push_result(diagnostics, validate_blake3(&unit.source_blake3, "generated-unit-source"));
     }
     debug_assert!(unit_ids.len() <= request.generated_units.len());
     debug_assert!(diagnostics.len() >= diagnostics_before);
@@ -316,7 +257,7 @@ fn build_compile_units(
             ])
             .collect();
         let mut inputs = vec![DynamicInput::Source {
-            source: String::from(GENERATED_SOURCE_ID),
+            source: Cow::Borrowed(GENERATED_SOURCE_ID),
         }];
         inputs.extend(tool_closure_inputs(request));
         units.push(dynamic_unit(DynamicUnitInput {
@@ -361,7 +302,7 @@ fn build_link_unit(
         object_variables.push(format!("\"${key}\""));
         inputs.push(DynamicInput::UnitOutput {
             unit: unit.id.clone(),
-            output: String::from(OUTPUT_NAME),
+            output: Cow::Borrowed(OUTPUT_NAME),
         });
     }
     inputs.extend(tool_closure_inputs(request));
@@ -428,7 +369,7 @@ fn build_smoke_units(
         ]);
         let mut inputs = vec![DynamicInput::UnitOutput {
             unit: link_unit.id.clone(),
-            output: String::from(OUTPUT_NAME),
+            output: Cow::Borrowed(OUTPUT_NAME),
         }];
         inputs.extend(tool_closure_inputs(request));
         let unit = dynamic_unit(DynamicUnitInput {
@@ -471,10 +412,10 @@ fn dynamic_unit(input: DynamicUnitInput<'_>) -> DynamicUnit {
         },
         requested_outputs: vec![String::from(OUTPUT_NAME)],
         policy: DynamicUnitPolicy {
-            sandbox: String::from(INHERIT_POLICY),
-            substitutions: String::from(INHERIT_POLICY),
-            store_prefix: String::from(INHERIT_POLICY),
-            host_paths: String::from(NO_HOST_PATHS_POLICY),
+            sandbox: UnitPolicyValue::Inherit,
+            substitutions: UnitPolicyValue::Inherit,
+            store_prefix: UnitPolicyValue::Inherit,
+            host_paths: UnitPolicyValue::None,
         },
     }
 }
@@ -576,7 +517,7 @@ fn validate_unit_common(unit: &DynamicUnit, request: &HardwarePlanRequest, diagn
     let is_system_valid = unit.derivation.system == SYSTEM_X86_64_LINUX;
     let is_derivation_output_valid = unit.derivation.outputs == expected_outputs;
     let is_requested_output_valid = unit.requested_outputs == expected_outputs;
-    let is_host_path_policy_valid = unit.policy.host_paths == NO_HOST_PATHS_POLICY;
+    let is_host_path_policy_valid = unit.policy.host_paths == UnitPolicyValue::None;
     let is_unit_policy_valid = [
         is_builder_valid,
         is_system_valid,
@@ -594,14 +535,7 @@ fn validate_unit_common(unit: &DynamicUnit, request: &HardwarePlanRequest, diagn
     }
     for (key, value) in &unit.derivation.env {
         let normalized_key = key.to_ascii_lowercase().replace('_', "-");
-        push_result(
-            diagnostics,
-            validate_identifier(BoundedValue {
-                value: &normalized_key,
-                field: "plan-env-key",
-                maximum_bytes: MAX_ENV_KEY_BYTES,
-            }),
-        );
+        push_result(diagnostics, validate_identifier(&normalized_key, "plan-env-key", MAX_ENV_KEY_BYTES));
         let maximum_bytes = if key == "SMOKE_RESULT_JSON" {
             request.bounds.max_plan_bytes
         } else {
@@ -762,13 +696,7 @@ fn validate_tool_closure(request: &HardwarePlanRequest, diagnostics: &mut Vec<St
         diagnostics.push(String::from("tool-closure-path-duplicate"));
     }
     for path in &request.tool_closure_paths {
-        push_result(
-            diagnostics,
-            validate_store_path(NamedValue {
-                value: path,
-                field: "tool-closure-path",
-            }),
-        );
+        push_result(diagnostics, validate_store_path(path, "tool-closure-path"));
         if store_root(path).as_deref() != Ok(path.as_str()) {
             diagnostics.push(String::from("tool-closure-path-not-root"));
         }
@@ -799,13 +727,7 @@ fn validate_runtime_library_paths(request: &HardwarePlanRequest, diagnostics: &m
     let closure_roots = request.tool_closure_paths.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let mut unique_paths = BTreeSet::new();
     for path in &request.runtime_library_paths {
-        push_result(
-            diagnostics,
-            validate_store_path(NamedValue {
-                value: path,
-                field: "runtime-library-path",
-            }),
-        );
+        push_result(diagnostics, validate_store_path(path, "runtime-library-path"));
         if !unique_paths.insert(path.as_str()) {
             diagnostics.push(String::from("runtime-library-path-duplicate"));
         }

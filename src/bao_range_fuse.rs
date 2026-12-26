@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::io;
-use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,10 +23,13 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crunch_bootstrap_core::Blake3Hex;
+use crunch_store::lazy_fuse::mount_readonly_fuse_session;
+use crunch_store::lazy_fuse::readonly_statvfs;
+use crunch_store::lazy_fuse::reject_write_open_flags;
+use crunch_store::lazy_fuse::unmount_readonly_fuse_session;
 use fuse_backend_rs::abi::fuse_abi::Attr;
-use fuse_backend_rs::abi::fuse_abi::CreateIn;
 use fuse_backend_rs::abi::fuse_abi::OpenOptions;
-use fuse_backend_rs::abi::fuse_abi::SetattrValid;
 use fuse_backend_rs::abi::fuse_abi::stat64;
 use fuse_backend_rs::abi::fuse_abi::statvfs64;
 use fuse_backend_rs::api::filesystem::Context;
@@ -35,10 +37,7 @@ use fuse_backend_rs::api::filesystem::DirEntry;
 use fuse_backend_rs::api::filesystem::Entry;
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::filesystem::FsOptions;
-use fuse_backend_rs::api::filesystem::ZeroCopyReader;
 use fuse_backend_rs::api::filesystem::ZeroCopyWriter;
-use fuse_backend_rs::api::server::Server;
-use fuse_backend_rs::transport::FuseChannel;
 use fuse_backend_rs::transport::FuseSession;
 use mantle_iroh_mesh::BAO_CHUNK_GROUP_BYTES;
 use mantle_iroh_mesh::DEFAULT_RANGE_FETCH_TIMEOUT;
@@ -86,7 +85,7 @@ pub struct BaoRangeFileEntry {
     /// POSIX permission bits (write bits are masked: the mount is read-only).
     pub mode: u32,
     /// Lowercase 64-hex BLAKE3 root digest of the full file.
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     /// Live Iroh `BlobTicket` from which 16 KiB Bao chunk groups are fetched on demand.
     pub blob_ticket: String,
 }
@@ -162,16 +161,11 @@ enum NodeKind {
     },
 }
 
-struct Node {
-    ino: u64,
-    kind: NodeKind,
-}
-
 type ChunkCacheMap = BTreeMap<(u64, u64), Arc<Vec<u8>>>;
 
 /// Read-only FUSE 3 filesystem streaming verified 16 KiB Bao chunk groups on demand over Iroh.
 pub struct BaoRangeFuseFs {
-    nodes: Vec<Node>,
+    nodes: Vec<NodeKind>,
     chunk_cache: Mutex<ChunkCacheMap>,
     endpoint: Endpoint,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
@@ -228,11 +222,8 @@ impl BaoRangeFuseFs {
             )));
         }
 
-        let mut nodes = vec![Node {
-            ino: BAO_RANGE_ROOT_INODE,
-            kind: NodeKind::Dir {
-                children: BTreeMap::new(),
-            },
+        let mut nodes = vec![NodeKind::Dir {
+            children: BTreeMap::new(),
         }];
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut files_exposed = 0u64;
@@ -242,16 +233,10 @@ impl BaoRangeFuseFs {
             if !seen.insert(entry.rel_path.as_str()) {
                 return Err(RunError::Build(format!("duplicate manifest rel_path '{}'", entry.rel_path)));
             }
-            if !crate::is_lower_hex_64(&entry.blake3_hex) {
-                return Err(RunError::Build(format!(
-                    "entry '{}' has non-canonical blake3 digest '{}'",
-                    entry.rel_path, entry.blake3_hex
-                )));
-            }
             let ticket = parse_raw_blob_ticket(&entry.blob_ticket)
                 .map_err(|err| RunError::Build(format!("entry '{}' has invalid blob_ticket: {err}", entry.rel_path)))?;
             let ticket_hash_hex = ticket.hash().to_hex().to_string();
-            if ticket_hash_hex != entry.blake3_hex {
+            if ticket_hash_hex != entry.blake3_hex.as_str() {
                 return Err(RunError::Build(format!(
                     "entry '{}' blob_ticket hash '{ticket_hash_hex}' does not match manifest blake3_hex '{}'",
                     entry.rel_path, entry.blake3_hex
@@ -265,13 +250,13 @@ impl BaoRangeFuseFs {
 
             let mut parent_idx = 0usize;
             for dir in dirs {
-                let existing = match &nodes[parent_idx].kind {
+                let existing = match &nodes[parent_idx] {
                     NodeKind::Dir { children } => children.get(*dir).copied(),
                     NodeKind::File { .. } => None,
                 };
                 parent_idx = if let Some(ino) = existing {
-                    let idx = (ino - 1) as usize;
-                    if matches!(nodes[idx].kind, NodeKind::File { .. }) {
+                    let idx = (ino - BAO_RANGE_ROOT_INODE) as usize;
+                    if matches!(nodes[idx], NodeKind::File { .. }) {
                         return Err(RunError::Build(format!(
                             "manifest path '{}' uses file '{dir}' as a directory",
                             entry.rel_path
@@ -279,22 +264,19 @@ impl BaoRangeFuseFs {
                     }
                     idx
                 } else {
-                    let ino = nodes.len() as u64 + 1;
-                    nodes.push(Node {
-                        ino,
-                        kind: NodeKind::Dir {
-                            children: BTreeMap::new(),
-                        },
+                    let ino = nodes.len() as u64 + BAO_RANGE_ROOT_INODE;
+                    nodes.push(NodeKind::Dir {
+                        children: BTreeMap::new(),
                     });
-                    if let NodeKind::Dir { children } = &mut nodes[parent_idx].kind {
+                    if let NodeKind::Dir { children } = &mut nodes[parent_idx] {
                         children.insert((*dir).to_string(), ino);
                     }
-                    (ino - 1) as usize
+                    (ino - BAO_RANGE_ROOT_INODE) as usize
                 };
             }
 
-            let ino = nodes.len() as u64 + 1;
-            if let NodeKind::Dir { children } = &mut nodes[parent_idx].kind {
+            let ino = nodes.len() as u64 + BAO_RANGE_ROOT_INODE;
+            if let NodeKind::Dir { children } = &mut nodes[parent_idx] {
                 if children.contains_key(*file_name) {
                     return Err(RunError::Build(format!(
                         "manifest path '{}' collides with an existing directory",
@@ -303,12 +285,9 @@ impl BaoRangeFuseFs {
                 }
                 children.insert((*file_name).to_string(), ino);
             }
-            nodes.push(Node {
-                ino,
-                kind: NodeKind::File {
-                    entry: entry.clone(),
-                    ticket,
-                },
+            nodes.push(NodeKind::File {
+                entry: entry.clone(),
+                ticket,
             });
             files_exposed = files_exposed.saturating_add(1);
             total_virtual_bytes = total_virtual_bytes.saturating_add(entry.size_bytes);
@@ -367,20 +346,20 @@ impl BaoRangeFuseFs {
         }
     }
 
-    fn node(&self, inode: u64) -> Option<&Node> {
-        let idx = usize::try_from(inode.checked_sub(1)?).ok()?;
+    fn node(&self, inode: u64) -> Option<&NodeKind> {
+        let idx = usize::try_from(inode.checked_sub(BAO_RANGE_ROOT_INODE)?).ok()?;
         self.nodes.get(idx)
     }
 
     fn dir_children(&self, inode: u64) -> io::Result<&BTreeMap<String, u64>> {
-        match &self.node(inode).ok_or_else(|| os_err(libc::ENOENT))?.kind {
+        match self.node(inode).ok_or_else(|| os_err(libc::ENOENT))? {
             NodeKind::Dir { children } => Ok(children),
             NodeKind::File { .. } => Err(os_err(libc::ENOTDIR)),
         }
     }
 
-    fn attr_of(node: &Node) -> Attr {
-        let (size, mode, nlink) = match &node.kind {
+    fn attr_of(ino: u64, kind: &NodeKind) -> Attr {
+        let (size, mode, nlink) = match kind {
             NodeKind::Dir { .. } => (0, libc::S_IFDIR | 0o555, 2),
             NodeKind::File { entry, .. } => {
                 let perms = (entry.mode & 0o555) | 0o400;
@@ -388,7 +367,7 @@ impl BaoRangeFuseFs {
             }
         };
         Attr {
-            ino: node.ino,
+            ino,
             size,
             blocks: size.div_ceil(STAT_SECTOR_BYTES),
             atime: BAO_RANGE_MTIME_SECS,
@@ -407,19 +386,19 @@ impl BaoRangeFuseFs {
         }
     }
 
-    fn entry_of(node: &Node) -> Entry {
+    fn entry_of(ino: u64, kind: &NodeKind) -> Entry {
         Entry {
-            inode: node.ino,
+            inode: ino,
             generation: 0,
-            attr: Self::attr_of(node).into(),
+            attr: Self::attr_of(ino, kind).into(),
             attr_flags: 0,
             attr_timeout: Duration::MAX,
             entry_timeout: Duration::MAX,
         }
     }
 
-    fn dirent_type(node: &Node) -> u32 {
-        match node.kind {
+    fn dirent_type(kind: &NodeKind) -> u32 {
+        match kind {
             NodeKind::Dir { .. } => u32::from(libc::DT_DIR),
             NodeKind::File { .. } => u32::from(libc::DT_REG),
         }
@@ -518,9 +497,9 @@ impl FileSystem for BaoRangeFuseFs {
         let Ok(name_str) = name.to_str() else {
             return Err(os_err(libc::ENOENT));
         };
-        let ino = children.get(name_str).ok_or_else(|| os_err(libc::ENOENT))?;
-        let node = self.node(*ino).ok_or_else(|| os_err(libc::ENOENT))?;
-        Ok(Self::entry_of(node))
+        let ino = *children.get(name_str).ok_or_else(|| os_err(libc::ENOENT))?;
+        let node = self.node(ino).ok_or_else(|| os_err(libc::ENOENT))?;
+        Ok(Self::entry_of(ino, node))
     }
 
     fn getattr(
@@ -530,7 +509,7 @@ impl FileSystem for BaoRangeFuseFs {
         _handle: Option<Self::Handle>,
     ) -> io::Result<(stat64, Duration)> {
         let node = self.node(inode).ok_or_else(|| os_err(libc::ENOENT))?;
-        Ok((Self::attr_of(node).into(), Duration::MAX))
+        Ok((Self::attr_of(inode, node).into(), Duration::MAX))
     }
 
     fn opendir(
@@ -589,16 +568,12 @@ impl FileSystem for BaoRangeFuseFs {
                     type_: Self::dirent_type(node),
                     name: name.as_bytes(),
                 },
-                Self::entry_of(node),
+                Self::entry_of(*ino, node),
             )?;
             if written == 0 {
                 break;
             }
         }
-        Ok(())
-    }
-
-    fn releasedir(&self, _ctx: &Context, _inode: Self::Inode, _flags: u32, _handle: Self::Handle) -> io::Result<()> {
         Ok(())
     }
 
@@ -609,14 +584,8 @@ impl FileSystem for BaoRangeFuseFs {
         flags: u32,
         _fuse_flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
-        let accmode = (flags as libc::c_int) & libc::O_ACCMODE;
-        if accmode == libc::O_WRONLY
-            || accmode == libc::O_RDWR
-            || ((flags as libc::c_int) & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0
-        {
-            return Err(os_err(libc::EROFS));
-        }
-        match &self.node(inode).ok_or_else(|| os_err(libc::ENOENT))?.kind {
+        reject_write_open_flags(flags)?;
+        match self.node(inode).ok_or_else(|| os_err(libc::ENOENT))? {
             NodeKind::Dir { .. } => Err(os_err(libc::EISDIR)),
             // DIRECT_IO disables speculative kernel readahead so every read(offset, size)
             // faults ONLY the minimal touched 16 KiB Bao chunk groups and consults our
@@ -636,8 +605,7 @@ impl FileSystem for BaoRangeFuseFs {
         _lock_owner: Option<u64>,
         _flags: u32,
     ) -> io::Result<usize> {
-        let node = self.node(inode).ok_or_else(|| os_err(libc::ENOENT))?;
-        let NodeKind::File { entry, ticket } = &node.kind else {
+        let NodeKind::File { entry, ticket } = self.node(inode).ok_or_else(|| os_err(libc::ENOENT))? else {
             return Err(os_err(libc::EISDIR));
         };
         if size == 0 || offset >= entry.size_bytes {
@@ -667,138 +635,11 @@ impl FileSystem for BaoRangeFuseFs {
         Ok(out.len())
     }
 
-    fn release(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _flags: u32,
-        _handle: Self::Handle,
-        _flush: bool,
-        _flock_release: bool,
-        _lock_owner: Option<u64>,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-
     fn statfs(&self, _ctx: &Context, _inode: Self::Inode) -> io::Result<statvfs64> {
-        // SAFETY: `statvfs64` is a plain C struct with only POD integer fields.
-        let mut st: statvfs64 = unsafe { mem::zeroed() };
-        let blk = u64::from(FUSE_BLKSIZE);
-        st.f_bsize = blk;
-        st.f_frsize = blk;
-        st.f_files = self.nodes.len() as u64;
-        st.f_flag = libc::ST_RDONLY;
-        st.f_namemax = MAX_COMPONENT_BYTES as u64;
-        Ok(st)
+        Ok(readonly_statvfs(FUSE_BLKSIZE, 0, self.nodes.len() as u64, MAX_COMPONENT_BYTES as u64))
     }
 
-    fn setattr(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _attr: stat64,
-        _handle: Option<Self::Handle>,
-        _valid: SetattrValid,
-    ) -> io::Result<(stat64, Duration)> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn symlink(&self, _ctx: &Context, _linkname: &CStr, _parent: Self::Inode, _name: &CStr) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn mknod(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _name: &CStr,
-        _mode: u32,
-        _rdev: u32,
-        _umask: u32,
-    ) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn mkdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr, _mode: u32, _umask: u32) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn unlink(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn rmdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn rename(
-        &self,
-        _ctx: &Context,
-        _olddir: Self::Inode,
-        _oldname: &CStr,
-        _newdir: Self::Inode,
-        _newname: &CStr,
-        _flags: u32,
-    ) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn link(&self, _ctx: &Context, _inode: Self::Inode, _newparent: Self::Inode, _newname: &CStr) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn create(
-        &self,
-        _ctx: &Context,
-        _parent: Self::Inode,
-        _name: &CStr,
-        _args: CreateIn,
-    ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn write(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _handle: Self::Handle,
-        _r: &mut dyn ZeroCopyReader,
-        _size: u32,
-        _offset: u64,
-        _lock_owner: Option<u64>,
-        _delayed_write: bool,
-        _flags: u32,
-        _fuse_flags: u32,
-    ) -> io::Result<usize> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn fallocate(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _handle: Self::Handle,
-        _mode: u32,
-        _offset: u64,
-        _length: u64,
-    ) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn setxattr(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _name: &CStr,
-        _value: &[u8],
-        _flags: u32,
-    ) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn removexattr(&self, _ctx: &Context, _inode: Self::Inode, _name: &CStr) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
+    crunch_store::impl_readonly_fuse_ops!();
 }
 
 /// Active FUSE 3 mount of a [`BaoRangeFuseFs`].
@@ -839,33 +680,13 @@ impl BaoRangeMountHandle {
     }
 
     fn unmount_inner(&self) -> Result<(), RunError> {
-        let maybe_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let mut first_err: Option<RunError> = None;
-        if let Some(mut session) = maybe_session {
-            if let Err(err) = session.umount() {
-                first_err = Some(RunError::Internal(format!(
-                    "unmounting bao-range FUSE at {}: {err}",
-                    self.mountpoint.display()
-                )));
-            }
-            if let Err(err) = session.wake()
-                && first_err.is_none()
-            {
-                first_err = Some(RunError::Internal(format!(
-                    "waking bao-range FUSE workers at {}: {err}",
-                    self.mountpoint.display()
-                )));
-            }
-            drop(session);
-        }
-        let workers = mem::take(&mut *self.workers.lock().unwrap_or_else(PoisonError::into_inner));
-        for worker in workers {
-            let _ = worker.join();
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        unmount_readonly_fuse_session(
+            &self.session,
+            &self.workers,
+            &self.mountpoint,
+            "bao-range FUSE",
+            RunError::Internal,
+        )
     }
 }
 
@@ -877,32 +698,6 @@ impl Drop for BaoRangeMountHandle {
                 error = %err.message(),
                 "failed to unmount bao-range FUSE on drop"
             );
-        }
-    }
-}
-
-fn serve_fuse_channel(server: Arc<Server<Arc<BaoRangeFuseFs>>>, mut channel: FuseChannel) {
-    loop {
-        match channel.get_request() {
-            Ok(Some((reader, writer))) => {
-                if let Err(err) = server.handle_message(reader, writer.into(), None, None) {
-                    match err {
-                        fuse_backend_rs::Error::EncodeMessage(io_err)
-                            if matches!(io_err.raw_os_error(), Some(libc::EBADFD | libc::ENODEV)) =>
-                        {
-                            break;
-                        }
-                        other => {
-                            tracing::warn!(error = ?other, "bao-range FUSE request handler error");
-                        }
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                tracing::debug!(error = ?err, "bao-range FUSE channel stopped");
-                break;
-            }
         }
     }
 }
@@ -927,49 +722,16 @@ pub fn mount_bao_range_fuse_with_options(
     loopback_only: bool,
     fetch_timeout: Duration,
 ) -> Result<BaoRangeMountHandle, RunError> {
-    let thread_count = num_threads.max(1);
     let fs = Arc::new(BaoRangeFuseFs::with_options(manifest, relay_enabled, loopback_only, fetch_timeout)?);
-    let server = Arc::new(Server::new(Arc::clone(&fs)));
-
-    let mut session = FuseSession::new_with_autounmount(mountpoint, FUSE_FS_NAME, "", true, true).map_err(|err| {
-        RunError::Internal(format!("initializing bao-range FUSE session at {}: {err}", mountpoint.display()))
-    })?;
-    session.set_allow_other(false);
-    session
-        .mount()
-        .map_err(|err| RunError::Internal(format!("mounting bao-range FUSE at {}: {err}", mountpoint.display())))?;
-    let canonical_mountpoint = session.mountpoint().to_path_buf();
-
-    let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
-    for idx in 0..thread_count {
-        let failure = match session.new_channel() {
-            Ok(channel) => {
-                let server_clone = Arc::clone(&server);
-                match std::thread::Builder::new()
-                    .name(format!("mantle-baorange-fuse-{idx}"))
-                    .spawn(move || serve_fuse_channel(server_clone, channel))
-                {
-                    Ok(handle) => {
-                        workers.push(handle);
-                        None
-                    }
-                    Err(err) => Some(format!("spawning bao-range FUSE worker #{idx}: {err}")),
-                }
-            }
-            Err(err) => {
-                Some(format!("creating bao-range FUSE channel #{idx} at {}: {err}", canonical_mountpoint.display()))
-            }
-        };
-        if let Some(message) = failure {
-            let _ = session.umount();
-            let _ = session.wake();
-            drop(session);
-            for worker in workers {
-                let _ = worker.join();
-            }
-            return Err(RunError::Internal(message));
-        }
-    }
+    let (canonical_mountpoint, session, workers) = mount_readonly_fuse_session(
+        Arc::clone(&fs),
+        mountpoint,
+        FUSE_FS_NAME,
+        "mantle-baorange-fuse",
+        "bao-range FUSE",
+        num_threads,
+        RunError::Internal,
+    )?;
 
     Ok(BaoRangeMountHandle {
         mountpoint: canonical_mountpoint,
@@ -1007,7 +769,7 @@ mod tests {
                 rel_path: "data/weights.bin".to_string(),
                 size_bytes: 262_144,
                 mode: 0o644,
-                blake3_hex: "a".repeat(64),
+                blake3_hex: Blake3Hex::new("a".repeat(64)).expect("valid blake3"),
                 blob_ticket: "not-a-valid-ticket".to_string(),
             }],
         };
@@ -1042,7 +804,7 @@ mod tests {
                 rel_path: "models/blob256k.bin".to_string(),
                 size_bytes: payload.len() as u64,
                 mode: 0o644,
-                blake3_hex: share.hash_hex.clone(),
+                blake3_hex: Blake3Hex::new(share.hash_hex.clone()).expect("valid blake3"),
                 blob_ticket: share.ticket.clone(),
             }],
         };

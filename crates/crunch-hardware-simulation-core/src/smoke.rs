@@ -4,13 +4,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::digest::ACTION_REF_PREFIX;
-use crate::digest::BoundedValue;
 use crate::digest::COHORT_REF_PREFIX;
 use crate::digest::LOG_REF_PREFIX;
 use crate::digest::OBJECT_REF_PREFIX;
 use crate::digest::PROFILE_REF_PREFIX;
 use crate::digest::SIMULATOR_REF_PREFIX;
-use crate::digest::TypedRefValidation;
 use crate::digest::digest_ref;
 use crate::digest::validate_identifier;
 use crate::digest::validate_typed_ref;
@@ -38,13 +36,6 @@ pub struct SuccessfulSmokeResultInput<'a> {
 pub struct SmokeValidationLimits {
     pub maximum_text_bytes: u32,
     pub maximum_log_bytes: u32,
-}
-
-#[derive(Clone, Copy)]
-struct TextValidation<'a> {
-    value: &'a str,
-    field: &'a str,
-    maximum_bytes: u32,
 }
 
 pub fn successful_smoke_result(input: SuccessfulSmokeResultInput<'_>) -> Result<HardwareSmokeResult, Vec<String>> {
@@ -125,32 +116,13 @@ fn validate_smoke_content(result: &HardwareSmokeResult, maximum_text_bytes: u32,
     if result.schema != SMOKE_RESULT_SCHEMA {
         diagnostics.push(String::from("smoke-result-schema-unsupported"));
     }
-    push_result(
-        diagnostics,
-        validate_identifier(BoundedValue {
-            value: &result.case_id,
-            field: "smoke-case-id",
-            maximum_bytes: maximum_text_bytes,
-        }),
-    );
-    for input in [
-        TextValidation {
-            value: &result.input,
-            field: "smoke-input",
-            maximum_bytes: maximum_text_bytes,
-        },
-        TextValidation {
-            value: &result.expected,
-            field: "smoke-expected",
-            maximum_bytes: maximum_text_bytes,
-        },
-        TextValidation {
-            value: &result.observed,
-            field: "smoke-observed",
-            maximum_bytes: maximum_text_bytes,
-        },
+    push_result(diagnostics, validate_identifier(&result.case_id, "smoke-case-id", maximum_text_bytes));
+    for (value, field) in [
+        (&result.input, "smoke-input"),
+        (&result.expected, "smoke-expected"),
+        (&result.observed, "smoke-observed"),
     ] {
-        validate_text(input, diagnostics);
+        validate_text(value, field, maximum_text_bytes, diagnostics);
     }
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
@@ -158,29 +130,13 @@ fn validate_smoke_content(result: &HardwareSmokeResult, maximum_text_bytes: u32,
 
 fn validate_smoke_identity_refs(result: &HardwareSmokeResult, diagnostics: &mut Vec<String>) {
     let diagnostics_before = diagnostics.len();
-    for input in [
-        TypedRefValidation {
-            value: &result.simulator_ref,
-            prefix: SIMULATOR_REF_PREFIX,
-            field: "simulator-ref",
-        },
-        TypedRefValidation {
-            value: &result.action_ref,
-            prefix: ACTION_REF_PREFIX,
-            field: "action-ref",
-        },
-        TypedRefValidation {
-            value: &result.profile_ref,
-            prefix: PROFILE_REF_PREFIX,
-            field: "profile-ref",
-        },
-        TypedRefValidation {
-            value: &result.cohort_ref,
-            prefix: COHORT_REF_PREFIX,
-            field: "cohort-ref",
-        },
+    for (value, prefix, field) in [
+        (&result.simulator_ref, SIMULATOR_REF_PREFIX, "simulator-ref"),
+        (&result.action_ref, ACTION_REF_PREFIX, "action-ref"),
+        (&result.profile_ref, PROFILE_REF_PREFIX, "profile-ref"),
+        (&result.cohort_ref, COHORT_REF_PREFIX, "cohort-ref"),
     ] {
-        push_result(diagnostics, validate_typed_ref(input));
+        push_result(diagnostics, validate_typed_ref(value, prefix, field));
     }
     debug_assert!(diagnostics.len() >= diagnostics_before);
     debug_assert!(diagnostics[diagnostics_before..].iter().all(|diagnostic| !diagnostic.is_empty()));
@@ -193,14 +149,7 @@ fn validate_source_refs(source_refs: &[String], diagnostics: &mut Vec<String>) {
     }
     let mut unique = BTreeSet::new();
     for source_ref in source_refs {
-        push_result(
-            diagnostics,
-            validate_typed_ref(TypedRefValidation {
-                value: source_ref,
-                prefix: OBJECT_REF_PREFIX,
-                field: "source-ref",
-            }),
-        );
+        push_result(diagnostics, validate_typed_ref(source_ref, OBJECT_REF_PREFIX, "source-ref"));
         if !unique.insert(source_ref.as_str()) {
             diagnostics.push(String::from("smoke-source-ref-duplicate"));
         }
@@ -227,28 +176,21 @@ fn validate_verdict_exit_agreement(result: &HardwareSmokeResult, diagnostics: &m
     debug_assert_eq!(is_exit_success, result.process_exit_code == 0);
 }
 
-fn validate_text(input: TextValidation<'_>, diagnostics: &mut Vec<String>) {
-    if input.value.is_empty() {
-        diagnostics.push(alloc::format!("{}-empty", input.field));
+fn validate_text(value: &str, field: &str, maximum_bytes: u32, diagnostics: &mut Vec<String>) {
+    if value.is_empty() {
+        diagnostics.push(alloc::format!("{field}-empty"));
     }
-    let is_too_large = match u32::try_from(input.value.len()) {
-        Ok(value_bytes) => value_bytes > input.maximum_bytes,
+    let is_too_large = match u32::try_from(value.len()) {
+        Ok(value_bytes) => value_bytes > maximum_bytes,
         Err(_) => true,
     };
     if is_too_large {
-        diagnostics.push(alloc::format!("{}-too-large", input.field));
+        diagnostics.push(alloc::format!("{field}-too-large"));
     }
 }
 
 fn validate_log(log: &crate::model::BoundedLogRef, field: &str, maximum_bytes: u32, diagnostics: &mut Vec<String>) {
-    push_result(
-        diagnostics,
-        validate_typed_ref(TypedRefValidation {
-            value: &log.log_ref,
-            prefix: LOG_REF_PREFIX,
-            field,
-        }),
-    );
+    push_result(diagnostics, validate_typed_ref(&log.log_ref, LOG_REF_PREFIX, field));
     if log.byte_count > maximum_bytes {
         diagnostics.push(alloc::format!("{field}-byte-bound-exceeded"));
     }

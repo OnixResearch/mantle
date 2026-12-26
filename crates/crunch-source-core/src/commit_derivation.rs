@@ -1,4 +1,5 @@
-//! Commit-derivation (`mantle.vcs.commit-derivation.v1`) contract admission and canonical `drv_id` hashing.
+//! Commit-derivation (`mantle.vcs.commit-derivation.v1`) contract admission and canonical `drv_id`
+//! hashing.
 
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
@@ -92,10 +93,11 @@ impl CommitDerivationV1 {
 
     /// Classify parent arity (`0` = root, `1` = linear, `>= 2` = merge).
     pub fn topology(&self) -> CommitDerivationTopology {
+        use CommitDerivationTopology::*;
         match self.parent_tree_ids.len() {
-            0 => CommitDerivationTopology::Root,
-            1 => CommitDerivationTopology::Linear,
-            parent_count => CommitDerivationTopology::Merge { parent_count },
+            0 => Root,
+            1 => Linear,
+            parent_count => Merge { parent_count },
         }
     }
 }
@@ -124,10 +126,7 @@ pub struct CommitDerivationAdmissionResult {
 
 /// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal BLAKE3 digest.
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Admit a `CommitDerivationV1`, returning ordered fail-closed diagnostics on any violation.
@@ -142,7 +141,7 @@ pub fn admit_commit_derivation(derivation: &CommitDerivationV1) -> CommitDerivat
     if !diagnostics.is_empty() {
         return CommitDerivationAdmissionResult {
             admitted: None,
-            diagnostics: ordered(diagnostics),
+            diagnostics: crate::model::ordered(diagnostics),
         };
     }
 
@@ -342,8 +341,10 @@ impl CanonicalFrame {
     }
 
     fn bytes(&mut self, label: &str, value: &[u8]) {
-        self.part(label.as_bytes());
-        self.part(value);
+        for slice in [label.as_bytes(), value] {
+            let length = u64::try_from(slice.len()).unwrap_or(u64::MAX);
+            self.0.update(&length.to_le_bytes()).update(slice);
+        }
     }
 
     fn text(&mut self, label: &str, value: &str) {
@@ -353,12 +354,6 @@ impl CanonicalFrame {
     fn count(&mut self, label: &str, count: usize) {
         let encoded = u64::try_from(count).unwrap_or(u64::MAX);
         self.bytes(label, &encoded.to_le_bytes());
-    }
-
-    fn part(&mut self, value: &[u8]) {
-        let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        self.0.update(&length.to_le_bytes());
-        self.0.update(value);
     }
 
     fn finish(self) -> Blake3Digest {
@@ -407,13 +402,6 @@ fn diagnostic(code: &str, subject: &str, message: &str) -> SourceDiagnostic {
         subject: String::from(subject),
         message: String::from(message),
     }
-}
-
-fn ordered(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
-    diagnostics.sort_by(|left, right| (&left.code, &left.subject).cmp(&(&right.code, &right.subject)));
-    diagnostics.dedup();
-    debug_assert!(!diagnostics.is_empty());
-    diagnostics
 }
 
 #[cfg(test)]

@@ -57,31 +57,27 @@ impl Default for PushCompression {
 }
 
 impl PushCompression {
+    const fn wire_metadata(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::None => ("none", ".nar", "application/x-nix-nar"),
+            Self::Zstd { .. } => ("zstd", ".nar.zst", "application/zstd"),
+            Self::Xz { .. } => ("xz", ".nar.xz", "application/x-xz"),
+        }
+    }
+
     /// Nix `.narinfo` `Compression:` header value.
     pub fn narinfo_name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Zstd { .. } => "zstd",
-            Self::Xz { .. } => "xz",
-        }
+        self.wire_metadata().0
     }
 
     /// NAR filename extension (including leading `.nar`).
     pub fn file_extension(self) -> &'static str {
-        match self {
-            Self::None => ".nar",
-            Self::Zstd { .. } => ".nar.zst",
-            Self::Xz { .. } => ".nar.xz",
-        }
+        self.wire_metadata().1
     }
 
     /// HTTP `Content-Type` header for uploaded NAR objects.
     pub fn content_type(self) -> &'static str {
-        match self {
-            Self::None => "application/x-nix-nar",
-            Self::Zstd { .. } => "application/zstd",
-            Self::Xz { .. } => "application/x-xz",
-        }
+        self.wire_metadata().2
     }
 }
 
@@ -174,12 +170,7 @@ pub struct PushSummary {
 }
 
 /// Record of a single pushed store path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PushedPath {
-    pub store_path: String,
-    pub nar_hash_hex: String,
-    pub nar_size: u64,
-}
+pub type PushedPath = crate::pull::PulledPath;
 
 /// Export selected PathInfo entries to a flat Nix binary cache directory (uncompressed, legacy
 /// API).
@@ -981,34 +972,7 @@ pub struct SigV4SignedRequest {
     pub headers: BTreeMap<String, String>,
 }
 
-/// Pure-Rust HMAC-SHA256 implemented directly over `sha2::Sha256` (zero external crates).
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
-}
+pub use crate::cache_auth::hmac_sha256;
 
 /// Sign an S3 HTTP request using AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
 pub fn sign_sigv4_request(
@@ -1019,163 +983,47 @@ pub fn sign_sigv4_request(
     credentials: &S3Credentials,
     amz_date: &str,
 ) -> Result<SigV4SignedRequest, Error> {
-    if amz_date.len() < 8 {
-        return Err(Error::Export(format!("invalid AWS x-amz-date '{amz_date}'")));
-    }
-    let date_stamp = &amz_date[..8];
-    let host_header = match (url.host_str(), url.port()) {
-        (Some(host), Some(port)) => format!("{host}:{port}"),
-        (Some(host), None) => host.to_string(),
-        (None, _) => return Err(Error::Export(format!("S3 URL '{url}' has no host"))),
-    };
-
     let payload_sha256: [u8; 32] = Sha256::digest(body).into();
     let payload_sha256_hex = data_encoding::HEXLOWER.encode(&payload_sha256);
+    let auth_creds = crate::cache_auth::S3Credentials {
+        access_key_id: credentials.access_key_id.clone(),
+        secret_access_key: credentials.secret_access_key.clone(),
+        session_token: credentials.session_token.clone(),
+        region: Some(region.to_string()),
+        endpoint_url: None,
+    };
+    let signed = crate::cache_auth::sign_aws_sigv4_at(
+        method,
+        url,
+        region,
+        crate::cache_auth::AWS_S3_SERVICE,
+        &auth_creds,
+        &payload_sha256_hex,
+        amz_date,
+    )?;
 
-    let canonical_uri = aws_uri_encode_path(url.path());
-    let canonical_querystring = aws_canonical_query_string(url);
-
-    let mut canonical_headers_map: BTreeMap<String, String> = BTreeMap::new();
-    canonical_headers_map.insert("host".to_string(), host_header);
-    canonical_headers_map.insert("x-amz-content-sha256".to_string(), payload_sha256_hex.clone());
-    canonical_headers_map.insert("x-amz-date".to_string(), amz_date.to_string());
-    if let Some(ref token) = credentials.session_token {
-        canonical_headers_map.insert("x-amz-security-token".to_string(), token.trim().to_string());
-    }
-
-    let mut canonical_headers = String::new();
-    let mut signed_header_names: Vec<&str> = Vec::with_capacity(canonical_headers_map.len());
-    for (k, v) in &canonical_headers_map {
-        canonical_headers.push_str(k);
-        canonical_headers.push(':');
-        canonical_headers.push_str(v);
-        canonical_headers.push('\n');
-        signed_header_names.push(k.as_str());
-    }
-    let signed_headers = signed_header_names.join(";");
-
-    let canonical_request = format!(
-        "{method}\n{canonical_uri}\n{canonical_querystring}\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
-    );
-    let canonical_request_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(canonical_request.as_bytes()));
-
-    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
-    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
-
-    let k_secret = format!("AWS4{}", credentials.secret_access_key);
-    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"s3");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = data_encoding::HEXLOWER.encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        credentials.access_key_id
-    );
+    let date_stamp = &amz_date[..8];
+    let canonical_request_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(signed.canonical_request.as_bytes()));
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{date_stamp}/{region}/s3/aws4_request\n{canonical_request_hash}");
 
     let mut headers = BTreeMap::new();
-    headers.insert("authorization".to_string(), authorization.clone());
-    headers.insert("x-amz-content-sha256".to_string(), payload_sha256_hex.clone());
-    headers.insert("x-amz-date".to_string(), amz_date.to_string());
-    if let Some(ref token) = credentials.session_token {
+    headers.insert("authorization".to_string(), signed.authorization.clone());
+    headers.insert("x-amz-content-sha256".to_string(), signed.content_sha256.clone());
+    headers.insert("x-amz-date".to_string(), signed.amz_date.clone());
+    if let Some(ref token) = signed.security_token {
         headers.insert("x-amz-security-token".to_string(), token.trim().to_string());
     }
 
     Ok(SigV4SignedRequest {
-        authorization,
-        amz_date: amz_date.to_string(),
-        payload_sha256_hex,
-        signed_headers,
-        canonical_request,
+        authorization: signed.authorization,
+        amz_date: signed.amz_date,
+        payload_sha256_hex: signed.content_sha256,
+        signed_headers: signed.signed_headers,
+        canonical_request: signed.canonical_request,
         string_to_sign,
         headers,
     })
-}
-
-fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        let is_unreserved =
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') || (!encode_slash && b == b'/');
-        if is_unreserved {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn aws_percent_decode_segment(segment: &str) -> Vec<u8> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
-        {
-            out.push((hi << 4) | lo);
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    out
-}
-
-fn aws_uri_encode_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn aws_uri_encode_path(path: &str) -> String {
-    if path.is_empty() {
-        return "/".to_string();
-    }
-    let mut out = String::with_capacity(path.len());
-    for (idx, segment) in path.split('/').enumerate() {
-        if idx > 0 {
-            out.push('/');
-        }
-        let decoded = aws_percent_decode_segment(segment);
-        out.push_str(&aws_uri_encode_bytes(&decoded));
-    }
-    if !out.starts_with('/') {
-        out.insert(0, '/');
-    }
-    out
-}
-
-fn aws_canonical_query_string(url: &Url) -> String {
-    let mut pairs: Vec<(String, String)> =
-        url.query_pairs().map(|(k, v)| (aws_uri_encode(&k, true), aws_uri_encode(&v, true))).collect();
-    pairs.sort();
-    pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
 }
 
 fn current_amz_date() -> String {

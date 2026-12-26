@@ -17,7 +17,6 @@ use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use serde::Deserialize;
@@ -2198,28 +2197,38 @@ fn empty_digest() -> String {
     "0".repeat(BLAKE3_HEX_LENGTH)
 }
 
+const DOMAIN_NON_CLAIMS: &[&str] = &[
+    "domain-class-is-not-package-trust",
+    "composition-is-not-package-correctness",
+    "validation-is-not-reproducibility",
+    "external-corpus-is-not-broad-compatibility",
+    "catalog-evidence-is-not-release-eligibility",
+];
+
+const VALIDATION_NON_CLAIMS: &[&str] = &[
+    "validation-success-is-not-package-correctness",
+    "validation-failure-does-not-change-package-bytes",
+    "validation-receipt-is-not-release-eligibility",
+    "realization-receipt-is-not-reproducibility",
+    "validation-policy-is-bounded-to-recorded-inputs",
+];
+
+pub(crate) fn owned_strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| String::from(*item)).collect()
+}
+
 fn domain_non_claims() -> Vec<String> {
-    vec![
-        "domain-class-is-not-package-trust".into(),
-        "composition-is-not-package-correctness".into(),
-        "validation-is-not-reproducibility".into(),
-        "external-corpus-is-not-broad-compatibility".into(),
-        "catalog-evidence-is-not-release-eligibility".into(),
-    ]
+    owned_strings(DOMAIN_NON_CLAIMS)
 }
 
 fn validation_non_claims() -> Vec<String> {
-    vec![
-        "validation-success-is-not-package-correctness".into(),
-        "validation-failure-does-not-change-package-bytes".into(),
-        "validation-receipt-is-not-release-eligibility".into(),
-        "realization-receipt-is-not-reproducibility".into(),
-        "validation-policy-is-bounded-to-recorded-inputs".into(),
-    ]
+    owned_strings(VALIDATION_NON_CLAIMS)
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

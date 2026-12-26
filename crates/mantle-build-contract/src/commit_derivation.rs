@@ -157,7 +157,7 @@ impl core::error::Error for CommitDerivationError {}
 /// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validate a `CommitDerivationV1` fail-closed.

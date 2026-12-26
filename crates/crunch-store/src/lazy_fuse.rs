@@ -20,9 +20,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fuse_backend_rs::abi::fuse_abi::Attr;
-use fuse_backend_rs::abi::fuse_abi::CreateIn;
 use fuse_backend_rs::abi::fuse_abi::OpenOptions;
-use fuse_backend_rs::abi::fuse_abi::SetattrValid;
 use fuse_backend_rs::abi::fuse_abi::stat64;
 use fuse_backend_rs::abi::fuse_abi::statvfs64;
 use fuse_backend_rs::api::filesystem::Context;
@@ -30,7 +28,6 @@ use fuse_backend_rs::api::filesystem::DirEntry;
 use fuse_backend_rs::api::filesystem::Entry;
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::filesystem::FsOptions;
-use fuse_backend_rs::api::filesystem::ZeroCopyReader;
 use fuse_backend_rs::api::filesystem::ZeroCopyWriter;
 use fuse_backend_rs::api::server::Server;
 use fuse_backend_rs::transport::FuseChannel;
@@ -56,6 +53,215 @@ const STAT_SECTOR_BYTES: u64 = 512;
 
 fn os_err(code: libc::c_int) -> io::Error {
     io::Error::from_raw_os_error(code)
+}
+
+/// Fail closed with `EROFS` for mutating operations on read-only FUSE filesystems.
+pub fn erofs<T>() -> io::Result<T> {
+    Err(os_err(libc::EROFS))
+}
+
+/// Reject open flags that request write, create, truncate, or append access with `EROFS`.
+pub fn reject_write_open_flags(flags: u32) -> io::Result<()> {
+    let flags = flags as libc::c_int;
+    let accmode = flags & libc::O_ACCMODE;
+    if accmode == libc::O_WRONLY
+        || accmode == libc::O_RDWR
+        || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0
+    {
+        return erofs();
+    }
+    Ok(())
+}
+
+/// Populate a read-only [`statvfs64`] structure with canonical zero free blocks/inodes.
+pub fn readonly_statvfs(blksize: u32, blocks: u64, files: u64, namemax: u64) -> statvfs64 {
+    // SAFETY: `statvfs64` is a plain C struct with only POD integer fields.
+    let mut st: statvfs64 = unsafe { mem::zeroed() };
+    let blk = u64::from(blksize);
+    st.f_bsize = blk;
+    st.f_frsize = blk;
+    st.f_blocks = blocks;
+    st.f_files = files;
+    st.f_flag = libc::ST_RDONLY;
+    st.f_namemax = namemax;
+    st
+}
+
+/// Emit the standard no-op `release`/`releasedir` and fail-closed `EROFS` mutating
+/// [`fuse_backend_rs::api::filesystem::FileSystem`] trait methods for read-only FUSE mounts.
+#[macro_export]
+macro_rules! impl_readonly_fuse_ops {
+    () => {
+        fn releasedir(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _flags: u32,
+            _handle: Self::Handle,
+        ) -> ::std::io::Result<()> {
+            Ok(())
+        }
+
+        fn release(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _flags: u32,
+            _handle: Self::Handle,
+            _flush: bool,
+            _flock_release: bool,
+            _lock_owner: Option<u64>,
+        ) -> ::std::io::Result<()> {
+            Ok(())
+        }
+
+        fn setattr(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _attr: fuse_backend_rs::abi::fuse_abi::stat64,
+            _handle: Option<Self::Handle>,
+            _valid: fuse_backend_rs::abi::fuse_abi::SetattrValid,
+        ) -> ::std::io::Result<(fuse_backend_rs::abi::fuse_abi::stat64, ::std::time::Duration)> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn symlink(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _linkname: &::std::ffi::CStr,
+            _parent: Self::Inode,
+            _name: &::std::ffi::CStr,
+        ) -> ::std::io::Result<fuse_backend_rs::api::filesystem::Entry> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn mknod(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _name: &::std::ffi::CStr,
+            _mode: u32,
+            _rdev: u32,
+            _umask: u32,
+        ) -> ::std::io::Result<fuse_backend_rs::api::filesystem::Entry> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn mkdir(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _parent: Self::Inode,
+            _name: &::std::ffi::CStr,
+            _mode: u32,
+            _umask: u32,
+        ) -> ::std::io::Result<fuse_backend_rs::api::filesystem::Entry> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn unlink(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _parent: Self::Inode,
+            _name: &::std::ffi::CStr,
+        ) -> ::std::io::Result<()> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn rmdir(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _parent: Self::Inode,
+            _name: &::std::ffi::CStr,
+        ) -> ::std::io::Result<()> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn rename(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _olddir: Self::Inode,
+            _oldname: &::std::ffi::CStr,
+            _newdir: Self::Inode,
+            _newname: &::std::ffi::CStr,
+            _flags: u32,
+        ) -> ::std::io::Result<()> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn link(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _newparent: Self::Inode,
+            _newname: &::std::ffi::CStr,
+        ) -> ::std::io::Result<fuse_backend_rs::api::filesystem::Entry> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn create(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _parent: Self::Inode,
+            _name: &::std::ffi::CStr,
+            _args: fuse_backend_rs::abi::fuse_abi::CreateIn,
+        ) -> ::std::io::Result<(
+            fuse_backend_rs::api::filesystem::Entry,
+            Option<Self::Handle>,
+            fuse_backend_rs::abi::fuse_abi::OpenOptions,
+            Option<u32>,
+        )> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn write(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _handle: Self::Handle,
+            _r: &mut dyn fuse_backend_rs::api::filesystem::ZeroCopyReader,
+            _size: u32,
+            _offset: u64,
+            _lock_owner: Option<u64>,
+            _delayed_write: bool,
+            _flags: u32,
+            _fuse_flags: u32,
+        ) -> ::std::io::Result<usize> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn fallocate(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _handle: Self::Handle,
+            _mode: u32,
+            _offset: u64,
+            _length: u64,
+        ) -> ::std::io::Result<()> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn setxattr(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _name: &::std::ffi::CStr,
+            _value: &[u8],
+            _flags: u32,
+        ) -> ::std::io::Result<()> {
+            $crate::lazy_fuse::erofs()
+        }
+
+        fn removexattr(
+            &self,
+            _ctx: &fuse_backend_rs::api::filesystem::Context,
+            _inode: Self::Inode,
+            _name: &::std::ffi::CStr,
+        ) -> ::std::io::Result<()> {
+            $crate::lazy_fuse::erofs()
+        }
+    };
 }
 
 fn kind_to_fuse_type(kind: LazyFileKind) -> u32 {
@@ -264,10 +470,6 @@ impl FileSystem for LazyFuseFs {
         Ok(())
     }
 
-    fn releasedir(&self, _ctx: &Context, _inode: Self::Inode, _flags: u32, _handle: Self::Handle) -> io::Result<()> {
-        Ok(())
-    }
-
     fn open(
         &self,
         _ctx: &Context,
@@ -275,13 +477,7 @@ impl FileSystem for LazyFuseFs {
         flags: u32,
         _fuse_flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
-        let accmode = (flags as libc::c_int) & libc::O_ACCMODE;
-        if accmode == libc::O_WRONLY
-            || accmode == libc::O_RDWR
-            || ((flags as libc::c_int) & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0
-        {
-            return Err(os_err(libc::EROFS));
-        }
+        reject_write_open_flags(flags)?;
         match self.backend.table().getattr(inode) {
             Some(attr) => match attr.kind {
                 LazyFileKind::Regular => Ok((None, OpenOptions::KEEP_CACHE, None)),
@@ -290,19 +486,6 @@ impl FileSystem for LazyFuseFs {
             },
             None => Err(os_err(libc::ENOENT)),
         }
-    }
-
-    fn release(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _flags: u32,
-        _handle: Self::Handle,
-        _flush: bool,
-        _flock_release: bool,
-        _lock_owner: Option<u64>,
-    ) -> io::Result<()> {
-        Ok(())
     }
 
     fn read(
@@ -331,131 +514,13 @@ impl FileSystem for LazyFuseFs {
     }
 
     fn statfs(&self, _ctx: &Context, _inode: Self::Inode) -> io::Result<statvfs64> {
-        // SAFETY: `statvfs64` is a plain C struct with only POD integer fields.
-        let mut st: statvfs64 = unsafe { mem::zeroed() };
         let metrics = self.backend.metrics();
         let total_bytes = metrics.nar_bytes_materialized.saturating_add(metrics.bytes_avoided_estimate);
-        let blk = u64::from(FUSE_BLKSIZE);
-        st.f_bsize = blk;
-        st.f_frsize = blk;
-        st.f_blocks = total_bytes.div_ceil(blk);
-        st.f_bfree = 0;
-        st.f_bavail = 0;
-        st.f_files = self.backend.table().len() as u64;
-        st.f_ffree = 0;
-        st.f_favail = 0;
-        st.f_flag = libc::ST_RDONLY;
-        st.f_namemax = 255;
-        Ok(st)
+        let blocks = total_bytes.div_ceil(u64::from(FUSE_BLKSIZE));
+        Ok(readonly_statvfs(FUSE_BLKSIZE, blocks, self.backend.table().len() as u64, 255))
     }
 
-    fn setattr(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _attr: stat64,
-        _handle: Option<Self::Handle>,
-        _valid: SetattrValid,
-    ) -> io::Result<(stat64, Duration)> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn symlink(&self, _ctx: &Context, _linkname: &CStr, _parent: Self::Inode, _name: &CStr) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn mknod(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _name: &CStr,
-        _mode: u32,
-        _rdev: u32,
-        _umask: u32,
-    ) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn mkdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr, _mode: u32, _umask: u32) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn unlink(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn rmdir(&self, _ctx: &Context, _parent: Self::Inode, _name: &CStr) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn rename(
-        &self,
-        _ctx: &Context,
-        _olddir: Self::Inode,
-        _oldname: &CStr,
-        _newdir: Self::Inode,
-        _newname: &CStr,
-        _flags: u32,
-    ) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn link(&self, _ctx: &Context, _inode: Self::Inode, _newparent: Self::Inode, _newname: &CStr) -> io::Result<Entry> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn create(
-        &self,
-        _ctx: &Context,
-        _parent: Self::Inode,
-        _name: &CStr,
-        _args: CreateIn,
-    ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn write(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _handle: Self::Handle,
-        _r: &mut dyn ZeroCopyReader,
-        _size: u32,
-        _offset: u64,
-        _lock_owner: Option<u64>,
-        _delayed_write: bool,
-        _flags: u32,
-        _fuse_flags: u32,
-    ) -> io::Result<usize> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn fallocate(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _handle: Self::Handle,
-        _mode: u32,
-        _offset: u64,
-        _length: u64,
-    ) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn setxattr(
-        &self,
-        _ctx: &Context,
-        _inode: Self::Inode,
-        _name: &CStr,
-        _value: &[u8],
-        _flags: u32,
-    ) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
-
-    fn removexattr(&self, _ctx: &Context, _inode: Self::Inode, _name: &CStr) -> io::Result<()> {
-        Err(os_err(libc::EROFS))
-    }
+    crate::impl_readonly_fuse_ops!();
 }
 
 /// Active FUSE 3 mount of a [`LazyStoreBackend`].
@@ -494,29 +559,7 @@ impl LazyFuseMountHandle {
     }
 
     fn unmount_inner(&self) -> Result<(), StoreError> {
-        let maybe_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let mut first_err: Option<StoreError> = None;
-        if let Some(mut session) = maybe_session {
-            if let Err(err) = session.umount() {
-                first_err =
-                    Some(Error::Store(format!("unmounting lazy FUSE store at {}: {err}", self.mountpoint.display())));
-            }
-            if let Err(err) = session.wake()
-                && first_err.is_none()
-            {
-                first_err =
-                    Some(Error::Store(format!("waking lazy FUSE workers at {}: {err}", self.mountpoint.display())));
-            }
-            drop(session);
-        }
-        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(PoisonError::into_inner));
-        for worker in workers {
-            let _ = worker.join();
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
+        unmount_readonly_fuse_session(&self.session, &self.workers, &self.mountpoint, "lazy FUSE store", Error::Store)
     }
 }
 
@@ -528,7 +571,42 @@ impl Drop for LazyFuseMountHandle {
     }
 }
 
-fn serve_fuse_channel(server: Arc<Server<Arc<LazyFuseFs>>>, mut channel: FuseChannel) {
+/// Unmount a read-only FUSE session, wake waiting worker threads, and join them.
+pub fn unmount_readonly_fuse_session<E>(
+    session: &Mutex<Option<FuseSession>>,
+    workers: &Mutex<Vec<JoinHandle<()>>>,
+    mountpoint: &Path,
+    label: &str,
+    make_err: impl Fn(String) -> E,
+) -> Result<(), E> {
+    let maybe_session = session.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let mut first_err: Option<E> = None;
+    if let Some(mut session) = maybe_session {
+        if let Err(err) = session.umount() {
+            first_err = Some(make_err(format!("unmounting {label} at {}: {err}", mountpoint.display())));
+        }
+        if let Err(err) = session.wake()
+            && first_err.is_none()
+        {
+            first_err = Some(make_err(format!("waking {label} workers at {}: {err}", mountpoint.display())));
+        }
+        drop(session);
+    }
+    let workers = std::mem::take(&mut *workers.lock().unwrap_or_else(PoisonError::into_inner));
+    for worker in workers {
+        let _ = worker.join();
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn serve_fuse_channel<F: FileSystem + Send + Sync + 'static>(
+    server: Arc<Server<Arc<F>>>,
+    mut channel: FuseChannel,
+    label: &'static str,
+) {
     loop {
         match channel.get_request() {
             Ok(Some((reader, writer))) => {
@@ -540,18 +618,71 @@ fn serve_fuse_channel(server: Arc<Server<Arc<LazyFuseFs>>>, mut channel: FuseCha
                             break;
                         }
                         other => {
-                            tracing::warn!(error = ?other, "lazy FUSE request handler error");
+                            tracing::warn!(error = ?other, "{label} request handler error");
                         }
                     }
                 }
             }
             Ok(None) => break,
             Err(err) => {
-                tracing::debug!(error = ?err, "lazy FUSE channel stopped");
+                tracing::debug!(error = ?err, "{label} channel stopped");
                 break;
             }
         }
     }
+}
+
+/// Mount any read-only [`FileSystem`] on a FUSE 3 session with `num_threads.max(1)` worker threads.
+pub fn mount_readonly_fuse_session<F: FileSystem + Send + Sync + 'static, E>(
+    fs: Arc<F>,
+    mountpoint: &Path,
+    fs_name: &str,
+    thread_prefix: &str,
+    label: &'static str,
+    num_threads: usize,
+    make_err: impl Fn(String) -> E,
+) -> Result<(PathBuf, FuseSession, Vec<JoinHandle<()>>), E> {
+    let thread_count = num_threads.max(1);
+    let server = Arc::new(Server::new(fs));
+
+    let mut session = FuseSession::new_with_autounmount(mountpoint, fs_name, "", true, true)
+        .map_err(|err| make_err(format!("initializing {label} session at {}: {err}", mountpoint.display())))?;
+    session.set_allow_other(false);
+    session
+        .mount()
+        .map_err(|err| make_err(format!("mounting {label} at {}: {err}", mountpoint.display())))?;
+    let canonical_mountpoint = session.mountpoint().to_path_buf();
+
+    let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
+    for idx in 0..thread_count {
+        let failure = match session.new_channel() {
+            Ok(channel) => {
+                let server_clone = Arc::clone(&server);
+                match std::thread::Builder::new()
+                    .name(format!("{thread_prefix}-{idx}"))
+                    .spawn(move || serve_fuse_channel(server_clone, channel, label))
+                {
+                    Ok(handle) => {
+                        workers.push(handle);
+                        None
+                    }
+                    Err(err) => Some(format!("spawning {label} worker #{idx}: {err}")),
+                }
+            }
+            Err(err) => Some(format!("creating {label} channel #{idx} at {}: {err}", canonical_mountpoint.display())),
+        };
+        if let Some(message) = failure {
+            let _ = session.umount();
+            let _ = session.wake();
+            drop(session);
+            for worker in workers {
+                let _ = worker.join();
+            }
+            return Err(make_err(message));
+        }
+    }
+
+    Ok((canonical_mountpoint, session, workers))
 }
 
 /// Mount `backend` as a live read-only FUSE 3 filesystem at `mountpoint`.
@@ -564,54 +695,16 @@ pub fn mount_lazy_fuse_store(
     rt_handle: tokio::runtime::Handle,
     num_threads: usize,
 ) -> Result<LazyFuseMountHandle, StoreError> {
-    let thread_count = num_threads.max(1);
-    let fs = LazyFuseFs::new(Arc::clone(&backend), rt_handle);
-    let server = Arc::new(Server::new(Arc::new(fs)));
-
-    let mut session = FuseSession::new_with_autounmount(mountpoint, FUSE_FS_NAME, "", true, true)
-        .map_err(|err| Error::Store(format!("initializing lazy FUSE session at {}: {err}", mountpoint.display())))?;
-    session.set_allow_other(false);
-    session
-        .mount()
-        .map_err(|err| Error::Store(format!("mounting lazy FUSE store at {}: {err}", mountpoint.display())))?;
-    let canonical_mountpoint = session.mountpoint().to_path_buf();
-
-    let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(thread_count);
-    for idx in 0..thread_count {
-        let channel = match session.new_channel() {
-            Ok(ch) => ch,
-            Err(err) => {
-                let _ = session.umount();
-                let _ = session.wake();
-                drop(session);
-                for worker in workers {
-                    let _ = worker.join();
-                }
-                return Err(Error::Store(format!(
-                    "creating lazy FUSE channel #{idx} at {}: {err}",
-                    canonical_mountpoint.display()
-                )));
-            }
-        };
-        let server_clone = Arc::clone(&server);
-        let handle = match std::thread::Builder::new()
-            .name(format!("mantle-lazy-fuse-{idx}"))
-            .spawn(move || serve_fuse_channel(server_clone, channel))
-        {
-            Ok(handle) => handle,
-            Err(err) => {
-                let _ = session.umount();
-                let _ = session.wake();
-                drop(session);
-                for worker in workers {
-                    let _ = worker.join();
-                }
-                return Err(Error::Store(format!("spawning lazy FUSE worker #{idx}: {err}")));
-            }
-        };
-        workers.push(handle);
-    }
-
+    let fs = Arc::new(LazyFuseFs::new(Arc::clone(&backend), rt_handle));
+    let (canonical_mountpoint, session, workers) = mount_readonly_fuse_session(
+        fs,
+        mountpoint,
+        FUSE_FS_NAME,
+        "mantle-lazy-fuse",
+        "lazy FUSE store",
+        num_threads,
+        Error::Store,
+    )?;
     Ok(LazyFuseMountHandle {
         mountpoint: canonical_mountpoint,
         backend,

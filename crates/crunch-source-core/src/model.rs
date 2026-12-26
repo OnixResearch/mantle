@@ -438,7 +438,7 @@ fn check_profile_and_projection(request: &SourceObservationRequest, diagnostics:
     debug_assert!(diagnostics.len().saturating_sub(diagnostic_count_before) <= 2);
 }
 
-fn ordered(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
+pub(crate) fn ordered(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
     diagnostics.sort_by(|left, right| (&left.code, &left.subject).cmp(&(&right.code, &right.subject)));
     diagnostics.dedup();
     debug_assert!(!diagnostics.is_empty());
