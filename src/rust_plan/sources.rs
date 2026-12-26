@@ -1787,81 +1787,40 @@ pub(super) fn bind_captured_git_source(
     })
 }
 
+#[derive(Serialize)]
 pub(super) struct NativeGitSourceDigestInputs<'a> {
-    pub(super) sources: &'a [NativeGitSourceSummary],
-    pub(super) blockers: &'a [NativeGitSourceBlocker],
     pub(super) comparison_status: &'a str,
     pub(super) lockfile_digest_blake3: &'a str,
     pub(super) source_closure_digest_blake3: &'a str,
+    pub(super) sources: &'a [NativeGitSourceSummary],
+    pub(super) blockers: &'a [NativeGitSourceBlocker],
 }
 
 pub(super) fn native_git_source_digest(inputs: NativeGitSourceDigestInputs<'_>) -> Result<String, RunError> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
-    let NativeGitSourceDigestInputs {
-        sources,
-        blockers,
-        comparison_status,
-        lockfile_digest_blake3,
-        source_closure_digest_blake3,
-    } = inputs;
-    #[derive(Serialize)]
-    struct Hashable<'a> {
-        comparison_status: &'a str,
-        lockfile_digest_blake3: &'a str,
-        source_closure_digest_blake3: &'a str,
-        sources: &'a [NativeGitSourceSummary],
-        blockers: &'a [NativeGitSourceBlocker],
-    }
-    let canonical = serde_json::to_vec(&Hashable {
-        comparison_status,
-        lockfile_digest_blake3,
-        source_closure_digest_blake3,
-        sources,
-        blockers,
-    })
-    .map_err(|err| RunError::Internal(format!("canonicalizing native git source planning fragment: {err}")))?;
+    let canonical = serde_json::to_vec(&inputs)
+        .map_err(|err| RunError::Internal(format!("canonicalizing native git source planning fragment: {err}")))?;
     Ok(blake3::hash(&canonical).to_hex().to_string())
 }
 
+#[derive(Serialize)]
 pub(super) struct NativeRegistrySourceDigestInputs<'a> {
-    pub(super) sources: &'a [NativeRegistrySourceSummary],
-    pub(super) blockers: &'a [NativeRegistrySourceBlocker],
     pub(super) comparison_status: &'a str,
     pub(super) lockfile_digest_blake3: &'a str,
+    pub(super) sources: &'a [NativeRegistrySourceSummary],
+    pub(super) blockers: &'a [NativeRegistrySourceBlocker],
 }
 
 pub(super) fn native_registry_source_digest(inputs: NativeRegistrySourceDigestInputs<'_>) -> Result<String, RunError> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
-    let NativeRegistrySourceDigestInputs {
-        sources,
-        blockers,
-        comparison_status,
-        lockfile_digest_blake3,
-    } = inputs;
-    #[derive(Serialize)]
-    struct Hashable<'a> {
-        comparison_status: &'a str,
-        lockfile_digest_blake3: &'a str,
-        sources: &'a [NativeRegistrySourceSummary],
-        blockers: &'a [NativeRegistrySourceBlocker],
-    }
-    let canonical = serde_json::to_vec(&Hashable {
-        comparison_status,
-        lockfile_digest_blake3,
-        sources,
-        blockers,
-    })
-    .map_err(|err| RunError::Internal(format!("canonicalizing native registry source planning fragment: {err}")))?;
+    let canonical = serde_json::to_vec(&inputs)
+        .map_err(|err| RunError::Internal(format!("canonicalizing native registry source planning fragment: {err}")))?;
     Ok(blake3::hash(&canonical).to_hex().to_string())
 }
 
-pub(super) struct NativeRegistryBlockerInputs<'a> {
-    pub(super) package_id: Option<String>,
-    pub(super) class: &'a str,
-    pub(super) message: &'a str,
-}
+pub(super) type NativeRegistryBlockerInputs<'a> = super::package_planning::NativePackageBlockerInputs<'a>;
 
 pub(super) fn native_registry_blocker(inputs: NativeRegistryBlockerInputs<'_>) -> NativeRegistrySourceBlocker {
     NativeRegistrySourceBlocker {
@@ -1905,11 +1864,7 @@ pub(super) fn native_registry_checksum_evidence_blocker(
     blocker
 }
 
-pub(super) struct NativeGitBlockerInputs<'a> {
-    pub(super) package_id: Option<String>,
-    pub(super) class: &'a str,
-    pub(super) message: &'a str,
-}
+pub(super) type NativeGitBlockerInputs<'a> = super::package_planning::NativePackageBlockerInputs<'a>;
 
 pub(super) fn native_git_blocker(inputs: NativeGitBlockerInputs<'_>) -> NativeGitSourceBlocker {
     NativeGitSourceBlocker {

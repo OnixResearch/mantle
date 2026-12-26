@@ -667,7 +667,7 @@ fn decode_trailer(elf_bytes: &[u8]) -> Result<DecodedTrailer, ProvenanceError> {
         usize::try_from(payload_len_u32).map_err(|_| ProvenanceError::InvalidTrailerPayloadLength {
             payload_len_bytes: usize::MAX,
         })?;
-    if payload_len_bytes < ELF_NOTE_MIN_BYTES || payload_len_bytes > MAX_NOTE_PAYLOAD_BYTES {
+    if !(ELF_NOTE_MIN_BYTES..=MAX_NOTE_PAYLOAD_BYTES).contains(&payload_len_bytes) {
         return Err(ProvenanceError::InvalidTrailerPayloadLength { payload_len_bytes });
     }
 
@@ -764,14 +764,14 @@ fn decode_hex_fixed<const N: usize>(hex_str: &str, field: &'static str) -> Resul
     }
     let raw = hex_str.as_bytes();
     let mut out = [0u8; N];
-    for idx in 0..N {
+    for (idx, slot) in out.iter_mut().enumerate() {
         let hi_idx = idx.checked_mul(2).ok_or(ProvenanceError::InvalidHexField { field })?;
         let lo_idx = hi_idx.checked_add(1).ok_or(ProvenanceError::InvalidHexField { field })?;
         let hi = decode_lower_nibble(*raw.get(hi_idx).ok_or(ProvenanceError::InvalidHexField { field })?)
             .ok_or(ProvenanceError::InvalidHexField { field })?;
         let lo = decode_lower_nibble(*raw.get(lo_idx).ok_or(ProvenanceError::InvalidHexField { field })?)
             .ok_or(ProvenanceError::InvalidHexField { field })?;
-        out[idx] = (hi << 4) | lo;
+        *slot = (hi << 4) | lo;
     }
     Ok(out)
 }

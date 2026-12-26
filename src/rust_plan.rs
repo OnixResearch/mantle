@@ -604,14 +604,7 @@ pub(crate) struct NativePackagePlanningSummary {
     pub(crate) source_digest: SourceDigest,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NativeTargetPlanningSummary {
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    pub(crate) crate_name: String,
-    pub(crate) source_path: String,
-    pub(crate) edition: String,
-}
+pub(crate) type NativeTargetPlanningSummary = mantle_rust_plan_core::NativeAdmittedTarget;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NativePathDependencySummary {
@@ -642,12 +635,7 @@ pub(crate) struct NativeWorkspaceDependencySummary {
     pub(crate) blocker_class: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NativePackagePlanningBlocker {
-    pub(crate) package_id: Option<String>,
-    pub(crate) class: String,
-    pub(crate) message: String,
-}
+pub(crate) type NativePackagePlanningBlocker = NativeGitSourceBlocker;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct NativeUnitGraphPlanningSummary {
@@ -737,13 +725,7 @@ pub(crate) struct NativeHostTargetConsumerSummary {
     pub(crate) consumed_host_artifacts: Vec<RustHostArtifact>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NativeHostUnitGraphPlanningBlocker {
-    pub(crate) unit_id: Option<String>,
-    pub(crate) package_id: Option<String>,
-    pub(crate) class: String,
-    pub(crate) message: String,
-}
+pub(crate) type NativeHostUnitGraphPlanningBlocker = NativeUnitGraphPlanningBlocker;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct UnitGraphSummary {
@@ -1401,11 +1383,7 @@ struct RustCompilerPolicyManifestRustcIdentity {
     version_verbose: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RustCompilerPolicyManifestArtifact {
-    path: String,
-    blake3: String,
-}
+type RustCompilerPolicyManifestArtifact = crate::early_native_row_receipt::SourceRecord;
 
 #[derive(Debug, Clone)]
 struct RustCompilerPolicyInvocation {
@@ -1521,15 +1499,7 @@ pub(crate) struct RustUnitDependencyChainExecutionReceipt {
     pub(crate) receipt_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RustUnitTargetTopologyExecutionReceipt {
-    pub(crate) schema_version: u32,
-    pub(crate) execution_status: String,
-    pub(crate) claim: String,
-    pub(crate) unit_executions: Vec<RustUnitExecutionReceipt>,
-    pub(crate) blocker: Option<RustUnitExecutionBlocker>,
-    pub(crate) receipt_hash: String,
-}
+pub(crate) type RustUnitTargetTopologyExecutionReceipt = RustUnitDependencyChainExecutionReceipt;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct RustUnitHostArtifactTopologyExecutionReceipt {
@@ -1542,16 +1512,7 @@ pub(crate) struct RustUnitHostArtifactTopologyExecutionReceipt {
     pub(crate) receipt_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RustUnitTopologyExecutionReceipt {
-    pub(crate) schema_version: u32,
-    pub(crate) execution_status: String,
-    pub(crate) claim: String,
-    pub(crate) unit_executions: Vec<RustUnitExecutionReceipt>,
-    pub(crate) build_script_metadata_runs: Vec<BuildScriptMetadataRunReceipt>,
-    pub(crate) blocker: Option<RustUnitExecutionBlocker>,
-    pub(crate) receipt_hash: String,
-}
+pub(crate) type RustUnitTopologyExecutionReceipt = RustUnitHostArtifactTopologyExecutionReceipt;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct RustDevDependencyTestTopologyExecutionReceipt {
@@ -1620,17 +1581,9 @@ pub(crate) struct RustToolchainIdentity {
     pub(crate) version_digest_blake3: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RustExecutionArtifactDigest {
-    pub(crate) path: String,
-    pub(crate) blake3: String,
-}
+pub(crate) type RustExecutionArtifactDigest = LockfileIdentity;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RustUnitExecutionBlocker {
-    pub(crate) class: String,
-    pub(crate) message: String,
-}
+pub(crate) type RustUnitExecutionBlocker = crate::cargo_import::CargoImportBlocker;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct RustPlanExecutionReceipt {
@@ -1997,13 +1950,7 @@ struct NativeManifest {
     target: BTreeMap<String, NativeManifestTarget>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LockPackage {
-    name: String,
-    version: String,
-    source: Option<String>,
-    checksum: Option<String>,
-}
+type LockPackage = LockPackageIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct NativeLockfileFacts {

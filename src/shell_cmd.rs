@@ -120,7 +120,7 @@ pub(crate) struct AdhocMaterializedResult {
 /// Honors `/mantle/store` natively whenever it exists (or whenever neither
 /// canonical store exists), falling back to `/nix/store` only when `/mantle/store`
 /// is absent and `/nix/store` is present on the host.
-fn select_adhoc_primary_prefix<'a>(configured_prefix: &'a str, mantle_exists: bool, nix_exists: bool) -> &'a str {
+fn select_adhoc_primary_prefix(configured_prefix: &str, mantle_exists: bool, nix_exists: bool) -> &str {
     if CanonicalStorePrefix::from_configured_root(configured_prefix) == Some(CanonicalStorePrefix::Mantle)
         && !mantle_exists
         && nix_exists

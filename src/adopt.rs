@@ -912,6 +912,16 @@ fn copy_file_writable(src: &Path, dst: &Path) -> Result<(), AdoptionError> {
             detail: err.to_string(),
         })?
         .permissions();
+    #[cfg(unix)]
+    if perms.readonly() {
+        use std::os::unix::fs::PermissionsExt as _;
+        perms.set_mode(perms.mode() | 0o200);
+        fs::set_permissions(dst, perms).map_err(|err| AdoptionError::Io {
+            path: dst.display().to_string(),
+            detail: err.to_string(),
+        })?;
+    }
+    #[cfg(not(unix))]
     if perms.readonly() {
         perms.set_readonly(false);
         fs::set_permissions(dst, perms).map_err(|err| AdoptionError::Io {

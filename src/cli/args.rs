@@ -105,12 +105,7 @@ pub(crate) enum RustLocalCacheMode {
     ReadWrite,
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RustSharedCacheMode {
-    Off,
-    Read,
-    ReadWrite,
-}
+pub(crate) type RustSharedCacheMode = RustLocalCacheMode;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum OperatorContractMode {
@@ -1683,114 +1678,7 @@ pub(crate) struct ShellCommandArgs {
     pub(crate) emit_crunch_ncl: bool,
 }
 
-#[derive(clap::Args, Debug)]
-pub(crate) struct DevelopCommandArgs {
-    /// Shell name or .#name selector (default: default.shell or only shell)
-    pub(crate) name: Option<String>,
-
-    /// Enter an ad-hoc zero-Nix shell with the specified nixpkgs package(s) (e.g. `-p ripgrep
-    /// jq`)
-    #[arg(short = 'p', long = "packages", value_name = "PKG", num_args = 1..)]
-    pub(crate) packages: Vec<String>,
-
-    /// Additional import paths for Nickel
-    #[arg(long = "import-path", short = 'I')]
-    pub(crate) import_paths: Vec<PathBuf>,
-
-    /// Maximum number of concurrent builds
-    #[arg(short, long)]
-    pub(crate) jobs: Option<u32>,
-
-    /// Disable remote binary cache substitution
-    #[arg(long)]
-    pub(crate) no_substitute: bool,
-
-    /// Path to a Nix-format ed25519 signing keypair file
-    #[arg(long)]
-    pub(crate) signing_key: Option<PathBuf>,
-
-    /// Accept unsigned/unverified PathInfo on cache hits
-    #[arg(long)]
-    pub(crate) trust_unsigned: bool,
-
-    /// Execute a command inside the shell environment and exit (captures trailing args
-    /// verbatim, like `nix develop -c`)
-    #[arg(long, short = 'c', conflicts_with = "run_script", num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
-    pub(crate) command: Vec<OsString>,
-
-    /// Pass a script string to $SHELL -c inside the shell environment
-    #[arg(long = "run", conflicts_with = "command")]
-    pub(crate) run_script: Option<String>,
-
-    /// Layer additional store paths into the shell environment
-    #[arg(long = "with")]
-    pub(crate) with_paths: Vec<PathBuf>,
-
-    /// Suppress hook execution
-    #[arg(long)]
-    pub(crate) no_hook: bool,
-
-    /// Make hook failure fatal (exit immediately)
-    #[arg(long)]
-    pub(crate) strict_hooks: bool,
-
-    /// Clear the ambient host environment (pure shell mode, like `nix develop -i`)
-    #[arg(short = 'i', long = "ignore-environment")]
-    pub(crate) ignore_environment: bool,
-
-    /// Keep specific environment variable(s) when using `-i`/`--ignore-environment`
-    #[arg(short = 'k', long = "keep", value_name = "VAR")]
-    pub(crate) keep_env: Vec<String>,
-
-    /// Print shell environment exports instead of spawning a shell (`sh`, `nu`, or `json`)
-    #[arg(long = "print-env", value_name = "FORMAT")]
-    pub(crate) print_env: Option<String>,
-
-    /// Print the `use_mantle()` direnv stdlib hook for `~/.config/direnv/direnvrc` and exit
-    #[arg(long = "direnv-hook", alias = "direnv-stdlib")]
-    pub(crate) direnv_hook: bool,
-
-    /// Atomically install the Mantle direnv stdlib hook (default:
-    /// `~/.config/direnv/lib/zz-mantle-direnv.sh`) and exit
-    #[arg(long = "direnv-install", value_name = "PATH", num_args = 0..=1, require_equals = false)]
-    pub(crate) direnv_install: Option<Option<PathBuf>>,
-
-    /// Pin the active devShell closure as a retained GC root symlink
-    #[arg(long = "profile", value_name = "PATH")]
-    pub(crate) profile: Option<PathBuf>,
-
-    /// Load a cached zero-Nix flake devShell lock file (`.mantle/devshell-lock/<name>.json`)
-    #[arg(long = "from-flake-lock", value_name = "PATH", conflicts_with_all = ["from_nix_dev_env", "from_foreign_drv", "from_devenv", "auto"])]
-    pub(crate) from_flake_lock: Option<PathBuf>,
-
-    /// Import a `nix print-dev-env --json` file into a zero-Nix Mantle devShell
-    #[arg(long = "from-nix-dev-env", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_foreign_drv", "from_devenv", "auto"])]
-    pub(crate) from_nix_dev_env: Option<PathBuf>,
-
-    /// Import a `nix show-derivation` or foreign `.drv` JSON file into a zero-Nix Mantle
-    /// devShell
-    #[arg(long = "from-foreign-drv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_devenv", "auto"])]
-    pub(crate) from_foreign_drv: Option<PathBuf>,
-
-    /// Import a `devenv` project directory (`.devenv/profile` / `devenv.nix`) or saved `devenv
-    /// print-dev-env` file (JSON or shell script)
-    #[arg(long = "from-devenv", value_name = "PATH", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "auto"])]
-    pub(crate) from_devenv: Option<PathBuf>,
-
-    /// Auto-discover devShell in order: fresh `.mantle/devshell-lock/<name>.json`,
-    /// `crunch.ncl`, then `.devenv/profile`
-    #[arg(long = "auto", conflicts_with_all = ["from_flake_lock", "from_nix_dev_env", "from_foreign_drv", "from_devenv"])]
-    pub(crate) auto: bool,
-
-    /// Write imported flake devShell lock file atomically into `<DIR>/<name>.json`
-    #[arg(long = "write-flake-lock", value_name = "DIR")]
-    pub(crate) write_flake_lock: Option<PathBuf>,
-
-    /// Print a standalone Nickel `devShells.<name>` snippet rendered from an imported flake
-    /// devShell and exit
-    #[arg(long = "emit-crunch-ncl")]
-    pub(crate) emit_crunch_ncl: bool,
-}
+pub(crate) type DevelopCommandArgs = ShellCommandArgs;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {

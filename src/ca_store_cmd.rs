@@ -241,9 +241,10 @@ impl IrohFallbackPool {
 
     fn get_narinfo(&self, store_hash32: &str) -> Result<Option<(String, Vec<u8>)>, DistributedCaStoreError> {
         for (host, endpoint_id) in &self.peers {
-            match self.client.get_keyed_json(endpoint_id, IROH_CAS_ALPN, CasKeyedNamespace::Narinfo, store_hash32) {
-                Ok(Some(bytes)) => return Ok(Some((format!("iroh-peer:{host}"), bytes))),
-                Ok(None) | Err(_) => {}
+            if let Ok(Some(bytes)) =
+                self.client.get_keyed_json(endpoint_id, IROH_CAS_ALPN, CasKeyedNamespace::Narinfo, store_hash32)
+            {
+                return Ok(Some((format!("iroh-peer:{host}"), bytes)));
             }
         }
         Ok(None)

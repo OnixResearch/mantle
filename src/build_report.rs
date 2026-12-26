@@ -9,6 +9,8 @@ use crunch_release_core::AstGrepStructuralEvidence;
 use nix_compat::store_path::StorePath;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::ser::SerializeSeq as _;
+use serde::ser::SerializeStruct as _;
 use snix_store::path_info::PathInfo;
 
 use crate::ast_grep_evidence::AST_GREP_EVIDENCE_RELATIVE_PATH;
@@ -68,15 +70,11 @@ pub struct BuildJsonReport {
     pub counts: BuildJsonCounts,
     pub outcomes: Vec<BuildJsonOutcome>,
     pub failed: Vec<BuildFailureEnvelope>,
+    #[serde(serialize_with = "serialize_fod_mismatches")]
     pub fod_mismatches: Vec<BuildJsonFodMismatch>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct BuildJsonOverlayBaseGeneration {
-    pub layer_index: usize,
-    pub descriptor_blake3: String,
-    pub generation_blake3: String,
-}
+pub type BuildJsonOverlayBaseGeneration = crate::realization_routing::RouteStoreOverlayBaseEvidence;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BuildJsonStoreLayerSelection {
@@ -118,6 +116,7 @@ pub struct BuildJsonEnvironmentReport {
     pub digest_algorithm: String,
     pub digest_blake3: Option<String>,
     pub variable_count: u32,
+    #[serde(serialize_with = "serialize_environment_rejections")]
     pub rejections: Vec<BuildJsonEnvironmentRejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_path: Option<BuildJsonSearchPathReport>,
@@ -125,13 +124,7 @@ pub struct BuildJsonEnvironmentReport {
     pub determinism: Option<BuildJsonDeterminismNormalizationReport>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonEnvironmentRejection {
-    pub variable: String,
-    pub class: String,
-    pub diagnostic: String,
-    pub redacted: bool,
-}
+pub type BuildJsonEnvironmentRejection = crunch_build::BuildEnvironmentRejection;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonSearchPathReport {
@@ -142,18 +135,9 @@ pub struct BuildJsonSearchPathReport {
     pub real_tool_refs: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonSearchPathEntry {
-    pub path: String,
-    pub kind: String,
-    pub real_tool_ref: String,
-}
+pub type BuildJsonSearchPathEntry = crunch_build::BuildSearchPathEntry;
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonSearchPathAlias {
-    pub alias_path: String,
-    pub real_tool_ref: String,
-}
+pub type BuildJsonSearchPathAlias = crunch_build::BuildSearchPathAlias;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonDeterminismNormalizationReport {
@@ -161,26 +145,14 @@ pub struct BuildJsonDeterminismNormalizationReport {
     pub policy_digest_blake3: String,
     pub controls: Vec<BuildJsonDeterminismControl>,
     pub unsupported_controls: Vec<String>,
+    #[serde(serialize_with = "serialize_output_divergence")]
     pub divergence: Option<BuildJsonOutputDivergenceDiagnostic>,
     pub strong_claim_blocked: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonDeterminismControl {
-    pub surface: String,
-    pub policy: String,
-    pub value: String,
-    pub enforcement: String,
-}
+pub type BuildJsonDeterminismControl = crunch_build::BuildDeterminismControl;
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonOutputDivergenceDiagnostic {
-    pub status: String,
-    pub surface: String,
-    pub left_digest_blake3: String,
-    pub right_digest_blake3: String,
-    pub diagnostic: String,
-}
+pub type BuildJsonOutputDivergenceDiagnostic = crunch_build::BuildOutputDivergenceDiagnostic;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonNetworkPolicyReport {
@@ -190,17 +162,12 @@ pub struct BuildJsonNetworkPolicyReport {
     pub capability: Option<String>,
     pub policy_basis: Option<String>,
     pub audit_class: Option<String>,
+    #[serde(serialize_with = "serialize_fixed_output_network_declaration")]
     pub fixed_output: Option<BuildJsonFixedOutputNetworkDeclaration>,
     pub diagnostic: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonFixedOutputNetworkDeclaration {
-    pub url: Option<String>,
-    pub hash: Option<String>,
-    pub mode: Option<String>,
-    pub retry_policy: String,
-}
+pub type BuildJsonFixedOutputNetworkDeclaration = crunch_build::FixedOutputNetworkDeclaration;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonNativeDynamicPlan {
@@ -342,12 +309,7 @@ pub struct BuildJsonAttestationReference {
     pub path: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonFodMismatch {
-    pub name: String,
-    pub expected_sri: String,
-    pub actual_sri: String,
-}
+pub type BuildJsonFodMismatch = crunch_pipeline::FodMismatch;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonAstGrepStructuralEvidence {
@@ -360,7 +322,7 @@ pub struct BuildJsonAstGrepStructuralEvidence {
 }
 
 #[derive(Debug, Serialize)]
-pub struct BuildJsonAstGrepStructuralEvidenceDiagnostic {
+pub struct BuildJsonEvidenceDiagnostic {
     pub label: String,
     pub output_name: String,
     pub evidence_path: String,
@@ -368,6 +330,8 @@ pub struct BuildJsonAstGrepStructuralEvidenceDiagnostic {
     pub message: String,
     pub next_action: &'static str,
 }
+
+pub type BuildJsonAstGrepStructuralEvidenceDiagnostic = BuildJsonEvidenceDiagnostic;
 
 #[derive(Debug, Serialize)]
 pub struct BuildJsonCargoBuildEvidence {
@@ -398,15 +362,7 @@ pub struct BuildJsonCargoBuildEvidence {
     pub non_claims: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct BuildJsonCargoBuildEvidenceDiagnostic {
-    pub label: String,
-    pub output_name: String,
-    pub evidence_path: String,
-    pub blocker_class: String,
-    pub message: String,
-    pub next_action: &'static str,
-}
+pub type BuildJsonCargoBuildEvidenceDiagnostic = BuildJsonEvidenceDiagnostic;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BuildJsonCargoSourceClosureEntry {
@@ -420,30 +376,96 @@ pub struct BuildJsonCargoSourceClosureEntry {
     pub identity_class: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct BuildJsonCargoToolchainEvidence {
-    pub cargo: String,
-    pub rustc: String,
-    pub linker: String,
+pub type BuildJsonCargoToolchainEvidence = crate::offline_cargo::OfflineCargoEvidenceToolchain;
+
+pub type BuildJsonCargoCommandEvidence = crate::offline_cargo::OfflineCargoEvidenceCommand;
+
+pub type BuildJsonCargoNetworkPolicyEvidence = crate::offline_cargo::OfflineCargoEvidenceNetworkPolicy;
+
+pub type BuildJsonCargoOutputEvidence = crate::offline_cargo::OfflineCargoEvidenceOutput;
+
+enum BuildJsonBorrowed<'a> {
+    FodMismatch(&'a BuildJsonFodMismatch),
+    EnvironmentRejection(&'a BuildJsonEnvironmentRejection),
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildJsonCargoCommandEvidence {
-    pub program: String,
-    pub args: Vec<String>,
+impl Serialize for BuildJsonBorrowed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::FodMismatch(item) => {
+                let mut state = serializer.serialize_struct("BuildJsonFodMismatch", 3)?;
+                state.serialize_field("name", &item.name)?;
+                state.serialize_field("expected_sri", &item.expected_sri)?;
+                state.serialize_field("actual_sri", &item.actual_sri)?;
+                state.end()
+            }
+            Self::EnvironmentRejection(item) => {
+                let mut state = serializer.serialize_struct("BuildJsonEnvironmentRejection", 4)?;
+                state.serialize_field("variable", &item.variable)?;
+                state.serialize_field("class", &item.class)?;
+                state.serialize_field("diagnostic", &item.diagnostic)?;
+                state.serialize_field("redacted", &item.redacted)?;
+                state.end()
+            }
+        }
+    }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildJsonCargoNetworkPolicyEvidence {
-    pub mode: String,
-    pub result: String,
-    pub allow_undeclared_network: bool,
+fn serialize_fod_mismatches<S: serde::Serializer>(
+    items: &[BuildJsonFodMismatch],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(&BuildJsonBorrowed::FodMismatch(item))?;
+    }
+    seq.end()
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildJsonCargoOutputEvidence {
-    pub binary: String,
-    pub path: String,
+fn serialize_environment_rejections<S: serde::Serializer>(
+    items: &[BuildJsonEnvironmentRejection],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(&BuildJsonBorrowed::EnvironmentRejection(item))?;
+    }
+    seq.end()
+}
+
+fn serialize_output_divergence<S: serde::Serializer>(
+    value: &Option<BuildJsonOutputDivergenceDiagnostic>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        None => serializer.serialize_none(),
+        Some(item) => {
+            let mut state = serializer.serialize_struct("BuildJsonOutputDivergenceDiagnostic", 5)?;
+            state.serialize_field("status", &item.status)?;
+            state.serialize_field("surface", &item.surface)?;
+            state.serialize_field("left_digest_blake3", &item.left_digest_blake3)?;
+            state.serialize_field("right_digest_blake3", &item.right_digest_blake3)?;
+            state.serialize_field("diagnostic", &item.diagnostic)?;
+            state.end()
+        }
+    }
+}
+
+fn serialize_fixed_output_network_declaration<S: serde::Serializer>(
+    value: &Option<BuildJsonFixedOutputNetworkDeclaration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        None => serializer.serialize_none(),
+        Some(item) => {
+            let mut state = serializer.serialize_struct("BuildJsonFixedOutputNetworkDeclaration", 4)?;
+            state.serialize_field("url", &item.url)?;
+            state.serialize_field("hash", &item.hash)?;
+            state.serialize_field("mode", &item.mode)?;
+            state.serialize_field("retry_policy", &item.retry_policy)?;
+            state.end()
+        }
+    }
 }
 
 pub fn render_build_json_report(
@@ -642,15 +664,7 @@ fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
             detail: event.detail.clone(),
         })
         .collect();
-    let fod_mismatches = result
-        .fod_mismatches
-        .iter()
-        .map(|mismatch| BuildJsonFodMismatch {
-            name: mismatch.name.clone(),
-            expected_sri: mismatch.expected_sri.clone(),
-            actual_sri: mismatch.actual_sri.clone(),
-        })
-        .collect();
+    let fod_mismatches = result.fod_mismatches.clone();
     let build_environment_rows = build_environment_reports(result);
     let finish_gate_rows = result.finish_gate_reports.clone();
     let network_policy_rows = build_network_policy_reports(result);
@@ -743,59 +757,20 @@ fn build_environment_reports(result: &PipelineResult) -> Vec<BuildJsonEnvironmen
             digest_algorithm: crunch_pipeline::BUILD_ENVIRONMENT_DIGEST_ALGORITHM.to_string(),
             digest_blake3: row.digest_blake3.clone(),
             variable_count: row.variable_count,
-            rejections: row
-                .rejections
-                .iter()
-                .map(|rejection| BuildJsonEnvironmentRejection {
-                    variable: rejection.variable.clone(),
-                    class: rejection.class.clone(),
-                    diagnostic: rejection.diagnostic.clone(),
-                    redacted: rejection.redacted,
-                })
-                .collect(),
+            rejections: row.rejections.clone(),
             search_path: row.search_path.as_ref().map(|search_path| BuildJsonSearchPathReport {
                 digest_algorithm: crunch_pipeline::SEARCH_PATH_DIGEST_ALGORITHM.to_string(),
                 digest_blake3: search_path.digest_blake3.clone(),
-                entries: search_path
-                    .entries
-                    .iter()
-                    .map(|entry| BuildJsonSearchPathEntry {
-                        path: entry.path.clone(),
-                        kind: entry.kind.clone(),
-                        real_tool_ref: entry.real_tool_ref.clone(),
-                    })
-                    .collect(),
-                aliases: search_path
-                    .aliases
-                    .iter()
-                    .map(|alias| BuildJsonSearchPathAlias {
-                        alias_path: alias.alias_path.clone(),
-                        real_tool_ref: alias.real_tool_ref.clone(),
-                    })
-                    .collect(),
+                entries: search_path.entries.clone(),
+                aliases: search_path.aliases.clone(),
                 real_tool_refs: search_path.real_tool_refs.clone(),
             }),
             determinism: row.determinism.as_ref().map(|determinism| BuildJsonDeterminismNormalizationReport {
                 digest_algorithm: crunch_pipeline::DETERMINISM_NORMALIZATION_DIGEST_ALGORITHM.to_string(),
                 policy_digest_blake3: determinism.policy_digest_blake3.clone(),
-                controls: determinism
-                    .controls
-                    .iter()
-                    .map(|control| BuildJsonDeterminismControl {
-                        surface: control.surface.clone(),
-                        policy: control.policy.clone(),
-                        value: control.value.clone(),
-                        enforcement: control.enforcement.clone(),
-                    })
-                    .collect(),
+                controls: determinism.controls.clone(),
                 unsupported_controls: determinism.unsupported_controls.clone(),
-                divergence: determinism.divergence.as_ref().map(|divergence| BuildJsonOutputDivergenceDiagnostic {
-                    status: divergence.status.clone(),
-                    surface: divergence.surface.clone(),
-                    left_digest_blake3: divergence.left_digest_blake3.clone(),
-                    right_digest_blake3: divergence.right_digest_blake3.clone(),
-                    diagnostic: divergence.diagnostic.clone(),
-                }),
+                divergence: determinism.divergence.clone(),
                 strong_claim_blocked: determinism.strong_claim_blocked,
             }),
         })
@@ -813,12 +788,7 @@ fn build_network_policy_reports(result: &PipelineResult) -> Vec<BuildJsonNetwork
             capability: row.capability.clone(),
             policy_basis: row.policy_basis.clone(),
             audit_class: row.audit_class.clone(),
-            fixed_output: row.fixed_output.as_ref().map(|fixed| BuildJsonFixedOutputNetworkDeclaration {
-                url: fixed.url.clone(),
-                hash: fixed.hash.clone(),
-                mode: fixed.mode.clone(),
-                retry_policy: fixed.retry_policy.clone(),
-            }),
+            fixed_output: row.fixed_output.clone(),
             diagnostic: row.diagnostic.clone(),
         })
         .collect()
@@ -1178,7 +1148,7 @@ fn read_legacy_offline_cargo_evidence(value: serde_json::Value) -> OfflineCargoE
         network_policy: None,
         output: None,
         source_closure: evidence.source_closure.into_iter().map(report_input).collect(),
-        toolchain: report_toolchain(evidence.toolchain),
+        toolchain: evidence.toolchain,
         non_claims: evidence.non_claims,
     })
 }
@@ -1215,21 +1185,11 @@ fn read_digest_bound_offline_cargo_evidence(
         profile: Some(evidence.profile),
         binary: Some(evidence.binary),
         lockfile: Some(report_input(evidence.lockfile)),
-        cargo_command: Some(BuildJsonCargoCommandEvidence {
-            program: evidence.cargo_command.program,
-            args: evidence.cargo_command.args,
-        }),
-        network_policy: Some(BuildJsonCargoNetworkPolicyEvidence {
-            mode: evidence.network_policy.mode,
-            result: evidence.network_policy.result,
-            allow_undeclared_network: evidence.network_policy.allow_undeclared_network,
-        }),
-        output: Some(BuildJsonCargoOutputEvidence {
-            binary: evidence.output.binary,
-            path: evidence.output.path,
-        }),
+        cargo_command: Some(evidence.cargo_command),
+        network_policy: Some(evidence.network_policy),
+        output: Some(evidence.output),
         source_closure: evidence.source_closure.into_iter().map(report_input).collect(),
-        toolchain: report_toolchain(evidence.toolchain),
+        toolchain: evidence.toolchain,
         non_claims: evidence.non_claims,
     })
 }
@@ -1315,14 +1275,6 @@ fn report_input(input: crate::offline_cargo::OfflineCargoEvidenceInput) -> Build
         digest_blake3: input.digest_blake3,
         expected_digest_blake3: input.expected_digest_blake3,
         identity_class: input.identity_class,
-    }
-}
-
-fn report_toolchain(toolchain: crate::offline_cargo::OfflineCargoEvidenceToolchain) -> BuildJsonCargoToolchainEvidence {
-    BuildJsonCargoToolchainEvidence {
-        cargo: toolchain.cargo,
-        rustc: toolchain.rustc,
-        linker: toolchain.linker,
     }
 }
 
