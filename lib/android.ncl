@@ -6,7 +6,7 @@ let has = fun fields value => std.is_record value
 let member = fun value => std.is_string value && std.string.length value <= 1024
   && std.string.is_match "^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$" value
   && std.array.all (fun part => part != "." && part != "..") (std.string.split "/" value) in
-let store_file = fun value => std.is_string value
+let declared_input_entry = fun value => std.is_string value
   && std.string.is_match "^(/[A-Za-z0-9._+-]+)+/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$" value
   && std.array.all (fun part => part != "." && part != "..") (std.string.split "/" value) in
 let ancestor = fun parent child =>
@@ -21,10 +21,10 @@ let check_package = fun package => package == null || (
   has ["abi", "api_level", "ndk_revision", "ndk_sysroot", "libraries"] package
   && package.abi == "arm64-v8a" && package.ndk_revision == "28.2.13676358"
   && std.is_number package.api_level && std.number.is_integer package.api_level
-  && package.api_level >= 24 && package.api_level <= 35 && store_file package.ndk_sysroot
+  && package.api_level >= 24 && package.api_level <= 35 && declared_input_entry package.ndk_sysroot
   && std.is_array package.libraries && std.array.length package.libraries > 0 && std.array.length package.libraries <= 128
   && std.array.all (fun library => has ["store_file", "filename", "required_jni_exports"] library
-    && store_file library.store_file && member library.filename
+    && declared_input_entry library.store_file && member library.filename
     && std.string.is_match "^lib[A-Za-z0-9._+-]*\\.so$" library.filename
     && std.is_array library.required_jni_exports && std.array.length library.required_jni_exports <= 256
     && std.array.all (fun symbol => std.is_string symbol && std.string.length symbol <= 512
@@ -33,7 +33,7 @@ let check_package = fun package => package == null || (
 ) in
 let Derivation = import "derivation.ncl" in
 let fetch = import "fetch.ncl" in
-let checked_store = fun path => if store_file path then path else std.fail_with "native-tool-input: expected declared store root" in
+let checked_store = fun path => if declared_input_entry path then path else std.fail_with "native-tool-input: expected declared store root" in
 let tool_parameters = fun raw =>
   if !(member raw.utility_member) then std.fail_with "native-tool-input: unsafe utility member"
   else std.deep_seq (checked_store raw.utility_root) raw in
@@ -420,7 +420,7 @@ let Member = fun value =>
 in
 # The adapter additionally binds these store-shaped paths to its configured store
 # prefix and declared inputs; no ambient filesystem path is admitted by this plan.
-let StoreFile = fun value =>
+let DeclaredInputEntry = fun value =>
   Meaningful value
   && std.string.is_match
     "^(/[A-Za-z0-9._+-]+)+/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$"
@@ -495,9 +495,9 @@ let ValidateApk = fun plan =>
   then 'Error (Error "UnpinnedTimestampPolicy" "Published APK ZIP entry timestamps require 1980-01-01 00:00:02 through 2107-12-31 23:59:59 UTC, locale C, and timezone UTC")
   else if plan.signing == null then 'Ok
   else if !HasExactly SigningShape plan.signing
-    || !StoreFile plan.signing.keystore
-    || !StoreFile plan.signing.store_password_file
-    || !StoreFile plan.signing.key_password_file
+    || !DeclaredInputEntry plan.signing.keystore
+    || !DeclaredInputEntry plan.signing.store_password_file
+    || !DeclaredInputEntry plan.signing.key_password_file
     || !Meaningful plan.signing.alias
   then 'Error (Error "KeystorePathEscape" "signing requires declared absolute store file paths and an alias")
   else if !Schemes plan.signing.schemes then

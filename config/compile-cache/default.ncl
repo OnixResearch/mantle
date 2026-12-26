@@ -4,7 +4,7 @@ let AbsolutePath = std.contract.from_predicate (fun value =>
   std.is_string value && std.string.is_match "^/.*$" value
   && !std.string.is_match "//|(^|/)\\.\\.?(/|$)|[\n\r]" value
 ) in
-let Identifier = std.contract.from_predicate (fun value =>
+let RootAlias = std.contract.from_predicate (fun value =>
   std.is_string value && std.string.is_match "^[A-Za-z0-9-]{1,128}$" value
 ) in
 let BoundedMillis = std.contract.from_predicate (fun value =>
@@ -19,7 +19,7 @@ let Nullable = fun inner_contract => std.contract.from_validator (fun value =>
 let DriverSchema = std.contract.Equal "mantle-cc-driver-policy-v1" in
 let RuntimeSchema = std.contract.Equal "mantle-compile-driver-runtime-v1" in
 let ProbeScript = Nullable AbsolutePath in
-let RootContract = { alias : Identifier, path : AbsolutePath, path_independent : Bool } in
+let RootContract = { alias : RootAlias, path : AbsolutePath, path_independent : Bool } in
 let PolicyContract = {
   schema : DriverSchema,
   compiler : AbsolutePath,

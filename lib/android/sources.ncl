@@ -127,7 +127,7 @@ let Error = fun error_code error_message => { code = error_code, message = error
 let HasFields = fun fields value =>
   std.is_record value && (fields |> std.array.all (fun name => std.record.has_field name value))
 in
-let Sha256 = std.contract.from_validator (fun value =>
+let SriIntegrity = std.contract.from_validator (fun value =>
   if std.is_string value && std.string.is_match "^sha256-[A-Za-z0-9+/]{43}=$" value
     && value != "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" then 'Ok
   else 'Error { message = "expected a pinned, non-placeholder SHA-256 SRI digest" }
@@ -140,7 +140,7 @@ let RecordShape = {
   component : String,
   version : String,
   url : String,
-  sha256 : Sha256,
+  sha256 : SriIntegrity,
   record_blake3 : Blake3,
   unpack_shape : String,
   platform : [| 'x86_64-linux |],

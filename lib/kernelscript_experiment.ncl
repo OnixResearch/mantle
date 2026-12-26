@@ -94,7 +94,7 @@ let PositiveNumber = std.contract.from_validator (fun value =>
     'Error { message = "expected a positive numeric bound" }
 ) in
 
-let KernelBuildIdentity = std.contract.from_validator (fun value =>
+let OnixKernelBuildUrn = std.contract.from_validator (fun value =>
   if std.is_string value && std.string.is_match "^onix:blake3:kernel-build:[0-9a-f]{64}$" value then
     'Ok
   else
@@ -182,13 +182,13 @@ let TargetInputIdentity = {
   artifact : ArtifactIdentity,
   architecture : KernelArchitecture,
   kernel_release : NonEmptyString,
-  kernel_build_identity : KernelBuildIdentity,
+  kernel_build_identity : OnixKernelBuildUrn,
 } in
 
 let KernelTarget = {
   architecture : KernelArchitecture,
   kernel_release : NonEmptyString,
-  kernel_build_identity : KernelBuildIdentity,
+  kernel_build_identity : OnixKernelBuildUrn,
   btf : TargetInputIdentity,
   headers : TargetInputIdentity,
   config : TargetInputIdentity,
