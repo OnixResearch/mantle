@@ -254,6 +254,48 @@ def resolve-pkgconfig-fast [
     { found: false, path: "", pc_file_path: "", source: "unresolved" }
 }
 
+def probe-iroh-store-config [spec_store_roots: list<string>]: nothing -> record {
+    let iroh_peer = ($env.MANTLE_IROH_STORE_PEER? | default "" | str trim)
+    let custom_root = ($env.MANTLE_STORE_ROOT? | default "" | str trim)
+    mut effective_roots = []
+    if not ($custom_root | is-empty) {
+        $effective_roots = ($effective_roots | append $custom_root)
+    }
+    for r in $spec_store_roots {
+        if not ($r in $effective_roots) {
+            $effective_roots = ($effective_roots | append $r)
+        }
+    }
+    let non_nix_roots = ($effective_roots | where {|r| $r != "/nix/store" })
+    let primary_mantle_root = ($non_nix_roots | get -o 0 | default "/mantle/store")
+    let mantle_store_exists = ($primary_mantle_root | path exists)
+    let iroh_fleet_exists = ("/etc/kiln/iroh-fleet.json" | path exists)
+    let iroh_store_ready = ($mantle_store_exists or (not ($iroh_peer | is-empty)) or $iroh_fleet_exists)
+    {
+        store_roots: $effective_roots,
+        primary_mantle_root: $primary_mantle_root,
+        iroh_store_peer: $iroh_peer,
+        mantle_store_exists: $mantle_store_exists,
+        iroh_fleet_config_exists: $iroh_fleet_exists,
+        iroh_store_ready: $iroh_store_ready,
+    }
+}
+
+def try-iroh-autopopulate-probe [
+    iroh_peer: string
+    mantle_root: string
+    missing_prefixes: list<string>
+]: nothing -> bool {
+    if ($iroh_peer | is-empty) or ($missing_prefixes | is-empty) {
+        return false
+    }
+    let hook_bin = ($env.MANTLE_IROH_AUTOPOPULATE_BIN? | default "" | str trim)
+    if (not ($hook_bin | is-empty)) and ($hook_bin | path exists) {
+        let _ = (^$hook_bin --peer $iroh_peer --store-root $mantle_root ...($missing_prefixes | uniq) | complete)
+    }
+    true
+}
+
 def query-store-candidates [
     store_roots: list<string>
     name_prefixes: list<string>
@@ -305,14 +347,24 @@ def store-name-key [store_path: string]: nothing -> string {
     }
 }
 
+def store-prefix-label [store_root: string]: nothing -> string {
+    if $store_root == "/nix/store" {
+        "nix_store"
+    } else {
+        "mantle_store"
+    }
+}
+
 def pick-tool-from-candidates [
     candidates: list<string>
+    store_roots: list<string>
     bin: string
     name_prefixes: list<string>
     exclude_patterns: list<string>
 ]: nothing -> record {
-    for store_prefix in ["/mantle/store/" "/nix/store/"] {
-        let prefix_label = if $store_prefix == "/mantle/store/" { "mantle_store" } else { "nix_store" }
+    for root in $store_roots {
+        let store_prefix = $"($root)/"
+        let prefix_label = (store-prefix-label $root)
         let scoped = ($candidates | where {|p| $p | str starts-with $store_prefix })
         if ($scoped | is-empty) {
             continue
@@ -339,14 +391,16 @@ def pick-tool-from-candidates [
 
 def pick-pkgconfig-from-candidates [
     candidates: list<string>
+    store_roots: list<string>
     subdir: string
     pc_file: string
     name_prefixes: list<string>
     required_suffix: string
     exclude_patterns: list<string>
 ]: nothing -> record {
-    for store_prefix in ["/mantle/store/" "/nix/store/"] {
-        let prefix_label = if $store_prefix == "/mantle/store/" { "mantle_store" } else { "nix_store" }
+    for root in $store_roots {
+        let store_prefix = $"($root)/"
+        let prefix_label = (store-prefix-label $root)
         let scoped = ($candidates | where {|p| $p | str starts-with $store_prefix })
         if ($scoped | is-empty) {
             continue
@@ -388,6 +442,8 @@ def resolve-devshell [
     mut nickel_res = (resolve-tool-fast "nickel" "nickel" $prof_dirs $cache.tools)
     mut prefetched_candidates = []
     mut queried_store = false
+    mut iroh_autopopulate_attempted = false
+    let fallback_iroh_probe = (probe-iroh-store-config $fallback.store_roots)
 
     # If nickel isn't cached/on PATH yet, collect ALL unresolved fallback prefixes in ONE store pass!
     if not $nickel_res.found {
@@ -410,9 +466,12 @@ def resolve-devshell [
                 $cold_prefixes = ($cold_prefixes | append $entry.spec.store_name_prefixes)
             }
         }
-        $prefetched_candidates = (query-store-candidates $fallback.store_roots $cold_prefixes)
+        if not ($fallback_iroh_probe.iroh_store_peer | is-empty) {
+            $iroh_autopopulate_attempted = (try-iroh-autopopulate-probe $fallback_iroh_probe.iroh_store_peer $fallback_iroh_probe.primary_mantle_root $cold_prefixes)
+        }
+        $prefetched_candidates = (query-store-candidates $fallback_iroh_probe.store_roots $cold_prefixes)
         $queried_store = true
-        $nickel_res = (pick-tool-from-candidates $prefetched_candidates "nickel" $fallback.required_tools.nickel.store_name_prefixes $fallback.required_tools.nickel.exclude_patterns)
+        $nickel_res = (pick-tool-from-candidates $prefetched_candidates $fallback_iroh_probe.store_roots "nickel" $fallback.required_tools.nickel.store_name_prefixes $fallback.required_tools.nickel.exclude_patterns)
     }
 
     # Step 2: Export mantle.devshell.ncl via nickel (zero nix!) or native fallback.
@@ -426,6 +485,8 @@ def resolve-devshell [
             $config_source = "nickel_export"
         }
     }
+    let iroh_probe = (probe-iroh-store-config $spec.store_roots)
+    let effective_store_roots = $iroh_probe.store_roots
 
     # Step 3: Fast-resolve all required tools, optional tools, and pkgconfig deps.
     mut req_resolved = {}
@@ -461,19 +522,28 @@ def resolve-devshell [
         $pc_resolved = ($pc_resolved | upsert $entry.name $r)
     }
 
-    # Step 4: If anything remained unresolved, resolve from store candidates (single pass).
+    # Step 4: If anything remained unresolved, probe Iroh / `/mantle/store` first ahead of `/nix/store` fallback.
     if not ($missing_prefixes | is-empty) {
         let candidates = if $queried_store {
             $prefetched_candidates
         } else {
             $queried_store = true
-            query-store-candidates $spec.store_roots $missing_prefixes
+            let mantle_roots = ($effective_store_roots | where {|r| $r != "/nix/store" })
+            let nix_roots = ($effective_store_roots | where {|r| $r == "/nix/store" })
+            if (not $iroh_autopopulate_attempted) and (not ($iroh_probe.iroh_store_peer | is-empty)) {
+                $iroh_autopopulate_attempted = (try-iroh-autopopulate-probe $iroh_probe.iroh_store_peer $iroh_probe.primary_mantle_root $missing_prefixes)
+            }
+            mut found_candidates = (query-store-candidates $mantle_roots $missing_prefixes)
+            if not ($nix_roots | is-empty) {
+                $found_candidates = ($found_candidates | append (query-store-candidates $nix_roots $missing_prefixes) | uniq)
+            }
+            $found_candidates
         }
 
         for entry in ($spec.required_tools | transpose name spec) {
             let cur = ($req_resolved | get $entry.name)
             if not $cur.found {
-                let picked = (pick-tool-from-candidates $candidates $entry.spec.bin $entry.spec.store_name_prefixes $entry.spec.exclude_patterns)
+                let picked = (pick-tool-from-candidates $candidates $effective_store_roots $entry.spec.bin $entry.spec.store_name_prefixes $entry.spec.exclude_patterns)
                 $req_resolved = ($req_resolved | upsert $entry.name $picked)
             }
         }
@@ -481,7 +551,7 @@ def resolve-devshell [
         for entry in ($spec.optional_tools | transpose name spec) {
             let cur = ($opt_resolved | get $entry.name)
             if not $cur.found {
-                let picked = (pick-tool-from-candidates $candidates $entry.spec.bin $entry.spec.store_name_prefixes $entry.spec.exclude_patterns)
+                let picked = (pick-tool-from-candidates $candidates $effective_store_roots $entry.spec.bin $entry.spec.store_name_prefixes $entry.spec.exclude_patterns)
                 $opt_resolved = ($opt_resolved | upsert $entry.name $picked)
             }
         }
@@ -490,7 +560,7 @@ def resolve-devshell [
             let cur = ($pc_resolved | get $entry.name)
             if not $cur.found {
                 let req_suffix = ($entry.spec.required_suffix? | default "")
-                let picked = (pick-pkgconfig-from-candidates $candidates $entry.spec.subdir $entry.spec.pc_file $entry.spec.store_name_prefixes $req_suffix $entry.spec.exclude_patterns)
+                let picked = (pick-pkgconfig-from-candidates $candidates $effective_store_roots $entry.spec.subdir $entry.spec.pc_file $entry.spec.store_name_prefixes $req_suffix $entry.spec.exclude_patterns)
                 $pc_resolved = ($pc_resolved | upsert $entry.name $picked)
             }
         }
@@ -573,6 +643,10 @@ def resolve-devshell [
         RUSTC_WRAPPER: $rustc_wrapper,
         MANTLE_DEVSHELL_SCHEMA: $spec.schema,
         MANTLE_DEVSHELL_ZERO_NIX: "1",
+        MANTLE_STORE_ROOT: $iroh_probe.primary_mantle_root,
+    }
+    if not ($iroh_probe.iroh_store_peer | is-empty) {
+        $resolved_env = ($resolved_env | upsert MANTLE_IROH_STORE_PEER $iroh_probe.iroh_store_peer)
     }
     if not ($merged_pc_path | is-empty) {
         $resolved_env = ($resolved_env | upsert PKG_CONFIG_PATH $merged_pc_path)
@@ -611,6 +685,10 @@ def resolve-devshell [
         config_source: $config_source,
         devshell_ncl: $devshell_ncl,
         cache_hit: (not $queried_store),
+        iroh_store_ready: $iroh_probe.iroh_store_ready,
+        store_roots: $effective_store_roots,
+        iroh_store_peer: $iroh_probe.iroh_store_peer,
+        iroh_autopopulate_attempted: $iroh_autopopulate_attempted,
         required_tools: $req_resolved,
         optional_tools: $opt_resolved,
         pkgconfig_deps: $pc_resolved,
@@ -687,6 +765,10 @@ def --wrapped main [...raw_args: string] {
             elapsed_ms: $res.elapsed_ms,
             config_source: $res.config_source,
             cache_hit: $res.cache_hit,
+            iroh_store_ready: $res.iroh_store_ready,
+            store_roots: $res.store_roots,
+            iroh_store_peer: $res.iroh_store_peer,
+            iroh_autopopulate_attempted: $res.iroh_autopopulate_attempted,
             required_tools: $res.required_tools,
             optional_tools: $res.optional_tools,
             pkgconfig_deps: $res.pkgconfig_deps,
@@ -697,7 +779,7 @@ def --wrapped main [...raw_args: string] {
         if $as_json {
             print ($report | to json --indent 2)
         } else {
-            print $"[mantle-shell] ok=($res.ok) elapsed=($res.elapsed_ms)ms nix_invocations=($res.nix_invocations) config=($res.config_source) cache_hit=($res.cache_hit)"
+            print $"[mantle-shell] ok=($res.ok) elapsed=($res.elapsed_ms)ms nix_invocations=($res.nix_invocations) config=($res.config_source) cache_hit=($res.cache_hit) iroh_store_ready=($res.iroh_store_ready)"
             for entry in ($res.required_tools | transpose name info) {
                 let tag = if $entry.info.found { "PASS" } else { "FAIL" }
                 print $"  [($tag)] required ($entry.name): ($entry.info.path) \(($entry.info.source)\)"
