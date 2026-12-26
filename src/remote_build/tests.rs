@@ -5,7 +5,10 @@ use crunch_build::distributed::RemoteAttemptLogReasonCode;
 use crunch_build::distributed::RemoteNamedResourceQuantity;
 use crunch_build::distributed::RemoteResourceReasonCode;
 use crunch_build::distributed::RemoteResourceVector;
+use zeroize::Zeroize;
 
+use super::ticket_cli::TicketDeliveryTarget;
+use super::ticket_cli::ticket_delivery_target;
 use super::*;
 
 mod attenuated_admission_tests;
@@ -1012,7 +1015,7 @@ fn production_persistence_failure_emits_no_success_frame() {
         RemoteFrame::Hello { hello: client.hello },
         RemoteFrame::AuthTicket { auth: client.auth },
         RemoteFrame::BuildRequest {
-            request: client.request,
+            request: Box::new(client.request),
         },
         RemoteFrame::InputManifest {
             manifest: client.input_manifest,
@@ -1159,6 +1162,7 @@ fn run_real_worker_clock_case(name: &str, script: &str, observed_unix_s: Option<
     let runtime = tokio::runtime::Runtime::new().expect("physical worker runtime");
     let mut reader = &[][..];
     let mut writer = Vec::new();
+    let mut clock = WorkerClockTestPort(observed_unix_s);
     let outcome = send_remote_production_result(
         &mut reader,
         &mut writer,
@@ -1167,9 +1171,9 @@ fn run_real_worker_clock_case(name: &str, script: &str, observed_unix_s: Option<
             opening: &opening,
             runtime: &runtime,
             uploaded_bytes: 0,
+            clock: &mut clock,
         },
         &mut session,
-        &mut WorkerClockTestPort(observed_unix_s),
     );
     let frames = decode_remote_frame_stream(&writer).expect("physical worker frames stay valid");
     let executor_launch_blocked = session
@@ -1307,6 +1311,7 @@ fn real_signed_worker_transcript(
         let worker_result = scope.spawn(move || {
             let runtime = tokio::runtime::Runtime::new().expect("physical Worker runtime");
             let mut reader = worker.try_clone().expect("Worker duplex reader");
+            let mut clock = WorkerClockTestPort(Some(2_000_000_000));
             send_remote_production_result(
                 &mut reader,
                 &mut worker,
@@ -1315,9 +1320,9 @@ fn real_signed_worker_transcript(
                     opening: &opening,
                     runtime: &runtime,
                     uploaded_bytes: 0,
+                    clock: &mut clock,
                 },
                 &mut worker_session,
-                &mut WorkerClockTestPort(Some(2_000_000_000)),
             )
         });
         let mut reader = client.try_clone().expect("client duplex reader");
@@ -1592,15 +1597,15 @@ async fn real_signed_stdio_stale_result_is_rejected_before_import_and_successor_
         crunch_remote_core::effect::EffectActor::Client,
     )
     .expect("bound current Client session");
-    let imported = import_admitted_remote_stdio_outputs(
-        &mut client_session,
-        &mut store,
-        &successor_request,
-        &admission,
-        &successor_transcript,
-        true,
-        Some(crunch_store::GcRootSource::Build),
-    )
+    let imported = import_admitted_remote_stdio_outputs(AdmittedRemoteStdioOutputImportInput {
+        session: &mut client_session,
+        store: &mut store,
+        request: &successor_request,
+        admission: &admission,
+        transcript: &successor_transcript,
+        is_root: true,
+        root_source: Some(crunch_store::GcRootSource::Build),
+    })
     .await
     .expect("real signed current PathInfo and NAR import durably");
     let persisted = store
@@ -1664,13 +1669,15 @@ fn production_concurrent_one_use_contenders_commit_exactly_once() {
                 barrier.wait();
                 let mut session = crunch_remote_core::effect::EffectSession::new(&request.request_id).unwrap();
                 commit_remote_ticket_admission_for_state(
-                    &state_dir,
-                    &verifier_key,
-                    None,
-                    &auth,
-                    &request,
+                    CommitRemoteTicketAdmissionInput {
+                        credential_state_dir: &state_dir,
+                        verifier_key: &verifier_key,
+                        authenticated_client_endpoint: None,
+                        auth: &auth,
+                        request: &request,
+                        attenuation: None,
+                    },
                     &mut session,
-                    None,
                 )
             })
         })
@@ -1690,8 +1697,18 @@ fn production_admission_reloads_state_and_preserves_intervening_mutation() {
     let temp = tempfile::tempdir().unwrap();
     let (verifier_key, auth, request) = persist_transaction_ticket(temp.path(), STALE_TRANSACTION_TICKET_USES);
     let mut session = crunch_remote_core::effect::EffectSession::new(&request.request_id).unwrap();
-    commit_remote_ticket_admission_for_state(temp.path(), &verifier_key, None, &auth, &request, &mut session, None)
-        .unwrap();
+    commit_remote_ticket_admission_for_state(
+        CommitRemoteTicketAdmissionInput {
+            credential_state_dir: temp.path(),
+            verifier_key: &verifier_key,
+            authenticated_client_endpoint: None,
+            auth: &auth,
+            request: &request,
+            attenuation: None,
+        },
+        &mut session,
+    )
+    .unwrap();
     {
         let _guard = crate::remote_credential_state::acquire_ticket_state_mutation_guard(temp.path()).unwrap();
         let mut state = load_ticket_state(temp.path()).unwrap();
@@ -1699,8 +1716,18 @@ fn production_admission_reloads_state_and_preserves_intervening_mutation() {
         save_ticket_state(temp.path(), &state).unwrap();
     }
     let mut session = crunch_remote_core::effect::EffectSession::new(&request.request_id).unwrap();
-    commit_remote_ticket_admission_for_state(temp.path(), &verifier_key, None, &auth, &request, &mut session, None)
-        .unwrap();
+    commit_remote_ticket_admission_for_state(
+        CommitRemoteTicketAdmissionInput {
+            credential_state_dir: temp.path(),
+            verifier_key: &verifier_key,
+            authenticated_client_endpoint: None,
+            auth: &auth,
+            request: &request,
+            attenuation: None,
+        },
+        &mut session,
+    )
+    .unwrap();
     let state = load_ticket_state(temp.path()).unwrap();
 
     assert_eq!(state.tickets[TRANSACTION_TICKET_ID].uses_remaining, 0);
@@ -3286,7 +3313,9 @@ fn stdio_server_state_lookup_rejects_unknown_ticket() {
 #[test]
 fn protocol_state_machine_rejects_out_of_order_build_request() {
     let request = fixture_request();
-    let frame = RemoteFrame::BuildRequest { request };
+    let frame = RemoteFrame::BuildRequest {
+        request: Box::new(request),
+    };
     let err = validate_remote_transition(RemoteProtocolPhase::Open, RemoteFrameDirection::ClientToBuilder, &frame)
         .expect_err("build request before hello is invalid");
     assert!(err.contains("unexpected-remote-frame"));
@@ -3306,7 +3335,7 @@ fn protocol_state_machine_accepts_loopback_order() {
             },
         }),
         (RemoteFrameDirection::ClientToBuilder, RemoteFrame::BuildRequest {
-            request: fixture_request(),
+            request: Box::new(fixture_request()),
         }),
         (RemoteFrameDirection::ClientToBuilder, RemoteFrame::InputManifest {
             manifest: fixture_manifest(),

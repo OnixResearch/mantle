@@ -62,7 +62,7 @@ pub enum RemoteConcreteBuildPayload {
     NixDerivation {
         drv_path: String,
         drv_json: String,
-        #[serde(default)]
+        #[serde(default = "empty_remote_values")]
         closure: Vec<RemoteClosureEntry>,
     },
     Action {
@@ -79,7 +79,7 @@ pub struct RemoteClosureEntry {
     pub hash_derivation_modulo: String,
     pub derivation_json: String,
     /// Resolved output paths for content-addressed outputs of this derivation.
-    #[serde(default)]
+    #[serde(default = "empty_remote_values")]
     pub outputs: Vec<RemoteClosureOutput>,
 }
 
@@ -185,6 +185,7 @@ pub struct RemoteStdioBuilderCommand {
     pub args: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSshStdioPlanRequest {
     pub endpoint_id: String,
@@ -194,6 +195,7 @@ pub struct RemoteSshStdioPlanRequest {
     pub remote_args: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn plan_ssh_stdio_builder_command(request: RemoteSshStdioPlanRequest) -> Result<RemoteStdioBuilderCommand, String> {
     let endpoint_id = crate::remote_nominal::RemoteEndpointId::new(&request.endpoint_id)
         .map_err(|error| format!("ssh-stdio-endpoint-{}", error.as_str()))?;
@@ -504,28 +506,34 @@ pub(crate) fn parse_remote_derivation_json(text: &str) -> Result<nix_compat::der
     }
     let wire: WireDerivation =
         serde_json::from_str(text).map_err(|error| format!("remote-derivation-json-invalid: {error}"))?;
-    let mut outputs = std::collections::BTreeMap::new();
-    for (name, value) in wire.outputs {
-        let object = value.as_object().ok_or_else(|| format!("remote-derivation-output-invalid: {name}"))?;
-        let path = match object.get("path") {
-            None => return Err(format!("remote-derivation-output-path-missing: {name}")),
-            Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(text)) => Some(
-                nix_compat::store_path::StorePath::<String>::from_absolute_path(text.as_bytes())
-                    .map_err(|_| format!("remote-derivation-output-path-invalid: {name}"))?,
-            ),
-            Some(_) => return Err(format!("remote-derivation-output-path-invalid: {name}")),
-        };
-        let ca_hash = if object.contains_key("hash") || object.contains_key("hashAlgo") {
-            Some(
-                <nix_compat::nixhash::CAHash as serde::Deserialize>::deserialize(value)
-                    .map_err(|error| format!("remote-derivation-output-ca-invalid: {name}: {error}"))?,
-            )
-        } else {
-            None
-        };
-        outputs.insert(name, nix_compat::derivation::Output { path, ca_hash });
+    if wire.outputs.len() > MAX_REMOTE_EXPECTED_OUTPUTS {
+        return Err(format!("remote-derivation-outputs-exceed-{MAX_REMOTE_EXPECTED_OUTPUTS}"));
     }
+    let outputs = wire
+        .outputs
+        .into_iter()
+        .map(|(name, value)| {
+            let object = value.as_object().ok_or_else(|| format!("remote-derivation-output-invalid: {name}"))?;
+            let path = match object.get("path") {
+                None => return Err(format!("remote-derivation-output-path-missing: {name}")),
+                Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(text)) => Some(
+                    nix_compat::store_path::StorePath::<String>::from_absolute_path(text.as_bytes())
+                        .map_err(|_| format!("remote-derivation-output-path-invalid: {name}"))?,
+                ),
+                Some(_) => return Err(format!("remote-derivation-output-path-invalid: {name}")),
+            };
+            let ca_hash = if object.contains_key("hash") || object.contains_key("hashAlgo") {
+                Some(
+                    <nix_compat::nixhash::CAHash as serde::Deserialize>::deserialize(value)
+                        .map_err(|error| format!("remote-derivation-output-ca-invalid: {name}: {error}"))?,
+                )
+            } else {
+                None
+            };
+            Ok((name, nix_compat::derivation::Output { path, ca_hash }))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
     Ok(nix_compat::derivation::Derivation {
         arguments: wire.arguments,
         builder: wire.builder,
@@ -639,12 +647,14 @@ pub(super) fn validate_remote_derivation_closure(
     if !has_root {
         return Err("remote-nix-derivation-closure-root-missing".to_string());
     }
-    let mut hdm_by_path = std::collections::BTreeMap::new();
-    for (path, entry) in &by_path {
-        let bytes = decode_hex_32(&entry.hash_derivation_modulo)
-            .ok_or_else(|| "remote-nix-derivation-closure-hdm-invalid".to_string())?;
-        hdm_by_path.insert(path.clone(), bytes);
-    }
+    let hdm_by_path: std::collections::BTreeMap<String, [u8; 32]> = by_path
+        .iter()
+        .map(|(path, entry)| {
+            decode_hex_32(&entry.hash_derivation_modulo)
+                .map(|bytes| (path.clone(), bytes))
+                .ok_or_else(|| "remote-nix-derivation-closure-hdm-invalid".to_string())
+        })
+        .collect::<Result<_, String>>()?;
     for entry in by_path.values() {
         let derivation = parse_remote_derivation_json(&entry.derivation_json)?;
         let computed = derivation.hash_derivation_modulo_with_store_dir(
@@ -935,7 +945,7 @@ pub fn remote_client_request_frames(client: &RemoteLoopbackClient) -> Vec<Remote
             auth: client.auth.clone(),
         },
         RemoteFrame::BuildRequest {
-            request: client.request.clone(),
+            request: Box::new(client.request.clone()),
         },
         RemoteFrame::InputManifest {
             manifest: client.input_manifest.clone(),
@@ -959,6 +969,7 @@ pub fn plan_remote_stdio_client_dispatch(
     plan_remote_client_dispatch_for_binding(input, options, RemoteTransportBinding::Stdio)
 }
 
+#[cfg(test)]
 pub fn plan_remote_ssh_stdio_client_dispatch(
     input: RemoteClientDerivationInput,
     options: &RemoteClientBuildOptions,

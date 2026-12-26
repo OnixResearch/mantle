@@ -11,8 +11,6 @@ use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use crunch_remote_core::endpoint::EndpointBinding;
 use crunch_remote_core::endpoint::EndpointKind;
@@ -29,6 +27,10 @@ use crate::errors::RunError;
 pub const REMOTE_ENDPOINT_BINDING_CONFIG_SCHEMA: &str = "mantle-remote-endpoint-binding-config-v1";
 pub const MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES: u64 = 65_536;
 
+fn default_empty_vec<T>() -> Vec<T> {
+    Vec::new()
+}
+
 /// Local configuration is authoritative only for name admission. Existing
 /// ticket, replay, signature, content and output checks remain mandatory.
 #[derive(Debug, Clone, Deserialize)]
@@ -39,7 +41,7 @@ pub struct RemoteEndpointBindingConfig {
     /// Single-endpoint build binding used by the existing `--builder` interface.
     pub build: Option<BuildEndpointBindingConfig>,
     /// Additional independently bound build endpoints for explicit pool selection.
-    #[serde(default)]
+    #[serde(default = "default_empty_vec")]
     pub build_bindings: Vec<BuildEndpointBindingConfig>,
     #[serde(deserialize_with = "deserialize_source_bindings")]
     pub source_bindings: Vec<SourceEndpointBindingConfig>,
@@ -93,6 +95,7 @@ impl RemoteEndpointBindingConfig {
         Ok(config)
     }
 
+    #[cfg(test)]
     pub fn build_binding(&self) -> Result<&EndpointBinding, RunError> {
         self.validate()?;
         Ok(&self.build_config()?.endpoint_binding)
@@ -242,7 +245,7 @@ impl crunch_store::StoreSourceAdmission for RemoteEndpointBindingConfig {
         store_prefix: &str,
     ) -> Result<Arc<dyn crunch_store::StoreSourceLease>, crunch_store::Error> {
         let denial = || crunch_store::Error::Store("source endpoint admission denied".into());
-        let now_unix_s = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| denial())?.as_secs();
+        let now_unix_s = crate::host_environment::unix_time_now().map_err(|_| denial())?.as_secs();
         let guard = self.admit_source_at(source, store_prefix, now_unix_s).map_err(|_| denial())?;
         Ok(Arc::new(guard))
     }
@@ -272,7 +275,7 @@ fn validate_descriptor(binding: &EndpointBinding, scope: &str, trust_requirement
 }
 
 fn validate_source(row: &SourceEndpointBindingConfig) -> Result<(), RunError> {
-    let canonical = match row.endpoint_binding.spec.kind {
+    let is_canonical = match row.endpoint_binding.spec.kind {
         EndpointKind::Substituter => is_admissible_substituter_source_url(&row.source),
         EndpointKind::BaseLayer => {
             let path = Path::new(&row.source);
@@ -282,7 +285,7 @@ fn validate_source(row: &SourceEndpointBindingConfig) -> Result<(), RunError> {
         }
         EndpointKind::BuilderTicket | EndpointKind::Transfer => return Err(config_error("kind-mismatch")),
     };
-    if !canonical {
+    if !is_canonical {
         return Err(config_error("source-invalid"));
     }
     Ok(())
@@ -361,7 +364,8 @@ fn private_read(path: &Path) -> Result<Vec<u8>, RunError> {
     if metadata.len() > MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES {
         return Err(config_error("size-limit-exceeded"));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len()).map_err(|_| config_error("size-limit-exceeded"))?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(MAX_REMOTE_ENDPOINT_BINDING_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| config_error("read-failed"))?;
@@ -843,8 +847,8 @@ mod tests {
             assert!(load_document(&path, &doc).is_ok(), "rejected allowed source {allowed}");
         }
 
-        // Wildcard, public plain HTTP, link-local, multicast, broadcast, non-HTTP(S), and credential URLs
-        // fail closed.
+        // Wildcard, public plain HTTP, link-local, multicast, broadcast, non-HTTP(S), and
+        // credential URLs fail closed.
         for rejected in [
             "http://0.0.0.0:5000/",
             "https://0.0.0.0/",

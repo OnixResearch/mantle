@@ -21,11 +21,10 @@ impl RemoteCoordinatorJobPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WorkerResumeSummaryWire")]
 pub struct RemoteWorkerResumeSummary {
     pub job_id: RemoteJobId,
-    #[serde(default = "legacy_missing_attempt_id")]
     pub attempt_id: RemoteAttemptId,
-    #[serde(default = "legacy_missing_fence_generation")]
     pub fence_generation: RemoteFenceGeneration,
     pub normalized_build_key: String,
     pub phase: RemoteCoordinatorJobPhase,
@@ -33,10 +32,37 @@ pub struct RemoteWorkerResumeSummary {
     pub log_next_cursor: u64,
 }
 
-pub(super) fn legacy_missing_attempt_id() -> RemoteAttemptId {
-    match RemoteAttemptId::new(LEGACY_MISSING_ATTEMPT_ID) {
-        Ok(id) => id,
-        Err(err) => unreachable!("legacy attempt sentinel is a bounded identity: {err:?}"),
+#[derive(Deserialize)]
+struct WorkerResumeSummaryWire {
+    job_id: RemoteJobId,
+    #[serde(default = "absent_remote_value")]
+    attempt_id: Option<RemoteAttemptId>,
+    #[serde(default = "legacy_missing_fence_generation")]
+    fence_generation: RemoteFenceGeneration,
+    normalized_build_key: String,
+    phase: RemoteCoordinatorJobPhase,
+    result_available: bool,
+    log_next_cursor: u64,
+}
+
+impl TryFrom<WorkerResumeSummaryWire> for RemoteWorkerResumeSummary {
+    type Error = String;
+
+    fn try_from(raw: WorkerResumeSummaryWire) -> Result<Self, Self::Error> {
+        let attempt_id = match raw.attempt_id {
+            Some(attempt_id) => attempt_id,
+            None => RemoteAttemptId::new(LEGACY_MISSING_ATTEMPT_ID)
+                .map_err(|err| format!("legacy-missing-attempt-id-invalid: {err:?}"))?,
+        };
+        Ok(Self {
+            job_id: raw.job_id,
+            attempt_id,
+            fence_generation: raw.fence_generation,
+            normalized_build_key: raw.normalized_build_key,
+            phase: raw.phase,
+            result_available: raw.result_available,
+            log_next_cursor: raw.log_next_cursor,
+        })
     }
 }
 
@@ -186,6 +212,7 @@ pub struct ExternalBatchAttemptStatus {
     pub reason_code: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExternalBatchPlanReport {
     pub schema: &'static str,
@@ -200,6 +227,7 @@ pub struct ExternalBatchPlanReport {
     pub non_claims: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExternalBatchCompositionEvidence {
     pub schema: &'static str,
@@ -285,7 +313,7 @@ pub enum RemoteCoordinatorDispatchDecision {
         fence_generation: RemoteFenceGeneration,
         normalized_build_key: String,
         resource_fit: crunch_build::ResourceFitClass,
-        locality: Option<RemoteVerifiedLocalitySummary>,
+        locality: Option<Box<RemoteVerifiedLocalitySummary>>,
     },
     AttachExisting {
         job_id: RemoteJobId,
@@ -454,6 +482,7 @@ pub enum RemoteReconnectDecision {
     BackoffRequired,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteLeaseReleaseDecision {
     Retain,
@@ -1282,6 +1311,7 @@ pub const DECIDE_REMOTE_RECONNECT: fn(&str, &str, u32, u32) -> RemoteReconnectDe
 pub use DECIDE_REMOTE_RECONNECT as decide_remote_reconnect;
 const _: fn(&str, &str, u32, u32) -> RemoteReconnectDecision = decide_remote_reconnect;
 
+#[cfg(test)]
 pub fn decide_session_lease_release(phase: RemoteCoordinatorJobPhase) -> RemoteLeaseReleaseDecision {
     let phase = match phase {
         RemoteCoordinatorJobPhase::Queued => crunch_remote_core::recovery::CoordinatorJobPhase::Queued,

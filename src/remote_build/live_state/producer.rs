@@ -73,7 +73,7 @@ pub enum LivePublisherObservation {
 
 #[derive(Clone)]
 enum OwnedAction {
-    Publish { fact_id: String, fact: LiveBuildFact },
+    Publish { fact_id: String, fact: Box<LiveBuildFact> },
     Retract { fact_id: String },
 }
 
@@ -185,7 +185,7 @@ impl BestEffortLivePublisher {
                 actions.push(OwnedAction::from(LiveBuildEmitAction::Publish { fact_id, fact }));
                 (actions, OwnedAction::Publish {
                     fact_id: fact_id.to_owned(),
-                    fact: fact.clone(),
+                    fact: Box::new(fact.clone()),
                 })
             }
             LiveBuildEmitAction::Retract { fact_id } => {
@@ -202,7 +202,7 @@ impl BestEffortLivePublisher {
             Ok(()) => {
                 match change {
                     OwnedAction::Publish { fact_id, fact } => {
-                        current.facts.insert(fact_id, fact);
+                        current.facts.insert(fact_id, *fact);
                     }
                     OwnedAction::Retract { fact_id } => {
                         current.facts.remove(&fact_id);
@@ -286,7 +286,7 @@ impl<'a> From<LiveBuildEmitAction<'a>> for OwnedAction {
         match action {
             LiveBuildEmitAction::Publish { fact_id, fact } => Self::Publish {
                 fact_id: fact_id.to_owned(),
-                fact: fact.clone(),
+                fact: Box::new(fact.clone()),
             },
             LiveBuildEmitAction::Retract { fact_id } => Self::Retract {
                 fact_id: fact_id.to_owned(),
@@ -313,50 +313,64 @@ enum WireRequest<'a> {
     },
 }
 
-fn publish_loop(socket_path: PathBuf, initial: LiveBuildSnapshot, receiver: Receiver<Message>, status: Arc<AtomicU8>) {
+fn open_publisher_stream(
+    socket_path: PathBuf,
+    initial: &LiveBuildSnapshot,
+    frame: &mut Vec<u8>,
+    status: &AtomicU8,
+) -> Option<UnixStream> {
     let mut stream = match UnixStream::connect(socket_path) {
         Ok(stream) => stream,
         Err(error) => {
             degrade(
-                &status,
+                status,
                 if error.kind() == io::ErrorKind::NotFound {
                     ENDPOINT_MISSING
                 } else {
                     ENDPOINT_FAILED
                 },
             );
-            return;
+            return None;
         }
     };
     if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
-        degrade(&status, ENDPOINT_FAILED);
-        return;
+        degrade(status, ENDPOINT_FAILED);
+        return None;
     }
-    let mut frame = Vec::with_capacity(MAX_FRAME_BYTES);
-    if send_if_active(&mut stream, &mut frame, &status, &WireRequest::Open {
+    if send_if_active(&mut stream, frame, status, &WireRequest::Open {
         schema: LIVE_PROTOCOL_SCHEMA,
         owner_run_id: initial.owner_run_id(),
     })
     .is_err()
     {
-        degrade(&status, ENDPOINT_FAILED);
-        return;
+        degrade(status, ENDPOINT_FAILED);
+        return None;
     }
     for (fact_id, fact) in initial.facts() {
-        if send_if_active(&mut stream, &mut frame, &status, &WireRequest::Publish {
+        if send_if_active(&mut stream, frame, status, &WireRequest::Publish {
             schema: LIVE_PROTOCOL_SCHEMA,
             fact_id,
             fact,
         })
         .is_err()
         {
-            degrade(&status, ENDPOINT_FAILED);
-            return;
+            degrade(status, ENDPOINT_FAILED);
+            return None;
         }
     }
-    let _ = status.compare_exchange(CONNECTING, CONNECTED, Ordering::AcqRel, Ordering::Acquire);
+    Some(stream)
+}
+
+fn publish_loop(socket_path: PathBuf, initial: LiveBuildSnapshot, receiver: Receiver<Message>, status: Arc<AtomicU8>) {
+    let mut frame = Vec::with_capacity(MAX_FRAME_BYTES);
+    let Some(mut stream) = open_publisher_stream(socket_path, &initial, &mut frame, &status) else {
+        return;
+    };
+    if status.compare_exchange(CONNECTING, CONNECTED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
     while let Ok(message) = receiver.recv() {
-        let (actions, stop) = match message {
+        let (actions, is_stop) = match message {
             Message::Update(actions) => (actions, false),
             Message::Stop(actions) => (actions, true),
         };
@@ -365,7 +379,7 @@ fn publish_loop(socket_path: PathBuf, initial: LiveBuildSnapshot, receiver: Rece
                 OwnedAction::Publish { fact_id, fact } => WireRequest::Publish {
                     schema: LIVE_PROTOCOL_SCHEMA,
                     fact_id,
-                    fact,
+                    fact: fact.as_ref(),
                 },
                 OwnedAction::Retract { fact_id } => WireRequest::Retract {
                     schema: LIVE_PROTOCOL_SCHEMA,
@@ -377,11 +391,13 @@ fn publish_loop(socket_path: PathBuf, initial: LiveBuildSnapshot, receiver: Rece
                 return;
             }
         }
-        if stop {
+        if is_stop {
             break;
         }
     }
-    let _ = status.compare_exchange(CONNECTED, STOPPED, Ordering::AcqRel, Ordering::Acquire);
+    if let Err(current_status) = status.compare_exchange(CONNECTED, STOPPED, Ordering::AcqRel, Ordering::Acquire) {
+        debug_assert!(current_status != CONNECTED);
+    }
 }
 
 fn send_if_active(
@@ -403,7 +419,9 @@ fn send_if_active(
 }
 
 fn degrade(status: &AtomicU8, reason: u8) {
-    let _ = status.try_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+    if let Err(existing_status) = status.try_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
         matches!(previous, CONNECTING | CONNECTED).then_some(reason)
-    });
+    }) {
+        debug_assert!(!matches!(existing_status, CONNECTING | CONNECTED));
+    }
 }

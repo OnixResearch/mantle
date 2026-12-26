@@ -29,7 +29,9 @@ use crunch_build::distributed::RemoteAttemptLogReasonCode;
 use crunch_build::distributed::RemoteAttemptLogRecord;
 use crunch_build::distributed::RemoteAttemptLogRecordInput;
 use crunch_build::distributed::RemoteAttemptLogRecordKind;
+#[cfg(test)]
 use crunch_build::distributed::RemoteAttemptLogReplayPlan;
+#[cfg(test)]
 use crunch_build::distributed::RemoteAttemptLogReplayRequest;
 use crunch_build::distributed::RemoteAttemptLogRetentionDisposition;
 use crunch_build::distributed::RemoteAttemptLogScope;
@@ -37,6 +39,7 @@ use crunch_build::distributed::RemoteAttemptLogSegment;
 use crunch_build::distributed::RemoteAttemptLogStream;
 use crunch_build::distributed::empty_remote_attempt_log_manifest;
 use crunch_build::distributed::plan_remote_attempt_log_append;
+#[cfg(test)]
 use crunch_build::distributed::plan_remote_attempt_log_replay;
 use crunch_build::distributed::plan_remote_attempt_log_retention;
 use crunch_build::distributed::seal_remote_attempt_log_record;
@@ -209,6 +212,7 @@ fn append_remote_attempt_log_request(
     apply_append_plan(loaded, request.current, &record, request.policy)
 }
 
+#[cfg(test)]
 pub fn replay_remote_attempt_log(
     state_dir: &Path,
     scope: &RemoteAttemptLogScope,

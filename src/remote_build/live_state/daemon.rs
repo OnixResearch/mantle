@@ -32,7 +32,6 @@ use std::sync::mpsc::TrySendError;
 use std::sync::mpsc::{self};
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -46,6 +45,8 @@ use super::MAX_LIVE_FACTS;
 use super::admit_fact_size;
 use super::admit_identity;
 use super::fact_identity;
+use crate::host_environment::MonotonicInstant;
+use crate::host_environment::monotonic_now;
 
 pub const LIVE_PROTOCOL_SCHEMA: &str = "mantle-live-build-protocol-v1";
 const READINESS_SCHEMA: &str = crunch_service_readiness_core::READINESS_SCHEMA;
@@ -141,7 +142,7 @@ enum ReadinessRequest {
     Publish {
         schema: String,
         component: ReadinessComponent,
-        observation: ReadinessObservation,
+        observation: Box<ReadinessObservation>,
     },
     Query {
         schema: String,
@@ -325,7 +326,7 @@ enum Event {
         schema: &'static str,
         owner_run_id: String,
         fact_id: String,
-        fact: LiveBuildFact,
+        fact: Box<LiveBuildFact>,
     },
     Retract {
         schema: &'static str,
@@ -520,79 +521,43 @@ fn observe_subscription(
     output: &mut impl Write,
     plan: &super::super::operation::RemoteOperationPlan,
 ) -> io::Result<()> {
-    observe_subscription_with_clock(reader, output, plan, Instant::now)
+    observe_subscription_with_clock(reader, output, plan, monotonic_now)
 }
 
 fn observe_subscription_with_clock(
     mut reader: impl SubscriptionBufRead,
     output: &mut impl Write,
     plan: &super::super::operation::RemoteOperationPlan,
-    mut now: impl FnMut() -> Instant,
+    mut now: impl FnMut() -> MonotonicInstant,
 ) -> io::Result<()> {
     let mut buffered = BufWriter::with_capacity(SUBSCRIBE_OUTPUT_BUFFER_BYTES, output);
-    let mut oldest_unflushed: Option<Instant> = None;
+    let mut oldest_unflushed: Option<MonotonicInstant> = None;
     let mut frame = Vec::with_capacity(512);
     let mut snapshots = 0_u64;
-    let mut snapshot_open = false;
+    let mut is_snapshot_open = false;
     let flush_deadline = Duration::from_millis(SUBSCRIBE_FLUSH_DEADLINE_MS);
 
     loop {
-        frame.clear();
-        loop {
-            let available = match reader.fill_buf() {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let _ = flush_if_pending(&mut buffered, &mut oldest_unflushed);
-                    return Err(error);
-                }
-            };
-            if available.is_empty() {
-                break;
-            }
-            let count = available.iter().position(|byte| *byte == b'\n').map_or(available.len(), |index| index + 1);
-            if frame.len().saturating_add(count) > MAX_FRAME_BYTES {
-                let _ = flush_if_pending(&mut buffered, &mut oldest_unflushed);
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "live subscription frame exceeds limit"));
-            }
-            frame.extend_from_slice(&available[..count]);
-            reader.consume(count);
-            if frame.last() == Some(&b'\n') {
-                break;
-            }
-        }
-        if frame.is_empty() {
+        let has_frame = match read_subscription_frame(&mut reader, &mut frame) {
+            Ok(has_frame) => has_frame,
+            Err(error) => return Err(flush_before_error(&mut buffered, &mut oldest_unflushed, error)),
+        };
+        if !has_frame {
             flush_if_pending(&mut buffered, &mut oldest_unflushed)?;
             return super::super::operation::classify(
                 plan,
                 super::super::operation::RemoteOperationFacts::Subscription {
                     snapshots,
-                    malformed_frames: u64::from(snapshot_open),
+                    malformed_frames: u64::from(is_snapshot_open),
                 },
             )
             .map_err(|error| io::Error::other(error.to_string()));
         }
-        if frame.last() != Some(&b'\n') {
-            let _ = flush_if_pending(&mut buffered, &mut oldest_unflushed);
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated live subscription frame"));
-        }
-        let event: SubscriptionFrame<'_> = match serde_json::from_slice(&frame) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                let _ = flush_if_pending(&mut buffered, &mut oldest_unflushed);
-                return Err(io::Error::other(error));
-            }
-        };
-        let is_snapshot_end = event.op == "snapshot-end";
-        let valid = validate_subscription_frame(&event, &mut snapshots, &mut snapshot_open);
-        if !valid {
-            let _ = flush_if_pending(&mut buffered, &mut oldest_unflushed);
-            let _ =
-                super::super::operation::classify(plan, super::super::operation::RemoteOperationFacts::Subscription {
-                    snapshots,
-                    malformed_frames: 1,
-                });
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid live subscription event"));
-        }
+        let is_snapshot_end =
+            match parse_and_validate_subscription_frame(&frame, plan, &mut snapshots, &mut is_snapshot_open) {
+                Ok(is_snapshot_end) => is_snapshot_end,
+                Err(error) => return Err(flush_before_error(&mut buffered, &mut oldest_unflushed, error)),
+            };
         buffered.write_all(&frame)?;
         let current_time = now();
         let oldest = *oldest_unflushed.get_or_insert(current_time);
@@ -605,19 +570,81 @@ fn observe_subscription_with_clock(
     }
 }
 
-fn validate_subscription_frame(event: &SubscriptionFrame<'_>, snapshots: &mut u64, snapshot_open: &mut bool) -> bool {
+fn parse_and_validate_subscription_frame(
+    frame: &[u8],
+    plan: &super::super::operation::RemoteOperationPlan,
+    snapshots: &mut u64,
+    is_snapshot_open: &mut bool,
+) -> io::Result<bool> {
+    let event: SubscriptionFrame<'_> = serde_json::from_slice(frame).map_err(io::Error::other)?;
+    let is_snapshot_end = event.op == "snapshot-end";
+    let is_valid = validate_subscription_frame(&event, snapshots, is_snapshot_open);
+    if !is_valid {
+        let detail =
+            match super::super::operation::classify(plan, super::super::operation::RemoteOperationFacts::Subscription {
+                snapshots: *snapshots,
+                malformed_frames: 1,
+            }) {
+                Ok(()) => "invalid live subscription event".to_owned(),
+                Err(classification) => format!("invalid live subscription event: {classification}"),
+            };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, detail));
+    }
+    Ok(is_snapshot_end)
+}
+
+fn read_subscription_frame(reader: &mut impl SubscriptionBufRead, frame: &mut Vec<u8>) -> io::Result<bool> {
+    frame.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let count = available.iter().position(|byte| *byte == b'\n').map_or(available.len(), |index| index + 1);
+        if frame.len().saturating_add(count) > MAX_FRAME_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "live subscription frame exceeds limit"));
+        }
+        frame.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if frame.last() == Some(&b'\n') {
+            return Ok(true);
+        }
+    }
+    if frame.is_empty() {
+        return Ok(false);
+    }
+    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated live subscription frame"))
+}
+
+fn flush_before_error(
+    buffered: &mut BufWriter<&mut impl Write>,
+    oldest_unflushed: &mut Option<MonotonicInstant>,
+    primary_error: io::Error,
+) -> io::Error {
+    if let Err(flush_error) = flush_if_pending(buffered, oldest_unflushed) {
+        tracing::debug!(%flush_error, "flushing live subscription output before error failed");
+        *oldest_unflushed = None;
+    }
+    primary_error
+}
+
+fn validate_subscription_frame(
+    event: &SubscriptionFrame<'_>,
+    snapshots: &mut u64,
+    is_snapshot_open: &mut bool,
+) -> bool {
     event.schema == LIVE_PROTOCOL_SCHEMA
         && match event.op {
-            "snapshot-start" if *snapshots == 0 && !*snapshot_open => {
-                *snapshot_open = true;
+            "snapshot-start" if *snapshots == 0 && !*is_snapshot_open => {
+                *is_snapshot_open = true;
                 event.owner_run_id.is_none() && event.fact_id.is_none() && event.fact.is_none()
             }
-            "snapshot-end" if *snapshot_open => {
-                *snapshot_open = false;
+            "snapshot-end" if *is_snapshot_open => {
+                *is_snapshot_open = false;
                 *snapshots = snapshots.saturating_add(1);
                 event.owner_run_id.is_none() && event.fact_id.is_none() && event.fact.is_none()
             }
-            "publish" if *snapshot_open || *snapshots > 0 => {
+            "publish" if *is_snapshot_open || *snapshots > 0 => {
                 match (event.owner_run_id, event.fact_id, event.fact.as_ref()) {
                     (Some(owner), Some(id), Some(fact)) => {
                         fact.schema == LIVE_BUILD_FACT_SCHEMA
@@ -627,7 +654,7 @@ fn validate_subscription_frame(event: &SubscriptionFrame<'_>, snapshots: &mut u6
                     _ => false,
                 }
             }
-            "retract" if !*snapshot_open && *snapshots > 0 => {
+            "retract" if !*is_snapshot_open && *snapshots > 0 => {
                 event.fact.is_none()
                     && event.owner_run_id.is_some_and(|id| admit_identity(id).is_ok())
                     && event.fact_id.is_some_and(|id| admit_identity(id).is_ok())
@@ -638,7 +665,7 @@ fn validate_subscription_frame(event: &SubscriptionFrame<'_>, snapshots: &mut u6
 
 fn flush_if_pending(
     buffered: &mut BufWriter<&mut impl Write>,
-    oldest_unflushed: &mut Option<Instant>,
+    oldest_unflushed: &mut Option<MonotonicInstant>,
 ) -> io::Result<()> {
     if oldest_unflushed.is_none() && buffered.buffer().is_empty() {
         return Ok(());
@@ -852,13 +879,18 @@ fn report_daemon_readiness(socket: PathBuf, done: &AtomicBool, normal_exit: &Ato
     else {
         return;
     };
-    if probe_subscription_snapshot(&socket).is_ok() {
-        let _ = publisher.ready_after_successful_request();
+    if probe_subscription_snapshot(&socket).is_ok()
+        && let Err(error) = publisher.ready_after_successful_request()
+    {
+        tracing::debug!(%error, "live daemon readiness ready publish failed");
+        return;
     }
     while !done.load(Ordering::Acquire) {
         thread::sleep(IO_INTERVAL);
     }
-    let _ = publisher.exited(normal_exit.load(Ordering::Acquire));
+    if let Err(error) = publisher.exited(normal_exit.load(Ordering::Acquire)) {
+        tracing::debug!(%error, "live daemon readiness exit publish failed");
+    }
 }
 
 /// Serve transient facts until `stop` is set. A stale socket left by a crashed
@@ -867,6 +899,7 @@ fn report_daemon_readiness(socket: PathBuf, done: &AtomicBool, normal_exit: &Ato
 /// Subscribers receive snapshot-start, matching publishes, snapshot-end, then diffs.
 /// Empty filter arrays are wildcards; a job filter excludes worker-presence facts.
 /// All active facts are lost when the daemon exits or restarts.
+#[cfg(test)]
 pub fn serve(socket_path: &Path, stop: &AtomicBool) -> io::Result<()> {
     serve_inner(socket_path, None, stop)
 }
@@ -890,7 +923,9 @@ fn serve_inner(socket_path: &Path, state_dir: Option<Arc<PathBuf>>, stop: &Atomi
     fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let state = Arc::new(Mutex::new(State::default()));
-    let _ = writeln!(io::stderr().lock(), "live build daemon listening on {}", socket_path.display());
+    if let Err(error) = writeln!(io::stderr().lock(), "live build daemon listening on {}", socket_path.display()) {
+        tracing::debug!(%error, "failed to write live build daemon listen banner");
+    }
     let stopping = Arc::new(AtomicBool::new(false));
     let readiness_done = Arc::new(AtomicBool::new(false));
     let normal_exit = Arc::new(AtomicBool::new(false));
@@ -900,46 +935,19 @@ fn serve_inner(socket_path: &Path, state_dir: Option<Arc<PathBuf>>, stop: &Atomi
         let normal_exit = Arc::clone(&normal_exit);
         thread::spawn(move || report_daemon_readiness(socket, &done, &normal_exit))
     };
-    let mut accept_error = None;
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let mut guard = lock_state(&state);
-                if guard.connections >= MAX_CONNECTIONS {
-                    continue;
-                }
-                guard.connections += 1;
-                guard.next_client += 1;
-                let client = guard.next_client;
-                drop(guard);
-                let state = Arc::clone(&state);
-                let stopping = Arc::clone(&stopping);
-                let state_dir = state_dir.clone();
-                thread::spawn(move || {
-                    handle_client(stream, &state, client, &stopping, state_dir.as_deref().map(PathBuf::as_path));
-                    lock_state(&state).connections -= 1;
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(IO_INTERVAL),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                accept_error = Some(error);
-                break;
-            }
-        }
-    }
-    let mut guard = lock_state(&state);
-    guard.shutting_down = true;
-    let owners: Vec<_> = guard.owners.iter().map(|(owner, client)| (owner.clone(), *client)).collect();
-    for (owner, client) in owners {
-        guard.close_owner(&owner, client);
-    }
-    guard.subscribers.clear(); // Writers drain queued retractions before closing.
-    drop(guard);
+    let (accept_error, client_threads) = accept_clients(&listener, &state, state_dir.as_ref(), stop, &stopping);
+    shutdown_serve_state(&state);
     normal_exit.store(accept_error.is_none(), Ordering::Release);
     readiness_done.store(true, Ordering::Release);
-    let _ = readiness_thread.join();
+    if let Err(panic_payload) = readiness_thread.join() {
+        tracing::debug!(?panic_payload, "live build daemon readiness thread panicked");
+    }
     stopping.store(true, Ordering::Release);
+    for handle in client_threads {
+        if let Err(panic_payload) = handle.join() {
+            tracing::debug!(?panic_payload, "live build daemon client thread panicked");
+        }
+    }
     while lock_state(&state).connections != 0 {
         thread::sleep(IO_INTERVAL);
     }
@@ -954,6 +962,210 @@ fn serve_inner(socket_path: &Path, state_dir: Option<Arc<PathBuf>>, stop: &Atomi
     .map_err(|error| io::Error::other(error.to_string()))
 }
 
+fn accept_clients(
+    listener: &UnixListener,
+    state: &Arc<Mutex<State>>,
+    state_dir: Option<&Arc<PathBuf>>,
+    stop: &AtomicBool,
+    stopping: &Arc<AtomicBool>,
+) -> (Option<io::Error>, Vec<thread::JoinHandle<()>>) {
+    let mut client_threads: Vec<thread::JoinHandle<()>> = Vec::with_capacity(MAX_CONNECTIONS);
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let mut guard = lock_state(state);
+                if guard.connections >= MAX_CONNECTIONS {
+                    continue;
+                }
+                guard.connections += 1;
+                guard.next_client += 1;
+                let client = guard.next_client;
+                drop(guard);
+                client_threads.retain(|handle| !handle.is_finished());
+                let state = Arc::clone(state);
+                let stopping = Arc::clone(stopping);
+                let state_dir = state_dir.cloned();
+                let handle = thread::spawn(move || {
+                    handle_client(stream, &state, client, &stopping, state_dir.as_deref().map(PathBuf::as_path));
+                    lock_state(&state).connections -= 1;
+                });
+                if client_threads.len() < MAX_CONNECTIONS {
+                    client_threads.push(handle);
+                } else if let Err(panic_payload) = handle.join() {
+                    tracing::debug!(?panic_payload, "live build daemon client thread panicked");
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(IO_INTERVAL),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (Some(error), client_threads),
+        }
+    }
+    (None, client_threads)
+}
+
+fn shutdown_serve_state(state: &Arc<Mutex<State>>) {
+    let mut guard = lock_state(state);
+    guard.shutting_down = true;
+    let owners: Vec<_> = guard.owners.iter().map(|(owner, client)| (owner.clone(), *client)).collect();
+    for (owner, client) in owners {
+        guard.close_owner(&owner, client);
+    }
+    guard.subscribers.clear(); // Writers drain queued retractions before closing.
+}
+
+enum FrameOutcome {
+    Continue,
+    Close,
+    Subscribe(Filter),
+}
+
+struct ClientContext<'a> {
+    shared: &'a Arc<Mutex<State>>,
+    client: u64,
+    stop: &'a AtomicBool,
+    state_dir: Option<&'a Path>,
+    owner: Option<String>,
+    readiness_owner: Option<String>,
+}
+
+impl ClientContext<'_> {
+    fn handle_frame(&mut self, stream: &mut UnixStream, buffer: &mut Vec<u8>) -> FrameOutcome {
+        if let Some(outcome) = self.try_handle_endpoint_request(stream, buffer) {
+            return outcome;
+        }
+        let request = match serde_json::from_slice::<Request>(buffer) {
+            Ok(request) if request.schema() == LIVE_PROTOCOL_SCHEMA && self.readiness_owner.is_none() => request,
+            _ => return self.handle_readiness_frame(stream, buffer),
+        };
+        buffer.clear();
+        if self.stop.load(Ordering::Acquire) {
+            return FrameOutcome::Close;
+        }
+        self.handle_live_request(request)
+    }
+
+    fn try_handle_endpoint_request(&self, stream: &mut UnixStream, buffer: &[u8]) -> Option<FrameOutcome> {
+        let request = serde_json::from_slice::<crate::remote_build::endpoint_service::Request>(buffer).ok()?;
+        if buffer.len() > crate::remote_build::endpoint_service::MAX_ENDPOINT_FRAME_BYTES
+            || self.owner.is_some()
+            || self.readiness_owner.is_some()
+            || !crate::remote_build::endpoint_service::same_owner(stream)
+        {
+            return Some(FrameOutcome::Close);
+        }
+        let Some(state_dir) = self.state_dir else {
+            return Some(FrameOutcome::Close);
+        };
+        let Some(reply) = crate::remote_build::endpoint_service::handle_request(state_dir, request) else {
+            return Some(FrameOutcome::Close);
+        };
+        if stream.set_write_timeout(Some(Duration::from_secs(2))).is_ok()
+            && let Err(error) = stream.write_all(&reply)
+        {
+            tracing::debug!(%error, "failed writing live daemon endpoint service reply");
+        }
+        Some(FrameOutcome::Close)
+    }
+
+    fn handle_readiness_frame(&mut self, stream: &mut UnixStream, buffer: &mut Vec<u8>) -> FrameOutcome {
+        if self.owner.is_some() {
+            return FrameOutcome::Close;
+        }
+        let request = match serde_json::from_slice::<ReadinessRequest>(buffer) {
+            Ok(request) if request.schema() == READINESS_SCHEMA => request,
+            _ => return FrameOutcome::Close,
+        };
+        buffer.clear();
+        if self.stop.load(Ordering::Acquire)
+            || handle_readiness_request(stream, self.shared, self.client, &mut self.readiness_owner, request).is_err()
+        {
+            return FrameOutcome::Close;
+        }
+        FrameOutcome::Continue
+    }
+
+    fn handle_live_request(&mut self, request: Request) -> FrameOutcome {
+        match request {
+            Request::Open { owner_run_id, .. } if self.owner.is_none() && admit_identity(&owner_run_id).is_ok() => {
+                let mut state = lock_state(self.shared);
+                if state.shutting_down || state.owners.contains_key(&owner_run_id) {
+                    return FrameOutcome::Close;
+                }
+                state.owners.insert(owner_run_id.clone(), self.client);
+                self.owner = Some(owner_run_id);
+                FrameOutcome::Continue
+            }
+            Request::Publish { fact_id, fact, .. } => self.handle_publish(fact_id, fact),
+            Request::Retract { fact_id, .. } => self.handle_retract(&fact_id),
+            Request::Stop { .. } if self.owner.is_some() => FrameOutcome::Close,
+            Request::Subscribe { filter, .. } if self.owner.is_none() => {
+                Filter::parse(filter).map_or(FrameOutcome::Close, FrameOutcome::Subscribe)
+            }
+            _ => FrameOutcome::Close,
+        }
+    }
+
+    fn handle_publish(&mut self, fact_id: String, fact: IncomingFact) -> FrameOutcome {
+        let Some(owner_id) = self.owner.as_deref() else {
+            return FrameOutcome::Close;
+        };
+        if fact.schema != LIVE_BUILD_FACT_SCHEMA
+            || !valid_fact_value(owner_id, &fact.value)
+            || fact_identity(owner_id, &fact.value).as_deref() != Ok(fact_id.as_str())
+        {
+            return FrameOutcome::Close;
+        }
+        let fact = LiveBuildFact {
+            schema: LIVE_BUILD_FACT_SCHEMA,
+            value: fact.value,
+        };
+        if admit_fact_size(owner_id, &fact_id, &fact).is_err() {
+            return FrameOutcome::Close;
+        }
+        let mut state = lock_state(self.shared);
+        if state.shutting_down {
+            return FrameOutcome::Close;
+        }
+        if let Some(existing) = state.facts.get(&fact_id) {
+            if existing.owner != owner_id {
+                return FrameOutcome::Close;
+            }
+            if existing.fact == fact {
+                return FrameOutcome::Continue;
+            }
+        } else if state.facts.len() == MAX_LIVE_FACTS || !state.admits_new_demand(owner_id, &fact.value) {
+            return FrameOutcome::Close;
+        }
+        state.facts.insert(fact_id.clone(), Entry {
+            owner: owner_id.to_owned(),
+            fact: fact.clone(),
+        });
+        state.broadcast(
+            Event::Publish {
+                schema: LIVE_PROTOCOL_SCHEMA,
+                owner_run_id: owner_id.to_owned(),
+                fact_id,
+                fact: Box::new(fact.clone()),
+            },
+            owner_id,
+            &fact.value,
+        );
+        FrameOutcome::Continue
+    }
+
+    fn handle_retract(&mut self, fact_id: &str) -> FrameOutcome {
+        let Some(owner_id) = self.owner.as_deref() else {
+            return FrameOutcome::Close;
+        };
+        let mut state = lock_state(self.shared);
+        if state.shutting_down || state.facts.get(fact_id).is_none_or(|entry| entry.owner != owner_id) {
+            return FrameOutcome::Close;
+        }
+        state.retract(owner_id, fact_id);
+        FrameOutcome::Continue
+    }
+}
+
 fn handle_client(
     mut stream: UnixStream,
     shared: &Arc<Mutex<State>>,
@@ -964,8 +1176,14 @@ fn handle_client(
     if stream.set_read_timeout(Some(IO_INTERVAL)).is_err() {
         return;
     }
-    let mut owner: Option<String> = None;
-    let mut readiness_owner: Option<String> = None;
+    let mut context = ClientContext {
+        shared,
+        client,
+        stop,
+        state_dir,
+        owner: None,
+        readiness_owner: None,
+    };
     let mut buffer = Vec::with_capacity(MAX_FRAME_BYTES);
     let mut chunk = [0_u8; 1024];
     'read: while !stop.load(Ordering::Acquire) {
@@ -980,130 +1198,13 @@ fn handle_client(
                         buffer.push(*byte);
                         continue;
                     }
-                    if let Ok(request) =
-                        serde_json::from_slice::<crate::remote_build::endpoint_service::Request>(&buffer)
-                    {
-                        if buffer.len() > crate::remote_build::endpoint_service::MAX_ENDPOINT_FRAME_BYTES {
-                            break 'read;
-                        }
-                        if owner.is_some()
-                            || readiness_owner.is_some()
-                            || !crate::remote_build::endpoint_service::same_owner(&stream)
-                        {
-                            break 'read;
-                        }
-                        let Some(state_dir) = state_dir else {
-                            break 'read;
-                        };
-                        let Some(reply) = crate::remote_build::endpoint_service::handle_request(state_dir, request)
-                        else {
-                            break 'read;
-                        };
-                        if stream.set_write_timeout(Some(Duration::from_secs(2))).is_ok() {
-                            let _ = stream.write_all(&reply);
-                        }
-                        break 'read;
-                    }
-                    let request = match serde_json::from_slice::<Request>(&buffer) {
-                        Ok(request) if request.schema() == LIVE_PROTOCOL_SCHEMA && readiness_owner.is_none() => request,
-                        _ => {
-                            if owner.is_some() {
-                                break 'read;
-                            }
-                            let request = match serde_json::from_slice::<ReadinessRequest>(&buffer) {
-                                Ok(request) if request.schema() == READINESS_SCHEMA => request,
-                                _ => break 'read,
-                            };
-                            buffer.clear();
-                            if stop.load(Ordering::Acquire)
-                                || handle_readiness_request(&mut stream, shared, client, &mut readiness_owner, request)
-                                    .is_err()
-                            {
-                                break 'read;
-                            }
-                            continue;
-                        }
-                    };
-                    buffer.clear();
-                    if stop.load(Ordering::Acquire) {
-                        break 'read;
-                    }
-                    match request {
-                        Request::Open { owner_run_id, .. }
-                            if owner.is_none() && admit_identity(&owner_run_id).is_ok() =>
-                        {
-                            let mut state = lock_state(shared);
-                            if state.shutting_down || state.owners.contains_key(&owner_run_id) {
-                                break 'read;
-                            }
-                            state.owners.insert(owner_run_id.clone(), client);
-                            owner = Some(owner_run_id);
-                        }
-                        Request::Publish { fact_id, fact, .. } if owner.is_some() => {
-                            let owner_id = owner.as_ref().unwrap();
-                            if fact.schema != LIVE_BUILD_FACT_SCHEMA
-                                || !valid_fact_value(owner_id, &fact.value)
-                                || fact_identity(owner_id, &fact.value).as_deref() != Ok(fact_id.as_str())
-                            {
-                                break 'read;
-                            }
-                            let fact = LiveBuildFact {
-                                schema: LIVE_BUILD_FACT_SCHEMA,
-                                value: fact.value,
-                            };
-                            if admit_fact_size(owner_id, &fact_id, &fact).is_err() {
-                                break 'read;
-                            }
-                            let mut state = lock_state(shared);
-                            if state.shutting_down {
-                                break 'read;
-                            }
-                            if let Some(existing) = state.facts.get(&fact_id) {
-                                if existing.owner != *owner_id {
-                                    break 'read;
-                                }
-                                if existing.fact == fact {
-                                    continue;
-                                }
-                            } else if state.facts.len() == MAX_LIVE_FACTS
-                                || !state.admits_new_demand(owner_id, &fact.value)
-                            {
-                                break 'read;
-                            }
-                            state.facts.insert(fact_id.clone(), Entry {
-                                owner: owner_id.clone(),
-                                fact: fact.clone(),
-                            });
-                            state.broadcast(
-                                Event::Publish {
-                                    schema: LIVE_PROTOCOL_SCHEMA,
-                                    owner_run_id: owner_id.clone(),
-                                    fact_id,
-                                    fact: fact.clone(),
-                                },
-                                owner_id,
-                                &fact.value,
-                            );
-                        }
-                        Request::Retract { fact_id, .. } if owner.is_some() => {
-                            let owner_id = owner.as_ref().unwrap();
-                            let mut state = lock_state(shared);
-                            if state.shutting_down
-                                || state.facts.get(&fact_id).is_none_or(|entry| entry.owner != *owner_id)
-                            {
-                                break 'read;
-                            }
-                            state.retract(owner_id, &fact_id);
-                        }
-                        Request::Stop { .. } if owner.is_some() => break 'read,
-                        Request::Subscribe { filter, .. } if owner.is_none() => {
-                            let Some(filter) = Filter::parse(filter) else {
-                                break 'read;
-                            };
+                    match context.handle_frame(&mut stream, &mut buffer) {
+                        FrameOutcome::Continue => {}
+                        FrameOutcome::Close => break 'read,
+                        FrameOutcome::Subscribe(filter) => {
                             serve_subscriber(stream, shared, client, filter);
                             return;
                         }
-                        _ => break 'read,
                     }
                 }
             }
@@ -1118,10 +1219,10 @@ fn handle_client(
             Err(_) => break,
         }
     }
-    if let Some(owner) = owner {
+    if let Some(owner) = context.owner {
         lock_state(shared).close_owner(&owner, client);
     }
-    if readiness_owner.is_some() {
+    if context.readiness_owner.is_some() {
         close_readiness_owner(shared, client);
     }
 }
@@ -1158,7 +1259,7 @@ fn readiness_views<'a>(
         };
         entry.1 = Some(observation);
     }
-    if views.len() > crunch_service_readiness_core::MAX_COMPONENTS as usize {
+    if !u32::try_from(views.len()).is_ok_and(|count| count <= crunch_service_readiness_core::MAX_COMPONENTS) {
         return Err("too-many-readiness-components".into());
     }
     views.sort_unstable_by(|left, right| left.0.id.cmp(&right.0.id));
@@ -1279,14 +1380,12 @@ fn handle_readiness_request(
     owner: &mut Option<String>,
     request: ReadinessRequest,
 ) -> io::Result<()> {
-    use crunch_service_readiness_core as core;
-
     let reply = match request {
         ReadinessRequest::Query { components, .. } if owner.is_none() => {
             let state = lock_state(shared);
             let views = readiness_views(&state, &components, None, None).map_err(io::Error::other)?;
             with_readiness_snapshot(&views, |snapshot| {
-                core::evaluate(snapshot)
+                crunch_service_readiness_core::evaluate(snapshot)
                     .map(|report| readiness_report_json(&report))
                     .map_err(|error| format!("readiness-query-rejected:{error:?}"))
             })
@@ -1295,90 +1394,118 @@ fn handle_readiness_request(
         ReadinessRequest::Publish {
             component, observation, ..
         } if owner.as_ref().is_none_or(|id| *id == component.id) => {
-            if component.id != observation.id {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "readiness-observation-identity-mismatch"));
-            }
-            let mut state = lock_state(shared);
-            let owned_terminal_exit = state.shutting_down
-                && owner.as_deref() == Some(component.id.as_str())
-                && state.readiness_records.get(&component.id).is_some_and(|record| {
-                    record.owner == Some(client)
-                        && record.component == component
-                        && record.observation.as_ref().is_some_and(|previous| {
-                            previous.id == observation.id
-                                && previous.generation == observation.generation
-                                && previous.exit.is_none()
-                        })
-                        && matches!(observation.exit.as_deref(), Some("normal" | "abnormal"))
-                        && matches!(observation.states.as_slice(), [state] if state == "complete" || state == "failed")
-                });
-            if (state.shutting_down && !owned_terminal_exit)
-                || state.readiness_records.get(&component.id).is_some_and(|record| {
-                    record.owner != Some(client) && (record.owner.is_some() || record.observation.is_none())
-                })
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "readiness-component-owned-by-other-client",
-                ));
-            }
-            let eviction = if !state.readiness_records.contains_key(&component.id)
-                && state.readiness_records.len() >= core::MAX_COMPONENTS as usize
-            {
-                Some(
-                    state
-                        .readiness_records
-                        .iter()
-                        .filter(|(_, record)| record.owner.is_none())
-                        .min_by_key(|(_, record)| record.sequence)
-                        .map(|(id, _)| id.clone())
-                        .ok_or_else(|| io::Error::other("readiness-component-capacity-exhausted"))?,
-                )
-            } else {
-                None
-            };
-            let supplied = std::slice::from_ref(&component);
-            let before = readiness_views(&state, supplied, None, eviction.as_deref()).map_err(io::Error::other)?;
-            let after = readiness_views(&state, supplied, Some((&component, &observation)), eviction.as_deref())
-                .map_err(io::Error::other)?;
-            with_readiness_snapshot(&before, |previous| {
-                let previous =
-                    core::evaluate(previous).map_err(|error| format!("readiness-previous-rejected:{error:?}"))?;
-                with_readiness_snapshot(&after, |current| {
-                    core::advance(&previous, current)
-                        .map(|_| ())
-                        .map_err(|error| format!("readiness-transition-rejected:{error:?}"))
-                })
-            })
-            .map_err(io::Error::other)?;
-            if let Some(id) = eviction {
-                state.readiness_records.remove(&id);
-            }
-            state.next_readiness_sequence = state
-                .next_readiness_sequence
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("readiness-sequence-exhausted"))?;
-            let sequence = state.next_readiness_sequence;
-            *owner = Some(component.id.clone());
-            let id = component.id.clone();
-            let generation = observation.generation;
-            state.readiness_records.insert(id.clone(), ReadinessRecord {
-                component,
-                observation: Some(observation),
-                owner: Some(client),
-                sequence,
-            });
-            serde_json::json!({
-                "schema": READINESS_SCHEMA,
-                "op": "ack",
-                "id": id,
-                "generation": generation,
-                "evidence_eligible": false,
-            })
+            handle_readiness_publish(shared, client, owner, component, *observation)?
         }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "readiness-request-out-of-sequence")),
     };
     write_readiness_reply(stream, &reply)
+}
+
+fn handle_readiness_publish(
+    shared: &Arc<Mutex<State>>,
+    client: u64,
+    owner: &mut Option<String>,
+    component: ReadinessComponent,
+    observation: ReadinessObservation,
+) -> io::Result<serde_json::Value> {
+    if component.id != observation.id {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "readiness-observation-identity-mismatch"));
+    }
+    let mut state = lock_state(shared);
+    let is_owned_terminal_exit =
+        is_owned_readiness_terminal_exit(&state, client, owner.as_deref(), &component, &observation);
+    if (state.shutting_down && !is_owned_terminal_exit)
+        || state.readiness_records.get(&component.id).is_some_and(|record| {
+            record.owner != Some(client) && (record.owner.is_some() || record.observation.is_none())
+        })
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "readiness-component-owned-by-other-client"));
+    }
+    let eviction = select_readiness_eviction(&state, &component.id)?;
+    validate_readiness_transition(&state, &component, &observation, eviction.as_deref())?;
+    if let Some(id) = eviction {
+        state.readiness_records.remove(&id);
+    }
+    state.next_readiness_sequence = state
+        .next_readiness_sequence
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("readiness-sequence-exhausted"))?;
+    let sequence = state.next_readiness_sequence;
+    *owner = Some(component.id.clone());
+    let id = component.id.clone();
+    let generation = observation.generation;
+    state.readiness_records.insert(id.clone(), ReadinessRecord {
+        component,
+        observation: Some(observation),
+        owner: Some(client),
+        sequence,
+    });
+    Ok(serde_json::json!({
+        "schema": READINESS_SCHEMA,
+        "op": "ack",
+        "id": id,
+        "generation": generation,
+        "evidence_eligible": false,
+    }))
+}
+
+fn is_owned_readiness_terminal_exit(
+    state: &State,
+    client: u64,
+    owner: Option<&str>,
+    component: &ReadinessComponent,
+    observation: &ReadinessObservation,
+) -> bool {
+    state.shutting_down
+        && owner == Some(component.id.as_str())
+        && state.readiness_records.get(&component.id).is_some_and(|record| {
+            record.owner == Some(client)
+                && record.component == *component
+                && record.observation.as_ref().is_some_and(|previous| {
+                    previous.id == observation.id
+                        && previous.generation == observation.generation
+                        && previous.exit.is_none()
+                })
+                && matches!(observation.exit.as_deref(), Some("normal" | "abnormal"))
+                && matches!(observation.states.as_slice(), [state] if state == "complete" || state == "failed")
+        })
+}
+
+fn select_readiness_eviction(state: &State, component_id: &str) -> io::Result<Option<String>> {
+    if state.readiness_records.contains_key(component_id)
+        || u32::try_from(state.readiness_records.len())
+            .is_ok_and(|count| count < crunch_service_readiness_core::MAX_COMPONENTS)
+    {
+        return Ok(None);
+    }
+    state
+        .readiness_records
+        .iter()
+        .filter(|(_, record)| record.owner.is_none())
+        .min_by_key(|(_, record)| record.sequence)
+        .map(|(id, _)| Some(id.clone()))
+        .ok_or_else(|| io::Error::other("readiness-component-capacity-exhausted"))
+}
+
+fn validate_readiness_transition(
+    state: &State,
+    component: &ReadinessComponent,
+    observation: &ReadinessObservation,
+    eviction: Option<&str>,
+) -> io::Result<()> {
+    let supplied = std::slice::from_ref(component);
+    let before = readiness_views(state, supplied, None, eviction).map_err(io::Error::other)?;
+    let after = readiness_views(state, supplied, Some((component, observation)), eviction).map_err(io::Error::other)?;
+    with_readiness_snapshot(&before, |previous| {
+        let previous = crunch_service_readiness_core::evaluate(previous)
+            .map_err(|error| format!("readiness-previous-rejected:{error:?}"))?;
+        with_readiness_snapshot(&after, |current| {
+            crunch_service_readiness_core::advance(&previous, current)
+                .map(|_| ())
+                .map_err(|error| format!("readiness-transition-rejected:{error:?}"))
+        })
+    })
+    .map_err(io::Error::other)
 }
 
 fn close_readiness_owner(shared: &Arc<Mutex<State>>, client: u64) {
@@ -1409,7 +1536,7 @@ fn serve_subscriber(mut stream: UnixStream, shared: &Arc<Mutex<State>>, client: 
                 schema: LIVE_PROTOCOL_SCHEMA,
                 owner_run_id: entry.owner.clone(),
                 fact_id: id.clone(),
-                fact: entry.fact.clone(),
+                fact: Box::new(entry.fact.clone()),
             })
             .collect();
         state.subscribers.insert(client, Subscriber {
@@ -1444,8 +1571,12 @@ fn serve_subscriber(mut stream: UnixStream, shared: &Arc<Mutex<State>>, client: 
     }
     alive.store(false, Ordering::Release);
     lock_state(shared).subscribers.remove(&client);
-    let _ = stream.shutdown(Shutdown::Both);
-    let _ = writer.join();
+    if let Err(error) = stream.shutdown(Shutdown::Both) {
+        tracing::debug!(%error, "shutting down subscriber read stream");
+    }
+    if let Err(panic_payload) = writer.join() {
+        tracing::debug!(?panic_payload, "subscriber writer thread panicked");
+    }
 }
 
 fn write_subscriber(mut stream: UnixStream, receiver: Receiver<Event>, snapshot: Vec<Event>, alive: &AtomicBool) {
@@ -1474,7 +1605,9 @@ fn write_subscriber(mut stream: UnixStream, receiver: Receiver<Event>, snapshot:
         }
     }
     alive.store(false, Ordering::Release);
-    let _ = stream.shutdown(Shutdown::Both);
+    if let Err(error) = stream.shutdown(Shutdown::Both) {
+        tracing::debug!(%error, "shutting down subscriber write stream");
+    }
 }
 
 fn write_event(stream: &mut UnixStream, event: &Event) -> io::Result<()> {
@@ -1588,7 +1721,7 @@ mod tests {
         wire.push_str(&format!("{{\"schema\":\"{LIVE_PROTOCOL_SCHEMA}\",\"op\":\"snapshot-end\"}}\n"));
 
         let mut writer = CountingWriter::new();
-        let start = Instant::now();
+        let start = monotonic_now();
         observe_subscription_with_clock(std::io::Cursor::new(wire.as_bytes()), &mut writer, &plan, || start).unwrap();
 
         assert_eq!(writer.bytes, wire.as_bytes());
@@ -1643,8 +1776,8 @@ mod tests {
 
         // Stream stays open and idle; the single publish must arrive promptly.
         let expected_len = snapshot.len() + single_publish.len();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
+        let deadline = monotonic_now() + Duration::from_secs(2);
+        while monotonic_now() < deadline {
             if bytes.lock().unwrap().len() >= expected_len {
                 break;
             }
@@ -1668,7 +1801,7 @@ mod tests {
         wire.push_str(&format!("{{\"schema\":\"{LIVE_PROTOCOL_SCHEMA}\",\"op\":\"snapshot-end\"}}\n"));
 
         let mut writer = CountingWriter::new();
-        let base = Instant::now();
+        let base = monotonic_now();
         let mut step = 0_u64;
         observe_subscription_with_clock(std::io::Cursor::new(wire.as_bytes()), &mut writer, &plan, || {
             let tick = base + Duration::from_millis(step * 60);
@@ -1694,7 +1827,7 @@ mod tests {
 
         let malformed_wire = format!("{valid_prefix}{{\"schema\":\"foreign\",\"op\":\"publish\"}}\n");
         let mut malformed_out = CountingWriter::new();
-        let start = Instant::now();
+        let start = monotonic_now();
         let err = observe_subscription_with_clock(
             std::io::Cursor::new(malformed_wire.as_bytes()),
             &mut malformed_out,
@@ -2533,7 +2666,7 @@ mod tests {
         let request = |component: ReadinessComponent, observation: ReadinessObservation| ReadinessRequest::Publish {
             schema: READINESS_SCHEMA.to_owned(),
             component,
-            observation,
+            observation: Box::new(observation),
         };
         handle_readiness_request(
             &mut socket,

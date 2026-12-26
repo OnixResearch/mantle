@@ -214,11 +214,56 @@ pub fn record_usage(
 ) {
     let usage = transcript.frames.iter().find_map(|frame| match frame {
         super::RemoteFrame::BuildFinished { result } => result.usage.clone(),
-        _ => None,
+        super::RemoteFrame::Hello { .. }
+        | super::RemoteFrame::TraceContext { .. }
+        | super::RemoteFrame::TraceContextAck { .. }
+        | super::RemoteFrame::AuthTicket { .. }
+        | super::RemoteFrame::AuthOk { .. }
+        | super::RemoteFrame::BuildRequest { .. }
+        | super::RemoteFrame::InputManifest { .. }
+        | super::RemoteFrame::MissingInputs { .. }
+        | super::RemoteFrame::InputUpload { .. }
+        | super::RemoteFrame::TransferManifest { .. }
+        | super::RemoteFrame::TransferDemand { .. }
+        | super::RemoteFrame::TransferCredit { .. }
+        | super::RemoteFrame::TransferAcknowledgement { .. }
+        | super::RemoteFrame::TransferComplete { .. }
+        | super::RemoteFrame::BuildQueued { .. }
+        | super::RemoteFrame::BuildStarted { .. }
+        | super::RemoteFrame::OutputTransferArtifact { .. }
+        | super::RemoteFrame::OutputTransferDone { .. }
+        | super::RemoteFrame::Done { .. }
+        | super::RemoteFrame::Error { .. } => None,
     });
     for record in state.gateway_attempts.values_mut().filter(|record| record.binding.as_ref() == Some(binding)) {
         record.usage = usage.clone();
     }
+}
+
+fn find_production_attempt_binding(frames: &[super::RemoteFrame]) -> Option<&RemoteProductionAttemptBinding> {
+    frames.iter().find_map(|frame| match frame {
+        super::RemoteFrame::BuildRequest { request } => request.production_attempt.as_ref(),
+        super::RemoteFrame::Hello { .. }
+        | super::RemoteFrame::TraceContext { .. }
+        | super::RemoteFrame::TraceContextAck { .. }
+        | super::RemoteFrame::AuthTicket { .. }
+        | super::RemoteFrame::AuthOk { .. }
+        | super::RemoteFrame::InputManifest { .. }
+        | super::RemoteFrame::MissingInputs { .. }
+        | super::RemoteFrame::InputUpload { .. }
+        | super::RemoteFrame::TransferManifest { .. }
+        | super::RemoteFrame::TransferDemand { .. }
+        | super::RemoteFrame::TransferCredit { .. }
+        | super::RemoteFrame::TransferAcknowledgement { .. }
+        | super::RemoteFrame::TransferComplete { .. }
+        | super::RemoteFrame::BuildQueued { .. }
+        | super::RemoteFrame::BuildStarted { .. }
+        | super::RemoteFrame::BuildFinished { .. }
+        | super::RemoteFrame::OutputTransferArtifact { .. }
+        | super::RemoteFrame::OutputTransferDone { .. }
+        | super::RemoteFrame::Done { .. }
+        | super::RemoteFrame::Error { .. } => None,
+    })
 }
 
 /// Only a same-binary local worker has a process-tree teardown contract. SSH
@@ -232,13 +277,7 @@ pub fn local_cancel_requested(command: &super::RemoteStdioCommand) -> Result<boo
     if std::fs::canonicalize(&command.program).ok().as_ref() != Some(&current) {
         return Ok(false);
     }
-    let binding = command
-        .input_frames
-        .iter()
-        .find_map(|frame| match frame {
-            super::RemoteFrame::BuildRequest { request } => request.production_attempt.as_ref(),
-            _ => None,
-        })
+    let binding = find_production_attempt_binding(&command.input_frames)
         .ok_or_else(|| crate::errors::RunError::Internal("gateway-worker-binding-missing".into()))?;
     let _guard = super::RemoteCoordinatorMutationGuard::acquire_wait(&production.state_dir)
         .map_err(crate::errors::RunError::Internal)?;
@@ -251,13 +290,7 @@ pub fn confirm_local_teardown(command: &super::RemoteStdioCommand) -> Result<(),
         .production_transfer
         .as_ref()
         .ok_or_else(|| crate::errors::RunError::Internal("gateway-worker-binding-missing".into()))?;
-    let binding = command
-        .input_frames
-        .iter()
-        .find_map(|frame| match frame {
-            super::RemoteFrame::BuildRequest { request } => request.production_attempt.as_ref(),
-            _ => None,
-        })
+    let binding = find_production_attempt_binding(&command.input_frames)
         .ok_or_else(|| crate::errors::RunError::Internal("gateway-worker-binding-missing".into()))?;
     let _guard = super::RemoteCoordinatorMutationGuard::acquire_wait(&production.state_dir)
         .map_err(crate::errors::RunError::Internal)?;
@@ -311,7 +344,7 @@ pub fn record_failed_usage(
         record.usage = Some(report.clone());
         record.append_event("gateway-authenticated-failed-usage");
     }
-    let retryable = usage.measurement_completeness() == super::usage::RemoteUsageCompleteness::DedicatedCgroup
+    let is_retryable = usage.measurement_completeness() == super::usage::RemoteUsageCompleteness::DedicatedCgroup
         && matches!(usage.oom_evidence(), super::usage::RemoteUsageOomEvidence::DedicatedCgroupOom {
             oom_kill_delta: 1..
         });
@@ -326,7 +359,7 @@ pub fn record_failed_usage(
             &mut state,
             binding,
             event,
-            if retryable {
+            if is_retryable {
                 super::RemoteAttemptFailureClass::Retryable
             } else {
                 super::RemoteAttemptFailureClass::Terminal
@@ -363,14 +396,25 @@ pub fn plan_retry_assignment(
     .map_err(|reason| reason.as_str().into())
 }
 
+pub struct GatewayCommitRetryInput<'a> {
+    pub public_id: &'a str,
+    pub next: super::RemoteAttemptState,
+    pub endpoint: &'a str,
+    pub requirements: super::RemoteResourceRequirements,
+    pub retry: GatewayRetryRecord,
+}
+
 pub fn commit_retry(
     state: &mut super::RemoteCoordinatorState,
-    public_id: &str,
-    next: super::RemoteAttemptState,
-    endpoint: &str,
-    requirements: super::RemoteResourceRequirements,
-    retry: GatewayRetryRecord,
+    input: GatewayCommitRetryInput<'_>,
 ) -> Result<(), String> {
+    let GatewayCommitRetryInput {
+        public_id,
+        next,
+        endpoint,
+        requirements,
+        retry,
+    } = input;
     let mut candidate = state.clone();
     let record = candidate.gateway_attempts.get(public_id).ok_or("gateway-retry-public-id-missing")?;
     if record.cancel_requested

@@ -7,12 +7,13 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::RemoteProductionAttemptBinding;
+use crate::host_environment::MonotonicInstant;
+use crate::host_environment::monotonic_now;
 
 pub const MAX_USAGE_REPORT_BYTES: usize = 4096;
 pub const MAX_USAGE_STDOUT_BYTES: usize = 67_108_864;
@@ -157,9 +158,13 @@ impl RemoteAuthenticatedUsage {
         &self.facts.scratch
     }
     pub fn event_digest_blake3(&self) -> String {
-        // A fixed struct of bounded scalar fields has infallible JSON encoding.
-        let bytes = serde_json::to_vec(&self.facts).expect("usage scalar serialization");
-        blake3::hash(&bytes).to_hex().to_string()
+        match serde_json::to_vec(&self.facts) {
+            Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
+            Err(error) => {
+                tracing::error!(%error, "usage scalar serialization failed");
+                blake3::hash(USAGE_DOMAIN.as_bytes()).to_hex().to_string()
+            }
+        }
     }
     pub fn validate_current(
         &self,
@@ -192,12 +197,6 @@ impl RemoteAuthenticatedUsage {
 }
 
 impl RemoteSignedUsageReport {
-    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_USAGE_REPORT_BYTES {
-            return Err("remote-usage-report-too-large".into());
-        }
-        serde_json::from_slice(bytes).map_err(|_| "remote-usage-report-invalid".into())
-    }
     pub fn verify(
         &self,
         binding: &RemoteProductionAttemptBinding,
@@ -343,8 +342,8 @@ impl RemoteUsageCollector {
             // not a caller-provided assertion. Unavailable delegation degrades.
             unsafe {
                 command.pre_exec(move || {
-                    let moved = libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1;
-                    let status = if moved { b"1" } else { b"0" };
+                    let is_moved = libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1;
+                    let status = if is_moved { b"1" } else { b"0" };
                     if libc::write(writer.as_raw_fd(), status.as_ptr().cast(), 1) == 1 {
                         Ok(())
                     } else {
@@ -354,15 +353,25 @@ impl RemoteUsageCollector {
             }
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let started = Instant::now();
+        let started = monotonic_now();
         let mut child = command.spawn().map_err(|e| format!("remote-usage-spawn: {e}"))?;
-        let cgroup_migrated =
+        let is_cgroup_migrated =
             membership_status.is_some_and(|reader| cgroup_membership_ack(reader, started, self.wall_limit));
-        if let Err(error) = nonblocking(child.stdout.as_ref().expect("piped stdout"))
-            .and_then(|()| nonblocking(child.stderr.as_ref().expect("piped stderr")))
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        let pipe_setup = child
+            .stdout
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing piped stdout"))
+            .and_then(nonblocking)
+            .and_then(|()| {
+                child.stderr.as_ref().ok_or_else(|| io::Error::other("missing piped stderr")).and_then(nonblocking)
+            });
+        if let Err(error) = pipe_setup {
+            if let Err(kill_error) = child.kill() {
+                tracing::debug!(%kill_error, "killing child after nonblocking pipe setup failed");
+            }
+            if let Err(wait_error) = child.wait() {
+                tracing::debug!(%wait_error, "reaping child after nonblocking pipe setup failed");
+            }
             return Err(format!("remote-usage-pipe: {error}"));
         }
         Ok(RemoteUsageChild {
@@ -370,7 +379,7 @@ impl RemoteUsageCollector {
             child,
             started,
             reaped: false,
-            cgroup_migrated,
+            cgroup_migrated: is_cgroup_migrated,
         })
     }
 
@@ -381,10 +390,14 @@ impl RemoteUsageCollector {
 }
 
 #[cfg(target_os = "linux")]
-fn cgroup_membership_ack(mut reader: std::os::unix::net::UnixStream, started: Instant, wall_limit: Duration) -> bool {
+fn cgroup_membership_ack(
+    mut reader: std::os::unix::net::UnixStream,
+    started: MonotonicInstant,
+    wall_limit: Duration,
+) -> bool {
     debug_assert!(!wall_limit.is_zero());
     debug_assert!(wall_limit.as_secs() <= MAX_USAGE_WALL_SECS);
-    let remaining = wall_limit.saturating_sub(started.elapsed());
+    let remaining = wall_limit.saturating_sub(monotonic_now().saturating_duration_since(started));
     if remaining.is_zero() {
         return false;
     }
@@ -396,7 +409,7 @@ fn cgroup_membership_ack(mut reader: std::os::unix::net::UnixStream, started: In
     if !matches!(reader.read(&mut status), Ok(1)) {
         return false;
     }
-    if started.elapsed() >= wall_limit {
+    if monotonic_now().saturating_duration_since(started) >= wall_limit {
         return false;
     }
     status == *b"1"
@@ -405,7 +418,7 @@ fn cgroup_membership_ack(mut reader: std::os::unix::net::UnixStream, started: In
 pub struct RemoteUsageChild {
     collector: RemoteUsageCollector,
     child: Child,
-    started: Instant,
+    started: MonotonicInstant,
     reaped: bool,
     #[cfg(target_os = "linux")]
     cgroup_migrated: bool,
@@ -417,6 +430,7 @@ pub struct RemoteUsageCompletion {
     facts: UsageFacts,
     status: ExitStatus,
     stdout: Vec<u8>,
+    #[cfg(test)]
     stderr: Vec<u8>,
 }
 
@@ -427,6 +441,7 @@ impl RemoteUsageCompletion {
     pub fn stdout(&self) -> &[u8] {
         &self.stdout
     }
+    #[cfg(test)]
     pub fn stderr(&self) -> &[u8] {
         &self.stderr
     }
@@ -476,88 +491,120 @@ fn drain(source: &mut impl Read, capture: &mut Vec<u8>, bytes: &mut u64, capture
     Ok(false)
 }
 
+#[cfg(target_os = "linux")]
+struct ChildCollectionOutcome {
+    status: ExitStatus,
+    usage: libc::rusage,
+    stdout: Vec<u8>,
+    #[cfg(test)]
+    stderr: Vec<u8>,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn timeval_micros(time: libc::timeval) -> Result<u64, String> {
+    let seconds = u64::try_from(time.tv_sec).map_err(|_| "remote-usage-cpu-invalid")?;
+    let micros = u64::try_from(time.tv_usec).map_err(|_| "remote-usage-cpu-invalid")?;
+    if micros >= 1_000_000 {
+        return Err("remote-usage-cpu-invalid".into());
+    }
+    seconds
+        .checked_mul(1_000_000)
+        .and_then(|n| n.checked_add(micros))
+        .ok_or_else(|| "remote-usage-cpu-overflow".into())
+}
+
+#[cfg(target_os = "linux")]
+fn rusage_cpu_and_rss(usage: &libc::rusage) -> Result<(u64, u64), String> {
+    let cpu_micros = timeval_micros(usage.ru_utime)?
+        .checked_add(timeval_micros(usage.ru_stime)?)
+        .ok_or("remote-usage-cpu-overflow")?;
+    // Linux reports ru_maxrss in KiB. This is a peak, not an integral.
+    let peak_rss_bytes = u64::try_from(usage.ru_maxrss)
+        .ok()
+        .and_then(|n| n.checked_mul(1024))
+        .ok_or("remote-usage-rss-invalid")?;
+    Ok((cpu_micros, peak_rss_bytes))
+}
+
 impl RemoteUsageChild {
     #[cfg(target_os = "linux")]
-    pub fn finish(mut self) -> Result<RemoteUsageCompletion, String> {
+    fn poll_child_exit(&mut self, pid: i32, status: &mut i32, usage: &mut libc::rusage) -> Result<(), String> {
+        // SAFETY: exact owned child PID; valid exclusive output pointers.
+        let result = unsafe { libc::wait4(pid, status, libc::WNOHANG, usage) };
+        if result == pid {
+            self.reaped = true;
+        } else if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                // An unexpected external waiter stole this child. Its
+                // PID may already be reused; never signal it on Drop.
+                self.reaped = true;
+            }
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(format!("remote-usage-wait: {error}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_child_io_and_wait(&mut self, pid: i32) -> Result<ChildCollectionOutcome, String> {
         use std::os::unix::process::ExitStatusExt;
-        let pid = i32::try_from(self.child.id()).map_err(|_| "remote-usage-pid-invalid")?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut stdout_bytes = 0_u64;
         let mut stderr_bytes = 0_u64;
-        let mut stdout_eof = false;
-        let mut stderr_eof = false;
+        let mut is_stdout_eof = false;
+        let mut is_stderr_eof = false;
         let mut status = 0;
         // SAFETY: rusage consists entirely of C scalar fields, zero is valid.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let mut next_scratch_sample = Instant::now();
+        let mut next_scratch_sample = monotonic_now();
         loop {
-            if Instant::now() >= next_scratch_sample {
+            if monotonic_now() >= next_scratch_sample {
                 if let Some(scratch) = &mut self.collector.scratch {
                     scratch.sample(false);
                 }
-                next_scratch_sample = Instant::now() + Duration::from_millis(100);
+                next_scratch_sample = monotonic_now() + Duration::from_millis(100);
             }
-            if !stdout_eof {
-                stdout_eof = drain(
-                    self.child.stdout.as_mut().expect("piped stdout"),
-                    &mut stdout,
-                    &mut stdout_bytes,
-                    MAX_USAGE_STDOUT_BYTES,
-                )?;
+            if !is_stdout_eof {
+                let pipe = self.child.stdout.as_mut().ok_or("remote-usage-stdout-missing")?;
+                is_stdout_eof = drain(pipe, &mut stdout, &mut stdout_bytes, MAX_USAGE_STDOUT_BYTES)?;
             }
-            if !stderr_eof {
-                stderr_eof = drain(
-                    self.child.stderr.as_mut().expect("piped stderr"),
-                    &mut stderr,
-                    &mut stderr_bytes,
-                    MAX_USAGE_STDERR_BYTES,
-                )?;
+            if !is_stderr_eof {
+                let pipe = self.child.stderr.as_mut().ok_or("remote-usage-stderr-missing")?;
+                is_stderr_eof = drain(pipe, &mut stderr, &mut stderr_bytes, MAX_USAGE_STDERR_BYTES)?;
             }
             if !self.reaped {
-                // SAFETY: exact owned child PID; valid exclusive output pointers.
-                let result = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
-                if result == pid {
-                    self.reaped = true;
-                } else if result < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() == Some(libc::ECHILD) {
-                        // An unexpected external waiter stole this child. Its
-                        // PID may already be reused; never signal it on Drop.
-                        self.reaped = true;
-                    }
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(format!("remote-usage-wait: {error}"));
-                    }
-                }
+                self.poll_child_exit(pid, &mut status, &mut usage)?;
             }
-            if self.reaped && stdout_eof && stderr_eof {
+            if self.reaped && is_stdout_eof && is_stderr_eof {
                 break;
             }
-            if self.started.elapsed() >= self.collector.wall_limit {
+            if monotonic_now().saturating_duration_since(self.started) >= self.collector.wall_limit {
                 return Err("remote-usage-incomplete-time-limit".into());
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        fn micros(time: libc::timeval) -> Result<u64, String> {
-            let seconds = u64::try_from(time.tv_sec).map_err(|_| "remote-usage-cpu-invalid")?;
-            let micros = u64::try_from(time.tv_usec).map_err(|_| "remote-usage-cpu-invalid")?;
-            if micros >= 1_000_000 {
-                return Err("remote-usage-cpu-invalid".into());
-            }
-            seconds
-                .checked_mul(1_000_000)
-                .and_then(|n| n.checked_add(micros))
-                .ok_or_else(|| "remote-usage-cpu-overflow".into())
-        }
-        let cpu_micros =
-            micros(usage.ru_utime)?.checked_add(micros(usage.ru_stime)?).ok_or("remote-usage-cpu-overflow")?;
-        // Linux reports ru_maxrss in KiB. This is a peak, not an integral.
-        let peak_rss_bytes = u64::try_from(usage.ru_maxrss)
-            .ok()
-            .and_then(|n| n.checked_mul(1024))
-            .ok_or("remote-usage-rss-invalid")?;
-        let status = ExitStatus::from_raw(status);
+        Ok(ChildCollectionOutcome {
+            status: ExitStatus::from_raw(status),
+            usage,
+            stdout,
+            #[cfg(test)]
+            stderr,
+            stdout_bytes,
+            stderr_bytes,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn finish(mut self) -> Result<RemoteUsageCompletion, String> {
+        use std::os::unix::process::ExitStatusExt;
+        let pid = i32::try_from(self.child.id()).map_err(|_| "remote-usage-pid-invalid")?;
+        let collected = self.collect_child_io_and_wait(pid)?;
+        let (cpu_micros, peak_rss_bytes) = rusage_cpu_and_rss(&collected.usage)?;
         let cgroup_facts = self
             .collector
             .cgroup
@@ -570,8 +617,8 @@ impl RemoteUsageChild {
                 (RemoteUsageCompleteness::ProcessOnly, RemoteUsageOomEvidence::Unavailable, None, cpu_micros / 1000)
             }
         };
-        let wall_time_millis =
-            u64::try_from(self.started.elapsed().as_millis()).map_err(|_| "remote-usage-wall-overflow")?;
+        let wall_time_millis = u64::try_from(monotonic_now().saturating_duration_since(self.started).as_millis())
+            .map_err(|_| "remote-usage-wall-overflow")?;
         let scratch = match &mut self.collector.scratch {
             Some(probe) => {
                 probe.sample(true);
@@ -588,10 +635,10 @@ impl RemoteUsageChild {
             cpu_time_millis,
             wall_time_millis,
             peak_rss_bytes,
-            stdout_bytes,
-            stderr_bytes,
-            exit_code: status.code(),
-            term_signal: status.signal(),
+            stdout_bytes: collected.stdout_bytes,
+            stderr_bytes: collected.stderr_bytes,
+            exit_code: collected.status.code(),
+            term_signal: collected.status.signal(),
             oom,
             completeness,
             cgroup_peak_memory_bytes,
@@ -599,9 +646,10 @@ impl RemoteUsageChild {
         };
         Ok(RemoteUsageCompletion {
             facts,
-            status,
-            stdout,
-            stderr,
+            status: collected.status,
+            stdout: collected.stdout,
+            #[cfg(test)]
+            stderr: collected.stderr,
         })
     }
 
@@ -752,13 +800,17 @@ impl CgroupProbe {
         }
         Ok(probe)
     }
-    fn finish(&self, started: Instant, wall_limit: Duration) -> io::Result<(RemoteUsageOomEvidence, Option<u64>, u64)> {
+    fn finish(
+        &self,
+        started: MonotonicInstant,
+        wall_limit: Duration,
+    ) -> io::Result<(RemoteUsageOomEvidence, Option<u64>, u64)> {
         debug_assert!(!wall_limit.is_zero());
         debug_assert!(wall_limit.as_secs() <= MAX_USAGE_WALL_SECS);
         // wait4 and pipe EOF can precede the kernel's final subtree removal.
         // Keep the original deadline; never promote a still-populated group.
         while named_counter(&bounded_cgroup_read(&self.directory, c"cgroup.events")?, "populated")? != 0 {
-            if started.elapsed() >= wall_limit {
+            if monotonic_now().saturating_duration_since(started) >= wall_limit {
                 return Err(io::Error::other("cgroup still populated at time limit"));
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -800,6 +852,47 @@ struct ScratchProbe {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_SCRATCH_DEPTH: usize = 32;
+#[cfg(target_os = "linux")]
+const MAX_SCRATCH_ENTRIES: usize = 4096;
+
+#[cfg(target_os = "linux")]
+struct ScratchWalkFrame {
+    directory: std::fs::File,
+    entries: std::fs::ReadDir,
+    depth: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn open_scratch_entry(directory: &std::fs::File, file_name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(file_name.as_bytes()).map_err(|_| io::Error::other("scratch entry name"))?;
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    // BENEATH | NO_SYMLINKS | NO_XDEV: never traverse a store bind mount
+    // or another filesystem, including same-device bind mounts.
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: 0x08 | 0x04 | 0x01,
+    };
+    let fd = unsafe {
+        libc::syscall(libc::SYS_openat2, directory.as_raw_fd(), name.as_ptr(), &how, std::mem::size_of::<OpenHow>())
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let raw_fd = i32::try_from(fd).map_err(|_| io::Error::other("scratch entry fd out of range"))?;
+    Ok(unsafe { std::fs::File::from_raw_fd(raw_fd) })
+}
+
+#[cfg(target_os = "linux")]
 impl ScratchProbe {
     fn open(path: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -813,9 +906,7 @@ impl ScratchProbe {
         })
     }
     fn sample(&mut self, final_sample: bool) {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut visited = 0;
-        let result = Self::walk(&self.root, 0, &mut seen, &mut visited);
+        let result = Self::walk(&self.root);
         self.observation.samples = self.observation.samples.saturating_add(1);
         match result {
             Ok(bytes) => {
@@ -830,80 +921,59 @@ impl ScratchProbe {
             Err(_) => self.observation.coverage = RemoteScratchCoverage::TraversalIncomplete,
         }
     }
-    fn walk(
-        directory: &std::fs::File,
-        depth: usize,
-        seen: &mut std::collections::BTreeSet<(u64, u64)>,
-        visited: &mut usize,
-    ) -> io::Result<u64> {
+    fn walk(root: &std::fs::File) -> io::Result<u64> {
         use std::os::fd::AsRawFd;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
-        if depth > 32 {
-            return Err(io::Error::other("scratch traversal depth"));
-        }
-        let entries = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
+        let root_dir = root.try_clone()?;
+        let root_entries = std::fs::read_dir(format!("/proc/self/fd/{}", root_dir.as_raw_fd()))?;
+        let mut stack = Vec::with_capacity(MAX_SCRATCH_DEPTH + 1);
+        stack.push(ScratchWalkFrame {
+            directory: root_dir,
+            entries: root_entries,
+            depth: 0,
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        let mut visited = 0_usize;
         let mut bytes = 0_u64;
-        for entry in entries {
-            *visited += 1;
-            if *visited > 4096 {
+        for _ in 0..=(MAX_SCRATCH_ENTRIES * 2 + 1) {
+            let Some(frame) = stack.last_mut() else {
+                break;
+            };
+            let Some(entry) = frame.entries.next() else {
+                stack.pop();
+                continue;
+            };
+            visited += 1;
+            if visited > MAX_SCRATCH_ENTRIES {
                 return Err(io::Error::other("scratch traversal entries"));
             }
             let entry = entry?;
             if entry.file_type()?.is_symlink() {
                 continue;
             }
-            let name = std::ffi::CString::new(entry.file_name().as_bytes())
-                .map_err(|_| io::Error::other("scratch entry name"))?;
-            #[repr(C)]
-            struct OpenHow {
-                flags: u64,
-                mode: u64,
-                resolve: u64,
-            }
-            // BENEATH | NO_SYMLINKS | NO_XDEV: never traverse a store bind mount
-            // or another filesystem, including same-device bind mounts.
-            let how = OpenHow {
-                flags: (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
-                mode: 0,
-                resolve: 0x08 | 0x04 | 0x01,
-            };
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
-                    &how,
-                    std::mem::size_of::<OpenHow>(),
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+            let file = open_scratch_entry(&frame.directory, &entry.file_name())?;
             let metadata = file.metadata()?;
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if !seen.insert((metadata.dev(), metadata.ino())) {
+            if metadata.file_type().is_symlink() || !seen.insert((metadata.dev(), metadata.ino())) {
                 continue;
             }
             if metadata.is_dir() {
-                bytes = bytes
-                    .checked_add(Self::walk(&file, depth + 1, seen, visited)?)
-                    .ok_or_else(|| io::Error::other("scratch bytes overflow"))?;
+                let next_depth = frame.depth + 1;
+                if next_depth > MAX_SCRATCH_DEPTH || stack.len() > MAX_SCRATCH_DEPTH {
+                    return Err(io::Error::other("scratch traversal depth"));
+                }
+                let entries = std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                stack.push(ScratchWalkFrame {
+                    directory: file,
+                    entries,
+                    depth: next_depth,
+                });
             } else if metadata.is_file() {
-                bytes = bytes
-                    .checked_add(
-                        metadata
-                            .blocks()
-                            .checked_mul(512)
-                            .ok_or_else(|| io::Error::other("scratch blocks overflow"))?,
-                    )
-                    .ok_or_else(|| io::Error::other("scratch bytes overflow"))?;
+                let file_bytes =
+                    metadata.blocks().checked_mul(512).ok_or_else(|| io::Error::other("scratch blocks overflow"))?;
+                bytes = bytes.checked_add(file_bytes).ok_or_else(|| io::Error::other("scratch bytes overflow"))?;
             }
         }
+        debug_assert!(stack.is_empty());
         Ok(bytes)
     }
 }
@@ -917,11 +987,11 @@ fn cgroup_acknowledgement_requires_positive_migration_before_original_deadline()
     for status in [b'0', b'1'] {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(&[status]).unwrap();
-        assert_eq!(cgroup_membership_ack(reader, Instant::now(), Duration::from_secs(1)), status == b'1');
+        assert_eq!(cgroup_membership_ack(reader, monotonic_now(), Duration::from_secs(1)), status == b'1');
     }
     let (reader, mut writer) = UnixStream::pair().unwrap();
     writer.write_all(b"1").unwrap();
-    let started = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let started = monotonic_now().checked_sub(Duration::from_secs(1)).unwrap();
     assert!(!cgroup_membership_ack(reader, started, Duration::from_secs(1)));
 
     // A pre-exec OOM can prevent the child from acknowledging its migration.
@@ -929,7 +999,7 @@ fn cgroup_acknowledgement_requires_positive_migration_before_original_deadline()
     let (reader, _writer) = UnixStream::pair().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let waiting = std::thread::spawn(move || {
-        sender.send(cgroup_membership_ack(reader, Instant::now(), Duration::from_millis(50))).unwrap();
+        sender.send(cgroup_membership_ack(reader, monotonic_now(), Duration::from_millis(50))).unwrap();
     });
     assert!(!receiver.recv_timeout(Duration::from_secs(5)).expect("migration acknowledgement exceeded deadline"));
     waiting.join().unwrap();

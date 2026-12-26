@@ -115,7 +115,7 @@ pub fn output_set_id<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Str
     let mut hasher = blake3::Hasher::new();
     hasher.update(OUTPUT_SET_DOMAIN);
     for name in &sorted {
-        frame(&mut hasher, name.as_bytes());
+        frame(&mut hasher, name.as_bytes())?;
     }
     let id = hasher.finalize().to_hex().to_string();
     debug_assert_eq!(id.len(), 64);
@@ -189,8 +189,8 @@ pub fn bind_remote_job(request: &ConcreteBuildRequest, endpoint_id: &str) -> Res
     let encoded = zeroize::Zeroizing::new(serde_json::to_vec(request).map_err(|_| Error)?);
     let mut hasher = blake3::Hasher::new();
     hasher.update(REQUEST_DIGEST_DOMAIN);
-    frame(&mut hasher, endpoint_id.as_bytes());
-    frame(&mut hasher, &encoded);
+    frame(&mut hasher, endpoint_id.as_bytes()).ok_or(Error)?;
+    frame(&mut hasher, &encoded).ok_or(Error)?;
     debug_assert!(!encoded.is_empty());
     debug_assert!(!target.is_empty());
     Ok(RemoteJobBinding {
@@ -199,11 +199,13 @@ pub fn bind_remote_job(request: &ConcreteBuildRequest, endpoint_id: &str) -> Res
     })
 }
 
-fn frame(hasher: &mut blake3::Hasher, field: &[u8]) {
-    debug_assert!(field.len() <= usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+fn frame(hasher: &mut blake3::Hasher, field: &[u8]) -> Option<()> {
+    debug_assert!(u32::try_from(field.len()).is_ok());
     debug_assert!(REQUEST_DIGEST_DOMAIN.ends_with(b"\0"));
-    hasher.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+    let field_len = u64::try_from(field.len()).ok()?;
+    hasher.update(&field_len.to_be_bytes());
     hasher.update(field);
+    Some(())
 }
 
 fn presentation_is_bounded(presentation: &AttenuatedGrantPresentation) -> bool {

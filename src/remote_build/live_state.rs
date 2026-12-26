@@ -184,41 +184,8 @@ impl LiveStreamFactProjector {
                 }
                 Ok(LiveStreamFactTransition::Unchanged)
             }
-            StreamRecordValue::RootDiscovered(root) => {
-                let root_id = root.root_id();
-                admit_identity(&root_id)?;
-                if self.discovered.contains_key(&root_id) || self.terminal.contains(&root_id) {
-                    return Ok(LiveStreamFactTransition::Unchanged);
-                }
-                if self.discovered.len().saturating_add(self.terminal.len()) >= MAX_LIVE_FACTS {
-                    return Err(LiveBuildFactError::TooManyFacts);
-                }
-                let fact = LiveBuildFact {
-                    schema: LIVE_BUILD_FACT_SCHEMA,
-                    value: LiveBuildFactValue::Goal {
-                        job_id: root_id.clone(),
-                        phase: LiveGoalPhase::Discovered,
-                        worker_endpoint_id: None,
-                        attempt_id: None,
-                        fence_generation: None,
-                    },
-                };
-                let fact_id = fact_identity(&self.owner_run_id, &fact.value)?;
-                admit_fact_size(&self.owner_run_id, &fact_id, &fact)?;
-                self.discovered.insert(root_id, fact_id.clone());
-                Ok(LiveStreamFactTransition::Discovered { fact_id, fact })
-            }
+            StreamRecordValue::RootDiscovered(root) => self.observe_root_discovered(root.root_id()),
             StreamRecordValue::RootTerminal(outcome) => {
-                let root_id = outcome.root().root_id();
-                admit_identity(&root_id)?;
-                if self.terminal.contains(&root_id) {
-                    return Ok(LiveStreamFactTransition::Unchanged);
-                }
-                if self.discovered.len().saturating_add(self.terminal.len()) >= MAX_LIVE_FACTS
-                    && !self.discovered.contains_key(&root_id)
-                {
-                    return Err(LiveBuildFactError::TooManyFacts);
-                }
                 let terminal_phase = match outcome.terminal_phase() {
                     TerminalPhase::Evaluation => "evaluation",
                     TerminalPhase::Conversion => "conversion",
@@ -232,20 +199,7 @@ impl LiveStreamFactProjector {
                     TerminalState::Cancelled => LiveTerminalOutcome::Cancelled,
                     TerminalState::NotStarted => LiveTerminalOutcome::NotStarted,
                 };
-                let fact = LiveBuildFact {
-                    schema: LIVE_BUILD_FACT_SCHEMA,
-                    value: LiveBuildFactValue::TerminalOutcome {
-                        job_id: root_id.clone(),
-                        attempt_id: None,
-                        outcome: terminal_outcome,
-                        terminal_phase: Some(terminal_phase.to_string()),
-                    },
-                };
-                let fact_id = fact_identity(&self.owner_run_id, &fact.value)?;
-                admit_fact_size(&self.owner_run_id, &fact_id, &fact)?;
-                let retract = self.discovered.remove(&root_id);
-                self.terminal.insert(root_id);
-                Ok(LiveStreamFactTransition::Terminal { retract, fact_id, fact })
+                self.observe_root_terminal(outcome.root().root_id(), terminal_phase, terminal_outcome)
             }
             StreamRecordValue::RunSummary(summary) => {
                 if summary.run_id() != self.stream_run_id {
@@ -254,6 +208,61 @@ impl LiveStreamFactProjector {
                 Ok(LiveStreamFactTransition::Unchanged)
             }
         }
+    }
+
+    fn observe_root_discovered(&mut self, root_id: String) -> Result<LiveStreamFactTransition, LiveBuildFactError> {
+        admit_identity(&root_id)?;
+        if self.discovered.contains_key(&root_id) || self.terminal.contains(&root_id) {
+            return Ok(LiveStreamFactTransition::Unchanged);
+        }
+        if self.discovered.len().saturating_add(self.terminal.len()) >= MAX_LIVE_FACTS {
+            return Err(LiveBuildFactError::TooManyFacts);
+        }
+        let fact = LiveBuildFact {
+            schema: LIVE_BUILD_FACT_SCHEMA,
+            value: LiveBuildFactValue::Goal {
+                job_id: root_id.clone(),
+                phase: LiveGoalPhase::Discovered,
+                worker_endpoint_id: None,
+                attempt_id: None,
+                fence_generation: None,
+            },
+        };
+        let fact_id = fact_identity(&self.owner_run_id, &fact.value)?;
+        admit_fact_size(&self.owner_run_id, &fact_id, &fact)?;
+        self.discovered.insert(root_id, fact_id.clone());
+        Ok(LiveStreamFactTransition::Discovered { fact_id, fact })
+    }
+
+    fn observe_root_terminal(
+        &mut self,
+        root_id: String,
+        terminal_phase: &'static str,
+        outcome: LiveTerminalOutcome,
+    ) -> Result<LiveStreamFactTransition, LiveBuildFactError> {
+        admit_identity(&root_id)?;
+        if self.terminal.contains(&root_id) {
+            return Ok(LiveStreamFactTransition::Unchanged);
+        }
+        if self.discovered.len().saturating_add(self.terminal.len()) >= MAX_LIVE_FACTS
+            && !self.discovered.contains_key(&root_id)
+        {
+            return Err(LiveBuildFactError::TooManyFacts);
+        }
+        let fact = LiveBuildFact {
+            schema: LIVE_BUILD_FACT_SCHEMA,
+            value: LiveBuildFactValue::TerminalOutcome {
+                job_id: root_id.clone(),
+                attempt_id: None,
+                outcome,
+                terminal_phase: Some(terminal_phase.to_string()),
+            },
+        };
+        let fact_id = fact_identity(&self.owner_run_id, &fact.value)?;
+        admit_fact_size(&self.owner_run_id, &fact_id, &fact)?;
+        let retract = self.discovered.remove(&root_id);
+        self.terminal.insert(root_id);
+        Ok(LiveStreamFactTransition::Terminal { retract, fact_id, fact })
     }
 }
 
@@ -317,6 +326,7 @@ pub fn normalize_local_worker_live_facts(
 
 /// Project currently true remote facts. `present_workers` is an explicit
 /// session-lifetime observation, not the durable registration map.
+#[cfg(test)]
 pub fn normalize_remote_live_facts(
     owner_run_id: &str,
     state: &RemoteCoordinatorState,
@@ -340,6 +350,14 @@ pub fn normalize_remote_live_facts_for_requests(
     normalize_remote_live_facts_scoped(owner_run_id, state, present_workers, Some(owned_jobs), Some(owned_requests))
 }
 
+struct RemoteLiveProjectionScope<'a> {
+    owner_run_id: &'a str,
+    state: &'a RemoteCoordinatorState,
+    present_workers: &'a BTreeSet<String>,
+    owned_jobs: Option<&'a BTreeSet<super::RemoteJobId>>,
+    owned_requests: Option<&'a BTreeSet<String>>,
+}
+
 fn normalize_remote_live_facts_scoped(
     owner_run_id: &str,
     state: &RemoteCoordinatorState,
@@ -361,20 +379,48 @@ fn normalize_remote_live_facts_scoped(
     if input_count > MAX_LIVE_FACTS {
         return Err(LiveBuildFactError::TooManyFacts);
     }
+    let scope = RemoteLiveProjectionScope {
+        owner_run_id,
+        state,
+        present_workers,
+        owned_jobs,
+        owned_requests,
+    };
     let mut facts = BTreeMap::new();
-    for endpoint_id in present_workers {
+    collect_present_worker_facts(&scope, &mut facts)?;
+    collect_remote_job_facts(&scope, &mut facts)?;
+    collect_remote_lease_facts(&scope, &mut facts)?;
+    collect_remote_demand_facts(&scope, &mut facts)?;
+    Ok(LiveBuildSnapshot {
+        owner_run_id: owner_run_id.to_string(),
+        facts,
+    })
+}
+
+fn collect_present_worker_facts(
+    scope: &RemoteLiveProjectionScope<'_>,
+    facts: &mut BTreeMap<String, LiveBuildFact>,
+) -> Result<(), LiveBuildFactError> {
+    for endpoint_id in scope.present_workers {
         admit_identity(endpoint_id)?;
-        let worker = state.workers.get(endpoint_id).ok_or(LiveBuildFactError::UnknownWorker)?;
+        let worker = scope.state.workers.get(endpoint_id).ok_or(LiveBuildFactError::UnknownWorker)?;
         if worker.endpoint_id != *endpoint_id || worker.worker_generation == 0 {
             return Err(LiveBuildFactError::MismatchedWorker);
         }
-        insert_fact(&mut facts, owner_run_id, LiveBuildFactValue::WorkerPresence {
+        insert_fact(facts, scope.owner_run_id, LiveBuildFactValue::WorkerPresence {
             endpoint_id: endpoint_id.clone(),
             generation: worker.worker_generation,
         })?;
     }
-    for (job_id, job) in &state.jobs {
-        if owned_jobs.is_some_and(|owned| !owned.contains(job_id)) {
+    Ok(())
+}
+
+fn collect_remote_job_facts(
+    scope: &RemoteLiveProjectionScope<'_>,
+    facts: &mut BTreeMap<String, LiveBuildFact>,
+) -> Result<(), LiveBuildFactError> {
+    for (job_id, job) in &scope.state.jobs {
+        if scope.owned_jobs.is_some_and(|owned| !owned.contains(job_id)) {
             continue;
         }
         admit_identity(job_id.as_str())?;
@@ -395,7 +441,7 @@ fn normalize_remote_live_facts_scoped(
             },
             RemoteCoordinatorJobPhase::Running => {
                 let worker_id = job.assigned_worker_endpoint_id.as_ref().ok_or(LiveBuildFactError::UnknownWorker)?;
-                if !present_workers.contains(worker_id) {
+                if !scope.present_workers.contains(worker_id) {
                     continue;
                 }
                 let current = attempt.ok_or(LiveBuildFactError::MissingAttempt)?;
@@ -420,14 +466,21 @@ fn normalize_remote_live_facts_scoped(
                 }
             }
         };
-        insert_fact(&mut facts, owner_run_id, value)?;
+        insert_fact(facts, scope.owner_run_id, value)?;
     }
-    for (lease_id, lease) in &state.resource_leases {
-        let scope = &lease.scope;
-        if owned_jobs.is_some_and(|owned| !owned.contains(&scope.job_id)) {
+    Ok(())
+}
+
+fn collect_remote_lease_facts(
+    scope: &RemoteLiveProjectionScope<'_>,
+    facts: &mut BTreeMap<String, LiveBuildFact>,
+) -> Result<(), LiveBuildFactError> {
+    for (lease_id, lease) in &scope.state.resource_leases {
+        let lease_scope = &lease.scope;
+        if scope.owned_jobs.is_some_and(|owned| !owned.contains(&lease_scope.job_id)) {
             continue;
         }
-        if !present_workers.contains(&scope.worker_endpoint_id) {
+        if !scope.present_workers.contains(&lease_scope.worker_endpoint_id) {
             continue;
         }
         if lease.lease_id_blake3.len() != blake3::OUT_LEN * 2
@@ -435,37 +488,41 @@ fn normalize_remote_live_facts_scoped(
         {
             return Err(LiveBuildFactError::InvalidIdentity);
         }
-        let job = state.jobs.get(&scope.job_id).ok_or(LiveBuildFactError::MismatchedReservation)?;
+        let job = scope.state.jobs.get(&lease_scope.job_id).ok_or(LiveBuildFactError::MismatchedReservation)?;
         let current = job.current_attempt.as_ref().ok_or(LiveBuildFactError::MismatchedReservation)?;
         if lease_id != &lease.lease_id_blake3
             || job.resource_lease_id_blake3.as_deref() != Some(lease_id.as_str())
             || !matches!(job.phase, RemoteCoordinatorJobPhase::Queued | RemoteCoordinatorJobPhase::Running)
-            || job.assigned_worker_endpoint_id.as_deref() != Some(scope.worker_endpoint_id.as_str())
-            || current.attempt_id != scope.attempt_id
-            || current.fence_generation != scope.fence_generation
-            || state.workers[&scope.worker_endpoint_id].worker_generation != scope.worker_generation
+            || job.assigned_worker_endpoint_id.as_deref() != Some(lease_scope.worker_endpoint_id.as_str())
+            || current.attempt_id != lease_scope.attempt_id
+            || current.fence_generation != lease_scope.fence_generation
+            || scope.state.workers[&lease_scope.worker_endpoint_id].worker_generation != lease_scope.worker_generation
         {
             return Err(LiveBuildFactError::MismatchedReservation);
         }
-        insert_fact(&mut facts, owner_run_id, LiveBuildFactValue::Reservation {
+        insert_fact(facts, scope.owner_run_id, LiveBuildFactValue::Reservation {
             lease_id_blake3: lease.lease_id_blake3.clone(),
-            job_id: scope.job_id.as_str().to_string(),
-            worker_endpoint_id: scope.worker_endpoint_id.clone(),
-            attempt_id: scope.attempt_id.as_str().to_string(),
-            fence_generation: scope.fence_generation.get(),
+            job_id: lease_scope.job_id.as_str().to_string(),
+            worker_endpoint_id: lease_scope.worker_endpoint_id.clone(),
+            attempt_id: lease_scope.attempt_id.as_str().to_string(),
+            fence_generation: lease_scope.fence_generation.get(),
         })?;
     }
-    for demand in state.worker_demands.facts() {
-        if owned_requests.is_some_and(|owned| !owned.contains(&demand.job_id)) {
+    Ok(())
+}
+
+fn collect_remote_demand_facts(
+    scope: &RemoteLiveProjectionScope<'_>,
+    facts: &mut BTreeMap<String, LiveBuildFact>,
+) -> Result<(), LiveBuildFactError> {
+    for demand in scope.state.worker_demands.facts() {
+        if scope.owned_requests.is_some_and(|owned| !owned.contains(&demand.job_id)) {
             continue;
         }
         super::demand::validate_published_demand(demand).map_err(|_| LiveBuildFactError::InvalidIdentity)?;
-        insert_fact(&mut facts, owner_run_id, LiveBuildFactValue::WorkerDemand { demand: demand.clone() })?;
+        insert_fact(facts, scope.owner_run_id, LiveBuildFactValue::WorkerDemand { demand: demand.clone() })?;
     }
-    Ok(LiveBuildSnapshot {
-        owner_run_id: owner_run_id.to_string(),
-        facts,
-    })
+    Ok(())
 }
 
 /// Plan retractions before publications. Unchanged facts produce no action;

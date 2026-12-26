@@ -54,6 +54,7 @@ pub struct RemoteLoopbackClient {
     pub transfer_capabilities: RemoteTransferCapabilities,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSessionLeasePlan {
     pub session_id: String,
@@ -61,6 +62,7 @@ pub struct RemoteSessionLeasePlan {
     pub release_when_done: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteLoopbackSessionReport {
     pub schema: String,
@@ -168,6 +170,7 @@ pub struct RemoteOutputImportReport {
     pub transfer: RemoteTransferReport,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStdioExchangeReport {
     pub binding: RemoteTransportBinding,
@@ -286,6 +289,7 @@ pub struct RemoteOperatorE2eRailReport {
     pub non_claims: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn plan_remote_input_upload_privacy_summary(
     uploaded_refs: &[String],
     source_input_refs: &[String],
@@ -325,6 +329,7 @@ pub fn plan_remote_input_upload_privacy_summary(
     Ok(summary)
 }
 
+#[cfg(test)]
 pub(super) fn classify_remote_input_upload_ref(
     input_ref: &str,
     source_input_refs: &[String],
@@ -341,6 +346,7 @@ pub(super) fn classify_remote_input_upload_ref(
     RemoteInputUploadClass::Store
 }
 
+#[cfg(test)]
 pub(super) fn increment_remote_input_upload_class_count(
     summary: &mut RemoteInputUploadPrivacySummary,
     upload_class: RemoteInputUploadClass,
@@ -609,6 +615,7 @@ pub(super) fn remote_operator_e2e_non_claims(route_non_claim: &str, non_claims: 
     combined
 }
 
+#[cfg(test)]
 pub fn validate_remote_source_upload_record(
     record: &crate::source_bundle::SourceRecord,
     store_prefix: &str,
@@ -1394,6 +1401,7 @@ pub fn plan_remote_output_import_actions(
     Ok(actions)
 }
 
+#[cfg(test)]
 pub fn classify_remote_failure(phase: RemoteFailurePhase, reason: String) -> RemoteFailureClassification {
     use crunch_remote_core::failure::FailurePhase;
     use crunch_remote_core::failure::RetryClass;
@@ -1598,6 +1606,7 @@ pub(super) fn bounded_stderr_summary(stderr: &[u8]) -> String {
     summary
 }
 
+#[cfg(test)]
 pub fn plan_session_lease(
     session_id: &str,
     uploaded_refs: &[String],
@@ -1612,6 +1621,7 @@ pub fn plan_session_lease(
     })
 }
 
+#[cfg(test)]
 pub fn run_loopback_remote_session(
     builder: &RemoteLoopbackBuilder,
     ticket: &mut RemoteTicket,
@@ -1673,6 +1683,7 @@ pub fn run_loopback_remote_session(
     Ok(session_receipt)
 }
 
+#[cfg(test)]
 pub(super) fn validate_loopback_participants(
     builder: &RemoteLoopbackBuilder,
     client: &RemoteLoopbackClient,
@@ -1712,6 +1723,7 @@ pub(super) fn expect_authorized_ticket(
     }
 }
 
+#[cfg(test)]
 pub(super) fn expect_output_trust(
     builder: &RemoteLoopbackBuilder,
     client: &RemoteLoopbackClient,
@@ -1726,6 +1738,7 @@ pub(super) fn expect_output_trust(
     }
 }
 
+#[cfg(test)]
 pub(super) fn remote_loopback_output_digest(
     request: &ConcreteBuildRequest,
     input_refs: &[String],
@@ -1752,10 +1765,30 @@ pub(super) fn take_hello<'a>(
     *phase = validate_remote_transition(*phase, RemoteFrameDirection::ClientToBuilder, frame)?;
     match frame {
         RemoteFrame::Hello { hello } => Ok(hello),
-        _ => Err("expected-hello-frame".to_string()),
+        RemoteFrame::TraceContext { .. }
+        | RemoteFrame::TraceContextAck { .. }
+        | RemoteFrame::AuthTicket { .. }
+        | RemoteFrame::AuthOk { .. }
+        | RemoteFrame::BuildRequest { .. }
+        | RemoteFrame::InputManifest { .. }
+        | RemoteFrame::MissingInputs { .. }
+        | RemoteFrame::InputUpload { .. }
+        | RemoteFrame::TransferManifest { .. }
+        | RemoteFrame::TransferDemand { .. }
+        | RemoteFrame::TransferCredit { .. }
+        | RemoteFrame::TransferAcknowledgement { .. }
+        | RemoteFrame::TransferComplete { .. }
+        | RemoteFrame::BuildQueued { .. }
+        | RemoteFrame::BuildStarted { .. }
+        | RemoteFrame::BuildFinished { .. }
+        | RemoteFrame::OutputTransferArtifact { .. }
+        | RemoteFrame::OutputTransferDone { .. }
+        | RemoteFrame::Done { .. }
+        | RemoteFrame::Error { .. } => Err("expected-hello-frame".to_string()),
     }
 }
 
+#[cfg(test)]
 pub(super) fn fixture_service_auth_facts(ticket: &RemoteTicket) -> RemoteTicketAuthFacts<'_> {
     RemoteTicketAuthFacts {
         server_now_unix_s: ticket.created_unix_s.saturating_add(1),
@@ -1789,7 +1822,7 @@ pub(super) fn take_build_request<'a>(
         return Err("expected-build-request-frame".to_string());
     };
     validate_concrete_request(request, ticket)?;
-    Ok(request)
+    Ok(request.as_ref())
 }
 
 pub(super) fn take_input_manifest<'a>(

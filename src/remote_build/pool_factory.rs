@@ -57,9 +57,9 @@ use crate::remote_farm_config::RemoteTransportMode;
 #[derive(Clone)]
 pub enum PoolEndpointTransport {
     /// Framed stdio child transport (`RemoteTransportMode::Stdio`).
-    Stdio(RemoteClientBuildOptions),
+    Stdio(Box<RemoteClientBuildOptions>),
     /// Native Iroh 1.5.0 QUIC P2P transport (`RemoteTransportMode::P2p`).
-    P2p(P2pPoolEndpointConfig),
+    P2p(Box<P2pPoolEndpointConfig>),
 }
 
 /// One endpoint's plan before the store capability is available.
@@ -154,7 +154,7 @@ impl PoolExecutorFactory for RemotePoolExecutorFactory {
             let executor: Arc<dyn PoolGoalExecutor> = match &endpoint.transport {
                 PoolEndpointTransport::Stdio(options) => {
                     let dispatch = PoolEndpointDispatch {
-                        options: options.clone(),
+                        options: options.as_ref().clone(),
                         worker_generation: endpoint.worker_generation,
                         worker_concurrency: endpoint.worker_concurrency,
                         resource_inventory: endpoint.resource_inventory.clone(),
@@ -173,7 +173,7 @@ impl PoolExecutorFactory for RemotePoolExecutorFactory {
                         endpoint_name: endpoint.endpoint_name.clone(),
                         worker_generation: endpoint.worker_generation,
                         worker_concurrency: endpoint.worker_concurrency,
-                        config: p2p_config.clone(),
+                        config: p2p_config.as_ref().clone(),
                         mesh,
                         transfer: transfer.clone(),
                         observations: Some(Arc::clone(&observations)),
@@ -218,11 +218,50 @@ impl PoolExecutorFactory for RemotePoolExecutorFactory {
     }
 }
 
+struct StoreMeshEndpointPolicy {
+    is_bind_loopback_only: bool,
+    is_relay_enabled: bool,
+}
+
+fn build_store_mesh_config(policy: StoreMeshEndpointPolicy, rpc_timeout: Duration) -> StoreMeshConfig {
+    StoreMeshConfig {
+        bind_loopback_only: policy.is_bind_loopback_only,
+        relay_enabled: policy.is_relay_enabled,
+        rpc_timeout,
+        max_concurrent_lookup_streams: mantle_iroh_mesh::store_mesh::DEFAULT_MAX_CONCURRENT_LOOKUP_STREAMS,
+        max_concurrent_blob_connections: mantle_iroh_mesh::store_mesh::DEFAULT_MAX_CONCURRENT_BLOB_CONNECTIONS,
+        max_local_published_artifacts: mantle_iroh_mesh::store_mesh::MAX_LOCAL_PUBLISHED_ARTIFACTS,
+        max_local_published_bytes: mantle_iroh_mesh::store_mesh::MAX_LOCAL_PUBLISHED_BYTES,
+        gossip_topic_id: mantle_iroh_mesh::store_mesh::topic_id_for_label(
+            mantle_iroh_mesh::store_mesh::STORE_HAVE_GOSSIP_TOPIC_LABEL,
+        ),
+        gossip_expiry_horizon: mantle_iroh_mesh::store_mesh::DEFAULT_GOSSIP_EXPIRY_HORIZON,
+        gossip_expiry_check_interval: mantle_iroh_mesh::store_mesh::DEFAULT_GOSSIP_EXPIRY_CHECK_INTERVAL,
+        clock: mantle_iroh_mesh::store_mesh::StoreMeshClock::monotonic(),
+    }
+}
+
+fn default_remote_transfer_policy() -> RemoteTransferPolicy {
+    RemoteTransferPolicy {
+        chunk_bytes_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_CHUNK_BYTES,
+        in_flight_bytes_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_BYTES,
+        in_flight_chunks_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_CHUNKS,
+        buffered_chunks_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_BUFFERED_CHUNKS,
+        artifact_count_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_ARTIFACTS,
+        chunk_count_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_CHUNKS,
+        total_bytes_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_TOTAL_BYTES,
+        checkpoint_bytes_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_CHECKPOINT_BYTES,
+        idle_progress_steps_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_IDLE_PROGRESS_STEPS,
+        replay_rounds_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_REPLAY_ROUNDS,
+        control_bytes_max: crunch_build::distributed::DEFAULT_REMOTE_TRANSFER_CONTROL_BYTES,
+    }
+}
+
 fn build_shared_ephemeral_p2p_mesh(endpoints: &[PoolEndpointPlan]) -> Result<Option<Arc<P2pMeshHandle>>, String> {
-    let mut worker_addrs = Vec::new();
+    let mut worker_addrs = Vec::with_capacity(endpoints.len());
     let mut max_rpc_timeout = Duration::from_secs(MIN_P2P_POOL_RPC_TIMEOUT_SECS);
-    let mut bind_loopback_only = true;
-    let mut relay_enabled = false;
+    let mut is_bind_loopback_only = true;
+    let mut is_relay_enabled = false;
 
     for endpoint in endpoints {
         if let PoolEndpointTransport::P2p(cfg) = &endpoint.transport
@@ -233,8 +272,8 @@ fn build_shared_ephemeral_p2p_mesh(endpoints: &[PoolEndpointPlan]) -> Result<Opt
         {
             worker_addrs.push(cfg.worker_addr.clone());
             max_rpc_timeout = max_rpc_timeout.max(cfg.rpc_timeout);
-            bind_loopback_only = bind_loopback_only && store_config.bind_loopback_only;
-            relay_enabled = relay_enabled || store_config.relay_enabled;
+            is_bind_loopback_only = is_bind_loopback_only && store_config.bind_loopback_only;
+            is_relay_enabled = is_relay_enabled || store_config.relay_enabled;
         }
     }
 
@@ -250,13 +289,14 @@ fn build_shared_ephemeral_p2p_mesh(endpoints: &[PoolEndpointPlan]) -> Result<Opt
     }
     let policy = StoreMeshPeerPolicy::from_endpoint_ids(allowlist)
         .map_err(|err| format!("remote-p2p:shared-peer-policy-invalid:{err}"))?;
-    let mut store_config = if bind_loopback_only {
-        StoreMeshConfig::loopback()
-    } else {
-        StoreMeshConfig::default()
-    };
-    store_config.relay_enabled = relay_enabled;
-    store_config.rpc_timeout = max_rpc_timeout.min(Duration::from_secs(MAX_P2P_POOL_RPC_TIMEOUT_SECS));
+    let clamped_timeout = max_rpc_timeout.min(Duration::from_secs(MAX_P2P_POOL_RPC_TIMEOUT_SECS));
+    let store_config = build_store_mesh_config(
+        StoreMeshEndpointPolicy {
+            is_bind_loopback_only,
+            is_relay_enabled,
+        },
+        clamped_timeout,
+    );
     let mesh = P2pMeshHandle::bind_ephemeral(
         secret_key,
         UnifiedMeshConfig {
@@ -278,6 +318,7 @@ fn resolve_p2p_mesh_handle(
     shared_ephemeral: Option<&Arc<P2pMeshHandle>>,
 ) -> Result<Arc<P2pMeshHandle>, String> {
     match &config.mesh_binding {
+        #[cfg(test)]
         P2pPoolMeshBinding::ExistingNode(node) => {
             if !node.policy().is_allowed(&config.worker_addr.id) {
                 return Err("remote-p2p:worker-not-allowlisted".to_owned());
@@ -295,10 +336,10 @@ fn resolve_p2p_mesh_handle(
         } => {
             let policy = StoreMeshPeerPolicy::from_endpoint_ids([key.public(), config.worker_addr.id])
                 .map_err(|err| format!("remote-p2p:ephemeral-peer-policy-invalid:{err}"))?;
-            let mut cfg = store_config.clone();
+            let mut cfg = store_config.as_ref().clone();
             cfg.rpc_timeout = config.rpc_timeout.min(Duration::from_secs(MAX_P2P_POOL_RPC_TIMEOUT_SECS));
             let mesh = P2pMeshHandle::bind_ephemeral(
-                key.clone(),
+                key.as_ref().clone(),
                 UnifiedMeshConfig {
                     bind_port: Some(0),
                     store_config: cfg,
@@ -331,17 +372,25 @@ impl PoolPolicySelector {
         debug_assert_eq!(self.workers.len(), self.inventories.len());
         debug_assert_eq!(self.workers.len(), self.state_dirs.len());
         let mut facts = self.workers.clone();
-        let mut states: std::collections::BTreeMap<&Path, RemoteCoordinatorState> = std::collections::BTreeMap::new();
+        let unique_state_dirs: std::collections::BTreeSet<&Path> = self
+            .inventories
+            .iter()
+            .enumerate()
+            .filter_map(|(index, inventory)| inventory.as_ref().map(|_| self.state_dirs[index].as_path()))
+            .collect();
+        let states: std::collections::BTreeMap<&Path, RemoteCoordinatorState> = unique_state_dirs
+            .into_iter()
+            .map(|state_dir| {
+                let state = crate::remote_build::load_coordinator_state(state_dir)
+                    .map_err(|_| PoolSelectionError::CapacitySnapshotInvalid)?;
+                Ok((state_dir, state))
+            })
+            .collect::<Result<_, PoolSelectionError>>()?;
         for (index, inventory) in self.inventories.iter().enumerate() {
             let Some(inventory) = inventory else {
                 continue;
             };
             let state_dir = self.state_dirs[index].as_path();
-            if !states.contains_key(state_dir) {
-                let state = crate::remote_build::load_coordinator_state(state_dir)
-                    .map_err(|_| PoolSelectionError::CapacitySnapshotInvalid)?;
-                states.insert(state_dir, state);
-            }
             let state = states.get(state_dir).ok_or(PoolSelectionError::CapacitySnapshotInvalid)?;
             let leases = state.resource_leases.values().cloned().collect::<Vec<_>>();
             let remaining = crunch_build::distributed::remote_resource_remaining_capacity(
@@ -362,7 +411,7 @@ impl PoolPolicySelector {
 
 impl PoolGoalSelector for PoolPolicySelector {
     fn select(&self, goal: &PreparedPoolGoal, endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
-        let requires_named_resources = goal.resource_requirements.as_ref().is_some_and(|requirements| {
+        let is_named_resources_required = goal.resource_requirements.as_ref().is_some_and(|requirements| {
             !requirements.quantities.accelerators.is_empty() || !requirements.quantities.named_tokens.is_empty()
         });
         let requirement = GoalRequirement {
@@ -372,7 +421,7 @@ impl PoolGoalSelector for PoolPolicySelector {
             required_features: goal.required_features.clone(),
             required_accelerator_classes: goal.semantic_accelerator_classes.clone(),
             requested: goal.requested,
-            requires_named_resources,
+            requires_named_resources: is_named_resources_required,
         };
         let workers = self.worker_facts_with_current_capacity()?;
         match plan_goal_placement(&self.admitted, &requirement, &workers, self.preferences.iter().copied()) {
@@ -434,10 +483,8 @@ pub fn plan_pool_factory(input: PoolFactoryInput<'_>) -> Result<RemotePoolExecut
     let selection = crate::remote_build::pool_config::project_pool_selection(&farm, input.pool_id, input.bindings)?;
     let parsed = crate::remote_build::pool_config::parse_pool_ticket_fds(input.ticket_fds)?;
     crate::remote_build::pool_config::verify_owned_descriptors(&parsed)?;
-    let mut fds = std::collections::BTreeMap::new();
-    for entry in &parsed {
-        fds.insert(entry.endpoint_name.clone(), entry.fd);
-    }
+    let fds: std::collections::BTreeMap<String, i32> =
+        parsed.iter().map(|entry| (entry.endpoint_name.clone(), entry.fd)).collect();
     let credentials = pool
         .endpoints
         .iter()
@@ -455,101 +502,7 @@ pub fn plan_pool_factory(input: PoolFactoryInput<'_>) -> Result<RemotePoolExecut
     crate::remote_build::pool_config::verify_transport_programs(pool)?;
     let mut plans = Vec::with_capacity(pool.endpoints.len());
     for endpoint in &pool.endpoints {
-        let fd = *fds
-            .get(&endpoint.endpoint_id)
-            .ok_or_else(|| crate::errors::RunError::Internal("remote-pool:pool-credential-missing".to_string()))?;
-        let binding = input.bindings.build_endpoint(&endpoint.endpoint_id).ok_or_else(|| {
-            crate::errors::RunError::Internal("remote-pool:pool-endpoint-binding-missing".to_string())
-        })?;
-        let trusted_output_keys: Vec<String> =
-            endpoint.trusted_output_keys.iter().map(|key| key.public_key_name.clone()).collect();
-        let transport = match endpoint.transport {
-            RemoteTransportMode::Stdio => {
-                let ticket = crate::remote_build::read_remote_ticket_credential_from_owned_fd(fd)
-                    .map_err(crate::errors::RunError::Internal)?;
-                PoolEndpointTransport::Stdio(RemoteClientBuildOptions {
-                    store_prefix: input.store_prefix.to_string(),
-                    endpoint_binding: Some(binding.endpoint_binding.clone()),
-                    ticket,
-                    builder: crate::remote_build::RemoteStdioBuilderCommand {
-                        endpoint_id: endpoint.endpoint_id.clone(),
-                        program: PathBuf::from(&endpoint.transport_program),
-                        args: endpoint.transport_args.clone(),
-                    },
-                    trusted_output_keys,
-                    now_unix_s: input.now_unix_s,
-                    build_time_limit_secs: input.build_time_limit_secs,
-                    client_endpoint: None,
-                    transfer_capabilities: crate::remote_build::RemoteTransferCapabilities::full_only()
-                        .with_streaming(),
-                })
-            }
-            RemoteTransportMode::P2p => {
-                let worker_addr = parse_p2p_worker_endpoint_uri(&endpoint.p2p_endpoint_uri)
-                    .map_err(crate::errors::RunError::Internal)?;
-                if !is_valid_target_triple(&endpoint.profile.system) {
-                    return Err(crate::errors::RunError::Internal("remote-pool:p2p-target-triple-invalid".to_string()));
-                }
-                let timeout_secs = input
-                    .build_time_limit_secs
-                    .min(endpoint.profile.max_build_time_secs)
-                    .min(MAX_P2P_POOL_RPC_TIMEOUT_SECS);
-                if timeout_secs < MIN_P2P_POOL_RPC_TIMEOUT_SECS {
-                    return Err(crate::errors::RunError::Internal("remote-pool:p2p-rpc-timeout-invalid".to_string()));
-                }
-                let max_payload_bytes = usize::try_from(endpoint.profile.max_upload_bytes)
-                    .unwrap_or(MAX_P2P_PAYLOAD_BYTES)
-                    .min(MAX_P2P_PAYLOAD_BYTES);
-                if max_payload_bytes == 0 {
-                    return Err(crate::errors::RunError::Internal("remote-pool:p2p-payload-limit-invalid".to_string()));
-                }
-                let token = read_p2p_admission_token_from_owned_fd(fd).map_err(crate::errors::RunError::Internal)?;
-                let admission_provider = Arc::new(
-                    StaticP2pAdmissionTokenProvider::new(token, &endpoint.profile.system, worker_addr.id)
-                        .map_err(crate::errors::RunError::Internal)?,
-                );
-                let store_config = StoreMeshConfig {
-                    rpc_timeout: Duration::from_secs(timeout_secs),
-                    ..StoreMeshConfig::default()
-                };
-                let config = P2pPoolEndpointConfig {
-                    worker_addr,
-                    target_triple: endpoint.profile.system.clone(),
-                    store_prefix: input.store_prefix.to_string(),
-                    trusted_output_keys,
-                    now_unix_s: input.now_unix_s,
-                    rpc_timeout: Duration::from_secs(timeout_secs),
-                    max_frame_bytes: MAX_P2P_FRAME_BYTES,
-                    max_payload_bytes,
-                    admission_provider,
-                    mesh_binding: P2pPoolMeshBinding::BindEphemeral {
-                        secret_key: None,
-                        store_config,
-                    },
-                };
-                config.validate().map_err(crate::errors::RunError::Internal)?;
-                PoolEndpointTransport::P2p(config)
-            }
-            RemoteTransportMode::SshStdio => {
-                return Err(crate::errors::RunError::Internal("remote-pool:ssh-stdio-not-wired".to_string()));
-            }
-        };
-        plans.push(PoolEndpointPlan {
-            endpoint_name: endpoint.endpoint_id.clone(),
-            transport,
-            worker_generation: endpoint.profile.worker_generation,
-            worker_concurrency: endpoint.profile.max_concurrency,
-            resource_inventory: endpoint.profile.resource_inventory.clone(),
-            failure_debug: RemoteFailureDebugPolicy::default(),
-            transfer_policy: RemoteTransferPolicy::default(),
-            state_dir: input.state_dir.to_path_buf(),
-            capabilities: DeclaredCapabilities {
-                system: endpoint.profile.system.clone(),
-                sandbox_mode: sandbox_mode_name(endpoint.profile.sandbox_mode).to_string(),
-                network_mode: network_mode_name(endpoint.profile.network_mode).to_string(),
-                features: endpoint.profile.features.clone(),
-            },
-        });
+        plans.push(build_pool_endpoint_plan(&input, endpoint, &fds)?);
     }
     RemotePoolExecutorFactory::new(admitted, plans, input.preferences)
         .map(|factory| {
@@ -560,6 +513,127 @@ pub fn plan_pool_factory(input: PoolFactoryInput<'_>) -> Result<RemotePoolExecut
         })
         .map(|factory| factory.with_resource_requirements(input.resource_requirements.clone()))
         .map_err(crate::errors::RunError::Internal)
+}
+
+fn build_pool_endpoint_plan(
+    input: &PoolFactoryInput<'_>,
+    endpoint: &crate::remote_farm_config::RemoteEndpoint,
+    fds: &std::collections::BTreeMap<String, i32>,
+) -> Result<PoolEndpointPlan, crate::errors::RunError> {
+    let fd = *fds
+        .get(&endpoint.endpoint_id)
+        .ok_or_else(|| crate::errors::RunError::Internal("remote-pool:pool-credential-missing".to_string()))?;
+    let binding = input
+        .bindings
+        .build_endpoint(&endpoint.endpoint_id)
+        .ok_or_else(|| crate::errors::RunError::Internal("remote-pool:pool-endpoint-binding-missing".to_string()))?;
+    let trusted_output_keys: Vec<String> =
+        endpoint.trusted_output_keys.iter().map(|key| key.public_key_name.clone()).collect();
+    let transport = match endpoint.transport {
+        RemoteTransportMode::Stdio => {
+            build_stdio_endpoint_transport(input, endpoint, binding, fd, trusted_output_keys)?
+        }
+        RemoteTransportMode::P2p => build_p2p_endpoint_transport(input, endpoint, fd, trusted_output_keys)?,
+        RemoteTransportMode::SshStdio => {
+            return Err(crate::errors::RunError::Internal("remote-pool:ssh-stdio-not-wired".to_string()));
+        }
+    };
+    Ok(PoolEndpointPlan {
+        endpoint_name: endpoint.endpoint_id.clone(),
+        transport,
+        worker_generation: endpoint.profile.worker_generation,
+        worker_concurrency: endpoint.profile.max_concurrency,
+        resource_inventory: endpoint.profile.resource_inventory.clone(),
+        failure_debug: crate::remote_build::pool_goal_executor::default_failure_debug_policy(),
+        transfer_policy: default_remote_transfer_policy(),
+        state_dir: input.state_dir.to_path_buf(),
+        capabilities: DeclaredCapabilities {
+            system: endpoint.profile.system.clone(),
+            sandbox_mode: sandbox_mode_name(endpoint.profile.sandbox_mode).to_string(),
+            network_mode: network_mode_name(endpoint.profile.network_mode).to_string(),
+            features: endpoint.profile.features.clone(),
+        },
+    })
+}
+
+fn build_stdio_endpoint_transport(
+    input: &PoolFactoryInput<'_>,
+    endpoint: &crate::remote_farm_config::RemoteEndpoint,
+    binding: &crate::remote_build::endpoint_config::BuildEndpointBindingConfig,
+    fd: i32,
+    trusted_output_keys: Vec<String>,
+) -> Result<PoolEndpointTransport, crate::errors::RunError> {
+    let ticket = crate::remote_build::read_remote_ticket_credential_from_owned_fd(fd)
+        .map_err(crate::errors::RunError::Internal)?;
+    Ok(PoolEndpointTransport::Stdio(Box::new(RemoteClientBuildOptions {
+        store_prefix: input.store_prefix.to_string(),
+        endpoint_binding: Some(binding.endpoint_binding.clone()),
+        ticket,
+        builder: crate::remote_build::RemoteStdioBuilderCommand {
+            endpoint_id: endpoint.endpoint_id.clone(),
+            program: PathBuf::from(&endpoint.transport_program),
+            args: endpoint.transport_args.clone(),
+        },
+        trusted_output_keys,
+        now_unix_s: input.now_unix_s,
+        build_time_limit_secs: input.build_time_limit_secs,
+        client_endpoint: None,
+        transfer_capabilities: crate::remote_build::RemoteTransferCapabilities::full_only().with_streaming(),
+    })))
+}
+
+fn build_p2p_endpoint_transport(
+    input: &PoolFactoryInput<'_>,
+    endpoint: &crate::remote_farm_config::RemoteEndpoint,
+    fd: i32,
+    trusted_output_keys: Vec<String>,
+) -> Result<PoolEndpointTransport, crate::errors::RunError> {
+    let worker_addr =
+        parse_p2p_worker_endpoint_uri(&endpoint.p2p_endpoint_uri).map_err(crate::errors::RunError::Internal)?;
+    if !is_valid_target_triple(&endpoint.profile.system) {
+        return Err(crate::errors::RunError::Internal("remote-pool:p2p-target-triple-invalid".to_string()));
+    }
+    let timeout_secs = input
+        .build_time_limit_secs
+        .min(endpoint.profile.max_build_time_secs)
+        .min(MAX_P2P_POOL_RPC_TIMEOUT_SECS);
+    if timeout_secs < MIN_P2P_POOL_RPC_TIMEOUT_SECS {
+        return Err(crate::errors::RunError::Internal("remote-pool:p2p-rpc-timeout-invalid".to_string()));
+    }
+    let max_payload_bytes = usize::try_from(endpoint.profile.max_upload_bytes)
+        .unwrap_or(MAX_P2P_PAYLOAD_BYTES)
+        .min(MAX_P2P_PAYLOAD_BYTES);
+    if max_payload_bytes == 0 {
+        return Err(crate::errors::RunError::Internal("remote-pool:p2p-payload-limit-invalid".to_string()));
+    }
+    let token = read_p2p_admission_token_from_owned_fd(fd).map_err(crate::errors::RunError::Internal)?;
+    let admission_provider = Arc::new(
+        StaticP2pAdmissionTokenProvider::new(token, &endpoint.profile.system, worker_addr.id)
+            .map_err(crate::errors::RunError::Internal)?,
+    );
+    let store_config = build_store_mesh_config(
+        StoreMeshEndpointPolicy {
+            is_bind_loopback_only: false,
+            is_relay_enabled: false,
+        },
+        Duration::from_secs(timeout_secs),
+    );
+    let config = P2pPoolEndpointConfig {
+        worker_addr,
+        target_triple: endpoint.profile.system.clone(),
+        store_prefix: input.store_prefix.to_string(),
+        trusted_output_keys,
+        rpc_timeout: Duration::from_secs(timeout_secs),
+        max_frame_bytes: MAX_P2P_FRAME_BYTES,
+        max_payload_bytes,
+        admission_provider,
+        mesh_binding: P2pPoolMeshBinding::BindEphemeral {
+            secret_key: None,
+            store_config: Box::new(store_config),
+        },
+    };
+    config.validate().map_err(crate::errors::RunError::Internal)?;
+    Ok(PoolEndpointTransport::P2p(Box::new(config)))
 }
 
 fn sandbox_mode_name(mode: crate::remote_farm_config::RemoteSandboxMode) -> &'static str {
@@ -657,7 +731,7 @@ mod tests {
     fn plan(name: &str, system: &str) -> PoolEndpointPlan {
         PoolEndpointPlan {
             endpoint_name: name.to_string(),
-            transport: PoolEndpointTransport::Stdio(RemoteClientBuildOptions {
+            transport: PoolEndpointTransport::Stdio(Box::new(RemoteClientBuildOptions {
                 store_prefix: "/mantle/store".to_string(),
                 endpoint_binding: None,
                 ticket: crate::remote_build::RemoteTicketCredential {
@@ -674,7 +748,7 @@ mod tests {
                 build_time_limit_secs: 60,
                 client_endpoint: None,
                 transfer_capabilities: crate::remote_build::RemoteTransferCapabilities::full_only(),
-            }),
+            })),
             worker_generation: 1,
             worker_concurrency: 1,
             resource_inventory: None,
@@ -1341,24 +1415,23 @@ mod tests {
             system: &str,
             worker_addr: EndpointAddr,
             state_dir: &Path,
-            now_s: u64,
+            _now_s: u64,
             admission_provider: Arc<dyn P2pAdmissionTokenProvider>,
             mesh_binding: P2pPoolMeshBinding,
         ) -> PoolEndpointPlan {
             PoolEndpointPlan {
                 endpoint_name: endpoint_name.to_owned(),
-                transport: PoolEndpointTransport::P2p(P2pPoolEndpointConfig {
+                transport: PoolEndpointTransport::P2p(Box::new(P2pPoolEndpointConfig {
                     worker_addr,
                     target_triple: system.to_owned(),
                     store_prefix: "/mantle/store".to_owned(),
                     trusted_output_keys: vec![format!("{endpoint_name}-key")],
-                    now_unix_s: now_s,
                     rpc_timeout: Duration::from_secs(20),
                     max_frame_bytes: MAX_P2P_FRAME_BYTES,
                     max_payload_bytes: MAX_P2P_PAYLOAD_BYTES,
                     admission_provider,
                     mesh_binding,
-                }),
+                })),
                 worker_generation: 1,
                 worker_concurrency: 2,
                 resource_inventory: Some(RemoteWorkerResourceInventory {
@@ -1754,7 +1827,6 @@ mod tests {
                 target_triple: "INVALID/TRIPLE".to_owned(),
                 store_prefix: "/mantle/store".to_owned(),
                 trusted_output_keys: vec!["k".to_owned()],
-                now_unix_s: now_s,
                 rpc_timeout: Duration::from_secs(0),
                 max_frame_bytes: 0,
                 max_payload_bytes: 0,
@@ -1854,8 +1926,8 @@ mod tests {
                         next_nonce: AtomicU64::new(0),
                     }),
                     P2pPoolMeshBinding::BindEphemeral {
-                        secret_key: Some(client_key),
-                        store_config: StoreMeshConfig::loopback(),
+                        secret_key: Some(Box::new(client_key)),
+                        store_config: Box::new(StoreMeshConfig::loopback()),
                     },
                 )],
                 Vec::new(),

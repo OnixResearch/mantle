@@ -22,16 +22,24 @@ struct Rewrite<'a> {
     #[serde(borrow)]
     template: &'a str,
 }
+fn default_none<T>() -> Option<T> {
+    None
+}
+
+fn default_empty_vec<T>() -> Vec<T> {
+    Vec::new()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload<'a> {
     #[serde(borrow)]
     kind: &'a str,
-    #[serde(default, borrow)]
+    #[serde(default = "default_none", borrow)]
     pattern: Option<&'a str>,
-    #[serde(default, borrow)]
+    #[serde(default = "default_none", borrow)]
     template: Option<&'a str>,
-    #[serde(default, borrow)]
+    #[serde(default = "default_empty_vec", borrow)]
     alternatives: Vec<Rewrite<'a>>,
 }
 
@@ -132,6 +140,7 @@ fn with_decoded_chain<R>(caveats: &[CaveatDocument], f: impl FnOnce(&FilterChain
 
 /// Gateway effects retain the exact signed target. Other attenuation sites can
 /// consume `intersect` only after independently binding their rewritten effect.
+#[cfg(test)]
 pub fn admits(caveats: &[CaveatDocument], original: &str, site_policy: &(dyn Fn(&str) -> bool + Sync)) -> bool {
     intersect(caveats, original, site_policy).is_some_and(|output| output == original)
 }
@@ -178,6 +187,8 @@ pub struct EffectiveCaveatChain {
     pub caveats: Vec<EffectiveCaveat>,
 }
 
+const CHAIN_DIGEST_DOMAIN: &[u8] = b"mantle/authority-caveats/effective-chain/v1\0";
+
 impl EffectiveCaveatChain {
     /// A legacy bearer ticket carries no holder caveats and is never described
     /// as delegated or attenuated.
@@ -186,7 +197,7 @@ impl EffectiveCaveatChain {
             delegation: LEGACY_DELEGATION,
             status: STATUS_NO_CAVEATS,
             caveat_count: 0,
-            chain_blake3: chain_digest(&[]),
+            chain_blake3: empty_chain_digest(),
             caveats: Vec::new(),
         };
         debug_assert!(chain.caveats.is_empty());
@@ -198,20 +209,37 @@ impl EffectiveCaveatChain {
     /// ordinal order. Over-bound chains report only their count: nothing is
     /// parsed beyond the registered bound.
     pub fn from_documents(caveats: &[CaveatDocument]) -> Self {
-        let caveat_count = u32::try_from(caveats.len()).unwrap_or(u32::MAX);
+        let Ok(caveat_count) = u32::try_from(caveats.len()) else {
+            return Self {
+                delegation: UCAN_DELEGATION,
+                status: STATUS_DENIES_ALL,
+                caveat_count: 0,
+                chain_blake3: empty_chain_digest(),
+                caveats: Vec::new(),
+            };
+        };
         if caveats.len() > caveat::MAX_CHAIN {
             return Self {
                 delegation: UCAN_DELEGATION,
                 status: STATUS_DENIES_ALL,
                 caveat_count,
-                chain_blake3: chain_digest(&[]),
+                chain_blake3: empty_chain_digest(),
                 caveats: Vec::new(),
             };
         }
+        let Some(chain_blake3) = chain_digest(caveats) else {
+            return Self {
+                delegation: UCAN_DELEGATION,
+                status: STATUS_DENIES_ALL,
+                caveat_count,
+                chain_blake3: empty_chain_digest(),
+                caveats: Vec::new(),
+            };
+        };
         let described: Vec<EffectiveCaveat> = caveats.iter().map(describe_caveat).collect();
         let is_decodable = with_decoded_chain(caveats, |_| Some(())).is_some();
-        let denies_all = described.iter().any(|entry| entry.kind.ends_with("deny-all"));
-        let status = match (caveats.is_empty(), is_decodable && !denies_all) {
+        let has_deny_all = described.iter().any(|entry| entry.kind.ends_with("deny-all"));
+        let status = match (caveats.is_empty(), is_decodable && !has_deny_all) {
             (true, _) => STATUS_NO_CAVEATS,
             (false, true) => STATUS_FILTER_CHAIN,
             (false, false) => STATUS_DENIES_ALL,
@@ -226,31 +254,38 @@ impl EffectiveCaveatChain {
             },
             status,
             caveat_count,
-            chain_blake3: chain_digest(caveats),
+            chain_blake3,
             caveats: described,
         }
     }
 }
 
-fn chain_digest(caveats: &[CaveatDocument]) -> String {
+fn empty_chain_digest() -> String {
+    let digest = blake3::hash(CHAIN_DIGEST_DOMAIN).to_hex().to_string();
+    debug_assert_eq!(digest.len(), 64);
+    digest
+}
+
+fn chain_digest(caveats: &[CaveatDocument]) -> Option<String> {
     debug_assert!(caveats.len() <= caveat::MAX_CHAIN);
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mantle/authority-caveats/effective-chain/v1\0");
+    hasher.update(CHAIN_DIGEST_DOMAIN);
     for record in caveats {
         for field in [record.key().as_bytes(), record.payload()] {
-            hasher.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+            let field_len = u64::try_from(field.len()).ok()?;
+            hasher.update(&field_len.to_be_bytes());
             hasher.update(field);
         }
     }
     let digest = hasher.finalize().to_hex().to_string();
     debug_assert_eq!(digest.len(), 64);
-    digest
+    Some(digest)
 }
 
 fn describe_caveat(record: &CaveatDocument) -> EffectiveCaveat {
-    let ordinal_is_valid = record.key().len() == 2 && record.key().bytes().all(|byte| byte.is_ascii_digit());
+    let is_valid_ordinal = record.key().len() == 2 && record.key().bytes().all(|byte| byte.is_ascii_digit());
     let mut entry = EffectiveCaveat {
-        ordinal: if ordinal_is_valid {
+        ordinal: if is_valid_ordinal {
             record.key().into()
         } else {
             ORDINAL_INVALID.into()

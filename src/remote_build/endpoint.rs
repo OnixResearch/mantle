@@ -15,7 +15,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use crunch_remote_core::endpoint::EndpointBinding;
 use crunch_remote_core::endpoint::EndpointBindingError;
@@ -99,6 +98,7 @@ impl EndpointBindingStore {
         })
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> PathBuf {
         endpoint_binding_state_path(&self.state_dir)
     }
@@ -169,6 +169,7 @@ impl EndpointBindingStore {
     /// The callback must retain its existing operation-specific authentication
     /// and payload checks. Rejection never calls it; successful name admission
     /// retains the shared binding lease until the callback returns, including errors.
+    #[cfg(test)]
     pub fn with_admitted_received<R>(
         &self,
         presented: &EndpointBinding,
@@ -211,7 +212,7 @@ fn acquire_binding_lease_with_wait(
     let file =
         open_binding_lock(&parent.join(ENDPOINT_BINDING_LOCK_FILENAME)).map_err(|_| state_error("lock-open-failed"))?;
     validate_private_file(&file.metadata().map_err(|_| state_error("lock-metadata-failed"))?)?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     loop {
         let result = match mode {
             BindingLockMode::Shared => fs2::FileExt::try_lock_shared(&file),
@@ -220,7 +221,7 @@ fn acquire_binding_lease_with_wait(
         match result {
             Ok(()) => return Ok(EndpointBindingLease { file }),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if started.elapsed() >= wait_timeout {
+                if crate::host_environment::monotonic_now().saturating_duration_since(started) >= wait_timeout {
                     return Err(state_error("lock-timeout"));
                 }
                 thread::sleep(poll_interval);
@@ -286,7 +287,9 @@ fn load_bindings(state_dir: &Path) -> Result<EndpointBindingTable, RunError> {
     let path = endpoint_binding_state_path(state_dir);
     let mut file = match open_no_follow(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(EndpointBindingTable::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return EndpointBindingTable::from_records(Vec::new()).map_err(decision_error);
+        }
         Err(_) => return Err(state_error("open-failed")),
     };
     let metadata = file.metadata().map_err(|_| state_error("metadata-failed"))?;

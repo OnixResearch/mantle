@@ -131,12 +131,32 @@ pub fn concrete_pool_goal_request(
         transfer_policy: None,
         resource_requirements: goal.resource_requirements.clone(),
         locality_scope: None,
-        failure_debug_policy: RemoteFailureDebugPolicy::default(),
+        failure_debug_policy: default_failure_debug_policy(),
         failure_replay: None,
     };
     debug_assert_eq!(request.store_prefix, options.store_prefix);
     debug_assert!(request.input_refs.len() <= request.input_refs.capacity().max(request.input_refs.len()));
     Ok(request)
+}
+
+pub(super) fn default_failure_debug_policy() -> RemoteFailureDebugPolicy {
+    RemoteFailureDebugPolicy {
+        policy_name: crunch_build::distributed::REMOTE_FAILURE_DEBUG_POLICY_NAME.to_string(),
+        metadata_bytes_max: crunch_build::distributed::MAX_REMOTE_FAILURE_METADATA_BYTES,
+        object_bytes_max: crunch_build::distributed::MAX_REMOTE_FAILURE_OBJECT_BYTES,
+        retention_secs: crunch_build::distributed::DEFAULT_REMOTE_FAILURE_RETENTION_SECS,
+        replay_enabled: false,
+        capture: crunch_build::distributed::RemoteFailureCapturePolicy {
+            enabled: false,
+            allowed_relative_paths: Vec::new(),
+            sensitivity: crunch_build::distributed::RemoteFailureCaptureSensitivity::RestrictedDiagnostic,
+            file_count_max: crunch_build::distributed::MAX_REMOTE_FAILURE_CAPTURE_FILES,
+            total_bytes_max: crunch_build::distributed::MAX_REMOTE_FAILURE_CAPTURE_TOTAL_BYTES,
+            file_bytes_max: crunch_build::distributed::MAX_REMOTE_FAILURE_CAPTURE_FILE_BYTES,
+            depth_max: crunch_build::distributed::MAX_REMOTE_FAILURE_CAPTURE_DEPTH,
+            failure_mode: crunch_build::distributed::RemoteFailureCaptureFailureMode::DiagnosticOnly,
+        },
+    }
 }
 
 /// Resolve the store paths a pool goal actually needs on the worker.
@@ -149,12 +169,15 @@ pub(crate) fn pool_goal_input_refs(
     derivation: &nix_compat::derivation::Derivation,
     store_prefix: &str,
 ) -> Result<Vec<String>, String> {
-    let mut closure = std::collections::BTreeMap::new();
-    for entry in &goal.closure {
-        let parsed = crate::remote_build::parse_remote_derivation_json(&entry.derivation_json)
-            .map_err(|error| format!("remote-pool-closure-json-invalid: {error}"))?;
-        closure.insert(entry.drv_path.clone(), (parsed, entry.outputs.as_slice()));
-    }
+    let closure = goal
+        .closure
+        .iter()
+        .map(|entry| {
+            let parsed = crate::remote_build::parse_remote_derivation_json(&entry.derivation_json)
+                .map_err(|error| format!("remote-pool-closure-json-invalid: {error}"))?;
+            Ok((entry.drv_path.clone(), (parsed, entry.outputs.as_slice())))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
     let mut refs =
         Vec::with_capacity(derivation.input_derivations.len().saturating_add(derivation.input_sources.len()));
     for (drv_path, output_names) in &derivation.input_derivations {
@@ -238,9 +261,9 @@ pub(crate) fn match_pool_outputs(
             format!("{}/{}", store_prefix.trim_end_matches('/'), relative.to_string_lossy().trim_start_matches('/'))
         })
         .collect::<Vec<_>>();
-    let all_declared = requested_paths.iter().all(|path| declared_paths.contains(path));
+    let is_all_declared = requested_paths.iter().all(|path| declared_paths.contains(path));
     let mut outputs = Vec::with_capacity(requested.len());
-    if all_declared {
+    if is_all_declared {
         for relative in requested {
             let suffix = format!("/{}", relative.to_string_lossy().trim_start_matches('/'));
             let matched = imported
@@ -490,34 +513,9 @@ impl RemotePoolGoalExecutor {
         .map_err(|error| pool_error(&error))?;
 
         let request_id = plan.client.request.request_id.clone();
-        let transport_request_id = request_id.clone();
-        let command = plan.command.clone();
-        let transport_attempt = attempt.clone();
-        let kill_slot = kill.cloned();
-        // Run the blocking child-exchange loop off Tokio worker threads so
-        // `cancel_task` is scheduled immediately instead of starving in the
-        // worker's LIFO slot while the child runs.
-        let transcript = tokio::task::spawn_blocking(move || {
-            let mut session = EffectSession::for_actor_attempt(
-                &transport_request_id,
-                RemoteEffectBinding {
-                    job_id: &transport_attempt.job_id,
-                    attempt_id: &transport_attempt.attempt_id,
-                    fence_generation: transport_attempt.fence_generation,
-                },
-                EffectActor::Client,
-            )
-            .map_err(|reason| pool_error(&format!("effect-{reason:?}")))?;
-            crate::remote_build::run_stdio_remote_child_with_kill(
-                &command,
-                &transport_request_id,
-                &mut session,
-                kill_slot.as_ref(),
-            )
-            .map_err(|error| pool_error(&error.to_string()))
-        })
-        .await
-        .map_err(|error| pool_error(&format!("remote-transport-task:{error}")))??;
+        let transcript =
+            execute_stdio_child_exchange(plan.command.clone(), request_id.clone(), attempt.clone(), kill.cloned())
+                .await?;
         let admission =
             validate_remote_stdio_output_import(&plan.client.request, &plan.client.trusted_output_keys, &transcript)
                 .map_err(|error| pool_error(&error))?;
@@ -526,42 +524,32 @@ impl RemotePoolGoalExecutor {
         // check avoids exporting bytes the coordinator will refuse.
         ensure_pool_attempt_is_current(&endpoint.state_dir, attempt)?;
 
-        let transfer = endpoint.transfer.as_ref().ok_or_else(|| pool_error("transfer-capability-missing"))?;
-        let actions = match transcript.streaming_output.as_ref() {
-            Some(streaming) => admission
-                .outputs
-                .iter()
-                .map(|output| {
-                    crate::remote_build::plan_streamed_remote_output_import_action(
-                        &plan.client.request,
-                        output,
-                        streaming,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| pool_error(&error))?,
-            None => crate::remote_build::plan_remote_output_import_actions(&plan.client.request, &admission)
-                .map_err(|error| pool_error(&error))?,
-        };
+        let imported = self.import_admitted_outputs(&plan.client.request, &admission, &transcript).await?;
+        let derivation = crate::remote_build::parse_remote_derivation_json(&goal.derivation_json)
+            .map_err(|error| pool_error(&format!("derivation-json:{error}")))?;
+        let outputs =
+            match_pool_outputs(&goal.request.outputs, &imported, &derivation, &endpoint.options.store_prefix)?;
+        self.complete_admitted_attempt(goal, &request_id, attempt, &admission.output_digest_blake3)?;
+        Ok(BuildResult {
+            outputs,
+            log: Some(transcript.stderr_summary),
+            timing: None,
+        })
+    }
+
+    async fn import_admitted_outputs(
+        &self,
+        request: &ConcreteBuildRequest,
+        admission: &crate::remote_build::RemoteOutputAdmissionReport,
+        transcript: &crate::remote_build::RemoteStdioTranscript,
+    ) -> io::Result<Vec<(String, snix_castore::Node)>> {
+        let transfer = self.endpoint.transfer.as_ref().ok_or_else(|| pool_error("transfer-capability-missing"))?;
+        let actions = plan_output_import_actions(request, admission, transcript)?;
         let mut imported: Vec<(String, snix_castore::Node)> = Vec::with_capacity(actions.len());
         for action in &actions {
             #[cfg(feature = "remote-pool-test-seams")]
             tamper_pool_output_nar_for_test(action);
-            let payload = match (&action.nar_payload, &action.nar_path) {
-                (Some(payload), _) => payload.clone(),
-                (None, Some(path)) => {
-                    let observed = std::fs::metadata(path)
-                        .map_err(|error| pool_error(&format!("output-nar-metadata:{error}")))?
-                        .len();
-                    if observed != action.path_info.nar_size {
-                        return Err(pool_error(&format!("output-nar-size-mismatch:{}", action.output_name)));
-                    }
-                    std::fs::read(path).map_err(|error| pool_error(&format!("output-nar-read:{error}")))?
-                }
-                (None, None) => {
-                    return Err(pool_error(&format!("output-nar-payload-missing:{}", action.output_name)));
-                }
-            };
+            let payload = read_output_import_payload(action)?;
             let mut cursor = std::io::Cursor::new(payload.as_slice());
             let (node, nar_sha256, nar_size) = transfer
                 .ingest_nar(&mut cursor, &action.path_info.ca)
@@ -576,13 +564,19 @@ impl RemotePoolGoalExecutor {
                 .map_err(|error| pool_error(&format!("output-export:{error}")))?;
             imported.push((action.logical_path.clone(), node));
         }
-        let derivation = crate::remote_build::parse_remote_derivation_json(&goal.derivation_json)
-            .map_err(|error| pool_error(&format!("derivation-json:{error}")))?;
-        let outputs =
-            match_pool_outputs(&goal.request.outputs, &imported, &derivation, &endpoint.options.store_prefix)?;
+        Ok(imported)
+    }
 
+    fn complete_admitted_attempt(
+        &self,
+        goal: &PreparedPoolGoal,
+        request_id: &str,
+        attempt: &crate::remote_build::RemoteProductionAttemptBinding,
+        output_digest_blake3: &str,
+    ) -> io::Result<()> {
+        let endpoint = &self.endpoint;
         let mut ready_unix_s =
-            crate::remote_build::remote_cli_now_unix_s(&request_id).map_err(|error| pool_error(&error))?;
+            crate::remote_build::remote_cli_now_unix_s(request_id).map_err(|error| pool_error(&error))?;
         // The start event used the admission clock; later events must be strictly
         // ordered even when the exchange finishes within the same second.
         if ready_unix_s <= endpoint.options.now_unix_s {
@@ -593,11 +587,11 @@ impl RemotePoolGoalExecutor {
             crate::remote_build::mark_remote_production_result_ready(
                 coordinator,
                 attempt,
-                &admission.output_digest_blake3,
+                output_digest_blake3,
                 ready_unix_s,
             )
             .map_err(|error| pool_error(&format!("result-ready:{error}")))?;
-            complete_remote_production_attempt(coordinator, attempt, &admission.output_digest_blake3, completed_unix_s)
+            complete_remote_production_attempt(coordinator, attempt, output_digest_blake3, completed_unix_s)
                 .map_err(|error| pool_error(&format!("completion:{error}")))
         })?;
         if let Some(sink) = endpoint.observations.as_ref() {
@@ -611,11 +605,71 @@ impl RemotePoolGoalExecutor {
                 trusted_output_key_names: endpoint.options.trusted_output_keys.clone(),
             });
         }
-        Ok(BuildResult {
-            outputs,
-            log: Some(transcript.stderr_summary),
-            timing: None,
-        })
+        Ok(())
+    }
+}
+
+async fn execute_stdio_child_exchange(
+    command: crate::remote_build::RemoteStdioCommand,
+    transport_request_id: String,
+    transport_attempt: crate::remote_build::RemoteProductionAttemptBinding,
+    kill_slot: Option<RemoteChildKillSlot>,
+) -> io::Result<crate::remote_build::RemoteStdioTranscript> {
+    // Run the blocking child-exchange loop off Tokio worker threads so
+    // `cancel_task` is scheduled immediately instead of starving in the
+    // worker's LIFO slot while the child runs.
+    tokio::task::spawn_blocking(move || {
+        let mut session = EffectSession::for_actor_attempt(
+            &transport_request_id,
+            RemoteEffectBinding {
+                job_id: &transport_attempt.job_id,
+                attempt_id: &transport_attempt.attempt_id,
+                fence_generation: transport_attempt.fence_generation,
+            },
+            EffectActor::Client,
+        )
+        .map_err(|reason| pool_error(&format!("effect-{reason:?}")))?;
+        crate::remote_build::run_stdio_remote_child_with_kill(
+            &command,
+            &transport_request_id,
+            &mut session,
+            kill_slot.as_ref(),
+        )
+        .map_err(|error| pool_error(&error.to_string()))
+    })
+    .await
+    .map_err(|error| pool_error(&format!("remote-transport-task:{error}")))?
+}
+
+fn plan_output_import_actions(
+    request: &ConcreteBuildRequest,
+    admission: &crate::remote_build::RemoteOutputAdmissionReport,
+    transcript: &crate::remote_build::RemoteStdioTranscript,
+) -> io::Result<Vec<crate::remote_build::RemoteOutputImportAction>> {
+    match transcript.streaming_output.as_ref() {
+        Some(streaming) => admission
+            .outputs
+            .iter()
+            .map(|output| crate::remote_build::plan_streamed_remote_output_import_action(request, output, streaming))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| pool_error(&error)),
+        None => crate::remote_build::plan_remote_output_import_actions(request, admission)
+            .map_err(|error| pool_error(&error)),
+    }
+}
+
+fn read_output_import_payload(action: &crate::remote_build::RemoteOutputImportAction) -> io::Result<Vec<u8>> {
+    match (&action.nar_payload, &action.nar_path) {
+        (Some(payload), _) => Ok(payload.clone()),
+        (None, Some(path)) => {
+            let observed =
+                std::fs::metadata(path).map_err(|error| pool_error(&format!("output-nar-metadata:{error}")))?.len();
+            if observed != action.path_info.nar_size {
+                return Err(pool_error(&format!("output-nar-size-mismatch:{}", action.output_name)));
+            }
+            std::fs::read(path).map_err(|error| pool_error(&format!("output-nar-read:{error}")))
+        }
+        (None, None) => Err(pool_error(&format!("output-nar-payload-missing:{}", action.output_name))),
     }
 }
 

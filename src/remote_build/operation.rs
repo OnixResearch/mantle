@@ -68,12 +68,12 @@ pub fn query_readiness(
 pub fn classify_fixture_response(
     plan: &RemoteOperationPlan,
     request: &super::ConcreteBuildRequest,
-    builder_key: &String,
+    builder_key: &str,
     response: &super::RemoteBuilderFrameResponse,
 ) -> Result<(), crate::RunError> {
-    let admission =
-        super::validate_remote_builder_response_output_import(request, std::slice::from_ref(builder_key), response)
-            .map_err(crate::RunError::Internal)?;
+    let builder_keys = [builder_key.to_owned()];
+    let admission = super::validate_remote_builder_response_output_import(request, &builder_keys, response)
+        .map_err(crate::RunError::Internal)?;
     classify(plan, RemoteOperationFacts::Outputs {
         expected: request.expected_outputs.len(),
         admitted: admission.outputs.len(),

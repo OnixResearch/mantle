@@ -69,7 +69,7 @@ fn production_rejects_missing_forged_stale_and_revoked_binding_before_manifest_o
             RemoteFrame::Hello { hello: client.hello },
             RemoteFrame::AuthTicket { auth: client.auth },
             RemoteFrame::BuildRequest {
-                request: client.request,
+                request: Box::new(client.request),
             },
         ]);
         let mut bytes = prefix.clone();
@@ -134,7 +134,18 @@ fn production_shared_binding_lease_allows_independent_ticket_commit_once() {
     auth.ticket_id = ticket_id.clone();
     let mut effects = crunch_remote_core::effect::EffectSession::new(&request.request_id).unwrap();
     let before = state.tickets[&ticket_id].uses_remaining;
-    commit_remote_ticket_admission_for_state(root.path(), &key, None, &auth, &request, &mut effects, None).unwrap();
+    commit_remote_ticket_admission_for_state(
+        CommitRemoteTicketAdmissionInput {
+            credential_state_dir: root.path(),
+            verifier_key: &key,
+            authenticated_client_endpoint: None,
+            auth: &auth,
+            request: &request,
+            attenuation: None,
+        },
+        &mut effects,
+    )
+    .unwrap();
     assert_eq!(load_ticket_state(root.path()).unwrap().tickets[&ticket_id].uses_remaining, before - 1);
     drop(admission);
     let _fresh = crate::remote_credential_state::acquire_ticket_state_mutation_guard(root.path()).unwrap();

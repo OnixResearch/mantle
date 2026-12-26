@@ -19,7 +19,6 @@ use std::time::Duration;
 use crunch_build::distributed::PoolGoalExecutor;
 use crunch_build::distributed::PoolGoalObservation;
 use crunch_build::distributed::PreparedPoolGoal;
-use crunch_build::distributed::RemoteFailureDebugPolicy;
 use crunch_build::distributed::RemoteResourceRequirements;
 use crunch_build::distributed::RemoteResourceVector;
 use crunch_build::distributed::record_pool_observation;
@@ -44,7 +43,7 @@ use mantle_iroh_mesh::remote_build_mesh::MAX_REMOTE_BUILD_FRAME_BYTES;
 use mantle_iroh_mesh::remote_build_mesh::MAX_REMOTE_BUILD_INPUTS;
 use mantle_iroh_mesh::remote_build_mesh::MAX_REMOTE_BUILD_OUTPUTS;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildActionRequest;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildAdmissionHook;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildAdmissionToken;
 use mantle_iroh_mesh::remote_build_mesh::RemoteBuildBlobRef;
@@ -58,15 +57,16 @@ use snix_build::buildservice::BuildResult;
 
 use super::ConcreteBuildRequest;
 use super::RemoteConcreteBuildPayload;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use super::attenuated_admission::ATTENUATED_GRANT_DENIED;
 use super::attenuated_admission::AttenuatedGrantPresentation;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use super::attenuated_admission::AttenuationAdmission;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use super::attenuated_admission::admit_presented_grant;
+#[cfg(test)]
 use crate::errors::RunError;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use crate::nix_gateway::authority::GatewayVerifier;
 
 const MAX_UCAN_PRESENTATION_JSON_BYTES: usize = 64 * 1024;
@@ -94,6 +94,7 @@ const NAR_HEADER_PREFIX: &[u8; 24] = b"\x0d\x00\x00\x00\x00\x00\x00\x00nix-archi
 
 /// Encode a holder-signed [`AttenuatedGrantPresentation`] and its bound
 /// [`ConcreteBuildRequest`] into a wire [`RemoteBuildAdmissionToken::AttenuatedUcan`].
+#[cfg(test)]
 pub fn encode_ucan_admission_token(
     presentation: &AttenuatedGrantPresentation,
     request: &ConcreteBuildRequest,
@@ -127,14 +128,14 @@ pub fn encode_ucan_admission_token(
 ///   `input_digest`, and `target_triple` of the wire build request before invoking
 ///   `admit_presented_grant` (preventing confused-deputy substitution).
 /// - Never leaks caveat, path, job, or denial-reason details across the wire.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub struct AttenuatedUcanAdmissionHook {
     verifier: Option<Arc<GatewayVerifier>>,
     endpoint_id: String,
     project_scope: String,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl std::fmt::Debug for AttenuatedUcanAdmissionHook {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -146,7 +147,7 @@ impl std::fmt::Debug for AttenuatedUcanAdmissionHook {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl AttenuatedUcanAdmissionHook {
     /// Construct an attenuated UCAN admission hook for one P2P worker endpoint.
     ///
@@ -163,7 +164,7 @@ impl AttenuatedUcanAdmissionHook {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl RemoteBuildAdmissionHook for AttenuatedUcanAdmissionHook {
     fn verify_admission(
         &self,
@@ -470,15 +471,9 @@ pub fn read_p2p_admission_token_from_owned_fd(fd: i32) -> Result<RemoteBuildAdmi
 /// Action-bound context passed to a [`P2pAdmissionTokenProvider`] for minting or selecting a
 /// fail-closed wire [`RemoteBuildAdmissionToken`].
 pub struct P2pAdmissionTokenContext<'a> {
-    pub endpoint_name: &'a str,
     pub worker_endpoint_id: EndpointId,
     pub holder_endpoint_id: EndpointId,
-    pub action_id: &'a str,
-    pub input_digest: &'a str,
-    pub target_triple: &'a str,
-    pub requested_capacity: Capacity,
     pub concrete_request: &'a ConcreteBuildRequest,
-    pub now_unix_s: u64,
 }
 
 /// Fail-closed supplier of wire [`RemoteBuildAdmissionToken`] credentials for each dispatched
@@ -506,7 +501,18 @@ impl StaticP2pAdmissionTokenProvider {
 }
 
 impl P2pAdmissionTokenProvider for StaticP2pAdmissionTokenProvider {
-    fn issue_admission_token(&self, _ctx: &P2pAdmissionTokenContext<'_>) -> Result<RemoteBuildAdmissionToken, String> {
+    fn issue_admission_token(&self, ctx: &P2pAdmissionTokenContext<'_>) -> Result<RemoteBuildAdmissionToken, String> {
+        if ctx.concrete_request.request_id.is_empty() {
+            return Err("remote-p2p:admission-context-request-id-empty".to_owned());
+        }
+        if !is_canonical_lower_hex(&ctx.holder_endpoint_id.to_string(), CANONICAL_HEX_32_LEN) {
+            return Err("remote-p2p:admission-context-holder-id-invalid".to_owned());
+        }
+        if let RemoteBuildAdmissionToken::SignedCapabilityV1 { capability } = &self.token
+            && capability.worker_endpoint_id != ctx.worker_endpoint_id.to_string()
+        {
+            return Err("remote-p2p:signed-capability-worker-mismatch".to_owned());
+        }
         Ok(self.token.clone())
     }
 }
@@ -515,18 +521,20 @@ impl P2pAdmissionTokenProvider for StaticP2pAdmissionTokenProvider {
 #[derive(Clone)]
 pub enum P2pPoolMeshBinding {
     /// Reuse a caller-managed live [`UnifiedMeshNode`]; its allowlist must admit the worker.
+    #[cfg(test)]
     ExistingNode(Arc<UnifiedMeshNode>),
     /// Bind an ephemeral client [`UnifiedMeshNode`] on an owned multi-thread Tokio runtime
     /// whose `Drop` shuts down in the background without panicking inside async contexts.
     BindEphemeral {
-        secret_key: Option<SecretKey>,
-        store_config: StoreMeshConfig,
+        secret_key: Option<Box<SecretKey>>,
+        store_config: Box<StoreMeshConfig>,
     },
 }
 
 impl std::fmt::Debug for P2pPoolMeshBinding {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(test)]
             Self::ExistingNode(node) => formatter
                 .debug_struct("ExistingNode")
                 .field("endpoint_id", &node.endpoint_id().to_string())
@@ -597,6 +605,7 @@ impl Drop for AbortOnDrop {
 
 impl P2pMeshHandle {
     /// Wrap a caller-owned live [`UnifiedMeshNode`] without creating a new Tokio runtime.
+    #[cfg(test)]
     #[must_use]
     pub fn from_existing(node: Arc<UnifiedMeshNode>) -> Self {
         Self {
@@ -621,18 +630,22 @@ impl P2pMeshHandle {
             .build()
             .map_err(|err| format!("remote-p2p:mesh-runtime-create:{err}"))?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.spawn(async move {
+        let bind_handle = rt.spawn(async move {
             let bound = UnifiedMeshNode::bind_with_secret_key(secret_key, config, policy).await;
-            let _ = tx.send(bound);
+            if let Err(err) = tx.send(bound) {
+                tracing::debug!("p2p mesh bind receiver dropped before bind completed: {err}");
+            }
         });
         let effective_timeout = bind_timeout.clamp(Duration::from_secs(1), Duration::from_secs(30));
         let bound = match rx.recv_timeout(effective_timeout) {
             Ok(Ok(node)) => node,
             Ok(Err(err)) => {
+                bind_handle.abort();
                 rt.shutdown_background();
                 return Err(format!("remote-p2p:mesh-bind-failed:{err}"));
             }
             Err(_) => {
+                bind_handle.abort();
                 rt.shutdown_background();
                 return Err("remote-p2p:mesh-bind-timeout".to_owned());
             }
@@ -662,7 +675,9 @@ impl P2pMeshHandle {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let handle = runtime.spawn(async move {
             let result = work(node).await;
-            let _ = tx.send(result);
+            if tx.send(result).is_err() {
+                tracing::debug!("p2p mesh caller dropped before operation result arrived");
+            }
         });
         let mut guard = AbortOnDrop(Some(handle));
         let outcome = rx.await.map_err(|_| "remote-p2p:mesh-task-cancelled".to_owned())?;
@@ -678,7 +693,6 @@ pub struct P2pPoolEndpointConfig {
     pub target_triple: String,
     pub store_prefix: String,
     pub trusted_output_keys: Vec<String>,
-    pub now_unix_s: u64,
     pub rpc_timeout: Duration,
     pub max_frame_bytes: usize,
     pub max_payload_bytes: usize,
@@ -704,11 +718,12 @@ impl P2pPoolEndpointConfig {
     /// Fail-closed validation of worker endpoint ID/addresses, target triple, timeouts,
     /// bounded frame/payload limits, and allowlist coherence.
     pub fn validate(&self) -> Result<(), String> {
-        let require_direct_addr = match &self.mesh_binding {
+        let is_direct_addr_required = match &self.mesh_binding {
             P2pPoolMeshBinding::BindEphemeral { store_config, .. } => {
                 store_config.validate().map_err(|err| format!("remote-p2p:store-mesh-config-invalid:{err}"))?;
                 !store_config.relay_enabled
             }
+            #[cfg(test)]
             P2pPoolMeshBinding::ExistingNode(node) => {
                 if !node.policy().is_allowed(&self.worker_addr.id) {
                     return Err("remote-p2p:worker-not-allowlisted".to_owned());
@@ -716,7 +731,7 @@ impl P2pPoolEndpointConfig {
                 false
             }
         };
-        validate_p2p_worker_addr(&self.worker_addr, require_direct_addr)?;
+        validate_p2p_worker_addr(&self.worker_addr, is_direct_addr_required)?;
         if !is_valid_target_triple(&self.target_triple) {
             return Err("remote-p2p:target-triple-invalid".to_owned());
         }
@@ -788,201 +803,20 @@ impl P2pPoolGoalExecutor {
     async fn execute_inner(&self, goal: PreparedPoolGoal) -> io::Result<BuildResult> {
         let _permit =
             self.concurrency.acquire().await.map_err(|_| p2p_pool_io_error("concurrency-semaphore-closed"))?;
-
-        let cfg = &self.dispatch.config;
-        if !is_valid_target_triple(&goal.system) {
-            return Err(p2p_pool_io_error("p2p-goal-target-triple-invalid"));
-        }
-        if goal.system != cfg.target_triple {
-            return Err(p2p_pool_io_error(&format!(
-                "p2p-target-triple-mismatch:goal={}:endpoint={}",
-                goal.system, cfg.target_triple
-            )));
-        }
-
-        let derivation = super::parse_remote_derivation_json(&goal.derivation_json)
-            .map_err(|err| p2p_pool_io_error(&format!("p2p-derivation-json-invalid:{err}")))?;
-        if derivation.system != goal.system {
-            return Err(p2p_pool_io_error("p2p-derivation-system-mismatch"));
-        }
-        let drv_path = nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(
-            goal.drv_path.as_bytes(),
-            &cfg.store_prefix,
-        )
-        .map_err(|_| p2p_pool_io_error("p2p-derivation-path-invalid"))?;
-        let expected_outputs = super::remote_expected_outputs_from_derivation(&derivation, &cfg.store_prefix)
-            .map_err(|err| p2p_pool_io_error(&err))?;
-        let input_refs = super::pool_goal_executor::pool_goal_input_refs(&goal, &derivation, &cfg.store_prefix)
-            .map_err(|err| p2p_pool_io_error(&err))?;
-        let source_input_refs = super::remote_source_input_refs_from_derivation(&derivation, &cfg.store_prefix);
-        let action_id = super::remote_client_request_id(&goal.action_ref, &drv_path, &cfg.store_prefix);
-        if !is_valid_action_id(&action_id) {
-            return Err(p2p_pool_io_error("p2p-action-id-invalid"));
-        }
-
-        let command_args = p2p_command_args_for_goal(&goal, &derivation)?;
-        let input_blobs = self.collect_bounded_input_blobs(&goal, &input_refs).await?;
-        let upload_bytes = input_blobs
-            .iter()
-            .fold(0u64, |acc, (_, bytes)| acc.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
-
-        let (requester_addr, published_inputs) = self
-            .dispatch
-            .mesh
-            .run_on_mesh(move |node| async move {
-                let mut refs = Vec::with_capacity(input_blobs.len());
-                for (name, bytes) in input_blobs {
-                    let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    let blake3_hex =
-                        node.publish_cas_blob(bytes).await.map_err(|err| format!("p2p-cas-publish-failed:{err}"))?;
-                    let blake3_hex = mantle_iroh_mesh::Blake3Hex::parse_owned(blake3_hex)
-                        .map_err(|err| format!("p2p-cas-publish-invalid-digest:{err}"))?;
-                    refs.push(RemoteBuildBlobRef {
-                        name,
-                        blake3_hex,
-                        size_bytes,
-                    });
-                }
-                Ok((node.endpoint_addr(), refs))
-            })
-            .await
-            .map_err(|err| p2p_pool_io_error(&err))?;
-
-        let input_digest = compute_action_input_digest(&action_id, &goal.system, &command_args, &published_inputs);
-        let required_input_digests: Vec<String> =
-            published_inputs.iter().map(|blob| blob.blake3_hex.as_str().to_owned()).collect();
-
-        let effective_requirements = goal.resource_requirements.clone().unwrap_or_else(|| RemoteResourceRequirements {
-            quantities: RemoteResourceVector {
-                cpu_units: goal.requested.cpu_units,
-                memory_bytes: goal.requested.memory_bytes,
-                scratch_bytes: goal.requested.scratch_bytes,
-                accelerators: Vec::new(),
-                named_tokens: Vec::new(),
-            },
-            semantic_accelerator_classes: goal.semantic_accelerator_classes.clone(),
-        });
-        let requested_capacity = Capacity {
-            cpu_units: effective_requirements.quantities.cpu_units,
-            memory_bytes: effective_requirements.quantities.memory_bytes,
-            scratch_bytes: effective_requirements.quantities.scratch_bytes,
-        };
-
-        let concrete_request = ConcreteBuildRequest {
-            request_id: action_id.clone(),
-            endpoint_binding: None,
-            store_prefix: cfg.store_prefix.clone(),
-            input_refs,
-            source_input_refs,
-            upload_bytes,
-            build_time_limit_secs: cfg.rpc_timeout.as_secs(),
-            contains_raw_frontend_eval: false,
-            payload: RemoteConcreteBuildPayload::Action {
-                action_id: action_id.clone(),
-                spec_json: serde_json::json!({
-                    "input_digest": input_digest,
-                    "target_triple": goal.system,
-                    "drv_path": goal.drv_path,
-                })
-                .to_string(),
-            },
-            expected_outputs: expected_outputs.clone(),
-            production_attempt: None,
-            transfer_policy: None,
-            resource_requirements: Some(effective_requirements),
-            locality_scope: None,
-            failure_debug_policy: RemoteFailureDebugPolicy::default(),
-            failure_replay: None,
-        };
-
-        let admission_ctx = P2pAdmissionTokenContext {
-            endpoint_name: &self.dispatch.endpoint_name,
-            worker_endpoint_id: cfg.worker_addr.id,
-            holder_endpoint_id: requester_addr.id,
-            action_id: &action_id,
-            input_digest: &input_digest,
-            target_triple: &goal.system,
-            requested_capacity,
-            concrete_request: &concrete_request,
-            now_unix_s: cfg.now_unix_s,
-        };
-        let admission_token = cfg
-            .admission_provider
-            .issue_admission_token(&admission_ctx)
-            .map_err(|err| p2p_pool_io_error(&format!("p2p-admission-provider-denied:{err}")))?;
-        validate_p2p_admission_token_structure(&admission_token, &action_id, &goal.system, cfg.worker_addr.id)
-            .map_err(|err| p2p_pool_io_error(&err))?;
-
-        let build_request = RemoteBuildActionRequest {
-            action_id: action_id.clone(),
-            input_digest,
-            target_triple: goal.system.clone(),
-            requested_cpu_units: requested_capacity.cpu_units,
-            requested_memory_bytes: requested_capacity.memory_bytes,
-            requested_scratch_bytes: requested_capacity.scratch_bytes,
-            command_args,
-            inputs: published_inputs,
-            requester_addr,
-            admission_token,
-        };
-        build_request.validate().map_err(|err| p2p_pool_io_error(&format!("p2p-request-invalid:{err}")))?;
-        let encoded_frame_len = serde_json::to_vec(&build_request)
-            .map_err(|err| p2p_pool_io_error(&format!("p2p-request-encode:{err}")))?
-            .len();
-        if encoded_frame_len > cfg.max_frame_bytes {
-            return Err(p2p_pool_io_error(&format!(
-                "p2p-request-frame-oversized:{encoded_frame_len}>{}",
-                cfg.max_frame_bytes
-            )));
-        }
-
-        let route_request = P2pBuildRouteRequest {
-            target_triple: goal.system.clone(),
-            requested_cpu_units: requested_capacity.cpu_units,
-            requested_memory_bytes: requested_capacity.memory_bytes,
-            requested_scratch_bytes: requested_capacity.scratch_bytes,
-            required_input_digests,
-            excluded_workers: Vec::new(),
-        };
-        let worker_addr = cfg.worker_addr.clone();
-        let rpc_timeout = cfg.rpc_timeout;
-        let (_decision, outcome) = self
-            .dispatch
-            .mesh
-            .run_on_mesh(move |node| async move {
-                let _ = node.register_peer_addr(&worker_addr);
-                tokio::time::timeout(
-                    rpc_timeout,
-                    dispatch_p2p_routed_build(&node, &[worker_addr], &route_request, build_request),
-                )
-                .await
-                .map_err(|_| "p2p-rpc-timeout".to_owned())?
-                .map_err(|err| format!("p2p-dispatch-failed:{err}"))
-            })
-            .await
-            .map_err(|err| p2p_pool_io_error(&err))?;
-
-        let imported = self.ingest_verified_p2p_outputs(&derivation, &expected_outputs, &outcome).await?;
+        let prepared = self.prepare_p2p_goal(&goal)?;
+        let input_blobs = self.collect_bounded_input_blobs(&goal, &prepared.input_refs).await?;
+        let published = self.publish_p2p_inputs(input_blobs).await?;
+        let (build_request, route_request) = self.build_p2p_action_request(&goal, &prepared, published)?;
+        let outcome = self.dispatch_p2p_action(route_request, build_request).await?;
+        let imported =
+            self.ingest_verified_p2p_outputs(&prepared.derivation, &prepared.expected_outputs, &outcome).await?;
         let outputs = super::pool_goal_executor::match_pool_outputs(
             &goal.request.outputs,
             &imported,
-            &derivation,
-            &cfg.store_prefix,
+            &prepared.derivation,
+            &self.dispatch.config.store_prefix,
         )?;
-
-        if let Some(sink) = self.dispatch.observations.as_ref() {
-            let short_digest = outcome.receipt.output_digest.get(..16).unwrap_or(&outcome.receipt.output_digest);
-            record_pool_observation(sink, PoolGoalObservation {
-                drv_key: goal.drv_path.clone(),
-                endpoint_id: self.dispatch.endpoint_name.clone(),
-                worker_generation: self.dispatch.worker_generation,
-                job_id: action_id.clone(),
-                attempt_id: format!("p2p-{short_digest}"),
-                fence_generation: 1,
-                trusted_output_key_names: cfg.trusted_output_keys.clone(),
-            });
-        }
-
+        self.record_p2p_observation(&goal, &prepared.action_id, &outcome);
         let receipt_summary = format!(
             "p2p-receipt:worker={};action={};output_digest={};cache_hit={};duration_ms={}",
             outcome.receipt.worker_node_id,
@@ -998,6 +832,180 @@ impl P2pPoolGoalExecutor {
         })
     }
 
+    fn prepare_p2p_goal(&self, goal: &PreparedPoolGoal) -> io::Result<PreparedP2pGoal> {
+        let cfg = &self.dispatch.config;
+        if !is_valid_target_triple(&goal.system) {
+            return Err(p2p_pool_io_error("p2p-goal-target-triple-invalid"));
+        }
+        if goal.system != cfg.target_triple {
+            return Err(p2p_pool_io_error(&format!(
+                "p2p-target-triple-mismatch:goal={}:endpoint={}",
+                goal.system, cfg.target_triple
+            )));
+        }
+        let derivation = super::parse_remote_derivation_json(&goal.derivation_json)
+            .map_err(|err| p2p_pool_io_error(&format!("p2p-derivation-json-invalid:{err}")))?;
+        if derivation.system != goal.system {
+            return Err(p2p_pool_io_error("p2p-derivation-system-mismatch"));
+        }
+        let drv_path = nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(
+            goal.drv_path.as_bytes(),
+            &cfg.store_prefix,
+        )
+        .map_err(|_| p2p_pool_io_error("p2p-derivation-path-invalid"))?;
+        let expected_outputs = super::remote_expected_outputs_from_derivation(&derivation, &cfg.store_prefix)
+            .map_err(|err| p2p_pool_io_error(&err))?;
+        let input_refs = super::pool_goal_executor::pool_goal_input_refs(goal, &derivation, &cfg.store_prefix)
+            .map_err(|err| p2p_pool_io_error(&err))?;
+        let source_input_refs = super::remote_source_input_refs_from_derivation(&derivation, &cfg.store_prefix);
+        let action_id = super::remote_client_request_id(&goal.action_ref, &drv_path, &cfg.store_prefix);
+        if !is_valid_action_id(&action_id) {
+            return Err(p2p_pool_io_error("p2p-action-id-invalid"));
+        }
+        let command_args = p2p_command_args_for_goal(goal, &derivation)?;
+        Ok(PreparedP2pGoal {
+            derivation,
+            expected_outputs,
+            input_refs,
+            source_input_refs,
+            action_id,
+            command_args,
+        })
+    }
+
+    async fn publish_p2p_inputs(&self, input_blobs: Vec<(String, Vec<u8>)>) -> io::Result<PublishedP2pInputs> {
+        let mut upload_bytes: u64 = 0;
+        for (_, bytes) in &input_blobs {
+            let blob_len = u64::try_from(bytes.len()).map_err(|_| p2p_pool_io_error("p2p-input-size-overflow"))?;
+            upload_bytes =
+                upload_bytes.checked_add(blob_len).ok_or_else(|| p2p_pool_io_error("p2p-input-bytes-overflow"))?;
+        }
+        let (requester_addr, blobs) = self
+            .dispatch
+            .mesh
+            .run_on_mesh(move |node| async move {
+                let mut refs = Vec::with_capacity(input_blobs.len());
+                for (name, bytes) in input_blobs {
+                    let size_bytes = u64::try_from(bytes.len()).map_err(|_| "p2p-input-size-overflow".to_owned())?;
+                    let blake3_hex =
+                        node.publish_cas_blob(bytes).await.map_err(|err| format!("p2p-cas-publish-failed:{err}"))?;
+                    let blake3_hex = mantle_iroh_mesh::Blake3Hex::parse_owned(blake3_hex)
+                        .map_err(|err| format!("p2p-cas-publish-invalid-digest:{err}"))?;
+                    refs.push(RemoteBuildBlobRef {
+                        name,
+                        blake3_hex,
+                        size_bytes,
+                    });
+                }
+                Ok((node.endpoint_addr(), refs))
+            })
+            .await
+            .map_err(|err| p2p_pool_io_error(&err))?;
+        Ok(PublishedP2pInputs {
+            requester_addr,
+            blobs,
+            upload_bytes,
+        })
+    }
+
+    fn build_p2p_action_request(
+        &self,
+        goal: &PreparedPoolGoal,
+        prepared: &PreparedP2pGoal,
+        published: PublishedP2pInputs,
+    ) -> io::Result<(RemoteBuildActionRequest, P2pBuildRouteRequest)> {
+        let cfg = &self.dispatch.config;
+        let input_digest =
+            compute_action_input_digest(&prepared.action_id, &goal.system, &prepared.command_args, &published.blobs);
+        let required_input_digests: Vec<String> =
+            published.blobs.iter().map(|blob| blob.blake3_hex.as_str().to_owned()).collect();
+        let (concrete_request, requested_capacity) =
+            build_concrete_p2p_request(cfg, goal, prepared, &input_digest, published.upload_bytes);
+        let admission_ctx = P2pAdmissionTokenContext {
+            worker_endpoint_id: cfg.worker_addr.id,
+            holder_endpoint_id: published.requester_addr.id,
+            concrete_request: &concrete_request,
+        };
+        let admission_token = cfg
+            .admission_provider
+            .issue_admission_token(&admission_ctx)
+            .map_err(|err| p2p_pool_io_error(&format!("p2p-admission-provider-denied:{err}")))?;
+        validate_p2p_admission_token_structure(&admission_token, &prepared.action_id, &goal.system, cfg.worker_addr.id)
+            .map_err(|err| p2p_pool_io_error(&err))?;
+        let build_request = RemoteBuildActionRequest {
+            action_id: prepared.action_id.clone(),
+            input_digest,
+            target_triple: goal.system.clone(),
+            requested_cpu_units: requested_capacity.cpu_units,
+            requested_memory_bytes: requested_capacity.memory_bytes,
+            requested_scratch_bytes: requested_capacity.scratch_bytes,
+            command_args: prepared.command_args.clone(),
+            inputs: published.blobs,
+            requester_addr: published.requester_addr,
+            admission_token,
+        };
+        build_request.validate().map_err(|err| p2p_pool_io_error(&format!("p2p-request-invalid:{err}")))?;
+        let encoded_frame_len = serde_json::to_vec(&build_request)
+            .map_err(|err| p2p_pool_io_error(&format!("p2p-request-encode:{err}")))?
+            .len();
+        if encoded_frame_len > cfg.max_frame_bytes {
+            return Err(p2p_pool_io_error(&format!(
+                "p2p-request-frame-oversized:{encoded_frame_len}>{}",
+                cfg.max_frame_bytes
+            )));
+        }
+        let route_request = P2pBuildRouteRequest {
+            target_triple: goal.system.clone(),
+            requested_cpu_units: requested_capacity.cpu_units,
+            requested_memory_bytes: requested_capacity.memory_bytes,
+            requested_scratch_bytes: requested_capacity.scratch_bytes,
+            required_input_digests,
+            excluded_workers: Vec::new(),
+        };
+        Ok((build_request, route_request))
+    }
+
+    async fn dispatch_p2p_action(
+        &self,
+        route_request: P2pBuildRouteRequest,
+        build_request: RemoteBuildActionRequest,
+    ) -> io::Result<VerifiedRemoteBuildOutcome> {
+        let worker_addr = self.dispatch.config.worker_addr.clone();
+        let rpc_timeout = self.dispatch.config.rpc_timeout;
+        let (_decision, outcome) = self
+            .dispatch
+            .mesh
+            .run_on_mesh(move |node| async move {
+                node.register_peer_addr(&worker_addr)
+                    .map_err(|err| format!("p2p-register-peer-addr-failed:{err}"))?;
+                tokio::time::timeout(
+                    rpc_timeout,
+                    dispatch_p2p_routed_build(&node, &[worker_addr], &route_request, build_request),
+                )
+                .await
+                .map_err(|_| "p2p-rpc-timeout".to_owned())?
+                .map_err(|err| format!("p2p-dispatch-failed:{err}"))
+            })
+            .await
+            .map_err(|err| p2p_pool_io_error(&err))?;
+        Ok(outcome)
+    }
+
+    fn record_p2p_observation(&self, goal: &PreparedPoolGoal, action_id: &str, outcome: &VerifiedRemoteBuildOutcome) {
+        if let Some(sink) = self.dispatch.observations.as_ref() {
+            let short_digest = outcome.receipt.output_digest.get(..16).unwrap_or(&outcome.receipt.output_digest);
+            record_pool_observation(sink, PoolGoalObservation {
+                drv_key: goal.drv_path.clone(),
+                endpoint_id: self.dispatch.endpoint_name.clone(),
+                worker_generation: self.dispatch.worker_generation,
+                job_id: action_id.to_owned(),
+                attempt_id: format!("p2p-{short_digest}"),
+                fence_generation: 1,
+                trusted_output_key_names: self.dispatch.config.trusted_output_keys.clone(),
+            });
+        }
+    }
+
     async fn collect_bounded_input_blobs(
         &self,
         goal: &PreparedPoolGoal,
@@ -1007,54 +1015,22 @@ impl P2pPoolGoalExecutor {
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(input_refs.len().saturating_add(2));
         let mut total_bytes: usize = 0;
 
-        let push_bounded = |blobs: &mut Vec<(String, Vec<u8>)>,
-                            total_bytes: &mut usize,
-                            name: String,
-                            bytes: Vec<u8>|
-         -> io::Result<()> {
-            if blobs.len() >= MAX_REMOTE_BUILD_INPUTS {
-                return Err(p2p_pool_io_error("p2p-input-count-limit-exceeded"));
-            }
-            if bytes.len() > max_payload {
-                return Err(p2p_pool_io_error("p2p-input-blob-size-limit-exceeded"));
-            }
-            let next_total =
-                total_bytes.checked_add(bytes.len()).ok_or_else(|| p2p_pool_io_error("p2p-input-bytes-overflow"))?;
-            if next_total > max_payload {
-                return Err(p2p_pool_io_error("p2p-input-total-bytes-limit-exceeded"));
-            }
-            *total_bytes = next_total;
-            blobs.push((name, bytes));
-            Ok(())
-        };
-
-        push_bounded(
+        push_bounded_input_blob(
             &mut blobs,
             &mut total_bytes,
+            max_payload,
             "derivation.json".to_owned(),
             goal.derivation_json.as_bytes().to_vec(),
         )?;
         if !goal.closure.is_empty() {
-            let closure: Vec<super::RemoteClosureEntry> = goal
-                .closure
-                .iter()
-                .map(|entry| super::RemoteClosureEntry {
-                    drv_path: entry.drv_path.clone(),
-                    hash_derivation_modulo: entry.hash_derivation_modulo.clone(),
-                    derivation_json: entry.derivation_json.clone(),
-                    outputs: entry
-                        .outputs
-                        .iter()
-                        .map(|output| super::RemoteClosureOutput {
-                            name: output.name.clone(),
-                            logical_path: output.logical_path.clone(),
-                        })
-                        .collect(),
-                })
-                .collect();
-            let closure_json =
-                serde_json::to_vec(&closure).map_err(|err| p2p_pool_io_error(&format!("p2p-closure-encode:{err}")))?;
-            push_bounded(&mut blobs, &mut total_bytes, "closure.json".to_owned(), closure_json)?;
+            let closure_json = encode_goal_closure_json(goal)?;
+            push_bounded_input_blob(
+                &mut blobs,
+                &mut total_bytes,
+                max_payload,
+                "closure.json".to_owned(),
+                closure_json,
+            )?;
         }
 
         for (index, input_ref) in input_refs.iter().enumerate() {
@@ -1079,7 +1055,13 @@ impl P2pPoolGoalExecutor {
                 .render_nar(&node, &mut bounded_writer)
                 .await
                 .map_err(|err| p2p_pool_io_error(&format!("p2p-input-nar-render:{err}")))?;
-            push_bounded(&mut blobs, &mut total_bytes, format!("input-{index:04}.nar"), bounded_writer.into_inner())?;
+            push_bounded_input_blob(
+                &mut blobs,
+                &mut total_bytes,
+                max_payload,
+                format!("input-{index:04}.nar"),
+                bounded_writer.into_inner(),
+            )?;
         }
         Ok(blobs)
     }
@@ -1193,6 +1175,121 @@ impl PoolGoalExecutor for P2pPoolGoalExecutor {
             () = cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "remote-pool:cancelled-in-flight")),
         }
     }
+}
+
+struct PreparedP2pGoal {
+    derivation: nix_compat::derivation::Derivation,
+    expected_outputs: Vec<super::RemoteExpectedOutput>,
+    input_refs: Vec<String>,
+    source_input_refs: Vec<String>,
+    action_id: String,
+    command_args: Vec<String>,
+}
+
+struct PublishedP2pInputs {
+    requester_addr: EndpointAddr,
+    blobs: Vec<RemoteBuildBlobRef>,
+    upload_bytes: u64,
+}
+
+fn effective_p2p_resource_requirements(goal: &PreparedPoolGoal) -> (RemoteResourceRequirements, Capacity) {
+    let effective_requirements = goal.resource_requirements.clone().unwrap_or_else(|| RemoteResourceRequirements {
+        quantities: RemoteResourceVector {
+            cpu_units: goal.requested.cpu_units,
+            memory_bytes: goal.requested.memory_bytes,
+            scratch_bytes: goal.requested.scratch_bytes,
+            accelerators: Vec::new(),
+            named_tokens: Vec::new(),
+        },
+        semantic_accelerator_classes: goal.semantic_accelerator_classes.clone(),
+    });
+    let requested_capacity = Capacity {
+        cpu_units: effective_requirements.quantities.cpu_units,
+        memory_bytes: effective_requirements.quantities.memory_bytes,
+        scratch_bytes: effective_requirements.quantities.scratch_bytes,
+    };
+    (effective_requirements, requested_capacity)
+}
+
+fn build_concrete_p2p_request(
+    cfg: &P2pPoolEndpointConfig,
+    goal: &PreparedPoolGoal,
+    prepared: &PreparedP2pGoal,
+    input_digest: &str,
+    upload_bytes: u64,
+) -> (ConcreteBuildRequest, Capacity) {
+    let (effective_requirements, requested_capacity) = effective_p2p_resource_requirements(goal);
+    let concrete_request = ConcreteBuildRequest {
+        request_id: prepared.action_id.clone(),
+        endpoint_binding: None,
+        store_prefix: cfg.store_prefix.clone(),
+        input_refs: prepared.input_refs.clone(),
+        source_input_refs: prepared.source_input_refs.clone(),
+        upload_bytes,
+        build_time_limit_secs: cfg.rpc_timeout.as_secs(),
+        contains_raw_frontend_eval: false,
+        payload: RemoteConcreteBuildPayload::Action {
+            action_id: prepared.action_id.clone(),
+            spec_json: serde_json::json!({
+                "input_digest": input_digest,
+                "target_triple": goal.system,
+                "drv_path": goal.drv_path,
+            })
+            .to_string(),
+        },
+        expected_outputs: prepared.expected_outputs.clone(),
+        production_attempt: None,
+        transfer_policy: None,
+        resource_requirements: Some(effective_requirements),
+        locality_scope: None,
+        failure_debug_policy: super::pool_goal_executor::default_failure_debug_policy(),
+        failure_replay: None,
+    };
+    (concrete_request, requested_capacity)
+}
+
+fn push_bounded_input_blob(
+    blobs: &mut Vec<(String, Vec<u8>)>,
+    total_bytes: &mut usize,
+    max_payload: usize,
+    name: String,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
+    if blobs.len() >= MAX_REMOTE_BUILD_INPUTS {
+        return Err(p2p_pool_io_error("p2p-input-count-limit-exceeded"));
+    }
+    if bytes.len() > max_payload {
+        return Err(p2p_pool_io_error("p2p-input-blob-size-limit-exceeded"));
+    }
+    let next_total =
+        total_bytes.checked_add(bytes.len()).ok_or_else(|| p2p_pool_io_error("p2p-input-bytes-overflow"))?;
+    if next_total > max_payload {
+        return Err(p2p_pool_io_error("p2p-input-total-bytes-limit-exceeded"));
+    }
+    *total_bytes = next_total;
+    blobs.push((name, bytes));
+    Ok(())
+}
+
+fn encode_goal_closure_json(goal: &PreparedPoolGoal) -> io::Result<Vec<u8>> {
+    let closure: Vec<super::RemoteClosureEntry> = goal
+        .closure
+        .iter()
+        .map(|entry| super::RemoteClosureEntry {
+            drv_path: entry.drv_path.clone(),
+            hash_derivation_modulo: entry.hash_derivation_modulo.clone(),
+            derivation_json: entry.derivation_json.clone(),
+            outputs: entry
+                .outputs
+                .iter()
+                .map(|output| super::RemoteClosureOutput {
+                    name: output.name.clone(),
+                    logical_path: output.logical_path.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    serde_json::to_vec(&closure).map_err(|err| p2p_pool_io_error(&format!("p2p-closure-encode:{err}")))
 }
 
 fn p2p_command_args_for_goal(

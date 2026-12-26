@@ -62,26 +62,19 @@ pub(super) struct MeasuredExecution {
     pub completion: RemoteUsageCompletion,
 }
 
-/// Invoke a dedicated executor *on the builder host*, not a transport process.
-/// Complete measurements exist only after exact-child wait4, EOF on both
-/// pipes, successful result decoding, and existing output validation. The host
-/// must bind the final transfer-enriched result before signing.
-pub(super) fn execute_measured(
-    executor: &RemoteLocalBuildExecutor,
-    request: &ConcreteBuildRequest,
-    plan: &RemoteExecutablePlan,
-    upload: &RemoteInputUpload,
-    created_unix_s: u64,
-    secrets: &crate::remote_service_secrets::RemoteServiceSecretRequest,
-    usage_cgroup_root: Option<&std::path::Path>,
-) -> Result<MeasuredExecution, String> {
-    let binding = request.production_attempt.as_ref().ok_or("remote-usage-attempt-missing")?;
-    if executor.trust_unsigned || executor.verbose {
-        return Err("remote-usage-executor-production-configuration-invalid".into());
-    }
-    // The input is an anonymous host-owned file, not a pipe which could block
-    // indefinitely before the bounded output/wait collector starts running.
-    let input = ExecutorChildInput {
+pub(super) struct MeasuredExecutionInput<'a> {
+    pub executor: &'a RemoteLocalBuildExecutor,
+    pub request: &'a ConcreteBuildRequest,
+    pub plan: &'a RemoteExecutablePlan,
+    pub upload: &'a RemoteInputUpload,
+    pub created_unix_s: u64,
+    pub secrets: &'a crate::remote_service_secrets::RemoteServiceSecretRequest,
+    pub usage_cgroup_root: Option<&'a std::path::Path>,
+}
+
+fn build_executor_child_input<'a>(input: &MeasuredExecutionInput<'a>) -> ExecutorChildInput<'a> {
+    let executor = input.executor;
+    ExecutorChildInput {
         schema: CHILD_SCHEMA.into(),
         endpoint_id: executor.endpoint_id.clone(),
         coordinator_state_dir: executor.coordinator_state_dir.clone(),
@@ -91,21 +84,38 @@ pub(super) fn execute_measured(
         store_prefix: executor.store_prefix.clone(),
         expected_public_key: executor.keypair.verifying_key.to_string(),
         trusted_public_keys: executor.trusted_keys.iter().map(ToString::to_string).collect(),
-        secret_manifest: secrets.manifest_path.clone(),
-        secret_profile: secrets.profile.clone(),
-        secret_provider: secrets.provider.clone(),
-        request: Cow::Borrowed(request),
-        plan: Cow::Borrowed(plan),
-        upload: Cow::Borrowed(upload),
-        created_unix_s,
-    };
+        secret_manifest: input.secrets.manifest_path.clone(),
+        secret_profile: input.secrets.profile.clone(),
+        secret_provider: input.secrets.provider.clone(),
+        request: Cow::Borrowed(input.request),
+        plan: Cow::Borrowed(input.plan),
+        upload: Cow::Borrowed(input.upload),
+        created_unix_s: input.created_unix_s,
+    }
+}
+
+/// Invoke a dedicated executor *on the builder host*, not a transport process.
+/// Complete measurements exist only after exact-child wait4, EOF on both
+/// pipes, successful result decoding, and existing output validation. The host
+/// must bind the final transfer-enriched result before signing.
+pub(super) fn execute_measured(input: MeasuredExecutionInput<'_>) -> Result<MeasuredExecution, String> {
+    let executor = input.executor;
+    let request = input.request;
+    let plan = input.plan;
+    let binding = request.production_attempt.as_ref().ok_or("remote-usage-attempt-missing")?;
+    if executor.trust_unsigned || executor.verbose {
+        return Err("remote-usage-executor-production-configuration-invalid".into());
+    }
+    // The input is an anonymous host-owned file, not a pipe which could block
+    // indefinitely before the bounded output/wait collector starts running.
+    let child_input = build_executor_child_input(&input);
     let mut input_file = tempfile::tempfile().map_err(|_| "remote-usage-input-file")?;
     {
         let mut bounded = BoundedWriter {
             inner: &mut input_file,
             remaining: MAX_EXECUTOR_INPUT_BYTES,
         };
-        serde_json::to_writer(&mut bounded, &input).map_err(|_| "remote-usage-input-limit-or-encoding")?;
+        serde_json::to_writer(&mut bounded, &child_input).map_err(|_| "remote-usage-input-limit-or-encoding")?;
     }
     input_file.seek(SeekFrom::Start(0)).map_err(|_| "remote-usage-input-seek")?;
     let executable = std::env::current_exe().map_err(|_| "remote-usage-executable-unavailable")?;
@@ -123,7 +133,7 @@ pub(super) fn execute_measured(
     let mut collector =
         RemoteUsageCollector::begin(binding, &request.request_id, Duration::from_secs(request.build_time_limit_secs))?
             .with_scratch_root(scratch.path());
-    if let Some(root) = usage_cgroup_root {
+    if let Some(root) = input.usage_cgroup_root {
         collector =
             collector.with_cgroup_root(root, request.resource_requirements.as_ref().map(|r| r.quantities.memory_bytes));
     }

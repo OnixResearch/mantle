@@ -334,13 +334,15 @@ impl Receiver {
         };
         let mut effects = crunch_remote_core::effect::EffectSession::new(&request.request_id).unwrap();
         commit_remote_ticket_admission_for_state(
-            self.dir.path(),
-            &self.key,
-            None,
-            &auth,
-            request,
+            CommitRemoteTicketAdmissionInput {
+                credential_state_dir: self.dir.path(),
+                verifier_key: &self.key,
+                authenticated_client_endpoint: None,
+                auth: &auth,
+                request,
+                attenuation: Some(&attenuation),
+            },
             &mut effects,
-            Some(&attenuation),
         )
     }
 
@@ -708,13 +710,15 @@ fn replay_missing_authority_and_forged_client_time_fail_closed() {
     };
     let mut effects = crunch_remote_core::effect::EffectSession::new(&request.request_id).unwrap();
     commit_remote_ticket_admission_for_state(
-        receiver.dir.path(),
-        &receiver.key,
-        None,
-        &forged,
-        &request,
+        CommitRemoteTicketAdmissionInput {
+            credential_state_dir: receiver.dir.path(),
+            verifier_key: &receiver.key,
+            authenticated_client_endpoint: None,
+            auth: &forged,
+            request: &request,
+            attenuation: Some(&attenuation),
+        },
         &mut effects,
-        Some(&attenuation),
     )
     .expect("valid grant admits regardless of the sender's clock claim");
     assert_eq!(receiver.uses_remaining(), TICKET_USES - 2);
@@ -1134,7 +1138,7 @@ fn presented_grant_is_refused_on_every_non_enforcing_path() {
             },
             RemoteFrame::AuthTicket { auth },
             RemoteFrame::BuildRequest {
-                request: client.request.clone(),
+                request: Box::new(client.request.clone()),
             },
             RemoteFrame::InputManifest {
                 manifest: client.input_manifest.clone(),
@@ -1207,7 +1211,7 @@ fn serve_fixture(receiver: &mut Receiver, caveats: Vec<ucan::CaveatDocument>, al
         RemoteFrame::Hello { hello: client.hello },
         RemoteFrame::AuthTicket { auth: client.auth },
         RemoteFrame::BuildRequest {
-            request: client.request,
+            request: Box::new(client.request),
         },
         RemoteFrame::InputManifest {
             manifest: client.input_manifest,

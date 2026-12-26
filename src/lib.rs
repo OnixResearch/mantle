@@ -161,27 +161,6 @@ mod release_tree_copy;
 mod remote_attempt_log_store;
 // Remote build messages retain complete protocol payloads; boxing would change established internal
 // handoff shapes.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    clippy::large_enum_variant,
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::catch_all_on_enum,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::nested_conditionals,
-    tigerstyle::no_panic,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth,
-    tigerstyle::unchecked_narrowing
-)]
 mod remote_build;
 mod remote_credential_state;
 pub mod remote_credentials;

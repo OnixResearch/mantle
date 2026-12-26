@@ -11,10 +11,13 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::pin::Pin;
 use std::process::Command;
 use std::process::Stdio;
+#[cfg(test)]
 use std::task::Context;
+#[cfg(test)]
 use std::task::Poll;
 use std::thread;
 use std::time::Duration;
@@ -27,7 +30,9 @@ pub use crunch_build::distributed::ExternalBatchOperation;
 pub use crunch_build::distributed::ExternalBatchOperationInput;
 pub use crunch_build::distributed::ExternalBatchOperationKind;
 pub use crunch_build::distributed::ExternalBatchOperationResponse;
+#[cfg(test)]
 pub use crunch_build::distributed::ExternalBatchReconcileDecision;
+#[cfg(test)]
 use crunch_build::distributed::ExternalBatchReconcileFacts;
 use crunch_build::distributed::MAX_REMOTE_LOCALITY_OBSERVATIONS;
 use crunch_build::distributed::REMOTE_LOCALITY_SUMMARY_SCHEMA;
@@ -35,7 +40,9 @@ pub use crunch_build::distributed::RemoteAttemptLogCurrentAttemptFacts;
 pub use crunch_build::distributed::RemoteAttemptLogDigest;
 pub use crunch_build::distributed::RemoteAttemptLogManifest;
 pub use crunch_build::distributed::RemoteAttemptLogPolicy;
+#[cfg(test)]
 pub use crunch_build::distributed::RemoteAttemptLogReplayPlan;
+#[cfg(test)]
 pub use crunch_build::distributed::RemoteAttemptLogReplayRequest;
 pub use crunch_build::distributed::RemoteAttemptLogScope;
 pub use crunch_build::distributed::RemoteLocalityProbeObservation;
@@ -116,8 +123,8 @@ use rand::rngs::OsRng;
 use serde::Deserialize;
 use serde::Serialize;
 use snix_store::path_info::PathInfo;
+#[cfg(test)]
 use tokio::io::AsyncWrite;
-use zeroize::Zeroize as _;
 
 use crate::errors::RunError;
 
@@ -136,7 +143,6 @@ pub use crate::remote_credentials::RemoteTicket;
 pub use crate::remote_credentials::RemoteTicketState;
 pub use crate::remote_credentials::RemoteTicketView;
 use crate::remote_credentials::TicketAuthorization;
-use crate::remote_credentials::TicketIssueInput;
 use crate::remote_credentials::TicketPolicyFacts;
 use crate::remote_credentials::TicketVerifierKey;
 use crate::remote_credentials::redacted_ticket_view;
@@ -161,6 +167,7 @@ mod policy;
 pub mod pool_config;
 pub mod pool_factory;
 pub mod pool_goal_executor;
+mod ticket_cli;
 mod wire;
 
 pub use coordinator_policy::*;
@@ -179,10 +186,15 @@ pub const MAX_REMOTE_CLOSURE_ENTRIES: usize = 4_096;
 pub const MAX_REMOTE_CLOSURE_BYTES: usize = 67_108_864;
 pub const MAX_REMOTE_FRAME_BYTES: usize = 1_048_576;
 const MAX_REMOTE_PATHINFO_READ_BYTES: u64 = 1_048_577;
+#[cfg(test)]
 const REMOTE_JSON_BYTE_ARRAY_MAX_CHARS_PER_BYTE: usize = 4;
+#[cfg(test)]
 const REMOTE_INLINE_NAR_FRAME_METADATA_RESERVE_BYTES: usize = 4_096;
+#[cfg(test)]
 const REMOTE_INLINE_NAR_FRAME_BUDGET_BYTES: usize = MAX_REMOTE_FRAME_BYTES / REMOTE_JSON_BYTE_ARRAY_MAX_CHARS_PER_BYTE;
+#[cfg(test)]
 const _: () = assert!(REMOTE_INLINE_NAR_FRAME_BUDGET_BYTES >= REMOTE_INLINE_NAR_FRAME_METADATA_RESERVE_BYTES);
+#[cfg(test)]
 pub const MAX_REMOTE_INLINE_NAR_PAYLOAD_BYTES: usize =
     REMOTE_INLINE_NAR_FRAME_BUDGET_BYTES.saturating_sub(REMOTE_INLINE_NAR_FRAME_METADATA_RESERVE_BYTES);
 pub const MAX_REMOTE_STDIO_STDERR_BYTES: usize = 65_536;
@@ -200,6 +212,7 @@ pub const MAX_REMOTE_BUILD_TIME_SECS: u64 = crate::remote_credentials::TICKET_BU
 pub const DEFAULT_TICKET_TTL_SECS: u64 = 3_600;
 pub const DEFAULT_TICKET_USES: u32 = 1;
 pub const DEFAULT_TICKET_BUILD_TIME_SECS: u64 = 3_600;
+#[cfg(test)]
 pub const DEFAULT_REMOTE_STDIO_TIMEOUT_SECS: u64 = DEFAULT_TICKET_BUILD_TIME_SECS;
 pub const DEFAULT_TICKET_UPLOAD_BYTES: u64 = 1_073_741_824;
 pub const DEFAULT_REMOTE_CONCURRENCY: u32 = 1;
@@ -216,6 +229,7 @@ const REMOTE_TICKET_CREDENTIAL_BYTES_MAX: u64 = 256;
 const REMOTE_TICKET_CREDENTIAL_READ_TIMEOUT_MS: u64 = 5_000;
 const REMOTE_TICKET_CREDENTIAL_READ_CHUNK_BYTES: usize = 256;
 const REMOTE_LOOPBACK_OUTPUT_BYTES: u64 = 64;
+#[cfg(test)]
 const REMOTE_SESSION_NON_CLAIM: &str = "loopback remote-build session evidence proves protocol control flow only; it does not prove production P2P transport, sandbox execution, or artifact correctness";
 const STDERR_TRUNCATION_MARKER: &str = "\n<stderr-truncated>";
 const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
@@ -246,7 +260,9 @@ const LEGACY_LOG_MIGRATION_NON_CLAIM: &str =
     "legacy mutable log vectors are not immutable attempt-log history and were not rehashed or promoted";
 const REMOTE_COORDINATOR_JOB_ID_LABEL: &str = "remote-coordinator-job";
 const REMOTE_ASSIGNMENT_NONCE_LABEL: &str = "remote-assignment-nonce";
+#[cfg(test)]
 const EXTERNAL_BATCH_PLAN_REPORT_SCHEMA: &str = "mantle-external-batch-plan-v1";
+#[cfg(test)]
 const EXTERNAL_BATCH_COMPOSITION_EVIDENCE_SCHEMA: &str = "mantle-external-batch-composition-v1";
 const REMOTE_RESOURCE_STATUS_NON_CLAIMS: [&str; 5] = [
     "resource leases authorize scheduling capacity only",
@@ -263,15 +279,16 @@ const REMOTE_CHILD_TEARDOWN_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_REMOTE_ATTEMPT_MAX: u32 = 3;
 const DEFAULT_REMOTE_RETRY_DELAY_SECS: u64 = 5;
 const DEFAULT_REMOTE_ATTEMPT_TIMEOUT_SECS: u64 = 3_600;
-const MAX_REMOTE_STDIO_COMPAT_OUTPUT_BYTES: usize = 67_108_864;
 const REMOTE_TRANSFER_LEASE_DURATION_SECS: u64 = 3_600;
 const REMOTE_TRANSFER_SPOOL_DIR: &str = "remote-transfer-spool";
 const REMOTE_INPUT_NAR_ARTIFACT_DOMAIN: &str = "remote-input-nar-artifact-v1";
 const REMOTE_OUTPUT_NAR_ARTIFACT_DOMAIN: &str = "remote-output-nar-artifact-v1";
 const REMOTE_OUTPUT_PATHINFO_ARTIFACT_DOMAIN: &str = "remote-output-pathinfo-artifact-v1";
-const REMOTE_PRODUCTION_TRANSFER_NON_CLAIM: &str = "bounded transfer completion proves verified transport bytes only; ordinary signed PathInfo, requested identity, builder trust, attestation, and output import remain separate";
+#[cfg(test)]
 const SSH_STDIO_FIXED_ARG_COUNT: usize = 2;
+#[cfg(test)]
 const REMOTE_UPLOAD_PROOF_PREFIX: &str = "proof:";
+#[cfg(test)]
 const REMOTE_UPLOAD_SECRET_DESCRIPTOR_PREFIX: &str = "secret-descriptor:";
 const REMOTE_OPERATOR_E2E_RAIL_SCHEMA: &str = "mantle-remote-build-operator-e2e-rail-v1";
 const REMOTE_OPERATOR_E2E_RAIL_NON_CLAIM: &str = "remote-build e2e rail proves deterministic fixture composition only; it does not prove production P2P deployment, release reproducibility, or general package-manager compatibility";
@@ -525,10 +542,52 @@ async fn execute_remote_local_build_linux(
         input_upload,
         created_unix_s,
     } = input;
+    let (_mutation_guard, drv_path, mut known_paths, workspace_lease, store) =
+        prepare_remote_local_build_store(executor, request, plan, input_upload).await?;
+    let failure_workspace_root = remote_failure_workspace_root(executor, request)?;
+    let mut builder = build_remote_local_builder(executor, request, store, &failure_workspace_root)?;
+    let build_result = builder.build(&drv_path, &mut known_paths).await;
+    let outcome = match build_result {
+        Ok(outcome) => {
+            release_remote_execution_workspace(executor, workspace_lease)?;
+            outcome
+        }
+        Err(error) => {
+            let build_error = error.to_string();
+            return Err(remote_local_build_failure(executor, RemoteLocalBuildFailureInput {
+                request,
+                failure_workspace_root: &failure_workspace_root,
+                workspace_lease,
+                build_error: &build_error,
+                created_unix_s,
+            }));
+        }
+    };
+    debug_assert_eq!(outcome.outputs.len(), plan.expected_outputs.len());
+    debug_assert!(remote_output_names_match_plan(&outcome, plan));
+    remote_execution_outcome_from_build_outcome(request, plan, &outcome)
+}
+
+#[cfg(target_os = "linux")]
+type PreparedRemoteLocalBuildStore = (
+    crunch_store::StoreMutationGuard,
+    StorePath<String>,
+    crunch_build::DerivationRegistry,
+    Option<crunch_build::WorkspaceLeaseRequest>,
+    crunch_store::StoreHandle,
+);
+
+#[cfg(target_os = "linux")]
+async fn prepare_remote_local_build_store(
+    executor: &RemoteLocalBuildExecutor,
+    request: &ConcreteBuildRequest,
+    plan: &RemoteExecutablePlan,
+    input_upload: &RemoteInputUpload,
+) -> Result<PreparedRemoteLocalBuildStore, String> {
     remote_local_store_config(executor)
         .preflight_backend_identity()
         .map_err(|error| format!("remote-local-executor-open-store: {error}"))?;
-    let _mutation_guard = crunch_store::StoreMutationGuard::acquire_wait(&executor.state_dir)
+    let mutation_guard = crunch_store::StoreMutationGuard::acquire_wait(&executor.state_dir)
         .map_err(|err| format!("remote-local-executor-mutation-lock: {err}"))?;
     let (drv_path, mut known_paths) = local_derivation_registry(request, plan)?;
     let workspace_lease = acquire_remote_execution_workspace(executor, request, &drv_path, &mut known_paths)?;
@@ -537,16 +596,25 @@ async fn execute_remote_local_build_linux(
         .map_err(|err| format!("remote-local-executor-open-store: {err}"))?;
     if executor.backend == crunch_store::StoreBackend::Casita {
         store
-            .recover_casita_gc_under_guard(&_mutation_guard)
+            .recover_casita_gc_under_guard(&mutation_guard)
             .await
             .map_err(|err| format!("remote-local-executor-recover-casita-gc: {err}"))?;
     }
     materialize_remote_input_upload(&store, request, input_upload).await?;
+    Ok((mutation_guard, drv_path, known_paths, workspace_lease, store))
+}
+
+#[cfg(target_os = "linux")]
+fn build_remote_local_builder(
+    executor: &RemoteLocalBuildExecutor,
+    request: &ConcreteBuildRequest,
+    store: crunch_store::StoreHandle,
+    failure_workspace_root: &Path,
+) -> Result<crunch_build::Builder<impl snix_build::buildservice::BuildService + use<>>, String> {
     let workdir = crunch_pipeline::private_build_work_root(&executor.state_dir, "remote-executor")
         .map_err(|err| format!("remote-local-executor-workdir: {err}"))?;
-    let failure_workspace_root = remote_failure_workspace_root(executor, request)?;
     let configured_failure_workspace_root = if request.failure_debug_policy.capture.enabled {
-        Some(failure_workspace_root.clone())
+        Some(failure_workspace_root.to_path_buf())
     } else {
         None
     };
@@ -577,26 +645,7 @@ async fn execute_remote_local_build_linux(
         executor.verbose,
     );
     builder.set_root_retention_source(Some(crunch_store::GcRootSource::Build));
-    let build_result = builder.build(&drv_path, &mut known_paths).await;
-    let outcome = match build_result {
-        Ok(outcome) => {
-            release_remote_execution_workspace(executor, workspace_lease)?;
-            outcome
-        }
-        Err(error) => {
-            let build_error = error.to_string();
-            return Err(remote_local_build_failure(executor, RemoteLocalBuildFailureInput {
-                request,
-                failure_workspace_root: &failure_workspace_root,
-                workspace_lease,
-                build_error: &build_error,
-                created_unix_s,
-            }));
-        }
-    };
-    debug_assert_eq!(outcome.outputs.len(), plan.expected_outputs.len());
-    debug_assert!(remote_output_names_match_plan(&outcome, plan));
-    remote_execution_outcome_from_build_outcome(request, plan, &outcome)
+    Ok(builder)
 }
 
 #[cfg(target_os = "linux")]
@@ -919,63 +968,13 @@ fn local_derivation_registry(
     let mut registry = crunch_build::DerivationRegistry::new(&request.store_prefix);
     let (declared, computed_abs) = match &request.payload {
         RemoteConcreteBuildPayload::Derivation { drv_path, drv_json } => {
-            let declared = StorePath::from_absolute_path_with_prefix(drv_path.as_bytes(), &request.store_prefix)
-                .map_err(|_| "remote-local-executor-drv-path-invalid".to_string())?;
-            let drv: crunch_glue::CrunchDerivation = serde_json::from_str(drv_json)
-                .map_err(|err| format!("remote-local-executor-derivation-json-invalid: {err}"))?;
-            let mut conversion_cache = crunch_glue::ConversionCache::new(&request.store_prefix);
-            let (computed, _) = crunch_glue::convert(&drv, &mut conversion_cache)
-                .map_err(|err| format!("remote-local-executor-derivation-convert-invalid: {err}"))?;
-            if declared != computed {
-                return Err("remote-local-executor-drv-path-mismatch".to_string());
-            }
-            crunch_build::populate_registry(&mut registry, conversion_cache.iter_entries());
-            (declared, computed.to_absolute_path_with_prefix(&request.store_prefix))
+            populate_crunch_derivation_registry(&mut registry, request, drv_path, drv_json)?
         }
         RemoteConcreteBuildPayload::NixDerivation {
             drv_path,
             drv_json: _,
             closure,
-        } => {
-            if closure.is_empty() {
-                return Err("remote-local-executor-nix-derivation-closure-missing".to_string());
-            }
-            let declared = StorePath::from_absolute_path_with_prefix(drv_path.as_bytes(), &request.store_prefix)
-                .map_err(|_| "remote-local-executor-drv-path-invalid".to_string())?;
-            let mut entries = Vec::with_capacity(closure.len());
-            let mut resolved_outputs = Vec::new();
-            for entry in closure {
-                let path = StorePath::from_absolute_path_with_prefix(entry.drv_path.as_bytes(), &request.store_prefix)
-                    .map_err(|_| "remote-local-executor-closure-path-invalid".to_string())?;
-                let derivation = parse_remote_derivation_json(&entry.derivation_json)?;
-                let hdm = decode_hex_32(&entry.hash_derivation_modulo)
-                    .ok_or_else(|| "remote-local-executor-closure-hdm-invalid".to_string())?;
-                let is_ca = derivation.outputs.values().all(|output| output.path.is_none() && output.ca_hash.is_none());
-                if is_ca {
-                    let absolute = path.to_absolute_path_with_prefix(&request.store_prefix);
-                    for output in &entry.outputs {
-                        let resolved = StorePath::from_absolute_path_with_prefix(
-                            output.logical_path.as_bytes(),
-                            &request.store_prefix,
-                        )
-                        .map_err(|_| "remote-local-executor-closure-output-path-invalid".to_string())?;
-                        resolved_outputs.push((absolute.clone(), output.name.clone(), resolved));
-                    }
-                }
-                entries.push((path, hdm, derivation, is_ca, Vec::new(), None));
-            }
-            crunch_build::populate_registry(&mut registry, entries);
-            for (drv_abs, output_name, resolved) in resolved_outputs {
-                registry
-                    .resolve_output(&drv_abs, &output_name, resolved)
-                    .map_err(|error| format!("remote-local-executor-closure-output-registration: {error}"))?;
-            }
-            let declared_abs = declared.to_absolute_path_with_prefix(&request.store_prefix);
-            if registry.get_by_drv_path(&declared_abs).is_none() {
-                return Err("remote-local-executor-registry-root-missing".to_string());
-            }
-            (declared, declared_abs)
-        }
+        } => populate_nix_derivation_closure_registry(&mut registry, request, drv_path, closure)?,
         RemoteConcreteBuildPayload::Action { .. } => {
             return Err("remote-local-executor-action-unsupported".to_string());
         }
@@ -993,6 +992,72 @@ fn local_derivation_registry(
     debug_assert_eq!(declared.to_absolute_path_with_prefix(&request.store_prefix), computed_abs);
     debug_assert!(registry.get_by_drv_path(&computed_abs).is_some());
     Ok((declared, registry))
+}
+
+fn populate_crunch_derivation_registry(
+    registry: &mut crunch_build::DerivationRegistry,
+    request: &ConcreteBuildRequest,
+    drv_path: &str,
+    drv_json: &str,
+) -> Result<(StorePath<String>, String), String> {
+    let store_prefix = request.store_prefix.as_str();
+    let declared = StorePath::from_absolute_path_with_prefix(drv_path.as_bytes(), store_prefix)
+        .map_err(|_| "remote-local-executor-drv-path-invalid".to_string())?;
+    let drv: crunch_glue::CrunchDerivation = serde_json::from_str(drv_json)
+        .map_err(|err| format!("remote-local-executor-derivation-json-invalid: {err}"))?;
+    let mut conversion_cache = crunch_glue::ConversionCache::new(store_prefix);
+    let (computed, _) = crunch_glue::convert(&drv, &mut conversion_cache)
+        .map_err(|err| format!("remote-local-executor-derivation-convert-invalid: {err}"))?;
+    if declared != computed {
+        return Err("remote-local-executor-drv-path-mismatch".to_string());
+    }
+    crunch_build::populate_registry(registry, conversion_cache.iter_entries());
+    Ok((declared, computed.to_absolute_path_with_prefix(store_prefix)))
+}
+
+fn populate_nix_derivation_closure_registry(
+    registry: &mut crunch_build::DerivationRegistry,
+    request: &ConcreteBuildRequest,
+    drv_path: &str,
+    closure: &[RemoteClosureEntry],
+) -> Result<(StorePath<String>, String), String> {
+    let store_prefix = request.store_prefix.as_str();
+    if closure.is_empty() {
+        return Err("remote-local-executor-nix-derivation-closure-missing".to_string());
+    }
+    let declared = StorePath::from_absolute_path_with_prefix(drv_path.as_bytes(), store_prefix)
+        .map_err(|_| "remote-local-executor-drv-path-invalid".to_string())?;
+    let mut entries = Vec::with_capacity(closure.len());
+    let resolved_output_capacity: usize = closure.iter().map(|entry| entry.outputs.len()).sum();
+    let mut resolved_outputs = Vec::with_capacity(resolved_output_capacity);
+    for entry in closure {
+        let path = StorePath::from_absolute_path_with_prefix(entry.drv_path.as_bytes(), store_prefix)
+            .map_err(|_| "remote-local-executor-closure-path-invalid".to_string())?;
+        let derivation = parse_remote_derivation_json(&entry.derivation_json)?;
+        let hdm = decode_hex_32(&entry.hash_derivation_modulo)
+            .ok_or_else(|| "remote-local-executor-closure-hdm-invalid".to_string())?;
+        let is_ca = derivation.outputs.values().all(|output| output.path.is_none() && output.ca_hash.is_none());
+        if is_ca {
+            let absolute = path.to_absolute_path_with_prefix(store_prefix);
+            for output in &entry.outputs {
+                let resolved = StorePath::from_absolute_path_with_prefix(output.logical_path.as_bytes(), store_prefix)
+                    .map_err(|_| "remote-local-executor-closure-output-path-invalid".to_string())?;
+                resolved_outputs.push((absolute.clone(), output.name.clone(), resolved));
+            }
+        }
+        entries.push((path, hdm, derivation, is_ca, Vec::new(), None));
+    }
+    crunch_build::populate_registry(registry, entries);
+    for (drv_abs, output_name, resolved) in resolved_outputs {
+        registry
+            .resolve_output(&drv_abs, &output_name, resolved)
+            .map_err(|error| format!("remote-local-executor-closure-output-registration: {error}"))?;
+    }
+    let declared_abs = declared.to_absolute_path_with_prefix(store_prefix);
+    if registry.get_by_drv_path(&declared_abs).is_none() {
+        return Err("remote-local-executor-registry-root-missing".to_string());
+    }
+    Ok((declared, declared_abs))
 }
 
 fn remote_execution_outcome_from_build_outcome(
@@ -1087,7 +1152,7 @@ pub fn bind_remote_production_dispatch(
     let mut is_request_frame_updated = false;
     for frame in &mut plan.command.input_frames {
         if let RemoteFrame::BuildRequest { request } = frame {
-            *request = plan.client.request.clone();
+            **request = plan.client.request.clone();
             is_request_frame_updated = true;
         }
     }
@@ -1345,6 +1410,7 @@ fn remote_input_requested_content_digest(request: &ConcreteBuildRequest) -> Resu
     .map_err(|reason| reason.as_str().to_string())
 }
 
+#[cfg(test)]
 pub async fn populate_remote_input_upload_artifacts_from_store(
     store: &crunch_store::StoreHandle,
     command: &mut RemoteStdioCommand,
@@ -1354,6 +1420,7 @@ pub async fn populate_remote_input_upload_artifacts_from_store(
     attach_remote_input_upload_artifacts(command, request, artifacts)
 }
 
+#[cfg(test)]
 pub async fn populate_remote_input_upload_artifacts_from_store_or_source_state(
     store: &crunch_store::StoreHandle,
     command: &mut RemoteStdioCommand,
@@ -1365,6 +1432,7 @@ pub async fn populate_remote_input_upload_artifacts_from_store_or_source_state(
     attach_remote_input_upload_artifacts(command, request, artifacts)
 }
 
+#[cfg(test)]
 fn attach_remote_input_upload_artifacts(
     command: &mut RemoteStdioCommand,
     request: &ConcreteBuildRequest,
@@ -1395,6 +1463,7 @@ fn attach_remote_input_upload_artifacts(
     Err("remote-input-upload-frame-missing".to_string())
 }
 
+#[cfg(test)]
 pub async fn plan_remote_input_upload_artifacts_from_store(
     store: &crunch_store::StoreHandle,
     request: &ConcreteBuildRequest,
@@ -1402,6 +1471,7 @@ pub async fn plan_remote_input_upload_artifacts_from_store(
     plan_remote_input_upload_artifacts(store, request, None).await
 }
 
+#[cfg(test)]
 pub async fn plan_remote_input_upload_artifacts_from_store_or_source_state(
     store: &crunch_store::StoreHandle,
     request: &ConcreteBuildRequest,
@@ -1410,6 +1480,7 @@ pub async fn plan_remote_input_upload_artifacts_from_store_or_source_state(
     plan_remote_input_upload_artifacts(store, request, Some(source_state_dir)).await
 }
 
+#[cfg(test)]
 async fn plan_remote_input_upload_artifacts(
     store: &crunch_store::StoreHandle,
     request: &ConcreteBuildRequest,
@@ -1432,6 +1503,7 @@ async fn plan_remote_input_upload_artifacts(
     Ok(artifacts)
 }
 
+#[cfg(test)]
 fn remote_input_upload_byte_count(
     uploaded_refs: &[String],
     artifacts: &[RemoteInputUploadArtifact],
@@ -1463,6 +1535,7 @@ fn remote_input_ref_host_path(
     Err("remote-input-source-path-missing".to_string())
 }
 
+#[cfg(test)]
 async fn render_remote_input_nar_payload_for_ref(
     store: &crunch_store::StoreHandle,
     request: &ConcreteBuildRequest,
@@ -1478,6 +1551,7 @@ async fn render_remote_input_nar_payload_for_ref(
     }
 }
 
+#[cfg(test)]
 async fn render_remote_input_nar_payload_from_source_state(
     store: &crunch_store::StoreHandle,
     request: &ConcreteBuildRequest,
@@ -1502,6 +1576,7 @@ async fn render_remote_input_nar_payload_from_source_state(
     render_remote_input_nar_payload(store, scratch.path()).await
 }
 
+#[cfg(test)]
 async fn render_remote_input_nar_payload(
     store: &crunch_store::StoreHandle,
     host_path: &Path,
@@ -1720,11 +1795,13 @@ async fn open_remote_local_executor_store(
     .map_err(|err| format!("remote-local-executor-open-store: {err}"))
 }
 
+#[cfg(test)]
 struct BoundedAsyncVecWriter {
     bytes: Vec<u8>,
     max_bytes: usize,
 }
 
+#[cfg(test)]
 impl BoundedAsyncVecWriter {
     fn new(max_bytes: usize) -> Self {
         Self {
@@ -1738,6 +1815,7 @@ impl BoundedAsyncVecWriter {
     }
 }
 
+#[cfg(test)]
 impl AsyncWrite for BoundedAsyncVecWriter {
     fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let remaining = self.max_bytes.saturating_sub(self.bytes.len());
@@ -2630,6 +2708,7 @@ fn worker_registration_candidate(
 }
 
 // r[impl external_batch_dispatchers.diagnostics]
+#[cfg(test)]
 pub fn external_batch_plan_report(operation: &ExternalBatchOperation) -> ExternalBatchPlanReport {
     ExternalBatchPlanReport {
         schema: EXTERNAL_BATCH_PLAN_REPORT_SCHEMA,
@@ -2803,6 +2882,7 @@ fn external_batch_semantic_capability_class(request: &RemoteCoordinatorBuildRequ
     digest
 }
 
+#[cfg(test)]
 pub fn observe_external_batch_allocation(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -2833,6 +2913,7 @@ pub fn cancel_external_batch_allocation(
     )
 }
 
+#[cfg(test)]
 pub fn reconcile_external_batch_allocation(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -2903,7 +2984,9 @@ fn run_external_batch_followup(
     persist_coordinator_candidate(&reserved)?;
     *state = reserved;
     let response = match kind {
-        ExternalBatchOperationKind::Submit => unreachable!("submit rejected before reservation"),
+        ExternalBatchOperationKind::Submit => {
+            return Err("external-batch-followup-submit-forbidden".to_string());
+        }
         ExternalBatchOperationKind::Observe => dispatcher.observe(&operation, observed_unix_s)?,
         ExternalBatchOperationKind::Cancel => dispatcher.cancel(&operation, observed_unix_s)?,
         ExternalBatchOperationKind::Reconcile => dispatcher.reconcile(&operation, observed_unix_s)?,
@@ -2928,6 +3011,7 @@ fn run_external_batch_followup(
 }
 
 // r[impl external_batch_dispatchers.worker_handoff]
+#[cfg(test)]
 pub fn register_external_batch_worker(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -2970,11 +3054,13 @@ pub fn register_external_batch_worker(
     Ok(adopted)
 }
 
+#[cfg(test)]
 struct ExternalBatchTransferAuthorizationInput<'a> {
     dispatch_id_blake3: &'a str,
     worker_endpoint_id: &'a str,
 }
 
+#[cfg(test)]
 pub const AUTHORIZE_EXTERNAL_BATCH_TRANSFER: fn(&RemoteCoordinatorState, &str, &str) -> Result<(), String> =
     |state, dispatch_id_blake3, worker_endpoint_id| {
         authorize_external_batch_transfer_core(state, ExternalBatchTransferAuthorizationInput {
@@ -2982,8 +3068,10 @@ pub const AUTHORIZE_EXTERNAL_BATCH_TRANSFER: fn(&RemoteCoordinatorState, &str, &
             worker_endpoint_id,
         })
     };
+#[cfg(test)]
 pub use AUTHORIZE_EXTERNAL_BATCH_TRANSFER as authorize_external_batch_transfer;
 
+#[cfg(test)]
 fn authorize_external_batch_transfer_core(
     state: &RemoteCoordinatorState,
     input: ExternalBatchTransferAuthorizationInput<'_>,
@@ -3051,6 +3139,7 @@ fn terminate_external_batch_assigned_attempt_core(
     Ok(response)
 }
 
+#[cfg(test)]
 pub fn admit_external_batch_coordinator_dispatch(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -3099,6 +3188,7 @@ pub fn admit_external_batch_coordinator_dispatch(
     Ok(decision)
 }
 
+#[cfg(test)]
 fn bind_external_batch_coordinator_job(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -3129,6 +3219,7 @@ fn bind_external_batch_coordinator_job(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn external_batch_composition_evidence(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -3141,40 +3232,10 @@ pub fn external_batch_composition_evidence(
         .ok_or_else(|| "external-batch-attempt-unknown".to_string())?;
     let endpoint_id = &record.submit_operation.expected_worker_endpoint_id;
     authorize_external_batch_transfer(state, dispatch_id_blake3, endpoint_id)?;
-    let job = state.jobs.get(&binding.job_id).ok_or_else(|| "remote-coordinator-job-unknown".to_string())?;
-    if job.normalized_build_key != record.submit_operation.normalized_build_key
-        || job.assigned_worker_endpoint_id.as_deref() != Some(endpoint_id)
-    {
-        return Err("external-batch-composition-assignment-mismatch".to_string());
-    }
-    let current = job
-        .current_attempt
-        .as_ref()
-        .ok_or_else(|| "external-batch-composition-current-attempt-missing".to_string())?;
-    if current.attempt_id != binding.attempt_id || current.fence_generation != binding.fence_generation {
-        return Err("external-batch-composition-attempt-fence-mismatch".to_string());
-    }
-    if !job.output_admission_completed {
-        return Err("external-batch-composition-output-not-admitted".to_string());
-    }
-    if !is_blake3_hex_digest(&admission.output_digest_blake3) {
-        return Err("external-batch-composition-output-digest-invalid".to_string());
-    }
-    if record.in_flight_operation.is_some() {
-        return Err("external-batch-operation-outcome-unknown-reconcile-required".to_string());
-    }
-    let response = record.last_response.as_ref().ok_or_else(|| "external-batch-response-unobserved".to_string())?;
-    if response.state == ExternalBatchJobState::Unknown {
-        return Err("external-batch-operation-outcome-unknown-reconcile-required".to_string());
-    }
-    let external_job_id = response
-        .external_job_id
-        .clone()
-        .ok_or_else(|| "external-batch-external-job-id-missing".to_string())?;
+    let (external_job_id, queue_state) = validate_external_batch_composition_state(state, record, binding, admission)?;
     let worker_endpoint_id = endpoint_id.clone();
     let dispatcher_profile_ref_blake3 = record.submit_operation.dispatcher_profile_ref_blake3.clone();
     let provider_class = record.submit_operation.provider_class.clone();
-    let queue_state = response.state;
     let resources = record.submit_operation.resources.clone();
     let resource_lease_id_blake3 = record.resource_lease_id_blake3.clone();
     let mut candidate = state.clone();
@@ -3208,6 +3269,47 @@ pub fn external_batch_composition_evidence(
     debug_assert_eq!(evidence.output_admission_digest_blake3, admission.output_digest_blake3);
     debug_assert_eq!(evidence.coordinator_job_id, binding.job_id);
     Ok(evidence)
+}
+
+#[cfg(test)]
+fn validate_external_batch_composition_state(
+    state: &RemoteCoordinatorState,
+    record: &ExternalBatchCoordinatorRecord,
+    binding: &RemoteProductionAttemptBinding,
+    admission: &RemoteOutputAdmissionReport,
+) -> Result<(String, ExternalBatchJobState), String> {
+    let endpoint_id = &record.submit_operation.expected_worker_endpoint_id;
+    let job = state.jobs.get(&binding.job_id).ok_or_else(|| "remote-coordinator-job-unknown".to_string())?;
+    if job.normalized_build_key != record.submit_operation.normalized_build_key
+        || job.assigned_worker_endpoint_id.as_deref() != Some(endpoint_id)
+    {
+        return Err("external-batch-composition-assignment-mismatch".to_string());
+    }
+    let current = job
+        .current_attempt
+        .as_ref()
+        .ok_or_else(|| "external-batch-composition-current-attempt-missing".to_string())?;
+    if current.attempt_id != binding.attempt_id || current.fence_generation != binding.fence_generation {
+        return Err("external-batch-composition-attempt-fence-mismatch".to_string());
+    }
+    if !job.output_admission_completed {
+        return Err("external-batch-composition-output-not-admitted".to_string());
+    }
+    if !is_blake3_hex_digest(&admission.output_digest_blake3) {
+        return Err("external-batch-composition-output-digest-invalid".to_string());
+    }
+    if record.in_flight_operation.is_some() {
+        return Err("external-batch-operation-outcome-unknown-reconcile-required".to_string());
+    }
+    let response = record.last_response.as_ref().ok_or_else(|| "external-batch-response-unobserved".to_string())?;
+    if response.state == ExternalBatchJobState::Unknown {
+        return Err("external-batch-operation-outcome-unknown-reconcile-required".to_string());
+    }
+    let external_job_id = response
+        .external_job_id
+        .clone()
+        .ok_or_else(|| "external-batch-external-job-id-missing".to_string())?;
+    Ok((external_job_id, response.state))
 }
 
 struct RemoteWorkerLocalityProbeInput<'a> {
@@ -3539,6 +3641,7 @@ fn production_attempt_report(
     .map_err(|reason| reason.as_str().to_string())
 }
 
+#[cfg(test)]
 fn bound_remote_attempt_effect_session(
     binding: &RemoteProductionAttemptBinding,
 ) -> Result<crunch_remote_core::effect::EffectSession<'_>, String> {
@@ -3643,6 +3746,7 @@ impl crunch_remote_app::TelemetryPort for ProductionTelemetryLogPort<'_> {
     }
 }
 
+#[cfg(test)]
 pub fn append_external_batch_attempt_diagnostic(
     state: &mut RemoteCoordinatorState,
     dispatch_id_blake3: &str,
@@ -3797,10 +3901,10 @@ impl crunch_remote_app::TelemetryEventsPort<crunch_build::distributed::RemoteTel
             });
         }
         let report = crate::remote_telemetry_export::export_remote_telemetry(self.config, events);
-        let failed = [report.intake.status, report.prometheus.status, report.otlp.status]
+        let has_failed_adapter = [report.intake.status, report.prometheus.status, report.otlp.status]
             .contains(&RemoteTelemetryAdapterStatus::Failed);
         self.report = Some(report);
-        if failed {
+        if has_failed_adapter {
             return Err(crunch_remote_app::PortError {
                 capability: crunch_remote_app::Capability::Telemetry,
                 reason: "remote-telemetry-export-adapter-failed".to_string(),
@@ -4088,7 +4192,7 @@ fn new_dispatch_decision(
         fence_generation,
         normalized_build_key,
         resource_fit: placement.resource_fit,
-        locality: placement.locality.clone(),
+        locality: placement.locality.clone().map(Box::new),
     })
 }
 
@@ -4402,7 +4506,7 @@ fn dispatch_decision_from_attempt(
         fence_generation: attempt.fence_generation,
         normalized_build_key: identity.normalized_build_key.to_string(),
         resource_fit,
-        locality,
+        locality: locality.map(Box::new),
     }
 }
 
@@ -4766,6 +4870,7 @@ fn apply_attempt_payload_to_job(
     debug_assert_eq!(job.phase, coordinator_phase_for_attempt(next_attempt.phase));
 }
 
+#[cfg(test)]
 pub fn register_remote_workspace_policy(
     state: &mut RemoteCoordinatorState,
     endpoint_id: &str,
@@ -4888,6 +4993,7 @@ impl crunch_remote_app::LeasePort for ProductionWorkspaceLeasePort<'_> {
     }
 }
 
+#[cfg(test)]
 pub fn bind_and_acquire_remote_workspace(
     state: &mut RemoteCoordinatorState,
     job_id: &RemoteJobId,
@@ -5024,6 +5130,7 @@ pub fn remote_live_owner_nonce() -> Result<String, String> {
     Ok(format!("{now_unix_s}-{}", blake3::hash(&entropy).to_hex()))
 }
 
+#[cfg(test)]
 pub fn replay_coordinator_attempt_log(
     state: &RemoteCoordinatorState,
     job_id: &RemoteJobId,
@@ -5054,6 +5161,7 @@ pub fn terminate_coordinator_attempt(
     mark_coordinator_attempt_lost_with_diagnostic(state, binding, cause.failure_phase(), cause.as_str())
 }
 
+#[cfg(test)]
 pub fn mark_coordinator_attempt_lost(
     state: &mut RemoteCoordinatorState,
     binding: &RemoteProductionAttemptBinding,
@@ -5186,7 +5294,7 @@ fn command_client_frames(
                 trace_context = context.clone();
             }
             RemoteFrame::AuthTicket { auth: value } => auth = Some(value.clone()),
-            RemoteFrame::BuildRequest { request: value } => request = Some(value.clone()),
+            RemoteFrame::BuildRequest { request: value } => request = Some((**value).clone()),
             RemoteFrame::InputManifest { manifest: value } => input_manifest = Some(value.clone()),
             _ => {}
         }
@@ -5623,9 +5731,11 @@ fn run_remote_production_client_protocol(
         let mut progress = open_remote_production_client(
             &mut io,
             &context,
-            hello,
-            trace_context,
-            input_manifest,
+            RemoteProductionClientOpeningFrames {
+                hello,
+                trace_context,
+                input_manifest,
+            },
             &mut effect_session,
         )?;
         let streaming_output = receive_remote_production_output(&mut io, &context, &mut progress, &mut effect_session)?;
@@ -5645,14 +5755,23 @@ fn run_remote_production_client_protocol(
     Ok(transcript)
 }
 
-fn open_remote_production_client(
-    io: &mut RemoteProductionClientIo<'_>,
-    context: &RemoteProductionClientContext<'_>,
+struct RemoteProductionClientOpeningFrames {
     hello: RemoteHello,
     trace_context: Option<RemoteTraceContext>,
     input_manifest: RemoteInputManifest,
+}
+
+fn open_remote_production_client(
+    io: &mut RemoteProductionClientIo<'_>,
+    context: &RemoteProductionClientContext<'_>,
+    opening: RemoteProductionClientOpeningFrames,
     effect_session: &mut crunch_remote_core::effect::EffectSession<'_>,
 ) -> Result<RemoteProductionClientProgress, String> {
+    let RemoteProductionClientOpeningFrames {
+        hello,
+        trace_context,
+        input_manifest,
+    } = opening;
     validate_current_production_attempt(&context.production.state_dir, context.attempt)?;
     let is_trace_negotiated = hello.capabilities.iter().any(|capability| capability == REMOTE_TRACE_CONTEXT_CAPABILITY);
     write_remote_production_control_frame(&mut io.stdin, &RemoteFrame::Hello { hello }, effect_session)?;
@@ -5673,7 +5792,7 @@ fn open_remote_production_client(
     write_remote_production_control_frame(
         &mut io.stdin,
         &RemoteFrame::BuildRequest {
-            request: context.request.clone(),
+            request: Box::new(context.request.clone()),
         },
         effect_session,
     )?;
@@ -6188,44 +6307,15 @@ fn run_production_stdio_remote_child(
     let (protocol_tx, protocol_rx) = std::sync::mpsc::sync_channel(1);
     let command_owned = command.clone();
     let production_owned = production.clone();
-    thread::spawn(move || {
+    let protocol_handle = thread::spawn(move || {
         let result = run_remote_production_client_protocol(stdin, stdout, command_owned, production_owned);
         let _delivery_result = protocol_tx.send(result);
     });
     let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
-    thread::spawn(move || {
+    let stderr_handle = thread::spawn(move || {
         let _delivery_result = stderr_tx.send(drain_bounded_pipe(stderr, MAX_REMOTE_STDIO_STDERR_BYTES));
     });
-    let protocol_deadline = std::time::Instant::now() + Duration::from_secs(command.timeout_secs);
-    let protocol_result = loop {
-        let cancel = match gateway::local_cancel_requested(command) {
-            Ok(cancel) => cancel,
-            Err(error) => {
-                terminate_remote_child_tree(&mut child)?;
-                return Err(error);
-            }
-        };
-        if cancel {
-            terminate_remote_child_tree(&mut child)?;
-            gateway::confirm_local_teardown(command)?;
-            return Err(RunError::Internal("gateway-attempt-cancelled-after-teardown".into()));
-        }
-        if std::time::Instant::now() >= protocol_deadline {
-            terminate_remote_child_tree(&mut child)?;
-            return Err(RunError::Internal(format!(
-                "stdio remote child timed out after {} seconds phase={:?}",
-                command.timeout_secs,
-                RemoteFailurePhase::TransportSetup
-            )));
-        }
-        match protocol_rx.recv_timeout(Duration::from_millis(REMOTE_CHILD_POLL_INTERVAL_MS)) {
-            Ok(result) => break result,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break Err("remote-production-protocol-thread-disconnected".to_string());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    };
+    let protocol_result = poll_production_stdio_protocol(&mut child, command, &protocol_rx)?;
     let status = if protocol_result.is_err() {
         terminate_remote_child_tree(&mut child)?;
         None
@@ -6237,6 +6327,10 @@ fn run_production_stdio_remote_child(
         .recv_timeout(teardown_timeout_secs)
         .map_err(|_| RunError::Internal("stdio remote child stderr teardown timed out".to_string()))?
         .map_err(RunError::Internal)?;
+    join_remote_child_threads(RemoteChildThreads {
+        protocol: protocol_handle,
+        stderr: stderr_handle,
+    })?;
     if let Some(status) = status
         && !status.success()
     {
@@ -6247,6 +6341,58 @@ fn run_production_stdio_remote_child(
         )));
     }
     finalize_remote_child_transcript(protocol_result, stderr, stderr_exceeded, command.binding)
+}
+
+struct RemoteChildThreads {
+    protocol: thread::JoinHandle<()>,
+    stderr: thread::JoinHandle<()>,
+}
+
+fn join_remote_child_threads(threads: RemoteChildThreads) -> Result<(), RunError> {
+    if threads.protocol.join().is_err() {
+        return Err(RunError::Internal("stdio remote protocol thread panicked".to_string()));
+    }
+    if threads.stderr.join().is_err() {
+        return Err(RunError::Internal("stdio remote stderr thread panicked".to_string()));
+    }
+    Ok(())
+}
+
+fn poll_production_stdio_protocol(
+    child: &mut std::process::Child,
+    command: &RemoteStdioCommand,
+    protocol_rx: &std::sync::mpsc::Receiver<Result<RemoteStdioTranscript, String>>,
+) -> Result<Result<RemoteStdioTranscript, String>, RunError> {
+    let protocol_deadline = crate::host_environment::monotonic_now() + Duration::from_secs(command.timeout_secs);
+    loop {
+        let is_cancelled = match gateway::local_cancel_requested(command) {
+            Ok(is_cancelled) => is_cancelled,
+            Err(error) => {
+                terminate_remote_child_tree(child)?;
+                return Err(error);
+            }
+        };
+        if is_cancelled {
+            terminate_remote_child_tree(child)?;
+            gateway::confirm_local_teardown(command)?;
+            return Err(RunError::Internal("gateway-attempt-cancelled-after-teardown".into()));
+        }
+        if crate::host_environment::monotonic_now() >= protocol_deadline {
+            terminate_remote_child_tree(child)?;
+            return Err(RunError::Internal(format!(
+                "stdio remote child timed out after {} seconds phase={:?}",
+                command.timeout_secs,
+                RemoteFailurePhase::TransportSetup
+            )));
+        }
+        match protocol_rx.recv_timeout(Duration::from_millis(REMOTE_CHILD_POLL_INTERVAL_MS)) {
+            Ok(result) => return Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(Err("remote-production-protocol-thread-disconnected".to_string()));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 fn finalize_remote_child_transcript(
@@ -6281,38 +6427,49 @@ struct ProductionClientExchangePort<'a> {
     kill: Option<RemoteChildKillSlot>,
 }
 
+fn validate_exchange_request(
+    command: &RemoteStdioCommand,
+    exchange: &crunch_remote_app::ClientExchangeCommand<'_>,
+) -> Result<(), String> {
+    if exchange.timeout_secs != command.timeout_secs
+        || usize::try_from(exchange.frames_max).ok() != Some(MAX_REMOTE_STDIO_FRAME_COUNT)
+    {
+        return Err("remote-transport-exchange-command-limits-mismatch".to_string());
+    }
+    let request = command.input_frames.iter().find_map(|frame| {
+        if let RemoteFrame::BuildRequest { request } = frame {
+            Some(request.as_ref())
+        } else {
+            None
+        }
+    });
+    if let Some(request) = request {
+        if request.request_id != exchange.request_id {
+            return Err("remote-transport-exchange-request-mismatch".to_string());
+        }
+        if command.production_transfer.is_some() && request.production_attempt.is_none() {
+            return Err("remote-transport-exchange-production-attempt-missing".to_string());
+        }
+        if let Some(attempt) = request.production_attempt.as_ref()
+            && (attempt.job_id != *exchange.job_id
+                || attempt.attempt_id != *exchange.attempt_id
+                || attempt.fence_generation != exchange.fence_generation)
+        {
+            return Err("remote-transport-exchange-attempt-fence-mismatch".to_string());
+        }
+    } else if command.production_transfer.is_some() {
+        return Err("remote-transport-exchange-production-request-missing".to_string());
+    }
+    Ok(())
+}
+
 impl crunch_remote_app::ClientExchangePort for ProductionClientExchangePort<'_> {
     fn exchange<'a>(
         &mut self,
         exchange: crunch_remote_app::ClientExchangeCommand<'a>,
     ) -> Result<crunch_remote_app::ClientExchangeFacts<'a>, crunch_remote_app::PortError> {
         let run = || -> Result<RemoteStdioTranscript, String> {
-            if exchange.timeout_secs != self.command.timeout_secs
-                || exchange.frames_max != u32::try_from(MAX_REMOTE_STDIO_FRAME_COUNT).unwrap_or(u32::MAX)
-            {
-                return Err("remote-transport-exchange-command-limits-mismatch".to_string());
-            }
-            let request = self.command.input_frames.iter().find_map(|frame| match frame {
-                RemoteFrame::BuildRequest { request } => Some(request),
-                _ => None,
-            });
-            if let Some(request) = request {
-                if request.request_id != exchange.request_id {
-                    return Err("remote-transport-exchange-request-mismatch".to_string());
-                }
-                if self.command.production_transfer.is_some() && request.production_attempt.is_none() {
-                    return Err("remote-transport-exchange-production-attempt-missing".to_string());
-                }
-                if let Some(attempt) = request.production_attempt.as_ref()
-                    && (attempt.job_id != *exchange.job_id
-                        || attempt.attempt_id != *exchange.attempt_id
-                        || attempt.fence_generation != exchange.fence_generation)
-                {
-                    return Err("remote-transport-exchange-attempt-fence-mismatch".to_string());
-                }
-            } else if self.command.production_transfer.is_some() {
-                return Err("remote-transport-exchange-production-request-missing".to_string());
-            }
+            validate_exchange_request(self.command, &exchange)?;
             let transcript =
                 run_stdio_remote_child_physical(self.command, self.kill.as_ref()).map_err(|error| error.to_string())?;
             if let Some(streaming) = transcript.streaming_output.as_ref() {
@@ -6336,7 +6493,7 @@ impl crunch_remote_app::ClientExchangePort for ProductionClientExchangePort<'_> 
             capability: crunch_remote_app::Capability::Transport,
             reason,
         })?;
-        let final_receipt_received = matches!(
+        let is_final_receipt_received = matches!(
             transcript.frames.last(),
             Some(RemoteFrame::Done { request_id }) if request_id == exchange.request_id
         );
@@ -6351,7 +6508,7 @@ impl crunch_remote_app::ClientExchangePort for ProductionClientExchangePort<'_> 
             attempt_id: exchange.attempt_id,
             fence_generation: exchange.fence_generation,
             received_frames,
-            final_receipt_received,
+            final_receipt_received: is_final_receipt_received,
             child_exit_success: true,
         })
     }
@@ -6400,13 +6557,15 @@ pub fn run_stdio_remote_child_with_kill(
         transcript: None,
         kill: kill.cloned(),
     };
+    let frames_max = u32::try_from(MAX_REMOTE_STDIO_FRAME_COUNT)
+        .map_err(|_| RunError::Internal("remote-transport-exchange-frame-limit-overflow".to_string()))?;
     crunch_remote_app::exchange_client(session, &mut port, crunch_remote_app::ClientExchangeCommand {
         request_id,
         job_id: binding.job_id,
         attempt_id: binding.attempt_id,
         fence_generation: binding.fence_generation,
         timeout_secs: command.timeout_secs,
-        frames_max: u32::try_from(MAX_REMOTE_STDIO_FRAME_COUNT).unwrap_or(u32::MAX),
+        frames_max,
     })
     .map_err(|error| RunError::Internal(remote_application_error(error)))?;
     port.transcript
@@ -6529,7 +6688,7 @@ fn read_remote_ticket_credential_from_owned_fd_with_timeout(
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err("remote-ticket-input-nonblocking-setup-failed".to_string());
     }
-    let deadline = std::time::Instant::now()
+    let deadline = crate::host_environment::monotonic_now()
         .checked_add(timeout)
         .ok_or_else(|| "remote-ticket-input-deadline-overflow".to_string())?;
     let credential_capacity = usize::try_from(REMOTE_TICKET_CREDENTIAL_BYTES_MAX)
@@ -6538,13 +6697,43 @@ fn read_remote_ticket_credential_from_owned_fd_with_timeout(
     let allocation_capacity = bytes.capacity();
     assert!(allocation_capacity >= credential_capacity);
     let mut chunk = zeroize::Zeroizing::new([0_u8; REMOTE_TICKET_CREDENTIAL_READ_CHUNK_BYTES]);
+    while let Some(read_count) = poll_and_read_ticket_credential_chunk(fd, deadline, &mut chunk[..])? {
+        let next_len =
+            bytes.len().checked_add(read_count).ok_or_else(|| "remote-ticket-input-size-invalid".to_string())?;
+        if next_len > credential_capacity {
+            return Err("remote-ticket-input-size-limit-exceeded".to_string());
+        }
+        bytes.extend_from_slice(&chunk[..read_count]);
+        assert_eq!(bytes.capacity(), allocation_capacity);
+    }
+    drop(file);
+    let value = std::str::from_utf8(&bytes).map_err(|_| "remote-ticket-input-utf8-invalid".to_string())?;
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        return Err("remote-ticket-input-format-invalid".to_string());
+    }
+    parse_remote_ticket_credential(value)
+}
+
+#[cfg(unix)]
+fn poll_and_read_ticket_credential_chunk(
+    fd: i32,
+    deadline: crate::host_environment::MonotonicInstant,
+    chunk: &mut [u8],
+) -> Result<Option<usize>, String> {
     loop {
-        let now = std::time::Instant::now();
+        let now = crate::host_environment::monotonic_now();
         if now >= deadline {
             return Err("remote-ticket-input-read-timeout".to_string());
         }
         let remaining_ms = deadline.saturating_duration_since(now).as_millis().max(1);
-        let poll_timeout_ms = i32::try_from(remaining_ms.min(i32::MAX as u128)).unwrap_or(i32::MAX);
+        let max_poll_ms = u128::from(i32::MAX.unsigned_abs());
+        let poll_timeout_ms = if remaining_ms >= max_poll_ms {
+            i32::MAX
+        } else {
+            i32::try_from(remaining_ms).map_err(|_| "remote-ticket-input-timeout-invalid".to_string())?
+        };
         let mut poll_fd = libc::pollfd {
             fd,
             events: libc::POLLIN | libc::POLLHUP,
@@ -6565,7 +6754,7 @@ fn read_remote_ticket_credential_from_owned_fd_with_timeout(
         }
         let read_count = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
         if read_count == 0 {
-            break;
+            return Ok(None);
         }
         if read_count < 0 {
             let kind = std::io::Error::last_os_error().kind();
@@ -6575,22 +6764,8 @@ fn read_remote_ticket_credential_from_owned_fd_with_timeout(
             return Err("remote-ticket-input-read-failed".to_string());
         }
         let read_count = usize::try_from(read_count).map_err(|_| "remote-ticket-input-size-invalid".to_string())?;
-        let next_len =
-            bytes.len().checked_add(read_count).ok_or_else(|| "remote-ticket-input-size-invalid".to_string())?;
-        if next_len > credential_capacity {
-            return Err("remote-ticket-input-size-limit-exceeded".to_string());
-        }
-        bytes.extend_from_slice(&chunk[..read_count]);
-        assert_eq!(bytes.capacity(), allocation_capacity);
+        return Ok(Some(read_count));
     }
-    drop(file);
-    let value = std::str::from_utf8(&bytes).map_err(|_| "remote-ticket-input-utf8-invalid".to_string())?;
-    let value = value.strip_suffix('\n').unwrap_or(value);
-    let value = value.strip_suffix('\r').unwrap_or(value);
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
-        return Err("remote-ticket-input-format-invalid".to_string());
-    }
-    parse_remote_ticket_credential(value)
 }
 
 #[cfg(not(unix))]
@@ -6598,6 +6773,7 @@ pub fn read_remote_ticket_credential_from_owned_fd(_fd: i32) -> Result<RemoteTic
     Err("remote-ticket-input-fd-unsupported".to_string())
 }
 
+#[cfg(test)]
 pub fn plan_remote_builder_frames(
     builder: &RemoteLoopbackBuilder,
     ticket: &mut RemoteTicket,
@@ -6608,6 +6784,7 @@ pub fn plan_remote_builder_frames(
     plan_remote_builder_frames_with_executor(builder, ticket, client_frames, client_transfer, &executor)
 }
 
+#[cfg(test)]
 pub fn plan_remote_builder_frames_with_executor(
     builder: &RemoteLoopbackBuilder,
     ticket: &mut RemoteTicket,
@@ -6620,14 +6797,14 @@ pub fn plan_remote_builder_frames_with_executor(
         server_now_unix_s: ticket.created_unix_s.saturating_add(1),
         authenticated_client_endpoint: authenticated_client_endpoint.as_deref(),
     };
-    plan_remote_builder_frames_with_executor_and_auth_facts(
+    plan_remote_builder_frames_with_executor_and_auth_facts(RemoteBuilderFramePlanInput {
         builder,
         ticket,
         client_frames,
         client_transfer,
         executor,
         service_facts,
-    )
+    })
 }
 
 struct RemoteBuilderAdmission<'a> {
@@ -6702,19 +6879,31 @@ fn execute_remote_builder_admission(
     Ok(response)
 }
 
-fn plan_remote_builder_frames_with_executor_and_auth_facts(
-    builder: &RemoteLoopbackBuilder,
-    ticket: &mut RemoteTicket,
-    client_frames: &[RemoteFrame],
+#[cfg(test)]
+struct RemoteBuilderFramePlanInput<'a> {
+    builder: &'a RemoteLoopbackBuilder,
+    ticket: &'a mut RemoteTicket,
+    client_frames: &'a [RemoteFrame],
     client_transfer: RemoteTransferCapabilities,
-    executor: &dyn RemoteBuildExecutor,
-    service_facts: RemoteTicketAuthFacts<'_>,
-) -> Result<RemoteBuilderFrameResponse, String> {
-    let admission =
-        admit_remote_builder_frames_with_auth_facts(builder, ticket, client_frames, client_transfer, service_facts)?;
-    execute_remote_builder_admission(builder, admission, executor)
+    executor: &'a dyn RemoteBuildExecutor,
+    service_facts: RemoteTicketAuthFacts<'a>,
 }
 
+#[cfg(test)]
+fn plan_remote_builder_frames_with_executor_and_auth_facts(
+    input: RemoteBuilderFramePlanInput<'_>,
+) -> Result<RemoteBuilderFrameResponse, String> {
+    let admission = admit_remote_builder_frames_with_auth_facts(
+        input.builder,
+        input.ticket,
+        input.client_frames,
+        input.client_transfer,
+        input.service_facts,
+    )?;
+    execute_remote_builder_admission(input.builder, admission, input.executor)
+}
+
+#[cfg(test)]
 pub fn serve_stdio_remote_once(
     reader: impl Read,
     mut writer: impl Write,
@@ -6729,6 +6918,7 @@ pub fn serve_stdio_remote_once(
     Ok(response)
 }
 
+#[cfg(test)]
 pub fn plan_stdio_remote_once_from_state(
     reader: impl Read,
     builder: &RemoteLoopbackBuilder,
@@ -6740,6 +6930,7 @@ pub fn plan_stdio_remote_once_from_state(
     plan_remote_builder_frames_from_state(builder, state, &client_frames, client_transfer)
 }
 
+#[cfg(test)]
 pub fn plan_stdio_remote_once_from_state_with_executor(
     reader: impl Read,
     builder: &RemoteLoopbackBuilder,
@@ -6752,6 +6943,7 @@ pub fn plan_stdio_remote_once_from_state_with_executor(
     plan_remote_builder_frames_from_state_with_executor(builder, state, &client_frames, client_transfer, executor)
 }
 
+#[cfg(test)]
 pub fn plan_remote_builder_frames_from_state(
     builder: &RemoteLoopbackBuilder,
     state: &mut RemoteTicketState,
@@ -6762,6 +6954,7 @@ pub fn plan_remote_builder_frames_from_state(
     plan_remote_builder_frames_from_state_with_executor(builder, state, client_frames, client_transfer, &executor)
 }
 
+#[cfg(test)]
 pub fn plan_remote_builder_frames_from_state_with_executor(
     builder: &RemoteLoopbackBuilder,
     state: &mut RemoteTicketState,
@@ -7110,6 +7303,7 @@ fn preflight_fenced_output_report(
     }
 }
 
+#[cfg(test)]
 pub async fn import_admitted_remote_outputs(
     store: &mut crunch_store::StoreHandle,
     request: &ConcreteBuildRequest,
@@ -7123,41 +7317,28 @@ pub async fn import_admitted_remote_outputs(
     let actions = plan_remote_output_import_actions(request, admission)?;
     let mut session = crunch_remote_core::effect::EffectSession::new(&admission.request_id)
         .map_err(|reason| format!("remote-effect-{reason:?}"))?;
-    persist_remote_output_actions(&mut session, store, admission, actions, is_root, root_source).await
-}
-
-struct AdmittedRemoteStdioOutputImportInput<'a, 'session> {
-    session: &'a mut crunch_remote_core::effect::EffectSession<'session>,
-    store: &'a mut crunch_store::StoreHandle,
-    request: &'a ConcreteBuildRequest,
-    admission: &'a RemoteOutputAdmissionReport,
-    transcript: &'a RemoteStdioTranscript,
-    is_root: bool,
-    root_source: Option<crunch_store::GcRootSource>,
-}
-
-pub async fn import_admitted_remote_stdio_outputs(
-    session: &mut crunch_remote_core::effect::EffectSession<'_>,
-    store: &mut crunch_store::StoreHandle,
-    request: &ConcreteBuildRequest,
-    admission: &RemoteOutputAdmissionReport,
-    transcript: &RemoteStdioTranscript,
-    is_root: bool,
-    root_source: Option<crunch_store::GcRootSource>,
-) -> Result<RemoteOutputImportReport, String> {
-    import_admitted_remote_stdio_outputs_core(AdmittedRemoteStdioOutputImportInput {
-        session,
+    persist_remote_output_actions(PersistRemoteOutputActionsInput {
+        session: &mut session,
         store,
-        request,
         admission,
-        transcript,
+        actions,
         is_root,
         root_source,
     })
     .await
 }
 
-async fn import_admitted_remote_stdio_outputs_core(
+pub struct AdmittedRemoteStdioOutputImportInput<'a, 'session> {
+    pub session: &'a mut crunch_remote_core::effect::EffectSession<'session>,
+    pub store: &'a mut crunch_store::StoreHandle,
+    pub request: &'a ConcreteBuildRequest,
+    pub admission: &'a RemoteOutputAdmissionReport,
+    pub transcript: &'a RemoteStdioTranscript,
+    pub is_root: bool,
+    pub root_source: Option<crunch_store::GcRootSource>,
+}
+
+pub async fn import_admitted_remote_stdio_outputs(
     input: AdmittedRemoteStdioOutputImportInput<'_, '_>,
 ) -> Result<RemoteOutputImportReport, String> {
     let Some(streaming) = input.transcript.streaming_output.as_ref() else {
@@ -7165,14 +7346,14 @@ async fn import_admitted_remote_stdio_outputs_core(
             return Err("remote-streamed-output-requires-receiver-root".to_string());
         }
         let actions = plan_remote_output_import_actions(input.request, input.admission)?;
-        return persist_remote_output_actions(
-            input.session,
-            input.store,
-            input.admission,
+        return persist_remote_output_actions(PersistRemoteOutputActionsInput {
+            session: input.session,
+            store: input.store,
+            admission: input.admission,
             actions,
-            input.is_root,
-            input.root_source,
-        )
+            is_root: input.is_root,
+            root_source: input.root_source,
+        })
         .await;
     };
     let policy = input
@@ -7200,28 +7381,40 @@ async fn import_admitted_remote_stdio_outputs_core(
         action.nar_payload = None;
         actions.push(action);
     }
-    let output_receipt = persist_remote_output_actions(
-        input.session,
-        input.store,
-        input.admission,
+    let output_receipt = persist_remote_output_actions(PersistRemoteOutputActionsInput {
+        session: input.session,
+        store: input.store,
+        admission: input.admission,
         actions,
-        input.is_root,
-        input.root_source,
-    )
+        is_root: input.is_root,
+        root_source: input.root_source,
+    })
     .await?;
     debug_assert_eq!(output_receipt.request_id, input.admission.request_id);
     debug_assert_eq!(output_receipt.outputs.len(), input.admission.outputs.len());
     Ok(output_receipt)
 }
 
-async fn persist_remote_output_actions(
-    session: &mut crunch_remote_core::effect::EffectSession<'_>,
-    store: &mut crunch_store::StoreHandle,
-    admission: &RemoteOutputAdmissionReport,
+struct PersistRemoteOutputActionsInput<'a, 'session> {
+    session: &'a mut crunch_remote_core::effect::EffectSession<'session>,
+    store: &'a mut crunch_store::StoreHandle,
+    admission: &'a RemoteOutputAdmissionReport,
     actions: Vec<RemoteOutputImportAction>,
     is_root: bool,
     root_source: Option<crunch_store::GcRootSource>,
+}
+
+async fn persist_remote_output_actions(
+    input: PersistRemoteOutputActionsInput<'_, '_>,
 ) -> Result<RemoteOutputImportReport, String> {
+    let PersistRemoteOutputActionsInput {
+        session,
+        store,
+        admission,
+        actions,
+        is_root,
+        root_source,
+    } = input;
     let mut port = ProductionStoreAdmissionPort {
         store,
         admission,
@@ -7270,7 +7463,7 @@ impl crunch_remote_app::StoreAdmissionPort for ProductionStoreAdmissionPort<'_> 
         request_id: &str,
         mut outputs: impl ExactSizeIterator<Item = crunch_remote_app::OutputFacts<'a>>,
     ) -> Result<crunch_remote_app::StoreAdmissionFacts, crunch_remote_app::StoreAdmissionFailure> {
-        let output_bindings_match = outputs.len() == self.actions.len()
+        let has_matching_output_bindings = outputs.len() == self.actions.len()
             && self.actions.iter().all(|action| {
                 let Some(facts) = outputs.next() else {
                     return false;
@@ -7281,7 +7474,7 @@ impl crunch_remote_app::StoreAdmissionPort for ProductionStoreAdmissionPort<'_> 
                     && facts.nar_size_bytes == action.path_info.nar_size
             })
             && outputs.next().is_none();
-        if request_id != self.admission.request_id || !output_bindings_match {
+        if request_id != self.admission.request_id || !has_matching_output_bindings {
             return Err(crunch_remote_app::StoreAdmissionFailure {
                 error: crunch_remote_app::PortError {
                     capability: crunch_remote_app::Capability::StoreAdmission,
@@ -7293,6 +7486,7 @@ impl crunch_remote_app::StoreAdmissionPort for ProductionStoreAdmissionPort<'_> 
         }
         let store_substitution = remote_transfer_to_store_report(&self.admission.transfer);
         let mut output_receipts = Vec::with_capacity(self.actions.len());
+        let mut persisted_outputs = 0_u32;
         for action in self.actions {
             let stored = persist_remote_output_action(self.store, action, self.is_root, self.root_source)
                 .await
@@ -7301,30 +7495,29 @@ impl crunch_remote_app::StoreAdmissionPort for ProductionStoreAdmissionPort<'_> 
                         capability: crunch_remote_app::Capability::StoreAdmission,
                         reason,
                     },
-                    persisted_outputs: u32::try_from(output_receipts.len()).unwrap_or(u32::MAX),
+                    persisted_outputs,
                     current_output_may_be_durable: true,
                 })?;
             self.store
                 .record_verified_output_substitution_report(&action.store_path, store_substitution.clone());
             output_receipts.push(imported_remote_output_report(self.store, action, &stored));
+            persisted_outputs =
+                persisted_outputs.checked_add(1).ok_or_else(|| crunch_remote_app::StoreAdmissionFailure {
+                    error: crunch_remote_app::PortError {
+                        capability: crunch_remote_app::Capability::StoreAdmission,
+                        reason: "remote-output-store-admission-count-overflow".to_string(),
+                    },
+                    persisted_outputs,
+                    current_output_may_be_durable: true,
+                })?;
         }
-        let count = u32::try_from(output_receipts.len()).map_err(|_| crunch_remote_app::StoreAdmissionFailure {
-            error: crunch_remote_app::PortError {
-                capability: crunch_remote_app::Capability::StoreAdmission,
-                reason: "remote-output-store-admission-count-overflow".to_string(),
-            },
-            persisted_outputs: u32::MAX,
-            current_output_may_be_durable: true,
-        })?;
         self.admitted = Some(RemoteOutputImportReport {
             request_id: self.admission.request_id.clone(),
             store_prefix: self.admission.store_prefix.clone(),
             outputs: output_receipts,
             transfer: self.admission.transfer.clone(),
         });
-        Ok(crunch_remote_app::StoreAdmissionFacts {
-            persisted_outputs: count,
-        })
+        Ok(crunch_remote_app::StoreAdmissionFacts { persisted_outputs })
     }
 }
 
@@ -7457,13 +7650,14 @@ impl RemoteCoordinatorMutationGuard {
         debug_assert!(!COORDINATOR_MUTATION_LOCK_POLL.is_zero());
         debug_assert!(COORDINATOR_MUTATION_LOCK_WAIT >= COORDINATOR_MUTATION_LOCK_POLL);
         let file = open_coordinator_mutation_lock(state_dir)?;
-        let started = std::time::Instant::now();
+        let started = crate::host_environment::monotonic_now();
         loop {
             match FileExt::try_lock_exclusive(&file) {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
-                        && started.elapsed() < COORDINATOR_MUTATION_LOCK_WAIT =>
+                        && crate::host_environment::monotonic_now().saturating_duration_since(started)
+                            < COORDINATOR_MUTATION_LOCK_WAIT =>
                 {
                     thread::sleep(COORDINATOR_MUTATION_LOCK_POLL);
                 }
@@ -7846,21 +8040,23 @@ pub fn cmd_remote(
     let state_dir = &ctx.resolved_state_dir;
     let store_prefix = ctx.store_prefix.as_str();
     let backend = ctx.store_backend;
-    let json_output = ctx.json;
+    let is_json_output = ctx.json;
     match action {
         #[cfg(target_os = "linux")]
         crate::RemoteAction::Gateway { action } => crate::nix_gateway::api_host::command(ctx, action),
         crate::RemoteAction::UsageExecutor => usage_child::run_stdio_executor_child().map_err(RunError::Internal),
-        crate::RemoteAction::Ticket { action } => cmd_remote_ticket(action, state_dir, json_output),
+        crate::RemoteAction::Ticket { action } => ticket_cli::cmd_remote_ticket(action, state_dir, is_json_output),
         crate::RemoteAction::Status {
             endpoint_id,
             concurrency,
-        } => cmd_remote_status(endpoint_id, concurrency, state_dir, json_output),
+        } => cmd_remote_status(endpoint_id, concurrency, state_dir, is_json_output),
         crate::RemoteAction::Debug { action } => {
-            crate::remote_failure_debug::cmd_remote_failure_debug(action, state_dir, json_output)
+            crate::remote_failure_debug::cmd_remote_failure_debug(action, state_dir, is_json_output)
         }
         crate::RemoteAction::Live { action } => crate::run_remote_live_command(ctx, action),
-        crate::RemoteAction::Pool { action } => crate::remote_build::pool_config::cmd_remote_pool(action, json_output),
+        crate::RemoteAction::Pool { action } => {
+            crate::remote_build::pool_config::cmd_remote_pool(action, is_json_output)
+        }
         crate::RemoteAction::Serve {
             endpoint_id,
             binding,
@@ -7885,7 +8081,7 @@ pub fn cmd_remote(
             usage_cgroup_root,
             backend,
             store_prefix,
-            json_output,
+            json_output: is_json_output,
             secret_request: crate::remote_service_secrets::RemoteServiceSecretRequest {
                 manifest_path: secret_manifest,
                 profile: secret_profile,
@@ -8089,7 +8285,16 @@ fn serve_stdio_remote_production_once_with_commit(
     opening.1.max_upload_bytes = committed.max_upload_bytes;
     write_remote_production_admission(writer, context.builder, &opening.1, &mut session)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|err| format!("remote production runtime: {err}"))?;
-    let uploaded_bytes = receive_remote_production_inputs(reader, writer, context, &opening.1, &runtime, &mut session)?;
+    let uploaded_bytes = receive_remote_production_inputs(
+        reader,
+        writer,
+        context,
+        RemoteProductionInputsContext {
+            opening: &opening.1,
+            runtime: &runtime,
+        },
+        &mut session,
+    )?;
     send_remote_production_result(
         reader,
         writer,
@@ -8098,9 +8303,9 @@ fn serve_stdio_remote_production_once_with_commit(
             opening: &opening.1,
             runtime: &runtime,
             uploaded_bytes,
+            clock: &mut ProductionClockPort,
         },
         &mut session,
-        &mut ProductionClockPort,
     )?;
     debug_assert!(!opening.1.request.request_id.is_empty());
     debug_assert!(uploaded_bytes <= MAX_REMOTE_UPLOAD_BYTES);
@@ -8127,7 +8332,7 @@ fn read_remote_production_opening(
         _ => return Err("remote-auth-ticket-frame-invalid".to_string()),
     };
     let request = match read_expected_remote_frame(reader, RemoteFrameKind::BuildRequest)? {
-        RemoteFrame::BuildRequest { request } => request,
+        RemoteFrame::BuildRequest { request } => *request,
         _ => return Err("remote-build-request-frame-invalid".to_string()),
     };
     let config = context.binding_config.ok_or("remote-production-endpoint-binding-config-required")?;
@@ -8218,13 +8423,15 @@ fn commit_remote_ticket_admission(
         project_scope: &admission.binding().spec.scope,
     };
     commit_remote_ticket_admission_for_state(
-        context.credential_state_dir,
-        context.verifier_key,
-        context.authenticated_client_endpoint.as_deref(),
-        auth,
-        request,
+        CommitRemoteTicketAdmissionInput {
+            credential_state_dir: context.credential_state_dir,
+            verifier_key: context.verifier_key,
+            authenticated_client_endpoint: context.authenticated_client_endpoint.as_deref(),
+            auth,
+            request,
+            attenuation: Some(&attenuation),
+        },
         session,
-        Some(&attenuation),
     )
 }
 
@@ -8308,15 +8515,22 @@ impl crunch_remote_app::CredentialVerificationPort for ProductionTicketVerificat
     }
 }
 
+struct CommitRemoteTicketAdmissionInput<'a> {
+    credential_state_dir: &'a Path,
+    verifier_key: &'a std::sync::Arc<TicketVerifierKey>,
+    authenticated_client_endpoint: Option<&'a str>,
+    auth: &'a TicketAuthRequest,
+    request: &'a ConcreteBuildRequest,
+    attenuation: Option<&'a attenuated_admission::AttenuationAdmission<'a>>,
+}
+
 fn commit_remote_ticket_admission_for_state(
-    credential_state_dir: &Path,
-    verifier_key: &std::sync::Arc<TicketVerifierKey>,
-    authenticated_client_endpoint: Option<&str>,
-    auth: &TicketAuthRequest,
-    request: &ConcreteBuildRequest,
+    input: CommitRemoteTicketAdmissionInput<'_>,
     session: &mut crunch_remote_core::effect::EffectSession<'_>,
-    attenuation: Option<&attenuated_admission::AttenuationAdmission<'_>>,
 ) -> Result<CommittedRemoteTicketAdmission, String> {
+    let credential_state_dir = input.credential_state_dir;
+    let auth = input.auth;
+    let request = input.request;
     let _guard = crate::remote_credential_state::acquire_ticket_state_mutation_guard(credential_state_dir)
         .map_err(|error| error.to_string())?;
     let mut persistence = ProductionTicketPersistencePort {
@@ -8329,7 +8543,7 @@ fn commit_remote_ticket_admission_for_state(
         .map_err(remote_application_error)?;
     let mut state =
         persistence.loaded.take().ok_or_else(|| "remote-ticket-state-loaded-snapshot-missing".to_string())?;
-    state.bind_active_verifier_key(verifier_key);
+    state.bind_active_verifier_key(input.verifier_key);
     let server_now_unix_s = crunch_remote_app::observe_clock(session, &mut ProductionClockPort, &request.request_id)
         .map_err(remote_application_error)?;
     let ticket = state
@@ -8343,7 +8557,7 @@ fn commit_remote_ticket_admission_for_state(
             ticket,
             auth,
             now_unix_s: server_now_unix_s,
-            authenticated_client_endpoint,
+            authenticated_client_endpoint: input.authenticated_client_endpoint,
         },
         &request.request_id,
         auth.secret.as_bytes(),
@@ -8351,7 +8565,7 @@ fn commit_remote_ticket_admission_for_state(
     .map_err(remote_application_error)?;
     validate_concrete_request(request, ticket)?;
     let admitted_chain =
-        admit_attenuated_presentation_before_redemption(attenuation, auth, request, server_now_unix_s)?;
+        admit_attenuated_presentation_before_redemption(input.attenuation, auth, request, server_now_unix_s)?;
     let max_upload_bytes = ticket.max_upload_bytes;
     let redeemed = redeem_and_commit_ticket_state(&mut state, &auth.ticket_id, &mut |candidate| {
         let mut persistence = ProductionTicketPersistencePort {
@@ -8466,14 +8680,20 @@ fn read_remote_server_trace_context(
     Ok(health)
 }
 
+struct RemoteProductionInputsContext<'a> {
+    opening: &'a RemoteProductionServerOpening,
+    runtime: &'a tokio::runtime::Runtime,
+}
+
 fn receive_remote_production_inputs(
     reader: &mut impl Read,
     writer: &mut impl Write,
     context: &RemoteProductionServerContext<'_>,
-    opening: &RemoteProductionServerOpening,
-    runtime: &tokio::runtime::Runtime,
+    inputs: RemoteProductionInputsContext<'_>,
     session: &mut crunch_remote_core::effect::EffectSession<'_>,
 ) -> Result<u64, String> {
+    let opening = inputs.opening;
+    let runtime = inputs.runtime;
     let max_upload_bytes = opening.max_upload_bytes;
     let uploaded_bytes = if opening.request.input_refs.is_empty() {
         0
@@ -8659,7 +8879,7 @@ impl crunch_remote_app::ExecutorPort for ProductionExecutorPort<'_> {
         if command.request_id != self.request.request_id
             || command.plan_digest_blake3 != self.plan.plan_digest_blake3
             || command.upload_bytes != self.upload.byte_count
-            || command.expected_outputs != u32::try_from(self.request.expected_outputs.len()).unwrap_or(u32::MAX)
+            || usize::try_from(command.expected_outputs).ok() != Some(self.request.expected_outputs.len())
             || command.timeout_secs != self.request.build_time_limit_secs
         {
             return Err(crunch_remote_app::PortError {
@@ -8668,15 +8888,15 @@ impl crunch_remote_app::ExecutorPort for ProductionExecutorPort<'_> {
             });
         }
         let execution = match self.secret_request {
-            Some(secrets) => usage_child::execute_measured(
-                self.executor,
-                self.request,
-                self.plan,
-                self.upload,
-                self.created_unix_s,
+            Some(secrets) => usage_child::execute_measured(usage_child::MeasuredExecutionInput {
+                executor: self.executor,
+                request: self.request,
+                plan: self.plan,
+                upload: self.upload,
+                created_unix_s: self.created_unix_s,
                 secrets,
-                self.usage_cgroup_root,
-            )
+                usage_cgroup_root: self.usage_cgroup_root,
+            })
             .and_then(|measured| {
                 self.verified_usage = Some(measured.completion);
                 measured.outcome
@@ -8726,19 +8946,19 @@ fn remote_application_error(error: crunch_remote_app::ApplicationError) -> Strin
     }
 }
 
-struct RemoteProductionResultInput<'a> {
+struct RemoteProductionResultInput<'a, C> {
     opening: &'a RemoteProductionServerOpening,
     runtime: &'a tokio::runtime::Runtime,
     uploaded_bytes: u64,
+    clock: &'a mut C,
 }
 
-fn send_remote_production_result(
+fn send_remote_production_result<C: crunch_remote_app::ClockObservationPort>(
     reader: &mut impl Read,
     writer: &mut impl Write,
     context: &RemoteProductionServerContext<'_>,
-    input: RemoteProductionResultInput<'_>,
+    mut input: RemoteProductionResultInput<'_, C>,
     session: &mut crunch_remote_core::effect::EffectSession<'_>,
-    clock: &mut impl crunch_remote_app::ClockObservationPort,
 ) -> Result<(), String> {
     let opening = input.opening;
     let attempt = opening
@@ -8746,21 +8966,37 @@ fn send_remote_production_result(
         .production_attempt
         .as_ref()
         .ok_or_else(|| "remote-production-attempt-missing".to_string())?;
-    write_remote_production_control_frame(
+    write_remote_production_queued_and_started(writer, &opening.request.request_id, attempt, session)?;
+    let (execution, verified_usage) = execute_remote_production_build(writer, context, &mut input, attempt, session)?;
+    let mut prepared =
+        input
+            .runtime
+            .block_on(prepare_remote_production_output(context.executor, &opening.request, &execution))?;
+    prepared.result.usage =
+        sign_remote_production_usage(verified_usage, &prepared.result.output_digest_blake3, &context.executor.keypair)?;
+    send_remote_production_output_transfer(
+        reader,
         writer,
-        &RemoteFrame::BuildQueued {
-            request_id: opening.request.request_id.clone(),
-            session_id: attempt.attempt_id.as_str().to_string(),
+        context,
+        RemoteProductionOutputTransferInput {
+            opening,
+            prepared: &prepared,
         },
         session,
     )?;
-    write_remote_production_control_frame(
-        writer,
-        &RemoteFrame::BuildStarted {
-            request_id: opening.request.request_id.clone(),
-        },
-        session,
-    )?;
+    debug_assert!(is_blake3_hex_digest(&execution.output_digest_blake3));
+    debug_assert_eq!(execution.outputs.len(), opening.request.expected_outputs.len());
+    Ok(())
+}
+
+fn execute_remote_production_build<C: crunch_remote_app::ClockObservationPort>(
+    writer: &mut impl Write,
+    context: &RemoteProductionServerContext<'_>,
+    input: &mut RemoteProductionResultInput<'_, C>,
+    attempt: &RemoteProductionAttemptBinding,
+    session: &mut crunch_remote_core::effect::EffectSession<'_>,
+) -> Result<(RemoteExecutionOutcome, Option<usage::RemoteUsageCompletion>), String> {
+    let opening = input.opening;
     let plan = plan_remote_executable_request(&opening.request)?;
     let upload = RemoteInputUpload {
         request_id: opening.request.request_id.clone(),
@@ -8769,7 +9005,7 @@ fn send_remote_production_result(
         artifacts: Vec::new(),
         streamed: true,
     };
-    let created_unix_s = crunch_remote_app::observe_clock(session, clock, &opening.request.request_id)
+    let created_unix_s = crunch_remote_app::observe_clock(session, input.clock, &opening.request.request_id)
         .map_err(remote_application_error)?;
     let mut executor_port = ProductionExecutorPort {
         executor: context.executor,
@@ -8794,92 +9030,129 @@ fn send_remote_production_result(
     let facts = match facts {
         Ok(facts) => facts,
         Err(error) => {
-            let report = executor_port
-                .verified_usage
-                .take()
-                .map(|completion| {
-                    completion
-                        .bind_result(&usage::failure_result_digest(attempt, &opening.request.request_id))
-                        .and_then(|usage| usage.sign(&context.executor.keypair))
-                })
-                .transpose()?;
-            let worker_debug = match &error {
-                crunch_remote_app::ApplicationError::Port(port) => {
-                    crate::remote_failure_debug::parse_remote_worker_failure_debug_report(&port.reason)
-                }
-                crunch_remote_app::ApplicationError::Decision(_) => None,
-            };
-            write_remote_production_failure_report(
+            report_remote_production_execution_failure(
                 writer,
-                RemoteProtocolErrorFrame {
-                    phase: RemoteFailurePhase::BuildExecution,
-                    retry_class: RemoteRetryClass::BuildOutcome,
-                    message: format!(
-                        "remote-executor-failed{}",
-                        worker_debug.map_or_else(String::new, |reference| reference.render_fields())
-                    ),
-                    usage: report,
+                context,
+                opening,
+                RemoteExecutionFailureReportInput {
+                    attempt,
+                    verified_usage: executor_port.verified_usage.take(),
+                    error,
                 },
                 session,
             )?;
-            return Err(remote_application_error(error));
+            return Err("remote-execution-failure-report-unexpected-ok".to_string());
         }
     };
     let execution = executor_port
         .verified_outcome
         .take()
         .ok_or_else(|| "remote-execution-verified-outcome-missing".to_string())?;
-    debug_assert_eq!(facts.outputs as usize, execution.outputs.len());
-    let mut prepared =
-        input
-            .runtime
-            .block_on(prepare_remote_production_output(context.executor, &opening.request, &execution))?;
-    prepared.result.usage = executor_port
-        .verified_usage
-        .take()
-        .map(|completion| {
-            completion
-                .bind_result(&prepared.result.output_digest_blake3)
-                .and_then(|usage| usage.sign(&context.executor.keypair))
-        })
-        .transpose()?;
-    send_remote_production_output_transfer(reader, writer, context, opening, &prepared, session)?;
-    debug_assert!(is_blake3_hex_digest(&execution.output_digest_blake3));
-    debug_assert_eq!(execution.outputs.len(), opening.request.expected_outputs.len());
-    Ok(())
+    debug_assert_eq!(usize::try_from(facts.outputs).ok(), Some(execution.outputs.len()));
+    Ok((execution, executor_port.verified_usage.take()))
+}
+
+fn write_remote_production_queued_and_started(
+    writer: &mut impl Write,
+    request_id: &str,
+    attempt: &RemoteProductionAttemptBinding,
+    session: &mut crunch_remote_core::effect::EffectSession<'_>,
+) -> Result<(), String> {
+    write_remote_production_control_frame(
+        writer,
+        &RemoteFrame::BuildQueued {
+            request_id: request_id.to_string(),
+            session_id: attempt.attempt_id.as_str().to_string(),
+        },
+        session,
+    )?;
+    write_remote_production_control_frame(
+        writer,
+        &RemoteFrame::BuildStarted {
+            request_id: request_id.to_string(),
+        },
+        session,
+    )
+}
+
+fn sign_remote_production_usage(
+    verified_usage: Option<usage::RemoteUsageCompletion>,
+    result_digest: &str,
+    keypair: &crunch_build::KeyPair,
+) -> Result<Option<usage::RemoteSignedUsageReport>, String> {
+    verified_usage
+        .map(|completion| completion.bind_result(result_digest).and_then(|usage| usage.sign(keypair)))
+        .transpose()
+}
+
+struct RemoteExecutionFailureReportInput<'a> {
+    attempt: &'a RemoteProductionAttemptBinding,
+    verified_usage: Option<usage::RemoteUsageCompletion>,
+    error: crunch_remote_app::ApplicationError,
+}
+
+fn report_remote_production_execution_failure(
+    writer: &mut impl Write,
+    context: &RemoteProductionServerContext<'_>,
+    opening: &RemoteProductionServerOpening,
+    failure: RemoteExecutionFailureReportInput<'_>,
+    session: &mut crunch_remote_core::effect::EffectSession<'_>,
+) -> Result<(), String> {
+    let failure_digest = usage::failure_result_digest(failure.attempt, &opening.request.request_id);
+    let report = sign_remote_production_usage(failure.verified_usage, &failure_digest, &context.executor.keypair)?;
+    let worker_debug = match &failure.error {
+        crunch_remote_app::ApplicationError::Port(port) => {
+            crate::remote_failure_debug::parse_remote_worker_failure_debug_report(&port.reason)
+        }
+        crunch_remote_app::ApplicationError::Decision(_) => None,
+    };
+    write_remote_production_failure_report(
+        writer,
+        RemoteProtocolErrorFrame {
+            phase: RemoteFailurePhase::BuildExecution,
+            retry_class: RemoteRetryClass::BuildOutcome,
+            message: format!(
+                "remote-executor-failed{}",
+                worker_debug.map_or_else(String::new, |reference| reference.render_fields())
+            ),
+            usage: report,
+        },
+        session,
+    )?;
+    Err(remote_application_error(failure.error))
+}
+
+struct RemoteProductionOutputTransferInput<'a> {
+    opening: &'a RemoteProductionServerOpening,
+    prepared: &'a PreparedRemoteProductionOutput,
 }
 
 fn send_remote_production_output_transfer(
     reader: &mut impl Read,
     writer: &mut impl Write,
     context: &RemoteProductionServerContext<'_>,
-    opening: &RemoteProductionServerOpening,
-    prepared: &PreparedRemoteProductionOutput,
+    transfer: RemoteProductionOutputTransferInput<'_>,
     session: &mut crunch_remote_core::effect::EffectSession<'_>,
 ) -> Result<(), String> {
-    write_remote_production_control_frame(
-        writer,
-        &RemoteFrame::BuildFinished {
-            result: prepared.result.clone(),
-        },
-        session,
-    )?;
+    let opening = transfer.opening;
+    let prepared = transfer.prepared;
+    let finish_frame = RemoteFrame::BuildFinished {
+        result: prepared.result.clone(),
+    };
+    write_remote_production_control_frame(writer, &finish_frame, session)?;
     let client_transfer = remote_transfer_capabilities_from_labels(&opening.hello.capabilities);
     let (actual_mode, fallback_reason) =
         production_output_transfer_selection(client_transfer, context.builder.transfer_capabilities)?;
-    write_remote_production_control_frame(
-        writer,
-        &RemoteFrame::TransferManifest {
-            transfer: RemoteTransferManifestFrame {
-                direction: crate::remote_transfer::RemoteTransferDirection::Download,
-                manifest: prepared.transfer.manifest.manifest.clone(),
-                manifest_digest_blake3: prepared.transfer.manifest.digest_blake3.clone(),
-                actual_mode,
-                fallback_reason: fallback_reason.clone(),
-            },
+    let manifest_frame = RemoteFrame::TransferManifest {
+        transfer: RemoteTransferManifestFrame {
+            direction: crate::remote_transfer::RemoteTransferDirection::Download,
+            manifest: prepared.transfer.manifest.manifest.clone(),
+            manifest_digest_blake3: prepared.transfer.manifest.digest_blake3.clone(),
+            actual_mode,
+            fallback_reason: fallback_reason.clone(),
         },
-        session,
-    )?;
+    };
+    write_remote_production_control_frame(writer, &manifest_frame, session)?;
     let demand = match read_expected_remote_frame(reader, RemoteFrameKind::TransferDemand)? {
         RemoteFrame::TransferDemand { transfer } => transfer,
         _ => return Err("remote-transfer-demand-frame-invalid".to_string()),
@@ -8895,34 +9168,21 @@ fn send_remote_production_output_transfer(
         fallback_reason,
         wire_report: None,
     };
-    crunch_remote_app::transfer_outputs(
-        session,
-        &mut port,
-        &opening.request.request_id,
-        crunch_remote_app::TransferEffectLimits {
-            bytes_max: opening.policy.total_bytes_max,
-            time_secs_max: 0,
-        },
-    )
-    .map_err(remote_application_error)?;
-    let transfer_receipt = port
+    let limits = crunch_remote_app::TransferEffectLimits {
+        bytes_max: opening.policy.total_bytes_max,
+        time_secs_max: 0,
+    };
+    crunch_remote_app::transfer_outputs(session, &mut port, &opening.request.request_id, limits)
+        .map_err(remote_application_error)?;
+    let report = port
         .wire_report
         .take()
         .ok_or_else(|| "remote-output-transfer-verified-receipt-missing".to_string())?;
-    write_remote_production_control_frame(
-        writer,
-        &RemoteFrame::OutputTransferDone {
-            report: transfer_receipt,
-        },
-        session,
-    )?;
-    write_remote_production_control_frame(
-        writer,
-        &RemoteFrame::Done {
-            request_id: opening.request.request_id.clone(),
-        },
-        session,
-    )?;
+    write_remote_production_control_frame(writer, &RemoteFrame::OutputTransferDone { report }, session)?;
+    let done_frame = RemoteFrame::Done {
+        request_id: opening.request.request_id.clone(),
+    };
+    write_remote_production_control_frame(writer, &done_frame, session)?;
     debug_assert!(is_blake3_hex_digest(&prepared.result.output_digest_blake3));
     debug_assert_eq!(prepared.result.request_id, opening.request.request_id);
     Ok(())
@@ -9011,108 +9271,121 @@ fn cmd_remote_serve(input: RemoteServeCommandInput<'_>) -> Result<(), RunError> 
             // This is protocol metadata, not an observed service start or request.
             print_json_or_human(&remote_serve_metadata_json((&input.endpoint_id, "metadata-only")), input.json_output)
         }
-        crate::RemoteServeBinding::StdioOnce => {
-            let binding_config = if input.executor == crate::RemoteServeExecutor::LocalBuild {
-                let path = input
-                    .endpoint_binding_config
-                    .ok_or_else(|| RunError::Internal("remote-production-endpoint-binding-config-required".into()))?;
-                let config = endpoint_config::RemoteEndpointBindingConfig::load(path)?;
-                let startup_now = remote_cli_now_unix_s("remote-serve-startup").map_err(RunError::Internal)?;
-                let binding = config
-                    .build_endpoint(&input.endpoint_id)
-                    .ok_or_else(|| RunError::Internal("remote-production-endpoint-binding-mismatch".into()))?;
-                config.admit_build(&binding.endpoint_binding, startup_now, input.store_prefix)?;
-                Some(config)
-            } else {
-                None
-            };
-            if input.executor == crate::RemoteServeExecutor::LocalBuild {
-                crunch_store::StoreConfig::new(
-                    input.backend,
-                    input.execution_state_dir.to_path_buf(),
-                    input.output_dir.to_path_buf(),
-                    input.store_prefix.to_string(),
-                )
-                .preflight_backend_identity()
-                .map_err(|error| RunError::Internal(format!("remote-local-executor-open-store: {error}")))?;
-            }
-            let service_keys =
-                crate::remote_service_secrets::resolve_remote_service_keys_bounded(&input.secret_request)?;
-            let (builder_signing_key_id, local_executor) = remote_serve_executor(
-                RemoteServeExecutorInput {
-                    executor: input.executor,
-                    endpoint_id: &input.endpoint_id,
-                    fixture_signing_key_id: input.fixture_signing_key_id,
-                    output_dir: input.output_dir,
-                    coordinator_state_dir: input.state_dir,
-                    state_dir: input.execution_state_dir,
-                    backend: input.backend,
-                    store_prefix: input.store_prefix,
-                },
-                service_keys.result_signing_key,
-            )?;
-            let builder = RemoteLoopbackBuilder {
-                endpoint_id: input.endpoint_id,
-                store_prefix: input.store_prefix.to_string(),
-                supported_capabilities: vec![
-                    "delta".to_string(),
-                    "full".to_string(),
-                    "streaming".to_string(),
-                    REMOTE_TRACE_CONTEXT_CAPABILITY.to_string(),
-                ],
-                present_input_refs: input.present_input_refs,
-                signing_key_id: builder_signing_key_id,
-                transfer_capabilities: RemoteTransferCapabilities::delta_and_full().with_streaming(),
-            };
-            let readiness_socket = crate::build_cmd::configured_live_socket()?;
-            let mut readiness = readiness_socket.and_then(|socket| {
-                let nonce = remote_live_owner_nonce().ok()?;
-                // Retain 192 nonce bits without exceeding the readiness label bound.
-                let (_, entropy_digest) = nonce.rsplit_once('-')?;
-                let id = format!("remote-stdio-{entropy_digest:.48}");
-                crate::remote_build::live_state::daemon::ReadinessPublisher::start_service(
-                    &socket,
-                    id,
-                    crunch_service_readiness_core::RestartPolicy::Never,
-                )
-                .ok()
-            });
-            let attenuation_verifier = attenuated_admission::open_operator_authority(input.state_dir)?;
-            let result = match local_executor {
-                Some(local_executor) => serve_stdio_remote_production_once(
-                    &mut std::io::stdin().lock(),
-                    &mut std::io::stdout().lock(),
-                    RemoteProductionServerContext {
-                        builder: &builder,
-                        verifier_key: &service_keys.verifier_key,
-                        executor: &local_executor,
-                        secret_request: Some(&input.secret_request),
-                        usage_cgroup_root: input.usage_cgroup_root.as_deref(),
-                        credential_state_dir: input.state_dir,
-                        binding_config: binding_config.as_ref(),
-                        execution_state_dir: input.execution_state_dir,
-                        authenticated_client_endpoint: None,
-                        attenuation_verifier: attenuation_verifier.as_ref(),
-                    },
-                )
-                .map_err(|err| RunError::Internal(format!("remote production stdio serve once: {err}"))),
-                None => serve_stdio_remote_fixture_once(input.state_dir, &service_keys.verifier_key, &builder),
-            }
-            .and_then(|()| {
-                std::io::stdout()
-                    .lock()
-                    .flush()
-                    .map_err(|error| RunError::Internal(format!("remote stdio serve once response flush: {error}")))
-            });
-            if let Some(reporter) = readiness.as_mut() {
-                if result.is_ok() {
-                    let _ = reporter.ready_after_successful_request();
-                }
-                let _ = reporter.exited(result.is_ok());
-            }
-            result
+        crate::RemoteServeBinding::StdioOnce => cmd_remote_serve_stdio_once(input),
+    }
+}
+
+fn prepare_remote_serve_local_build(
+    input: &RemoteServeCommandInput<'_>,
+) -> Result<Option<endpoint_config::RemoteEndpointBindingConfig>, RunError> {
+    if input.executor != crate::RemoteServeExecutor::LocalBuild {
+        return Ok(None);
+    }
+    let path = input
+        .endpoint_binding_config
+        .ok_or_else(|| RunError::Internal("remote-production-endpoint-binding-config-required".into()))?;
+    let config = endpoint_config::RemoteEndpointBindingConfig::load(path)?;
+    let startup_now = remote_cli_now_unix_s("remote-serve-startup").map_err(RunError::Internal)?;
+    let binding = config
+        .build_endpoint(&input.endpoint_id)
+        .ok_or_else(|| RunError::Internal("remote-production-endpoint-binding-mismatch".into()))?;
+    config.admit_build(&binding.endpoint_binding, startup_now, input.store_prefix)?;
+    crunch_store::StoreConfig::new(
+        input.backend,
+        input.execution_state_dir.to_path_buf(),
+        input.output_dir.to_path_buf(),
+        input.store_prefix.to_string(),
+    )
+    .preflight_backend_identity()
+    .map_err(|error| RunError::Internal(format!("remote-local-executor-open-store: {error}")))?;
+    Ok(Some(config))
+}
+
+fn start_remote_serve_readiness()
+-> Result<Option<crate::remote_build::live_state::daemon::ReadinessPublisher>, RunError> {
+    let readiness_socket = crate::build_cmd::configured_live_socket()?;
+    Ok(readiness_socket.and_then(|socket| {
+        let nonce = remote_live_owner_nonce().ok()?;
+        // Retain 192 nonce bits without exceeding the readiness label bound.
+        let (_, entropy_digest) = nonce.rsplit_once('-')?;
+        let id = format!("remote-stdio-{entropy_digest:.48}");
+        crate::remote_build::live_state::daemon::ReadinessPublisher::start_service(
+            &socket,
+            id,
+            crunch_service_readiness_core::RestartPolicy::Never,
+        )
+        .ok()
+    }))
+}
+
+fn cmd_remote_serve_stdio_once(input: RemoteServeCommandInput<'_>) -> Result<(), RunError> {
+    let binding_config = prepare_remote_serve_local_build(&input)?;
+    let service_keys = crate::remote_service_secrets::resolve_remote_service_keys_bounded(&input.secret_request)?;
+    let (builder_signing_key_id, local_executor) = remote_serve_executor(
+        RemoteServeExecutorInput {
+            executor: input.executor,
+            endpoint_id: &input.endpoint_id,
+            fixture_signing_key_id: input.fixture_signing_key_id,
+            output_dir: input.output_dir,
+            coordinator_state_dir: input.state_dir,
+            state_dir: input.execution_state_dir,
+            backend: input.backend,
+            store_prefix: input.store_prefix,
+        },
+        service_keys.result_signing_key,
+    )?;
+    let builder = RemoteLoopbackBuilder {
+        endpoint_id: input.endpoint_id,
+        store_prefix: input.store_prefix.to_string(),
+        supported_capabilities: vec![
+            "delta".to_string(),
+            "full".to_string(),
+            "streaming".to_string(),
+            REMOTE_TRACE_CONTEXT_CAPABILITY.to_string(),
+        ],
+        present_input_refs: input.present_input_refs,
+        signing_key_id: builder_signing_key_id,
+        transfer_capabilities: RemoteTransferCapabilities::delta_and_full().with_streaming(),
+    };
+    let mut readiness = start_remote_serve_readiness()?;
+    let attenuation_verifier = attenuated_admission::open_operator_authority(input.state_dir)?;
+    let result = match local_executor {
+        Some(local_executor) => serve_stdio_remote_production_once(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            RemoteProductionServerContext {
+                builder: &builder,
+                verifier_key: &service_keys.verifier_key,
+                executor: &local_executor,
+                secret_request: Some(&input.secret_request),
+                usage_cgroup_root: input.usage_cgroup_root.as_deref(),
+                credential_state_dir: input.state_dir,
+                binding_config: binding_config.as_ref(),
+                execution_state_dir: input.execution_state_dir,
+                authenticated_client_endpoint: None,
+                attenuation_verifier: attenuation_verifier.as_ref(),
+            },
+        )
+        .map_err(|err| RunError::Internal(format!("remote production stdio serve once: {err}"))),
+        None => serve_stdio_remote_fixture_once(input.state_dir, &service_keys.verifier_key, &builder),
+    }
+    .and_then(|()| {
+        std::io::stdout()
+            .lock()
+            .flush()
+            .map_err(|error| RunError::Internal(format!("remote stdio serve once response flush: {error}")))
+    });
+    if let Some(reporter) = readiness.as_mut() {
+        if result.is_ok()
+            && let Err(error) = reporter.ready_after_successful_request()
+        {
+            tracing::debug!(target: "mantle::remote::readiness", %error, "remote stdio ready report failed");
+        }
+        if let Err(error) = reporter.exited(result.is_ok()) {
+            tracing::debug!(target: "mantle::remote::readiness", %error, "remote stdio exit report failed");
         }
     }
+    result
 }
 
 fn serve_stdio_remote_fixture_once(
@@ -9197,318 +9470,7 @@ fn cmd_remote_status(
     print_json_or_human(&snapshot, json_output)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TicketCreationReport {
-    ticket: RemoteTicketView,
-    delivery: TicketDeliveryReport,
-    /// A legacy bearer ticket carries no holder caveats and is never described
-    /// as delegated; the chain is reported for every issued grant.
-    effective_caveat_chain: authority_caveats::EffectiveCaveatChain,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TicketDeliveryReport {
-    target: &'static str,
-    delivered: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TicketDeliveryTarget {
-    CallerOwnedFileDescriptor(i32),
-    InteractiveOperatorTerminal,
-}
-
-impl TicketDeliveryTarget {
-    fn label(self) -> &'static str {
-        match self {
-            Self::CallerOwnedFileDescriptor(_) => "caller-owned-fd",
-            Self::InteractiveOperatorTerminal => "interactive-operator-terminal",
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RemoteKeyRotationReport {
-    active_ticket_verifier_key_id: String,
-    active_result_signing_key_id: String,
-    invalidated_ticket_ids: Vec<String>,
-}
-
-fn cmd_remote_ticket(action: crate::RemoteTicketAction, state_dir: &Path, json_output: bool) -> Result<(), RunError> {
-    let operation_plan = operation::plan(match &action {
-        crate::RemoteTicketAction::Create { .. } => operation::RemoteOperation::TicketCreate,
-        crate::RemoteTicketAction::List => operation::RemoteOperation::TicketList,
-        crate::RemoteTicketAction::Inspect { .. } => operation::RemoteOperation::TicketInspect,
-        crate::RemoteTicketAction::Revoke { .. } => operation::RemoteOperation::TicketRevoke,
-        crate::RemoteTicketAction::MigrateLegacy { dry_run: true, .. } => {
-            operation::RemoteOperation::TicketMigratePreview
-        }
-        crate::RemoteTicketAction::MigrateLegacy { dry_run: false, .. } => operation::RemoteOperation::TicketMigrate,
-        crate::RemoteTicketAction::RotateKeys { .. } => operation::RemoteOperation::RotateKeys,
-    })?;
-    match action {
-        crate::RemoteTicketAction::Create {
-            display_name,
-            ttl_secs,
-            uses,
-            max_build_time_secs,
-            max_upload_bytes,
-            bound_client_endpoint,
-            ticket_fd,
-            interactive_operator_terminal_reveal,
-            secret_manifest,
-            secret_profile,
-            secret_provider,
-        } => create_and_deliver_remote_ticket(
-            &operation_plan,
-            state_dir,
-            json_output,
-            ticket_delivery_target(ticket_fd, interactive_operator_terminal_reveal)?,
-            TicketIssueInput {
-                display_name,
-                now_unix_s: remote_cli_now_unix_s("remote-ticket-create").map_err(RunError::Internal)?,
-                ttl_secs,
-                uses,
-                max_build_time_secs,
-                max_upload_bytes,
-                bound_client_endpoint,
-            },
-            crate::remote_service_secrets::RemoteServiceSecretRequest {
-                manifest_path: secret_manifest,
-                profile: secret_profile,
-                provider: secret_provider,
-            },
-        ),
-        crate::RemoteTicketAction::List => {
-            let state = load_ticket_state(state_dir)?;
-            let views = state.tickets.values().map(redacted_ticket_view).collect::<Vec<_>>();
-            operation::classify(&operation_plan, operation::RemoteOperationFacts::Snapshot {
-                source_records: state.tickets.len(),
-                reported_records: views.len(),
-            })?;
-            print_json_or_human(&views, json_output)
-        }
-        crate::RemoteTicketAction::Inspect { id } => {
-            let state = load_ticket_state(state_dir)?;
-            let ticket =
-                state.tickets.get(&id).ok_or_else(|| RunError::Internal(format!("unknown remote ticket {id}")))?;
-            operation::classify(&operation_plan, operation::RemoteOperationFacts::Identity {
-                expected: &id,
-                observed: &ticket.id,
-            })?;
-            print_json_or_human(&redacted_ticket_view(ticket), json_output)
-        }
-        crate::RemoteTicketAction::Revoke { id } => {
-            let _ticket_state_guard = crate::remote_credential_state::acquire_ticket_state_mutation_guard(state_dir)?;
-            let mut state = load_ticket_state(state_dir)?;
-            let view = revoke_ticket(&mut state, &id)?;
-            save_ticket_state(state_dir, &state)?;
-            operation::classify_ticket_state(&operation_plan, &state, &load_ticket_state(state_dir)?)?;
-            print_json_or_human(&view, json_output)
-        }
-        crate::RemoteTicketAction::MigrateLegacy {
-            invalidate_legacy_tickets,
-            dry_run,
-        } => {
-            let report = crate::remote_credential_state::migrate_legacy_ticket_state(
-                state_dir,
-                invalidate_legacy_tickets,
-                dry_run,
-            )?;
-            let persisted = if dry_run {
-                None
-            } else {
-                Some(load_ticket_state(state_dir)?)
-            };
-            let missing_invalidations = persisted.as_ref().map_or_else(
-                || usize::from(report.invalidated_ticket_count as usize != report.invalidated_ticket_ids.len()),
-                |state| {
-                    report
-                        .invalidated_ticket_ids
-                        .iter()
-                        .filter(|id| !state.invalidated_legacy_ticket_ids.contains(*id))
-                        .count()
-                },
-            );
-            operation::classify(&operation_plan, operation::RemoteOperationFacts::Migration {
-                dry_run,
-                executed: report.executed,
-                missing_invalidations,
-                schema: persisted.as_ref().map_or(report.next_schema_version, |state| state.schema_version),
-                expected_schema: crate::remote_credentials::REMOTE_TICKET_STATE_SCHEMA_VERSION,
-            })?;
-            print_json_or_human(&report, json_output)
-        }
-        crate::RemoteTicketAction::RotateKeys {
-            secret_manifest,
-            secret_profile,
-            secret_provider,
-        } => rotate_remote_service_keys(
-            &operation_plan,
-            state_dir,
-            json_output,
-            crate::remote_service_secrets::RemoteServiceSecretRequest {
-                manifest_path: secret_manifest,
-                profile: secret_profile,
-                provider: secret_provider,
-            },
-        ),
-    }
-}
-
-fn create_and_deliver_remote_ticket(
-    operation_plan: &operation::RemoteOperationPlan,
-    state_dir: &Path,
-    json_output: bool,
-    delivery_target: TicketDeliveryTarget,
-    input: TicketIssueInput,
-    secret_request: crate::remote_service_secrets::RemoteServiceSecretRequest,
-) -> Result<(), RunError> {
-    validate_remote_ticket_resource_limits(&input)?;
-    let service_keys = crate::remote_service_secrets::resolve_remote_service_keys_bounded(&secret_request)?;
-    let _ticket_state_guard = crate::remote_credential_state::acquire_ticket_state_mutation_guard(state_dir)?;
-    let mut state = load_ticket_state(state_dir)?;
-    state.bind_active_verifier_key(&service_keys.verifier_key);
-    let previous_state = state.clone();
-    let mut entropy = [0_u8; crate::remote_credentials::TICKET_ENTROPY_BYTES];
-    if remote_cli_random_bytes("remote-ticket-create", &mut entropy).is_err() {
-        entropy.zeroize();
-        return Err(RunError::Internal("remote-ticket-os-randomness-failed".to_string()));
-    }
-    let planned = crate::remote_credentials::plan_ticket_issue(&state, input, &entropy, &service_keys.verifier_key);
-    entropy.zeroize();
-    let plan = planned.map_err(RunError::Internal)?;
-    let view = crate::remote_credentials::apply_ticket_issue(&mut state, &plan).map_err(RunError::Internal)?;
-    save_ticket_state(state_dir, &state)?;
-    if plan.with_bearer_credential(|credential| deliver_ticket(delivery_target, credential)).is_err() {
-        save_ticket_state(state_dir, &previous_state)
-            .map_err(|_| RunError::Internal("remote-ticket-delivery-failed-and-state-rollback-failed".to_string()))?;
-        return Err(RunError::Internal("remote-ticket-delivery-failed".to_string()));
-    }
-    operation::classify_ticket_state(operation_plan, &state, &load_ticket_state(state_dir)?)?;
-    let report = TicketCreationReport {
-        ticket: view,
-        delivery: TicketDeliveryReport {
-            target: delivery_target.label(),
-            delivered: true,
-        },
-        effective_caveat_chain: authority_caveats::EffectiveCaveatChain::legacy_bearer(),
-    };
-    print_json_or_human(&report, json_output)
-}
-
-fn validate_remote_ticket_resource_limits(input: &TicketIssueInput) -> Result<(), RunError> {
-    if input.max_build_time_secs > MAX_REMOTE_BUILD_TIME_SECS {
-        return Err(RunError::Internal("remote-ticket-build-time-limit-exceeded".to_string()));
-    }
-    if input.max_upload_bytes > MAX_REMOTE_UPLOAD_BYTES {
-        return Err(RunError::Internal("remote-ticket-upload-limit-exceeded".to_string()));
-    }
-    Ok(())
-}
-
-fn rotate_remote_service_keys(
-    operation_plan: &operation::RemoteOperationPlan,
-    state_dir: &Path,
-    json_output: bool,
-    secret_request: crate::remote_service_secrets::RemoteServiceSecretRequest,
-) -> Result<(), RunError> {
-    let service_keys = crate::remote_service_secrets::resolve_remote_service_keys_bounded(&secret_request)?;
-    let _ticket_state_guard = crate::remote_credential_state::acquire_ticket_state_mutation_guard(state_dir)?;
-    let mut state = load_ticket_state(state_dir)?;
-    let active_key_id = service_keys.verifier_key.id().to_string();
-    let retiring_key_ids = state.tickets.values().map(|ticket| ticket.verifier_key_id.clone()).collect::<BTreeSet<_>>();
-    let mut invalidated_ticket_ids = Vec::new();
-    for retiring_key_id in retiring_key_ids {
-        invalidated_ticket_ids.extend(
-            crate::remote_credentials::invalidate_tickets_for_key(&mut state, &retiring_key_id)
-                .map_err(RunError::Internal)?,
-        );
-    }
-    state.bind_active_verifier_key(&service_keys.verifier_key);
-    invalidated_ticket_ids.sort();
-    save_ticket_state(state_dir, &state)?;
-    operation::classify_ticket_state(operation_plan, &state, &load_ticket_state(state_dir)?)?;
-    let report = RemoteKeyRotationReport {
-        active_ticket_verifier_key_id: active_key_id,
-        active_result_signing_key_id: service_keys.result_signing_key.verifying_key.name().to_string(),
-        invalidated_ticket_ids,
-    };
-    print_json_or_human(&report, json_output)
-}
-
-fn ticket_delivery_target(
-    ticket_fd: Option<i32>,
-    interactive_operator_terminal_reveal: bool,
-) -> Result<TicketDeliveryTarget, RunError> {
-    match (ticket_fd, interactive_operator_terminal_reveal) {
-        (Some(fd), false) => Ok(TicketDeliveryTarget::CallerOwnedFileDescriptor(fd)),
-        (None, true) => Ok(TicketDeliveryTarget::InteractiveOperatorTerminal),
-        _ => Err(RunError::Internal("remote-ticket-delivery-target-invalid".to_string())),
-    }
-}
-
-fn deliver_ticket(target: TicketDeliveryTarget, credential: &str) -> Result<(), RunError> {
-    match target {
-        TicketDeliveryTarget::CallerOwnedFileDescriptor(fd) => deliver_ticket_to_owned_fd(fd, credential),
-        TicketDeliveryTarget::InteractiveOperatorTerminal => deliver_ticket_to_operator_terminal(credential),
-    }
-}
-
-#[cfg(unix)]
-fn deliver_ticket_to_owned_fd(fd: i32, credential: &str) -> Result<(), RunError> {
-    use std::io::IsTerminal as _;
-    use std::os::fd::FromRawFd as _;
-
-    if fd <= libc::STDERR_FILENO {
-        return Err(RunError::Internal("remote-ticket-delivery-fd-reserved".to_string()));
-    }
-    // SAFETY: The caller explicitly transfers this child-process descriptor to the command.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    if file.is_terminal() {
-        return Err(RunError::Internal("remote-ticket-terminal-delivery-forbidden".to_string()));
-    }
-    file.write_all(credential.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.flush())
-        .map_err(|_| RunError::Internal("remote-ticket-delivery-write-failed".to_string()))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn deliver_ticket_to_owned_fd(_fd: i32, _credential: &str) -> Result<(), RunError> {
-    Err(RunError::Internal("remote-ticket-delivery-fd-unsupported".to_string()))
-}
-
-#[cfg(unix)]
-fn deliver_ticket_to_operator_terminal(credential: &str) -> Result<(), RunError> {
-    use std::io::IsTerminal as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut terminal = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/dev/tty")
-        .map_err(|_| RunError::Internal("remote-ticket-operator-terminal-unavailable".to_string()))?;
-    if !terminal.is_terminal() {
-        return Err(RunError::Internal("remote-ticket-operator-terminal-invalid".to_string()));
-    }
-    terminal
-        .write_all(credential.as_bytes())
-        .and_then(|()| terminal.write_all(b"\n"))
-        .and_then(|()| terminal.flush())
-        .map_err(|_| RunError::Internal("remote-ticket-operator-terminal-write-failed".to_string()))
-}
-
-#[cfg(not(unix))]
-fn deliver_ticket_to_operator_terminal(_credential: &str) -> Result<(), RunError> {
-    Err(RunError::Internal("remote-ticket-operator-terminal-unsupported".to_string()))
-}
-
-fn print_json_or_human(value: &impl Serialize, json_output: bool) -> Result<(), RunError> {
+pub(super) fn print_json_or_human(value: &impl Serialize, json_output: bool) -> Result<(), RunError> {
     let rendered = serde_json::to_string_pretty(value)
         .map_err(|err| RunError::Internal(format!("serializing remote output: {err}")))?;
     if json_output {

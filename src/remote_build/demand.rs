@@ -137,7 +137,9 @@ pub(crate) fn plan_production_placement(
     let blocker_reason = match &decision {
         RemoteCoordinatorDispatchDecision::Pending { reason }
         | RemoteCoordinatorDispatchDecision::Reject { reason } => Some(reason.clone()),
-        _ => None,
+        RemoteCoordinatorDispatchDecision::Dispatch { .. }
+        | RemoteCoordinatorDispatchDecision::AttachExisting { .. }
+        | RemoteCoordinatorDispatchDecision::RedeliverResult { .. } => None,
     };
     let worker_demand = derive_worker_demand(&coordinator_request, &decision)?;
     Ok(PlacementReport {

@@ -754,14 +754,13 @@ impl GatewayHost {
             predecessor_evidence,
             replay_json: planned.retry.replay_json,
         };
-        remote_build::gateway::commit_retry(
-            state,
-            &record.public_id,
-            planned.next,
-            planned.retry.selected.worker_endpoint_id(),
-            planned.retry.selected.requirements().clone(),
-            retained,
-        )
+        remote_build::gateway::commit_retry(state, remote_build::gateway::GatewayCommitRetryInput {
+            public_id: &record.public_id,
+            next: planned.next,
+            endpoint: planned.retry.selected.worker_endpoint_id(),
+            requirements: planned.retry.selected.requirements().clone(),
+            retry: retained,
+        })
         .map_err(host_error)?;
         let record = state.gateway_attempts.get_mut(&record.public_id).ok_or(Error::Integrity)?;
         let next_quota = Self::quota_binding(record)?;

@@ -2,6 +2,8 @@
 
 //! Pure remote-build protocol wire types, frame codec, and handshake/transition validators.
 
+use zeroize::Zeroize;
+
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +273,7 @@ pub struct RemoteInputUploadArtifact {
     pub payload: Vec<u8>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteInputUploadClass {
@@ -280,6 +283,7 @@ pub enum RemoteInputUploadClass {
     SecretDescriptor,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteInputUploadPrivacyPolicy {
     pub allowed_classes: BTreeSet<RemoteInputUploadClass>,
@@ -287,6 +291,7 @@ pub struct RemoteInputUploadPrivacyPolicy {
     pub max_bytes: u64,
 }
 
+#[cfg(test)]
 impl Default for RemoteInputUploadPrivacyPolicy {
     fn default() -> Self {
         Self {
@@ -311,6 +316,7 @@ pub struct RemoteInputUploadPrivacySummary {
     pub total_bytes: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSourceUploadReadiness {
     pub identity: String,
@@ -327,7 +333,7 @@ pub struct RemoteBuildFinished {
     pub builder_signing_key_id: String,
     pub store_prefix: String,
     pub outputs: Vec<RemoteProducedOutput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_remote_value", skip_serializing_if = "Option::is_none")]
     pub usage: Option<usage::RemoteSignedUsageReport>,
 }
 
@@ -365,7 +371,7 @@ pub struct RemoteProtocolErrorFrame {
     pub phase: RemoteFailurePhase,
     pub retry_class: RemoteRetryClass,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_remote_value", skip_serializing_if = "Option::is_none")]
     pub usage: Option<usage::RemoteSignedUsageReport>,
 }
 
@@ -412,7 +418,7 @@ pub enum RemoteFrame {
         auth: RemoteAuthOk,
     },
     BuildRequest {
-        request: ConcreteBuildRequest,
+        request: Box<ConcreteBuildRequest>,
     },
     InputManifest {
         manifest: RemoteInputManifest,
@@ -657,6 +663,7 @@ pub fn validate_hello(
 /// Encode one frame in a zeroizing caller-owned buffer.
 ///
 /// The returned bytes can contain bearer material and wipe on drop.
+#[cfg(test)]
 pub fn encode_remote_frame(frame: &RemoteFrame) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     encode_remote_frame_zeroizing(frame)
 }
@@ -818,6 +825,7 @@ pub fn decode_remote_frame_stream(encoded: &[u8]) -> Result<Vec<RemoteFrame>, St
     Ok(frames)
 }
 
+#[cfg(test)]
 pub fn validate_stdio_child_output(
     output: &RemoteStdioChildOutput,
 ) -> Result<RemoteStdioTranscript, RemoteFailureClassification> {
@@ -855,6 +863,7 @@ pub fn validate_stdio_child_output_for_binding(
     Ok(transcript)
 }
 
+#[cfg(test)]
 pub fn validate_stdio_child_exchange_output(
     request: &ConcreteBuildRequest,
     trusted_output_keys: &[String],
@@ -925,6 +934,7 @@ pub(super) fn frame_payload_len(encoded: &[u8]) -> Result<usize, String> {
     usize::try_from(u32::from_be_bytes(header)).map_err(|_| "remote-frame-length-conversion-failed".to_string())
 }
 
+#[cfg(test)]
 pub(super) fn full_transfer_report(
     output_size_bytes: u64,
     verified_builder_key: &str,
@@ -940,6 +950,7 @@ pub(super) fn full_transfer_report(
     }
 }
 
+#[cfg(test)]
 pub fn streaming_transfer_report_from_runtime(
     runtime: &crate::remote_transfer::RemoteTransferShellReport,
     verified_builder_key: &str,

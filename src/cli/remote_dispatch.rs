@@ -680,24 +680,25 @@ async fn admit_and_import_replay_outputs(
             format!("remote failure replay output admission: {error}"),
         )
     })?;
-    let output_admission = remote_build::import_admitted_remote_stdio_outputs(
-        session,
-        &mut runtime.store,
-        &runtime.replay_request,
-        &admission,
-        transcript,
-        true,
-        Some(crunch_store::GcRootSource::Build),
-    )
-    .await
-    .map_err(|error| {
-        fail_remote_failure_replay(
-            &mut runtime.coordinator,
-            &runtime.attempt,
-            runtime.now_unix_s,
-            format!("remote failure replay output import: {error}"),
-        )
-    })?;
+    let output_admission =
+        remote_build::import_admitted_remote_stdio_outputs(remote_build::AdmittedRemoteStdioOutputImportInput {
+            session,
+            store: &mut runtime.store,
+            request: &runtime.replay_request,
+            admission: &admission,
+            transcript,
+            is_root: true,
+            root_source: Some(crunch_store::GcRootSource::Build),
+        })
+        .await
+        .map_err(|error| {
+            fail_remote_failure_replay(
+                &mut runtime.coordinator,
+                &runtime.attempt,
+                runtime.now_unix_s,
+                format!("remote failure replay output import: {error}"),
+            )
+        })?;
     Ok(CompletedRemoteFailureReplay {
         admission,
         output_admission,
@@ -1855,25 +1856,26 @@ async fn admit_remote_dispatch_outputs(
             ));
         }
     };
-    let output_admission = match remote_build::import_admitted_remote_stdio_outputs(
-        session,
-        store,
-        effect_ctx.request,
-        &admission,
-        transcript,
-        true,
-        Some(crunch_store::GcRootSource::Build),
-    )
-    .await
-    {
-        Ok(output_admission) => output_admission,
-        Err(error) => {
-            return Err(record_output_rejection_observability(
-                effect_ctx,
-                format!("remote output import failed: {error}"),
-            ));
-        }
-    };
+    let output_admission =
+        match remote_build::import_admitted_remote_stdio_outputs(remote_build::AdmittedRemoteStdioOutputImportInput {
+            session,
+            store,
+            request: effect_ctx.request,
+            admission: &admission,
+            transcript,
+            is_root: true,
+            root_source: Some(crunch_store::GcRootSource::Build),
+        })
+        .await
+        {
+            Ok(output_admission) => output_admission,
+            Err(error) => {
+                return Err(record_output_rejection_observability(
+                    effect_ctx,
+                    format!("remote output import failed: {error}"),
+                ));
+            }
+        };
     debug_assert_eq!(admission.request_id, effect_ctx.request.request_id);
     debug_assert_eq!(output_admission.request_id, effect_ctx.request.request_id);
     Ok((admission, output_admission))

@@ -1,11 +1,15 @@
 //! Owner-local endpoint name resolution on the coordination socket. This is not
 //! credential, content, or execution authority. Rejection returns no frame.
 
+#[cfg(test)]
 use std::io::BufRead as _;
+#[cfg(test)]
 use std::io::Write as _;
+#[cfg(test)]
 use std::io::{self};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(test)]
 use std::time::Duration;
 
 use crunch_remote_core::endpoint::EndpointBinding;
@@ -90,8 +94,11 @@ pub(super) fn handle_request(state_dir: &Path, request: Request) -> Option<Vec<u
 #[cfg(target_os = "linux")]
 pub(super) fn same_owner(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd as _;
+    let Ok(expected_length) = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()) else {
+        return false;
+    };
     let mut credential = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut length = expected_length;
     let result = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -101,7 +108,7 @@ pub(super) fn same_owner(stream: &UnixStream) -> bool {
             &raw mut length,
         )
     };
-    result == 0 && length as usize == std::mem::size_of::<libc::ucred>() && credential.uid == unsafe { libc::geteuid() }
+    result == 0 && length == expected_length && credential.uid == unsafe { libc::geteuid() }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -112,6 +119,7 @@ pub(super) fn same_owner(_stream: &UnixStream) -> bool {
 
 /// A bounded actual coordination-socket call. A denied name is EOF, not an
 /// explanatory rejection response or a success-shaped fallback descriptor.
+#[cfg(test)]
 pub fn exchange(socket: &Path, request: &Request) -> io::Result<Reply> {
     let mut bytes = serde_json::to_vec(request).map_err(io::Error::other)?;
     if bytes.len() >= MAX_ENDPOINT_FRAME_BYTES {
@@ -151,7 +159,7 @@ pub fn exchange(socket: &Path, request: &Request) -> io::Result<Reply> {
     if schema != ENDPOINT_PROTOCOL_SCHEMA {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "endpoint-schema"));
     }
-    let matches_request = match (request, &reply) {
+    let is_matching_request = match (request, &reply) {
         (Request::Resolve { binding: expected, .. }, Reply::Resolved { binding, .. }) => binding == expected,
         (
             Request::Create {
@@ -168,7 +176,7 @@ pub fn exchange(socket: &Path, request: &Request) -> io::Result<Reply> {
         (Request::Revoke { .. }, Reply::Revoked { .. }) => true,
         _ => false,
     };
-    if !matches_request {
+    if !is_matching_request {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "endpoint-reply-mismatch"));
     }
     Ok(reply)
