@@ -15,6 +15,7 @@ extern crate alloc;
 // r[impl mantle.build_interchange.contract]
 // r[impl mantle.build_interchange.boundary]
 mod admission;
+pub mod binary_purity;
 pub mod commit_derivation;
 mod identity;
 mod model;
