@@ -17,6 +17,7 @@ pub mod cross_os_quorum;
 mod digest;
 mod error;
 pub mod fleet_seal_gate;
+pub mod merkle_repro_ledger;
 mod policy;
 pub mod quorum;
 mod release;
