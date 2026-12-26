@@ -88,6 +88,12 @@ pub const MAX_TRACKED_TOTAL_BYTES: u64 = 16_777_216;
 /// Maximum simultaneous client worker connections accepted by a daemon.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
+/// Maximum parallel worker threads spawned for a single batch cold evaluation.
+pub const MAX_PARALLEL_EVAL_WORKERS: usize = 16;
+
+/// Maximum number of file paths accepted in a single [`HotRequest::EvalBatch`] request.
+pub const MAX_BATCH_PATHS: usize = 1_024;
+
 const CLOSURE_DOMAIN_V1: &[u8] = b"mantle.hot-eval-closure.v1\0";
 const WIRE_HEADER_LEN: usize = 8;
 const BLAKE3_HEX_LEN: usize = 64;
@@ -379,6 +385,9 @@ pub enum HotRequest {
         target_attr: Option<String>,
         import_paths: Vec<PathBuf>,
     },
+    /// Evaluate a batch of `.ncl` files concurrently across bounded worker threads and
+    /// admit memo entries in deterministic lexical order.
+    EvalBatch { paths: Vec<PathBuf> },
     /// Evaluate a `.ncl` shell target and project deterministic environment exports.
     ShellExport {
         path: PathBuf,
@@ -409,11 +418,21 @@ struct EvalResponseWire {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum HotResponse {
-    EvalOk(EvalResponseWire),
-    Invalidated { evicted_entries: usize },
+    EvalOk(Box<EvalResponseWire>),
+    BatchEvaluated {
+        receipts: Vec<EvalResponseWire>,
+        worker_threads: usize,
+        elapsed_us: u64,
+    },
+    Invalidated {
+        evicted_entries: usize,
+    },
     Stats(EvalGraphStats),
     ShutdownAck,
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -439,6 +458,7 @@ struct LogicalQuery {
     kind: QueryKind,
 }
 
+#[derive(Clone)]
 struct MemoEntry {
     key: EvalGraphKey,
     canonical_json: String,
@@ -447,6 +467,12 @@ struct MemoEntry {
     tracked_inputs: Vec<TrackedFileFingerprint>,
     approx_bytes: usize,
     last_used_seq: u64,
+}
+
+struct EvaluatedColdEntry {
+    entry: MemoEntry,
+    snapshot_stable: bool,
+    elapsed_us: u64,
 }
 
 /// Pure bounded Salsa/DICE-style incremental Nickel memoization graph.
@@ -509,6 +535,21 @@ impl IncrementalEvalGraph {
         self.eval_query(root_path, target_attr, import_paths, QueryKind::EvalFile)
     }
 
+    /// Evaluate multiple `.ncl` root files concurrently using a bounded `std::thread::scope`
+    /// worker pool (`available_parallelism().min(16)`), then merge newly evaluated memo
+    /// entries into the graph in deterministic lexical canonical-path order.
+    ///
+    /// Already-warm entries are verified in O(tracked files) without invoking Nickel.
+    /// Returned receipts correspond 1-to-1 with `paths` in caller order.
+    pub fn eval_files_parallel(
+        &mut self,
+        paths: &[PathBuf],
+        import_paths: &[PathBuf],
+    ) -> Result<Vec<VerifiedHotEvalReceipt>, HotDaemonError> {
+        let (receipts, _workers) = self.eval_files_parallel_with_workers(paths, import_paths)?;
+        Ok(receipts)
+    }
+
     /// Evaluate `root_path` (optionally projecting dot-separated `target_attr`) and build
     /// a deterministic [`ShellExportPayload`] attached to the returned witness.
     pub fn shell_export(
@@ -557,18 +598,10 @@ impl IncrementalEvalGraph {
         let start = Instant::now();
         validate_query_inputs(root_path, target_attr, import_paths)?;
 
-        let canonical_root = fs::canonicalize(root_path)?;
-        let root_meta = fs::metadata(&canonical_root)?;
-        if !root_meta.is_file() {
-            return Err(HotDaemonError::InvalidRequest(format!(
-                "evaluation target '{}' is not a regular file",
-                canonical_root.display()
-            )));
-        }
-
+        let canonical_root = canonicalize_regular_file(root_path)?;
         let normalized_imports = normalize_import_paths(import_paths)?;
         let logical_query = LogicalQuery {
-            root_canonical_path: canonical_root.clone(),
+            root_canonical_path: canonical_root,
             target_attr: target_attr.map(str::to_owned),
             import_paths: normalized_imports.clone(),
             kind,
@@ -585,16 +618,7 @@ impl IncrementalEvalGraph {
                     .entries
                     .get(&logical_query)
                     .ok_or_else(|| HotDaemonError::Unavailable("memo entry vanished during hit".to_string()))?;
-                let elapsed_us = elapsed_micros(start);
-                return Ok(mint_receipt(
-                    hit_entry.key.clone(),
-                    CacheOutcome::Hit,
-                    hit_entry.canonical_json.clone(),
-                    hit_entry.output_blake3.clone(),
-                    hit_entry.tracked_inputs.clone(),
-                    hit_entry.shell_export.clone(),
-                    elapsed_us,
-                ));
+                return Ok(receipt_from_entry(hit_entry, CacheOutcome::Hit, elapsed_micros(start)));
             }
 
             // Invalidate only entries depending on the exact changed files.
@@ -609,62 +633,125 @@ impl IncrementalEvalGraph {
         // Cold / invalidated path: discover exact transitive imports, fingerprint them,
         // evaluate Nickel, verify snapshot stability, and admit into bounded LRU cache.
         let os_imports: Vec<OsString> = normalized_imports.iter().map(|p| p.as_os_str().to_owned()).collect();
-        let discovered = watch_imports::source_dependencies(&canonical_root, &os_imports)
-            .map_err(|err| HotDaemonError::Eval(err.to_string()))?;
-        let tracked_inputs = fingerprint_closure(&discovered)?;
-        let input_closure_blake3 =
-            compute_input_closure_blake3(&canonical_root, target_attr, &normalized_imports, kind, &tracked_inputs)?;
+        let evaluated = evaluate_cold_query(&logical_query, &os_imports)?;
+        self.admit_cold_entry(logical_query, &evaluated);
+        Ok(receipt_from_entry(&evaluated.entry, CacheOutcome::Miss, elapsed_micros(start)))
+    }
 
-        let canonical_json = match target_attr {
-            None => evaluate_to_canonical_json(&canonical_root, &os_imports),
-            Some(attr) => {
-                let segments: Vec<String> = attr.split('.').map(str::to_owned).collect();
-                evaluate_attr_to_canonical_json(&canonical_root, &os_imports, &segments)
+    fn eval_files_parallel_with_workers(
+        &mut self,
+        paths: &[PathBuf],
+        import_paths: &[PathBuf],
+    ) -> Result<(Vec<VerifiedHotEvalReceipt>, usize), HotDaemonError> {
+        if paths.len() > MAX_BATCH_PATHS {
+            return Err(HotDaemonError::InvalidRequest(format!(
+                "eval_batch paths length {} exceeds ceiling {MAX_BATCH_PATHS}",
+                paths.len()
+            )));
+        }
+        validate_import_paths(import_paths)?;
+        if paths.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let normalized_imports = normalize_import_paths(import_paths)?;
+        let os_imports: Vec<OsString> = normalized_imports.iter().map(|p| p.as_os_str().to_owned()).collect();
+
+        // Phase 1: Validate & canonicalize every requested path, preserving caller order while
+        // deduplicating unique targets in deterministic lexical (BTreeSet) order.
+        let mut requested_queries = Vec::with_capacity(paths.len());
+        let mut unique_queries: BTreeSet<LogicalQuery> = BTreeSet::new();
+        for path in paths {
+            validate_query_inputs(path, None, &[])?;
+            let canonical_root = canonicalize_regular_file(path)?;
+            let logical_query = LogicalQuery {
+                root_canonical_path: canonical_root,
+                target_attr: None,
+                import_paths: normalized_imports.clone(),
+                kind: QueryKind::EvalFile,
+            };
+            unique_queries.insert(logical_query.clone());
+            requested_queries.push(logical_query);
+        }
+
+        // Phase 2: Partition unique queries (in lexical order) into verified warm hits vs
+        // cold/invalidated misses without mutating hit stats until parallel eval succeeds.
+        let mut warm_snapshots: BTreeMap<LogicalQuery, (MemoEntry, u64)> = BTreeMap::new();
+        let mut cold_queries: Vec<LogicalQuery> = Vec::new();
+        for query in &unique_queries {
+            if let Some(existing) = self.entries.get(query) {
+                let verify_start = Instant::now();
+                let changed_files = verify_tracked_inputs(&existing.tracked_inputs);
+                if changed_files.is_empty() {
+                    warm_snapshots.insert(query.clone(), (existing.clone(), elapsed_micros(verify_start)));
+                    continue;
+                }
+                for changed in changed_files {
+                    let _ = self.invalidate_canonical_path(&changed);
+                }
+                if self.remove_entry(query) {
+                    self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+                }
+            }
+            cold_queries.push(query.clone());
+        }
+
+        // Phase 3: Evaluate cold misses concurrently across bounded std::thread::scope workers.
+        let worker_count = parallel_worker_count(cold_queries.len());
+        let cold_outcomes = evaluate_cold_queries_parallel(&cold_queries, &os_imports, worker_count)?;
+        let fresh_by_query: BTreeMap<LogicalQuery, EvaluatedColdEntry> =
+            cold_queries.into_iter().zip(cold_outcomes).collect();
+
+        // Phase 4: Merge hits and cold admissions into the memo graph in 100% deterministic
+        // lexical order, guaranteeing identical LRU/eviction state vs sequential lexical eval.
+        for query in &unique_queries {
+            if let Some(evaluated) = fresh_by_query.get(query) {
+                self.admit_cold_entry(query.clone(), evaluated);
+            } else if warm_snapshots.contains_key(query) {
+                self.touch_entry(query);
+                self.stats.hits = self.stats.hits.saturating_add(1);
             }
         }
-        .map_err(|err| HotDaemonError::Eval(err.to_string()))?;
 
+        // Phase 5: Assemble verified receipts in caller input order, accounting for any
+        // duplicate paths in the same batch as cache hits.
+        let mut emitted_unique: BTreeSet<LogicalQuery> = BTreeSet::new();
+        let mut receipts = Vec::with_capacity(requested_queries.len());
+        for query in requested_queries {
+            let first_occurrence = emitted_unique.insert(query.clone());
+            if let Some(evaluated) = fresh_by_query.get(&query) {
+                if first_occurrence {
+                    receipts.push(receipt_from_entry(&evaluated.entry, CacheOutcome::Miss, evaluated.elapsed_us));
+                } else {
+                    let dup_start = Instant::now();
+                    self.touch_entry(&query);
+                    self.stats.hits = self.stats.hits.saturating_add(1);
+                    receipts.push(receipt_from_entry(&evaluated.entry, CacheOutcome::Hit, elapsed_micros(dup_start)));
+                }
+            } else if let Some((entry, verify_us)) = warm_snapshots.get(&query) {
+                if first_occurrence {
+                    receipts.push(receipt_from_entry(entry, CacheOutcome::Hit, *verify_us));
+                } else {
+                    let dup_start = Instant::now();
+                    self.touch_entry(&query);
+                    self.stats.hits = self.stats.hits.saturating_add(1);
+                    receipts.push(receipt_from_entry(entry, CacheOutcome::Hit, elapsed_micros(dup_start)));
+                }
+            } else {
+                return Err(HotDaemonError::Unavailable("missing batch evaluation outcome".to_string()));
+            }
+        }
+
+        Ok((receipts, worker_count))
+    }
+
+    fn admit_cold_entry(&mut self, logical_query: LogicalQuery, evaluated: &EvaluatedColdEntry) {
         self.stats.misses = self.stats.misses.saturating_add(1);
         self.stats.nickel_evals = self.stats.nickel_evals.saturating_add(1);
 
-        let shell_export = match kind {
-            QueryKind::EvalFile => None,
-            QueryKind::ShellExport => Some(extract_shell_export(&canonical_json)?),
-        };
-
-        let output_blake3 = blake3::hash(canonical_json.as_bytes()).to_hex().to_string();
-        let key = EvalGraphKey {
-            root_canonical_path: canonical_root,
-            target_attr: target_attr.map(str::to_owned),
-            input_closure_blake3,
-        };
-
-        // Only cache the result if none of the tracked files mutated mid-evaluation.
-        if verify_tracked_inputs(&tracked_inputs).is_empty() {
-            let approx_bytes = estimate_entry_bytes(&key, &canonical_json, &tracked_inputs, shell_export.as_ref());
-            if approx_bytes <= self.config.max_cached_bytes {
-                self.insert_entry(logical_query, MemoEntry {
-                    key: key.clone(),
-                    canonical_json: canonical_json.clone(),
-                    output_blake3: output_blake3.clone(),
-                    shell_export: shell_export.clone(),
-                    tracked_inputs: tracked_inputs.clone(),
-                    approx_bytes,
-                    last_used_seq: 0,
-                });
-            }
+        if evaluated.snapshot_stable && evaluated.entry.approx_bytes <= self.config.max_cached_bytes {
+            self.insert_entry(logical_query, evaluated.entry.clone());
         }
-
-        let elapsed_us = elapsed_micros(start);
-        Ok(mint_receipt(
-            key,
-            CacheOutcome::Miss,
-            canonical_json,
-            output_blake3,
-            tracked_inputs,
-            shell_export,
-            elapsed_us,
-        ))
     }
 
     fn invalidate_canonical_path(&mut self, canonical_path: &Path) -> usize {
@@ -880,9 +967,35 @@ impl HotEvalClient {
             import_paths: import_paths.to_vec(),
         };
         match self.round_trip(&req)? {
-            HotResponse::EvalOk(wire) => verify_wire_receipt(wire, false),
+            HotResponse::EvalOk(wire) => verify_wire_receipt(*wire, false),
             HotResponse::Error { code, message } => Err(map_remote_error(&code, message)),
             other => Err(HotDaemonError::Protocol(format!("unexpected response to eval_file: {other:?}"))),
+        }
+    }
+
+    /// Request parallel multi-core evaluation of a batch of `.ncl` files over 1-RTT framed RPC.
+    ///
+    /// Every returned [`VerifiedHotEvalReceipt`] is verified locally for schema, closure digest,
+    /// tracked input digests, and BLAKE3 payload integrity before being minted.
+    pub fn eval_batch(&mut self, paths: &[PathBuf]) -> Result<Vec<VerifiedHotEvalReceipt>, HotDaemonError> {
+        let req = HotRequest::EvalBatch { paths: paths.to_vec() };
+        match self.round_trip(&req)? {
+            HotResponse::BatchEvaluated { receipts, .. } => {
+                if receipts.len() != paths.len() {
+                    return Err(HotDaemonError::Protocol(format!(
+                        "eval_batch response returned {} receipts for {} requested paths",
+                        receipts.len(),
+                        paths.len()
+                    )));
+                }
+                let mut verified = Vec::with_capacity(receipts.len());
+                for wire in receipts {
+                    verified.push(verify_wire_receipt(wire, false)?);
+                }
+                Ok(verified)
+            }
+            HotResponse::Error { code, message } => Err(map_remote_error(&code, message)),
+            other => Err(HotDaemonError::Protocol(format!("unexpected response to eval_batch: {other:?}"))),
         }
     }
 
@@ -899,7 +1012,7 @@ impl HotEvalClient {
             import_paths: import_paths.to_vec(),
         };
         match self.round_trip(&req)? {
-            HotResponse::EvalOk(wire) => verify_wire_receipt(wire, true),
+            HotResponse::EvalOk(wire) => verify_wire_receipt(*wire, true),
             HotResponse::Error { code, message } => Err(map_remote_error(&code, message)),
             other => Err(HotDaemonError::Protocol(format!("unexpected response to shell_export: {other:?}"))),
         }
@@ -1128,7 +1241,7 @@ fn dispatch_request(
             import_paths,
         } => match graph.lock() {
             Ok(mut g) => match g.eval_file(&path, target_attr.as_deref(), &import_paths) {
-                Ok(receipt) => HotResponse::EvalOk(receipt_to_wire(receipt)),
+                Ok(receipt) => HotResponse::EvalOk(Box::new(receipt_to_wire(receipt))),
                 Err(err) => {
                     if matches!(err, HotDaemonError::InvalidRequest(_) | HotDaemonError::Io(_)) {
                         g.record_rejected_request();
@@ -1141,13 +1254,35 @@ fn dispatch_request(
                 message: "daemon graph mutex poisoned".to_string(),
             },
         },
+        HotRequest::EvalBatch { paths } => match graph.lock() {
+            Ok(mut g) => {
+                let start = Instant::now();
+                match g.eval_files_parallel_with_workers(&paths, &[]) {
+                    Ok((receipts, worker_threads)) => HotResponse::BatchEvaluated {
+                        receipts: receipts.into_iter().map(receipt_to_wire).collect(),
+                        worker_threads,
+                        elapsed_us: elapsed_micros(start),
+                    },
+                    Err(err) => {
+                        if matches!(err, HotDaemonError::InvalidRequest(_) | HotDaemonError::Io(_)) {
+                            g.record_rejected_request();
+                        }
+                        error_to_wire(&err)
+                    }
+                }
+            }
+            Err(_) => HotResponse::Error {
+                code: "unavailable".to_string(),
+                message: "daemon graph mutex poisoned".to_string(),
+            },
+        },
         HotRequest::ShellExport {
             path,
             target_attr,
             import_paths,
         } => match graph.lock() {
             Ok(mut g) => match g.shell_export(&path, target_attr.as_deref(), &import_paths) {
-                Ok(receipt) => HotResponse::EvalOk(receipt_to_wire(receipt)),
+                Ok(receipt) => HotResponse::EvalOk(Box::new(receipt_to_wire(receipt))),
                 Err(err) => {
                     if matches!(err, HotDaemonError::InvalidRequest(_) | HotDaemonError::Io(_)) {
                         g.record_rejected_request();
@@ -1337,14 +1472,7 @@ fn parse_frame_header(header: &[u8; WIRE_HEADER_LEN], max_bytes: usize) -> Resul
     Ok(len)
 }
 
-fn validate_query_inputs(
-    root_path: &Path,
-    target_attr: Option<&str>,
-    import_paths: &[PathBuf],
-) -> Result<(), HotDaemonError> {
-    if root_path.as_os_str().is_empty() {
-        return Err(HotDaemonError::InvalidRequest("root_path must not be empty".to_string()));
-    }
+fn validate_import_paths(import_paths: &[PathBuf]) -> Result<(), HotDaemonError> {
     if import_paths.len() > MAX_IMPORT_PATHS {
         return Err(HotDaemonError::InvalidRequest(format!(
             "import_paths length {} exceeds ceiling {MAX_IMPORT_PATHS}",
@@ -1356,6 +1484,18 @@ fn validate_query_inputs(
             return Err(HotDaemonError::InvalidRequest("import_paths must not contain empty paths".to_string()));
         }
     }
+    Ok(())
+}
+
+fn validate_query_inputs(
+    root_path: &Path,
+    target_attr: Option<&str>,
+    import_paths: &[PathBuf],
+) -> Result<(), HotDaemonError> {
+    if root_path.as_os_str().is_empty() {
+        return Err(HotDaemonError::InvalidRequest("root_path must not be empty".to_string()));
+    }
+    validate_import_paths(import_paths)?;
     if let Some(attr) = target_attr {
         if attr.is_empty() || attr.len() > MAX_TARGET_ATTR_LEN {
             return Err(HotDaemonError::InvalidRequest(
@@ -1367,6 +1507,175 @@ fn validate_query_inputs(
         }
     }
     Ok(())
+}
+
+fn canonicalize_regular_file(path: &Path) -> Result<PathBuf, HotDaemonError> {
+    let canonical = fs::canonicalize(path)?;
+    let meta = fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(HotDaemonError::InvalidRequest(format!(
+            "evaluation target '{}' is not a regular file",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn parallel_worker_count(task_count: usize) -> usize {
+    if task_count <= 1 {
+        return task_count;
+    }
+    let available = thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1);
+    available.clamp(1, MAX_PARALLEL_EVAL_WORKERS).min(task_count)
+}
+
+fn evaluate_cold_query(
+    logical_query: &LogicalQuery,
+    os_imports: &[OsString],
+) -> Result<EvaluatedColdEntry, HotDaemonError> {
+    let start = Instant::now();
+    let discovered = watch_imports::source_dependencies(&logical_query.root_canonical_path, os_imports)
+        .map_err(|err| HotDaemonError::Eval(err.to_string()))?;
+    let tracked_inputs = fingerprint_closure(&discovered)?;
+    let input_closure_blake3 = compute_input_closure_blake3(
+        &logical_query.root_canonical_path,
+        logical_query.target_attr.as_deref(),
+        &logical_query.import_paths,
+        logical_query.kind,
+        &tracked_inputs,
+    )?;
+
+    let canonical_json = match logical_query.target_attr.as_deref() {
+        None => evaluate_to_canonical_json(&logical_query.root_canonical_path, os_imports),
+        Some(attr) => {
+            let segments: Vec<String> = attr.split('.').map(str::to_owned).collect();
+            evaluate_attr_to_canonical_json(&logical_query.root_canonical_path, os_imports, &segments)
+        }
+    }
+    .map_err(|err| HotDaemonError::Eval(err.to_string()))?;
+
+    let shell_export = match logical_query.kind {
+        QueryKind::EvalFile => None,
+        QueryKind::ShellExport => Some(extract_shell_export(&canonical_json)?),
+    };
+
+    let output_blake3 = blake3::hash(canonical_json.as_bytes()).to_hex().to_string();
+    let key = EvalGraphKey {
+        root_canonical_path: logical_query.root_canonical_path.clone(),
+        target_attr: logical_query.target_attr.clone(),
+        input_closure_blake3,
+    };
+
+    // Only admit the entry into the cache if none of the tracked files mutated mid-evaluation.
+    let snapshot_stable = verify_tracked_inputs(&tracked_inputs).is_empty();
+    let approx_bytes = estimate_entry_bytes(&key, &canonical_json, &tracked_inputs, shell_export.as_ref());
+    let elapsed_us = elapsed_micros(start);
+
+    Ok(EvaluatedColdEntry {
+        entry: MemoEntry {
+            key,
+            canonical_json,
+            output_blake3,
+            shell_export,
+            tracked_inputs,
+            approx_bytes,
+            last_used_seq: 0,
+        },
+        snapshot_stable,
+        elapsed_us,
+    })
+}
+
+fn evaluate_cold_queries_parallel(
+    cold_queries: &[LogicalQuery],
+    os_imports: &[OsString],
+    worker_count: usize,
+) -> Result<Vec<EvaluatedColdEntry>, HotDaemonError> {
+    if cold_queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if worker_count <= 1 {
+        let mut outcomes = Vec::with_capacity(cold_queries.len());
+        for query in cold_queries {
+            outcomes.push(evaluate_cold_query(query, os_imports)?);
+        }
+        return Ok(outcomes);
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    let per_worker_results: Vec<Vec<(usize, Result<EvaluatedColdEntry, HotDaemonError>)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_ref = &next_idx;
+            let failed_ref = &failed;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if failed_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cold_queries.len() {
+                        break;
+                    }
+                    let res = evaluate_cold_query(&cold_queries[idx], os_imports);
+                    if res.is_err() {
+                        failed_ref.store(true, Ordering::Release);
+                    }
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+
+        let mut collected = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(worker_out) => collected.push(worker_out),
+                Err(_) => {
+                    failed.store(true, Ordering::Release);
+                    collected.push(vec![(
+                        0,
+                        Err(HotDaemonError::Unavailable("parallel hot-eval worker thread panicked".to_string())),
+                    )]);
+                }
+            }
+        }
+        collected
+    });
+
+    let mut slots: Vec<Option<Result<EvaluatedColdEntry, HotDaemonError>>> =
+        (0..cold_queries.len()).map(|_| None).collect();
+    for worker_out in per_worker_results {
+        for (idx, res) in worker_out {
+            if let Some(slot) = slots.get_mut(idx)
+                && (slot.is_none() || res.is_err())
+            {
+                *slot = Some(res);
+            }
+        }
+    }
+
+    let mut first_err: Option<HotDaemonError> = None;
+    let mut ordered = Vec::with_capacity(cold_queries.len());
+    for slot in slots {
+        match slot {
+            Some(Ok(outcome)) if first_err.is_none() => ordered.push(outcome),
+            Some(Err(err)) if first_err.is_none() => first_err = Some(err),
+            _ => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if ordered.len() != cold_queries.len() {
+        return Err(HotDaemonError::Unavailable(
+            "parallel hot-eval batch did not produce all expected outcomes".to_string(),
+        ));
+    }
+    Ok(ordered)
 }
 
 fn normalize_import_paths(import_paths: &[PathBuf]) -> Result<Vec<PathBuf>, HotDaemonError> {
@@ -1713,6 +2022,18 @@ fn elapsed_micros(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+fn receipt_from_entry(entry: &MemoEntry, outcome: CacheOutcome, eval_elapsed_us: u64) -> VerifiedHotEvalReceipt {
+    mint_receipt(
+        entry.key.clone(),
+        outcome,
+        entry.canonical_json.clone(),
+        entry.output_blake3.clone(),
+        entry.tracked_inputs.clone(),
+        entry.shell_export.clone(),
+        eval_elapsed_us,
+    )
+}
+
 fn mint_receipt(
     key: EvalGraphKey,
     outcome: CacheOutcome,
@@ -1983,5 +2304,135 @@ mod tests {
                 max_bytes: 1024,
             })
         ));
+    }
+
+    #[test]
+    fn parallel_eval_matches_sequential_digests_and_lexical_lru_determinism() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared.ncl");
+        fs::write(&shared, r#"{ scale = 3, tag = "mantle-parallel" }"#).unwrap();
+
+        let shard_count = 20_usize;
+        let mut lexical_paths = Vec::with_capacity(shard_count);
+        for idx in 0..shard_count {
+            let path = dir.path().join(format!("shard_{idx:02}.ncl"));
+            fs::write(
+                &path,
+                format!("let s = import \"shared.ncl\" in {{ id = {idx}, scaled = {idx} * s.scale, tag = s.tag }}"),
+            )
+            .unwrap();
+            lexical_paths.push(path);
+        }
+
+        // Sequential baseline in lexical order.
+        let mut seq_graph = IncrementalEvalGraph::default();
+        let mut seq_receipts = Vec::with_capacity(shard_count);
+        for path in &lexical_paths {
+            seq_receipts.push(seq_graph.eval_file(path, None, &[]).unwrap());
+        }
+
+        // Parallel evaluation with reversed input order (proves both input-order return mapping
+        // and deterministic lexical merge order regardless of scheduling or input permutation).
+        let reversed_paths: Vec<PathBuf> = lexical_paths.iter().rev().cloned().collect();
+        let mut par_graph = IncrementalEvalGraph::default();
+        let par_receipts = par_graph.eval_files_parallel(&reversed_paths, &[]).unwrap();
+        assert_eq!(par_receipts.len(), shard_count);
+
+        for (rev_idx, par_receipt) in par_receipts.iter().enumerate() {
+            let seq_receipt = &seq_receipts[shard_count - 1 - rev_idx];
+            assert_eq!(par_receipt.outcome(), CacheOutcome::Miss);
+            assert_eq!(par_receipt.key(), seq_receipt.key());
+            assert_eq!(par_receipt.canonical_json(), seq_receipt.canonical_json());
+            assert_eq!(par_receipt.output_blake3(), seq_receipt.output_blake3());
+            assert_eq!(par_receipt.tracked_inputs(), seq_receipt.tracked_inputs());
+        }
+        assert_eq!(par_graph.stats(), seq_graph.stats());
+
+        // Second parallel call hits 100% warm cache with 0 additional Nickel evals.
+        let warm_receipts = par_graph.eval_files_parallel(&lexical_paths, &[]).unwrap();
+        assert_eq!(warm_receipts.len(), shard_count);
+        for (idx, warm_receipt) in warm_receipts.iter().enumerate() {
+            assert_eq!(warm_receipt.outcome(), CacheOutcome::Hit);
+            assert_eq!(warm_receipt.key(), seq_receipts[idx].key());
+            assert_eq!(warm_receipt.output_blake3(), seq_receipts[idx].output_blake3());
+        }
+        assert_eq!(par_graph.stats().nickel_evals, shard_count as u64);
+        assert_eq!(par_graph.stats().hits, shard_count as u64);
+
+        // Tight LRU capacity: reversed parallel batch must admit in lexical order and retain the
+        // exact same 4 lexically-last entries as sequential lexical evaluation.
+        let tight_cfg = HotDaemonConfig {
+            max_entries: 4,
+            ..HotDaemonConfig::default()
+        };
+        let mut seq_tight = IncrementalEvalGraph::with_config(tight_cfg.clone()).unwrap();
+        for path in &lexical_paths {
+            let _ = seq_tight.eval_file(path, None, &[]).unwrap();
+        }
+        let mut par_tight = IncrementalEvalGraph::with_config(tight_cfg).unwrap();
+        let _ = par_tight.eval_files_parallel(&reversed_paths, &[]).unwrap();
+        assert_eq!(par_tight.stats(), seq_tight.stats());
+        for (idx, path) in lexical_paths.iter().enumerate() {
+            let seq_out = seq_tight.eval_file(path, None, &[]).unwrap().outcome();
+            let par_out = par_tight.eval_file(path, None, &[]).unwrap().outcome();
+            assert_eq!(par_out, seq_out, "LRU eviction mismatch at shard index {idx}");
+        }
+    }
+
+    #[test]
+    fn parallel_eval_batch_over_af_unix_ipc_verifies_receipts_and_invalidates_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for idx in 0..8_usize {
+            let path = dir.path().join(format!("mod_{idx:02}.ncl"));
+            fs::write(&path, format!("{{ idx = {idx}, rev = \"v1\" }}")).unwrap();
+            paths.push(path);
+        }
+
+        let sock = dir.path().join("batch-ipc.sock");
+        let mut daemon = HotEvalDaemon::bind(&sock, HotDaemonConfig::default()).unwrap();
+        let mut client = HotEvalClient::connect(&sock).unwrap();
+
+        // Cold parallel batch over 1-RTT AF_UNIX IPC (including a duplicate path to verify accounting).
+        let mut batch_with_dup = paths.clone();
+        batch_with_dup.push(paths[0].clone());
+        let cold_receipts = client.eval_batch(&batch_with_dup).unwrap();
+        assert_eq!(cold_receipts.len(), paths.len() + 1);
+        for (idx, receipt) in cold_receipts[..paths.len()].iter().enumerate() {
+            assert_eq!(receipt.outcome(), CacheOutcome::Miss);
+            assert_eq!(receipt.schema(), HOT_EVAL_SCHEMA_V1);
+            assert!(receipt.canonical_json().contains(&format!("\"idx\":{idx}")));
+        }
+        assert_eq!(cold_receipts[paths.len()].outcome(), CacheOutcome::Hit);
+        assert_eq!(cold_receipts[paths.len()].output_blake3(), cold_receipts[0].output_blake3());
+
+        let stats_cold = client.stats().unwrap();
+        assert_eq!(stats_cold.nickel_evals, paths.len() as u64);
+        assert_eq!(stats_cold.misses, paths.len() as u64);
+        assert_eq!(stats_cold.hits, 1);
+
+        // Edit 1 shard -> next eval_batch re-evaluates ONLY that shard; 7/8 stay Hit.
+        fs::write(&paths[3], r#"{ idx = 3, rev = "v2" }"#).unwrap();
+        let post_edit_receipts = client.eval_batch(&paths).unwrap();
+        for (idx, receipt) in post_edit_receipts.iter().enumerate() {
+            if idx == 3 {
+                assert_eq!(receipt.outcome(), CacheOutcome::Miss);
+                assert!(receipt.canonical_json().contains("\"v2\""));
+            } else {
+                assert_eq!(receipt.outcome(), CacheOutcome::Hit);
+                assert_eq!(receipt.output_blake3(), cold_receipts[idx].output_blake3());
+            }
+        }
+        let stats_after = client.stats().unwrap();
+        assert_eq!(stats_after.nickel_evals, (paths.len() + 1) as u64);
+
+        // Fail-closed oversized batch and empty path without crashing daemon.
+        let too_many: Vec<PathBuf> = (0..=MAX_BATCH_PATHS).map(|_| paths[0].clone()).collect();
+        assert!(matches!(client.eval_batch(&too_many), Err(HotDaemonError::InvalidRequest(_))));
+        assert!(matches!(client.eval_batch(&[PathBuf::new()]), Err(HotDaemonError::InvalidRequest(_))));
+        assert_eq!(client.eval_batch(&[]).unwrap().len(), 0);
+
+        client.shutdown().unwrap();
+        daemon.shutdown().unwrap();
     }
 }

@@ -363,14 +363,16 @@ fn duel_18_sota_10k_catalog_and_200pkg_os_closure_hot_eval_daemon() {
     let expected_licenses = expected_license_counts();
 
     // -------------------------------------------------------------------------
-    // Workflow 1: Cold 10,000-package catalog (100 shards) + 200-package OS closure eval
+    // Workflow 1: Cold 10,000-package catalog (100 shards via parallel EvalBatch)
+    //             + 200-package OS closure eval
     // -------------------------------------------------------------------------
     let cold_t0 = Instant::now();
     let mut cold_total_packages = 0_usize;
     let mut cold_licenses: BTreeMap<String, usize> = BTreeMap::new();
-    for (shard_idx, shard_path) in fixture.shard_paths.iter().enumerate() {
-        let receipt = client.eval_file(shard_path, None, &[]).expect("cold shard eval");
-        cold_total_packages += verify_and_tally_shard(&receipt, shard_idx, CacheOutcome::Miss, &mut cold_licenses);
+    let cold_shard_receipts = client.eval_batch(&fixture.shard_paths).expect("cold parallel shard batch eval");
+    assert_eq!(cold_shard_receipts.len(), SHARD_COUNT);
+    for (shard_idx, receipt) in cold_shard_receipts.iter().enumerate() {
+        cold_total_packages += verify_and_tally_shard(receipt, shard_idx, CacheOutcome::Miss, &mut cold_licenses);
     }
     let cold_os_receipt = client.eval_file(&fixture.os_closure_path, None, &[]).expect("cold os_closure eval");
     let cold_os = verify_os_closure_receipt(&cold_os_receipt, CacheOutcome::Miss, INITIAL_EDITED_VERSION);
@@ -556,8 +558,8 @@ fn duel_18_sota_10k_catalog_and_200pkg_os_closure_hot_eval_daemon() {
         "expected warm L2 HotEvalDaemon 1-RTT AF_UNIX OS closure p50 < 5.0 ms, observed {warm_p50_ms:.4} ms"
     );
     assert!(
-        speedup_cold_vs_inc >= 5.0,
-        "expected 1-package incremental edit speedup >= 5x vs cold 10k catalog eval, observed {speedup_cold_vs_inc:.1}x (cold={cold_ms:.3} ms, inc={incremental_1pkg_ms:.3} ms)"
+        speedup_cold_vs_inc >= 2.0,
+        "expected 1-package incremental edit speedup >= 2x vs parallel cold 10k catalog eval, observed {speedup_cold_vs_inc:.1}x (cold={cold_ms:.3} ms, inc={incremental_1pkg_ms:.3} ms)"
     );
 }
 
