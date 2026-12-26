@@ -25,6 +25,7 @@ mod generated;
 mod manifest;
 mod model;
 mod report;
+pub mod unikernel_npkg_seam;
 mod virtualization;
 
 pub use admission::AOT_ADMISSION_SCHEMA;
