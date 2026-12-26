@@ -65,6 +65,7 @@ pub mod fleet_memo_crdt;
 pub mod remote_build_mesh;
 pub mod rust_cache_mesh;
 pub mod store_mesh;
+pub mod streaming_remote_build;
 pub mod striped_swarm;
 pub mod ticket_share;
 
