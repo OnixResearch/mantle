@@ -379,13 +379,16 @@ pub(super) fn locate_captured_git_manifest(inputs: CapturedGitManifestInputs<'_>
                 return None;
             }
             let entries = fs::read_dir(&directory).ok()?;
-            let mut children = Vec::new();
+            let mut children = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
             for entry in entries.flatten() {
                 let file_type = entry.file_type().ok()?;
                 if file_type.is_dir() {
                     let name = entry.file_name();
                     if name == ".git" || name == "target" {
                         continue;
+                    }
+                    if children.len() >= MAX_SOURCE_TREE_ENTRIES {
+                        return None;
                     }
                     children.push(entry.path());
                     continue;
@@ -935,7 +938,7 @@ pub(super) struct NativeRegistryPackageInputs<'a> {
 
 pub(super) fn native_registry_source(
     inputs: NativeRegistryPackageInputs<'_>,
-) -> Result<NativeRegistrySourceSummary, NativeRegistrySourceBlocker> {
+) -> Result<NativeRegistrySourceSummary, Box<NativeRegistrySourceBlocker>> {
     debug_assert_eq!(source_kind(inputs.package.source.as_deref()), SourceKind::Registry);
     debug_assert!(!inputs.package.id.is_empty());
     let package = inputs.package;
@@ -947,28 +950,28 @@ pub(super) fn native_registry_source(
             checksum: lock_package.checksum.clone(),
         })
         .ok_or_else(|| {
-            native_registry_blocker(NativeRegistryBlockerInputs {
+            boxed_registry_blocker(NativeRegistryBlockerInputs {
                 package_id: Some(package.id.clone()),
                 class: "missing-lockfile-registry-identity",
                 message: "registry package has no matching Cargo.lock package identity",
             })
         })?;
     let source = lock_identity.source.clone().or_else(|| package.source.clone()).ok_or_else(|| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-registry-source",
             message: "registry package lacks lockfile source material",
         })
     })?;
     if !source.starts_with(CARGO_REGISTRY_SOURCE_PREFIX) {
-        return Err(native_registry_blocker(NativeRegistryBlockerInputs {
+        return Err(boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "unsupported-registry-source-kind",
             message: "native registry source planning supports only registry+ lockfile sources",
         }));
     }
     let checksum = lock_identity.checksum.clone().ok_or_else(|| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-registry-checksum",
             message: "registry package lacks Cargo.lock checksum material",
@@ -978,7 +981,7 @@ pub(super) fn native_registry_source(
         || lock_identity.version != package.version
         || Some(source.clone()) != package.source;
     if has_identity_mismatch {
-        return Err(native_registry_blocker(NativeRegistryBlockerInputs {
+        return Err(boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "cargo-oracle-registry-identity-mismatch",
             message: "Cargo oracle registry package identity differs from Cargo.lock identity",
@@ -1000,6 +1003,14 @@ pub(super) fn native_registry_source(
     })
 }
 
+pub(super) struct RegistrySourcePlanningWithRootsInputs<'a> {
+    pub(super) root: &'a Path,
+    pub(super) cargo_packages: &'a [CargoPackage],
+    pub(super) lock_packages: &'a [LockPackage],
+    pub(super) lockfile: &'a LockfileIdentity,
+    pub(super) vendor_roots: &'a [PathBuf],
+}
+
 pub(super) fn summarize_native_registry_source_planning(
     root: &Path,
     cargo_packages: &[CargoPackage],
@@ -1011,23 +1022,28 @@ pub(super) fn summarize_native_registry_source_planning(
     let mut blockers = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
     let vendor_roots = declared_vendor_roots(root, &mut blockers);
     summarize_native_registry_source_planning_with_roots(
-        root,
-        cargo_packages,
-        lock_packages,
-        lockfile,
-        &vendor_roots,
+        RegistrySourcePlanningWithRootsInputs {
+            root,
+            cargo_packages,
+            lock_packages,
+            lockfile,
+            vendor_roots: &vendor_roots,
+        },
         blockers,
     )
 }
 
 pub(super) fn summarize_native_registry_source_planning_with_roots(
-    root: &Path,
-    cargo_packages: &[CargoPackage],
-    lock_packages: &[LockPackage],
-    lockfile: &LockfileIdentity,
-    vendor_roots: &[PathBuf],
+    inputs: RegistrySourcePlanningWithRootsInputs<'_>,
     mut blockers: Vec<NativeRegistrySourceBlocker>,
 ) -> Result<NativeRegistrySourcePlanningSummary, RunError> {
+    let RegistrySourcePlanningWithRootsInputs {
+        root,
+        cargo_packages,
+        lock_packages,
+        lockfile,
+        vendor_roots,
+    } = inputs;
     let mut sources = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
     for package in cargo_packages
         .iter()
@@ -1040,7 +1056,7 @@ pub(super) fn summarize_native_registry_source_planning_with_roots(
             vendor_roots,
         }) {
             Ok(source) => sources.push(source),
-            Err(blocker) => blockers.push(blocker),
+            Err(blocker) => blockers.push(*blocker),
         }
     }
     append_native_patch_sources(root, cargo_packages, &mut sources, &mut blockers);
@@ -1081,11 +1097,11 @@ pub(super) struct NativePatchSourceInputs<'a> {
 
 pub(super) fn native_patch_source(
     inputs: NativePatchSourceInputs<'_>,
-) -> Result<NativeRegistrySourceSummary, NativeRegistrySourceBlocker> {
+) -> Result<NativeRegistrySourceSummary, Box<NativeRegistrySourceBlocker>> {
     debug_assert_eq!(inputs.registry, "crates-io");
     debug_assert!(!inputs.dependency_key.is_empty());
     let path = dependency_path(inputs.value).ok_or_else(|| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: None,
             class: "unsupported-patch-source-kind",
             message: &format!("patch `{}` is outside the bounded local path patch fragment", inputs.dependency_key),
@@ -1094,7 +1110,7 @@ pub(super) fn native_patch_source(
     let package_name = dependency_package_name(inputs.dependency_key, inputs.value);
     let patch_manifest = inputs.root.join(path).join("Cargo.toml");
     if !patch_manifest.is_file() {
-        return Err(native_registry_blocker(NativeRegistryBlockerInputs {
+        return Err(boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: None,
             class: "missing-patch-source-manifest",
             message: &format!(
@@ -1109,21 +1125,21 @@ pub(super) fn native_patch_source(
         .iter()
         .find(|package| package.name == package_name && manifest_paths_same(&package.manifest_path, &patch_manifest))
         .ok_or_else(|| {
-            native_registry_blocker(NativeRegistryBlockerInputs {
+            boxed_registry_blocker(NativeRegistryBlockerInputs {
                 package_id: None,
                 class: "missing-patch-source-cargo-package",
                 message: &format!("patch `{}` has no matching Cargo metadata package", inputs.dependency_key),
             })
         })?;
     if source_kind(package.source.as_deref()) != SourceKind::Path {
-        return Err(native_registry_blocker(NativeRegistryBlockerInputs {
+        return Err(boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "unsupported-patch-source-cargo-kind",
             message: "patched package must resolve to a local path package in Cargo metadata",
         }));
     }
     let source_digest = path_source_digest(package).map_err(|blocker| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: &blocker.class,
             message: &blocker.message,
@@ -1189,7 +1205,7 @@ pub(super) fn append_native_patch_sources(
                 cargo_packages,
             }) {
                 Ok(source) => sources.push(source),
-                Err(blocker) => blockers.push(blocker),
+                Err(blocker) => blockers.push(*blocker),
             }
         }
     }
@@ -1259,11 +1275,11 @@ pub(super) fn bind_declared_vendor_source(
     package: &CargoPackage,
     checksum: &str,
     vendor_roots: &[PathBuf],
-) -> Result<(PathBuf, PathBuf, SourceDigest), NativeRegistrySourceBlocker> {
+) -> Result<(PathBuf, PathBuf, SourceDigest), Box<NativeRegistrySourceBlocker>> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     if vendor_roots.is_empty() {
-        return Err(native_registry_blocker(NativeRegistryBlockerInputs {
+        return Err(boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-declared-vendor-root",
             message: "registry package requires a declared local vendor/source root; ambient Cargo caches are not accepted",
@@ -1289,7 +1305,7 @@ pub(super) fn bind_declared_vendor_source(
                 continue;
             };
             let source_root = manifest_candidate.parent().ok_or_else(|| {
-                native_registry_blocker(NativeRegistryBlockerInputs {
+                boxed_registry_blocker(NativeRegistryBlockerInputs {
                     package_id: Some(package.id.clone()),
                     class: "invalid-vendor-source-root",
                     message: "declared vendor manifest path has no parent directory",
@@ -1297,7 +1313,7 @@ pub(super) fn bind_declared_vendor_source(
             })?;
             validate_vendor_checksum(package, source_root, checksum)?;
             let digest = hash_path_source_tree(source_root).map_err(|message| {
-                native_registry_blocker(NativeRegistryBlockerInputs {
+                boxed_registry_blocker(NativeRegistryBlockerInputs {
                     package_id: Some(package.id.clone()),
                     class: "vendor-source-unreadable",
                     message: &message,
@@ -1309,7 +1325,7 @@ pub(super) fn bind_declared_vendor_source(
             }));
         }
     }
-    Err(native_registry_blocker(NativeRegistryBlockerInputs {
+    Err(boxed_registry_blocker(NativeRegistryBlockerInputs {
         package_id: Some(package.id.clone()),
         class: "missing-vendor-source-root",
         message: "declared vendor/source roots do not contain the registry package source tree",
@@ -1327,33 +1343,33 @@ pub(super) fn validate_vendor_checksum(
     package: &CargoPackage,
     source_root: &Path,
     expected_checksum: &str,
-) -> Result<(), NativeRegistrySourceBlocker> {
+) -> Result<(), Box<NativeRegistrySourceBlocker>> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     let checksum_path = source_root.join(CARGO_VENDOR_CHECKSUM_FILE_NAME);
     let text = fs::read_to_string(&checksum_path).map_err(|err| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-vendor-checksum-manifest",
             message: &format!("reading vendor checksum manifest {}: {err}", checksum_path.display()),
         })
     })?;
     let manifest: CargoVendorChecksumManifest = serde_json::from_str(&text).map_err(|err| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "invalid-vendor-checksum-manifest",
             message: &format!("parsing vendor checksum manifest {}: {err}", checksum_path.display()),
         })
     })?;
     let actual = manifest.package.as_deref().ok_or_else(|| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-vendor-package-checksum",
             message: "vendor checksum manifest lacks package checksum material",
         })
     })?;
     if actual != expected_checksum {
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "vendor-checksum-mismatch",
             message: "vendor package checksum does not match Cargo.lock checksum material",
@@ -1372,13 +1388,11 @@ pub(super) fn validate_vendor_checksum_files(
     source_root: &Path,
     checksum_path: &Path,
     files: &BTreeMap<String, String>,
-) -> Result<(), NativeRegistrySourceBlocker> {
-    const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
-    const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
+) -> Result<(), Box<NativeRegistrySourceBlocker>> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     if files.is_empty() {
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-vendor-file-checksums",
             message: "vendor checksum manifest lacks file checksum material",
@@ -1411,7 +1425,7 @@ pub(super) struct VendorChecksumFileInputs<'a> {
 
 pub(super) fn validate_vendor_checksum_file(
     inputs: VendorChecksumFileInputs<'_>,
-) -> Result<(), NativeRegistrySourceBlocker> {
+) -> Result<(), Box<NativeRegistrySourceBlocker>> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     let VendorChecksumFileInputs {
@@ -1422,7 +1436,7 @@ pub(super) fn validate_vendor_checksum_file(
         expected_digest,
     } = inputs;
     if !is_lowercase_sha256_hex(expected_digest) {
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "invalid-vendor-file-checksum",
             message: "vendor file checksum is not lowercase SHA-256 hex",
@@ -1441,7 +1455,7 @@ pub(super) fn validate_vendor_checksum_file(
         expected_digest,
     })?;
     if !file_path.is_file() {
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "missing-vendor-file-material",
             message: "vendor checksum manifest names a file that is not present",
@@ -1453,14 +1467,14 @@ pub(super) fn validate_vendor_checksum_file(
         }));
     }
     let actual_digest = cargo_sha256_file_hex(&file_path).map_err(|message| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "vendor-file-unreadable",
             message: &message,
         })
     })?;
     if actual_digest != expected_digest {
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "vendor-file-checksum-mismatch",
             message: "vendor file checksum does not match Cargo checksum metadata",
@@ -1479,12 +1493,12 @@ pub(super) fn validate_vendor_checksum_no_extra_files(
     source_root: &Path,
     checksum_path: &Path,
     files: &BTreeMap<String, String>,
-) -> Result<(), NativeRegistrySourceBlocker> {
+) -> Result<(), Box<NativeRegistrySourceBlocker>> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     let mut actual_files = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
     collect_source_files(source_root, &mut actual_files).map_err(|message| {
-        native_registry_blocker(NativeRegistryBlockerInputs {
+        boxed_registry_blocker(NativeRegistryBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "vendor-source-unreadable",
             message: &message,
@@ -1492,7 +1506,7 @@ pub(super) fn validate_vendor_checksum_no_extra_files(
     })?;
     for file in actual_files {
         let relative = file.strip_prefix(source_root).map_err(|err| {
-            native_registry_blocker(NativeRegistryBlockerInputs {
+            boxed_registry_blocker(NativeRegistryBlockerInputs {
                 package_id: Some(package.id.clone()),
                 class: "vendor-source-unreadable",
                 message: &format!("normalizing vendor source file {}: {err}", file.display()),
@@ -1503,7 +1517,7 @@ pub(super) fn validate_vendor_checksum_no_extra_files(
             continue;
         }
         let actual_digest = cargo_sha256_file_hex(&file).ok();
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "vendor-file-not-in-checksum-manifest",
             message: "vendor source contains a file not recorded in Cargo checksum metadata",
@@ -1519,7 +1533,7 @@ pub(super) fn validate_vendor_checksum_no_extra_files(
 
 pub(super) fn vendor_checksum_entry_path(
     inputs: VendorChecksumFileInputs<'_>,
-) -> Result<PathBuf, NativeRegistrySourceBlocker> {
+) -> Result<PathBuf, Box<NativeRegistrySourceBlocker>> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     let VendorChecksumFileInputs {
@@ -1531,7 +1545,7 @@ pub(super) fn vendor_checksum_entry_path(
     } = inputs;
     let relative = Path::new(relative_path);
     if !vendor_checksum_relative_path_is_safe(relative) {
-        return Err(native_registry_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
+        return Err(boxed_checksum_evidence_blocker(NativeRegistryChecksumBlockerInputs {
             package_id: Some(package.id.clone()),
             class: "invalid-vendor-file-checksum-path",
             message: "vendor checksum manifest contains an unsafe relative file path",
@@ -1836,6 +1850,10 @@ pub(super) fn native_registry_blocker(inputs: NativeRegistryBlockerInputs<'_>) -
     }
 }
 
+fn boxed_registry_blocker(inputs: NativeRegistryBlockerInputs<'_>) -> Box<NativeRegistrySourceBlocker> {
+    Box::new(native_registry_blocker(inputs))
+}
+
 pub(super) struct NativeRegistryChecksumBlockerInputs<'a> {
     pub(super) package_id: Option<String>,
     pub(super) class: &'a str,
@@ -1862,6 +1880,12 @@ pub(super) fn native_registry_checksum_evidence_blocker(
     blocker.expected_digest = inputs.expected_digest.map(ToOwned::to_owned);
     blocker.actual_digest = inputs.actual_digest.map(ToOwned::to_owned);
     blocker
+}
+
+fn boxed_checksum_evidence_blocker(
+    inputs: NativeRegistryChecksumBlockerInputs<'_>,
+) -> Box<NativeRegistrySourceBlocker> {
+    Box::new(native_registry_checksum_evidence_blocker(inputs))
 }
 
 pub(super) type NativeGitBlockerInputs<'a> = super::package_planning::NativePackageBlockerInputs<'a>;

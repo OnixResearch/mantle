@@ -201,20 +201,6 @@ mod rust_cache_cas_cmd;
 pub mod rust_cache_fleet;
 // Rust-plan compatibility receipts expose wide Cargo-shaped adapters and preserve detailed typed
 // failures.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    clippy::result_large_err,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_channel,
-    tigerstyle::unbounded_collection_growth
-)]
 mod rust_plan;
 mod rust_plan_execution;
 // Source-provider receipts retain full stage payloads and detailed fail-closed errors across the

@@ -1981,3 +1981,212 @@ pub(super) fn native_host_blocker(inputs: NativeHostBlockerInputs<'_>) -> Native
         message: inputs.message.to_string(),
     }
 }
+
+// The Cargo/workspace adapter supplies the already selected derivations. Only
+// producer unit IDs are topology edges; source and toolchain inputs are opaque
+// identities, and the native rank preserves the accepted stable tie-break.
+pub(super) fn existing_topology_unit_facts(
+    graph: &UnitDerivationGraphSummary,
+    topology: &CombinedUnitTopology,
+) -> Result<Vec<mantle_rust_plan_core::ExistingUnitFacts>, RustUnitExecutionBlocker> {
+    let mut units = Vec::with_capacity(topology.ordered_indices.len());
+    for (rank, index) in topology.ordered_indices.iter().copied().enumerate() {
+        let execution_order = u32::try_from(rank).map_err(|_| RustUnitExecutionBlocker {
+            class: "unit-limit".to_string(),
+            message: "selected Rust unit topology exceeds the execution order bound".to_string(),
+        })?;
+        let unit = &graph.derivations[index];
+        let mut dependency_unit_ids = topology
+            .dependency_indices
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .map(|producer_index| graph.derivations[*producer_index].unit_id.clone())
+            .collect::<Vec<_>>();
+        dependency_unit_ids.sort_unstable();
+        units.push(existing_rust_unit_facts(unit, dependency_unit_ids, execution_order));
+    }
+    Ok(units)
+}
+
+fn existing_rust_unit_facts(
+    unit: &RustUnitDerivationSummary,
+    dependency_unit_ids: Vec<String>,
+    execution_order: u32,
+) -> mantle_rust_plan_core::ExistingUnitFacts {
+    mantle_rust_plan_core::ExistingUnitFacts {
+        unit_id: unit.unit_id.clone(),
+        package_id: unit.package_id.clone(),
+        target_name: unit.target_name.clone(),
+        target_kind: unit.target_kind.clone(),
+        execution_kind: unit.execution_kind.clone(),
+        dependency_unit_ids,
+        arguments: unit.derivation.args.clone(),
+        environment: unit.derivation.env.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+        input_identities: unit.derivation.inputs.clone(),
+        expected_outputs: unit.derivation.outputs.clone(),
+        execution_order,
+    }
+}
+
+fn unique_selected_producer_id<'a>(
+    mut matches: impl Iterator<Item = &'a &'a RustUnitDerivationSummary>,
+    class: &str,
+    message: String,
+) -> Result<Option<String>, RustUnitExecutionBlocker> {
+    let Some(producer) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(RustUnitExecutionBlocker {
+            class: class.to_string(),
+            message,
+        });
+    }
+    Ok(Some(producer.unit_id.clone()))
+}
+
+fn collect_selected_unit_producers(
+    unit: &RustUnitDerivationSummary,
+    selected: &[&RustUnitDerivationSummary],
+    selected_ids: &BTreeSet<&str>,
+) -> Result<Vec<String>, RustUnitExecutionBlocker> {
+    let mut producers = BTreeSet::new();
+    for dependency in &unit.dependency_artifacts {
+        if let Some(id) = dependency.producer_unit_id.as_ref().filter(|id| selected_ids.contains(id.as_str())) {
+            producers.insert(id.clone());
+        } else if dependency.producer_unit_id.is_none() {
+            let found = unique_selected_producer_id(
+                selected.iter().filter(|producer| {
+                    producer.unit_id != unit.unit_id
+                        && producer.package_id == dependency.package_id
+                        && producer.target_kind == "lib"
+                        && (producer.execution_kind == unit.execution_kind
+                            || unit.execution_kind == HOST_EXECUTION_KIND
+                                && producer.execution_kind == HOST_DEPENDENCY_EXECUTION_KIND)
+                }),
+                "ambiguous-dependency-producer",
+                format!("selected dependency package {} has multiple lib producers", dependency.package_id),
+            )?;
+            if let Some(id) = found {
+                producers.insert(id);
+            }
+        }
+    }
+    for artifact in &unit.consumed_host_artifacts {
+        if let Some(id) = artifact.producer_unit_id.as_ref().filter(|id| selected_ids.contains(id.as_str())) {
+            producers.insert(id.clone());
+        } else if artifact.producer_unit_id.is_none() {
+            let found = unique_selected_producer_id(
+                selected.iter().filter(|producer| {
+                    producer.unit_id != unit.unit_id
+                        && producer.package_id == artifact.package_id
+                        && producer.target_name == artifact.target_name
+                        && producer.target_kind == artifact.target_kind
+                }),
+                "ambiguous-host-artifact-producer",
+                format!("host artifact package {} has multiple selected producers", artifact.package_id),
+            )?;
+            if let Some(id) = found {
+                producers.insert(id);
+            }
+        }
+    }
+    for dependency in &unit.metadata_dependencies {
+        if let Some(id) = dependency.producer_unit_id.as_ref().filter(|id| selected_ids.contains(id.as_str())) {
+            producers.insert(id.clone());
+        } else if dependency.producer_unit_id.is_none() {
+            let found = unique_selected_producer_id(
+                selected.iter().filter(|producer| {
+                    producer.unit_id != unit.unit_id
+                        && producer.package_id == dependency.package_id
+                        && producer.target_kind == "custom-build"
+                }),
+                "ambiguous-build-script-producer",
+                format!("build-script metadata package {} has multiple selected producers", dependency.package_id),
+            )?;
+            if let Some(id) = found {
+                producers.insert(id);
+            }
+        }
+    }
+    producers.remove(&unit.unit_id);
+    Ok(producers.into_iter().collect())
+}
+
+// A specialised CLI surface first selects its actual producer/consumer units.
+// Edges refer only to selected producer IDs; other artifacts remain external
+// inputs whose bytes are observed during execution preparation.
+pub(super) fn plan_selected_rust_unit_effects(
+    selected: &[&RustUnitDerivationSummary],
+) -> Result<Vec<mantle_rust_plan_core::ExistingUnitEffect>, RustUnitExecutionBlocker> {
+    let selected_ids = selected.iter().map(|unit| unit.unit_id.as_str()).collect::<BTreeSet<_>>();
+    let mut facts = Vec::with_capacity(selected.len());
+    for (rank, unit) in selected.iter().copied().enumerate() {
+        let execution_order = u32::try_from(rank).map_err(|_| RustUnitExecutionBlocker {
+            class: "unit-limit".to_string(),
+            message: "selected Rust unit topology exceeds the execution order bound".to_string(),
+        })?;
+        let producers = collect_selected_unit_producers(unit, selected, &selected_ids)?;
+        facts.push(existing_rust_unit_facts(unit, producers, execution_order));
+    }
+    let effects = mantle_rust_plan_app::plan_existing_unit_effects(facts).map_err(|blockers| {
+        let blocker = &blockers[0];
+        RustUnitExecutionBlocker {
+            class: blocker.code.clone(),
+            message: blocker.message.clone(),
+        }
+    })?;
+    if effects.len() != selected.len()
+        || effects.iter().zip(selected).any(|(effect, unit)| effect.unit_id.0 != unit.unit_id)
+    {
+        return Err(RustUnitExecutionBlocker {
+            class: "selected-unit-order-mismatch".to_string(),
+            message: "the selected execution order disagrees with the approved Rust unit effect order".to_string(),
+        });
+    }
+    Ok(effects)
+}
+
+pub(super) fn topologically_order_units(
+    roots: &[usize],
+    edges: &BTreeMap<usize, Vec<usize>>,
+    graph: &UnitDerivationGraphSummary,
+) -> Result<Vec<usize>, RustUnitExecutionBlocker> {
+    debug_assert!(roots.iter().all(|index| *index < graph.derivations.len()));
+    debug_assert!(edges.keys().all(|index| *index < graph.derivations.len()));
+    let mut participants = BTreeSet::new();
+    participants.extend(roots.iter().copied());
+    for (index, dependencies) in edges {
+        participants.insert(*index);
+        participants.extend(dependencies.iter().copied());
+    }
+    let mut indices_by_id = BTreeMap::new();
+    let mut units = Vec::with_capacity(participants.len());
+    for index in participants {
+        let unit = &graph.derivations[index];
+        let execution_rank = u32::try_from(index).map_err(|_| RustUnitExecutionBlocker {
+            class: "unit-limit".to_string(),
+            message: "selected Rust topology exceeds the execution rank bound".to_string(),
+        })?;
+        insert_btree_entry_with_bound(&mut indices_by_id, unit.unit_id.clone(), index, graph.derivations.len());
+        units.push(mantle_rust_plan_core::ExistingTopologyUnit {
+            unit_id: unit.unit_id.clone(),
+            dependencies: edges
+                .get(&index)
+                .into_iter()
+                .flatten()
+                .map(|dependency| graph.derivations[*dependency].unit_id.clone())
+                .collect(),
+            execution_rank,
+        });
+    }
+    let roots = roots.iter().map(|index| graph.derivations[*index].unit_id.clone()).collect::<Vec<_>>();
+    let ordered = mantle_rust_plan_core::order_existing_unit_topology(&roots, &units).map_err(|blocker| {
+        RustUnitExecutionBlocker {
+            class: blocker.code,
+            message: blocker.message,
+        }
+    })?;
+    Ok(ordered.into_iter().map(|unit_id| indices_by_id[&unit_id]).collect())
+}

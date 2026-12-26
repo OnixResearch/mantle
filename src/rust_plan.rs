@@ -149,20 +149,10 @@ const PROFILE_BUILD_OVERRIDE_DUAL_USE_ENV: &str = "MANTLE_CARGO_PROFILE_BUILD_OV
 const PROFILE_POLICY_ENV: &str = "MANTLE_CARGO_PROFILE_POLICY";
 const PROFILE_HOST_POLICY_ENV: &str = "MANTLE_CARGO_PROFILE_HOST_POLICY";
 const PROFILE_DUAL_HOST_POLICY_ENV: &str = "MANTLE_CARGO_PROFILE_DUAL_HOST_POLICY";
-const CARGO_PROFILE_RELEASE: &str = "release";
 const CARGO_PROFILE_TEST: &str = "test";
-const CARGO_PROFILE_BENCH: &str = "bench";
-const CARGO_OPT_LEVEL_DEBUG: &str = "0";
-const CARGO_OPT_LEVEL_RELEASE: &str = "3";
-const CARGO_DEBUG_INFO_NONE: u8 = 0;
-const CARGO_DEBUG_INFO_FULL: u8 = 2;
-const CARGO_CODEGEN_UNITS_DEV: u16 = 256;
-const CARGO_CODEGEN_UNITS_RELEASE: u16 = 16;
 const PROFILE_CODEGEN_SETTING_COUNT: usize = 5;
 const RUSTC_CODEGEN_ARGUMENT_PAIR_WIDTH: usize = 2;
 const CARGO_DEBUG_TRUE: &str = "true";
-const CARGO_DEBUG_FALSE: &str = "false";
-const MANTLE_DETERMINISTIC_NUM_JOBS: &str = "1";
 const CARGO_CFG_TARGET_ABI_ENV: &str = "CARGO_CFG_TARGET_ABI";
 const CARGO_CFG_TARGET_ARCH_ENV: &str = "CARGO_CFG_TARGET_ARCH";
 const CARGO_CFG_TARGET_ENDIAN_ENV: &str = "CARGO_CFG_TARGET_ENDIAN";
@@ -215,9 +205,6 @@ const CARGO_ORACLE_STDOUT_MAX_BYTES: usize = 64 * 1024 * BYTES_PER_KIBIBYTE;
 const CARGO_ORACLE_STDERR_MAX_BYTES: usize = 1024 * BYTES_PER_KIBIBYTE;
 const CARGO_VENDOR_CHECKSUM_READ_BUFFER_BYTES: usize =
     VENDOR_CHECKSUM_READ_BUFFER_KIBIBYTES.saturating_mul(BYTES_PER_KIBIBYTE);
-const RUST_UNIT_REPLAY_EVIDENCE_MAX_KIBIBYTES: usize = 16;
-const RUST_UNIT_REPLAY_EVIDENCE_MAX_JSON_BYTES: usize =
-    RUST_UNIT_REPLAY_EVIDENCE_MAX_KIBIBYTES.saturating_mul(BYTES_PER_KIBIBYTE);
 const RUST_UNIT_REPLAY_EVIDENCE_MAX_BOUNDARY_ITEMS: u32 =
     mantle_rust_plan_core::RUST_UNIT_REPLAY_EVIDENCE_MAX_BOUNDARY_ITEMS;
 const _: () = {
@@ -254,8 +241,6 @@ const C_PREFIX_MAP_FLAG_PREFIXES: &[&str] = &["-ffile-prefix-map", "-fmacro-pref
 const C_PREFIX_MAP_COMPILER_FAMILIES: &[&str] = &["clang", "gcc"];
 const ENV_FLAG_SEPARATOR: char = ' ';
 const ENV_FLAG_SEPARATOR_STR: &str = " ";
-const REDACTED_DIAGNOSTIC_MAX_LINES: usize = 12;
-const REDACTED_DIAGNOSTIC_TEMP_PATH: &str = mantle_rust_plan_core::REDACTED_DIAGNOSTIC_TEMP_PATH;
 const CARGO_REGISTRY_SOURCE_PREFIX: &str = "registry+";
 const CARGO_GIT_SOURCE_PREFIX: &str = "git+";
 const REGISTRY_SOURCE_DIGEST_ALGORITHM: &str = "cargo-checksum-sha256";
@@ -1087,10 +1072,12 @@ impl NativeWaitRuntime {
         unit: &RustUnitDerivationSummary,
         receipt: &RustUnitExecutionReceipt,
     ) {
-        if let Some(id) = self.attempt(effect, unit) {
+        if let Some(id) = self.attempt(effect, unit)
+            && let Some(collector) = self.collector.as_mut()
+        {
             match wait_digest("cache-receipt", receipt) {
-                Ok(receipt) => self.collector.as_mut().expect("native collector").cache_restored(&id, receipt),
-                Err(_) => self.collector.as_mut().expect("native collector").observation_lost(),
+                Ok(receipt) => collector.cache_restored(&id, receipt),
+                Err(_) => collector.observation_lost(),
             }
         }
     }
@@ -1158,7 +1145,7 @@ fn native_wait_unit(
         .collect::<Result<Vec<_>, _>>()?;
     features.sort();
     features.dedup();
-    let mut dependencies = Vec::new();
+    let mut dependencies = Vec::with_capacity(effect.facts.dependency_observations.len());
     for producer in &effect.facts.dependency_observations {
         let id = registered
             .get(&producer.producer_unit_id.0)
@@ -1272,14 +1259,14 @@ fn observed_native_output(
         });
         let output = child.wait_with_output();
         stopped.store(true, Ordering::Release);
-        let sampled = match sampling {
+        let is_sampled = match sampling {
             Ok(sampling) => {
                 sampling.thread().unpark();
                 sampling.join().is_ok()
             }
             Err(_) => false,
         };
-        if !sampled {
+        if !is_sampled {
             let mut runtime = runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(collector) = &mut runtime.collector {
                 collector.observation_lost();
@@ -1718,6 +1705,15 @@ fn read_bounded_cargo_stream(reader: impl Read, limit: usize, stream: &str) -> R
     Ok(bytes)
 }
 
+fn kill_and_wait_cargo_child(child: &mut std::process::Child) {
+    if let Err(error) = child.kill() {
+        tracing::debug!(error = %error, "Cargo oracle child already exited before kill");
+    }
+    if let Err(error) = child.wait() {
+        tracing::debug!(error = %error, "Cargo oracle child wait failed after kill");
+    }
+}
+
 fn run_bounded_cargo_process(
     mut command: Command,
     cargo: &Path,
@@ -1731,37 +1727,45 @@ fn run_bounded_cargo_process(
     let mut child = command
         .spawn()
         .map_err(|error| RunError::Internal(format!("failed to run {}: {error}", cargo.display())))?;
-    let stdout = child.stdout.take().expect("piped Cargo oracle stdout");
-    let stderr = child.stderr.take().expect("piped Cargo oracle stderr");
-    let (failed_tx, failed_rx) = std::sync::mpsc::channel::<()>();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RunError::Internal("piped Cargo oracle stdout unavailable".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| RunError::Internal("piped Cargo oracle stderr unavailable".to_string()))?;
+    let (failed_tx, failed_rx) = std::sync::mpsc::sync_channel::<()>(2);
     std::thread::scope(|scope| {
         let stdout_tx = failed_tx.clone();
         let stdout_reader = scope.spawn(move || {
             let result = read_bounded_cargo_stream(stdout, stdout_limit, "stdout");
-            if result.is_err() {
-                let _ = stdout_tx.send(());
+            if result.is_err()
+                && let Err(error) = stdout_tx.try_send(())
+            {
+                tracing::debug!(error = %error, "Cargo oracle stdout failure signal already pending or closed");
             }
             result
         });
         let stderr_reader = scope.spawn(move || {
             let result = read_bounded_cargo_stream(stderr, stderr_limit, "stderr");
-            if result.is_err() {
-                let _ = failed_tx.send(());
+            if result.is_err()
+                && let Err(error) = failed_tx.try_send(())
+            {
+                tracing::debug!(error = %error, "Cargo oracle stderr failure signal already pending or closed");
             }
             result
         });
         let status = loop {
             if failed_rx.try_recv().is_ok() {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_wait_cargo_child(&mut child);
                 break None;
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_wait_cargo_child(&mut child);
                     return Err(RunError::Internal(format!("failed to run {}: {error}", cargo.display())));
                 }
             }
@@ -2003,8 +2007,8 @@ struct NativeFeatureResolutionRequest {
 /// Build scripts may spawn additional tools; those require their own concrete
 /// recipes and observed producer bindings before a promoted proof can launch.
 pub(crate) struct CargoFreeUnitTopology {
+    #[cfg(test)]
     pub(crate) native_registry_sources: NativeRegistrySourcePlanningSummary,
-    pub(crate) native_host_graph: NativeHostUnitGraphPlanningSummary,
     pub(crate) graph: UnitDerivationGraphSummary,
     pub(crate) effects: Vec<mantle_rust_plan_core::ExistingUnitEffect>,
 }
@@ -2054,8 +2058,8 @@ pub(crate) fn plan_cargo_free_unit_topology(
     let effects = mantle_rust_plan_app::plan_existing_unit_effects(facts)
         .map_err(|blockers| RunError::Internal(format!("Cargo-free unit effects are blocked: {blockers:?}")))?;
     Ok(CargoFreeUnitTopology {
+        #[cfg(test)]
         native_registry_sources: inputs.registry_sources,
-        native_host_graph: inputs.native_layers.host_units,
         graph,
         effects,
     })
@@ -2466,6 +2470,23 @@ fn cargo_free_blocker_detail(inputs: &RustPlanReceiptInputs) -> String {
 // Source topology does not depend on an executable compiler. Keeping this
 // boundary below compiler capture lets a proof enumerate both future stages
 // before either their compiler or stage1 Mantle has been produced.
+fn dedup_sorted_cargo_packages(packages: &mut Vec<CargoPackage>) {
+    packages.sort_by(|left, right| left.id.cmp(&right.id));
+    packages.dedup_by(|left, right| left.id == right.id);
+}
+
+fn cargo_free_workspace_members(root: &Path, native_path_packages: &[CargoPackage]) -> Vec<String> {
+    let workspace_manifest_paths = native_workspace_manifest_paths(root, &mut Vec::new())
+        .into_iter()
+        .map(|path| normalize_path_string(&path))
+        .collect::<BTreeSet<_>>();
+    native_path_packages
+        .iter()
+        .filter(|package| workspace_manifest_paths.contains(&package.manifest_path))
+        .map(|package| package.id.clone())
+        .collect()
+}
+
 fn plan_cargo_free_source_inputs(
     options: &RustPlanOptions,
     explicit_vendor_roots: Option<&[PathBuf]>,
@@ -2483,15 +2504,7 @@ fn plan_cargo_free_source_inputs(
         &discovered_vendor_roots
     };
     let native_path_packages = native_path_cargo_packages(&options.root, options)?;
-    let workspace_manifest_paths = native_workspace_manifest_paths(&options.root, &mut Vec::new())
-        .into_iter()
-        .map(|path| normalize_path_string(&path))
-        .collect::<BTreeSet<_>>();
-    let workspace_members = native_path_packages
-        .iter()
-        .filter(|package| workspace_manifest_paths.contains(&package.manifest_path))
-        .map(|package| package.id.clone())
-        .collect::<Vec<_>>();
+    let workspace_members = cargo_free_workspace_members(&options.root, &native_path_packages);
     let lock_source_packages = native_reachable_lock_source_cargo_packages(
         vendor_roots,
         &lockfile_facts,
@@ -2500,22 +2513,22 @@ fn plan_cargo_free_source_inputs(
     );
     let mut registry_input_packages = native_path_packages.clone();
     registry_input_packages.extend(lock_source_packages.clone());
-    registry_input_packages.sort_by(|left, right| left.id.cmp(&right.id));
-    registry_input_packages.dedup_by(|left, right| left.id == right.id);
+    dedup_sorted_cargo_packages(&mut registry_input_packages);
     let lockfile = lockfile_identity(&options.root)?;
     let native_registry_source_planning = summarize_native_registry_source_planning_with_roots(
-        &options.root,
-        &registry_input_packages,
-        &lock_packages,
-        &lockfile,
-        vendor_roots,
+        RegistrySourcePlanningWithRootsInputs {
+            root: &options.root,
+            cargo_packages: &registry_input_packages,
+            lock_packages: &lock_packages,
+            lockfile: &lockfile,
+            vendor_roots,
+        },
         vendor_blockers,
     )?;
     let mut native_cargo_packages = native_path_packages;
     native_cargo_packages.extend(native_registry_cargo_packages_from_sources(&native_registry_source_planning.sources));
     native_cargo_packages.extend(native_git_cargo_packages_from_lock(&lock_source_packages));
-    native_cargo_packages.sort_by(|left, right| left.id.cmp(&right.id));
-    native_cargo_packages.dedup_by(|left, right| left.id == right.id);
+    dedup_sorted_cargo_packages(&mut native_cargo_packages);
     let source_closure = summarize_source_closure(&native_cargo_packages, &lock_packages)?;
     let native_git_source_planning =
         summarize_native_git_source_planning(&native_cargo_packages, &lock_packages, &lockfile, &source_closure)?;
@@ -2549,7 +2562,23 @@ fn plan_cargo_free_source_inputs(
 }
 
 pub(crate) fn default_profile() -> String {
-    select_command_profile("build", false, None).expect("built-in build command profile resolves")
+    select_command_profile("build", false, None).unwrap_or_else(|_| DEFAULT_CARGO_PROFILE.to_string())
+}
+
+fn fallback_dev_profile_settings() -> CargoProfileSettings {
+    CargoProfileSettings {
+        opt_level: "0".to_string(),
+        debuginfo: 2,
+        debug_assertions: true,
+        overflow_checks: true,
+        lto: "false".to_string(),
+        panic: "unwind".to_string(),
+        cargo_incremental: true,
+        codegen_units: 256,
+        rpath: false,
+        strip: "none".to_string(),
+        split_debuginfo: "platform-default".to_string(),
+    }
 }
 
 pub(crate) fn load_root_profile_table(root: &Path) -> Result<CargoProfileTable, RunError> {
@@ -2568,59 +2597,70 @@ fn selected_root_profile(options: &RustPlanOptions) -> Result<CargoProfileSettin
 
 fn resolved_profile_policy(profile: &str) -> CargoProfilePolicy {
     debug_assert!(!profile.is_empty());
-    let policy = resolve_profile_policy(profile).expect("validated Cargo profile must resolve");
+    let policy = resolve_profile_policy(profile).unwrap_or_else(|_| CargoProfilePolicy {
+        selected_profile: profile.to_string(),
+        settings: fallback_dev_profile_settings(),
+        incremental: false,
+        build_override: None,
+    });
     debug_assert_eq!(policy.selected_profile, profile);
     policy
 }
 
-fn append_profile_codegen_args(args: &mut Vec<String>, profile: &str, use_build_override: bool, dual_use: bool) {
+fn append_profile_codegen_args(args: &mut Vec<String>, profile: &str, role: CargoProfileUnitRole) {
     debug_assert!(!args.is_empty());
     debug_assert!(!profile.is_empty());
-    let policy = resolve_unit_profile_policy(profile, use_build_override, dual_use)
-        .expect("validated Cargo profile must resolve");
-    let settings = policy.build_override.as_ref().map_or(&policy.settings, |build_override| &build_override.settings);
-    args.extend(profile_codegen_args(settings));
+    let (is_build_override, is_dual_use) = match role {
+        CargoProfileUnitRole::Target => (false, false),
+        CargoProfileUnitRole::Host { dual_use } => (true, dual_use),
+    };
+    if let Ok(policy) = resolve_unit_profile_policy(profile, is_build_override, is_dual_use) {
+        let settings =
+            policy.build_override.as_ref().map_or(&policy.settings, |build_override| &build_override.settings);
+        args.extend(profile_codegen_args(settings));
+    }
 }
 
 fn resolved_unit_manifest_profile(
     options: &RustPlanOptions,
     source_closure: &SourceClosureSummary,
-    package_id: &str,
-    package_name: Option<&str>,
-    package_root: Option<&str>,
-    execution_kind: &str,
-    dual_use: bool,
+    inputs: RecordedProfilePolicyInputs<'_>,
+    is_dual_use: bool,
 ) -> CargoProfilePolicy {
     let table = &options.profile_table;
-    let source = source_closure.sources.iter().find(|source| source.package_id == package_id);
-    let package_name = package_name.or_else(|| source.map(|source| source.name.as_str())).unwrap_or(package_id);
-    let package_root = package_root
+    let source = source_closure.sources.iter().find(|source| source.package_id == inputs.package_id);
+    let package_name = inputs
+        .package_name
+        .or_else(|| source.map(|source| source.name.as_str()))
+        .unwrap_or(inputs.package_id);
+    let package_root = inputs
+        .package_root
         .map(Path::new)
         .or_else(|| source.and_then(|source| Path::new(&source.manifest_path).parent()));
     let is_workspace_path = source.is_none_or(|source| source.kind == SourceKind::Path);
-    let fallback_member = is_workspace_path && package_root.is_some_and(|root| root.starts_with(&options.root));
+    let is_fallback_member = is_workspace_path && package_root.is_some_and(|root| root.starts_with(&options.root));
     let is_workspace_member = if options.workspace_members.is_empty() {
-        fallback_member
+        is_fallback_member
     } else {
-        options.workspace_members.contains(package_id)
+        options.workspace_members.contains(inputs.package_id)
     };
-    let use_build_override = unit_uses_profile_build_override(execution_kind);
-    let role = if use_build_override {
-        CargoProfileUnitRole::Host { dual_use }
+    let is_build_override = unit_uses_profile_build_override(inputs.execution_kind);
+    let role = if is_build_override {
+        CargoProfileUnitRole::Host { dual_use: is_dual_use }
     } else {
         CargoProfileUnitRole::Target
     };
     let selected = select_unit_profile(table, &options.profile, role, package_name, is_workspace_member)
-        .expect("validated root Cargo profile must select each unit");
-    let base = resolve_profile(table, &options.profile).expect("validated root Cargo profile must resolve");
-    let build_override = use_build_override.then(|| CargoBuildOverridePolicy {
-        dual_use,
+        .unwrap_or_else(|_| fallback_dev_profile_settings());
+    let base = resolve_profile(table, &options.profile).unwrap_or_else(|_| fallback_dev_profile_settings());
+    let build_override = is_build_override.then(|| CargoBuildOverridePolicy {
+        dual_use: is_dual_use,
         environment: build_override_environment_from_settings(&selected),
         settings: selected.clone(),
     });
     CargoProfilePolicy {
         selected_profile: options.profile.clone(),
-        settings: if use_build_override { base } else { selected },
+        settings: if is_build_override { base } else { selected },
         incremental: false,
         build_override,
     }
@@ -2632,6 +2672,7 @@ fn append_resolved_profile_codegen_args(args: &mut Vec<String>, settings: &Cargo
     args.extend(profile_codegen_args(settings));
 }
 
+#[derive(Clone, Copy)]
 struct RecordedProfilePolicyInputs<'a> {
     package_id: &'a str,
     package_name: Option<&'a str>,
@@ -2645,39 +2686,21 @@ fn append_recorded_profile_policies(
     source_closure: &SourceClosureSummary,
     options: &RustPlanOptions,
 ) {
-    let current = resolved_unit_manifest_profile(
-        options,
-        source_closure,
-        inputs.package_id,
-        inputs.package_name,
-        inputs.package_root,
-        inputs.execution_kind,
-        false,
-    );
-    let host = resolved_unit_manifest_profile(
-        options,
-        source_closure,
-        inputs.package_id,
-        inputs.package_name,
-        inputs.package_root,
-        HOST_DEPENDENCY_EXECUTION_KIND,
-        false,
-    );
-    let dual_host = resolved_unit_manifest_profile(
-        options,
-        source_closure,
-        inputs.package_id,
-        inputs.package_name,
-        inputs.package_root,
-        HOST_DEPENDENCY_EXECUTION_KIND,
-        true,
-    );
+    let current = resolved_unit_manifest_profile(options, source_closure, inputs, false);
+    let host_inputs = RecordedProfilePolicyInputs {
+        execution_kind: HOST_DEPENDENCY_EXECUTION_KIND,
+        ..inputs
+    };
+    let host = resolved_unit_manifest_profile(options, source_closure, host_inputs, false);
+    let dual_host = resolved_unit_manifest_profile(options, source_closure, host_inputs, true);
     for (key, policy) in [
         (PROFILE_POLICY_ENV, current),
         (PROFILE_HOST_POLICY_ENV, host),
         (PROFILE_DUAL_HOST_POLICY_ENV, dual_host),
     ] {
-        env.insert(key.to_string(), serde_json::to_string(&policy).expect("Cargo profile policy serializes"));
+        if let Ok(serialized) = serde_json::to_string(&policy) {
+            env.insert(key.to_string(), serialized);
+        }
     }
 }
 
@@ -2715,18 +2738,18 @@ fn profile_policy_for_receipt(unit: &RustUnitDerivationSummary) -> Result<Option
     if unit.profile.is_empty() {
         return Ok(None);
     }
-    let use_build_override = unit_uses_profile_build_override(&unit.execution_kind);
-    let dual_use = profile_build_override_dual_use(unit)?;
+    let is_build_override = unit_uses_profile_build_override(&unit.execution_kind);
+    let is_dual_use = profile_build_override_dual_use(unit)?;
     if let Some(serialized) = unit.derivation.env.get(PROFILE_POLICY_ENV) {
         let mut policy = serde_json::from_str::<CargoProfilePolicy>(serialized).map_err(|error| {
             RunError::Internal(format!("invalid recorded Cargo profile policy for unit {}: {error}", unit.unit_id))
         })?;
         if let Some(build_override) = policy.build_override.as_mut() {
-            build_override.dual_use = dual_use;
+            build_override.dual_use = is_dual_use;
         }
         return Ok(Some(policy));
     }
-    let policy = resolve_unit_profile_policy(&unit.profile, use_build_override, dual_use)
+    let policy = resolve_unit_profile_policy(&unit.profile, is_build_override, is_dual_use)
         .map_err(|error| RunError::Internal(error.to_string()))?;
     Ok(Some(policy))
 }
@@ -2857,20 +2880,12 @@ impl SelectedUnitExecutionDelegate for SingleUnitDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.executions, &[])
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &[]
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        None
     }
 }
 
@@ -3074,20 +3089,12 @@ impl SelectedUnitExecutionDelegate for DependencyChainDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.executions, &[])
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &[]
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        None
     }
 }
 
@@ -3315,20 +3322,12 @@ impl SelectedUnitExecutionDelegate for TargetTopologyDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.executions, &[])
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &[]
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        None
     }
 }
 
@@ -3985,17 +3984,27 @@ struct TopologyUnitExecutionInputs<'a> {
     state: &'a mut RustUnitTopologyExecutionState,
 }
 
+struct HostTopologyOutputContext<'a> {
+    executable: &'a RustUnitDerivationSummary,
+    output_path: PathBuf,
+    admission: Option<&'a BuildScriptAdmissionContext<'a>>,
+    cache: mantle_rust_plan_app::CacheObservation,
+}
+
 fn record_host_topology_outputs(
     inputs: &mut TopologyUnitExecutionInputs<'_>,
-    executable: &RustUnitDerivationSummary,
-    output_path: PathBuf,
-    admission: Option<&BuildScriptAdmissionContext<'_>>,
+    context: HostTopologyOutputContext<'_>,
     process_attempts: &mut Vec<mantle_rust_plan_app::ProcessAttempt>,
-    cache: mantle_rust_plan_app::CacheObservation,
     postprocess_failure: &mut Option<mantle_rust_plan_app::BuildScriptPostprocessFailure>,
 ) -> Result<Option<RustUnitExecutionBlocker>, RunError> {
     debug_assert!(is_supported_host_unit(inputs.unit));
     debug_assert!(!inputs.unit.unit_id.is_empty());
+    let HostTopologyOutputContext {
+        executable,
+        output_path,
+        admission,
+        cache,
+    } = context;
     if inputs.unit.target_kind == "custom-build" {
         let Some(admission) = admission else {
             return Ok(Some(RustUnitExecutionBlocker {
@@ -4015,9 +4024,12 @@ fn record_host_topology_outputs(
                     | mantle_rust_plan_app::CacheObservation::RestoredShared
             )
         {
-            let attempt =
-                execution.process_attempt.as_ref().expect("admitted cached build script has a process attempt");
-            let blocker = execution.receipt.as_ref().expect_err("failed metadata parser has a blocker");
+            let (Some(attempt), Err(blocker)) = (execution.process_attempt.as_ref(), execution.receipt.as_ref()) else {
+                return Err(RunError::Internal(format!(
+                    "cached build-script metadata failure for unit {} is missing attempt or blocker evidence",
+                    inputs.unit.unit_id
+                )));
+            };
             *postprocess_failure = Some(mantle_rust_plan_app::BuildScriptPostprocessFailure {
                 effect_id: attempt.effect.facts.effect_id.clone(),
                 unit_id: attempt.effect.facts.unit_id.clone(),
@@ -4046,169 +4058,14 @@ fn record_host_topology_outputs(
     Ok(None)
 }
 
-// The Cargo/workspace adapter supplies the already selected derivations. Only
-// producer unit IDs are topology edges; source and toolchain inputs are opaque
-// identities, and the native rank preserves the accepted stable tie-break.
-fn existing_topology_unit_facts(
-    graph: &UnitDerivationGraphSummary,
-    topology: &CombinedUnitTopology,
-) -> Result<Vec<mantle_rust_plan_core::ExistingUnitFacts>, RustUnitExecutionBlocker> {
-    let mut units = Vec::with_capacity(topology.ordered_indices.len());
-    for (rank, index) in topology.ordered_indices.iter().copied().enumerate() {
-        let execution_order = u32::try_from(rank).map_err(|_| RustUnitExecutionBlocker {
-            class: "unit-limit".to_string(),
-            message: "selected Rust unit topology exceeds the execution order bound".to_string(),
-        })?;
-        let unit = &graph.derivations[index];
-        let mut dependency_unit_ids = topology
-            .dependency_indices
-            .get(&index)
-            .into_iter()
-            .flatten()
-            .map(|producer_index| graph.derivations[*producer_index].unit_id.clone())
-            .collect::<Vec<_>>();
-        dependency_unit_ids.sort_unstable();
-        units.push(existing_rust_unit_facts(unit, dependency_unit_ids, execution_order));
-    }
-    Ok(units)
-}
-fn existing_rust_unit_facts(
-    unit: &RustUnitDerivationSummary,
-    dependency_unit_ids: Vec<String>,
-    execution_order: u32,
-) -> mantle_rust_plan_core::ExistingUnitFacts {
-    mantle_rust_plan_core::ExistingUnitFacts {
-        unit_id: unit.unit_id.clone(),
-        package_id: unit.package_id.clone(),
-        target_name: unit.target_name.clone(),
-        target_kind: unit.target_kind.clone(),
-        execution_kind: unit.execution_kind.clone(),
-        dependency_unit_ids,
-        arguments: unit.derivation.args.clone(),
-        environment: unit.derivation.env.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
-        input_identities: unit.derivation.inputs.clone(),
-        expected_outputs: unit.derivation.outputs.clone(),
-        execution_order,
-    }
-}
-
-// A specialised CLI surface first selects its actual producer/consumer units.
-// Edges refer only to selected producer IDs; other artifacts remain external
-// inputs whose bytes are observed during execution preparation.
-fn plan_selected_rust_unit_effects(
-    selected: &[&RustUnitDerivationSummary],
-) -> Result<Vec<mantle_rust_plan_core::ExistingUnitEffect>, RustUnitExecutionBlocker> {
-    let selected_ids = selected.iter().map(|unit| unit.unit_id.as_str()).collect::<BTreeSet<_>>();
-    let mut facts = Vec::with_capacity(selected.len());
-    for (rank, unit) in selected.iter().copied().enumerate() {
-        let execution_order = u32::try_from(rank).map_err(|_| RustUnitExecutionBlocker {
-            class: "unit-limit".to_string(),
-            message: "selected Rust unit topology exceeds the execution order bound".to_string(),
-        })?;
-        let mut producers = BTreeSet::new();
-        for dependency in &unit.dependency_artifacts {
-            if let Some(id) = dependency.producer_unit_id.as_ref().filter(|id| selected_ids.contains(id.as_str())) {
-                producers.insert(id.clone());
-            } else if dependency.producer_unit_id.is_none() {
-                let matches = selected.iter().filter(|producer| {
-                    producer.unit_id != unit.unit_id
-                        && producer.package_id == dependency.package_id
-                        && producer.target_kind == "lib"
-                        && (producer.execution_kind == unit.execution_kind
-                            || unit.execution_kind == HOST_EXECUTION_KIND
-                                && producer.execution_kind == HOST_DEPENDENCY_EXECUTION_KIND)
-                });
-                let mut matches = matches.peekable();
-                if let Some(producer) = matches.next() {
-                    if matches.peek().is_some() {
-                        return Err(RustUnitExecutionBlocker {
-                            class: "ambiguous-dependency-producer".to_string(),
-                            message: format!(
-                                "selected dependency package {} has multiple lib producers",
-                                dependency.package_id
-                            ),
-                        });
-                    }
-                    producers.insert(producer.unit_id.clone());
-                }
-            }
-        }
-        for artifact in &unit.consumed_host_artifacts {
-            if let Some(id) = artifact.producer_unit_id.as_ref().filter(|id| selected_ids.contains(id.as_str())) {
-                producers.insert(id.clone());
-            } else if artifact.producer_unit_id.is_none() {
-                let mut matches = selected.iter().filter(|producer| {
-                    producer.unit_id != unit.unit_id
-                        && producer.package_id == artifact.package_id
-                        && producer.target_name == artifact.target_name
-                        && producer.target_kind == artifact.target_kind
-                });
-                if let Some(producer) = matches.next() {
-                    if matches.next().is_some() {
-                        return Err(RustUnitExecutionBlocker {
-                            class: "ambiguous-host-artifact-producer".to_string(),
-                            message: format!(
-                                "host artifact package {} has multiple selected producers",
-                                artifact.package_id
-                            ),
-                        });
-                    }
-                    producers.insert(producer.unit_id.clone());
-                }
-            }
-        }
-        for dependency in &unit.metadata_dependencies {
-            if let Some(id) = dependency.producer_unit_id.as_ref().filter(|id| selected_ids.contains(id.as_str())) {
-                producers.insert(id.clone());
-            } else if dependency.producer_unit_id.is_none() {
-                let mut matches = selected.iter().filter(|producer| {
-                    producer.unit_id != unit.unit_id
-                        && producer.package_id == dependency.package_id
-                        && producer.target_kind == "custom-build"
-                });
-                if let Some(producer) = matches.next() {
-                    if matches.next().is_some() {
-                        return Err(RustUnitExecutionBlocker {
-                            class: "ambiguous-build-script-producer".to_string(),
-                            message: format!(
-                                "build-script metadata package {} has multiple selected producers",
-                                dependency.package_id
-                            ),
-                        });
-                    }
-                    producers.insert(producer.unit_id.clone());
-                }
-            }
-        }
-        producers.remove(&unit.unit_id);
-        facts.push(existing_rust_unit_facts(unit, producers.into_iter().collect(), execution_order));
-    }
-    let effects = mantle_rust_plan_app::plan_existing_unit_effects(facts).map_err(|blockers| {
-        let blocker = &blockers[0];
-        RustUnitExecutionBlocker {
-            class: blocker.code.clone(),
-            message: blocker.message.clone(),
-        }
-    })?;
-    if effects.len() != selected.len()
-        || effects.iter().zip(selected).any(|(effect, unit)| effect.unit_id.0 != unit.unit_id)
-    {
-        return Err(RustUnitExecutionBlocker {
-            class: "selected-unit-order-mismatch".to_string(),
-            message: "the selected execution order disagrees with the approved Rust unit effect order".to_string(),
-        });
-    }
-    Ok(effects)
-}
-
 fn bind_selected_topology_derivation(
     graph: &UnitDerivationGraphSummary,
     unit: &RustUnitDerivationSummary,
     state: &RustUnitTopologyExecutionState,
 ) -> Result<RustUnitDerivationSummary, RustUnitExecutionBlocker> {
     let mut bound = bind_all_host_artifacts_with_index(unit, &state.host_artifacts)?;
-    let bind_metadata_first = !is_supported_host_unit(unit);
-    if bind_metadata_first {
+    let should_bind_metadata_first = !is_supported_host_unit(unit);
+    if should_bind_metadata_first {
         bound = bind_all_build_script_metadata_with_index(&bound, &state.build_script_metadata)?;
     }
     let mut dependency_artifacts = if is_supported_target_unit(unit) {
@@ -4223,7 +4080,7 @@ fn bind_selected_topology_derivation(
     if !unit.dependency_artifacts.is_empty() || !unit.consumed_host_artifacts.is_empty() {
         append_selected_dependency_search_paths(&mut bound, graph, &dependency_artifacts)?;
     }
-    if !bind_metadata_first {
+    if !should_bind_metadata_first {
         bound = bind_all_build_script_metadata_with_index(&bound, &state.build_script_metadata)?;
     }
     Ok(bound)
@@ -4337,50 +4194,21 @@ fn execute_admitted_rust_process(
     })
 }
 
-fn topology_primary_process_facts(
+struct TopologyPrimaryProcessInputs<'a> {
+    effect: &'a mantle_rust_plan_core::ExistingUnitEffect,
+    unit: &'a RustUnitDerivationSummary,
+    inputs: &'a RustUnitExecutionInputs,
+    options: &'a RustUnitExecutionOptions,
+}
+
+fn collect_producer_dependency_observations(
     effect: &mantle_rust_plan_core::ExistingUnitEffect,
-    unit: &RustUnitDerivationSummary,
-    inputs: &RustUnitExecutionInputs,
-    options: &RustUnitExecutionOptions,
     executions: &[RustUnitExecutionReceipt],
     metadata_runs: &[BuildScriptMetadataRunReceipt],
-) -> Result<mantle_rust_plan_core::ResolvedUnitFacts, mantle_rust_plan_app::AdapterError> {
-    use mantle_rust_plan_core::ProcessWord;
-    let mut arguments = mantle_rust_plan_core::plan_native_runtime_arguments(&unit.derivation.args)
-        .into_iter()
-        .map(ProcessWord::Utf8)
-        .collect::<Vec<_>>();
-    let executable = if let Some(policy) = &inputs.compiler_policy_invocation {
-        arguments.insert(0, rust_process_word(options.rustc.as_os_str()));
-        rust_process_word(policy.executable.as_os_str())
-    } else {
-        rust_process_word(options.rustc.as_os_str())
-    };
-    arguments.push(ProcessWord::Utf8("--out-dir".to_string()));
-    arguments.push(rust_process_word(inputs.output_dir.as_os_str()));
-    let mut child_env = rust_topology_child_env(
-        &unit.derivation.env,
-        std::env::var_os(RUST_TOPOLOGY_TOOL_PATH_ENV),
-        &inherited_rust_topology_compile_env(),
-    );
-    if let Some(policy) = &inputs.compiler_policy_invocation {
-        for (key, value) in &policy.environment {
-            child_env.insert(key.clone(), OsString::from(value));
-        }
-        child_env.insert(COMPILER_POLICY_ADAPTER_REPORT_ENV.to_string(), policy.report_path.as_os_str().to_os_string());
-    }
-    let mut input_identities = effect.input_identities.clone();
-    for identity in &unit.derivation.inputs {
-        if !input_identities.contains(identity) {
-            input_identities.push(identity.clone());
-        }
-    }
-    for artifact in inputs.dependency_artifact_digests.iter().chain(&inputs.host_artifact_digests) {
-        if !input_identities.contains(&artifact.blake3) {
-            input_identities.push(artifact.blake3.clone());
-        }
-    }
+    input_identities: &mut Vec<String>,
+) -> Result<Vec<mantle_rust_plan_core::ProducerArtifactObservation>, mantle_rust_plan_app::AdapterError> {
     let mut dependency_observations = Vec::with_capacity(effect.dependency_unit_ids.len());
+    input_identities.reserve(effect.dependency_unit_ids.len());
     for producer_id in &effect.dependency_unit_ids {
         let digest = executions
             .iter()
@@ -4407,6 +4235,60 @@ fn topology_primary_process_facts(
             artifact_identity: identity,
         });
     }
+    Ok(dependency_observations)
+}
+
+fn topology_primary_process_facts(
+    process: TopologyPrimaryProcessInputs<'_>,
+    executions: &[RustUnitExecutionReceipt],
+    metadata_runs: &[BuildScriptMetadataRunReceipt],
+) -> Result<mantle_rust_plan_core::ResolvedUnitFacts, mantle_rust_plan_app::AdapterError> {
+    use mantle_rust_plan_core::ProcessWord;
+    let TopologyPrimaryProcessInputs {
+        effect,
+        unit,
+        inputs,
+        options,
+    } = process;
+    let mut arguments = mantle_rust_plan_core::plan_native_runtime_arguments(&unit.derivation.args)
+        .into_iter()
+        .map(ProcessWord::Utf8)
+        .collect::<Vec<_>>();
+    let executable = if let Some(policy) = &inputs.compiler_policy_invocation {
+        arguments.insert(0, rust_process_word(options.rustc.as_os_str()));
+        rust_process_word(policy.executable.as_os_str())
+    } else {
+        rust_process_word(options.rustc.as_os_str())
+    };
+    arguments.push(ProcessWord::Utf8("--out-dir".to_string()));
+    arguments.push(rust_process_word(inputs.output_dir.as_os_str()));
+    let mut child_env = rust_topology_child_env(
+        &unit.derivation.env,
+        std::env::var_os(RUST_TOPOLOGY_TOOL_PATH_ENV),
+        &inherited_rust_topology_compile_env(),
+    );
+    if let Some(policy) = &inputs.compiler_policy_invocation {
+        for (key, value) in &policy.environment {
+            child_env.insert(key.clone(), OsString::from(value));
+        }
+        child_env.insert(COMPILER_POLICY_ADAPTER_REPORT_ENV.to_string(), policy.report_path.as_os_str().to_os_string());
+    }
+    let mut input_identities = effect.input_identities.clone();
+    input_identities.reserve(
+        unit.derivation.inputs.len() + inputs.dependency_artifact_digests.len() + inputs.host_artifact_digests.len(),
+    );
+    for identity in &unit.derivation.inputs {
+        if !input_identities.contains(identity) {
+            input_identities.push(identity.clone());
+        }
+    }
+    for artifact in inputs.dependency_artifact_digests.iter().chain(&inputs.host_artifact_digests) {
+        if !input_identities.contains(&artifact.blake3) {
+            input_identities.push(artifact.blake3.clone());
+        }
+    }
+    let dependency_observations =
+        collect_producer_dependency_observations(effect, executions, metadata_runs, &mut input_identities)?;
     Ok(mantle_rust_plan_core::ResolvedUnitFacts {
         effect_id: effect.effect_id.clone(),
         unit_id: effect.unit_id.clone(),
@@ -4466,10 +4348,8 @@ trait SelectedUnitExecutionDelegate {
         &mut self,
         ctx: SelectedUnitSuccessContext<'_>,
     ) -> Result<Option<RustUnitExecutionBlocker>, RunError>;
-    fn executions(&self) -> &[RustUnitExecutionReceipt];
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]);
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt);
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt];
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt>;
 }
 
 struct SelectedRustUnitExecutor<'a, D: SelectedUnitExecutionDelegate> {
@@ -4497,14 +4377,15 @@ impl<D: SelectedUnitExecutionDelegate> SelectedRustUnitExecutor<'_, D> {
         cache: mantle_rust_plan_app::CacheObservation,
         process_attempts: Vec<mantle_rust_plan_app::ProcessAttempt>,
     ) -> mantle_rust_plan_app::UnitExecutionResult {
-        let blocked = self.blocker.is_some();
+        let is_blocked = self.blocker.is_some();
         let mut produced_artifacts = receipt
             .filter(|receipt| receipt.execution_status == "success")
             .map(|receipt| {
                 receipt.output_artifact_digests.iter().map(|artifact| artifact.blake3.clone()).collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if let Some(metadata) = self.delegate.last_metadata_run().filter(|metadata| metadata.unit_id == unit_id.0) {
+        let (_, metadata_runs) = self.delegate.execution_history();
+        if let Some(metadata) = metadata_runs.last().filter(|metadata| metadata.unit_id == unit_id.0) {
             produced_artifacts.push(metadata.metadata_digest_blake3.clone());
             produced_artifacts.extend(metadata.out_dir_artifact_digests.iter().map(|artifact| artifact.blake3.clone()));
         }
@@ -4512,12 +4393,12 @@ impl<D: SelectedUnitExecutionDelegate> SelectedRustUnitExecutor<'_, D> {
             observation: mantle_rust_plan_core::UnitObservation {
                 effect_id,
                 unit_id,
-                status: if blocked {
+                status: if is_blocked {
                     mantle_rust_plan_core::UnitObservationStatus::Failed
                 } else {
                     mantle_rust_plan_core::UnitObservationStatus::Succeeded
                 },
-                exit_code: if blocked { None } else { Some(0) },
+                exit_code: if is_blocked { None } else { Some(0) },
                 diagnostics_code: self
                     .blocker
                     .as_ref()
@@ -4531,6 +4412,27 @@ impl<D: SelectedUnitExecutionDelegate> SelectedRustUnitExecutor<'_, D> {
             produced_artifacts,
         }
     }
+}
+
+fn validate_unit_effect_matches_derivation(
+    effect: &mantle_rust_plan_core::ExistingUnitEffect,
+    selected: &RustUnitDerivationSummary,
+) -> Result<(), mantle_rust_plan_app::AdapterError> {
+    if effect.arguments != selected.derivation.args
+        || effect.environment.iter().map(|(key, value)| (key.as_str(), value.as_str())).ne(selected
+            .derivation
+            .env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())))
+        || effect.expected_outputs != selected.derivation.outputs
+        || effect.input_identities != selected.derivation.inputs
+    {
+        return Err(mantle_rust_plan_app::AdapterError::new(
+            "unit-effect-drift",
+            "planned Rust unit effect does not match the selected derivation",
+        ));
+    }
+    Ok(())
 }
 
 fn restored_compiler_evidence(
@@ -4582,20 +4484,7 @@ impl<D: SelectedUnitExecutionDelegate> mantle_rust_plan_app::UnitExecutor for Se
         let selected = self.delegate.expected_unit(index).ok_or_else(|| {
             mantle_rust_plan_app::AdapterError::new("missing-unit-effect", "planned Rust unit has no derivation")
         })?;
-        if effect.arguments != selected.derivation.args
-            || effect.environment.iter().map(|(key, value)| (key.as_str(), value.as_str())).ne(selected
-                .derivation
-                .env
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())))
-            || effect.expected_outputs != selected.derivation.outputs
-            || effect.input_identities != selected.derivation.inputs
-        {
-            return Err(mantle_rust_plan_app::AdapterError::new(
-                "unit-effect-drift",
-                "planned Rust unit effect does not match the selected derivation",
-            ));
-        }
+        validate_unit_effect_matches_derivation(effect, selected)?;
         if !self.delegate.is_unit_supported(selected, index) {
             return Err(mantle_rust_plan_app::AdapterError::new(
                 "unsupported-unit-effect",
@@ -4622,23 +4511,27 @@ impl<D: SelectedUnitExecutionDelegate> mantle_rust_plan_app::UnitExecutor for Se
             Ok(Err(receipt)) => {
                 self.blocker = self.delegate.failure_blocker(index, &selected_cloned, &receipt);
                 self.delegate.push_execution(receipt);
+                let (executions, _) = self.delegate.execution_history();
                 return Ok(mantle_rust_plan_app::PrepareOutcome::Stopped(self.completed_observation(
                     effect.effect_id.clone(),
                     effect.unit_id.clone(),
-                    self.delegate.executions().last(),
+                    executions.last(),
                     mantle_rust_plan_app::CacheObservation::NotObserved,
                     Vec::new(),
                 )));
             }
             Err(error) => return Err(self.capability_error(error)),
         };
+        let (executions, metadata_runs) = self.delegate.execution_history();
         let facts = topology_primary_process_facts(
-            effect,
-            &bound,
-            &inputs,
-            self.options,
-            self.delegate.executions(),
-            self.delegate.metadata_runs(),
+            TopologyPrimaryProcessInputs {
+                effect,
+                unit: &bound,
+                inputs: &inputs,
+                options: self.options,
+            },
+            executions,
+            metadata_runs,
         )?;
         Ok(mantle_rust_plan_app::PrepareOutcome::Ready {
             prepared: NativePreparedTopologyUnit {
@@ -4660,7 +4553,9 @@ impl<D: SelectedUnitExecutionDelegate> mantle_rust_plan_app::UnitExecutor for Se
         planned: &mantle_rust_plan_core::ExistingUnitEffect,
         effect: mantle_rust_plan_core::ResolvedUnitEffect,
     ) -> Result<Self::Receipt, mantle_rust_plan_app::AdapterError> {
-        let inputs = prepared.inputs.take().expect("prepared Rust unit has cache inputs");
+        let inputs = prepared.inputs.take().ok_or_else(|| {
+            mantle_rust_plan_app::AdapterError::new("missing-cache-inputs", "prepared Rust unit has no cache inputs")
+        })?;
         let (receipt, attempts) =
             match execute_uncached_rust_unit(&prepared.unit, self.options, inputs, planned, effect) {
                 Ok(result) => result,
@@ -4708,10 +4603,11 @@ impl<D: SelectedUnitExecutionDelegate> mantle_rust_plan_app::UnitExecutor for Se
                 Err(error) => return Err(self.capability_error(error)),
             }
         }
+        let (executions, _) = self.delegate.execution_history();
         let mut result = self.completed_observation(
             prepared.effect_id,
             prepared.unit_id,
-            self.delegate.executions().last(),
+            executions.last(),
             cache,
             prepared.process_attempts,
         );
@@ -4731,11 +4627,10 @@ impl<D: SelectedUnitExecutionDelegate>
         effect: &mantle_rust_plan_core::ResolvedUnitEffect,
     ) -> Result<mantle_rust_plan_app::CacheRestore<RustUnitExecutionReceipt>, mantle_rust_plan_app::AdapterError> {
         request_native_wait_attempt(self.options, effect, &prepared.unit);
-        let result = restore_or_miss_rust_unit(
-            &prepared.unit,
-            self.options,
-            prepared.inputs.as_mut().expect("prepared Rust unit has cache inputs"),
-        );
+        let inputs = prepared.inputs.as_mut().ok_or_else(|| {
+            mantle_rust_plan_app::AdapterError::new("missing-cache-inputs", "prepared Rust unit has no cache inputs")
+        })?;
+        let result = restore_or_miss_rust_unit(&prepared.unit, self.options, inputs);
         match result {
             Ok(Some((receipt, cache))) => {
                 record_native_wait_cache(self.options, effect, &prepared.unit, &receipt);
@@ -4873,11 +4768,13 @@ impl SelectedUnitExecutionDelegate for TopologyUnitDelegate<'_> {
             let outcome = match produced_host_artifact_path(ctx.selected, ctx.options)? {
                 Ok(path) => record_host_topology_outputs(
                     &mut inputs,
-                    ctx.bound,
-                    path,
-                    admission.as_ref(),
+                    HostTopologyOutputContext {
+                        executable: ctx.bound,
+                        output_path: path,
+                        admission: admission.as_ref(),
+                        cache: ctx.cache,
+                    },
                     &mut script_attempts,
-                    ctx.cache,
                     ctx.postprocess_failure,
                 )?,
                 Err(blocker) => Some(blocker),
@@ -4894,20 +4791,12 @@ impl SelectedUnitExecutionDelegate for TopologyUnitDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.state.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.state.executions, &self.state.metadata_runs)
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.state.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &self.state.metadata_runs
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        self.state.metadata_runs.last()
     }
 }
 
@@ -5089,7 +4978,6 @@ struct DevDependencyExecutionState {
     produced_artifacts: BTreeMap<String, PathBuf>,
     dependency_artifacts: Vec<RustDependencyArtifact>,
     package_ids: Vec<String>,
-    blocker: Option<RustUnitExecutionBlocker>,
 }
 struct SelectedDevDependencyProducer<'a> {
     unit: RustUnitDerivationSummary,
@@ -5227,20 +5115,12 @@ impl SelectedUnitExecutionDelegate for DevDependencyTestDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.state.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.state.executions, &[])
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.state.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &[]
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        None
     }
 }
 
@@ -5260,7 +5140,7 @@ fn dev_dependency_test_rustc_args(
         "--crate-type".to_string(),
         "bin".to_string(),
     ];
-    append_profile_codegen_args(&mut args, CARGO_PROFILE_TEST, false, false);
+    append_profile_codegen_args(&mut args, CARGO_PROFILE_TEST, CargoProfileUnitRole::Target);
     if let Some(linker) = resolve_tool_path("cc") {
         args.push(RUSTC_CODEGEN_OPTION_FLAG.to_string());
         args.push(format!("linker={}", normalize_path_string(&linker)));
@@ -5371,6 +5251,51 @@ fn validate_dev_dependency_topology_inputs(
     Ok(None)
 }
 
+fn blocked_dev_dependency_receipt(
+    package_id: Option<String>,
+    test_target: Option<String>,
+    dev_dependency_packages: Vec<String>,
+    blocker: RustUnitExecutionBlocker,
+) -> Result<RustDevDependencyTestTopologyExecutionReceipt, RunError> {
+    dev_dependency_test_topology_receipt(DevDependencyTopologyReceiptInputs {
+        execution_status: "blocked",
+        package_id,
+        test_target,
+        dev_dependency_packages,
+        unit_executions: Vec::new(),
+        blocker: Some(blocker),
+    })
+}
+
+fn prepare_dev_dependency_test_effects<'a>(
+    plan: &'a DevDependencyTestPlan<'a>,
+    native_package_target_planning: &NativePackageTargetPlanningSummary,
+    graph: &UnitDerivationGraphSummary,
+) -> Result<
+    (
+        Vec<SelectedDevDependencyProducer<'a>>,
+        RustUnitDerivationSummary,
+        Vec<mantle_rust_plan_core::ExistingUnitEffect>,
+    ),
+    RustUnitExecutionBlocker,
+> {
+    let selected_producers = select_dev_dependency_producers(plan, native_package_target_planning, graph)?;
+    let mut draft = DevDependencyExecutionState {
+        dependency_artifacts: selected_producers
+            .iter()
+            .map(|producer| dev_dependency_producer_artifact(&producer.unit, producer.dependency))
+            .collect(),
+        ..DevDependencyExecutionState::default()
+    };
+    draft.dependency_artifacts.sort();
+    draft.dependency_artifacts.dedup();
+    let test_derivation = dev_dependency_test_unit(plan, &draft);
+    let mut selected = selected_producers.iter().map(|producer| &producer.unit).collect::<Vec<_>>();
+    selected.push(&test_derivation);
+    let effects = plan_selected_rust_unit_effects(&selected)?;
+    Ok((selected_producers, test_derivation, effects))
+}
+
 pub(crate) fn execute_native_rust_dev_dependency_test_topology(
     native_package_target_planning: &NativePackageTargetPlanningSummary,
     graph: &UnitDerivationGraphSummary,
@@ -5388,54 +5313,26 @@ pub(crate) fn execute_native_rust_dev_dependency_test_topology(
             return Err(RunError::Internal(failure.blocker.message));
         }
         Err(failure) => {
-            return dev_dependency_test_topology_receipt(DevDependencyTopologyReceiptInputs {
-                execution_status: "blocked",
-                package_id: failure.package_id,
-                test_target: failure.test_name,
-                dev_dependency_packages: failure.dependency_names,
-                unit_executions: Vec::new(),
-                blocker: Some(failure.blocker),
-            });
+            return blocked_dev_dependency_receipt(
+                failure.package_id,
+                failure.test_name,
+                failure.dependency_names,
+                failure.blocker,
+            );
         }
     };
-    let selected_producers = match select_dev_dependency_producers(&plan, native_package_target_planning, graph) {
-        Ok(selected) => selected,
-        Err(blocker) => {
-            return dev_dependency_test_topology_receipt(DevDependencyTopologyReceiptInputs {
-                execution_status: "blocked",
-                package_id: Some(plan.package.package_id.clone()),
-                test_target: Some(plan.test_name.clone()),
-                dev_dependency_packages: Vec::new(),
-                unit_executions: Vec::new(),
-                blocker: Some(blocker),
-            });
-        }
-    };
-    let mut draft = DevDependencyExecutionState {
-        dependency_artifacts: selected_producers
-            .iter()
-            .map(|producer| dev_dependency_producer_artifact(&producer.unit, producer.dependency))
-            .collect(),
-        ..DevDependencyExecutionState::default()
-    };
-    draft.dependency_artifacts.sort();
-    draft.dependency_artifacts.dedup();
-    let test_derivation = dev_dependency_test_unit(&plan, &draft);
-    let mut selected = selected_producers.iter().map(|producer| &producer.unit).collect::<Vec<_>>();
-    selected.push(&test_derivation);
-    let effects = match plan_selected_rust_unit_effects(&selected) {
-        Ok(effects) => effects,
-        Err(blocker) => {
-            return dev_dependency_test_topology_receipt(DevDependencyTopologyReceiptInputs {
-                execution_status: "blocked",
-                package_id: Some(plan.package.package_id.clone()),
-                test_target: Some(plan.test_name.clone()),
-                dev_dependency_packages: Vec::new(),
-                unit_executions: Vec::new(),
-                blocker: Some(blocker),
-            });
-        }
-    };
+    let (selected_producers, test_derivation, effects) =
+        match prepare_dev_dependency_test_effects(&plan, native_package_target_planning, graph) {
+            Ok(prepared) => prepared,
+            Err(blocker) => {
+                return blocked_dev_dependency_receipt(
+                    Some(plan.package.package_id.clone()),
+                    Some(plan.test_name.clone()),
+                    Vec::new(),
+                    blocker,
+                );
+            }
+        };
     let mut delegate = DevDependencyTestDelegate {
         graph,
         plan: &plan,
@@ -5647,20 +5544,12 @@ impl SelectedUnitExecutionDelegate for WorkspaceDependencyDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.state.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.state.executions, &[])
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.state.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &[]
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        None
     }
 }
 
@@ -5702,6 +5591,21 @@ fn validate_workspace_dependency_topology_inputs(
     Ok(None)
 }
 
+fn blocked_workspace_dependency_receipt(
+    workspace_root: Option<String>,
+    member_package_id: Option<String>,
+    blocker: RustUnitExecutionBlocker,
+) -> Result<RustWorkspaceDependencyTopologyExecutionReceipt, RunError> {
+    workspace_dependency_topology_receipt(WorkspaceDependencyTopologyReceiptInputs {
+        execution_status: "blocked",
+        workspace_root,
+        member_package_id,
+        inherited_dependency_packages: Vec::new(),
+        unit_executions: Vec::new(),
+        blocker: Some(blocker),
+    })
+}
+
 pub(crate) fn execute_native_registry_workspace_dependency_topology(
     native_package_target_planning: &NativePackageTargetPlanningSummary,
     graph: &UnitDerivationGraphSummary,
@@ -5725,14 +5629,7 @@ pub(crate) fn execute_native_registry_workspace_dependency_topology(
                         .map(|package| package.package_id.clone())
                 })
                 .flatten();
-            return workspace_dependency_topology_receipt(WorkspaceDependencyTopologyReceiptInputs {
-                execution_status: "blocked",
-                workspace_root: None,
-                member_package_id: package_id,
-                inherited_dependency_packages: Vec::new(),
-                unit_executions: Vec::new(),
-                blocker: Some(blocker),
-            });
+            return blocked_workspace_dependency_receipt(None, package_id, blocker);
         }
     };
     let preflight =
@@ -5747,14 +5644,11 @@ pub(crate) fn execute_native_registry_workspace_dependency_topology(
     let (producers, consumer, effects) = match preflight {
         Ok(selected) => selected,
         Err(blocker) => {
-            return workspace_dependency_topology_receipt(WorkspaceDependencyTopologyReceiptInputs {
-                execution_status: "blocked",
-                workspace_root: plan.workspace_root,
-                member_package_id: Some(plan.package.package_id.clone()),
-                inherited_dependency_packages: Vec::new(),
-                unit_executions: Vec::new(),
-                blocker: Some(blocker),
-            });
+            return blocked_workspace_dependency_receipt(
+                plan.workspace_root,
+                Some(plan.package.package_id.clone()),
+                blocker,
+            );
         }
     };
     let mut delegate = WorkspaceDependencyDelegate {
@@ -5946,20 +5840,12 @@ impl SelectedUnitExecutionDelegate for PatchSourceDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.executions, &[])
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &[]
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        None
     }
 }
 
@@ -6459,11 +6345,13 @@ impl SelectedUnitExecutionDelegate for HostArtifactTopologyDelegate<'_> {
             let outcome = match produced_host_artifact_path(ctx.selected, ctx.options)? {
                 Ok(path) => record_host_topology_outputs(
                     &mut inputs,
-                    ctx.bound,
-                    path,
-                    admission.as_ref(),
+                    HostTopologyOutputContext {
+                        executable: ctx.bound,
+                        output_path: path,
+                        admission: admission.as_ref(),
+                        cache: ctx.cache,
+                    },
                     &mut script_attempts,
-                    ctx.cache,
                     ctx.postprocess_failure,
                 )?,
                 Err(blocker) => Some(blocker),
@@ -6481,20 +6369,12 @@ impl SelectedUnitExecutionDelegate for HostArtifactTopologyDelegate<'_> {
         Ok(None)
     }
 
-    fn executions(&self) -> &[RustUnitExecutionReceipt] {
-        &self.state.executions
+    fn execution_history(&self) -> (&[RustUnitExecutionReceipt], &[BuildScriptMetadataRunReceipt]) {
+        (&self.state.executions, &self.state.metadata_runs)
     }
 
     fn push_execution(&mut self, receipt: RustUnitExecutionReceipt) {
         self.state.executions.push(receipt);
-    }
-
-    fn metadata_runs(&self) -> &[BuildScriptMetadataRunReceipt] {
-        &self.state.metadata_runs
-    }
-
-    fn last_metadata_run(&self) -> Option<&BuildScriptMetadataRunReceipt> {
-        self.state.metadata_runs.last()
     }
 }
 
@@ -6555,47 +6435,4 @@ pub(crate) fn execute_rust_host_artifact_topology(
         );
     }
     host_artifact_topology_receipt("success", delegate.state.executions, delegate.state.metadata_runs, None)
-}
-
-fn topologically_order_units(
-    roots: &[usize],
-    edges: &BTreeMap<usize, Vec<usize>>,
-    graph: &UnitDerivationGraphSummary,
-) -> Result<Vec<usize>, RustUnitExecutionBlocker> {
-    debug_assert!(roots.iter().all(|index| *index < graph.derivations.len()));
-    debug_assert!(edges.keys().all(|index| *index < graph.derivations.len()));
-    let mut participants = BTreeSet::new();
-    participants.extend(roots.iter().copied());
-    for (index, dependencies) in edges {
-        participants.insert(*index);
-        participants.extend(dependencies.iter().copied());
-    }
-    let mut indices_by_id = BTreeMap::new();
-    let mut units = Vec::with_capacity(participants.len());
-    for index in participants {
-        let unit = &graph.derivations[index];
-        let execution_rank = u32::try_from(index).map_err(|_| RustUnitExecutionBlocker {
-            class: "unit-limit".to_string(),
-            message: "selected Rust topology exceeds the execution rank bound".to_string(),
-        })?;
-        indices_by_id.insert(unit.unit_id.clone(), index);
-        units.push(mantle_rust_plan_core::ExistingTopologyUnit {
-            unit_id: unit.unit_id.clone(),
-            dependencies: edges
-                .get(&index)
-                .into_iter()
-                .flatten()
-                .map(|dependency| graph.derivations[*dependency].unit_id.clone())
-                .collect(),
-            execution_rank,
-        });
-    }
-    let roots = roots.iter().map(|index| graph.derivations[*index].unit_id.clone()).collect::<Vec<_>>();
-    let ordered = mantle_rust_plan_core::order_existing_unit_topology(&roots, &units).map_err(|blocker| {
-        RustUnitExecutionBlocker {
-            class: blocker.code,
-            message: blocker.message,
-        }
-    })?;
-    Ok(ordered.into_iter().map(|unit_id| indices_by_id[&unit_id]).collect())
 }

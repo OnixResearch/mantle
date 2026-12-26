@@ -76,7 +76,12 @@ pub(super) fn rust_cache_path_replacements(
     inputs: &RustUnitExecutionInputs,
     selection: &RustUnitLocalCacheSelection,
 ) -> Vec<(String, String)> {
-    let mut replacements = Vec::new();
+    const BASE_REPLACEMENT_SLOTS: usize = 6;
+    let mut replacements = Vec::with_capacity(
+        BASE_REPLACEMENT_SLOTS
+            .saturating_add(unit.dependency_artifacts.len())
+            .saturating_add(unit.consumed_host_artifacts.len()),
+    );
     if let Some(source) = rustc_materialized_source_path(&unit.derivation.args) {
         replacements.push((normalize_path_string(&source), "@source".to_string()));
         if let Some(parent) = source.parent() {
@@ -108,10 +113,10 @@ pub(super) fn rust_cache_path_replacements(
 
 pub(super) fn normalize_rust_cache_argument(argument: &str, replacements: &[(String, String)]) -> RustSemanticArgument {
     let normalized = normalize_rust_cache_text(argument, replacements);
-    let contains_absolute_path = contains_absolute_path_text(&normalized);
+    let has_absolute_path = contains_absolute_path_text(&normalized);
     let semantic = RustSemanticArgument {
         value: normalized,
-        contains_absolute_path,
+        contains_absolute_path: has_absolute_path,
         absolute_paths_classified: false,
     };
     assert!(!semantic.absolute_paths_classified);
@@ -122,6 +127,7 @@ pub(super) fn rust_cache_admitted_environment(
     environment: &BTreeMap<String, String>,
     replacements: &[(String, String)],
 ) -> Result<BTreeMap<String, String>, RunError> {
+    let entry_bound = environment.len().saturating_add(1);
     let mut normalized = BTreeMap::new();
     for (name, value) in environment {
         if name.is_empty() {
@@ -137,18 +143,20 @@ pub(super) fn rust_cache_admitted_environment(
                 "local Rust cache environment contains unclassified absolute path in {name}"
             )));
         }
-        normalized.insert(name.clone(), value);
+        insert_btree_entry_with_bound(&mut normalized, name.clone(), value, entry_bound);
     }
     let effective = rust_topology_child_env(
         environment,
         std::env::var_os(RUST_TOPOLOGY_TOOL_PATH_ENV),
         &inherited_rust_topology_compile_env(),
     );
-    normalized.insert(
+    insert_btree_entry_with_bound(
+        &mut normalized,
         RUST_CACHE_EFFECTIVE_ENV_DIGEST_KEY.to_string(),
         rust_cache_effective_environment_digest(&effective)?,
+        entry_bound,
     );
-    assert!(normalized.len() <= environment.len().saturating_add(1));
+    assert!(normalized.len() <= entry_bound);
     assert!(normalized.keys().all(|name| !name.is_empty()));
     Ok(normalized)
 }
@@ -270,7 +278,9 @@ pub(super) fn rust_cache_features(arguments: &[String]) -> Vec<String> {
 }
 
 pub(super) fn rust_cache_build_script_facts(unit: &RustUnitDerivationSummary) -> Result<Vec<RustBuildFact>, RunError> {
-    let mut facts = Vec::new();
+    let mut facts = Vec::with_capacity(
+        unit.metadata_dependencies.len().saturating_add(usize::from(unit.generated_metadata.is_some())),
+    );
     if let Some(metadata) = &unit.generated_metadata {
         facts.push(RustBuildFact {
             name: "generated-metadata".to_string(),
@@ -576,14 +586,14 @@ pub(super) fn try_restore_shared_cache_result(
     };
     let is_hit = report.disposition == crunch_rust_cache::shared::SHARED_CACHE_HIT;
     let is_conflict = report.disposition == crunch_rust_cache::shared::SHARED_CACHE_CONFLICT;
-    let must_block =
+    let should_block =
         (is_conflict && shared.policy.block_on_conflict) || (!is_hit && !shared.policy.execute_after_rejection);
     inputs.shared_cache_report = Some(report);
     if is_hit {
         return finish_cache_restored_receipt(unit, options, inputs, RUST_SHARED_CACHE_RESTORE_REBUILD_REASON)
             .map(|receipt| Some((receipt, mantle_rust_plan_app::CacheObservation::RestoredShared)));
     }
-    if must_block {
+    if should_block {
         return shared_cache_blocked_receipt(unit, options, inputs)
             .map(|receipt| Some((receipt, mantle_rust_plan_app::CacheObservation::NotObserved)));
     }
@@ -716,8 +726,15 @@ pub(super) fn execute_uncached_rust_unit(
     } else {
         let (prior, identity) = observed_compiler_attempt(primary, &output, None, &output_dir)?;
         attempts.push(prior);
-        let (terminal, fallback) =
-            failed_rust_compiler_execution(unit, options, &mut inputs, planned, &attempts[0], identity, &output)?;
+        let (terminal, fallback) = failed_rust_compiler_execution(FailedRustCompilerExecutionInputs {
+            unit,
+            options,
+            inputs: &mut inputs,
+            planned,
+            prior: &attempts[0],
+            prior_identity: identity,
+            output: &output,
+        })?;
         if let Some(receipt) = terminal {
             if let Some((effect, output)) = fallback {
                 let (attempt, _) = observed_compiler_attempt(effect, &output, Some(&receipt), &output_dir)?;

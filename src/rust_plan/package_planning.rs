@@ -808,7 +808,6 @@ pub(super) fn native_package_workspace_dependencies(
 ) -> Result<(Vec<NativeWorkspaceDependencySummary>, Vec<NativePathDependencySummary>), NativePackagePlanningBlocker> {
     native_workspace_dependencies(NativeWorkspaceDependenciesInputs {
         workspace_root: inputs.manifest_inputs.workspace_root,
-        source_root: inputs.source_root,
         member_package_id: inputs.package_id,
         dependencies: &inputs.manifest.dependencies,
         package_id,
@@ -864,15 +863,15 @@ pub(super) fn native_package_dependencies(
     // Cargo resolves dev dependencies of the planning workspace's own members,
     // so their material stays strict; a dev dependency of a captured dependency
     // is inert for build-mode facts.
-    let strict_dev_material = inputs.manifest_inputs.workspace_members.contains(inputs.package_id);
-    let dev_dependencies = native_dev_dependencies(
-        inputs.source_root,
-        &inputs.manifest.dev_dependencies,
-        package_id.clone(),
-        inputs.manifest_inputs.registry_sources,
-        inputs.manifest_inputs.git_sources,
-        strict_dev_material,
-    )?;
+    let is_strict_dev_material = inputs.manifest_inputs.workspace_members.contains(inputs.package_id);
+    let dev_dependencies = native_dev_dependencies(NativeDevDependenciesInputs {
+        source_root: inputs.source_root,
+        dependencies: &inputs.manifest.dev_dependencies,
+        package_id: package_id.clone(),
+        registry_sources: inputs.manifest_inputs.registry_sources,
+        git_sources: inputs.manifest_inputs.git_sources,
+        is_strict_material: is_strict_dev_material,
+    })?;
     let (workspace_dependencies, selected_workspace_dependencies) =
         native_package_workspace_dependencies(&inputs, package_id)?;
     path_dependencies.extend(selected_target_cfg_dependencies);
@@ -1242,66 +1241,57 @@ pub(super) fn push_native_bin_targets(
     }
 }
 
+fn push_native_build_and_lib_targets(
+    inputs: &NativeTargetsForManifestInputs<'_>,
+    targets: &mut Vec<mantle_rust_plan_core::NativeTargetCandidate>,
+) {
+    if let Some(build_script) = native_manifest_build_script(inputs.source_root, inputs.manifest) {
+        let path = inputs.source_root.join(&build_script);
+        let target_name = build_script_target_name(&build_script);
+        push_native_target(PushNativeTargetInputs {
+            targets,
+            name: &target_name,
+            kind: "custom-build",
+            path: &path,
+            edition: inputs.package_edition,
+        });
+    }
+    if let Some(lib) = &inputs.manifest.lib {
+        let kind = if lib.proc_macro { "proc-macro" } else { "lib" };
+        let path = inputs.source_root.join(lib.path.as_deref().unwrap_or("src/lib.rs"));
+        push_native_target(PushNativeTargetInputs {
+            targets,
+            name: lib.name.as_deref().unwrap_or(inputs.package_name),
+            kind,
+            path: &path,
+            edition: inputs.package_edition,
+        });
+    } else {
+        let path = inputs.source_root.join("src/lib.rs");
+        if path.is_file() {
+            push_native_target(PushNativeTargetInputs {
+                targets,
+                name: inputs.package_name,
+                kind: "lib",
+                path: &path,
+                edition: inputs.package_edition,
+            });
+        }
+    }
+}
+
 pub(super) fn native_targets_for_manifest(
     inputs: NativeTargetsForManifestInputs<'_>,
 ) -> Result<Vec<NativeTargetPlanningSummary>, NativePackagePlanningBlocker> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
-    let NativeTargetsForManifestInputs {
-        source_root,
-        package_name,
-        package_version,
-        package_edition,
-        manifest,
-    } = inputs;
     let mut targets = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
-    push_native_bin_targets(
-        &NativeTargetsForManifestInputs {
-            source_root,
-            package_name,
-            package_version,
-            package_edition,
-            manifest,
-        },
-        &mut targets,
-    );
-    if let Some(build_script) = native_manifest_build_script(source_root, manifest) {
-        let path = source_root.join(&build_script);
-        let target_name = build_script_target_name(&build_script);
-        push_native_target(PushNativeTargetInputs {
-            targets: &mut targets,
-            name: &target_name,
-            kind: "custom-build",
-            path: &path,
-            edition: package_edition,
-        });
-    }
-    if let Some(lib) = &manifest.lib {
-        let kind = if lib.proc_macro { "proc-macro" } else { "lib" };
-        let path = source_root.join(lib.path.as_deref().unwrap_or("src/lib.rs"));
-        push_native_target(PushNativeTargetInputs {
-            targets: &mut targets,
-            name: lib.name.as_deref().unwrap_or(package_name),
-            kind,
-            path: &path,
-            edition: package_edition,
-        });
-    } else {
-        let path = source_root.join("src/lib.rs");
-        if path.is_file() {
-            push_native_target(PushNativeTargetInputs {
-                targets: &mut targets,
-                name: package_name,
-                kind: "lib",
-                path: &path,
-                edition: package_edition,
-            });
-        }
-    }
+    push_native_bin_targets(&inputs, &mut targets);
+    push_native_build_and_lib_targets(&inputs, &mut targets);
 
     let package_id = cargo_path_package_id(CargoPathPackageIdInputs {
-        name: package_name,
-        version: package_version,
+        name: inputs.package_name,
+        version: inputs.package_version,
     });
     mantle_rust_plan_core::admit_native_targets(&package_id, targets)
         .map(|admitted| {
@@ -1363,13 +1353,13 @@ pub(super) fn push_native_target(inputs: PushNativeTargetInputs<'_>) {
         edition,
     } = inputs;
     let source = path.canonicalize().ok().filter(|source| source.is_file());
-    let readable = source.is_some();
+    let is_readable = source.is_some();
     targets.push(mantle_rust_plan_core::NativeTargetCandidate {
         name: name.to_string(),
         kind: kind.to_string(),
         source_path: source.as_deref().map(normalize_path_string).unwrap_or_default(),
         edition: edition.to_string(),
-        source_failure_display: (!readable).then(|| path.display().to_string()),
+        source_failure_display: (!is_readable).then(|| path.display().to_string()),
     });
 }
 
@@ -1465,13 +1455,17 @@ pub(super) fn native_build_dependencies(
     native_path_dependencies(inputs)
 }
 
+pub(super) struct NativeDevDependenciesInputs<'a> {
+    pub(super) source_root: &'a Path,
+    pub(super) dependencies: &'a BTreeMap<String, toml::Value>,
+    pub(super) package_id: Option<String>,
+    pub(super) registry_sources: &'a NativeRegistrySourcePlanningSummary,
+    pub(super) git_sources: &'a NativeGitSourcePlanningSummary,
+    pub(super) is_strict_material: bool,
+}
+
 pub(super) fn native_dev_dependencies(
-    source_root: &Path,
-    dependencies: &BTreeMap<String, toml::Value>,
-    package_id: Option<String>,
-    native_registry_source_planning: &NativeRegistrySourcePlanningSummary,
-    native_git_source_planning: &NativeGitSourcePlanningSummary,
-    strict_material: bool,
+    inputs: NativeDevDependenciesInputs<'_>,
 ) -> Result<Vec<NativePathDependencySummary>, NativePackagePlanningBlocker> {
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
@@ -1480,11 +1474,11 @@ pub(super) fn native_dev_dependencies(
     // dedicated dev-test rails; otherwise ignore test-only dependencies so they cannot block build-mode
     // package/target facts or normal self execution.
     let mut summaries = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
-    for (name, value) in dependencies {
+    for (name, value) in inputs.dependencies {
         let manifest_path = if let Some(path) = dependency_path(value) {
-            source_root.join(path).join("Cargo.toml")
+            inputs.source_root.join(path).join("Cargo.toml")
         } else {
-            match native_dependency_source(name, value, native_registry_source_planning, native_git_source_planning) {
+            match native_dependency_source(name, value, inputs.registry_sources, inputs.git_sources) {
                 Ok(Some(source)) => PathBuf::from(source),
                 Ok(None) => continue,
                 // Absent test-only material stays outside build-mode facts: the
@@ -1495,10 +1489,10 @@ pub(super) fn native_dev_dependencies(
                 // captured source identity still blocks.
                 // Inert dev material never blocks build-mode facts; a package
                 // that owns a bounded dev test keeps it strict.
-                Err(_) if !strict_material => continue,
+                Err(_) if !inputs.is_strict_material => continue,
                 Err(error) => {
                     return Err(native_blocker(NativePackageBlockerInputs {
-                        package_id: package_id.clone(),
+                        package_id: inputs.package_id.clone(),
                         class: error.class,
                         message: &error.message,
                     }));
@@ -1543,7 +1537,6 @@ pub(super) fn native_optional_dependency_names(dependencies: &BTreeMap<String, t
 
 pub(super) struct NativeWorkspaceDependenciesInputs<'a> {
     pub(super) workspace_root: &'a Path,
-    pub(super) source_root: &'a Path,
     pub(super) member_package_id: &'a str,
     pub(super) dependencies: &'a BTreeMap<String, toml::Value>,
     pub(super) package_id: Option<String>,
@@ -1798,23 +1791,11 @@ pub(super) struct NativeTargetCfgDependencyInputs<'a> {
     pub(super) value: &'a toml::Value,
 }
 
-pub(super) fn native_target_cfg_dependency(
-    inputs: NativeTargetCfgDependencyInputs<'_>,
-) -> Result<(NativeTargetCfgDependencySummary, Option<NativePathDependencySummary>), NativePackagePlanningBlocker> {
-    debug_assert!(!inputs.cfg_expr.is_empty());
-    debug_assert!(!inputs.name.is_empty());
-    let is_optional = dependency_optional(inputs.value);
-    let eligibility = mantle_rust_plan_core::classify_native_dependency_from_selected_cfg(
-        inputs.is_cfg_selected,
-        inputs.name,
-        is_optional,
-        inputs.planning.feature_defs,
-        inputs.planning.selected_features,
-    );
-    let mut is_dependency_selected = eligibility.is_dependency_selected;
-    let manifest_path = if !is_dependency_selected {
-        None
-    } else if let Some(path) = dependency_path(inputs.value) {
+fn resolve_target_cfg_dependency_manifest(
+    inputs: &NativeTargetCfgDependencyInputs<'_>,
+    is_optional: bool,
+) -> Result<Option<PathBuf>, NativePackagePlanningBlocker> {
+    let manifest_path = if let Some(path) = dependency_path(inputs.value) {
         Some(inputs.planning.source_root.join(path).join("Cargo.toml"))
     } else {
         native_dependency_source(
@@ -1832,7 +1813,7 @@ pub(super) fn native_target_cfg_dependency(
         })?
         .map(PathBuf::from)
     };
-    if is_dependency_selected && manifest_path.is_none() {
+    let Some(path) = manifest_path else {
         if !is_optional {
             return Err(native_blocker(NativePackageBlockerInputs {
                 package_id: inputs.planning.package_id.clone(),
@@ -1843,17 +1824,37 @@ pub(super) fn native_target_cfg_dependency(
                 ),
             }));
         }
-        is_dependency_selected = false;
-    }
-    if let Some(path) = &manifest_path
-        && !path.is_file()
-    {
+        return Ok(None);
+    };
+    if !path.is_file() {
         return Err(native_blocker(NativePackageBlockerInputs {
             package_id: inputs.planning.package_id.clone(),
             class: "missing-target-cfg-dependency-manifest",
             message: &format!("target cfg dependency `{}` manifest {} is not readable", inputs.name, path.display()),
         }));
     }
+    Ok(Some(path))
+}
+
+pub(super) fn native_target_cfg_dependency(
+    inputs: NativeTargetCfgDependencyInputs<'_>,
+) -> Result<(NativeTargetCfgDependencySummary, Option<NativePathDependencySummary>), NativePackagePlanningBlocker> {
+    debug_assert!(!inputs.cfg_expr.is_empty());
+    debug_assert!(!inputs.name.is_empty());
+    let is_optional = dependency_optional(inputs.value);
+    let eligibility = mantle_rust_plan_core::classify_native_dependency_from_selected_cfg(
+        inputs.is_cfg_selected,
+        inputs.name,
+        is_optional,
+        inputs.planning.feature_defs,
+        inputs.planning.selected_features,
+    );
+    let manifest_path = if eligibility.is_dependency_selected {
+        resolve_target_cfg_dependency_manifest(&inputs, is_optional)?
+    } else {
+        None
+    };
+    let is_dependency_selected = eligibility.is_dependency_selected && manifest_path.is_some();
     let normalized_manifest_path = manifest_path.as_ref().map(|path| normalize_path_string(path));
     let cfg_selection = if inputs.is_cfg_selected {
         mantle_rust_plan_core::TargetCfgSelection::Selected
@@ -1941,10 +1942,12 @@ pub(crate) fn host_target_triple() -> String {
 
 pub(super) fn build_script_profile_env(profile: &str, dual_use: bool) -> BTreeMap<String, String> {
     debug_assert!(!profile.is_empty());
-    let policy = resolve_build_override_policy(profile, dual_use).expect("validated Cargo profile must resolve");
-    validate_build_override_environment(profile, Some(dual_use), &policy.environment)
-        .expect("resolved Cargo build-override environment must validate");
-    policy.environment
+    let Ok(policy) = resolve_build_override_policy(profile, dual_use) else {
+        return BTreeMap::new();
+    };
+    let is_valid = validate_build_override_environment(profile, Some(dual_use), &policy.environment).is_ok();
+    debug_assert!(is_valid, "resolved Cargo build-override environment must validate");
+    if is_valid { policy.environment } else { BTreeMap::new() }
 }
 
 pub(super) fn build_script_target_cfg_env(active_target: &str) -> BTreeMap<String, String> {

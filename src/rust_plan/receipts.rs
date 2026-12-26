@@ -272,7 +272,7 @@ pub(super) fn dev_dependency_lib_derivation(
         "--crate-type".to_string(),
         "lib".to_string(),
     ];
-    append_profile_codegen_args(&mut args, CARGO_PROFILE_TEST, false, false);
+    append_profile_codegen_args(&mut args, CARGO_PROFILE_TEST, CargoProfileUnitRole::Target);
     let rustc_metadata_hash = rustc_unit_metadata_disambiguator(RustcMetadataDisambiguatorInputs {
         package_id: &package.package_id,
         target_name: &target.name,
@@ -1160,19 +1160,121 @@ pub(super) fn summarize_unit_graph(unit_graph: Value) -> Result<UnitGraphSummary
     })
 }
 
-pub(super) fn normalize_json_value(value: Value) -> Value {
+enum JsonNormalizeFrame {
+    Array {
+        remaining: std::vec::IntoIter<Value>,
+        normalized: Vec<Value>,
+    },
+    Object {
+        remaining: std::vec::IntoIter<(String, Value)>,
+        current_key: String,
+        normalized: serde_json::Map<String, Value>,
+    },
+}
+
+enum JsonNormalizeStep {
+    Descend(Value),
+    Ascend(Value),
+}
+
+enum JsonNormalizeAdvance {
+    NextChild { frame: JsonNormalizeFrame, next: Value },
+    Completed(Value),
+}
+
+fn enter_json_normalize_value(value: Value) -> (Option<JsonNormalizeFrame>, JsonNormalizeStep) {
     match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(normalize_json_value).collect()),
-        Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> =
-                map.into_iter().map(|(key, value)| (key, normalize_json_value(value))).collect();
-            let mut normalized = serde_json::Map::new();
-            for (key, value) in sorted {
-                normalized.insert(key, value);
+        Value::Array(values) => {
+            let count = values.len();
+            let mut remaining = values.into_iter();
+            if let Some(first) = remaining.next() {
+                (
+                    Some(JsonNormalizeFrame::Array {
+                        remaining,
+                        normalized: Vec::with_capacity(count),
+                    }),
+                    JsonNormalizeStep::Descend(first),
+                )
+            } else {
+                (None, JsonNormalizeStep::Ascend(Value::Array(Vec::new())))
             }
-            Value::Object(normalized)
         }
-        other => other,
+        Value::Object(map) => {
+            let count = map.len();
+            let mut entries = Vec::with_capacity(count);
+            entries.extend(map);
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut remaining = entries.into_iter();
+            if let Some((first_key, first_value)) = remaining.next() {
+                (
+                    Some(JsonNormalizeFrame::Object {
+                        remaining,
+                        current_key: first_key,
+                        normalized: serde_json::Map::with_capacity(count),
+                    }),
+                    JsonNormalizeStep::Descend(first_value),
+                )
+            } else {
+                (None, JsonNormalizeStep::Ascend(Value::Object(serde_json::Map::new())))
+            }
+        }
+        other => (None, JsonNormalizeStep::Ascend(other)),
+    }
+}
+
+fn advance_json_normalize_frame(mut frame: JsonNormalizeFrame, child: Value) -> JsonNormalizeAdvance {
+    match &mut frame {
+        JsonNormalizeFrame::Array { remaining, normalized } => {
+            normalized.push(child);
+            if let Some(next) = remaining.next() {
+                return JsonNormalizeAdvance::NextChild { frame, next };
+            }
+        }
+        JsonNormalizeFrame::Object {
+            remaining,
+            current_key,
+            normalized,
+        } => {
+            let key = std::mem::take(current_key);
+            normalized.insert(key, child);
+            if let Some((next_key, next)) = remaining.next() {
+                *current_key = next_key;
+                return JsonNormalizeAdvance::NextChild { frame, next };
+            }
+        }
+    }
+    let completed = match frame {
+        JsonNormalizeFrame::Array { normalized, .. } => Value::Array(normalized),
+        JsonNormalizeFrame::Object { normalized, .. } => Value::Object(normalized),
+    };
+    JsonNormalizeAdvance::Completed(completed)
+}
+
+pub(super) fn normalize_json_value(value: Value) -> Value {
+    let mut stack = Vec::with_capacity(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS);
+    let mut step = JsonNormalizeStep::Descend(value);
+    loop {
+        step = match step {
+            JsonNormalizeStep::Descend(current) => {
+                let (frame, next_step) = enter_json_normalize_value(current);
+                if let Some(frame) = frame {
+                    stack.push(frame);
+                }
+                next_step
+            }
+            JsonNormalizeStep::Ascend(completed) => {
+                let Some(frame) = stack.pop() else {
+                    return completed;
+                };
+                match advance_json_normalize_frame(frame, completed) {
+                    JsonNormalizeAdvance::NextChild { frame, next } => {
+                        stack.push(frame);
+                        JsonNormalizeStep::Descend(next)
+                    }
+                    JsonNormalizeAdvance::Completed(value) => JsonNormalizeStep::Ascend(value),
+                }
+            }
+        };
     }
 }
 

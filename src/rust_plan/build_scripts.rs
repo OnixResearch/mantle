@@ -931,6 +931,7 @@ pub(super) fn build_script_child_env(
 /// compiling that script with its feature cfg. Derive both views from the same
 /// source-owned compiler arguments, never from ambient feature variables.
 pub(crate) fn build_script_feature_environment(unit: &RustUnitDerivationSummary) -> BTreeMap<String, String> {
+    let entry_bound = unit.derivation.args.len();
     let mut environment = BTreeMap::new();
     for (index, argument) in unit.derivation.args.iter().enumerate() {
         let cfg = if argument == RUSTC_CFG_FLAG {
@@ -944,7 +945,12 @@ pub(crate) fn build_script_feature_environment(unit: &RustUnitDerivationSummary)
         else {
             continue;
         };
-        environment.insert(format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_")), "1".to_string());
+        insert_btree_entry_with_bound(
+            &mut environment,
+            format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_")),
+            "1".to_string(),
+            entry_bound,
+        );
     }
     environment
 }
@@ -1033,7 +1039,9 @@ pub(super) fn admitted_build_script_effect(
             .map_err(|blocker| RunError::Internal(format!("{}: {}", blocker.code, blocker.message)))?;
         (identity, Some(observation))
     } else {
-        let restored = context.restored_compiler.expect("cached build script has restored compiler evidence");
+        let restored = context.restored_compiler.ok_or_else(|| {
+            RunError::Internal("cached build script is missing restored compiler evidence".to_string())
+        })?;
         input_identities.push(restored.cache_receipt_identity.as_str().to_string());
         input_identities.push(restored.output_artifact_set_identity.as_str().to_string());
         let identity =
@@ -1129,6 +1137,57 @@ pub(super) fn observed_build_script_attempt(
     Ok(mantle_rust_plan_app::ProcessAttempt { effect, observation })
 }
 
+fn build_script_blocked_outcome(blocker: RustUnitExecutionBlocker) -> BuildScriptExecutionOutcome {
+    BuildScriptExecutionOutcome {
+        receipt: Err(blocker),
+        process_attempt: None,
+        metadata_parse_failed: false,
+    }
+}
+
+fn prepare_build_script_out_dir(output_root: &Path, invocation_dir: &Path, unit_id: &str) -> Result<PathBuf, RunError> {
+    let out_dir = build_script_out_dir(output_root, invocation_dir, unit_id);
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir).map_err(|err| {
+            RunError::Internal(format!("removing prior build-script OUT_DIR {}: {err}", out_dir.display()))
+        })?;
+    }
+    fs::create_dir_all(&out_dir)
+        .map_err(|err| RunError::Internal(format!("creating build-script OUT_DIR {}: {err}", out_dir.display())))?;
+    Ok(out_dir)
+}
+
+fn build_script_output_receipt(
+    unit: &RustUnitDerivationSummary,
+    output: &std::process::Output,
+    out_dir: &Path,
+    selected_c_compiler: Option<crate::source_toolchain_closure::ReceiptBoundCCompilerRoute>,
+) -> Result<Result<BuildScriptMetadataRunReceipt, RustUnitExecutionBlocker>, RunError> {
+    if !output.status.success() {
+        let diagnostic = redacted_diagnostic(&output.stderr);
+        return Ok(Err(build_script_run_failure_blocker(unit, &diagnostic, selected_c_compiler.as_ref())));
+    }
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return Ok(Err(RustUnitExecutionBlocker {
+            class: "malformed-build-script-metadata".to_string(),
+            message: "build-script stdout was not valid UTF-8".to_string(),
+        }));
+    };
+    match parse_build_script_metadata(stdout, out_dir) {
+        Ok(metadata) => {
+            let out_dir_artifact_digests = digest_build_script_out_dir(out_dir)?;
+            Ok(Ok(build_script_metadata_run_receipt(
+                unit,
+                metadata,
+                out_dir_artifact_digests,
+                &output.stdout,
+                selected_c_compiler,
+            )))
+        }
+        Err(blocker) => Ok(Err(blocker)),
+    }
+}
+
 pub(super) fn run_build_script_metadata(
     unit: &RustUnitDerivationSummary,
     options: &RustUnitExecutionOptions,
@@ -1138,35 +1197,17 @@ pub(super) fn run_build_script_metadata(
     const { assert!(INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS > 0) };
     const { assert!(MAX_SOURCE_TREE_ENTRIES >= INITIAL_PLAN_COLLECTION_CAPACITY_ITEMS) };
     if !executable.is_file() {
-        return Ok(BuildScriptExecutionOutcome {
-            receipt: Err(RustUnitExecutionBlocker {
-                class: "missing-build-script-executable".to_string(),
-                message: format!("custom-build unit {} did not produce an executable", unit.unit_id),
-            }),
-            process_attempt: None,
-            metadata_parse_failed: false,
-        });
+        return Ok(build_script_blocked_outcome(RustUnitExecutionBlocker {
+            class: "missing-build-script-executable".to_string(),
+            message: format!("custom-build unit {} did not produce an executable", unit.unit_id),
+        }));
     }
     let invocation_dir = std::env::current_dir()
         .map_err(|err| RunError::Internal(format!("reading current directory for build-script execution: {err}")))?;
-    let out_dir = build_script_out_dir(&options.output_root, &invocation_dir, &unit.unit_id);
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir).map_err(|err| {
-            RunError::Internal(format!("removing prior build-script OUT_DIR {}: {err}", out_dir.display()))
-        })?;
-    }
-    fs::create_dir_all(&out_dir)
-        .map_err(|err| RunError::Internal(format!("creating build-script OUT_DIR {}: {err}", out_dir.display())))?;
-
+    let out_dir = prepare_build_script_out_dir(&options.output_root, &invocation_dir, &unit.unit_id)?;
     let selected_c_compiler = match source_built_c_compiler_route_from_env() {
         Ok(route) => route,
-        Err(blocker) => {
-            return Ok(BuildScriptExecutionOutcome {
-                receipt: Err(blocker),
-                process_attempt: None,
-                metadata_parse_failed: false,
-            });
-        }
+        Err(blocker) => return Ok(build_script_blocked_outcome(blocker)),
     };
     let executable_path = executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf());
     let package_root = build_script_package_root(unit);
@@ -1179,44 +1220,16 @@ pub(super) fn run_build_script_metadata(
         &child_env,
     )? {
         Ok(effect) => effect,
-        Err(blocker) => {
-            return Ok(BuildScriptExecutionOutcome {
-                receipt: Err(blocker),
-                process_attempt: None,
-                metadata_parse_failed: false,
-            });
-        }
+        Err(blocker) => return Ok(build_script_blocked_outcome(blocker)),
     };
     let output = execute_admitted_rust_process(&admitted, unit, None, options)?;
-    let receipt = if !output.status.success() {
-        let diagnostic = redacted_diagnostic(&output.stderr);
-        Err(build_script_run_failure_blocker(unit, &diagnostic, selected_c_compiler.as_ref()))
-    } else if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-        match parse_build_script_metadata(stdout, &out_dir) {
-            Ok(metadata) => {
-                let out_dir_artifact_digests = digest_build_script_out_dir(&out_dir)?;
-                Ok(build_script_metadata_run_receipt(
-                    unit,
-                    metadata,
-                    out_dir_artifact_digests,
-                    &output.stdout,
-                    selected_c_compiler,
-                ))
-            }
-            Err(blocker) => Err(blocker),
-        }
-    } else {
-        Err(RustUnitExecutionBlocker {
-            class: "malformed-build-script-metadata".to_string(),
-            message: "build-script stdout was not valid UTF-8".to_string(),
-        })
-    };
-    let metadata_parse_failed = output.status.success() && receipt.is_err();
+    let receipt = build_script_output_receipt(unit, &output, &out_dir, selected_c_compiler)?;
+    let is_metadata_parse_failed = output.status.success() && receipt.is_err();
     let process_attempt = Some(observed_build_script_attempt(admitted, &output, &out_dir, receipt.as_ref().ok())?);
     Ok(BuildScriptExecutionOutcome {
         receipt,
         process_attempt,
-        metadata_parse_failed,
+        metadata_parse_failed: is_metadata_parse_failed,
     })
 }
 

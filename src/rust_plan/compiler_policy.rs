@@ -599,13 +599,7 @@ pub(super) fn required_execution_artifact_digests(
     Ok(Ok((dependency_digests, host_digests)))
 }
 
-pub(super) fn prepare_rust_unit_execution_inputs(
-    unit: &RustUnitDerivationSummary,
-    options: &RustUnitExecutionOptions,
-) -> Result<Result<RustUnitExecutionInputs, RustUnitExecutionReceipt>, RunError> {
-    const { assert!(RECEIPT_SCHEMA_VERSION > 0) };
-    debug_assert!(!options.rustc.as_os_str().is_empty());
-    debug_assert!(!unit.unit_id.is_empty());
+fn validate_wait_diagnostics_options(options: &RustUnitExecutionOptions) -> Result<(), RunError> {
     if options.wait_diagnostics.is_some() && !options.compiler_policy.mode.is_plain() {
         return Err(RunError::Build(
             "native wait diagnostics require direct admitted rustc execution, not compiler-policy adapters".into(),
@@ -617,62 +611,74 @@ pub(super) fn prepare_rust_unit_execution_inputs(
             return Err(RunError::Build("native wait compiler differs from its admitted content pin".into()));
         }
     }
+    Ok(())
+}
+
+fn blocked_unit_execution_receipt(
+    unit: &RustUnitDerivationSummary,
+    class: &str,
+    message: &str,
+) -> Result<RustUnitExecutionReceipt, RunError> {
+    blocked_execution_receipt(BlockedExecutionReceiptInputs {
+        unit: Some(unit),
+        class,
+        message,
+    })
+}
+
+fn validate_rust_unit_execution_prerequisites(
+    unit: &RustUnitDerivationSummary,
+    options: &RustUnitExecutionOptions,
+) -> Result<Result<RustToolchainIdentity, RustUnitExecutionReceipt>, RunError> {
     if unit.derivation.builder != "rustc" {
-        return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-            unit: Some(unit),
-            class: "unsupported-builder",
-            message: "only rustc-backed Rust unit derivations are supported by this execution rail",
-        })
+        return blocked_unit_execution_receipt(
+            unit,
+            "unsupported-builder",
+            "only rustc-backed Rust unit derivations are supported by this execution rail",
+        )
         .map(Err);
     }
     if !tool_exists(&options.rustc) {
-        return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-            unit: Some(unit),
-            class: "missing-toolchain",
-            message: &format!("rustc tool is not available: {}", options.rustc.display()),
-        })
-        .map(Err);
+        let message = format!("rustc tool is not available: {}", options.rustc.display());
+        return blocked_unit_execution_receipt(unit, "missing-toolchain", &message).map(Err);
     }
     let toolchain = match rustc_toolchain_identity(&options.rustc)? {
         Ok(identity) => identity,
-        Err(blocker) => {
-            return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-                unit: Some(unit),
-                class: &blocker.class,
-                message: &blocker.message,
-            })
-            .map(Err);
-        }
+        Err(blocker) => return blocked_unit_execution_receipt(unit, &blocker.class, &blocker.message).map(Err),
     };
     let source_path = rustc_materialized_source_path(&unit.derivation.args).ok_or_else(|| {
         RunError::Internal(format!("unit {} lacks a rustc source path in reviewable args", unit.unit_id))
     })?;
     if !source_path.is_file() {
-        return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-            unit: Some(unit),
-            class: "missing-source-material",
-            message: &format!("declared Rust source is not readable: {}", source_path.display()),
-        })
-        .map(Err);
+        let message = format!("declared Rust source is not readable: {}", source_path.display());
+        return blocked_unit_execution_receipt(unit, "missing-source-material", &message).map(Err);
     }
     if unit.derivation.outputs.is_empty() {
-        return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-            unit: Some(unit),
-            class: "missing-declared-output",
-            message: "unit derivation does not declare any output artifact paths",
-        })
+        return blocked_unit_execution_receipt(
+            unit,
+            "missing-declared-output",
+            "unit derivation does not declare any output artifact paths",
+        )
         .map(Err);
     }
+    Ok(Ok(toolchain))
+}
+
+pub(super) fn prepare_rust_unit_execution_inputs(
+    unit: &RustUnitDerivationSummary,
+    options: &RustUnitExecutionOptions,
+) -> Result<Result<RustUnitExecutionInputs, RustUnitExecutionReceipt>, RunError> {
+    const { assert!(RECEIPT_SCHEMA_VERSION > 0) };
+    debug_assert!(!options.rustc.as_os_str().is_empty());
+    debug_assert!(!unit.unit_id.is_empty());
+    validate_wait_diagnostics_options(options)?;
+    let toolchain = match validate_rust_unit_execution_prerequisites(unit, options)? {
+        Ok(toolchain) => toolchain,
+        Err(receipt) => return Ok(Err(receipt)),
+    };
     let (dependency_artifact_digests, host_artifact_digests) = match required_execution_artifact_digests(unit)? {
         Ok(digests) => digests,
-        Err(blocker) => {
-            return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-                unit: Some(unit),
-                class: &blocker.class,
-                message: &blocker.message,
-            })
-            .map(Err);
-        }
+        Err(blocker) => return blocked_unit_execution_receipt(unit, &blocker.class, &blocker.message).map(Err),
     };
     Ok(Ok(RustUnitExecutionInputs {
         output_dir: options.output_root.join(safe_path_component(&unit.unit_id)),
@@ -770,57 +776,50 @@ pub(super) fn observed_compiler_attempt(
 }
 pub(super) type RustCompilerAuditFallback = (mantle_rust_plan_core::ResolvedUnitEffect, std::process::Output);
 
-pub(super) fn failed_rust_compiler_execution(
+pub(super) struct FailedRustCompilerExecutionInputs<'a> {
+    pub(super) unit: &'a RustUnitDerivationSummary,
+    pub(super) options: &'a RustUnitExecutionOptions,
+    pub(super) inputs: &'a mut RustUnitExecutionInputs,
+    pub(super) planned: &'a mantle_rust_plan_core::ExistingUnitEffect,
+    pub(super) prior: &'a mantle_rust_plan_app::ProcessAttempt,
+    pub(super) prior_identity: mantle_rust_plan_core::Blake3Digest,
+    pub(super) output: &'a std::process::Output,
+}
+
+fn failed_compiler_policy_receipt(
     unit: &RustUnitDerivationSummary,
-    options: &RustUnitExecutionOptions,
-    inputs: &mut RustUnitExecutionInputs,
-    planned: &mantle_rust_plan_core::ExistingUnitEffect,
-    prior: &mantle_rust_plan_app::ProcessAttempt,
-    prior_identity: mantle_rust_plan_core::Blake3Digest,
-    output: &std::process::Output,
+    inputs: &RustUnitExecutionInputs,
+    compiler_policy: Option<RustCompilerPolicyExecutionReceipt>,
+    stderr: &[u8],
+) -> Result<RustUnitExecutionReceipt, RunError> {
+    let diagnostic = redacted_diagnostic(stderr);
+    failed_execution_receipt(FailedExecutionReceiptInputs {
+        unit,
+        toolchain: inputs.toolchain.clone(),
+        dependency_artifact_digests: inputs.dependency_artifact_digests.clone(),
+        host_artifact_digests: inputs.host_artifact_digests.clone(),
+        compiler_policy,
+        diagnostic: &diagnostic,
+    })
+}
+
+fn execute_audit_fallback(
+    request: FailedRustCompilerExecutionInputs<'_>,
+    invocation_receipt: RustCompilerPolicyExecutionReceipt,
 ) -> Result<(Option<RustUnitExecutionReceipt>, Option<RustCompilerAuditFallback>), RunError> {
-    debug_assert!(!output.status.success());
-    let Some(invocation) = inputs.compiler_policy_invocation.as_ref() else {
-        let diagnostic = redacted_diagnostic(&output.stderr);
-        return failed_execution_receipt(FailedExecutionReceiptInputs {
-            unit,
-            toolchain: inputs.toolchain.clone(),
-            dependency_artifact_digests: inputs.dependency_artifact_digests.clone(),
-            host_artifact_digests: inputs.host_artifact_digests.clone(),
-            compiler_policy: inputs.compiler_policy_receipt.clone(),
-            diagnostic: &diagnostic,
-        })
-        .map(|receipt| (Some(receipt), None));
-    };
-    if options.compiler_policy.mode != RustCompilerPolicyMode::Audit {
-        let diagnostic = redacted_diagnostic(&output.stderr);
-        let policy = inputs
-            .compiler_policy_receipt
-            .clone()
-            .map(|receipt| compiler_policy_receipt_with_status(receipt, COMPILER_POLICY_STATUS_FAILED));
-        return failed_execution_receipt(FailedExecutionReceiptInputs {
-            unit,
-            toolchain: inputs.toolchain.clone(),
-            dependency_artifact_digests: inputs.dependency_artifact_digests.clone(),
-            host_artifact_digests: inputs.host_artifact_digests.clone(),
-            compiler_policy: policy,
-            diagnostic: &diagnostic,
-        })
-        .map(|receipt| (Some(receipt), None));
-    }
-    let mut facts = prior.effect.facts.clone();
-    if facts.arguments.first() != Some(&rust_process_word(options.rustc.as_os_str())) {
-        return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-            unit: Some(unit),
-            class: "audit-fallback-compiler",
-            message: "admitted compiler-policy invocation does not contain its selected rustc executable",
-        })
+    let mut facts = request.prior.effect.facts.clone();
+    if facts.arguments.first() != Some(&rust_process_word(request.options.rustc.as_os_str())) {
+        return blocked_unit_execution_receipt(
+            request.unit,
+            "audit-fallback-compiler",
+            "admitted compiler-policy invocation does not contain its selected rustc executable",
+        )
         .map(|receipt| (Some(receipt), None));
     }
     facts.arguments.remove(0);
-    facts.executable = rust_process_word(options.rustc.as_os_str());
+    facts.executable = rust_process_word(request.options.rustc.as_os_str());
     facts.environment = rust_topology_child_env(
-        &unit.derivation.env,
+        &request.unit.derivation.env,
         std::env::var_os(RUST_TOPOLOGY_TOOL_PATH_ENV),
         &inherited_rust_topology_compile_env(),
     )
@@ -828,42 +827,59 @@ pub(super) fn failed_rust_compiler_execution(
     .map(|(name, value)| (name, rust_process_word(&value)))
     .collect();
     facts.attempt = 1;
-    facts.prior_attempt_identity = Some(prior_identity);
-    let fallback = match mantle_rust_plan_core::admit_resolved_unit_effect(planned, facts, Some(&prior.observation)) {
+    facts.prior_attempt_identity = Some(request.prior_identity);
+    let fallback = match mantle_rust_plan_core::admit_resolved_unit_effect(
+        request.planned,
+        facts,
+        Some(&request.prior.observation),
+    ) {
         Ok(effect) => effect,
         Err(blockers) => {
             let blocker = &blockers[0];
-            return blocked_execution_receipt(BlockedExecutionReceiptInputs {
-                unit: Some(unit),
-                class: &blocker.code,
-                message: &blocker.message,
-            })
-            .map(|receipt| (Some(receipt), None));
+            return blocked_unit_execution_receipt(request.unit, &blocker.code, &blocker.message)
+                .map(|receipt| (Some(receipt), None));
         }
     };
-    prepare_unit_output_dir(&inputs.output_dir)?;
-    let fallback_output = execute_admitted_rust_process(&fallback, unit, None, options)?;
+    prepare_unit_output_dir(&request.inputs.output_dir)?;
+    let fallback_output = execute_admitted_rust_process(&fallback, request.unit, None, request.options)?;
     if !fallback_output.status.success() {
-        let diagnostic = redacted_diagnostic(&fallback_output.stderr);
-        let policy = inputs
+        let policy = request
+            .inputs
             .compiler_policy_receipt
             .clone()
             .map(|receipt| compiler_policy_receipt_with_status(receipt, COMPILER_POLICY_STATUS_AUDIT_FAILED_OPEN));
-        let receipt = failed_execution_receipt(FailedExecutionReceiptInputs {
-            unit,
-            toolchain: inputs.toolchain.clone(),
-            dependency_artifact_digests: inputs.dependency_artifact_digests.clone(),
-            host_artifact_digests: inputs.host_artifact_digests.clone(),
-            compiler_policy: policy,
-            diagnostic: &diagnostic,
-        })?;
+        let receipt = failed_compiler_policy_receipt(request.unit, request.inputs, policy, &fallback_output.stderr)?;
         return Ok((Some(receipt), Some((fallback, fallback_output))));
     }
-    inputs.compiler_policy_receipt = Some(compiler_policy_receipt_with_status(
-        invocation.receipt.clone(),
-        COMPILER_POLICY_STATUS_AUDIT_FAILED_OPEN,
-    ));
+    request.inputs.compiler_policy_receipt =
+        Some(compiler_policy_receipt_with_status(invocation_receipt, COMPILER_POLICY_STATUS_AUDIT_FAILED_OPEN));
     Ok((None, Some((fallback, fallback_output))))
+}
+
+pub(super) fn failed_rust_compiler_execution(
+    request: FailedRustCompilerExecutionInputs<'_>,
+) -> Result<(Option<RustUnitExecutionReceipt>, Option<RustCompilerAuditFallback>), RunError> {
+    debug_assert!(!request.output.status.success());
+    let Some(invocation) = request.inputs.compiler_policy_invocation.as_ref() else {
+        return failed_compiler_policy_receipt(
+            request.unit,
+            request.inputs,
+            request.inputs.compiler_policy_receipt.clone(),
+            &request.output.stderr,
+        )
+        .map(|receipt| (Some(receipt), None));
+    };
+    let invocation_receipt = invocation.receipt.clone();
+    if request.options.compiler_policy.mode != RustCompilerPolicyMode::Audit {
+        let policy = request
+            .inputs
+            .compiler_policy_receipt
+            .clone()
+            .map(|receipt| compiler_policy_receipt_with_status(receipt, COMPILER_POLICY_STATUS_FAILED));
+        return failed_compiler_policy_receipt(request.unit, request.inputs, policy, &request.output.stderr)
+            .map(|receipt| (Some(receipt), None));
+    }
+    execute_audit_fallback(request, invocation_receipt)
 }
 
 pub(super) fn validate_successful_compiler_policy_report(

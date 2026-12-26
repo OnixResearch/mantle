@@ -110,11 +110,13 @@ pub(super) fn replace_rustc_metadata_arg(args: &mut [String], metadata: &str) {
     debug_assert!(is_replaced);
 }
 
+#[cfg(test)]
 pub(super) fn replace_profile_codegen_args(args: &mut [String], profile: &str, dual_use: bool) {
     debug_assert!(!args.is_empty());
     debug_assert!(!profile.is_empty());
-    let policy = resolve_build_override_policy(profile, dual_use).expect("validated Cargo profile must resolve");
-    replace_profile_codegen_args_with_settings(args, &policy.settings);
+    if let Ok(policy) = resolve_build_override_policy(profile, dual_use) {
+        replace_profile_codegen_args_with_settings(args, &policy.settings);
+    }
 }
 
 pub(super) fn replace_profile_codegen_args_with_settings(args: &mut [String], settings: &CargoProfileSettings) {
@@ -125,7 +127,9 @@ pub(super) fn replace_profile_codegen_args_with_settings(args: &mut [String], se
     let (replacement_pairs, _) = replacements.as_chunks::<RUSTC_CODEGEN_ARGUMENT_PAIR_WIDTH>();
     for replacement in replacement_pairs {
         debug_assert_eq!(replacement[0], RUSTC_CODEGEN_OPTION_FLAG);
-        let key = replacement[1].split_once('=').expect("profile codegen argument has a key").0;
+        let Some((key, _)) = replacement[1].split_once('=') else {
+            continue;
+        };
         for arg in args.iter_mut() {
             if arg.starts_with(key) && arg.as_bytes().get(key.len()) == Some(&b'=') {
                 *arg = replacement[1].clone();
@@ -531,10 +535,12 @@ pub(super) fn native_rustc_args(
     let profile_policy = resolved_unit_manifest_profile(
         options,
         source_closure,
-        inputs.package_id,
-        Some(inputs.package_name),
-        Some(inputs.package_root),
-        inputs.execution_kind,
+        RecordedProfilePolicyInputs {
+            package_id: inputs.package_id,
+            package_name: Some(inputs.package_name),
+            package_root: Some(inputs.package_root),
+            execution_kind: inputs.execution_kind,
+        },
         false,
     );
     let profile_settings = profile_policy
@@ -845,9 +851,14 @@ pub(super) fn add_host_dependency_derivations(derivations: &mut Vec<RustUnitDeri
         let Some(target_unit) = target_libs_by_unit_id.get(&target_id) else {
             continue;
         };
-        let dual_use = dual_use_target_ids.contains(&target_id);
-        let host_unit =
-            host_dependency_derivation(target_unit, &host_id_by_target_id, &host_id_by_package, dual_use, host_triple);
+        let is_dual_use = dual_use_target_ids.contains(&target_id);
+        let host_unit = host_dependency_derivation(
+            target_unit,
+            &host_id_by_target_id,
+            &host_id_by_package,
+            is_dual_use,
+            host_triple,
+        );
         derivations.push(host_unit);
     }
 }
@@ -973,6 +984,57 @@ pub(super) fn target_lib_unit_id_for_dependency(
     target_libs_by_package.get(&dependency.package_id).cloned()
 }
 
+fn apply_host_dependency_profile_policy(
+    host_unit: &mut RustUnitDerivationSummary,
+    base_metadata: &str,
+    dual_use: bool,
+) {
+    let host_policy_key = if dual_use {
+        PROFILE_DUAL_HOST_POLICY_ENV
+    } else {
+        PROFILE_HOST_POLICY_ENV
+    };
+    let recorded_host_policy = host_unit
+        .derivation
+        .env
+        .get(host_policy_key)
+        .and_then(|serialized| serde_json::from_str::<CargoProfilePolicy>(serialized).ok());
+    let fallback_policy = if recorded_host_policy.is_none() {
+        resolve_unit_profile_policy(&host_unit.profile, true, dual_use).ok()
+    } else {
+        None
+    };
+    let policy = recorded_host_policy.as_ref().or(fallback_policy.as_ref());
+    let settings = policy.map(|policy| {
+        policy.build_override.as_ref().map_or(&policy.settings, |build_override| &build_override.settings)
+    });
+    let profile_material = settings.map_or_else(
+        || {
+            if host_unit.profile.is_empty() {
+                DEFAULT_CARGO_PROFILE.to_string()
+            } else {
+                host_unit.profile.clone()
+            }
+        },
+        |settings| profile_metadata_material(&host_unit.profile, settings),
+    );
+    host_unit.rustc_metadata_hash = retagged_rustc_metadata_hash(RetaggedRustcMetadataInputs {
+        base_metadata,
+        execution_kind: HOST_DEPENDENCY_EXECUTION_KIND,
+        mode: HOST_DEPENDENCY_MODE,
+        profile_material: &profile_material,
+    });
+    replace_rustc_metadata_arg(&mut host_unit.derivation.args, &host_unit.rustc_metadata_hash);
+    if let Some(settings) = settings {
+        replace_profile_codegen_args_with_settings(&mut host_unit.derivation.args, settings);
+    }
+    if let Some(policy) = recorded_host_policy
+        && let Ok(serialized) = serde_json::to_string(&policy)
+    {
+        host_unit.derivation.env.insert(PROFILE_POLICY_ENV.to_string(), serialized);
+    }
+}
+
 pub(super) fn host_dependency_derivation(
     target_unit: &RustUnitDerivationSummary,
     host_id_by_target_id: &BTreeMap<String, String>,
@@ -987,35 +1049,7 @@ pub(super) fn host_dependency_derivation(
     host_unit.execution_kind = HOST_DEPENDENCY_EXECUTION_KIND.to_string();
     host_unit.selected_triple = host_triple.to_string();
     host_unit.mode = HOST_DEPENDENCY_MODE.to_string();
-    let host_policy_key = if dual_use {
-        PROFILE_DUAL_HOST_POLICY_ENV
-    } else {
-        PROFILE_HOST_POLICY_ENV
-    };
-    let recorded_host_policy = host_unit
-        .derivation
-        .env
-        .get(host_policy_key)
-        .and_then(|serialized| serde_json::from_str::<CargoProfilePolicy>(serialized).ok());
-    let fallback_policy =
-        resolve_unit_profile_policy(&host_unit.profile, true, dual_use).expect("validated Cargo profile must resolve");
-    let policy = recorded_host_policy.as_ref().unwrap_or(&fallback_policy);
-    let settings = policy.build_override.as_ref().map_or(&policy.settings, |build_override| &build_override.settings);
-    let profile_material = profile_metadata_material(&host_unit.profile, settings);
-    host_unit.rustc_metadata_hash = retagged_rustc_metadata_hash(RetaggedRustcMetadataInputs {
-        base_metadata: &target_unit.rustc_metadata_hash,
-        execution_kind: HOST_DEPENDENCY_EXECUTION_KIND,
-        mode: HOST_DEPENDENCY_MODE,
-        profile_material: &profile_material,
-    });
-    replace_rustc_metadata_arg(&mut host_unit.derivation.args, &host_unit.rustc_metadata_hash);
-    replace_profile_codegen_args_with_settings(&mut host_unit.derivation.args, settings);
-    if let Some(policy) = recorded_host_policy {
-        host_unit.derivation.env.insert(
-            PROFILE_POLICY_ENV.to_string(),
-            serde_json::to_string(&policy).expect("Cargo profile policy serializes"),
-        );
-    }
+    apply_host_dependency_profile_policy(&mut host_unit, &target_unit.rustc_metadata_hash, dual_use);
     host_unit.rustc_args_digest_blake3 =
         blake3::hash(host_unit.derivation.args.join("\0").as_bytes()).to_hex().to_string();
     host_unit.derivation.name = format!("{}-host", target_unit.derivation.name);
@@ -1384,10 +1418,12 @@ pub(super) fn cargo_unit_rustc_args(
     let profile_policy = resolved_unit_manifest_profile(
         options,
         source_closure,
-        &facts.package_id,
-        None,
-        None,
-        &facts.execution_kind,
+        RecordedProfilePolicyInputs {
+            package_id: &facts.package_id,
+            package_name: None,
+            package_root: None,
+            execution_kind: &facts.execution_kind,
+        },
         false,
     );
     let profile_settings = profile_policy

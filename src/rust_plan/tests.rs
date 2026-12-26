@@ -7,6 +7,22 @@ use tempfile::TempDir;
 
 use super::*;
 
+const CARGO_PROFILE_RELEASE: &str = "release";
+const CARGO_PROFILE_BENCH: &str = "bench";
+const CARGO_OPT_LEVEL_DEBUG: &str = "0";
+const CARGO_OPT_LEVEL_RELEASE: &str = "3";
+const CARGO_DEBUG_INFO_NONE: u8 = 0;
+const CARGO_DEBUG_INFO_FULL: u8 = 2;
+const CARGO_CODEGEN_UNITS_DEV: u16 = 256;
+const CARGO_CODEGEN_UNITS_RELEASE: u16 = 16;
+const CARGO_DEBUG_FALSE: &str = "false";
+const MANTLE_DETERMINISTIC_NUM_JOBS: &str = "1";
+const RUST_UNIT_REPLAY_EVIDENCE_MAX_KIBIBYTES: usize = 16;
+const RUST_UNIT_REPLAY_EVIDENCE_MAX_JSON_BYTES: usize =
+    RUST_UNIT_REPLAY_EVIDENCE_MAX_KIBIBYTES.saturating_mul(BYTES_PER_KIBIBYTE);
+const REDACTED_DIAGNOSTIC_MAX_LINES: usize = 12;
+const REDACTED_DIAGNOSTIC_TEMP_PATH: &str = mantle_rust_plan_core::REDACTED_DIAGNOSTIC_TEMP_PATH;
+
 const PROFILE_ENV_CHILD_PROBE_ENV: &str = "MANTLE_PROFILE_ENV_CHILD_PROBE";
 const PROFILE_ENV_CHILD_PROBE_VALUE: &str = "present";
 const PROFILE_CODEGEN_CHILD_PROBE_ENV: &str = "MANTLE_PROFILE_CODEGEN_CHILD_PROBE";
@@ -713,12 +729,12 @@ fn test_rust_derivation(
         RUSTC_CODEGEN_OPTION_FLAG.to_string(),
         format!("{RUSTC_METADATA_ARG_PREFIX}{rustc_metadata_hash}"),
     ];
-    append_profile_codegen_args(
-        &mut rustc_args,
-        DEFAULT_CARGO_PROFILE,
-        unit_uses_profile_build_override(execution_kind),
-        false,
-    );
+    let profile_role = if unit_uses_profile_build_override(execution_kind) {
+        CargoProfileUnitRole::Host { dual_use: false }
+    } else {
+        CargoProfileUnitRole::Target
+    };
+    append_profile_codegen_args(&mut rustc_args, DEFAULT_CARGO_PROFILE, profile_role);
     let mut env = BTreeMap::new();
     append_profile_build_override_markers(&mut env, execution_kind, false);
     RustUnitDerivationSummary {
@@ -6461,7 +6477,6 @@ fn inherited_workspace_dependency_features_are_additive() {
 
     let (summaries, selected) = native_workspace_dependencies(NativeWorkspaceDependenciesInputs {
         workspace_root: dir.path(),
-        source_root: &member,
         member_package_id: "path+file:///member#member@0.1.0",
         dependencies: &dependencies,
         package_id: Some("path+file:///member#member@0.1.0".to_string()),
@@ -6478,7 +6493,6 @@ fn inherited_workspace_dependency_features_are_additive() {
         BTreeMap::from([("serde".to_string(), toml::from_str("workspace = true\noptional = true").unwrap())]);
     let (_, optional_selected) = native_workspace_dependencies(NativeWorkspaceDependenciesInputs {
         workspace_root: dir.path(),
-        source_root: &member,
         member_package_id: "path+file:///member#member@0.1.0",
         dependencies: &optional,
         package_id: Some("path+file:///member#member@0.1.0".to_string()),
@@ -6497,7 +6511,6 @@ fn inherited_workspace_dependency_features_are_additive() {
     let local = BTreeMap::from([("local".to_string(), toml::from_str("workspace = true").unwrap())]);
     let (_, local_selected) = native_workspace_dependencies(NativeWorkspaceDependenciesInputs {
         workspace_root: dir.path(),
-        source_root: &member,
         member_package_id: "path+file:///member#member@0.1.0",
         dependencies: &local,
         package_id: Some("path+file:///member#member@0.1.0".to_string()),
@@ -6517,7 +6530,6 @@ fn inherited_workspace_dependency_features_are_additive() {
         BTreeMap::from([("serde".to_string(), toml::from_str("workspace = true\ndefault-features = true").unwrap())]);
     let (summaries, selected_override) = native_workspace_dependencies(NativeWorkspaceDependenciesInputs {
         workspace_root: dir.path(),
-        source_root: &member,
         member_package_id: "path+file:///member#member@0.1.0",
         dependencies: &overridden,
         package_id: Some("path+file:///member#member@0.1.0".to_string()),
@@ -6541,10 +6553,28 @@ fn build_mode_dev_dependency_requirements_do_not_block_package_facts() {
     let dev =
         BTreeMap::from([("redb2_6".to_string(), toml::from_str("version = \"=2.6.0\"\npackage = \"redb\"").unwrap())]);
 
-    let resolved = native_dev_dependencies(dir.path(), &dev, None, &registry, &git, false).unwrap();
+    let resolved = native_dev_dependencies(NativeDevDependenciesInputs {
+        source_root: dir.path(),
+        dependencies: &dev,
+        package_id: None,
+        registry_sources: &registry,
+        git_sources: &git,
+        is_strict_material: false,
+    })
+    .unwrap();
     // A planning-workspace member keeps its dev material strict, so the same
     // absence is rejected there.
-    assert!(native_dev_dependencies(dir.path(), &dev, None, &registry, &git, true).is_err());
+    assert!(
+        native_dev_dependencies(NativeDevDependenciesInputs {
+            source_root: dir.path(),
+            dependencies: &dev,
+            package_id: None,
+            registry_sources: &registry,
+            git_sources: &git,
+            is_strict_material: true,
+        })
+        .is_err()
+    );
 
     assert!(resolved.is_empty());
     // The same unsatisfiable exact requirement still rejects a real build edge.
