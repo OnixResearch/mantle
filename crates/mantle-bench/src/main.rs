@@ -4,6 +4,8 @@
 //! kernel Peak RSS (`ru_maxrss`), User+Sys CPU time, and page faults with <10 us harness
 //! overhead, alternating A/B and B/A across trials to eliminate thermal/background drift.
 
+mod vs_nix_report;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -340,6 +342,9 @@ fn check_regressions(current: &BenchReport, prev_path: &PathBuf, max_regression_
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("prove-report") {
+        return vs_nix_report::run_prove_report_cli(&args[1..]);
+    }
     let mut spec_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut check_baseline: Option<PathBuf> = None;
@@ -372,7 +377,7 @@ fn main() -> ExitCode {
 
     let Some(spec_path) = spec_path else {
         eprintln!(
-            "usage: mantle-bench --spec <spec.json> [--out <report.json>] [--check-baseline <prev.json> --max-regression-pct <N>]"
+            "usage:\n  mantle-bench --spec <spec.json> [--out <report.json>] [--check-baseline <prev.json> --max-regression-pct <N>]\n  mantle-bench prove-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <SCOREBOARD.md>]"
         );
         return ExitCode::from(2);
     };
