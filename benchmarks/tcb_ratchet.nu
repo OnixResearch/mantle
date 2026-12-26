@@ -1016,5 +1016,113 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 33: 5 Cross-OS determinism linear witnesses + 6/6 determinism proof bundle sealed [schema=mantle.determinism-proof-bundle.v1, #![forbid(unsafe_code)]]'
 
-    print "[tcb-ratchet] ALL 33 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 34: Frontier Determinism Witnesses, Zero-Sorry Lean 4 Spec & Duels 13-17 Bundle (F1-F5)
+    print "[tcb-ratchet] Gate 34: Frontier Determinism Linear Witnesses, Lean 4 Spec & Duels 13-17 Bundle"
+    let frontier_witnesses = [
+        { path: "crates/crunch-store/src/deterministic_admission.rs", witness: "pub struct VerifiedSealedStoreTree" }
+        { path: "crates/crunch-store/src/deterministic_admission.rs", witness: "pub struct VerifiedSealedStoreArtifact" }
+        { path: "crates/crunch-build/src/entropy_virtualizer.rs", witness: "pub struct VerifiedEntropySandbox" }
+        { path: "crates/crunch-wasm-component/src/deterministic_wasi_exec.rs", witness: "pub struct VerifiedWasiExecution" }
+        { path: "crates/crunch-attestation-core/src/merkle_repro_ledger.rs", witness: "pub struct VerifiedLedgerInclusion" }
+        { path: "crates/crunch-attestation-core/src/merkle_repro_ledger.rs", witness: "pub struct VerifiedLedgerConsistency" }
+    ]
+    for fw in $frontier_witnesses {
+        let full = ($repo_root | path join $fw.path)
+        if not ($full | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing Gate 34 module: ($fw.path)" }
+        }
+        let raw = (open --raw $full)
+        let crate_lib = (($full | path dirname) | path join "lib.rs")
+        let crate_lib_raw = if ($crate_lib | path exists) { (open --raw $crate_lib) } else { "" }
+        let prod = ($raw | split row "#[cfg(test)]" | first)
+        let code = ($prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+        if (not ($raw | str contains "#![forbid(unsafe_code)]")) and (not ($crate_lib_raw | str contains "#![forbid(unsafe_code)]")) {
+            error make { msg: ($"[tcb-ratchet] FAIL: ($fw.path) or its crate lib.rs must declare " + '`#![forbid(unsafe_code)]`') }
+        }
+        for banned in ["#[allow(" "#![allow("] {
+            if ($code | str contains $banned) {
+                error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in ($fw.path)" }
+            }
+        }
+        let fw_lines = ($prod | lines)
+        mut fw_idx = -1
+        for i in 0..(($fw_lines | length) - 1) {
+            if (($fw_lines | get $i) | str contains $fw.witness) {
+                $fw_idx = $i
+                break
+            }
+        }
+        if $fw_idx < 0 {
+            error make { msg: $"[tcb-ratchet] FAIL: ($fw.path) missing `($fw.witness)`" }
+        }
+        mut fw_attrs = []
+        mut fw_cur = ($fw_idx - 1)
+        while $fw_cur >= 0 {
+            let t = ($fw_lines | get $fw_cur | str trim)
+            if ($t | is-empty) {
+                $fw_cur = ($fw_cur - 1)
+                continue
+            }
+            if ($t | str starts-with "#[") {
+                $fw_attrs = ($fw_attrs | append $t)
+                $fw_cur = ($fw_cur - 1)
+            } else {
+                break
+            }
+        }
+        let fw_attr_str = ($fw_attrs | str join "\n")
+        for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+            if ($fw_attr_str | str contains $banned_derive) {
+                error make { msg: $"[tcb-ratchet] FAIL: ($fw.witness) in ($fw.path) must not derive `($banned_derive)`" }
+            }
+        }
+    }
+    let lean_spec = ($repo_root | path join "proofs/formal/MantleDeterminism.lean")
+    if not ($lean_spec | path exists) {
+        error make { msg: "[tcb-ratchet] FAIL: missing proofs/formal/MantleDeterminism.lean" }
+    }
+    let lean_code = ((open --raw $lean_spec) | lines | where {|l| not (($l | str trim) | str starts-with "--") } | str join "\n")
+    for banned_lean in ["sorry" "axiom "] {
+        if ($lean_code | str contains $banned_lean) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned_lean)` in proofs/formal/MantleDeterminism.lean" }
+        }
+    }
+    for req_thm in [
+        "canonical_sort_permutation_invariant"
+        "nssa_alpha_rename_idempotent"
+        "quorum_soundness_rejects_divergence"
+        "merkle_domain_separation_disjoint"
+    ] {
+        if not ($lean_code | str contains $req_thm) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing Lean 4 theorem `($req_thm)` in proofs/formal/MantleDeterminism.lean" }
+        }
+    }
+    for f_file in [
+        "proofs/run_frontier_determinism_proofs.nu"
+        "proofs/duel_13_admission_waist.nu"
+        "proofs/duel_14_syscall_entropy_virt.nu"
+        "proofs/duel_15_selfhost_ddc.nu"
+        "proofs/duel_16_deterministic_wasi.nu"
+        "proofs/duel_17_formal_merkle_ledger.nu"
+        "proofs/results/frontier-proof-bundle.json"
+        "proofs/results/FRONTIER_SCOREBOARD.md"
+    ] {
+        let fp = ($repo_root | path join $f_file)
+        if not ($fp | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 34 frontier artifact: ($f_file)" }
+        }
+    }
+    let f_bundle = (open ($repo_root | path join "proofs/results/frontier-proof-bundle.json"))
+    if ($f_bundle.schema? | default "") != "mantle.frontier-determinism-bundle.v1" {
+        error make { msg: "[tcb-ratchet] FAIL: frontier-proof-bundle.json schema mismatch" }
+    }
+    if not ($f_bundle.passed? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: frontier-proof-bundle.json passed != true" }
+    }
+    if ($f_bundle.duels_passed? | default 0) != 5 or ($f_bundle.duels_total? | default 0) != 5 {
+        error make { msg: "[tcb-ratchet] FAIL: frontier-proof-bundle.json must record 5/5 passed duels" }
+    }
+    print '  [PASS] Gate 34: 6 frontier linear witnesses + zero-sorry Lean 4 spec + 5/5 frontier proof bundle sealed [schema=mantle.frontier-determinism-bundle.v1, #![forbid(unsafe_code)]]'
+
+    print "[tcb-ratchet] ALL 34 MONOTONIC TCB RATCHETS PASSED."
 }
