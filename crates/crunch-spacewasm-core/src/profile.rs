@@ -109,7 +109,9 @@ fn validate_header(profile: &ReferenceProfile, diagnostics: &mut Vec<Diagnostic>
 
 fn validate_update(profile: &ReferenceProfile, diagnostics: &mut Vec<Diagnostic>) {
     let update = &profile.profile_update;
-    if !is_git_revision(&update.previous_review_revision) || !is_git_revision(&update.selected_revision) {
+    if parse_git_revision(&update.previous_review_revision).is_none()
+        || parse_git_revision(&update.selected_revision).is_none()
+    {
         diagnostics.push(error(ErrorDiagnostic {
             code: "invalid-profile-update-revision",
             subject: "profile.profile_update",
@@ -138,7 +140,7 @@ fn validate_update(profile: &ReferenceProfile, diagnostics: &mut Vec<Diagnostic>
 
 fn validate_source(profile: &ReferenceProfile, diagnostics: &mut Vec<Diagnostic>) {
     let source = &profile.source;
-    if !is_git_revision(&source.revision) || source.repository != "https://github.com/nasa/spacewasm" {
+    if parse_git_revision(&source.revision).is_none() || source.repository != "https://github.com/nasa/spacewasm" {
         diagnostics.push(error(ErrorDiagnostic {
             code: "invalid-source-pin",
             subject: "profile.source",
@@ -468,9 +470,21 @@ fn require_member(requirement: RequiredMember<'_>, diagnostics: &mut Vec<Diagnos
     }
 }
 
-fn is_git_revision(value: &str) -> bool {
-    value.len() == GIT_REVISION_HEX_LENGTH
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+fn parse_git_revision(value: &str) -> Option<[u8; 20]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != GIT_REVISION_HEX_LENGTH || !value.is_ascii() {
+        return None;
+    }
+    if bytes.iter().any(|byte| byte.is_ascii_uppercase() || *byte == b'+') {
+        return None;
+    }
+    let mut revision = [0_u8; 20];
+    for (index, slot) in revision.iter_mut().enumerate() {
+        let start = index.saturating_mul(2);
+        let pair = value.get(start..start.saturating_add(2))?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(revision)
 }
 
 #[derive(Serialize)]

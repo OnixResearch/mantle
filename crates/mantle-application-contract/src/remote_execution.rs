@@ -8,6 +8,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use mantle_rust_plan_core::is_lowercase_blake3_hex as is_digest;
+
 use crate::envelope::ApplicationBlocker;
 use crate::envelope::CapabilityError;
 
@@ -332,10 +334,6 @@ pub enum RemoteOperationFacts<'a> {
         admitted: usize,
         unevidenced: usize,
     },
-}
-
-fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Whether the snapshot evidence accounts for every source record.

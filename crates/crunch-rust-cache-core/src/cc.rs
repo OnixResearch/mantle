@@ -440,10 +440,6 @@ fn bounded_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_STRING_BYTES && !text.chars().any(char::is_control)
 }
 
-fn valid_digest(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn clean_path(path: &str) -> bool {
     bounded_text(path)
         && !path.contains('\\')
@@ -485,7 +481,7 @@ fn valid_dependency(item: &DependencyIdentity) -> bool {
     if item.name == "." {
         return false;
     }
-    valid_digest(&item.digest_blake3)
+    crate::is_valid_lower_hex64(&item.digest_blake3)
 }
 
 fn validate_key_inputs(inputs: &KeyInputs) -> Result<(), Bypass> {
@@ -499,11 +495,11 @@ fn validate_key_inputs(inputs: &KeyInputs) -> Result<(), Bypass> {
         &inputs.environment_blake3,
         &inputs.toolchain_blake3,
     ] {
-        if !valid_digest(digest) {
+        if !crate::is_valid_lower_hex64(digest) {
             return Err(Bypass::InvalidIdentity);
         }
     }
-    if inputs.probe_blake3.as_deref().is_some_and(|value| !valid_digest(value)) {
+    if inputs.probe_blake3.as_deref().is_some_and(|value| !crate::is_valid_lower_hex64(value)) {
         return Err(Bypass::InvalidIdentity);
     }
     if inputs.roots.is_empty() || inputs.roots.len() > MAX_ROOTS {
@@ -511,7 +507,7 @@ fn validate_key_inputs(inputs: &KeyInputs) -> Result<(), Bypass> {
     }
     let mut paths = BTreeSet::new();
     for root in &inputs.roots {
-        if !clean_path(&root.path) || !valid_digest(&root.digest_blake3) || !paths.insert(&root.path) {
+        if !clean_path(&root.path) || !crate::is_valid_lower_hex64(&root.digest_blake3) || !paths.insert(&root.path) {
             return Err(Bypass::InvalidIdentity);
         }
     }

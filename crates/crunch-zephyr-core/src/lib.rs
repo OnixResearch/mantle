@@ -114,8 +114,22 @@ fn reject(request: RejectionRequest<'_>) -> Rejection {
         detail: request.detail.into(),
     }
 }
-fn digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn parse_tree_digest(value: &str) -> Option<[u8; 32]> {
+    let raw = value.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (dst, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let [hi, lo]: [u8; 2] = pair.try_into().ok()?;
+        let decode = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        *dst = (decode(hi)? << 4) | decode(lo)?;
+    }
+    Some(out)
 }
 impl core::error::Error for Rejection {}
 impl Plan {
@@ -229,7 +243,7 @@ fn check_store_roles(plan: &Plan) -> Result<(), Rejection> {
     for (role, input) in &plan.roles {
         let is_role_named = identifier(role);
         let is_root_resolved = store_root(&input.root, StorePrefix(&plan.store_prefix));
-        let is_digested = digest(&input.tree_blake3);
+        let is_digested = parse_tree_digest(&input.tree_blake3).is_some();
         if !is_role_named || !is_root_resolved || !is_digested {
             return Err(reject(RejectionRequest {
                 code: "zephyr-input-invalid",

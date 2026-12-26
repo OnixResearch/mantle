@@ -159,13 +159,7 @@ pub struct MaterializeStats {
 }
 
 /// Return `true` iff `value` is a strict 64-character lowercase hexadecimal BLAKE3 digest.
-#[must_use]
-pub fn is_valid_blake3_hex(value: &str) -> bool {
-    let is_valid = value.len() == CA_TREE_BLAKE3_HEX_LEN
-        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    debug_assert!(!is_valid || value.len() == CA_TREE_BLAKE3_HEX_LEN);
-    is_valid
-}
+pub use crate::commit_tree::is_canonical_blake3_hex as is_valid_blake3_hex;
 
 /// Parse a CA tree reference in `tree://<64-hex>`, `b3:<64-hex>`, or raw `<64-hex>` form.
 ///

@@ -173,18 +173,17 @@ fn validate_packaging_identities(inputs: &PackagingInputs) -> Result<(), BridgeE
         &inputs.tool_contract_identity,
         &inputs.options_identity,
     ] {
-        if !is_canonical_digest(packaging_identity) {
+        if parse_canonical_digest(packaging_identity).is_none() {
             return Err(BridgeError::InvalidPackagingIdentity);
         }
     }
     Ok(())
 }
 
-/// True when one packaging identity is a canonical `b3:` digest.
-fn is_canonical_digest(packaging_identity: &str) -> bool {
-    packaging_identity.strip_prefix("b3:").is_some_and(|hex| {
-        hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+/// Parse one packaging identity as a canonical `b3:` digest.
+fn parse_canonical_digest(packaging_identity: &str) -> Option<blake3::Hash> {
+    let hex = packaging_identity.strip_prefix("b3:")?;
+    blake3::Hash::from_hex(hex.as_bytes()).ok().filter(|hash| hash.to_hex().as_str() == hex)
 }
 
 /// Materials must be bounded in count and in aggregate byte size, and unique.

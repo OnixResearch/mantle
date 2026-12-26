@@ -43,6 +43,8 @@ use crunch_rust_cache_core::BLAKE3_HEX_CHARS;
 use crunch_rust_cache_core::RUST_ACTION_REF_PREFIX;
 use crunch_rust_cache_core::RustUnitAction;
 use crunch_rust_cache_core::RustUnitActionInput;
+use crunch_rust_cache_core::decode_lower_hex32;
+use crunch_rust_cache_core::is_valid_lower_hex64 as is_valid_blake3_hex;
 use crunch_rust_cache_core::validate_rust_action;
 use crunch_rust_cache_core::wrapper::AmbientEffect;
 use crunch_rust_cache_core::wrapper::DeclaredInput;
@@ -2065,19 +2067,7 @@ fn path_matches_extension_and_stem(path: &Path, extensions: &[&str], matcher: im
 }
 
 fn parse_blake3_hex_32(hex: &str) -> Result<[u8; BLAKE3_DIGEST_BYTES], Error> {
-    if !is_valid_blake3_hex(hex) {
-        return Err(Error::Core("early-cutoff-blake3-hex-invalid".to_string()));
-    }
-    let decoded = data_encoding::HEXLOWER
-        .decode(hex.as_bytes())
-        .map_err(|_| Error::Core("early-cutoff-blake3-hex-decode-failed".to_string()))?;
-    let bytes: [u8; BLAKE3_DIGEST_BYTES] =
-        decoded.try_into().map_err(|_| Error::Core("early-cutoff-blake3-byte-length-invalid".to_string()))?;
-    Ok(bytes)
-}
-
-fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    decode_lower_hex32(hex).ok_or_else(|| Error::Core("early-cutoff-blake3-hex-invalid".to_string()))
 }
 
 #[cfg(test)]

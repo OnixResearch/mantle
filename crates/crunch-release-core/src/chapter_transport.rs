@@ -6,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crunch_source_core::is_canonical_blake3_hex as is_blake3_hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -29,7 +30,6 @@ pub const CHAPTER_TRANSPORT_MAX_ARCHIVE_BYTES: u64 = 1_u64 << 40;
 pub const CHAPTER_TRANSPORT_MAX_MEMBER_BYTES: u64 = 1_u64 << 40;
 pub const CHAPTER_TRANSPORT_MAX_UNCOMPRESSED_BYTES: u64 = 1_u64 << 40;
 pub const CHAPTER_TRANSPORT_PERMISSION_MODE_MASK: u32 = 0o777;
-const BLAKE3_HEX_CHARS: usize = 64;
 const CONTROL_GROUP: &str = "control";
 const SOURCE_GROUP: &str = "source";
 const BINARIES_GROUP: &str = "binaries";
@@ -737,10 +737,6 @@ fn render_blockers(label: &str, blockers: &[ChapterTransportBlocker]) -> String 
     format!("{label} rejected with {} blocker(s): {details}", blockers.len())
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn blocker(
     kind: ChapterTransportBlockerKind,
     relative_path: Option<String>,
@@ -778,6 +774,7 @@ mod tests {
     const PRIVILEGED_FILE_MODE: u32 = 0o4_755;
     const FILE_BYTES: u64 = 8;
     const EXPECTED_CHAPTER_COUNT: u32 = 5;
+    const BLAKE3_HEX_CHARS: usize = 64;
 
     fn digest(character: char) -> String {
         character.to_string().repeat(BLAKE3_HEX_CHARS)

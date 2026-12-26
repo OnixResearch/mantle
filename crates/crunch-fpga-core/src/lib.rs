@@ -207,10 +207,6 @@ impl core::fmt::Display for AdmissionError {
 
 impl core::error::Error for AdmissionError {}
 
-fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
 fn safe_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
@@ -268,7 +264,8 @@ fn validate_tool(tool: &Tool, expectation: &ToolExpectation<'_>) -> Result<(), A
         return Err(AdmissionError::ToolClosure);
     }
     debug_assert!(tool.closure.windows(2).all(|pair| pair[0] < pair[1]));
-    let is_executable_digest = is_digest(&tool.executable.blake3);
+    let is_executable_digest = blake3::Hash::from_hex(tool.executable.blake3.as_bytes())
+        .is_ok_and(|hash| hash.to_hex().as_str() == tool.executable.blake3);
     let is_executable_admitted = tool
         .closure
         .iter()
@@ -276,7 +273,10 @@ fn validate_tool(tool: &Tool, expectation: &ToolExpectation<'_>) -> Result<(), A
     if [is_executable_digest, is_executable_admitted].iter().any(|fact| !*fact) {
         return Err(AdmissionError::ToolExecutable);
     }
-    debug_assert!(is_digest(&tool.executable.blake3));
+    debug_assert!(
+        blake3::Hash::from_hex(tool.executable.blake3.as_bytes())
+            .is_ok_and(|hash| hash.to_hex().as_str() == tool.executable.blake3)
+    );
     Ok(())
 }
 
@@ -400,7 +400,8 @@ fn validate_inputs(profile: &Profile) -> Result<(), AdmissionError> {
     for file in profile.rtl.iter().chain(&profile.includes).chain([&profile.synthesis_script, &profile.constraints]) {
         let is_name = safe_name(&file.name);
         let is_absolute = file.path.starts_with('/');
-        let is_digest_value = is_digest(&file.blake3);
+        let is_digest_value =
+            blake3::Hash::from_hex(file.blake3.as_bytes()).is_ok_and(|hash| hash.to_hex().as_str() == file.blake3);
         let is_unique = names.insert(&file.name);
         let is_unreserved = !RESERVED_NAMES.contains(&file.name.as_str());
         if [is_name, is_absolute, is_digest_value, is_unique, is_unreserved].iter().any(|fact| !*fact) {

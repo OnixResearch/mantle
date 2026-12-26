@@ -158,10 +158,7 @@ pub const BLAKE3_HEX_LEN: usize = 64;
 const MAX_FLEET_SUMMARY_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Return `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
-#[must_use]
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
+pub use crunch_remote_core::is_canonical_blake3_hex;
 
 /// Compute the canonical lowercase 64-hex BLAKE3 digest of `input`.
 #[must_use]

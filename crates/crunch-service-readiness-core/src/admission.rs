@@ -315,9 +315,8 @@ fn validate_completion<'a>(
     let Some(requirements) = component.stage_requirements else {
         return Err(ReadinessError::new(ErrorCode::MissingStageRequirements, Some(component.id), None));
     };
-    if !valid_digest(facts.stage_evidence_digest_blake3) || !valid_digest(facts.output_digest_blake3) {
-        return Err(ReadinessError::new(ErrorCode::InvalidProofDigest, Some(component.id), None));
-    }
+    parse_proof_digest(facts.stage_evidence_digest_blake3, component.id)?;
+    parse_proof_digest(facts.output_digest_blake3, component.id)?;
     if !facts.execution_verified {
         return Err(ReadinessError::new(ErrorCode::InvalidProofCompletion, Some(component.id), None));
     }
@@ -341,8 +340,23 @@ fn valid_label(value: &str) -> bool {
     bytes[1..].iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+fn parse_proof_digest<'a>(value: &str, component_id: &'a str) -> Result<[u8; 32], ReadinessError<'a>> {
+    let err = || ReadinessError::new(ErrorCode::InvalidProofDigest, Some(component_id), None);
+    let bytes = value.as_bytes();
+    if bytes.len() != 64 {
+        return Err(err());
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(err()),
+    };
+    let mut digest = [0_u8; 32];
+    for (slot, pair) in digest.iter_mut().zip(bytes.chunks_exact(2)) {
+        let [hi_byte, lo_byte]: [u8; 2] = pair.try_into().map_err(|_| err())?;
+        *slot = (nibble(hi_byte)? << 4) | nibble(lo_byte)?;
+    }
+    Ok(digest)
 }
 
 fn builtin(value: &str) -> bool {

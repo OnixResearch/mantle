@@ -47,6 +47,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use crunch_store::is_canonical_blake3_hex;
 use crunch_store::validate_nix_store_name;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::VerifyingKey;
@@ -742,7 +743,7 @@ pub fn write_bpf_lsm_allowlist_atomic(
         });
     }
     for digest in digests {
-        if !is_valid_lower_hex64(digest) {
+        if !is_canonical_blake3_hex(digest) {
             return Err(ClosureGraduateError::InvalidAllowlistDigest(digest.clone()));
         }
     }
@@ -860,11 +861,13 @@ fn validate_dest_store(dest_store: &Path) -> Result<String, ClosureGraduateError
     Ok(normalized.to_string())
 }
 
+type PreparedRootsAndStores = (Vec<(String, PathBuf)>, Vec<PathBuf>);
+
 fn prepare_roots_and_search_stores(
     root_paths: &[PathBuf],
     dest_store_path: &Path,
     extra_source_stores: &[PathBuf],
-) -> Result<(Vec<(String, PathBuf)>, Vec<PathBuf>), ClosureGraduateError> {
+) -> Result<PreparedRootsAndStores, ClosureGraduateError> {
     let mut roots: Vec<(String, PathBuf)> = Vec::with_capacity(root_paths.len());
     let mut search_stores: Vec<PathBuf> = Vec::new();
     let mut seen_stores: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1309,7 +1312,7 @@ fn compute_cycle_safe_topological_order(nodes: &BTreeMap<String, ClosureGraphNod
     }
 
     let mut ready: BTreeSet<String> =
-        remaining_deps.iter().filter_map(|(name, &deg)| (deg == 0).then(|| name.clone())).collect();
+        remaining_deps.iter().filter(|&(_, &deg)| deg == 0).map(|(name, _)| name.clone()).collect();
     let mut emitted: BTreeSet<String> = BTreeSet::new();
     let mut order: Vec<String> = Vec::with_capacity(nodes.len());
     let mut cycles_broken: usize = 0;
@@ -1722,7 +1725,7 @@ fn extract_and_verify_provenance_digest(
     })?;
 
     let code_digest = verified.note().blake3_code_digest.clone();
-    if !is_valid_lower_hex64(&code_digest) {
+    if !is_canonical_blake3_hex(&code_digest) {
         return Err(ClosureGraduateError::ProvenanceVerificationFailed {
             path: elf_path.to_path_buf(),
             detail: format!("invalid blake3_code_digest '{code_digest}'"),
@@ -1732,7 +1735,7 @@ fn extract_and_verify_provenance_digest(
 }
 
 fn parse_verifying_key_hex(pubkey_hex: &str, elf_path: &Path) -> Result<VerifyingKey, ClosureGraduateError> {
-    if !is_valid_lower_hex64(pubkey_hex) {
+    if !is_canonical_blake3_hex(pubkey_hex) {
         return Err(ClosureGraduateError::ProvenanceVerificationFailed {
             path: elf_path.to_path_buf(),
             detail: "invalid signer_pubkey_hex in MANTLEPROV01 note".to_string(),
@@ -1996,10 +1999,6 @@ fn path_to_posix_string(rel_path: &Path) -> Result<String, ClosureGraduateError>
         return Err(ClosureGraduateError::InvalidTreeStructure("empty relative path".to_string()));
     }
     Ok(parts.join("/"))
-}
-
-fn is_valid_lower_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {

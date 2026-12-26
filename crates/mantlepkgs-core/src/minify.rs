@@ -210,17 +210,14 @@ pub enum WitnessVerification {
     Invalidated { reasons: Vec<String> },
 }
 
-fn is_valid_blake3_hex(value: &str) -> bool {
-    if value.len() != BLAKE3_HEX_LEN {
-        return false;
-    }
-    value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+pub(crate) fn parse_blake3_hex(value: &str) -> Option<blake3::Hash> {
+    blake3::Hash::from_hex(value.as_bytes()).ok().filter(|hash| hash.to_hex().as_str() == value)
 }
 
 fn require_valid_blake3(value: &str, path: &str, code: &str) -> Result<(), CoreFailure> {
     assert!(!path.is_empty(), "diagnostic path must not be empty");
     assert!(!code.is_empty(), "diagnostic code must not be empty");
-    if !is_valid_blake3_hex(value) {
+    if parse_blake3_hex(value).is_none() {
         return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             code,
             path,
@@ -311,7 +308,7 @@ fn try_digest_identity_collapse(node: &MinifyNodeFact) -> Option<MinifyStrategy>
     }
     let mut source_by_digest: BTreeMap<&str, &FileDigestEntry> = BTreeMap::new();
     for source in &node.source_files {
-        if !is_valid_blake3_hex(&source.digest_blake3) {
+        if parse_blake3_hex(&source.digest_blake3).is_none() {
             return None;
         }
         source_by_digest.entry(source.digest_blake3.as_str()).or_insert(source);

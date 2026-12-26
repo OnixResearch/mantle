@@ -1992,14 +1992,16 @@ fn shared_rejection(reason: &str) -> SharedRustCacheReport {
     outcome
 }
 
+const SHARED_NON_CLAIMS: [&str; 5] = [
+    "compiler-correctness-not-proven",
+    "full-cargo-compatibility-not-proven",
+    "universal-reproducibility-not-proven",
+    "remote-executor-correctness-not-proven",
+    "release-eligibility-not-proven",
+];
+
 fn shared_non_claims() -> Vec<String> {
-    vec![
-        "compiler-correctness-not-proven".to_string(),
-        "full-cargo-compatibility-not-proven".to_string(),
-        "universal-reproducibility-not-proven".to_string(),
-        "remote-executor-correctness-not-proven".to_string(),
-        "release-eligibility-not-proven".to_string(),
-    ]
+    SHARED_NON_CLAIMS.iter().map(|claim| (*claim).to_string()).collect()
 }
 
 fn stable_cache_error(error: &Error) -> String {

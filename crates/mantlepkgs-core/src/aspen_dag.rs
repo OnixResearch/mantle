@@ -30,6 +30,7 @@ use crate::minify::MINIFY_WITNESS_SCHEMA;
 use crate::minify::MinifyPlan;
 use crate::minify::MinifyStrategy;
 use crate::minify::compute_witness_digest;
+use crate::minify::parse_blake3_hex;
 
 pub const ASPEN_DATASPACE_SCHEMA: &str = "mantle-aspen-dataspace-v1";
 pub const ASPEN_DAG_FANOUT_SCHEMA: &str = "mantle-aspen-dag-fanout-v1";
@@ -145,13 +146,6 @@ pub enum CanaryAdmissionDecision {
     },
 }
 
-fn is_valid_blake3_hex(value: &str) -> bool {
-    if value.len() != BLAKE3_HEX_LEN {
-        return false;
-    }
-    value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn fail(code: &str, subject: &str, message: &str) -> CoreFailure {
     CoreFailure::from_diagnostic(Diagnostic::new(code, subject, message))
 }
@@ -198,7 +192,7 @@ pub fn verify_dataspace_snapshot(snapshot: &AspenDataspaceSnapshot) -> Result<()
             "assertion count exceeds MAX_DATASPACE_ASSERTIONS",
         ));
     }
-    if !is_valid_blake3_hex(&snapshot.snapshot_digest_blake3) {
+    if parse_blake3_hex(&snapshot.snapshot_digest_blake3).is_none() {
         return Err(fail("aspen-dataspace-digest-invalid", "snapshot_digest_blake3", "invalid dataspace digest"));
     }
     let recomputed = compute_dataspace_digest(snapshot)?;
@@ -472,7 +466,7 @@ pub fn plan_aspen_dag_fanout(
     snapshot: &AspenDataspaceSnapshot,
     issued_epoch_ms: u64,
 ) -> Result<AspenDagFanoutPlan, CoreFailure> {
-    if !is_valid_blake3_hex(&plan.plan_identity_blake3) {
+    if parse_blake3_hex(&plan.plan_identity_blake3).is_none() {
         return Err(fail("aspen-fanout-plan-identity-invalid", "plan_identity_blake3", "invalid minify plan digest"));
     }
     if usize::try_from(plan.total_node_count).ok() != Some(plan.decisions.len()) {
@@ -523,9 +517,9 @@ fn validate_canary_witness(witness: &EquivalenceWitness) -> Option<String> {
         return Some(format!("unsupported-witness-schema:{}", witness.package_name));
     }
     if witness.package_name.is_empty()
-        || !is_valid_blake3_hex(&witness.witness_digest_blake3)
-        || !is_valid_blake3_hex(&witness.output_blake3)
-        || !is_valid_blake3_hex(&witness.platform_digest_blake3)
+        || parse_blake3_hex(&witness.witness_digest_blake3).is_none()
+        || parse_blake3_hex(&witness.output_blake3).is_none()
+        || parse_blake3_hex(&witness.platform_digest_blake3).is_none()
     {
         return Some(format!("invalid-witness-digest:{}", witness.package_name));
     }
